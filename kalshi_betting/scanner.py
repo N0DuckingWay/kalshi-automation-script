@@ -2738,32 +2738,54 @@ def actively_priced(yes_ask: Any) -> bool:
         return False
 
 
-def never_paired(market: Any) -> bool:
+def never_paired(market: Any, *, min_days_to_close: int | None = None,
+                 now: datetime | None = None) -> bool:
     """
-    Say whether the time-series finder would refuse a market however the run goes.
+    Say whether a live run could never buy a market this run, however the run goes.
 
-    The market fetch asks this of every market it reads, to count (and, when
-    asked to, leave out) the markets no pair can use, so a run need not keep
-    them in memory. It is True only when the market's close time was read
-    with a time zone and its YES ask fails actively_priced: then the
-    finder's first filter (_filter_active_markets) refuses it, whichever leg
-    it would be, and every filter before that drops markets one at a time
-    without reordering the rest, so leaving it out early changes no pair.
-    A market whose close time is missing, or has no time zone, is never
-    counted here: two WARNING lines count such markets (the finder's and
-    filter_markets_closing_far_enough's) and must keep seeing them.
+    The market fetch asks this of every market it reads, so a run need not
+    keep in memory markets no pair can use. It is True only when the
+    market's close time was read with a time zone and either its YES ask
+    fails actively_priced (the time-series finder's first filter,
+    _filter_active_markets, then refuses it, whichever leg it would be), or
+    "Skip if closing within" is on and the market closes too soon by
+    config.closes_far_enough (filter_markets_closing_far_enough then leaves
+    it out of the list the finder reads). Every filter before the finder
+    drops markets one at a time without reordering the rest, so leaving such
+    a market out early changes no pair. `now` is taken before the fetch, so
+    it is no later than the moment the closing filter uses: a market left
+    out here would be left out there too. A market whose close time is
+    missing, or has no time zone, is never named here: two WARNING lines
+    count such markets (the finder's and the closing filter's) and must keep
+    seeing them.
 
     Args:
         market (Any): An ApiMarket (or anything with close_time and
             yes_ask_dollars).
+        min_days_to_close (int | None): Keyword-only. The run's "Skip if
+            closing within" days (LiveSettings.buy_min_days_to_close); None
+            (the default) tests the price only.
+        now (datetime | None): Keyword-only. The moment the days count from
+            (tz-aware); needed when min_days_to_close is set.
 
     Returns:
         bool: True when no pair can use the market this run.
+
+    Raises:
+        ValueError: When min_days_to_close is set and now is missing or has
+            no time zone.
     """
     close = getattr(market, "close_time", None)
     if not (isinstance(close, datetime) and close.tzinfo is not None):
         return False
-    return not actively_priced(getattr(market, "yes_ask_dollars", None))
+    if not actively_priced(getattr(market, "yes_ask_dollars", None)):
+        return True
+    if min_days_to_close is None:
+        return False
+    if now is None:
+        raise ValueError("never_paired needs now when min_days_to_close is set")
+    # Cross-module: the one test of "Skip if closing within"
+    return not closes_far_enough((close,), now, min_days_to_close)
 
 
 def _filter_active_markets(
@@ -4753,6 +4775,8 @@ def fetch_open_events_with_markets(
     client: Any, inactive_shards: set | None = None, *,
     drop_never_paired: bool = False,
     always_keep: frozenset | set = frozenset(),
+    min_days_to_close: int | None = None,
+    now: datetime | None = None,
     ingest_out: dict | None = None,
 ) -> list:
     """
@@ -4793,11 +4817,12 @@ def fetch_open_events_with_markets(
     stale candidate, so those markets are dropped here. Each order is later
     sent to its own market's shard (the exchange_index in the order body).
 
-    Each market read is also asked never_paired: whether the time-series
-    finder would refuse it however the run goes (a YES ask that is not a
-    price from 1 to 99 cents, on a market whose close time was read). Those
-    markets, less any in `always_keep` (the markets the run holds, which
-    selling and rebalancing read), are counted on
+    Each market read is also asked never_paired: whether the run could
+    never buy it (a YES ask that is not a price from 1 to 99 cents, or, with
+    `min_days_to_close` set, a close sooner than that many days after `now`,
+    on a market whose close time was read). Those markets, less any in
+    `always_keep` (the markets the run holds and, with rebalancing on, the
+    ones it has traded, which selling and rebalancing read), are counted on
     one INFO line, and left out of the list only when `drop_never_paired` is
     True, so a run does not keep in memory markets no pair can use. The
     default keeps every market.
@@ -4811,7 +4836,12 @@ def fetch_open_events_with_markets(
         drop_never_paired (bool): Keyword-only. True leaves out the markets
             counted as no pair could use; False (the default) only counts them.
         always_keep (frozenset | set): Keyword-only. Tickers never counted or
-            left out, whatever their price. Empty by default.
+            left out, whatever their price or close. Empty by default.
+        min_days_to_close (int | None): Keyword-only. The run's "Skip if
+            closing within" days; None (the default) tests the price only.
+        now (datetime | None): Keyword-only. The moment those days count
+            from, taken before the fetch (tz-aware); needed with
+            min_days_to_close.
         ingest_out (dict | None): Keyword-only. When given, filled with what
             was read, before anything was left out: "read" (int, the markets
             read on trading shards), "read_shards" (set of their
@@ -4823,7 +4853,14 @@ def fetch_open_events_with_markets(
             with `_event_title` set to its parent event's full title (may be
             empty string if the event had no title) and `exchange_index` set
             to its shard. May contain thousands of items.
+
+    Raises:
+        ValueError: When min_days_to_close is set and now is missing or has
+            no time zone.
     """
+    if min_days_to_close is not None and (now is None or now.tzinfo is None):
+        raise ValueError("fetch_open_events_with_markets needs a tz-aware now "
+                         "when min_days_to_close is set")
     markets: list = []
     # Normalize once so both loops below do a plain set membership test
     inactive = inactive_shards or set()
@@ -4842,7 +4879,8 @@ def fetch_open_events_with_markets(
         """
         nonlocal unpairable
         read_by_shard[market.exchange_index] += 1
-        if market.ticker not in always_keep and never_paired(market):
+        if market.ticker not in always_keep and never_paired(
+                market, min_days_to_close=min_days_to_close, now=now):
             unpairable += 1
             if drop_never_paired:
                 return

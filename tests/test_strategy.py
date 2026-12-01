@@ -5540,7 +5540,8 @@ class TestTimeSeriesKellyParity:
         assert [ast.unparse(arg) for arg in add_ons.args] == [
             "client", "add_on_pairs", "markets_by_ticker"]
         add_on_keywords = {k.arg: ast.unparse(k.value) for k in add_ons.keywords}
-        assert add_on_keywords == {"settings": "settings", "now": "datetime.now(UTC)"}
+        assert add_on_keywords == {"settings": "settings", "now": "datetime.now(UTC)",
+                                   "fills": "fills"}
         [assigned] = [n for n in ast.walk(func) if isinstance(n, ast.Assign)
                       and isinstance(n.value, ast.Call)
                       and getattr(n.value.func, "id", None) == "plan_add_ons"]
@@ -5573,7 +5574,7 @@ class TestTimeSeriesKellyParity:
                        and node.name == "plan_add_ons")
         [near] = _calls_to(add_ons, "_too_near_maturity")
         [early] = [node for node in add_ons.body if isinstance(node, ast.If)
-                   and ast.unparse(node.test) == "min_days == 0 and min_move is None"]
+                   and ast.unparse(node.test) == "not rebalance_reads_fills(settings)"]
         assert near.lineno < early.lineno
         # Only the two planners ask it
         callers = {func.name for func in ast.walk(tree) if isinstance(func, ast.FunctionDef)
@@ -7107,3 +7108,44 @@ class TestMarketsNoPairCouldUseHaveOneDefinition:
         assert keywords["always_keep"] == (
             "always_kept if always_kept is not None else frozenset(held_tickers)")
         assert "ingest_out" in keywords
+
+    def test_the_drop_uses_the_runs_settings_and_counts_what_was_read(self):
+        # The closing half of the drop asks the one test of "Skip if closing within"
+        assert _function_calls(scanner, "never_paired", "closes_far_enough")
+        tree = ast.parse(inspect.getsource(main))
+        funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                 and n.name in ("_run_prod", "_run_dev")}
+        for name, func in funcs.items():
+            [fetch] = _calls_to(func, "fetch_open_events_with_markets")
+            keywords = {k.arg: ast.unparse(k.value) for k in fetch.keywords}
+            assert "LEAVE_OUT_UNBUYABLE_MARKETS" in keywords["drop_never_paired"], name
+            assert keywords["min_days_to_close"] == "settings.buy_min_days_to_close", name
+            assert keywords["now"] == "datetime.now(UTC)", name
+            assert keywords["ingest_out"] == "ingest", name
+            # Coverage and the blind-run check count every market READ
+            [coverage] = _calls_to(func, "_log_shard_coverage")
+            assert ast.unparse(coverage.args[1]) == "ingest['read_shards']", name
+            [blind] = _calls_to(func, "_blind_run_reason")
+            assert ast.unparse(blind.args[0]) == "ingest['read']", name
+            assert fetch.lineno < coverage.lineno and fetch.lineno < blind.lineno, name
+        # Production never drops when the keep set says keep everything
+        [fetch] = _calls_to(funcs["_run_prod"], "fetch_open_events_with_markets")
+        assert ast.unparse(next(k.value for k in fetch.keywords
+                                if k.arg == "drop_never_paired")) == (
+            "LEAVE_OUT_UNBUYABLE_MARKETS and always_kept is not None")
+
+    def test_one_fills_read_serves_the_keep_set_and_both_planners(self):
+        from kalshi_betting import seller
+        tree = ast.parse(inspect.getsource(main))
+        [prod] = [n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_run_prod"]
+        for planner in ("plan_trims", "plan_add_ons"):
+            [call] = _calls_to(prod, planner)
+            assert {k.arg: ast.unparse(k.value) for k in call.keywords}["fills"] == "fills"
+            # Each planner asks the same question the keep set asks
+            assert _function_calls(seller, planner, "rebalance_reads_fills")
+        assert _function_calls(main, "_markets_always_kept", "rebalance_reads_fills")
+        # main reads fills only inside _markets_always_kept
+        readers = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                   and _calls_to(f, "get_fill_times")}
+        assert readers == {"_markets_always_kept"}

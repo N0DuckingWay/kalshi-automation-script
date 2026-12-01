@@ -1303,6 +1303,20 @@ LARGE_GROUP_WARN_THRESHOLD    = 1000
 # events either way, so live and backtest grouping keys match.
 INCLUDE_MVE_MARKETS           = False
 
+# Whether a live run (production or dev) leaves out, as it reads the market
+# list, the markets it could never buy this run: a YES ask that is not a price
+# from 1 to 99 cents, or (with the saved "Skip if closing within" setting on)
+# a close sooner than that many days away (scanner.never_paired). A run used to
+# keep every open market for the whole run, and its memory grows with the
+# number of markets Kalshi lists: on 2026-12-01 a dry run read 154,940 open
+# markets, of which 23,980 had no usable YES ask and 43,699 closed within 7
+# days, with a peak of 602,914,816 bytes (about 575 MiB). Markets the run holds,
+# and with rebalancing on the markets it has traded, are always kept, and the
+# run keeps everything when its positions list was cut short or its fills could
+# not be read (main._markets_always_kept). Leaving these markets out changes no
+# pair, price, size or order. False keeps every market, as before.
+LEAVE_OUT_UNBUYABLE_MARKETS   = True
+
 # The description /exchange/status gives the exchange shard that holds only
 # combo markets (other shards read, for example, "Default" or "Crypto &
 # Commodities"). While INCLUDE_MVE_MARKETS is off, a trading-active shard

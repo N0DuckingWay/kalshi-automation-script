@@ -12172,3 +12172,83 @@ class TestLeavingOutUnpairableMarketsChangesNoPair:
         full = self._run(markets, held_ladders, caplog)
         assert full[0], "the fixture must form at least one pair"
         assert self._run(kept, held_ladders, caplog) == full
+
+
+class TestNeverPairedClosingTooSoon:
+    """With the run's "Skip if closing within" days, never_paired also names a
+    market closing too soon, by config.closes_far_enough; the fetch leaves it
+    out unless it is always kept."""
+
+    _NOW = datetime(2026, 12, 1, 12, tzinfo=UTC)
+
+    def test_closing_rule(self):
+        soon = _mock_market(ticker="SOON", event_ticker="E", yes_ask=0.4,
+                            close_time=self._NOW + timedelta(days=6, hours=23))
+        far = _mock_market(ticker="FAR", event_ticker="E", yes_ask=0.4,
+                           close_time=self._NOW + timedelta(days=7))
+        assert scanner.never_paired(soon, min_days_to_close=7, now=self._NOW) is True
+        assert scanner.never_paired(far, min_days_to_close=7, now=self._NOW) is False
+        # Off: the price alone decides
+        assert scanner.never_paired(soon) is False
+        # A close with no time zone is never named, so the closing filter's
+        # WARNING still counts it
+        soon.close_time = datetime(2026, 12, 2)
+        assert scanner.never_paired(soon, min_days_to_close=7, now=self._NOW) is False
+
+    def test_needs_a_moment(self):
+        far = _mock_market(ticker="FAR", event_ticker="E", yes_ask=0.4,
+                           close_time=self._NOW + timedelta(days=30))
+        with pytest.raises(ValueError):
+            scanner.never_paired(far, min_days_to_close=7)
+        with pytest.raises(ValueError):
+            fetch_open_events_with_markets(MagicMock(), min_days_to_close=7,
+                                           now=datetime(2026, 12, 1))
+
+    def test_fetch_leaves_out_markets_closing_too_soon_but_keeps_held_ones(self):
+        event = {"title": "Rain", "markets": [
+            _raw_market("FAR", "Rain by March?", close_time="2027-03-01T00:00:00Z"),
+            _raw_market("SOON", "Rain by Friday?", close_time="2026-12-04T00:00:00Z"),
+            _raw_market("HELD-SOON", "Rain by Thursday?", close_time="2026-12-03T00:00:00Z"),
+        ]}
+        client = MagicMock()
+        client.get_events_without_preload_content = MagicMock(return_value=_raw_page([event]))
+        ingest: dict = {}
+        markets = fetch_open_events_with_markets(
+            client, drop_never_paired=True, always_keep=frozenset({"HELD-SOON"}),
+            min_days_to_close=7, now=self._NOW, ingest_out=ingest)
+        assert [m.ticker for m in markets] == ["FAR", "HELD-SOON"]
+        assert ingest == {"read": 3, "read_shards": {0}, "never_paired": 1}
+
+
+class TestLeavingOutMarketsClosingTooSoonChangesNoPair:
+    """Leaving out at the fetch the markets closing within the run's "Skip if
+    closing within" days, counted from a moment BEFORE the run's own
+    (looked_at), gives the closing filter and the finder the same markets and
+    the same pairs."""
+
+    def test_same_pairs(self, monkeypatch, caplog):
+        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", True)
+        markets = TestLeavingOutUnpairableMarketsChangesNoPair._markets()
+        settings = dataclasses.replace(_live(), buy_min_days_to_close=7)
+        # The BTC family closes on March 1 to 11, 2026; the ladder on March 31
+        looked_at = datetime(2026, 2, 28, tzinfo=UTC)
+        fetched_at = looked_at - timedelta(seconds=40)
+        kept = [m for m in markets
+                if not scanner.never_paired(m, min_days_to_close=7, now=fetched_at)]
+        assert len(kept) < len([m for m in markets if not scanner.never_paired(m)])
+
+        def run(listed):
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                passing = scanner.filter_markets_closing_far_enough(listed, settings,
+                                                                    now=looked_at)
+                pairs = find_time_series_pairs(MagicMock(), held_tickers=set(),
+                                               markets=passing, settings=settings)
+            shape = [(p.market_a.ticker, p.market_b.ticker, p.pA, p.pB, p.nB, p.tradeable)
+                     for p in pairs]
+            finder_lines = [m for m in caplog.messages if not m.startswith("Skip if closing")]
+            return shape, finder_lines
+
+        full = run(markets)
+        assert full[0], "the fixture must form at least one pair"
+        assert run(kept) == full

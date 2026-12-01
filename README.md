@@ -253,7 +253,7 @@ main.py
   │                                   (exit 10)
   ├─ scanner.fetch_shard_statuses() — read GET /exchange/status per-shard trading/transfer flags (fail-soft)
   ├─ scanner.inactive_shard_indexes() — derive the trading-inactive shard set from the statuses above
-  ├─ scanner.fetch_open_events_with_markets() — fetch open events + their markets from EVERY exchange shard, tagged; combo (MVE) markets are not read (config.INCLUDE_MVE_MARKETS off) (attaches event titles for grouping; drops only markets on trading-inactive shards); the run's one
+  ├─ scanner.fetch_open_events_with_markets() — fetch open events + their markets from EVERY exchange shard, tagged; combo (MVE) markets are not read (config.INCLUDE_MVE_MARKETS off) (attaches event titles for grouping; drops markets on trading-inactive shards and, with config.LEAVE_OUT_UNBUYABLE_MARKETS on, the markets the run could never buy: no usable YES ask, or closing within "Skip if closing within", keeping every market held or traded); the run's one
   │                                   moment for "Skip if closing within" is taken as the fetch returns
   ├─ main._log_shard_coverage()    — audit advertised shards vs ingested markets/funds (reports, never aborts;
   │                                   the empty "Combos" shard is named as not read, not as a gap)

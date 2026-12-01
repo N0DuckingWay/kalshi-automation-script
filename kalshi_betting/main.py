@@ -178,6 +178,7 @@ from .config import (
     EXIT_SKIPPED_LOW_BALANCE,
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
+    LEAVE_OUT_UNBUYABLE_MARKETS,
     LIVE_DEFAULTS_FROM_CONFIG,
     MIN_BALANCE_CENTS,
     PRICE_MOVE_STEP_CENTS,
@@ -234,6 +235,7 @@ from .scanner import (
     filter_markets_closing_far_enough,
     filter_markets_within_horizon,
     find_time_series_pairs,
+    get_fill_times,
     get_held_positions,
     get_resting_orders,
     held_pairs,
@@ -246,7 +248,13 @@ from .scanner import (
     resolve_held_ladders,
     unread_combo_shards,
 )
-from .seller import plan_add_ons, plan_sales, plan_trims
+from .seller import (
+    FILLS_NOT_READ,
+    plan_add_ons,
+    plan_sales,
+    plan_trims,
+    rebalance_reads_fills,
+)
 from .strategy import compute_trade, select_portfolio
 from .trader import (
     ensure_shard_collateral,
@@ -1261,7 +1269,8 @@ def _log_shard_coverage(shard_statuses, market_shards: set, balance_shards: set)
 
     Args:
         shard_statuses (dict | None): Return value of scanner.fetch_shard_statuses().
-        market_shards (set): exchange_index values seen among ingested markets.
+        market_shards (set): exchange_index values seen among the markets
+            ingest read, before any was left out (the fetch's ingest_out["read_shards"]).
         balance_shards (set): exchange_index values holding a nonzero balance.
 
     Returns:
@@ -1321,36 +1330,58 @@ def _log_shard_coverage(shard_statuses, market_shards: set, balance_shards: set)
         logging.info("Full shard coverage: shards %s scanned", scannable)
 
 
-def _markets_always_kept(held_positions: dict, listing_complete: bool) -> frozenset | None:
+def _markets_always_kept(client, settings: LiveSettings, held_positions: dict,
+                         listing_complete: bool) -> tuple[frozenset | None, object]:
     """
-    Name the markets the market fetch never counts as unusable, or None to keep all.
+    Name the markets the market fetch must keep whatever their price or close, or None to keep all.
 
-    The fetch counts the markets no pair could use (scanner.never_paired),
+    The fetch leaves out markets the run could never buy (scanner.never_paired),
     but selling, trimming, the held-ladder lookup and adding to held pairs
-    read every held market from the run's list, so held markets are never
-    counted. Fails closed: None, meaning keep every market, when the
-    positions listing was cut short, since a held market may be missing
-    from it. A lone leg's wait after its last trade (seller._last_fill)
-    also reads fills on unheld markets of its ladder; those markets are not
-    named here, because the run reads the account's fills only inside the
-    planners, so the count may include a few of them.
+    read other markets from the run's list: every held market and, for a
+    lone leg's wait after its last trade (seller._last_fill), any market on
+    its ladder the account has traded. So the set is the held tickers, plus,
+    when anything is held and a trim or add-on would read the account's fills
+    (rebalancing on, with a wait or a minimum price move:
+    seller.rebalance_reads_fills), every ticker in those fills. The fills are
+    then read here, once, and handed back so both planners use this one read.
+    Fails closed: None, meaning keep every market, when the positions listing
+    was cut short (a held market may be missing from it) or the fills could
+    not be read (the planners then refuse, as when their own read fails).
 
     Args:
+        client: KalshiClient for production, from auth.build_client("prod").
+        settings (LiveSettings): The run's settings (rebalance and min_price_move are read).
         held_positions (dict): ticker -> HeldPosition, from scanner.get_held_positions.
         listing_complete (bool): Whether the positions listing was read to its end.
 
     Returns:
-        frozenset | None: The held tickers, or None to keep every market
-            (with one INFO line saying why).
+        tuple[frozenset | None, object]: The tickers to keep, or None to keep every
+            market (with one INFO line saying why); and the fills read here
+            (FillTimes, or None when that read failed), or
+            seller.FILLS_NOT_READ when none was needed.
+
+    Raises:
+        ValueError: When REBALANCE_MIN_DAYS_SINCE_TRADE is not a valid number of days.
     """
     if not listing_complete:
         logging.info("Keeping every market this run: the list of the account's positions "
                      "was cut short, so a held market may be missing from it")
-        return None
-    return frozenset(held_positions)
+        return None, FILLS_NOT_READ
+    keep = set(held_positions)
+    fills = FILLS_NOT_READ
+    # Cross-module: whether a trim or an add-on would read the fills this run
+    if settings.rebalance and held_positions and rebalance_reads_fills(settings):
+        # Cross-module: the run's one read-only walk of the account's fills
+        fills = get_fill_times(client)
+        if fills is None:
+            logging.info("Keeping every market this run: the account's fills could not "
+                         "be read, so the markets it has traded are not known")
+            return None, fills
+        keep |= set(fills.latest)
+    return frozenset(keep), fills
 
 
-def _blind_run_reason(markets: list, shard_statuses, inactive_shards: set) -> str | None:
+def _blind_run_reason(markets_read: int, shard_statuses, inactive_shards: set) -> str | None:
     """
     Decide whether this run scanned NOTHING at all, and name the reason.
 
@@ -1377,13 +1408,15 @@ def _blind_run_reason(markets: list, shard_statuses, inactive_shards: set) -> st
        makes `shard_statuses` falsy, so cause 1 cannot fire, and an ingest that
        came back empty used to exit EXIT_OK claiming a clean scan (VI-02).
 
-    This must be evaluated on the RAW ingest, before held-ticker or horizon
-    filtering: those filters legitimately empty the list on a healthy exchange
-    (`--max-horizon-days 1` on a quiet week), which is "no edge", not blind.
+    This must be evaluated on what ingest READ, before anything was left
+    out: the fetch's own leaving out of markets the run could never buy,
+    and the held-ticker and horizon filters, all legitimately empty the
+    list on a healthy exchange (`--max-horizon-days 1` on a quiet week),
+    which is "no edge", not blind.
 
     Args:
-        markets (list): The ApiMarket objects ingest produced, BEFORE any
-            held-ticker or horizon filtering.
+        markets_read (int): How many markets ingest read (the fetch's
+            ingest_out["read"]), before anything was left out.
         shard_statuses (dict | None): Return value of
             scanner.fetch_shard_statuses(). None (breakdown unavailable) makes
             cause 1 unknowable, which is why cause 2 exists.
@@ -1405,7 +1438,7 @@ def _blind_run_reason(markets: list, shard_statuses, inactive_shards: set) -> st
             f"Every advertised exchange shard is trading-inactive "
             f"({sorted(inactive_shards)}) — nothing can be scanned this run"
         )
-    if not markets:
+    if not markets_read:
         return "Ingest produced zero markets — nothing can be scanned this run"
     return None
 
@@ -1666,6 +1699,10 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     time-series finder sees no market that stops trading sooner than that
     many days after the moment the run read the markets
     (scanner.filter_markets_closing_far_enough), as in a production run.
+    With config.LEAVE_OUT_UNBUYABLE_MARKETS on, the market fetch itself
+    leaves out the markets the run could never buy (no usable YES ask, or
+    closing too soon), so they are not kept in memory; the shard coverage
+    check and the blind-run check count every market read.
 
     Args:
         client: KalshiClient for the sandbox, from auth.build_client("dev").
@@ -1703,12 +1740,17 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     # valid authentication for read operations, so this works with the prod key too.
     # Markets from every shard are ingested and tagged; only trading-inactive
     # shards are dropped.
+    # What the fetch read, before anything was left out
+    ingest: dict = {}
     # Dev holds nothing, so no market is kept for selling or rebalancing; the
-    # markets no pair could use are counted (and kept) as in a production run
+    # markets it could never buy (no usable YES ask, or closing within the
+    # run's "Skip if closing within" days of this moment) are left out
     markets = fetch_open_events_with_markets(
-        client, inactive_shards=inactive_shards, drop_never_paired=False,
-        always_keep=frozenset())
-    logging.info("Sandbox markets fetched: %d", len(markets))
+        client, inactive_shards=inactive_shards,
+        drop_never_paired=LEAVE_OUT_UNBUYABLE_MARKETS, always_keep=frozenset(),
+        min_days_to_close=settings.buy_min_days_to_close, now=datetime.now(UTC),
+        ingest_out=ingest)
+    logging.info("Sandbox markets fetched: %d read, %d kept", ingest["read"], len(markets))
     # The moment "Skip if closing within" counts from: taken once, as the
     # markets are read, for the market filter below
     looked_at = datetime.now(UTC)
@@ -1716,12 +1758,12 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     # Dev mode has one virtual balance, not a real per-shard breakdown, so
     # there is no balance-shard set to compare against — pass empty and let
     # the market-coverage half of the check still catch a missing shard
-    _log_shard_coverage(shard_statuses, {m.exchange_index for m in markets}, set())
+    _log_shard_coverage(shard_statuses, ingest["read_shards"], set())
 
     # A run that ingested nothing simulated nothing. Dev's exit code is not
     # consumed by the scheduler, but the two modes must not disagree about what
     # a blind run is, so both ask the same helper (TS-01, VI-02).
-    blind_reason = _blind_run_reason(markets, shard_statuses, inactive_shards)
+    blind_reason = _blind_run_reason(ingest["read"], shard_statuses, inactive_shards)
     if blind_reason:
         logging.warning("%s", blind_reason)
         return EXIT_NO_TRADEABLE_SHARDS
@@ -1877,8 +1919,20 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     market closing too soon out of the list the time-series finder reads,
     which also judges a lone leg's new partner. Both ask
     config.closes_far_enough. Sales, trims, the held-ladder lookup and the
-    add-on planner read the full market list, so the rule never holds back
-    a sale or a trim.
+    add-on planner read every held market, so the rule never holds back a
+    sale or a trim.
+
+    With config.LEAVE_OUT_UNBUYABLE_MARKETS on, the market fetch leaves out
+    the markets the run could never buy (scanner.never_paired): no usable
+    YES ask, or, with "Skip if closing within" set, a close too soon,
+    counted from a moment taken before the fetch (so no later than
+    looked_at). It keeps every held market and, when a trim or add-on would
+    wait on the account's fills, every market the account has traded: those
+    fills are read once, before the fetch (_markets_always_kept), and that
+    one read is handed to plan_trims and plan_add_ons. It keeps every market
+    when the positions list was cut short or the fills could not be read.
+    The shard coverage check and the blind-run check count every market
+    read, before any was left out.
 
     Every run reads Kalshi's /series listing once, right after the market
     fetch (fetched again each run, so it lists the series Kalshi added
@@ -1988,30 +2042,37 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     shard_statuses    = fetch_shard_statuses(client)
     inactive_shards   = inactive_shard_indexes(shard_statuses)
 
-    # The markets the fetch never counts as unusable: every held market; None
-    # (the positions list was cut short) keeps all
-    always_kept       = _markets_always_kept(held_positions,
-                                             held_listing.get("complete") is True)
+    # The markets the fetch keeps whatever their price or close: every held
+    # market and, when a trim or add-on would wait on fills, every market the
+    # account has traded (the fills read here serve both planners); None keeps all
+    always_kept, fills = _markets_always_kept(client, settings, held_positions,
+                                              held_listing.get("complete") is True)
     # What the fetch read, before anything was left out
     ingest: dict = {}
-    # Fetch all open markets (every shard, tagged — only trading-inactive
-    # shards are dropped), counting those no pair could use; none is left out yet
+    # Fetch all open markets (every shard, tagged — trading-inactive shards
+    # are dropped), leaving out those the run could never buy: no usable YES
+    # ask, or closing within the run's "Skip if closing within" days of this
+    # moment, which comes before looked_at, so the closing filter below would
+    # leave out each of them too
     markets           = fetch_open_events_with_markets(
-        client, inactive_shards=inactive_shards, drop_never_paired=False,
+        client, inactive_shards=inactive_shards,
+        drop_never_paired=LEAVE_OUT_UNBUYABLE_MARKETS and always_kept is not None,
         always_keep=always_kept if always_kept is not None else frozenset(held_tickers),
+        min_days_to_close=settings.buy_min_days_to_close, now=datetime.now(UTC),
         ingest_out=ingest)
     # The moment "Skip if closing within" counts from: taken once, as the
     # markets are read, for both the add-on step and the market filter below
     looked_at         = datetime.now(UTC)
 
     # Verify the exchange's advertised shards were actually covered by this
-    # fetch BEFORE any held-ticker/horizon filtering trims the market list —
-    # a blind spot must be measured against what ingest actually saw, not a
-    # subsequently-filtered view of it. Only shards holding money count as
+    # fetch, counting every market it READ: before the fetch left out the
+    # markets the run could never buy and before any held-ticker/horizon
+    # filtering — a blind spot must be measured against what ingest actually
+    # saw, not a subsequently-filtered view of it. Only shards holding money count as
     # funded, per check_shard_coverage's contract.
     _log_shard_coverage(
         shard_statuses,
-        {m.exchange_index for m in markets},
+        ingest["read_shards"],
         {s for s, c in shard_balances.items() if c > 0},
     )
 
@@ -2022,7 +2083,7 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # scheduled slot as satisfied (TS-01, VI-02). Evaluated here, before the
     # held-ticker and horizon filters below, so a filter that legitimately
     # empties the list is never mistaken for a blind run.
-    blind_reason = _blind_run_reason(markets, shard_statuses, inactive_shards)
+    blind_reason = _blind_run_reason(ingest["read"], shard_statuses, inactive_shards)
     if blind_reason:
         logging.warning("%s", blind_reason)
         report.message = blind_reason
@@ -2126,7 +2187,7 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
                         client, held_positions, held_labels, markets_by_ticker,
                         settings=settings, now=moment, cash_cents=cash_cents,
                         positions_value_cents=checked_value_cents,
-                        skip=_plan_tickers(plans))
+                        skip=_plan_tickers(plans), fills=fills)
             if plans and not args.dry_run:
                 # Recorded before the first sale order, as before the first buy
                 report.submission_started = True
@@ -2291,7 +2352,8 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
             # far, up or down (read-only requests: the fills list and hourly candles).
             # A pair held back stays out of add_on_pairs, so its markets stay blocked
             add_on_pairs = plan_add_ons(client, add_on_pairs, markets_by_ticker,
-                                        settings=settings, now=datetime.now(UTC))
+                                        settings=settings, now=datetime.now(UTC),
+                                        fills=fills)
     # The markets of those pairs and lone legs stay in (a pair's market pairs
     # only with its own partner, a lone leg only with a market not held);
     # every other held market is dropped
