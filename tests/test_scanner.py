@@ -12252,3 +12252,17 @@ class TestLeavingOutMarketsClosingTooSoonChangesNoPair:
         full = run(markets)
         assert full[0], "the fixture must form at least one pair"
         assert run(kept) == full
+
+
+class TestNeverPairedExcludedCategory:
+    """With the run's category/tag test, never_paired names a market it
+    excludes whatever its price or close."""
+
+    def test_excluded_markets_are_named(self):
+        excluded = lambda m: m.event_ticker.startswith("KXSKI")  # noqa: E731
+        ski = _mock_market(ticker="SKI", event_ticker="KXSKI-1", yes_ask=0.4)
+        btc = _mock_market(ticker="BTC", event_ticker="KXBTC-1", yes_ask=0.4)
+        assert scanner.never_paired(ski, excluded=excluded) is True
+        assert scanner.never_paired(btc, excluded=excluded) is False
+        ski.close_time = None
+        assert scanner.never_paired(ski, excluded=excluded) is True

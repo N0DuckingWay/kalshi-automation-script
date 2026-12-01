@@ -253,13 +253,18 @@ main.py
   │                                   (exit 10)
   ├─ scanner.fetch_shard_statuses() — read GET /exchange/status per-shard trading/transfer flags (fail-soft)
   ├─ scanner.inactive_shard_indexes() — derive the trading-inactive shard set from the statuses above
-  ├─ scanner.fetch_open_events_with_markets() — fetch open events + their markets from EVERY exchange shard, tagged; combo (MVE) markets are not read (config.INCLUDE_MVE_MARKETS off) (attaches event titles for grouping; drops markets on trading-inactive shards and, with config.LEAVE_OUT_UNBUYABLE_MARKETS on, the markets the run could never buy: no usable YES ask, or closing within "Skip if closing within", keeping every market held or traded); the run's one
+  ├─ historical.load_series_categories() — read Kalshi's /series listing once per run, before the market fetch
+  │                                   (prod: fetched again every run, the cached copy only if that fails; dev: the cached
+  │                                   copy only); a run stopped below $50 reads none. main._market_exclusion builds from it
+  │                                   the test of a market in an excluded category or tag (by its own series)
+  ├─ main._markets_always_kept()   — the markets the fetch keeps whatever their price, close or category: every held
+  │                                   market and, when a trim or add-on waits on fills, every market the account has
+  │                                   traded (the fills are read here, once, for both planners); keeps everything when
+  │                                   the positions list was cut short or the fills cannot be read
+  ├─ scanner.fetch_open_events_with_markets() — fetch open events + their markets from EVERY exchange shard, tagged; combo (MVE) markets are not read (config.INCLUDE_MVE_MARKETS off) (attaches event titles for grouping; drops markets on trading-inactive shards and, with config.LEAVE_OUT_UNBUYABLE_MARKETS on, the markets the run could never buy: no usable YES ask, closing within "Skip if closing within", or in an excluded category or tag, keeping every market held or traded); the run's one
   │                                   moment for "Skip if closing within" is taken as the fetch returns
   ├─ main._log_shard_coverage()    — audit advertised shards vs ingested markets/funds (reports, never aborts;
   │                                   the empty "Combos" shard is named as not read, not as a gap)
-  ├─ historical.load_series_categories() — read Kalshi's /series listing once per run (prod: fetched again every
-  │                                   run, the cached copy only if that fails; dev: the cached copy only); a run stopped below $50, or one
-  │                                   whose ingest scanned nothing (exit 30), reads none
   ├─ historical.load_series_fee_multipliers() — each series' fee multiplier, from the same listing and cache file
   │                                   (read from the file the listing's refresh writes; no request of its own); carried, not yet used for a fee
   ├─ main._attach_fee_multipliers() — set every market's listed fee multiplier (its event's override, else
@@ -323,6 +328,8 @@ main.py
   │                                   min_price_move set, whose price has moved that far, up or down, since that fill
   │                                   (Kalshi's list of the account's fills and hourly candles, read-only); one log line
   │                                   per pair, and a summary. A pair held back stays blocked like any other held market
+  ├─ main._filter_markets_by_category() — take any market in an excluded category or tag (held or traded ones the
+  │                                   fetch kept) out of the finder's list, so neither leg of a pair bought is excluded
   ├─ scanner.filter_markets_within_horizon() — optional --max-horizon-days cap (no-op if unset)
   ├─ scanner.filter_markets_closing_far_enough() — "Skip if closing within" (no-op when off): drop every
   │                                   market that closes sooner than that many days after the run's moment, or

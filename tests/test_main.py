@@ -4637,9 +4637,13 @@ class TestLiveSettingsReachEverySite:
         assert filter_settings is settings
         assert listing_client is (client if mode == "prod" else None)
         assert {p.market_a.ticker for p in kept} == {_TICKER_TS_EARLY, _TICKER_MAIN_EARLY}
-        assert len(pairs) > len(kept)
+        # The markets in an excluded category or tag never reached the finder
+        # (the fetch and the run's market filter leave them out), so the pair
+        # filter finds only the two pairs it keeps
+        assert len(pairs) == len(kept)
         assert (f"Category/tag filter ({config.describe_trade_filter(settings)}): kept 2 of "
                 f"{len(pairs)} candidate pairs") in caplog.text
+        assert "Markets no pair could use:" in caplog.text
         # ... before enrichment, which was handed exactly the pairs it kept
         (enriched,) = captured["enriched"]
         assert [id(p) for p in enriched] == [id(p) for p in kept]
@@ -12919,3 +12923,72 @@ class TestMarketsAlwaysKept:
                                                     {"H1": object()}, True)
         assert keep is None and fills is None
         assert any("Keeping every market this run" in m for m in caplog.messages)
+
+
+class TestMarketExclusion:
+    """A run never buys a market in an excluded category or tag, as either leg:
+    main._market_exclusion judges each market by its own series, the fetch
+    leaves such markets out, and _filter_markets_by_category takes out any the
+    fetch kept. It fails closed on a series the listing lacks."""
+
+    _LISTING = {
+        "KXSKI": ("Climate and Weather", ("Ski Resorts",)),
+        "KXBTC": ("Crypto", ("BTC",)),
+    }
+
+    @staticmethod
+    def _settings(**changes):
+        return config.LiveSettings(tier_floors=True, spread_band=(0.0, 1.0),
+                                   interval_discount=0.75, size_cap=0.20, **changes)
+
+    def test_no_filter_builds_no_test(self):
+        assert main._market_exclusion(self._settings(), self._LISTING) is None
+        markets = [SimpleNamespace(ticker="A", event_ticker="KXSKI-26DEC01")]
+        assert main._filter_markets_by_category(markets, None) is markets
+
+    def test_a_market_is_judged_by_its_own_series(self):
+        excluded = main._market_exclusion(
+            self._settings(exclude_tags=("Climate and Weather · Ski Resorts",)), self._LISTING)
+        assert excluded(SimpleNamespace(event_ticker="KXSKI-26DEC01")) is True
+        assert excluded(SimpleNamespace(event_ticker="KXBTC-26DEC01")) is False
+        # Fails closed: a series the listing lacks, or no event ticker
+        assert excluded(SimpleNamespace(event_ticker="KXNEW-26DEC01")) is True
+        assert excluded(SimpleNamespace(event_ticker="")) is True
+
+    def test_no_listing_excludes_every_market(self):
+        excluded = main._market_exclusion(self._settings(exclude_categories=("Crypto",)), None)
+        assert excluded(SimpleNamespace(event_ticker="KXBTC-26DEC01")) is True
+
+    def test_the_market_filter_keeps_order_and_logs(self, caplog):
+        excluded = main._market_exclusion(self._settings(exclude_categories=("Crypto",)),
+                                          self._LISTING)
+        markets = [SimpleNamespace(ticker=t, event_ticker=e) for t, e in
+                   (("S1", "KXSKI-1"), ("B1", "KXBTC-1"), ("S2", "KXSKI-2"))]
+        with caplog.at_level(logging.INFO):
+            kept = main._filter_markets_by_category(markets, excluded)
+        assert [m.ticker for m in kept] == ["S1", "S2"]
+        assert any(m.startswith("Category/tag filter: 2 of 3 markets left for the finder")
+                   for m in caplog.messages)
+
+    def test_an_excluded_later_market_forms_no_pair(self):
+        # The pair filter files a pair by its earlier market only; leaving out
+        # an excluded later market means that pair is never formed at all
+        early = scanner_mod._market_from_dict({
+            "ticker": "BTC-MAR01", "event_ticker": "KXBTC-26MAR01",
+            "title": "Will BTC exceed $80k by March 1, 2026?", "status": "active",
+            "close_time": "2026-03-01T00:00:00Z", "yes_ask_dollars": "0.20",
+            "no_ask_dollars": "0.80"}, "Bitcoin record")
+        late = scanner_mod._market_from_dict({
+            "ticker": "BTC-MAR11", "event_ticker": "KXSKI-26MAR11",
+            "title": "Will BTC exceed $80k by March 11, 2026?", "status": "active",
+            "close_time": "2026-03-11T00:00:00Z", "yes_ask_dollars": "0.70",
+            "no_ask_dollars": "0.30"}, "Bitcoin record")
+        settings = self._settings(exclude_tags=("Ski Resorts",))
+        found = scanner_mod.find_time_series_pairs(MagicMock(), held_tickers=set(),
+                                                   markets=[early, late], settings=settings)
+        assert [(p.market_a.ticker, p.market_b.ticker) for p in found] == [
+            ("BTC-MAR01", "BTC-MAR11")]
+        kept = main._filter_markets_by_category(
+            [early, late], main._market_exclusion(settings, self._LISTING))
+        assert scanner_mod.find_time_series_pairs(MagicMock(), held_tickers=set(),
+                                                  markets=kept, settings=settings) == []

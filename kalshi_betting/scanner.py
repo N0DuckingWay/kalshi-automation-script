@@ -2739,7 +2739,8 @@ def actively_priced(yes_ask: Any) -> bool:
 
 
 def never_paired(market: Any, *, min_days_to_close: int | None = None,
-                 now: datetime | None = None) -> bool:
+                 now: datetime | None = None,
+                 excluded: Callable[[Any], bool] | None = None) -> bool:
     """
     Say whether a live run could never buy a market this run, however the run goes.
 
@@ -2755,9 +2756,12 @@ def never_paired(market: Any, *, min_days_to_close: int | None = None,
     a market out early changes no pair. `now` is taken before the fetch, so
     it is no later than the moment the closing filter uses: a market left
     out here would be left out there too. A market whose close time is
-    missing, or has no time zone, is never named here: two WARNING lines
-    count such markets (the finder's and the closing filter's) and must keep
-    seeing them.
+    missing, or has no time zone, is never named for its price or close:
+    two WARNING lines count such markets (the finder's and the closing
+    filter's) and must keep seeing them. With `excluded` given (the run's
+    category/tag test, main._market_exclusion), a market it excludes is
+    named whatever its close: main._filter_markets_by_category takes it out
+    of the finder's list before either WARNING counts.
 
     Args:
         market (Any): An ApiMarket (or anything with close_time and
@@ -2767,6 +2771,9 @@ def never_paired(market: Any, *, min_days_to_close: int | None = None,
             (the default) tests the price only.
         now (datetime | None): Keyword-only. The moment the days count from
             (tz-aware); needed when min_days_to_close is set.
+        excluded (Callable[[Any], bool] | None): Keyword-only. The run's test
+            of a market in an excluded category or tag; None (the default)
+            excludes nothing.
 
     Returns:
         bool: True when no pair can use the market this run.
@@ -2775,6 +2782,8 @@ def never_paired(market: Any, *, min_days_to_close: int | None = None,
         ValueError: When min_days_to_close is set and now is missing or has
             no time zone.
     """
+    if excluded is not None and excluded(market):
+        return True
     close = getattr(market, "close_time", None)
     if not (isinstance(close, datetime) and close.tzinfo is not None):
         return False
@@ -4777,6 +4786,7 @@ def fetch_open_events_with_markets(
     always_keep: frozenset | set = frozenset(),
     min_days_to_close: int | None = None,
     now: datetime | None = None,
+    excluded: Callable[[Any], bool] | None = None,
     ingest_out: dict | None = None,
 ) -> list:
     """
@@ -4820,7 +4830,8 @@ def fetch_open_events_with_markets(
     Each market read is also asked never_paired: whether the run could
     never buy it (a YES ask that is not a price from 1 to 99 cents, or, with
     `min_days_to_close` set, a close sooner than that many days after `now`,
-    on a market whose close time was read). Those markets, less any in
+    on a market whose close time was read; or, with `excluded` given, a
+    market in an excluded category or tag). Those markets, less any in
     `always_keep` (the markets the run holds and, with rebalancing on, the
     ones it has traded, which selling and rebalancing read), are counted on
     one INFO line, and left out of the list only when `drop_never_paired` is
@@ -4842,6 +4853,9 @@ def fetch_open_events_with_markets(
         now (datetime | None): Keyword-only. The moment those days count
             from, taken before the fetch (tz-aware); needed with
             min_days_to_close.
+        excluded (Callable[[Any], bool] | None): Keyword-only. The run's test
+            of a market in an excluded category or tag (main._market_exclusion);
+            None (the default) excludes nothing.
         ingest_out (dict | None): Keyword-only. When given, filled with what
             was read, before anything was left out: "read" (int, the markets
             read on trading shards), "read_shards" (set of their
@@ -4880,7 +4894,7 @@ def fetch_open_events_with_markets(
         nonlocal unpairable
         read_by_shard[market.exchange_index] += 1
         if market.ticker not in always_keep and never_paired(
-                market, min_days_to_close=min_days_to_close, now=now):
+                market, min_days_to_close=min_days_to_close, now=now, excluded=excluded):
             unpairable += 1
             if drop_never_paired:
                 return

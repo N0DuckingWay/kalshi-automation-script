@@ -7149,3 +7149,23 @@ class TestMarketsNoPairCouldUseHaveOneDefinition:
         readers = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
                    and _calls_to(f, "get_fill_times")}
         assert readers == {"_markets_always_kept"}
+
+    def test_one_category_test_for_the_fetch_and_the_finders_list(self):
+        tree = ast.parse(inspect.getsource(main))
+        funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                 and n.name in ("_run_prod", "_run_dev")}
+        for name, func in funcs.items():
+            [listing] = [c for c in _calls_to(func, "load_series_categories")]
+            [built] = _calls_to(func, "_market_exclusion")
+            [fetch] = _calls_to(func, "fetch_open_events_with_markets")
+            [market_filter] = _calls_to(func, "_filter_markets_by_category")
+            [horizon] = _calls_to(func, "filter_markets_within_horizon")
+            [finder] = _calls_to(func, "find_time_series_pairs")
+            assert listing.lineno < built.lineno < fetch.lineno, name
+            assert fetch.lineno < market_filter.lineno < horizon.lineno < finder.lineno, name
+            assert {k.arg: ast.unparse(k.value) for k in fetch.keywords}["excluded"] == "excluded"
+            assert [ast.unparse(a) for a in market_filter.args] == ["markets", "excluded"], name
+        # The test files a market as a pair is filed, through the one filter
+        assert _function_calls(main, "_market_exclusion", "trade_filter")
+        assert _function_calls(main, "_market_exclusion", "series_labels")
+        assert _function_calls(scanner, "never_paired", "excluded")
