@@ -12820,48 +12820,14 @@ class TestSandboxBalanceInertInProd:
 
 
 class TestMarketsAlwaysKept:
-    """main._markets_always_kept names the markets the fetch keeps whatever
-    their price, and fails closed (None: keep every market) when a held
-    market may be missing or the fills cannot be read."""
+    """main._markets_always_kept names the markets the fetch never counts as
+    unusable (every held market), and fails closed (None: keep every market)
+    when the positions list was cut short."""
 
-    @staticmethod
-    def _settings(rebalance):
-        return config.LiveSettings(tier_floors=True, spread_band=(0.0, 1.0),
-                                   interval_discount=0.75, size_cap=0.20,
-                                   rebalance=rebalance)
+    def test_listing_cut_short_keeps_everything(self):
+        assert main._markets_always_kept({"H1": object()}, False) is None
 
-    def test_listing_cut_short_keeps_everything(self, monkeypatch):
-        reads = MagicMock()
-        monkeypatch.setattr(main, "get_fill_times", reads)
-        assert main._markets_always_kept(MagicMock(), self._settings(True),
-                                         {"H1": object()}, False) is None
-        reads.assert_not_called()
-
-    def test_without_rebalancing_only_held_markets_and_no_fills_read(self, monkeypatch):
-        reads = MagicMock()
-        monkeypatch.setattr(main, "get_fill_times", reads)
-        kept = main._markets_always_kept(MagicMock(), self._settings(False),
-                                         {"H1": object(), "H2": object()}, True)
-        assert kept == frozenset({"H1", "H2"})
-        reads.assert_not_called()
-
-    def test_rebalancing_with_nothing_held_reads_no_fills(self, monkeypatch):
-        reads = MagicMock()
-        monkeypatch.setattr(main, "get_fill_times", reads)
-        assert main._markets_always_kept(MagicMock(), self._settings(True), {}, True) == frozenset()
-        reads.assert_not_called()
-
-    def test_rebalancing_keeps_every_traded_market_too(self, monkeypatch):
-        fills = scanner_mod.FillTimes(
-            latest={"T1": datetime(2026, 11, 1, tzinfo=UTC), "H1": datetime(2026, 11, 2, tzinfo=UTC)},
-            oldest=datetime(2026, 11, 1, tzinfo=UTC))
-        monkeypatch.setattr(main, "get_fill_times", lambda client: fills)
-        kept = main._markets_always_kept(MagicMock(), self._settings(True), {"H1": object()}, True)
-        assert kept == frozenset({"H1", "T1"})
-
-    def test_unreadable_fills_keep_everything(self, monkeypatch, caplog):
-        monkeypatch.setattr(main, "get_fill_times", lambda client: None)
-        with caplog.at_level(logging.INFO):
-            assert main._markets_always_kept(MagicMock(), self._settings(True),
-                                             {"H1": object()}, True) is None
-        assert any("Keeping every market this run" in m for m in caplog.messages)
+    def test_held_markets_are_kept(self):
+        assert main._markets_always_kept({"H1": object(), "H2": object()}, True) == frozenset(
+            {"H1", "H2"})
+        assert main._markets_always_kept({}, True) == frozenset()

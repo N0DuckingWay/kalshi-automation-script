@@ -234,7 +234,6 @@ from .scanner import (
     filter_markets_closing_far_enough,
     filter_markets_within_horizon,
     find_time_series_pairs,
-    get_fill_times,
     get_held_positions,
     get_resting_orders,
     held_pairs,
@@ -1322,47 +1321,33 @@ def _log_shard_coverage(shard_statuses, market_shards: set, balance_shards: set)
         logging.info("Full shard coverage: shards %s scanned", scannable)
 
 
-def _markets_always_kept(client, settings: LiveSettings, held_positions: dict,
-                         listing_complete: bool) -> frozenset | None:
+def _markets_always_kept(held_positions: dict, listing_complete: bool) -> frozenset | None:
     """
-    Name the markets the market fetch must keep whatever their price, or None to keep all.
+    Name the markets the market fetch never counts as unusable, or None to keep all.
 
-    The fetch can leave out markets no pair could use
-    (scanner.never_paired), but selling, trimming, the held-ladder lookup
-    and adding to held pairs read other markets from the run's list: every
-    held market, and, for a lone leg's wait after its last trade
-    (seller._last_fill), any market on its ladder the account has traded.
-    So the set is the held tickers, plus, when rebalancing is on and
-    anything is held (the only time a trim or an add-on can be planned),
-    every ticker in the account's fills list. Fails closed: None, meaning
-    keep every market, when the positions listing was cut short (a held
-    market may be missing from it) or the fills could not be read.
+    The fetch counts the markets no pair could use (scanner.never_paired),
+    but selling, trimming, the held-ladder lookup and adding to held pairs
+    read every held market from the run's list, so held markets are never
+    counted. Fails closed: None, meaning keep every market, when the
+    positions listing was cut short, since a held market may be missing
+    from it. A lone leg's wait after its last trade (seller._last_fill)
+    also reads fills on unheld markets of its ladder; those markets are not
+    named here, because the run reads the account's fills only inside the
+    planners, so the count may include a few of them.
 
     Args:
-        client: KalshiClient for production, from auth.build_client("prod").
-        settings (LiveSettings): The run's settings (rebalance is read).
         held_positions (dict): ticker -> HeldPosition, from scanner.get_held_positions.
         listing_complete (bool): Whether the positions listing was read to its end.
 
     Returns:
-        frozenset | None: The tickers to keep, or None to keep every market
+        frozenset | None: The held tickers, or None to keep every market
             (with one INFO line saying why).
     """
     if not listing_complete:
         logging.info("Keeping every market this run: the list of the account's positions "
                      "was cut short, so a held market may be missing from it")
         return None
-    keep = set(held_positions)
-    if settings.rebalance and held_positions:
-        # Cross-module: one read-only walk of the account's fills; the planners
-        # read them again later, so they also see this run's sale fills
-        fills = get_fill_times(client)
-        if fills is None:
-            logging.info("Keeping every market this run: the account's fills could not "
-                         "be read, so the markets it has traded are not known")
-            return None
-        keep |= set(fills.latest)
-    return frozenset(keep)
+    return frozenset(held_positions)
 
 
 def _blind_run_reason(markets: list, shard_statuses, inactive_shards: set) -> str | None:
@@ -2003,9 +1988,9 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     shard_statuses    = fetch_shard_statuses(client)
     inactive_shards   = inactive_shard_indexes(shard_statuses)
 
-    # The markets the fetch keeps whatever their price: every held market and,
-    # with rebalancing on, every market the account has traded; None keeps all
-    always_kept       = _markets_always_kept(client, settings, held_positions,
+    # The markets the fetch never counts as unusable: every held market; None
+    # (the positions list was cut short) keeps all
+    always_kept       = _markets_always_kept(held_positions,
                                              held_listing.get("complete") is True)
     # What the fetch read, before anything was left out
     ingest: dict = {}

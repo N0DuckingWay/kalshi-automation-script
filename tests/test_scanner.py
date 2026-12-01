@@ -11005,7 +11005,7 @@ class TestCombosNotReadByDefault:
             markets = fetch_open_events_with_markets(client)
         assert [m.ticker for m in markets] == ["STD-1"]
         client.get_multivariate_events_without_preload_content.assert_not_called()
-        assert "Fetched 1 open markets (MVE included: False)" in caplog.messages
+        assert "Fetched 1 open markets, kept 1 (MVE included: False)" in caplog.messages
 
     def test_the_empty_combo_shard_is_named_as_unread(self):
         statuses = {0: self._status("Default"), 1: self._status("Combos"),

@@ -4796,8 +4796,8 @@ def fetch_open_events_with_markets(
     Each market read is also asked never_paired: whether the time-series
     finder would refuse it however the run goes (a YES ask that is not a
     price from 1 to 99 cents, on a market whose close time was read). Those
-    markets, less any in `always_keep` (the markets the run holds, and the
-    ones it has traded, which selling and rebalancing read), are counted on
+    markets, less any in `always_keep` (the markets the run holds, which
+    selling and rebalancing read), are counted on
     one INFO line, and left out of the list only when `drop_never_paired` is
     True, so a run does not keep in memory markets no pair can use. The
     default keeps every market.
