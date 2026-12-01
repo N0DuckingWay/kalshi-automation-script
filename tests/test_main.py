@@ -118,7 +118,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from kalshi_betting import config, dashboard, historical, main, reporter, run_lock
+from kalshi_betting import config, dashboard, historical, main, memory_use, reporter, run_lock
 from kalshi_betting import scanner as scanner_mod
 from kalshi_betting import seller as seller_mod
 from kalshi_betting import strategy as strategy_mod
@@ -11455,6 +11455,199 @@ _MAKE_SPEC_TRADE = {
     "cost_with_fees": 2.3, "profit_if_won": 0.5, "adds_to_held": None,
     "category": "Climate and Weather", "tag": "Rain",
 }
+
+
+def _peak_lines(records) -> list:
+    """
+    Return the run's memory lines as (label, detail suffix, level) tuples, in order.
+
+    Args:
+        records (list[logging.LogRecord]): The run's log records.
+
+    Returns:
+        list[tuple[str, str, int]]: One tuple per "Peak RSS" line.
+    """
+    return [(r.args[0], r.args[2], r.levelno) for r in records
+            if r.getMessage().startswith("Peak RSS")]
+
+
+def _broken_getrusage(_who):
+    """
+    Fail the way a broken memory read would.
+
+    Args:
+        _who (int): Which process to read (ignored).
+
+    Raises:
+        OSError: Always.
+    """
+    raise OSError("getrusage failed")
+
+
+@pytest.mark.usefixtures("saved_live_defaults")
+class TestPeakMemoryLines:
+    """
+    Every live run logs its peak memory (memory_use.log_peak_rss): after the
+    market fetch, beside the number of markets kept; after pair finding; and
+    once at the end of main(), whatever the outcome. The lines never change an
+    exit code, even when the memory read fails, and the end line is a WARNING
+    at or above main.LIVE_PEAK_RSS_WARN_MIB, which then reaches the run result.
+    """
+
+    def test_a_dev_run_logs_the_fetch_and_pair_finding_lines(self, caplog):
+        ingest = _stub_ingest()
+        with (
+            patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
+            patch("kalshi_betting.main.fetch_open_events_with_markets", return_value=ingest),
+            patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
+            patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
+            patch("kalshi_betting.main.enrich_with_orderbook_prices", return_value=[]),
+            patch("kalshi_betting.main.write_dev_simulation", return_value="dev_sim.xlsx"),
+            caplog.at_level(logging.INFO),
+        ):
+            code = main._run_dev(MagicMock(),
+                                 SimpleNamespace(sandbox_balance=1000.0, max_horizon_days=None))
+        assert code == EXIT_OK
+        assert _peak_lines(caplog.records) == [
+            ("after the market fetch", f" ({len(ingest)} markets kept)", logging.INFO),
+            ("after pair finding", " (0 pairs found)", logging.INFO),
+        ]
+
+    def test_a_prod_dry_run_logs_all_three_lines_in_order(self, monkeypatch, tmp_path, caplog):
+        seen, _, records = TestResultFile._run(
+            TestResultFile(), monkeypatch, tmp_path, caplog, dry_run=True, status="simulated",
+            result_file=False)
+        assert seen["code"] == EXIT_OK
+        assert _peak_lines(records) == [
+            ("after the market fetch", f" ({len(_stub_ingest())} markets kept)", logging.INFO),
+            ("after pair finding", " (1 pairs found)", logging.INFO),
+            ("at the end of the run", " (exit 0)", logging.INFO),
+        ]
+        # Both of the run's own lines come before anything is sent
+        messages = [r.getMessage() for r in records]
+        pairs_at = next(i for i, m in enumerate(messages)
+                        if m.startswith("Peak RSS after pair finding"))
+        assert pairs_at < messages.index("[DRY RUN] No orders were actually submitted.")
+
+    def test_a_prod_run_that_searched_no_time_series_says_so(
+        self, monkeypatch, tmp_path, caplog,
+    ):
+        seen, _, records = TestResultFile._run(
+            TestResultFile(), monkeypatch, tmp_path, caplog, dry_run=True, status="simulated",
+            result_file=False,
+            resolve_held_ladders=lambda client, markets, held, *, labels_out=None: None)
+        assert seen["code"] == EXIT_TIME_SERIES_SKIPPED
+        assert ("after pair finding", " (time-series not searched)", logging.INFO) \
+            in _peak_lines(records)
+
+    def test_a_blind_prod_run_logs_the_fetch_line_only(self, caplog):
+        with (
+            patch("kalshi_betting.main.read_account_balance",
+                  return_value=_account(MIN_BALANCE_CENTS * 10)),
+            patch("kalshi_betting.main.get_held_positions", side_effect=_held_positions()),
+            patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
+            patch("kalshi_betting.main.fetch_open_events_with_markets", return_value=[]),
+            caplog.at_level(logging.INFO),
+        ):
+            code = main._run_prod(MagicMock(), _args())
+        assert code == EXIT_NO_TRADEABLE_SHARDS
+        assert _peak_lines(caplog.records) == [
+            ("after the market fetch", " (0 markets kept)", logging.INFO)]
+
+    def test_a_low_balance_run_logs_only_the_end_line(self, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            seen = _main_with(
+                monkeypatch, ["--mode", "prod"], _run_prod=main._run_prod,
+                read_account_balance=lambda client: _account(MIN_BALANCE_CENTS - 1))
+        assert seen["code"] == EXIT_SKIPPED_LOW_BALANCE
+        assert _peak_lines(caplog.records) == [
+            ("at the end of the run", f" (exit {EXIT_SKIPPED_LOW_BALANCE})", logging.INFO)]
+
+    @pytest.mark.parametrize("mode", ["dev", "prod", "prod-dry-run"])
+    @pytest.mark.parametrize("code", [EXIT_OK, EXIT_SKIPPED_LOW_BALANCE,
+                                      EXIT_TRADES_NEED_ATTENTION, EXIT_NO_TRADEABLE_SHARDS,
+                                      EXIT_TIME_SERIES_SKIPPED])
+    def test_every_exit_code_passes_through_with_one_end_line(
+        self, monkeypatch, caplog, mode, code,
+    ):
+        argv = {"dev": ["--mode", "dev"], "prod": ["--mode", "prod"],
+                "prod-dry-run": ["--mode", "prod", "--dry-run"]}[mode]
+        with caplog.at_level(logging.INFO):
+            seen = _main_with(monkeypatch, argv, _run_dev=lambda *a, **k: code,
+                              _run_prod=lambda *a, **k: code)
+        assert seen["code"] == code
+        assert _peak_lines(caplog.records) == [
+            ("at the end of the run", f" (exit {code})", logging.INFO)]
+
+    @pytest.mark.parametrize("code", [EXIT_OK, EXIT_SKIPPED_LOW_BALANCE,
+                                      EXIT_TRADES_NEED_ATTENTION, EXIT_NO_TRADEABLE_SHARDS,
+                                      EXIT_TIME_SERIES_SKIPPED])
+    def test_a_failed_memory_read_changes_no_exit_code(self, monkeypatch, caplog, code):
+        monkeypatch.setattr(memory_use, "resource",
+                            SimpleNamespace(RUSAGE_SELF=0, getrusage=_broken_getrusage))
+        with caplog.at_level(logging.INFO):
+            seen = _main_with(monkeypatch, ["--mode", "prod"],
+                              _run_prod=lambda *a, **k: code)
+        assert seen["code"] == code
+        assert not _peak_lines(caplog.records)
+
+    def test_a_lock_refusal_logs_the_end_line(self, monkeypatch, caplog):
+        holder = run_lock.acquire()
+        try:
+            with caplog.at_level(logging.INFO):
+                seen = _main_with(monkeypatch, ["--mode", "prod"])
+        finally:
+            os.close(holder)
+        assert seen["code"] == EXIT_RUN_IN_PROGRESS
+        assert _peak_lines(caplog.records) == [
+            ("at the end of the run", f" (exit {EXIT_RUN_IN_PROGRESS})", logging.INFO)]
+
+    def test_a_run_that_raises_logs_the_end_line_and_still_raises(self, monkeypatch, caplog):
+        def failing_run(client, args, settings, reference, report=None):
+            """
+            Fail the way an unhandled error in the run mode would.
+
+            Args:
+                client: The client main() built.
+                args (argparse.Namespace): The parsed flags.
+                settings (LiveSettings): The run's settings.
+                reference (LiveSettings): The saved defaults they were built from.
+                report (reporter.RunReport | None): The run report (unused).
+
+            Raises:
+                RuntimeError: Always.
+            """
+            raise RuntimeError("run failed")
+
+        with caplog.at_level(logging.INFO), pytest.raises(RuntimeError, match="run failed"):
+            _main_with(monkeypatch, ["--mode", "prod"], _run_prod=failing_run)
+        assert _peak_lines(caplog.records) == [
+            ("at the end of the run", " (stopped by an error)", logging.INFO)]
+
+    def test_a_peak_at_the_warning_level_is_a_warning_in_the_run_result(
+        self, monkeypatch, tmp_path, caplog,
+    ):
+        seen, result, records = TestResultFile._run(
+            TestResultFile(), monkeypatch, tmp_path, caplog, dry_run=True, status="simulated",
+            LIVE_PEAK_RSS_WARN_MIB=0)
+        assert seen["code"] == EXIT_OK
+        lines = _peak_lines(records)
+        # Only the end line is checked against the level
+        assert [level for _, _, level in lines] == [logging.INFO, logging.INFO, logging.WARNING]
+        (end,) = [r.getMessage() for r in records
+                  if r.getMessage().startswith("Peak RSS at the end of the run")]
+        assert end.endswith("(exit 0), at or above the 0 MiB warning level: "
+                            "a machine with little memory may stop a run")
+        # The run result keeps each WARNING line with its level in front
+        assert f"WARNING: {end}" in result["warnings"]
+
+    def test_with_the_level_off_the_run_result_has_no_memory_warning(
+        self, monkeypatch, tmp_path, caplog,
+    ):
+        _, result, _ = TestResultFile._run(
+            TestResultFile(), monkeypatch, tmp_path, caplog, dry_run=True, status="simulated",
+            LIVE_PEAK_RSS_WARN_MIB=None)
+        assert not [w for w in result["warnings"] if "Peak RSS" in w]
 
 
 @pytest.mark.usefixtures("saved_live_defaults")

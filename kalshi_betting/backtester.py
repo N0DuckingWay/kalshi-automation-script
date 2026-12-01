@@ -116,6 +116,8 @@ Dependencies:
     _calibration_bucket, the one definition of the k-hat arithmetic, as
     dashboard.py's k-hat breakdown does by category, tag and spread band)
     plus run_backtest() and run_backtest_sweep() (called by backtest.py).
+    Imports log_peak_rss from memory_use.py, the one definition of the
+    "Peak RSS" memory lines, which live runs log too.
 
 Notes:
     The backtester works in two passes. A pair can pass the entry checks on
@@ -412,9 +414,7 @@ import logging
 import math
 import numbers
 import re
-import resource
 import statistics
-import sys
 from array import array
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -515,6 +515,7 @@ from .historical import (
     series_ticker,
     usable_candle_ask,
 )
+from .memory_use import log_peak_rss
 from .scanner import (
     DEADLINE_CUMULATIVE,
     DEADLINE_SNAPSHOT,
@@ -9735,37 +9736,6 @@ def _fetch_candles_parallel(
 
 # ─── Main backtest loop ───────────────────────────────────────────────────────
 
-def _log_rss(label: str) -> None:
-    """
-    Log this process's peak resident set size so far, in MiB.
-
-    Diagnostics only — nothing branches on the value. Two calls bracket the
-    grouping/pairing step of _prepare_candidates (the first half of
-    _prepare_entries), the phase that follows a fetch
-    already hardened to stream to disk and that was nonetheless the suspected
-    home of a multi-GiB peak (TS-07). Without these lines that peak is
-    invisible: it lives entirely between two existing INFO lines and falls
-    back to 100-300 MB immediately after. The two runs actually measured, and
-    which of them the cost belonged to, are recorded in config.py beside
-    BACKTEST_RECORD_BYTES_ESTIMATE — deliberately in one place, so no figure
-    from one run is ever restated somewhere it will go stale.
-
-    getrusage reports ru_maxrss in BYTES on macOS and in KILOBYTES on Linux,
-    so the two are normalized here — otherwise the same line means two things
-    on the two platforms this runs on (dev is macOS, CI is Linux). It is a
-    high-water mark for the whole process, so it never decreases.
-
-    Args:
-        label (str): Phase name for the log line (e.g. "before grouping").
-
-    Returns:
-        None
-    """
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    mib = peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
-    logging.info("Peak RSS %s: %.0f MiB", label, mib)
-
-
 @dataclass
 class _OutcomeLabelTally:
     """
@@ -10929,8 +10899,8 @@ def _prepare_candidates(
     # order: this line is what the fetch — or, on a cache hit, the cache load —
     # and the two passes have ALREADY cost, the groupable subset included, and
     # the warning that follows names that subset's share of it and what
-    # grouping is about to add on top.
-    _log_rss("before grouping")
+    # grouping is about to add on top. Shared with the live run's memory lines
+    log_peak_rss("before grouping")
 
     # Everything from here to the end of pair extraction is held live at once:
     # the groupable subset, the group map over it, and the candidate-pair
@@ -11019,7 +10989,8 @@ def _prepare_candidates(
     # RSS, which is a high-water mark already reached by the time this
     # statement runs.
     del ts_groups, groupable
-    _log_rss("after pair extraction")
+    # Log the memory grouping and pair extraction have cost so far
+    log_peak_rss("after pair extraction")
 
     logging.info("Potential pairs: %d time-series", len(ts_pairs))
 
@@ -11095,7 +11066,8 @@ def _prepare_candidates(
         hist_client, needed_tickers, details, candles_by_ticker, trades_cutoff)
     integrity, anomaly_markets, anomaly_hours = _log_extra_data(
         full_stats, len(needed_tickers), trade_summaries, candle_failures, candle_anomalies)
-    _log_rss("after the side-data loads")
+    # Log the memory the candles and the side data have added
+    log_peak_rss("after the side-data loads")
 
     # Each pair market's scheduled close on its record, or none (switch off,
     # no rule, no usable time): what _maturity_close reads from here on

@@ -113,8 +113,10 @@ Dependencies:
     pricing them from the order book), seller.py (which held positions to
     sell, which held positions to trim, and which to add to), strategy.py
     (sizing and choosing trades), trader.py (sending orders) and run_lock.py
-    (the one-real-money-run-at-a-time lock). Run as
-    `python3 -m kalshi_betting.main`.
+    (the one-real-money-run-at-a-time lock), and memory_use.py (the "Peak
+    RSS" lines: the run's peak memory after the market fetch, beside the
+    number of markets kept, after pair finding and at the end of the run).
+    Run as `python3 -m kalshi_betting.main`.
 
     To add to held pairs it also reads scanner.get_held_positions,
     resolve_held_ladders and held_pairs (the positions, their ladders and the
@@ -179,6 +181,7 @@ from .config import (
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
     LIVE_DEFAULTS_FROM_CONFIG,
+    LIVE_PEAK_RSS_WARN_MIB,
     MIN_BALANCE_CENTS,
     PRICE_MOVE_STEP_CENTS,
     PROJECT_ROOT,
@@ -216,6 +219,7 @@ from .historical import (
     series_labels,
     series_ticker,
 )
+from .memory_use import log_peak_rss
 from .reporter import (
     RunReport,
     RunReportHandler,
@@ -1637,6 +1641,8 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     time-series finder sees no market that stops trading sooner than that
     many days after the moment the run read the markets
     (scanner.filter_markets_closing_far_enough), as in a production run.
+    It logs the process's peak memory (memory_use.log_peak_rss) after the
+    market fetch, beside the number of markets kept, and after pair finding.
 
     Args:
         client: KalshiClient for the sandbox, from auth.build_client("dev").
@@ -1676,6 +1682,9 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     # shards are dropped.
     markets = fetch_open_events_with_markets(client, inactive_shards=inactive_shards)
     logging.info("Sandbox markets fetched: %d", len(markets))
+    # Log memory beside the market count, so growth shows long before a small
+    # machine runs out
+    log_peak_rss("after the market fetch", f"{len(markets)} markets kept")
     # The moment "Skip if closing within" counts from: taken once, as the
     # markets are read, for the market filter below
     looked_at = datetime.now(UTC)
@@ -1715,6 +1724,8 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     candidate_pairs   = find_time_series_pairs(
         client, held_tickers=set(), markets=markets, settings=settings,
     )
+    # Log memory again once pair finding is done, before any order is sent
+    log_peak_rss("after pair finding", f"{len(candidate_pairs)} pairs found")
     # Category/tag filter, on the listing read above; no listing client, so the
     # sandbox key never signs a prod request
     candidate_pairs   = _filter_by_category(candidate_pairs, settings, None,
@@ -1782,7 +1793,9 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     sizes each trade with the Kelly rule (a formula for how much to bet),
     sends the orders (the NO leg first, then the YES leg) and adds the
     results to trade_log.xlsx. With --dry-run everything runs except sending
-    orders.
+    orders. It logs the process's peak memory (memory_use.log_peak_rss) after
+    the market fetch, beside the number of markets kept, and after pair
+    finding, both before any order is sent.
 
     With settings.sell_at set it sells before it buys: seller.plan_sales picks
     the positions, trader.sell_positions sends the orders, the trade log records
@@ -1958,6 +1971,9 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # Fetch all open markets (every shard, tagged — only trading-inactive
     # shards are dropped) and pre-filter held tickers for downstream efficiency
     markets           = fetch_open_events_with_markets(client, inactive_shards=inactive_shards)
+    # Log memory beside the market count, so growth shows long before a small
+    # machine runs out; logged before the blind-run check, so a blind run has it too
+    log_peak_rss("after the market fetch", f"{len(markets)} markets kept")
     # The moment "Skip if closing within" counts from: taken once, as the
     # markets are read, for both the add-on step and the market filter below
     looked_at         = datetime.now(UTC)
@@ -2277,6 +2293,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
             client, blocked_tickers, markets, settings=settings, held_ladders=held_ladders,
             add_on_pairs=add_on_pairs,
         )
+    # Log memory again once pair finding is done, before any order is sent
+    log_peak_rss("after pair finding",
+                 "time-series not searched" if held_ladders is None
+                 else f"{len(candidate_pairs)} pairs found")
     # Category/tag filter, on the listing read above, before enrichment so a
     # dropped pair costs no book request
     candidate_pairs   = _filter_by_category(candidate_pairs, settings, client,
@@ -2729,6 +2749,13 @@ def main() -> None:
     and the run's return code (the EXIT_* constants in config.py), which the
     scheduler reads. An unhandled exception propagates and exits 1.
 
+    Once logging is configured, it logs the run's peak memory once at the end
+    (memory_use.log_peak_rss, "Peak RSS at the end of the run"), however the
+    run ends: with its exit code, or "stopped by an error" when an exception
+    is on its way out. The line is a WARNING when the peak is at or above
+    config.LIVE_PEAK_RSS_WARN_MIB, so it also reaches the --result-file. It
+    never raises and never changes the exit code.
+
     A production run that sends orders (--mode prod without --dry-run) first
     takes the machine-wide live-run lock (run_lock.acquire), before it builds
     the client, and holds it until the run mode returns or raises; the lock is
@@ -2873,6 +2900,12 @@ def main() -> None:
             report.error = api_error_summary(exc)
         raise
     finally:
+        # The run's peak memory, whatever the outcome: logged first, so a
+        # WARNING at LIVE_PEAK_RSS_WARN_MIB also reaches the run result. It
+        # never raises, so it cannot replace an exception on its way out
+        log_peak_rss("at the end of the run",
+                     "stopped by an error" if code is None else f"exit {code}",
+                     warn_mib=LIVE_PEAK_RSS_WARN_MIB)
         if report is not None:
             # Written before the lock is released, with the exit code, or None
             # when an exception is on its way out (report.error names it);
