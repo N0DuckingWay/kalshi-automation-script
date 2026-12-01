@@ -2076,6 +2076,18 @@ EXIT_TIME_SERIES_SKIPPED      = 40
 # be hung).
 EXIT_RUN_IN_PROGRESS          = 50
 
+# ── Live run memory ───────────────────────────────────────────────────────────
+
+# The peak memory, in MiB, at or above which a live run's last memory line
+# ("Peak RSS at the end of the run", memory_use.log_peak_rss) is a WARNING
+# instead of INFO; None never warns. Memory above the bot's ~90 MiB base grows
+# with the number of open markets a run keeps, and a machine that runs out
+# stops the run, possibly between a pair's two legs. 1024 MiB is half of a
+# 2 GB host, leaving room for the operating system and for memory the host
+# counts that the resident set size leaves out. The warning only reports: it
+# never changes what a run trades or its exit code.
+LIVE_PEAK_RSS_WARN_MIB: float | None = 1024
+
 # ── Live run lock ─────────────────────────────────────────────────────────────
 
 # The file a production run that sends orders keeps locked while it runs
@@ -2261,7 +2273,7 @@ DASHBOARD_SELL_MAX_WORKERS = 8
 # other (TS-07):
 #   * 2026-09-12, cache MISS: fetch_all_settled_markets assembled the list from
 #     the streamed day slices, and the recorded peak for that run is 6.05 GiB.
-#     That run predates the _log_rss() lines, so its own log carries no RSS
+#     That run predates the "Peak RSS" lines, so its own log carries no RSS
 #     line to confirm it — the figure was observed outside the log.
 #   * 2026-09-13, cache HIT: fetch_all_settled_markets returned at its
 #     use_cache early return ("Loaded 1089165 settled markets from cache") and

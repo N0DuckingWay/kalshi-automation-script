@@ -44,6 +44,22 @@ python3 -m kalshi_betting.main --mode prod
 # Production discovery only, no orders
 python3 -m kalshi_betting.main --mode prod --dry-run
 
+# Every live run (dev and prod, dry run or not) logs its peak memory, the most RAM the
+# process has held so far, in MiB (memory_use.log_peak_rss): "Peak RSS after the market
+# fetch: <n> MiB (<read> markets read, <kept> kept)" (the fetch reads every open market
+# and keeps only those the run could buy, or must keep for selling and rebalancing), "Peak
+# RSS after pair finding: <n> MiB (<count> pairs found)" (or "(time-series not
+# searched)"), both before any order, and once at
+# the end, however the run ends once logging is set up: "Peak RSS at the end of the run:
+# <n> MiB (exit <code>)" (or "(stopped by an error)"). The end line is a WARNING at or
+# above config.LIVE_PEAK_RSS_WARN_MIB (1024 MiB, half of a 2 GB host; None turns it off),
+# so it also reaches --result-file. The lines go to kalshi_arb.log and the dashboard's
+# Run tab; a scheduled run's lines are not copied into kalshi_scheduler.log, which keeps
+# the run's stderr only when it fails or times out. No line can raise or change the exit
+# code; on a system without a peak-memory reading (Windows) one line says memory is not
+# logged. Compare the end line with the markets read and kept over time to see memory
+# grow with Kalshi's market count
+
 # Either production run can also write what it did to a JSON file when it ends
 # (--mode prod only; exit 2 in dev): the exit code, the line it stopped or finished
 # on, the balances, whether it began sending orders, each pair's outcome, its

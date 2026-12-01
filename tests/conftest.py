@@ -4,7 +4,7 @@ Author: Zachary Hoffman
 Last edited by: Zachary Hoffman
 
 Purpose:
-    Suite-wide pytest fixtures and two helpers. Fourteen autouse guards
+    Suite-wide pytest fixtures and two helpers. Fifteen autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
@@ -12,8 +12,9 @@ Purpose:
     _isolate_live_runs, _isolate_live_dashboard,
     _offline_market_details_for_the_session, _isolate_market_details,
     _stale_quote_check_off_for_the_session,
-    _volume_cap_off_for_the_session and
-    _skip_closing_off_for_the_session, in the order described here): one
+    _volume_cap_off_for_the_session,
+    _skip_closing_off_for_the_session and
+    _peak_memory_warning_off_for_the_session, in the order described here): one
     answers every per-event read the backtest makes (each pair market's
     event fee override as none, its facts as no settlement source and no
     mutually_exclusive flag) and points those reads' caches and Kalshi's
@@ -61,7 +62,12 @@ Purpose:
     suite's figures were pinned before the backtest applied it and many
     fixtures enter a pair days before its earlier market closes; a test of
     the rule turns it on itself (its monkeypatch, or the run's
-    buy_min_days_to_close argument).
+    buy_min_days_to_close argument); and one turns off the live run's
+    peak-memory WARNING (main's binding of config.LIVE_PEAK_RSS_WARN_MIB set
+    to None) for the whole session, since the test process's own memory, a
+    high-water mark that grows as the suite runs, would otherwise turn a live
+    run's last memory line into a WARNING partway through the suite; a test
+    of the warning turns it on itself.
     pre_toggle_defaults pins
     the live toggles for a test whose figures assume fixed values (they pin
     arithmetic, not config.py's policy); its helper, apply_pre_toggle_defaults,
@@ -85,7 +91,7 @@ Dependencies:
     live dashboard's LIVE_PORTFOLIO_LOG_FILE, LIVE_MARKS_CACHE_DIR and
     LIVE_DASHBOARD_LOG_FILE), kalshi_betting.reporter (PROD_LOG_PATH and
     _LOCK_PATH, the trade log the live dashboard reads), and
-    backtester and backtest (the
+    backtester, backtest and main (the
     by-value copies they bind). Imported by pytest, and by test modules for
     apply_pre_toggle_defaults and save_config_live_defaults.
 
@@ -121,6 +127,7 @@ from kalshi_betting import (
     backtester,
     config,
     historical,
+    main,
     market_details,
     reporter,
     trader,
@@ -310,6 +317,27 @@ def _skip_closing_off_for_the_session():
     """
     mp = pytest.MonkeyPatch()
     mp.setattr(backtester, "BUY_MIN_DAYS_TO_CLOSE_DEFAULT", None)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _peak_memory_warning_off_for_the_session():
+    """
+    Turn the live run's peak-memory WARNING off for the whole session.
+
+    A live run's last memory line ("Peak RSS at the end of the run") is a
+    WARNING when the process's peak memory is at or above
+    config.LIVE_PEAK_RSS_WARN_MIB. In the suite that process is pytest
+    itself, whose peak only grows as the tests run, so the line would turn
+    into a WARNING partway through the suite and change the warnings a
+    tested run records. A test of the warning sets main's binding itself.
+
+    Yields:
+        None: The setting holds until the session ends.
+    """
+    mp = pytest.MonkeyPatch()
+    mp.setattr(main, "LIVE_PEAK_RSS_WARN_MIB", None)
     yield
     mp.undo()
 
