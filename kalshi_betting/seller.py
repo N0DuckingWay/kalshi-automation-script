@@ -257,6 +257,35 @@ def _rebalance_min_days() -> int:
     return rebalance_min_days(REBALANCE_MIN_DAYS_SINCE_TRADE)
 
 
+# Handed to plan_trims and plan_add_ons for `fills` when the run has not read
+# the account's fills yet: the planner then reads them itself
+FILLS_NOT_READ = object()
+
+
+def rebalance_reads_fills(settings: LiveSettings) -> bool:
+    """
+    Say whether a Kelly trim or an add-on would read the account's fills this run.
+
+    plan_trims and plan_add_ons read the fills (scanner.get_fill_times) only
+    when there is a wait after a pair's last trade
+    (REBALANCE_MIN_DAYS_SINCE_TRADE above 0) or a minimum price move
+    (LiveSettings.min_price_move). main._markets_always_kept asks the same
+    question before the market fetch, so a run that rebalances reads its
+    fills once, there, keeps the markets it has traded in its market list,
+    and hands that one read to both planners.
+
+    Args:
+        settings (LiveSettings): The run's settings (min_price_move is read).
+
+    Returns:
+        bool: True when either planner would read the fills.
+
+    Raises:
+        ValueError: When REBALANCE_MIN_DAYS_SINCE_TRADE is not a valid number of days.
+    """
+    return _rebalance_min_days() > 0 or settings.min_price_move is not None
+
+
 def _day(moment: datetime) -> date:
     """
     The calendar day a moment falls on, on the bot's own clock (its schedule's time zone).
@@ -1479,7 +1508,8 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
 def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_ticker: dict,
                *, settings: LiveSettings, now: datetime, cash_cents: float,
                positions_value_cents: float | None,
-               skip: frozenset = frozenset()) -> list[SalePlan]:
+               skip: frozenset = frozenset(),
+               fills: Any = FILLS_NOT_READ) -> list[SalePlan]:
     """
     Plan this run's Kelly trims: part sales of held positions grown past their Kelly share.
 
@@ -1528,6 +1558,9 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
             cents; None when it was not read or was refused.
         skip (frozenset): Held tickers picked for a take-profit sale this run; a pair
             or lone leg with one is not looked at.
+        fills (Any): Keyword-only. The account's fills as the run already read
+            them (FillTimes, or None when that read failed), used in place of
+            reading them here; FILLS_NOT_READ (the default) reads them here.
 
     Returns:
         list[SalePlan]: The part sales in ticker order (kind config.SALE_KIND_KELLY_TRIM);
@@ -1598,10 +1631,12 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
 
     # Today on the bot's own clock, as every fill's day is read
     now_date = _day(now)
-    fills = None
-    if min_days > 0 or settings.min_price_move is not None:
-        # Cross-module: one read of the account's fills serves the wait and the price move
-        fills = get_fill_times(client)
+    if not rebalance_reads_fills(settings):
+        fills = None
+    else:
+        if fills is FILLS_NOT_READ:
+            # Cross-module: one read of the account's fills serves the wait and the price move
+            fills = get_fill_times(client)
         if fills is None:
             logging.warning(
                 "Not trimming any held pair this run: the account's fills could not be "
@@ -1820,7 +1855,8 @@ def _add_on_one(pair: HeldPair, reads: _Reads, fills: FillTimes, *,
 
 
 def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
-                 settings: LiveSettings, now: datetime) -> dict:
+                 settings: LiveSettings, now: datetime,
+                 fills: Any = FILLS_NOT_READ) -> dict:
     """
     Keep the held pairs and lone legs this run may add to: rested and, with a minimum, moved.
 
@@ -1856,6 +1892,9 @@ def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
         settings (LiveSettings): rebalance (off: keep nothing, read nothing),
             min_price_move and rebalance_min_days_to_maturity.
         now (datetime): The run's moment, timezone-aware.
+        fills (Any): Keyword-only. The account's fills as the run already read
+            them (FillTimes, or None when that read failed), used in place of
+            reading them here; FILLS_NOT_READ (the default) reads them here.
 
     Returns:
         dict: The entries of add_on_pairs the run may add to, the same HeldPair
@@ -1890,15 +1929,16 @@ def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
         _log_add_on_summary(0, len(add_on_pairs))
         return {}
     min_move = settings.min_price_move
-    if min_days == 0 and min_move is None:
+    if not rebalance_reads_fills(settings):
         # Nothing to wait for, so nothing is read
         _log_add_on_summary(len(pairs), len(add_on_pairs))
         return pairs
 
     # Today on the bot's own clock, as every fill's day is read
     now_date = _day(now)
-    # Cross-module: one read of the account's fills serves the wait and the price move
-    fills = get_fill_times(client)
+    if fills is FILLS_NOT_READ:
+        # Cross-module: one read of the account's fills serves the wait and the price move
+        fills = get_fill_times(client)
     if fills is None:
         logging.warning(
             "Not adding to held pairs this run: the account's fills could not be read, so "

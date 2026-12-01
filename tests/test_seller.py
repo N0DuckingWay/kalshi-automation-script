@@ -4741,7 +4741,7 @@ class TestIsolation:
         # What an add-on waits for has no default: the run's settings and its moment
         signature = inspect.signature(seller.plan_add_ons)
         assert list(signature.parameters) == [
-            "client", "add_on_pairs", "markets_by_ticker", "settings", "now"]
+            "client", "add_on_pairs", "markets_by_ticker", "settings", "now", "fills"]
         for name in ("settings", "now"):
             parameter = signature.parameters[name]
             assert parameter.kind is inspect.Parameter.KEYWORD_ONLY, name
