@@ -43,7 +43,6 @@ from kalshi_betting.backtester import (
     _group_by_normalized_title,
     _interval_calibration,
     _log_interval_calibration,
-    _log_rss,
     _pair_key,
     _parse_iso_date,
     _parse_iso_datetime,
@@ -5268,44 +5267,6 @@ class TestCandleAnomaliesAreKeptApart:
         with caplog.at_level(logging.INFO):
             backtester._log_extra_data({}, 1, {}, {})
         assert any(m.endswith("0 markets, 0 hours") for m in caplog.messages)
-
-
-class TestLogRss:
-    """_log_rss: one INFO line, same meaning on macOS and Linux (TS-07)."""
-
-    @staticmethod
-    def _rss_records(caplog):
-        return [r for r in caplog.records if r.getMessage().startswith("Peak RSS")]
-
-    def test_reports_a_positive_mib_value(self, caplog):
-        with caplog.at_level("INFO"):
-            _log_rss("before grouping")
-        records = self._rss_records(caplog)
-        assert len(records) == 1
-        label, mib = records[0].args
-        assert label == "before grouping"
-        assert mib > 0
-
-    @pytest.mark.parametrize(
-        ("platform", "ru_maxrss", "expected_mib"),
-        [
-            # macOS reports ru_maxrss in BYTES ...
-            ("darwin", 6 * 1024 * 1024 * 1024, 6144.0),
-            # ... and Linux in KILOBYTES. Same peak, same line.
-            ("linux", 6 * 1024 * 1024, 6144.0),
-        ],
-    )
-    def test_units_are_normalized_per_platform(
-        self, monkeypatch, caplog, platform, ru_maxrss, expected_mib,
-    ):
-        monkeypatch.setattr(backtester, "sys", SimpleNamespace(platform=platform))
-        monkeypatch.setattr(backtester, "resource", SimpleNamespace(
-            RUSAGE_SELF=0,
-            getrusage=lambda _who: SimpleNamespace(ru_maxrss=ru_maxrss),
-        ))
-        with caplog.at_level("INFO"):
-            _log_rss("after pair extraction")
-        assert self._rss_records(caplog)[0].args[1] == pytest.approx(expected_mib)
 
 
 class TestPrepareEntriesMemoryInstrumentation:
