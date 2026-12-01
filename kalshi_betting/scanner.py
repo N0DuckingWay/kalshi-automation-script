@@ -2713,6 +2713,59 @@ def display_title(market: Any) -> str:
     return f"{event_title}: {base}" if event_title else base
 
 
+def actively_priced(yes_ask: Any) -> bool:
+    """
+    Say whether a market's YES ask is a price the time-series finder can pair.
+
+    The one price test of which markets the finder looks at: the YES ask must
+    read as a number from 1 cent to 99 cents (_MIN_ACTIVE_PRICE to
+    _MAX_ACTIVE_PRICE, in dollars). A market at 0 or 100 cents has in effect
+    already settled, and one with no ask has nobody selling. It applies to
+    both legs alike, since the finder tests every market before it groups
+    them into pairs. _filter_active_markets and never_paired both call it.
+
+    Args:
+        yes_ask (Any): The YES ask as the API sent it, usually a dollar
+            string such as "0.35"; None or anything that does not read as a
+            number fails.
+
+    Returns:
+        bool: True when the ask reads as a number from 0.01 to 0.99, inclusive.
+    """
+    try:
+        return _MIN_ACTIVE_PRICE <= float(yes_ask) <= _MAX_ACTIVE_PRICE
+    except (ValueError, TypeError):
+        return False
+
+
+def never_paired(market: Any) -> bool:
+    """
+    Say whether the time-series finder would refuse a market however the run goes.
+
+    The market fetch asks this of every market it reads, to count (and, when
+    asked to, leave out) the markets no pair can use, so a run need not keep
+    them in memory. It is True only when the market's close time was read
+    with a time zone and its YES ask fails actively_priced: then the
+    finder's first filter (_filter_active_markets) refuses it, whichever leg
+    it would be, and every filter before that drops markets one at a time
+    without reordering the rest, so leaving it out early changes no pair.
+    A market whose close time is missing, or has no time zone, is never
+    counted here: two WARNING lines count such markets (the finder's and
+    filter_markets_closing_far_enough's) and must keep seeing them.
+
+    Args:
+        market (Any): An ApiMarket (or anything with close_time and
+            yes_ask_dollars).
+
+    Returns:
+        bool: True when no pair can use the market this run.
+    """
+    close = getattr(market, "close_time", None)
+    if not (isinstance(close, datetime) and close.tzinfo is not None):
+        return False
+    return not actively_priced(getattr(market, "yes_ask_dollars", None))
+
+
 def _filter_active_markets(
     markets: list,
     excluded_tickers: set | None = None,
@@ -2766,13 +2819,9 @@ def _filter_active_markets(
         if getattr(m, "close_time", None) is None:
             missing_close_time += 1
             continue
-        try:
-            ya = float(m.yes_ask_dollars)
-            # Skip markets at 0¢ (already settled NO) or 100¢ (already settled YES)
-            if _MIN_ACTIVE_PRICE <= ya <= _MAX_ACTIVE_PRICE:
-                active.append(m)
-        except (ValueError, TypeError):
-            pass
+        # The one price test, which the market fetch's never_paired also asks
+        if actively_priced(m.yes_ask_dollars):
+            active.append(m)
     if missing_close_time and warn_missing_close:
         # Same silent-at-zero idiom as the trading-inactive shard skip count.
         logging.warning(
@@ -4701,7 +4750,10 @@ def check_shard_coverage(
 
 
 def fetch_open_events_with_markets(
-    client: Any, inactive_shards: set | None = None
+    client: Any, inactive_shards: set | None = None, *,
+    drop_never_paired: bool = False,
+    always_keep: frozenset | set = frozenset(),
+    ingest_out: dict | None = None,
 ) -> list:
     """
     Fetch all open Kalshi markets via the events endpoint (with nested markets).
@@ -4741,22 +4793,60 @@ def fetch_open_events_with_markets(
     stale candidate, so those markets are dropped here. Each order is later
     sent to its own market's shard (the exchange_index in the order body).
 
+    Each market read is also asked never_paired: whether the time-series
+    finder would refuse it however the run goes (a YES ask that is not a
+    price from 1 to 99 cents, on a market whose close time was read). Those
+    markets, less any in `always_keep` (the markets the run holds, and the
+    ones it has traded, which selling and rebalancing read), are counted on
+    one INFO line, and left out of the list only when `drop_never_paired` is
+    True, so a run does not keep in memory markets no pair can use. The
+    default keeps every market.
+
     Args:
         client (Any): An authenticated KalshiClient produced by auth.build_client().
         inactive_shards (set | None): Exchange shard indexes to drop at ingest
             because the exchange reports trading_active=false for them.
             None/empty (the default, and what a single-shard exchange yields)
             keeps every market.
+        drop_never_paired (bool): Keyword-only. True leaves out the markets
+            counted as no pair could use; False (the default) only counts them.
+        always_keep (frozenset | set): Keyword-only. Tickers never counted or
+            left out, whatever their price. Empty by default.
+        ingest_out (dict | None): Keyword-only. When given, filled with what
+            was read, before anything was left out: "read" (int, the markets
+            read on trading shards), "read_shards" (set of their
+            exchange_index values) and "never_paired" (int, the markets
+            counted as no pair could use).
 
     Returns:
-        list: Flat list of ApiMarket objects for all open markets, each with
-            `_event_title` set to its parent event's full title (may be empty
-            string if the event had no title) and `exchange_index` set to its
-            shard. May contain thousands of items.
+        list: Flat list of ApiMarket objects for all open markets kept, each
+            with `_event_title` set to its parent event's full title (may be
+            empty string if the event had no title) and `exchange_index` set
+            to its shard. May contain thousands of items.
     """
     markets: list = []
     # Normalize once so both loops below do a plain set membership test
     inactive = inactive_shards or set()
+    # Every market read on a trading shard, by shard, before anything is left
+    # out: the shard coverage clue logged below, and ingest_out's counts
+    read_by_shard: Counter = Counter()
+    # Markets no pair could use (never_paired), less those always kept
+    unpairable = 0
+
+    def _take(market: ApiMarket) -> None:
+        """
+        Count one market read and keep it, unless it is to be left out.
+
+        Args:
+            market (ApiMarket): A market read on a trading shard.
+        """
+        nonlocal unpairable
+        read_by_shard[market.exchange_index] += 1
+        if market.ticker not in always_keep and never_paired(market):
+            unpairable += 1
+            if drop_never_paired:
+                return
+        markets.append(market)
     # Counts markets dropped for living on a trading-inactive shard — shared
     # across both the standard and MVE loops below so the summary warning
     # reflects the whole fetch.
@@ -4802,9 +4892,10 @@ def fetch_open_events_with_markets(
                     continue
                 # Parse into ApiMarket with the parent event title attached so
                 # pair_key()/display_title() can find it
-                markets.append(_market_from_dict(m, ev_title, event_fee_override=ev_fee_override))
+                _take(_market_from_dict(m, ev_title, event_fee_override=ev_fee_override))
         if pages % SCANNER_PROGRESS_LOG_EVERY_PAGES == 0:
-            logging.info("Open-events fetch: %d pages, %d markets so far", pages, len(markets))
+            logging.info("Open-events fetch: %d pages, %d markets read so far (%d kept)",
+                         pages, sum(read_by_shard.values()), len(markets))
         new_cursor = data.get("cursor")
         # Stuck-cursor guard, widened from "same as the last cursor" to "any
         # cursor already used": the cursor is a keyset position, so a repeat of
@@ -4883,7 +4974,7 @@ def fetch_open_events_with_markets(
                         if _shard_index(m) in inactive:
                             skipped_shard += 1
                             continue
-                        markets.append(_market_from_dict(
+                        _take(_market_from_dict(
                             m, ev_title, event_fee_override=ev_fee_override))
                         mve_market_count += 1
                         page_active_count += 1
@@ -4944,11 +5035,18 @@ def fetch_open_events_with_markets(
     # Per-shard ingest counts are the only signal of which shards we actually
     # saw markets on — load-bearing for diagnosing a coverage gap after a
     # market category migrates to a new shard. Always logged, even single-shard.
-    logging.info(
-        "Ingested markets by shard: %s",
-        dict(sorted(Counter(m.exchange_index for m in markets).items())),
-    )
-    logging.info("Fetched %d open markets (MVE included: %s)", len(markets), INCLUDE_MVE_MARKETS)
+    # Counted over every market read, so a shard whose markets were all left
+    # out still shows as read
+    logging.info("Ingested markets by shard: %s", dict(sorted(read_by_shard.items())))
+    read = sum(read_by_shard.values())
+    logging.info("Markets no pair could use: %d of %d read (%s)", unpairable, read,
+                 "left out" if drop_never_paired else "kept this run")
+    logging.info("Fetched %d open markets, kept %d (MVE included: %s)",
+                 read, len(markets), INCLUDE_MVE_MARKETS)
+    if ingest_out is not None:
+        ingest_out["read"] = read
+        ingest_out["read_shards"] = set(read_by_shard)
+        ingest_out["never_paired"] = unpairable
     return markets
 
 

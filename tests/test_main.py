@@ -10380,7 +10380,7 @@ class TestRunProdTimeSeriesSkippedCode:
             settings = dataclasses.replace(settings, sell_at=0.80)
         monkeypatch.setattr(main, "fetch_shard_statuses", lambda client: None)
         monkeypatch.setattr(main, "fetch_open_events_with_markets",
-                            lambda client, inactive_shards: _stub_ingest())
+                            lambda client, inactive_shards, **_kwargs: _stub_ingest())
         monkeypatch.setattr(main, "filter_markets_within_horizon", lambda m, d: m)
 
         def time_series(*args, **kwargs):
@@ -10526,7 +10526,7 @@ class TestSizesOnPortfolioValue:
         monkeypatch.setattr(main, "get_held_positions", held)
         monkeypatch.setattr(main, "fetch_shard_statuses", lambda client: None)
         monkeypatch.setattr(main, "fetch_open_events_with_markets",
-                            lambda client, inactive_shards: _stub_ingest())
+                            lambda client, inactive_shards, **_kwargs: _stub_ingest())
         monkeypatch.setattr(main, "resolve_held_ladders",
                             lambda client, markets, held, *, labels_out=None: frozenset())
         monkeypatch.setattr(main, "filter_markets_within_horizon", lambda m, d: m)
@@ -10803,7 +10803,7 @@ class TestSizesOnPortfolioValue:
 
         monkeypatch.setattr(main, "fetch_shard_statuses", lambda client: None)
         monkeypatch.setattr(main, "fetch_open_events_with_markets",
-                            lambda client, inactive_shards: _stub_ingest())
+                            lambda client, inactive_shards, **_kwargs: _stub_ingest())
         monkeypatch.setattr(main, "filter_markets_within_horizon", lambda m, d: m)
         monkeypatch.setattr(main, "find_time_series_pairs", lambda *a, **k: [spec.pair])
         monkeypatch.setattr(main, "enrich_with_orderbook_prices", enrich)
@@ -11509,7 +11509,7 @@ class TestResultFile:
             "read_account_balance": lambda client: next(balances),
             "get_held_positions": _held_positions(),
             "fetch_shard_statuses": lambda client: None,
-            "fetch_open_events_with_markets": lambda client, inactive_shards: _stub_ingest(),
+            "fetch_open_events_with_markets": lambda client, inactive_shards, **_kwargs: _stub_ingest(),
             "resolve_held_ladders":
                 lambda client, markets, held, *, labels_out=None: frozenset(),
             "filter_markets_within_horizon": lambda markets, days: markets,
@@ -11619,7 +11619,7 @@ class TestResultFile:
     def test_blind_run(self, monkeypatch, tmp_path, caplog):
         seen, result, records = self._run(
             monkeypatch, tmp_path, caplog,
-            fetch_open_events_with_markets=lambda client, inactive_shards: [])
+            fetch_open_events_with_markets=lambda client, inactive_shards, **_kwargs: [])
         assert seen["code"] == result["exit_code"] == EXIT_NO_TRADEABLE_SHARDS
         assert result["message"] == main._blind_run_reason([], None, set())
         self._logged_once(records, result["message"], logging.WARNING)
@@ -12817,3 +12817,51 @@ class TestSandboxBalanceInertInProd:
         text = self._run(
             ["main", "--mode", "dev", "--sandbox-balance", "50"], caplog)
         assert "--sandbox-balance is inert" not in text
+
+
+class TestMarketsAlwaysKept:
+    """main._markets_always_kept names the markets the fetch keeps whatever
+    their price, and fails closed (None: keep every market) when a held
+    market may be missing or the fills cannot be read."""
+
+    @staticmethod
+    def _settings(rebalance):
+        return config.LiveSettings(tier_floors=True, spread_band=(0.0, 1.0),
+                                   interval_discount=0.75, size_cap=0.20,
+                                   rebalance=rebalance)
+
+    def test_listing_cut_short_keeps_everything(self, monkeypatch):
+        reads = MagicMock()
+        monkeypatch.setattr(main, "get_fill_times", reads)
+        assert main._markets_always_kept(MagicMock(), self._settings(True),
+                                         {"H1": object()}, False) is None
+        reads.assert_not_called()
+
+    def test_without_rebalancing_only_held_markets_and_no_fills_read(self, monkeypatch):
+        reads = MagicMock()
+        monkeypatch.setattr(main, "get_fill_times", reads)
+        kept = main._markets_always_kept(MagicMock(), self._settings(False),
+                                         {"H1": object(), "H2": object()}, True)
+        assert kept == frozenset({"H1", "H2"})
+        reads.assert_not_called()
+
+    def test_rebalancing_with_nothing_held_reads_no_fills(self, monkeypatch):
+        reads = MagicMock()
+        monkeypatch.setattr(main, "get_fill_times", reads)
+        assert main._markets_always_kept(MagicMock(), self._settings(True), {}, True) == frozenset()
+        reads.assert_not_called()
+
+    def test_rebalancing_keeps_every_traded_market_too(self, monkeypatch):
+        fills = scanner_mod.FillTimes(
+            latest={"T1": datetime(2026, 11, 1, tzinfo=UTC), "H1": datetime(2026, 11, 2, tzinfo=UTC)},
+            oldest=datetime(2026, 11, 1, tzinfo=UTC))
+        monkeypatch.setattr(main, "get_fill_times", lambda client: fills)
+        kept = main._markets_always_kept(MagicMock(), self._settings(True), {"H1": object()}, True)
+        assert kept == frozenset({"H1", "T1"})
+
+    def test_unreadable_fills_keep_everything(self, monkeypatch, caplog):
+        monkeypatch.setattr(main, "get_fill_times", lambda client: None)
+        with caplog.at_level(logging.INFO):
+            assert main._markets_always_kept(MagicMock(), self._settings(True),
+                                             {"H1": object()}, True) is None
+        assert any("Keeping every market this run" in m for m in caplog.messages)

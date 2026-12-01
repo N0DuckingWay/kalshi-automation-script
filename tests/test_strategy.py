@@ -7074,3 +7074,36 @@ class TestComputeTradeChargesEachLegItsMultiplier:
         assert self._fields(listed) == self._fields(full)
         assert leg_prices(listed.pair) == leg_prices(full.pair)
         assert "fee multipliers" not in caplog.text
+
+
+class TestMarketsNoPairCouldUseHaveOneDefinition:
+    """The fetch counts (and may leave out) only markets the time-series
+    finder's own first filter refuses: both ask scanner.actively_priced, the
+    one price test, and production builds the set of markets always kept
+    before it reads the markets."""
+
+    def test_one_price_test(self):
+        assert _function_calls(scanner, "_filter_active_markets", "actively_priced")
+        assert _function_calls(scanner, "never_paired", "actively_priced")
+        assert _function_calls(scanner, "fetch_open_events_with_markets", "never_paired")
+        # Only actively_priced reads the price bounds
+        tree = ast.parse(inspect.getsource(scanner))
+        readers = {node.name for node in ast.walk(tree)
+                   if isinstance(node, ast.FunctionDef)
+                   and any(isinstance(sub, ast.Name)
+                           and sub.id in ("_MIN_ACTIVE_PRICE", "_MAX_ACTIVE_PRICE")
+                           for sub in ast.walk(node))}
+        assert readers == {"actively_priced"}
+
+    def test_prod_keeps_held_and_traded_markets_from_the_fetch(self):
+        tree = ast.parse(inspect.getsource(main))
+        [func] = [n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_run_prod"]
+        [held] = _calls_to(func, "get_held_positions")
+        [kept] = _calls_to(func, "_markets_always_kept")
+        [fetch] = _calls_to(func, "fetch_open_events_with_markets")
+        assert held.lineno < kept.lineno < fetch.lineno
+        keywords = {k.arg: ast.unparse(k.value) for k in fetch.keywords}
+        assert keywords["always_keep"] == (
+            "always_kept if always_kept is not None else frozenset(held_tickers)")
+        assert "ingest_out" in keywords

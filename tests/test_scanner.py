@@ -12024,3 +12024,151 @@ class TestEventFeeOverrides:
         assert {t: m._event_fee_override for t, m in by_ticker.items()} == {
             "STD-OVR": 1.0, "STD-NONE": None,
             "STD-ODD": scanner.EVENT_FEE_OVERRIDE_UNKNOWN, "MVE-OVR": 0.0}
+
+
+class TestActivelyPricedAndNeverPaired:
+    """scanner.actively_priced is the one price test of which markets the
+    time-series finder looks at, and never_paired is the one test of which
+    markets the market fetch counts (and may leave out) as no pair could use."""
+
+    @pytest.mark.parametrize("ask, expected", [
+        ("0.01", True), ("0.99", True), ("0.5", True), (0.01, True),
+        ("0.00", False), ("1.00", False), ("0.995", False), ("0.0099", False),
+        ("abc", False), (None, False), ("", False),
+    ])
+    def test_actively_priced_bounds(self, ask, expected):
+        assert scanner.actively_priced(ask) is expected
+
+    def test_filter_active_markets_asks_the_same_test(self):
+        # Every market with a close time is kept exactly when actively_priced says so
+        asks = ["0.01", "0.99", "0.00", "1.00", "0.995", "abc", None, "0.4"]
+        markets = [_mock_market(ticker=f"M{i}", event_ticker="E") for i, _ in enumerate(asks)]
+        for market, ask in zip(markets, asks, strict=True):
+            market.yes_ask_dollars = ask
+        kept = {m.ticker for m in _filter_active_markets(markets)}
+        assert kept == {m.ticker for m, a in zip(markets, asks, strict=True) if scanner.actively_priced(a)}
+
+    def test_never_paired(self):
+        aware = datetime(2026, 6, 1, tzinfo=UTC)
+        unpriced = _mock_market(ticker="U", event_ticker="E", yes_ask=1.0, close_time=aware)
+        priced = _mock_market(ticker="P", event_ticker="E", yes_ask=0.4, close_time=aware)
+        assert scanner.never_paired(unpriced) is True
+        assert scanner.never_paired(priced) is False
+        # A close time missing or without a time zone is never counted: the
+        # finder's and the closing filter's WARNINGs must still count it
+        unpriced.close_time = None
+        assert scanner.never_paired(unpriced) is False
+        unpriced.close_time = datetime(2026, 6, 1)
+        assert scanner.never_paired(unpriced) is False
+
+
+class TestFetchCountsMarketsNoPairCouldUse:
+    """fetch_open_events_with_markets counts the markets never_paired names
+    (less those always kept), leaves them out only when asked to, and reports
+    what it read before anything was left out."""
+
+    @staticmethod
+    def _client():
+        shard0 = {"title": "Rain", "markets": [
+            _raw_market("PRICED", "Rain by June?", exchange_index=0),
+            _raw_market("UNPRICED", "Snow by June?", yes_ask_dollars="1.00", exchange_index=0),
+            _raw_market("HELD-UNPRICED", "Hail by June?", yes_ask_dollars="0.00",
+                        exchange_index=0),
+            _raw_market("NO-CLOSE", "Fog by June?", yes_ask_dollars=None, close_time=None,
+                        exchange_index=0),
+            _raw_market("HALTED", "Wind by June?", exchange_index=3),
+        ]}
+        # Every market of shard 1 is unpriced
+        shard1 = {"title": "Sun", "markets": [
+            _raw_market("SHARD1-ONLY", "Sun by June?", yes_ask_dollars="0.995",
+                        exchange_index=1),
+        ]}
+        client = MagicMock()
+        client.get_events_without_preload_content = MagicMock(
+            side_effect=[_raw_page([shard0], cursor="c1"), _raw_page([shard1])])
+        return client
+
+    def test_default_keeps_every_market(self):
+        markets = fetch_open_events_with_markets(self._client(), inactive_shards={3})
+        assert [m.ticker for m in markets] == [
+            "PRICED", "UNPRICED", "HELD-UNPRICED", "NO-CLOSE", "SHARD1-ONLY"]
+
+    def test_counts_without_leaving_out(self, caplog):
+        ingest: dict = {}
+        with caplog.at_level(logging.INFO):
+            markets = fetch_open_events_with_markets(
+                self._client(), inactive_shards={3}, always_keep={"HELD-UNPRICED"},
+                ingest_out=ingest)
+        assert len(markets) == 5
+        assert ingest == {"read": 5, "read_shards": {0, 1}, "never_paired": 2}
+        assert "Markets no pair could use: 2 of 5 read (kept this run)" in caplog.messages
+
+    def test_drop_leaves_out_only_unpairable_markets_not_kept(self, caplog):
+        ingest: dict = {}
+        with caplog.at_level(logging.INFO):
+            markets = fetch_open_events_with_markets(
+                self._client(), inactive_shards={3}, drop_never_paired=True,
+                always_keep=frozenset({"HELD-UNPRICED"}), ingest_out=ingest)
+        assert [m.ticker for m in markets] == ["PRICED", "HELD-UNPRICED", "NO-CLOSE"]
+        # What was read, shard 1 included, though none of its markets was kept
+        assert ingest == {"read": 5, "read_shards": {0, 1}, "never_paired": 2}
+        assert "Ingested markets by shard: {0: 4, 1: 1}" in caplog.messages
+        assert "Markets no pair could use: 2 of 5 read (left out)" in caplog.messages
+        assert "Fetched 5 open markets, kept 3 (MVE included: False)" in caplog.messages
+
+
+class TestLeavingOutUnpairableMarketsChangesNoPair:
+    """Leaving out at the fetch the markets never_paired names gives the
+    time-series finder the same pairs, in the same order, with the same log
+    lines, as the full list: cross-event families, a same-event ladder, ties
+    on close time, held ladders and markets with no close time."""
+
+    @staticmethod
+    def _markets():
+        btc = [
+            _btc_market("BTC-MAR01", "KXBTCMAX-26MAR01", 1, yes_ask="0.20", no_ask="0.80"),
+            _btc_market("BTC-MAR03", "KXBTCMAX-26MAR03", 3, yes_ask="1.00", no_ask="0.01"),
+            _btc_market("BTC-MAR06", "KXBTCMAX-26MAR06", 6, yes_ask="0.35", no_ask="0.65"),
+            _btc_market("BTC-MAR06B", "KXBTCMAX-26MAR06B", 6, yes_ask="0.00", no_ask="0.99"),
+            _btc_market("BTC-MAR08", "KXBTCMAX-26MAR08", 8, yes_ask="", no_ask="0.50"),
+            _btc_market("BTC-MAR11", "KXBTCMAX-26MAR11", 11, yes_ask="0.70", no_ask="0.30"),
+            _btc_market("BTC-MAR11B", "KXBTCMAX-26MAR11B", 11, yes_ask="0.995", no_ask="0.01"),
+            _btc_market("ETH-MAR02", "KXETHMAX-26MAR02", 2, strike="$5k",
+                        yes_ask="0.10", no_ask="0.90"),
+            _btc_market("ETH-MAR09", "KXETHMAX-26MAR09", 9, strike="$5k",
+                        yes_ask="0.45", no_ask="0.55"),
+        ]
+        no_close = _btc_market("BTC-NOCLOSE", "KXBTCMAX-26MARX", 4, yes_ask="0.90",
+                               no_ask="0.10")
+        no_close.close_time = None
+        ladder = [
+            _ladder_rung("RUNG-A", "by March 10, 2026", yes_ask=0.30, no_ask=0.70,
+                         close=datetime(2026, 3, 31, tzinfo=UTC)),
+            _ladder_rung("RUNG-B", "by March 20, 2026", yes_ask=1.0, no_ask=0.01,
+                         close=datetime(2026, 3, 31, tzinfo=UTC)),
+            _ladder_rung("RUNG-C", "by March 25, 2026", yes_ask=0.55, no_ask=0.45,
+                         close=datetime(2026, 3, 31, tzinfo=UTC)),
+        ]
+        return btc + [no_close] + ladder
+
+    @staticmethod
+    def _run(markets, held_ladders, caplog):
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=markets,
+                                           settings=_live(), held_ladders=held_ladders)
+        shape = [(p.market_a.ticker, p.market_b.ticker, p.pA, p.pB, p.nB, p.tradeable,
+                  p.stated_gap_days) for p in pairs]
+        return shape, list(caplog.messages)
+
+    @pytest.mark.parametrize("held", ["none", "eth"])
+    def test_same_pairs_and_log_lines(self, monkeypatch, caplog, held):
+        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", True)
+        markets = self._markets()
+        held_ladders = (frozenset() if held == "none"
+                        else scanner.market_ladder_keys(markets[7]))
+        kept = [m for m in markets if not scanner.never_paired(m)]
+        assert len(kept) < len(markets)
+        full = self._run(markets, held_ladders, caplog)
+        assert full[0], "the fixture must form at least one pair"
+        assert self._run(kept, held_ladders, caplog) == full
