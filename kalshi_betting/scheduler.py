@@ -5,7 +5,7 @@ Last edited by: Zachary Hoffman
 
 Purpose:
     A long-running daemon that runs the production bot every day at
-    config.SCHEDULER_RUN_TIMES' times (every hour, 01:00 to 23:00 Pacific except 02:00) on the host's clock.
+    config.SCHEDULER_RUN_TIMES' times (every hour, 01:00 to 23:00 Pacific) on the host's clock.
     It polls `schedule` every 60 seconds, logs to its own
     kalshi_scheduler.log, and records each run's slot in scheduler_state.json
     so a restart can catch up on a slot missed while it was down.
@@ -543,13 +543,16 @@ def _slot_already_run(slot: datetime) -> bool:
     """
     Say whether scheduler_state.json already records a run for `slot` (or a later one).
 
-    `schedule` fires every overdue job in one poll tick. When the host sleeps
-    (or the daemon is paused) through two run times, both daily jobs are
-    overdue on waking and fire one after the other, and both would take the
-    same slot (_most_recent_slot reads the wall clock). run_job() calls this
+    `schedule` fires every overdue job in one poll tick, and two jobs that
+    fire together would take the same slot (_most_recent_slot reads the wall
+    clock). That happens when the host sleeps (or the daemon is paused)
+    through two run times, and on the spring clock-change day, when the clock
+    jumps past a run time (02:00 Pacific) and that run's job comes due
+    together with the next one (_skipped_run_due_at). run_job() calls this
     for an ordinary fire (retries == 0) so the second one does not trade
-    again: one scheduled run per slot. A blind-run retry never asks, since it
-    re-runs a slot on purpose. An unreadable state file reads as "not run".
+    again: one scheduled run per slot. The skip's log line names which of the
+    two causes it was. A blind-run retry never asks, since it re-runs a slot
+    on purpose. An unreadable state file reads as "not run".
 
     Args:
         slot (datetime): The slot the run would claim (naive, host clock).
@@ -564,13 +567,60 @@ def _slot_already_run(slot: datetime) -> bool:
     recorded = datetime.fromisoformat(state["last_slot"])
     if recorded < slot:
         return False
-    logging.info(
-        "Scheduler: the %s slot already has a recorded run (last slot %s), so this "
-        "fire is skipped — one scheduled run per slot (two run times passed while "
-        "the host slept or the daemon was paused).",
-        slot.isoformat(), recorded.isoformat(),
-    )
+    skipped_time = _skipped_run_due_at(slot)
+    if skipped_time is not None:
+        logging.info(
+            "Scheduler: the %s slot already has a recorded run (last slot %s), so this "
+            "fire is skipped — one scheduled run per slot (the clock change skipped "
+            "the %s run time today, so that run's job came due together with this "
+            "one and ran first, for this slot).",
+            slot.isoformat(), recorded.isoformat(), skipped_time,
+        )
+    else:
+        logging.info(
+            "Scheduler: the %s slot already has a recorded run (last slot %s), so this "
+            "fire is skipped — one scheduled run per slot (two run times passed while "
+            "the host slept or the daemon was paused).",
+            slot.isoformat(), recorded.isoformat(),
+        )
     return True
+
+
+def _skipped_run_due_at(slot: datetime) -> str | None:
+    """
+    Name the run time a clock change skipped on `slot`'s date whose job comes due at `slot`.
+
+    On the spring clock-change day the host's clock never reads a run time
+    inside the skipped hour, so that run's job is overdue at the next run
+    time and fires in the same poll tick as the next run's job. This finds
+    that skipped run time: on `slot`'s date, earlier than `slot`, skipped by
+    the change (ScheduledRun.clock_change), with no run time between it and
+    `slot` that the clock did read. _slot_already_run() uses it only to word
+    its log line, so it never raises.
+
+    Args:
+        slot (datetime): The slot being claimed (naive, host clock).
+
+    Returns:
+        str | None: The skipped run time as "HH:MM", or None when no skipped
+            run time comes due at `slot` (or the zone cannot be read).
+    """
+    try:
+        found = None
+        for run in SCHEDULER_RUN_TIMES.on(slot.date()):
+            if (run.hour, run.minute) >= (slot.hour, slot.minute):
+                break
+            # A run time the clock read resets the search: its own job fired
+            # on time, so only skipped times after it come due at `slot`
+            if run.clock_change(slot.date()) == "skipped":
+                found = found or run.at_time()
+            else:
+                found = None
+        return found
+    except Exception:
+        # Broad on purpose: this only words a log line, and must never stop
+        # run_job() from deciding the slot
+        return None
 
 
 def run_job(retries: int = 0) -> None:

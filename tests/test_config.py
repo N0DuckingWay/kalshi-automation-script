@@ -4236,21 +4236,29 @@ class TestDailyRuns:
     few wall-clock times in one zone. on(d) hands each run on a date to
     ScheduledRun, so a run's UTC moment and clock changes have one definition."""
 
-    def test_the_shipped_schedule_is_hourly_except_midnight_and_the_clock_change_hour(self):
+    def test_the_shipped_schedule_is_hourly_except_midnight(self):
         # A change to the live run times must fail a test, never pass silently
         assert SCHEDULER_RUN_TIMES == DailyRuns(
-            tuple((hour, 0) for hour in range(1, 24) if hour != 2), "America/Los_Angeles")
-        # 22 runs a day: 00:00 (Kalshi's nightly maintenance) and 02:00 (the clock change) are left out
-        assert len(SCHEDULER_RUN_TIMES.times) == 22
-        assert (0, 0) not in SCHEDULER_RUN_TIMES.times and (2, 0) not in SCHEDULER_RUN_TIMES.times
+            tuple((hour, 0) for hour in range(1, 24)), "America/Los_Angeles")
+        # 23 runs a day: 00:00, around Kalshi's nightly maintenance, is left out
+        assert len(SCHEDULER_RUN_TIMES.times) == 23 and (0, 0) not in SCHEDULER_RUN_TIMES.times
         # The live runs keep the bot's own clock (the zone trade_day counts days in)
         assert SCHEDULER_RUN_TIMES.timezone == SCHEDULED_RUN.timezone
 
-    def test_no_shipped_run_is_skipped_by_a_clock_change(self):
-        # Pacific clocks change at 02:00, which is not a run time. 01:00 is
-        # repeated in autumn, which the daemon handles (it fires once)
-        for d in (date(2026, 3, 8), date(2026, 11, 1), date(2027, 3, 14), date(2027, 11, 7)):
-            assert "skipped" not in [run.clock_change(d) for run in SCHEDULER_RUN_TIMES.on(d)]
+    def test_only_the_0200_run_is_skipped_and_only_in_spring(self):
+        # Pacific clocks change at 02:00: in spring the clock jumps from 01:59 to
+        # 03:00, so the 02:00 run time does not exist that day (the scheduler runs
+        # it with the 03:00 one); in autumn 01:00 happens twice, which is not a skip
+        changes = {d: {run.at_time(): run.clock_change(d) for run in SCHEDULER_RUN_TIMES.on(d)
+                       if run.clock_change(d)}
+                   for d in (date(2026, 3, 8), date(2026, 11, 1),
+                             date(2027, 3, 14), date(2027, 11, 7))}
+        assert changes == {
+            date(2026, 3, 8): {"02:00": "skipped"},
+            date(2026, 11, 1): {"01:00": "repeated"},
+            date(2027, 3, 14): {"02:00": "skipped"},
+            date(2027, 11, 7): {"01:00": "repeated"},
+        }
 
     @pytest.mark.parametrize(
         "times",
@@ -4286,7 +4294,7 @@ class TestDailyRuns:
             runs.zone()
 
     def test_frozen_and_compared_by_value(self):
-        runs = DailyRuns(tuple((hour, 0) for hour in range(1, 24) if hour != 2), "America/Los_Angeles")
+        runs = DailyRuns(tuple((hour, 0) for hour in range(1, 24)), "America/Los_Angeles")
         with pytest.raises(dataclasses.FrozenInstanceError):
             runs.times = ((8, 0),)
         assert runs == SCHEDULER_RUN_TIMES
@@ -4299,7 +4307,7 @@ class TestDailyRuns:
         assert twice.at_times() == ("07:00", "21:00")
         assert twice.times_label() == "07:00 and 21:00"
         assert twice.label() == "every day at 07:00 and 21:00 America/Los_Angeles"
-        assert SCHEDULER_RUN_TIMES.at_times()[:2] == ("01:00", "03:00")
+        assert SCHEDULER_RUN_TIMES.at_times()[:2] == ("01:00", "02:00")
         assert SCHEDULER_RUN_TIMES.at_times()[-1] == "23:00"
         one = DailyRuns(((9, 5),), "UTC")
         assert one.times_label() == "09:05" and one.label() == "every day at 09:05 UTC"
@@ -4309,7 +4317,7 @@ class TestDailyRuns:
     def test_on_gives_each_run_of_the_day_as_a_scheduled_run(self):
         # Tuesday 2026-11-10
         assert SCHEDULER_RUN_TIMES.on(date(2026, 11, 10)) == tuple(
-            ScheduledRun(1, hour, 0, "America/Los_Angeles") for hour in range(1, 24) if hour != 2)
+            ScheduledRun(1, hour, 0, "America/Los_Angeles") for hour in range(1, 24))
 
     def test_a_runs_utc_moment_follows_daylight_time(self):
         # 07:00 Pacific is 14:00 UTC under daylight time and 15:00 under standard

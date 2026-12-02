@@ -1347,6 +1347,58 @@ class TestOneRunPerSlot:
         mock_run.assert_called_once()
 
 
+
+class TestSlotSkipWording:
+    """_slot_already_run() names why two fires took one slot: a host that slept
+    through two run times, or the spring clock change, when the clock jumps from
+    01:59 to 03:00 and the 02:00 job comes due with the 03:00 one."""
+
+    _HOURLY = DailyRuns(tuple((hour, 0) for hour in range(1, 24)), "America/Los_Angeles")
+
+    @pytest.mark.parametrize(
+        ("slot", "expected"),
+        [
+            # Spring change day: 02:00 never happens, so its job is due at 03:00
+            (datetime(2027, 3, 14, 3, 0), "02:00"),
+            # 03:00's own job fired on time, so nothing skipped is due at 04:00
+            (datetime(2027, 3, 14, 4, 0), None),
+            (datetime(2027, 3, 14, 1, 0), None),
+            # The next day and the autumn change (01:00 repeats, nothing skipped)
+            (datetime(2027, 3, 15, 3, 0), None),
+            (datetime(2027, 11, 7, 3, 0), None),
+        ],
+    )
+    def test_the_skipped_run_due_at_a_slot(self, monkeypatch, slot, expected):
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", self._HOURLY)
+        assert scheduler._skipped_run_due_at(slot) == expected
+
+    def test_a_schedule_without_a_skipped_time_finds_none(self):
+        # The twice-daily schedule the mechanics tests use has nothing in 02:00
+        assert scheduler._skipped_run_due_at(datetime(2027, 3, 14, 7, 0)) is None
+
+    def test_an_unreadable_zone_finds_none(self, monkeypatch):
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES",
+                            DailyRuns(((2, 0), (3, 0)), "No/Such_Zone"))
+        assert scheduler._skipped_run_due_at(datetime(2027, 3, 14, 3, 0)) is None
+
+    @pytest.mark.parametrize(
+        ("slot", "cause"),
+        [
+            (datetime(2027, 3, 14, 3, 0), "the clock change skipped the 02:00 run time"),
+            (datetime(2027, 3, 15, 3, 0), "the host slept or the daemon was paused"),
+        ],
+    )
+    def test_the_skip_names_its_cause(self, monkeypatch, tmp_path, caplog, slot, cause):
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", self._HOURLY)
+        _write_state(tmp_path, last_slot=slot.isoformat())
+
+        with caplog.at_level(logging.INFO):
+            assert scheduler._slot_already_run(slot) is True
+
+        [message] = [r.getMessage() for r in caplog.records
+                     if "already has a recorded run" in r.getMessage()]
+        assert cause in message
+
 class TestMoveFromTheWeeklySchedule:
     """The first daemon start after the move from one Monday 09:00 run a week
     to 07:00 and 21:00 every day: scheduler_state.json still records a Monday
@@ -1618,7 +1670,7 @@ class TestOneRunSchedule:
         # The next hourly run is the retry of a run that scanned nothing
         assert config.SCHEDULER_BLIND_MAX_RETRIES == 0
         assert scheduler._cron_lines("/repo", "/py") == [
-            "0 1,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23 * * * "
+            "0 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23 * * * "
             "cd '/repo' && /py -m kalshi_betting.main --mode prod "
             ">> /tmp/kalshi_arb.log 2>&1"]
 

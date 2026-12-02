@@ -151,7 +151,7 @@ python3 -m kalshi_betting.backtest --dashboard-only
 # Rebuild the Data page from the cache
 python3 -m kalshi_betting.eda
 
-# Scheduler daemon (prod every hour 01:00-23:00 Pacific except 02:00, on the host's clock, config.SCHEDULER_RUN_TIMES)
+# Scheduler daemon (prod every hour 01:00-23:00 Pacific, on the host's clock, config.SCHEDULER_RUN_TIMES)
 python3 -m kalshi_betting.scheduler
 
 # The dashboard (Live trading, Backtest, Trading and Data tabs, and Run once a run starts) and the

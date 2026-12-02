@@ -1976,23 +1976,28 @@ class DailyRuns:
                      for hour, minute in self.times)
 
 
-# When the scheduler starts a live run: every hour on the hour, Pacific time
-# (SCHEDULED_RUN's zone, the bot's own clock), on the host's clock
-# (scheduler.py), except two hours. 00:00 is left out because Kalshi's nightly
-# maintenance window sits around 00:30 Pacific, when every shard reports trading
-# inactive and a run scans nothing. 02:00 is left out because it is the hour
-# Pacific clocks change: in spring the zone skips it (the scheduler would log a
-# critical error at startup that no host's clock can fire that run), and in
-# autumn 01:00 repeats, which is harmless because the daemon fires on the first
-# 01:00 only. That is 22 runs a day, and the longest gap between two runs is 2
-# hours. A run slot that scans nothing is not retried
-# (SCHEDULER_BLIND_MAX_RETRIES is 0): the next hourly run is the retry. The
-# backtest does not follow these times: it enters trades once a week, at
-# SCHEDULED_RUN. scheduler.py binds this at import: tests patch
-# scheduler.SCHEDULER_RUN_TIMES, never config.*.
+# When the scheduler starts a live run: every hour on the hour, 01:00 through
+# 23:00 Pacific time (SCHEDULED_RUN's zone, the bot's own clock), on the host's
+# clock (scheduler.py). 00:00 is left out because Kalshi's nightly maintenance
+# window sits around 00:30 Pacific, when every shard reports trading inactive
+# and a run scans nothing. That is 23 runs a day, and the longest gap between
+# two runs is 2 hours (23:00 to 01:00).
+#
+# Pacific clocks change at 02:00. On the spring day the clock jumps from 01:59
+# to 03:00, so the 02:00 job comes due at 03:00 together with the 03:00 job:
+# the first of them runs the bot for the 03:00 slot and the other is skipped,
+# so that day has one run at 03:00 and no 02:00 run. The scheduler's startup
+# clock check logs this as a CRITICAL line on every start, because it looks
+# two years ahead and always finds a spring change; the line is expected and
+# nothing else is wrong. On the autumn day 01:00 happens twice and the daemon
+# runs once, at the first.
+#
+# A run slot that scans nothing is not retried (SCHEDULER_BLIND_MAX_RETRIES is
+# 0): the next hourly run is the retry. The backtest does not follow these
+# times: it enters trades once a week, at SCHEDULED_RUN. scheduler.py binds
+# this at import: tests patch scheduler.SCHEDULER_RUN_TIMES, never config.*.
 SCHEDULER_RUN_TIMES = DailyRuns(
-    times=tuple((hour, 0) for hour in range(1, 24) if hour != 2),
-    timezone=SCHEDULED_RUN.timezone)
+    times=tuple((hour, 0) for hour in range(1, 24)), timezone=SCHEDULED_RUN.timezone)
 
 # Maximum seconds a run the scheduler starts may take before it is killed (4
 # hours), so a hung run (for example a network stall inside the SDK) cannot
