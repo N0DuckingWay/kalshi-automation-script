@@ -20,7 +20,8 @@ Purpose:
     empirical k-hat broken down by Kalshi category, tag and spread band (a bar
     chart and a table with a "Group by" <select> of their own), a
     scenario explorer (a fragility banner, a spread-band x k heatmap with a
-    nine-metric <select> — Sharpe and k-hat − k among them — and a
+    eleven-metric <select> — Sharpe, k-hat − k and the forecast's Brier score
+    and log loss among them — and a
     per-population KPI table over every band x k x per-trade size cap
     scenario — and, when the run carries the band sweep's tier-floors-off
     family, over the same grid with the deadline-gap tier floors off — with
@@ -717,12 +718,15 @@ from .backtester import (
     _carry_steps,
     _close_choice_label,
     _exact_label,
+    _forecast_score_sums,
+    _forecast_scores,
     _live_filter_text,
     _live_rebalance_note,
     _live_rule_ladder_note,
     _live_rule_view,
     _live_sell_note,
     _live_sizing_note,
+    _mean_forecast_scores,
     _paid_prices,
     _tier_floors_bind,
     _value_steps,
@@ -2607,9 +2611,9 @@ _LIVE_K_READ = ("the saved live defaults' k (main.py --interval-discount overrid
 _LIVE_TIER_FLOORS_READ = ("the saved live defaults' tier floors (main.py --tier-floors / "
                           "--no-tier-floors overrides them for one run)")
 
-# The k-hat cards' caption, under the Portfolio Performance cards
-# (_section_performance's extra_kpis): what the two figures are, and that
-# they follow the filter bar.
+# The k-hat and forecast-score cards' caption, under the Portfolio Performance
+# cards (_section_performance's extra_kpis): what the four figures are, and
+# that they follow the filter bar.
 _KHAT_CARDS_CAPTION = (
     "<p style='font-family:sans-serif;font-size:13px;color:#616161;'>"
     "Empirical k&#770; = realised in-between rate ÷ mean market-implied gap at the midpoints "
@@ -2623,6 +2627,14 @@ _KHAT_CARDS_CAPTION = (
     f"The small line under Empirical k&#770; is its {KHAT_CONFIDENCE_LEVEL * 100:g}% "
     "confidence interval, counting each event once (— when there is no k&#770;, fewer than "
     "two events, or none settled in between). "
+    "The Brier score and the log loss score the forecast itself, candidate by candidate, "
+    "over the same entries: each candidate's forecast chance of settling in between "
+    "(k × its mid spread, at the k shown) against whether it did. The Brier score is the "
+    "mean squared miss and the log loss punishes a confident miss far more; lower is "
+    "better for both. k&#770; − k can be zero while the forecast is wrong pair by pair, "
+    "too high on some and too low on others; these two scores show that. They differ "
+    "from the Calibration Analysis section's Brier score and log loss, which score the "
+    "mid spread itself (no k) on the trades made. "
     f"Recommendation only: live sizing reads {_LIVE_K_READ}.</p>")
 
 
@@ -3563,20 +3575,103 @@ def _khat_with_deltas(stat: dict, ks) -> dict:
     return stat
 
 
+def _carried_observations(calibration: IntervalCalibration | None) -> tuple | None:
+    """
+    A band's whole k-hat population, when its calibration carries it.
+
+    Args:
+        calibration (IntervalCalibration | None): The band's measurement.
+
+    Returns:
+        tuple | None: calibration.observations, or None without a
+            calibration or for one that does not carry its population
+            (len(observations) != pooled.n — a hand-built one), which has
+            nothing to score.
+    """
+    if calibration is None or len(calibration.observations) != calibration.pooled.n:
+        return None
+    return calibration.observations
+
+
+def _forecast_score_texts(scores: tuple[float, float] | None) -> list[str]:
+    """
+    Format a group's Brier score and log loss as the cards show them.
+
+    The one formatting of the two scores on the page: the cards Python
+    renders and the figures the page's script writes for every other
+    selection (shipped as these strings, or, for a mix of tags, formatted by
+    the script's fixed(), which rounds as Python's format does) all read
+    four decimals, as _score_text writes the Calibration Analysis section's
+    scores.
+
+    Args:
+        scores (tuple | None): backtester._forecast_scores' (Brier score,
+            log loss), or None when the group has none.
+
+    Returns:
+        list[str]: [Brier score, log loss], four decimals each, or the dash
+            the k-hat cards show for an unknown figure.
+    """
+    if scores is None:
+        return [_score_text(None)] * 2
+    return [_score_text(scores[0]), _score_text(scores[1])]
+
+
+def _khat_with_scores(stat: dict, observations, ks, *, raw: bool = False) -> dict:
+    """
+    Add a group's Brier score and log loss, for every k the page offers, to its figures.
+
+    Both score the forecast k × mid spread (backtester._forecast_scores) over
+    the same candidates its k-hat is measured on, so, like k-hat − k, they
+    change with the k shown.
+
+    Args:
+        stat (dict): A _khat_stat.
+        observations: The group's backtester.CalibrationObservation records,
+            or None when it has none to score (a calibration that does not
+            carry its population): every score is then the dash.
+        ks: The interval discounts, by the filter bar's k index (None for
+            one not recorded).
+        raw (bool): Keyword-only. Also add "score_raw": per k, the
+            [sum of squared errors, sum of log losses]
+            (backtester._forecast_score_sums), or None, which the page's
+            script adds up across the tags of a mix and divides by their
+            entries. Only the category · tag groups need it.
+
+    Returns:
+        dict: The same dict, with "scores": [[Brier score, log loss], ...] —
+            one _forecast_score_texts per k.
+    """
+    if observations is None:
+        stat["scores"] = [_forecast_score_texts(None) for _ in ks]
+        return stat
+    # Score at each k once: the card text and the mix's sums come from it
+    sums = [_forecast_score_sums(observations, k) for k in ks]
+    stat["scores"] = [_forecast_score_texts(_mean_forecast_scores(s, len(observations)))
+                      for s in sums]
+    if raw:
+        stat["score_raw"] = [None if s is None else list(s) for s in sums]
+    return stat
+
+
 def _khat_kpis(stat: dict | None, ki: int, tainted: bool) -> list[tuple[str, str, str, str]]:
     """
-    The Portfolio Performance section's two k-hat cards, formatted.
+    The Portfolio Performance section's k-hat and forecast-score cards, formatted.
 
-    "Empirical k̂" is the group's k-hat (its table cell, three decimals) and
-    "k̂ − k (this selection)" its _khat_delta against the k at index ki —
-    the figures the filter script writes into the same cards
-    (renderKhatCards) for every other band, category or tag and k, from the
-    same group of the base block's k-hat breakdown.
+    "Empirical k̂" is the group's k-hat (its table cell, three decimals),
+    "k̂ − k (this selection)" its _khat_delta against the k at index ki, and
+    "Brier score (k × mid)" and "Log loss (k × mid)" how well the forecast
+    k × mid spread at that k scored candidate by candidate
+    (_khat_with_scores) — the figures the filter script writes into the same
+    cards (renderKhatCards) for every other band, category or tag and k, from
+    the same group of the base block's k-hat breakdown. The two scores have
+    no good or bad side of zero, so they keep the default colour.
 
     Args:
         stat (dict | None): A _khat_stat carrying "delta"
-            (_khat_with_deltas), or None when the selection has no k-hat
-            population (no calibration, or no entry in its category or tag).
+            (_khat_with_deltas) and "scores" (_khat_with_scores), or None
+            when the selection has no k-hat population (no calibration, or
+            no entry in its category or tag).
         ki (int): The index of the k compared with, in stat["delta"].
         tainted (bool): Whether the run's outcome-label census fell below
             its floor (_coverage_tainted): the k-hat card's label is then
@@ -3586,8 +3681,8 @@ def _khat_kpis(stat: dict | None, ki: int, tainted: bool) -> list[tuple[str, str
 
     Returns:
         list[tuple[str, str, str, str]]: (key, label, value, colour) for the
-            cards "khat" and "khat_delta" — "—" in the default colour for a
-            figure that is not known.
+            cards "khat", "khat_delta", "khat_brier" and "khat_log_loss" —
+            "—" in the default colour for a figure that is not known.
     """
     suffix = " (see caveat in Interval Discount)" if tainted else ""
     known = stat is not None and stat["k"] is not None
@@ -3595,9 +3690,13 @@ def _khat_kpis(stat: dict | None, ki: int, tainted: bool) -> list[tuple[str, str
     khat_color = _khat_card_color(tainted) if known else _KPI_DEFAULT_COLOR
     deltas = stat.get("delta") if stat is not None else None
     delta_text, delta_color = deltas[ki] if deltas else _khat_delta(None, None)
+    scores = stat.get("scores") if stat is not None else None
+    brier_text, log_text = scores[ki] if scores else _forecast_score_texts(None)
     return [
         ("khat", "Empirical k̂" + suffix, khat_text, khat_color),
         ("khat_delta", "k̂ − k (this selection)", delta_text, delta_color),
+        ("khat_brier", "Brier score (k × mid)", brier_text, _KPI_DEFAULT_COLOR),
+        ("khat_log_loss", "Log loss (k × mid)", log_text, _KPI_DEFAULT_COLOR),
     ]
 
 
@@ -3623,8 +3722,10 @@ def _khat_band(
         sub_index (dict[tuple[str, str], int]): (category, tag) -> its index.
         ks (tuple): The interval discounts the filter bar offers. When given,
             every group also carries "delta" (_khat_with_deltas: its k-hat
-            − k per k), which the performance section's k-hat cards read;
-            empty (default) adds nothing.
+            − k per k) and "scores" (_khat_with_scores: its Brier score and
+            log loss per k), which the performance section's cards read,
+            and each "s<i>" group "score_raw" (the sums a mix of tags is
+            pooled from); empty (default) adds nothing.
 
     Returns:
         dict | None: None when the band has no calibration; otherwise
@@ -3643,8 +3744,10 @@ def _khat_band(
     # The whole population: the same group the primary view's k-hat card shows
     stats = {_ALL_VIEW: _calibration_khat_stat(calibration)}
     carried = len(observations) == calibration.pooled.n
+    # Each group's own candidates, which its forecast scores are computed
+    # over (the whole population: none to score when it is not carried)
+    groups: dict[str, list] = {}
     if carried:
-        groups: dict[str, list] = {}
         for o in observations:
             category, tag = _series_labels(o.event_ticker, o.category, series_categories)
             groups.setdefault(f"c{cat_index[category]}", []).append(o)
@@ -3662,8 +3765,12 @@ def _khat_band(
                 # a mix's sums are its tags' sums added
                 stats[key]["ci_raw"] = _khat_cluster_sums(members)
     if ks:
-        for stat in stats.values():
+        for key, stat in stats.items():
             _khat_with_deltas(stat, ks)
+            # A tag group also carries its score sums, which the page adds
+            # up for a mix of several tags
+            _khat_with_scores(stat, _carried_observations(calibration) if key == _ALL_VIEW
+                              else groups[key], ks, raw=key.startswith("s"))
     return {"carried": carried, "groups": stats}
 
 
@@ -3919,6 +4026,12 @@ _EXPLORER_KHAT_HOVER = ("band=%{y}<br>k̂=%{z:.3f} (the same at every k)"
                         "<br>entries pooled=%{customdata}<extra></extra>")
 _EXPLORER_KHAT_DELTA_HOVER = ("band=%{y}<br>%{x}<br>k̂ − k=%{z:+.3f}"
                               "<br>entries pooled=%{customdata}<extra></extra>")
+# The forecast scores' hovers: four decimals, as the cards print them
+# (_forecast_score_texts), over the same entries k-hat pools
+_EXPLORER_BRIER_HOVER = ("band=%{y}<br>%{x}<br>Brier score=%{z:.4f}"
+                         "<br>entries pooled=%{customdata}<extra></extra>")
+_EXPLORER_LOG_LOSS_HOVER = ("band=%{y}<br>%{x}<br>log loss=%{z:.4f}"
+                            "<br>entries pooled=%{customdata}<extra></extra>")
 
 # The scenario explorer's heatmap metrics, in the order its "Heatmap metric"
 # <select> offers them: (matrix key, label, colour scale NAME, centre, hover,
@@ -3936,10 +4049,13 @@ _EXPLORER_KHAT_DELTA_HOVER = ("band=%{y}<br>%{x}<br>k̂ − k=%{z:+.3f}"
 # the k-hat − k cards (_khat_delta), and "Empirical k̂" uses "RdBu_r" too,
 # centred on the run's k, so the one fact both views show (k-hat above k) is
 # red in both rather than red in one and blue in the other. The heatmap's
-# negative side is blue where a card is green. The
+# negative side is blue where a card is green. The Brier score and the log
+# loss of the forecast k × mid spread use "Reds" with no centre: lower is
+# better, so the worse cells are the darker red. The
 # first seven depend on the trades, so each size cap ships its own matrix
-# (the "scn-cap-<i>" blocks); the two k-hat metrics are measured before the
-# Kelly gate, per band, and ship once (the "scn-data" block). Sharpe is None
+# (the "scn-cap-<i>" blocks); the two k-hat metrics and the two forecast
+# scores are measured before the Kelly gate, per band, and ship once (the
+# "scn-data" block). Sharpe is None
 # on a cell with no trade, where _point_kpis' 0.0 of a flat curve is not a
 # measurement (the matrix only: the KPI table keeps _point_kpis' figure).
 _EXPLORER_METRICS = (
@@ -3956,6 +4072,10 @@ _EXPLORER_METRICS = (
      _EXPLORER_KHAT_HOVER, "empirical_k_n"),
     ("khat_minus_k", "k̂ − k (pooled per band, minus the column's k)", "RdBu_r", 0,
      _EXPLORER_KHAT_DELTA_HOVER, "empirical_k_n"),
+    ("brier", "Brier score of k × mid spread (pooled per band)", "Reds", None,
+     _EXPLORER_BRIER_HOVER, "empirical_k_n"),
+    ("log_loss", "Log loss of k × mid spread (pooled per band)", "Reds", None,
+     _EXPLORER_LOG_LOSS_HOVER, "empirical_k_n"),
 )
 
 # The metrics whose matrix depends on the trades, hence on the size cap: the
@@ -6097,11 +6217,12 @@ def _section_scenario_explorer(
          what a reader should expect.
       2. A band (row) x k (column) heatmap of the time-series population
          (div id "scn-heatmap"), titled with it and with the size cap, and a
-         scripted "Heatmap metric" <select> (id "scn-metric") over nine
+         scripted "Heatmap metric" <select> (id "scn-metric") over eleven
          metrics (_EXPLORER_METRICS): mean per trade (the default), median
          per trade, total return, Sharpe ratio (365-day base; blank on a cell
-         with no trade), H1 return, H2 return, trade count, empirical k-hat
-         and k-hat − k. Each change is one Plotly.update of the trace's z,
+         with no trade), H1 return, H2 return, trade count, empirical k-hat,
+         k-hat − k, and the Brier score and log loss of the forecast k × mid
+         spread. Each change is one Plotly.update of the trace's z,
          colour scale, centre, hover and hover data AND the title together,
          read from the packed blocks — a native `updatemenus` dropdown bakes
          one matrix per metric into the figure and could not follow the size
@@ -6188,10 +6309,10 @@ def _section_scenario_explorer(
     without one), one block per size cap (id "scn-cap-<i>": every cell's
     per-population figures — the headline one with its curve as change
     points on the explorer's axis (_equity_axis) — the banner, the cap's
-    seven matrices and the nine heatmap titles) and one tier-floors-off
+    seven matrices and the eleven heatmap titles) and one tier-floors-off
     block per size cap the grid has off cells at (id "scn-off-cap-<i>": a
     binding band's row of off cells, null for every other band, and that
-    grid's banner, seven matrices and nine titles). Only the base block and
+    grid's banner, seven matrices and eleven titles). Only the base block and
     the primary cap's are unpacked as the page loads; another cap's when it
     is chosen, and an off block when the tier floors are chosen off at its
     cap. The run's primary band and ladder setting are not
@@ -10382,9 +10503,9 @@ class _ExplorerData:
             bucket rows and pooled row, or null), "metrics" ({key, label,
             colorscale, zmid, hover, custom} per _EXPLORER_METRICS entry, the
             colour scale as plotly.py coerced it) and "matrices" (the
-            cap-independent "empirical_k", "khat_minus_k" and
-            "empirical_k_n", [band][k]), "band_options" (the band select's
-            texts, " (primary)" included) and "curve_titles" ([tier floors
+            cap-independent "empirical_k", "khat_minus_k", "brier",
+            "log_loss" and "empirical_k_n", [band][k]), "band_options" (the
+            band select's texts, " (primary)" included) and "curve_titles" ([tier floors
             on, off]); then the tier-floors-off keys, each null without an
             off view: "tier_binds" (per band), "off_caps" (per cap: has an
             off block), "tier_labels" (["on", "off"], the Tier floors
@@ -10400,7 +10521,7 @@ class _ExplorerData:
             (one per metric).
         banner (str): The primary cap's banner (_explorer_banner).
         matrices (dict): The primary cap's seven cap-dependent matrices.
-        titles (tuple[str, ...]): The primary cap's nine heatmap titles.
+        titles (tuple[str, ...]): The primary cap's eleven heatmap titles.
         primary_curve (list): The primary scenario's headline curve, one value
             per axis date (_curve_on_axis); [] when it has none.
         pooled (tuple): Each band's pooled IntervalCalibrationBucket (or
@@ -10750,22 +10871,35 @@ class _ExplorerVisitor:
         headline_label = _POPULATION_LABELS[_HEADLINE_POPULATION]
         pooled = tuple(None if self.calibrations.get(band) is None
                        else self.calibrations[band].pooled for band in bands)
+        cals = tuple(self.calibrations.get(band) for band in bands)
 
-        def khat_matrices(rows: tuple) -> dict:
+        def khat_matrices(rows: tuple, cals: tuple) -> dict:
             """
-            The cap-independent k-hat matrices of one grid's pooled rows.
+            The cap-independent k-hat and forecast-score matrices of one grid.
 
             Args:
                 rows (tuple): Each band's pooled IntervalCalibrationBucket, or None.
+                cals (tuple): Each band's IntervalCalibration, or None — the
+                    same calibrations rows are the pooled rows of, whose
+                    candidates the forecast scores are computed over.
 
             Returns:
                 dict: "empirical_k", "khat_minus_k" (rounded as the cards round
-                    it, _khat_delta_value) and "empirical_k_n", [band][k].
+                    it, _khat_delta_value), "brier" and "log_loss" (the
+                    forecast k × mid spread's scores at the column's k over
+                    the band's whole population, backtester._forecast_scores;
+                    None for a band without a carried population) and
+                    "empirical_k_n", [band][k].
             """
             khat = [None if p is None else p.empirical_k for p in rows]
+            # Each band's scores at every k: (Brier score, log loss) or None
+            scores = [[None if obs is None else _forecast_scores(obs, k) for k in ks]
+                      for obs in (_carried_observations(cal) for cal in cals)]
             return _json_safe({
                 "empirical_k": [[value] * len(ks) for value in khat],
                 "khat_minus_k": [[_khat_delta_value(value, k) for k in ks] for value in khat],
+                "brier": [[None if s is None else s[0] for s in row] for row in scores],
+                "log_loss": [[None if s is None else s[1] for s in row] for row in scores],
                 "empirical_k_n": [[None if p is None else p.n] * len(ks) for p in rows],
             })
 
@@ -10807,6 +10941,10 @@ class _ExplorerVisitor:
         if not tier_select:
             binds = off_caps = None
         pooled_off: tuple = ()
+        # Each band's calibration with the tiers off (its own tier-on one
+        # where the tiers do not bind), whose candidates the off view's
+        # forecast scores are computed over
+        cals_off: tuple = ()
         if binds is not None:
             off_cal = {band: source.off_calibrations.get(band)
                        for band, own in zip(bands, binds, strict=True) if own}
@@ -10814,6 +10952,8 @@ class _ExplorerVisitor:
                 (None if off_cal[band] is None else off_cal[band].pooled) if own
                 else pooled[bi]
                 for bi, (band, own) in enumerate(zip(bands, binds, strict=True)))
+            cals_off = tuple(off_cal[band] if own else self.calibrations.get(band)
+                             for band, own in zip(bands, binds, strict=True))
         # The curve's title under each setting — the off one names the setting,
         # as the off heatmap's titles do — for the script to retitle it with
         curve_title = f"Equity curve — selected band, k and size cap — {headline_label}"
@@ -10863,7 +11003,7 @@ class _ExplorerVisitor:
             "metrics": metrics,
             # k-hat is measured per band, before the Kelly gate: the same at
             # every k and every cap. k-hat − k is rounded as the cards round it
-            "matrices": khat_matrices(pooled),
+            "matrices": khat_matrices(pooled, cals),
             # The band select's texts with the tier floors on, as the script
             # writes them back after a Tier floors change
             "band_options": band_options(band_labels),
@@ -10889,7 +11029,7 @@ class _ExplorerVisitor:
                 None if binds is None else
                 [cal_rows(source.off_calibrations.get(band)) if own else None
                  for band, own in zip(bands, binds, strict=True)]),
-            "matrices_off": None if binds is None else khat_matrices(pooled_off),
+            "matrices_off": None if binds is None else khat_matrices(pooled_off, cals_off),
             "tier_phrases": None if binds is None else {
                 "on": "", "off": _SCENARIO_TIER_OFF_PHRASE},
             "off_missing": None if binds is None else _SCENARIO_TIER_OFF_MISSING,
@@ -14556,8 +14696,8 @@ def _filter_payload(
     grid_close = chunks.close_grids() if close_state is not None else []
     close_view = any(grid is not None for grid in grid_close)
     # Per band, its k-hat population broken down like its trades
-    # (_khat_band) — each group with its k-hat − k at every k of the bar,
-    # for the performance section's cards
+    # (_khat_band) — each group with its k-hat − k, Brier score and log loss
+    # at every k of the bar, for the performance section's cards
     khat = [_khat_band(source.calibrations.get(band), series_categories,
                        chunks.cat_index, chunks.sub_index, ks=source.ks)
             for band in source.bands]
@@ -17197,11 +17337,18 @@ _FILTER_JS = r"""
   // raw counts — k-hat is the share of entries that settled in between over
   // the mean implied gap, backtester._calibration_bucket's arithmetic, with
   // the cells, bar label and k-hat − k per k written as Python writes them
-  // (_khat_cells, _khat_bar_text, _khat_delta). null with no entry.
+  // (_khat_cells, _khat_bar_text, _khat_delta), and the forecast's two
+  // scores per k: the tags' sums of squared misses and of log losses
+  // (score_raw, backtester._forecast_score_sums) added up and divided by
+  // their entries (_mean_forecast_scores), four decimals as
+  // _forecast_score_texts writes them. null with no entry.
   function pooledKhat(band, atoms) {
     band._pool = band._pool || {at: {}, keys: []};
     return remember(band._pool, atoms.join(','), function() {
       var n = 0, events = 0, between = 0, gaps = 0, s = [0, 0, 0], ciKnown = true;
+      // Per k: [sum of squared misses, sum of log losses], or null once a
+      // tag without that k's sums is pooled (its score would leave it out)
+      var scoreSums = D.ks.map(function() { return [0, 0]; });
       atoms.forEach(function(i) {
         var g = band.groups['s' + i];
         if (!g || !g.raw) { return; }
@@ -17216,6 +17363,10 @@ _FILTER_JS = r"""
           // leave its events out and read too narrow, so there is none
           ciKnown = false;
         }
+        scoreSums = scoreSums.map(function(sum, ki) {
+          var r = g.score_raw ? g.score_raw[ki] : null;
+          return (sum && r) ? [sum[0] + r[0], sum[1] + r[1]] : null;
+        });
       });
       if (!(n > 0)) { return null; }
       var rate = between / n, implied = gaps / n, k = implied > 0 ? rate / implied : null;
@@ -17224,6 +17375,10 @@ _FILTER_JS = r"""
               cells: [String(n), String(events), fixed(rate, 4), fixed(implied, 4),
                       k === null ? D.mix.none : fixed(k, 3)],
               delta: D.ks.map(function(kk) { return khatDelta(k, kk.value); }),
+              scores: scoreSums.map(function(sum) {
+                return sum ? [fixed(sum[0] / n, 4), fixed(sum[1] / n, 4)]
+                           : [D.mix.none, D.mix.none];
+              }),
               ci: ciKnown ? khatCiText(k, gaps, s, events) : D.text.khat_ci_blank};
     });
   }
@@ -17404,13 +17559,16 @@ _FILTER_JS = r"""
   // (SHOWN, like the k-hat chart): the k-hat figures of the band, Tier floors
   // choice and ticks shown (khatFor: the k-hat breakdown's own group, or
   // several tags' groups pooled) — its table cell — and its k-hat − k at
-  // the k shown, text and colour as Python formats them (_khat_kpis), and
-  // the line under k-hat, its confidence interval (the group's "ci").
-  // Nothing to show is the blank cell in the default colour. None of it is
-  // on a page without the cards (no sweep): then nothing is done.
+  // the k shown, text and colour as Python formats them (_khat_kpis), the
+  // line under k-hat, its confidence interval (the group's "ci"), and the
+  // forecast's two scores (squared miss, log loss) at the k shown (the
+  // group's "scores"), in the default colour. Nothing to show is the blank cell in
+  // the default colour. None of it is on a page without the cards (no
+  // sweep): then nothing is done.
   function renderKhatCards() {
     var khat = byId('kpi-khat'), delta = byId('kpi-khat_delta');
     if (!khat || !delta) { return; }
+    var brier = byId('kpi-khat_brier'), logLoss = byId('kpi-khat_log_loss');
     var note = byId('kpi-khat_note');
     var st = khatFor(khatAt(SHOWN[5])[SHOWN[0]], SHOWN[3], SHOWN[4]);
     var blank = [D.khat_blank[4], D.styles.kpi_default];
@@ -17422,6 +17580,13 @@ _FILTER_JS = r"""
     delta.style.color = d[1];
     // The line under k-hat: the same group's confidence interval
     if (note) { note.textContent = (st && st.ci) ? st.ci : D.text.khat_ci_blank; }
+    // The forecast's two scores at the k shown
+    var sc = (st && st.scores) ? st.scores[SHOWN[1]] : [blank[0], blank[0]];
+    [brier, logLoss].forEach(function(el, i) {
+      if (!el) { return; }
+      el.textContent = sc[i];
+      el.style.color = D.styles.kpi_default;
+    });
   }
   // One row of the interval-discount section's per-k table: Python's cells
   // (_kd_cells), the k shown in bold — the row _kd_row_html renders
@@ -18728,9 +18893,15 @@ def generate_dashboard(
     # are equal. No sweep, no k-hat at all: no cards.
     khat_cards = khat_notes = None
     if sweep is not None:
-        stat = _calibration_khat_stat(_primary_calibration(sweep))
-        khat_cards = _khat_kpis(
-            None if stat is None else _khat_with_deltas(stat, (sweep.primary.k,)), 0, tainted)
+        primary_calibration = _primary_calibration(sweep)
+        stat = _calibration_khat_stat(primary_calibration)
+        if stat is not None:
+            # k-hat − k, and the forecast's Brier score and log loss, at the
+            # primary k, over the same candidates
+            _khat_with_deltas(stat, (sweep.primary.k,))
+            _khat_with_scores(stat, _carried_observations(primary_calibration),
+                              (sweep.primary.k,))
+        khat_cards = _khat_kpis(stat, 0, tainted)
         # The grey line under "Empirical k̂": the same group's confidence
         # interval, which the script rewrites with the card
         khat_notes = {"khat": (_khat_ci_text(None) if stat is None else stat["ci"],

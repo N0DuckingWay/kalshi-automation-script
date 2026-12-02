@@ -2405,6 +2405,18 @@ FLAT_RETURN_TOLERANCE: float = 1e-12
 # built from this one number. Reporting only: nothing sizes, prices or trades
 # on it.
 KHAT_CONFIDENCE_LEVEL: float = 0.95
+# The backtest dashboard's "Brier score" and "Log loss" cards and heatmap
+# metrics score the forecast chance that each time-series candidate settles
+# in between (k × its mid spread, backtester._in_between_forecast) against
+# what happened. Log loss takes the logarithm of that chance (or of 1 minus
+# it), which is infinite at 0 or 1, and a candidate whose earlier quote was
+# crossed has a mid spread at or below 0, so a forecast of 0. The forecast
+# scored is therefore held inside [this, 1 − this]: 0.001 is a tenth of a
+# cent, the finest price step Kalshi quotes, so no market quote could state a
+# smaller chance. A forecast held at the floor that then lands costs ln(1000),
+# about 6.9, in log loss. Both scores use the same held forecast. Reporting
+# only: nothing sizes, prices or trades on it.
+FORECAST_SCORE_PROB_FLOOR: float = 0.001
 
 # Number of worker threads used by trader.py for both of its pools: the
 # pre-execution order-book re-checks (pre_execution_check) and the per-pair
