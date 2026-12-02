@@ -5,7 +5,7 @@ Last edited by: Zachary Hoffman
 
 Purpose:
     A long-running daemon that runs the production bot every day at
-    config.SCHEDULER_RUN_TIMES' times (07:00 and 21:00) on the host's clock.
+    config.SCHEDULER_RUN_TIMES' times (every hour, 01:00 to 23:00 Pacific except 02:00) on the host's clock.
     It polls `schedule` every 60 seconds, logs to its own
     kalshi_scheduler.log, and records each run's slot in scheduler_state.json
     so a restart can catch up on a slot missed while it was down.

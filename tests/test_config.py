@@ -4236,11 +4236,21 @@ class TestDailyRuns:
     few wall-clock times in one zone. on(d) hands each run on a date to
     ScheduledRun, so a run's UTC moment and clock changes have one definition."""
 
-    def test_the_shipped_schedule_is_0700_and_2100_pacific(self):
+    def test_the_shipped_schedule_is_hourly_except_midnight_and_the_clock_change_hour(self):
         # A change to the live run times must fail a test, never pass silently
-        assert SCHEDULER_RUN_TIMES == DailyRuns(((7, 0), (21, 0)), "America/Los_Angeles")
+        assert SCHEDULER_RUN_TIMES == DailyRuns(
+            tuple((hour, 0) for hour in range(1, 24) if hour != 2), "America/Los_Angeles")
+        # 22 runs a day: 00:00 (Kalshi's nightly maintenance) and 02:00 (the clock change) are left out
+        assert len(SCHEDULER_RUN_TIMES.times) == 22
+        assert (0, 0) not in SCHEDULER_RUN_TIMES.times and (2, 0) not in SCHEDULER_RUN_TIMES.times
         # The live runs keep the bot's own clock (the zone trade_day counts days in)
         assert SCHEDULER_RUN_TIMES.timezone == SCHEDULED_RUN.timezone
+
+    def test_no_shipped_run_is_skipped_by_a_clock_change(self):
+        # Pacific clocks change at 02:00, which is not a run time. 01:00 is
+        # repeated in autumn, which the daemon handles (it fires once)
+        for d in (date(2026, 3, 8), date(2026, 11, 1), date(2027, 3, 14), date(2027, 11, 7)):
+            assert "skipped" not in [run.clock_change(d) for run in SCHEDULER_RUN_TIMES.on(d)]
 
     @pytest.mark.parametrize(
         "times",
@@ -4276,7 +4286,7 @@ class TestDailyRuns:
             runs.zone()
 
     def test_frozen_and_compared_by_value(self):
-        runs = DailyRuns(((7, 0), (21, 0)), "America/Los_Angeles")
+        runs = DailyRuns(tuple((hour, 0) for hour in range(1, 24) if hour != 2), "America/Los_Angeles")
         with pytest.raises(dataclasses.FrozenInstanceError):
             runs.times = ((8, 0),)
         assert runs == SCHEDULER_RUN_TIMES
@@ -4285,9 +4295,12 @@ class TestDailyRuns:
 
     def test_accessors(self):
         assert SCHEDULER_RUN_TIMES.zone() == ZoneInfo("America/Los_Angeles")
-        assert SCHEDULER_RUN_TIMES.at_times() == ("07:00", "21:00")
-        assert SCHEDULER_RUN_TIMES.times_label() == "07:00 and 21:00"
-        assert SCHEDULER_RUN_TIMES.label() == "every day at 07:00 and 21:00 America/Los_Angeles"
+        twice = DailyRuns(((7, 0), (21, 0)), "America/Los_Angeles")
+        assert twice.at_times() == ("07:00", "21:00")
+        assert twice.times_label() == "07:00 and 21:00"
+        assert twice.label() == "every day at 07:00 and 21:00 America/Los_Angeles"
+        assert SCHEDULER_RUN_TIMES.at_times()[:2] == ("01:00", "03:00")
+        assert SCHEDULER_RUN_TIMES.at_times()[-1] == "23:00"
         one = DailyRuns(((9, 5),), "UTC")
         assert one.times_label() == "09:05" and one.label() == "every day at 09:05 UTC"
         three = DailyRuns(((0, 0), (12, 30), (23, 59)), "Etc/GMT+8")
@@ -4295,26 +4308,19 @@ class TestDailyRuns:
 
     def test_on_gives_each_run_of_the_day_as_a_scheduled_run(self):
         # Tuesday 2026-11-10
-        assert SCHEDULER_RUN_TIMES.on(date(2026, 11, 10)) == (
-            ScheduledRun(1, 7, 0, "America/Los_Angeles"),
-            ScheduledRun(1, 21, 0, "America/Los_Angeles"),
-        )
+        assert SCHEDULER_RUN_TIMES.on(date(2026, 11, 10)) == tuple(
+            ScheduledRun(1, hour, 0, "America/Los_Angeles") for hour in range(1, 24) if hour != 2)
 
     def test_a_runs_utc_moment_follows_daylight_time(self):
         # 07:00 Pacific is 14:00 UTC under daylight time and 15:00 under standard
         # time; 21:00 Pacific falls on the next UTC date
-        summer = [run.instant(date(2026, 7, 1)) for run in SCHEDULER_RUN_TIMES.on(date(2026, 7, 1))]
-        winter = [run.instant(date(2026, 12, 1))
-                  for run in SCHEDULER_RUN_TIMES.on(date(2026, 12, 1))]
+        twice = DailyRuns(((7, 0), (21, 0)), "America/Los_Angeles")
+        summer = [run.instant(date(2026, 7, 1)) for run in twice.on(date(2026, 7, 1))]
+        winter = [run.instant(date(2026, 12, 1)) for run in twice.on(date(2026, 12, 1))]
         assert summer == [datetime(2026, 7, 1, 14, 0, tzinfo=UTC),
                           datetime(2026, 7, 2, 4, 0, tzinfo=UTC)]
         assert winter == [datetime(2026, 12, 1, 15, 0, tzinfo=UTC),
                           datetime(2026, 12, 2, 5, 0, tzinfo=UTC)]
-
-    def test_no_shipped_run_is_skipped_or_repeated_by_a_clock_change(self):
-        # Pacific clocks change at 02:00, clear of both run times
-        for d in (date(2026, 3, 8), date(2026, 11, 1), date(2027, 3, 14), date(2027, 11, 7)):
-            assert [run.clock_change(d) for run in SCHEDULER_RUN_TIMES.on(d)] == [None, None]
 
 
 class TestLiveSettingsOrigin:

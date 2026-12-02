@@ -34,12 +34,35 @@ from kalshi_betting.config import (
     EXIT_SKIPPED_LOW_BALANCE,
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
-    SCHEDULER_BLIND_MAX_RETRIES,
     SCHEDULER_BLIND_RETRY_SECONDS,
     SCHEDULER_JOB_TIMEOUT_SECONDS,
     DailyRuns,
     ScheduledRun,
 )
+
+# The mechanics tests below were written for two runs a day with up to four
+# blind-run retries. The shipped schedule is hourly with no retries, so they
+# run against these values (patched into the scheduler module by the autouse
+# fixture below); a test that needs the shipped values asks for the
+# `shipped_schedule` fixture.
+_TWICE_DAILY = DailyRuns(((7, 0), (21, 0)), "America/Los_Angeles")
+SCHEDULER_BLIND_MAX_RETRIES = 4
+
+
+@pytest.fixture
+def shipped_schedule():
+    """Marker fixture: a test that asks for it sees the shipped run times and retry cap."""
+
+
+@pytest.fixture(autouse=True)
+def _mechanics_schedule(request, monkeypatch):
+    """
+    Run each test against a twice-daily schedule with four blind-run retries,
+    unless it asks for `shipped_schedule`.
+    """
+    if "shipped_schedule" not in request.fixturenames:
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", _TWICE_DAILY)
+        monkeypatch.setattr(scheduler, "SCHEDULER_BLIND_MAX_RETRIES", SCHEDULER_BLIND_MAX_RETRIES)
 
 
 def _completed(returncode: int, stdout: str = "", stderr: str = "") -> SimpleNamespace:
@@ -434,7 +457,7 @@ class TestMostRecentSlot:
             (datetime(2027, 1, 1, 3, 0), datetime(2026, 12, 31, 21, 0)),
         ],
     )
-    def test_the_shipped_times(self, now, expected):
+    def test_the_twice_daily_times(self, now, expected):
         assert scheduler._most_recent_slot(now) == expected
 
     def test_seconds_are_zeroed(self):
@@ -959,6 +982,15 @@ class TestBlindRunRetry:
 
         mock_run_job.assert_called_once_with(retries=1)
         assert schedule.jobs == [], "a blind retry must never become a recurring job"
+
+    @patch("kalshi_betting.scheduler.subprocess.run")
+    def test_the_shipped_schedule_registers_no_retry(self, mock_run, shipped_schedule):
+        # With hourly runs the next run is the retry, so a blind run schedules none
+        mock_run.return_value = _completed(EXIT_NO_TRADEABLE_SHARDS)
+
+        scheduler.run_job()
+
+        assert schedule.jobs == []
 
     @patch("kalshi_betting.scheduler.subprocess.run")
     def test_at_the_cap_logs_error_and_registers_nothing(
@@ -1568,18 +1600,27 @@ class TestOneRunSchedule:
         for call in at_calls:
             assert len(call.args) == 1 and not call.keywords, ast.unparse(call)
 
-    def test_the_scheduler_reads_the_config_schedule(self):
+    def test_the_scheduler_reads_the_config_schedule(self, shipped_schedule):
         assert scheduler.SCHEDULER_RUN_TIMES is config.SCHEDULER_RUN_TIMES
         # The backtest's weekly checkpoint is not the scheduler's to read
         assert not hasattr(scheduler, "SCHEDULED_RUN")
 
-    def test_the_blind_retries_end_before_the_next_run(self):
+    def test_the_blind_retries_end_before_the_next_run(self, shipped_schedule):
         # A retry chain started at a run time and still going at the next one
         # would run that slot twice
         minutes = [hour * 60 + minute for hour, minute in config.SCHEDULER_RUN_TIMES.times]
         gaps = [later - earlier for earlier, later in zip(minutes, minutes[1:], strict=False)]
         gaps.append(minutes[0] + 24 * 60 - minutes[-1])
-        assert SCHEDULER_BLIND_RETRY_SECONDS * SCHEDULER_BLIND_MAX_RETRIES < min(gaps) * 60
+        assert (config.SCHEDULER_BLIND_RETRY_SECONDS * config.SCHEDULER_BLIND_MAX_RETRIES
+                < min(gaps) * 60)
+
+    def test_the_shipped_schedule_is_hourly_with_no_retries(self, shipped_schedule):
+        # The next hourly run is the retry of a run that scanned nothing
+        assert config.SCHEDULER_BLIND_MAX_RETRIES == 0
+        assert scheduler._cron_lines("/repo", "/py") == [
+            "0 1,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23 * * * "
+            "cd '/repo' && /py -m kalshi_betting.main --mode prod "
+            ">> /tmp/kalshi_arb.log 2>&1"]
 
 
 @contextlib.contextmanager
@@ -1784,7 +1825,7 @@ class TestCronLines:
     _TAIL = ("cd '/repo' && /py -m kalshi_betting.main --mode prod "
              ">> /tmp/kalshi_arb.log 2>&1")
 
-    def test_the_shipped_schedule_is_0700_and_2100_daily(self):
+    def test_a_twice_daily_schedule_is_one_line(self):
         assert scheduler._cron_lines("/repo", "/py") == [f"0 7,21 * * * {self._TAIL}"]
 
     @pytest.mark.parametrize(
