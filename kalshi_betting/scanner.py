@@ -721,11 +721,12 @@ def v2_top_of_grid_price(market: Any) -> Decimal:
     edge band; a flat 0.99 would miss asks resting between 0.99 and 1 on the
     finer grids.
 
-    It is the one definition of a market's top level: unwind_loss_cap_price
-    keeps the unwind's bid at or under it, trader._sale_limit keeps a sale's
-    price at or under it, and the human-run order-path check submits at
-    exactly this level (trader re-exports it as _v2_top_of_grid_price, the
-    name both of those read).
+    It is the one definition of a market's top level: the unwind of a failed
+    trade's NO leg bids at exactly this level (trader._build_rollback_order_v2),
+    unwind_loss_cap_price keeps the sizer's cap at or under it,
+    trader._sale_limit keeps a sale's price at or under it, and the human-run
+    order-path check submits at exactly this level (trader re-exports it as
+    _v2_top_of_grid_price, the name the trader's callers and that check read).
 
     Args:
         market (Any): The market whose grid to use. Any object exposing
@@ -746,10 +747,12 @@ def rollback_floor_cents(no_price_dollars: float) -> int:
     (buys back) the NO leg. This floor is the NO leg's entry price less
     config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT (the loss cap), kept within 1..99
     cents: closing the NO at the floor loses at most that much per contract.
-    unwind_loss_cap_price turns it into the highest YES price the unwind may
-    pay, which bounds both the size of every trade (unwind_reach) and the
-    unwind order's own price (trader._v2_rollback_price). This is the one
-    place that arithmetic is written.
+    unwind_loss_cap_price turns it into the highest YES price within the cap,
+    which bounds the size of every trade (unwind_reach), so a book that holds
+    still lets the unwind close the whole NO leg within the cap. (The unwind
+    order itself bids at the top of the grid, v2_top_of_grid_price, so a book
+    that moved still closes what it can.) This is the one place that
+    arithmetic is written.
 
     Args:
         no_price_dollars (float): The NO leg's entry price in dollars, (0, 1):
@@ -775,8 +778,8 @@ def unwind_loss_cap_price(no_price_dollars: float, market: Any) -> Decimal:
     it falls in, so it is always a valid level (it is a whole-cent price and
     every grid holds whole cents, so today the rounding changes nothing), and
     kept at or under v2_top_of_grid_price, the market's highest level.
-    unwind_reach counts the sellers at or under it, and trader's unwind order
-    bids at exactly this price.
+    unwind_reach counts the sellers at or under it to size each trade; the
+    unwind order itself bids at the top of the grid.
 
     Args:
         no_price_dollars (float): The NO leg's entry price in dollars, (0, 1).
@@ -802,12 +805,14 @@ def unwind_reach(pair: Any, unwind_levels: tuple, price_a: float, price_b: float
 
     The unwind buys YES on the NO leg's market from the YES asks resting
     there (unwind_levels, which _no_leg_yes_asks reads off that market's NO
-    bids). It may pay at most unwind_loss_cap_price of the NO leg's own entry
-    price, so only the asks at or under that price count. The sizer buys no
-    more contract pairs than this (strategy._evaluate_size), and
-    validate_pair_price drops a trade whose fresh book holds fewer than its
-    count (DR-80), so on a book that holds still between the two legs the
-    unwind closes the whole NO leg within the loss cap.
+    bids). The unwind order itself bids at the top of the market's grid
+    (trader._build_rollback_order_v2), so it buys from every seller; for this
+    size bound only the asks at or under unwind_loss_cap_price of the NO
+    leg's own entry price count. The sizer buys no more contract pairs than
+    this (strategy._evaluate_size), and validate_pair_price drops a trade
+    whose fresh book holds fewer than its count (DR-80), so on a book that
+    holds still between the two legs the unwind closes the whole NO leg
+    within the loss cap.
 
     Args:
         pair (Any): A time-series pair (CandidatePair, or anything exposing
@@ -6953,7 +6958,7 @@ def _enrich_pair(
             log(logging.INFO,
                 "Pair '%s': at the most it could buy, %d contract pair(s) at an "
                 "average NO price of %.4f, the YES asks on the later market could "
-                "close %.2f NO contract(s) within the %d-cent unwind loss cap",
+                "close %.2f NO contract(s) within the %d-cent loss cap trades are sized for",
                 pair.canonical_title, cap, avg_no, reach,
                 ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT)
     return dc_replace(
@@ -7278,7 +7283,7 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
         logging.warning(
             "Pre-execution check failed for '%s' — the YES asks on the later market "
             "could close only %.1f of the %d NO contracts within the %d-cent "
-            "unwind loss cap; dropping",
+            "loss cap trades are sized for; dropping",
             pair.canonical_title, unwind_now, no_count,
             ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT)
         return False

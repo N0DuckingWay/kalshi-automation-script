@@ -7,7 +7,7 @@ import re
 import sys
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal, localcontext
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -5111,7 +5111,7 @@ def _old_enrich_with_orderbook_prices(
                 logging.info(
                     "Pair '%s': at the most it could buy, %d contract pair(s) at an "
                     "average NO price of %.4f, the YES asks on the later market could "
-                    "close %.2f NO contract(s) within the %d-cent unwind loss cap",
+                    "close %.2f NO contract(s) within the %d-cent loss cap trades are sized for",
                     pair.canonical_title, cap, avg_no, reach,
                     config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT)
         enriched.append(dc_replace(
@@ -11421,6 +11421,46 @@ class TestRollbackFloorAndUnwindCap:
         # A cheap NO leg clamps the floor to 1 cent: a cap of 0.99
         assert scanner.unwind_loss_cap_price(0.05, market) == Decimal("0.99")
 
+    @staticmethod
+    def _reference_cap(no_price: float, market) -> Decimal:
+        """
+        The loss-cap price written out in full, as the reference.
+
+        The NO entry in whole cents (rounded, not truncated) less the loss
+        cap, kept within 1..99 cents, is the floor; the cap is 1 - floor/100,
+        rounded up onto the grid of the band it falls in and kept at or under
+        the market's top level (config.V2_ROLLBACK_BID_PRICE_DOLLARS rounded
+        down onto its band's grid).
+        """
+        entry_cents = int(round(no_price * 100))
+        floor_cents = max(1, min(99, entry_cents - config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT))
+        cap = Decimal("1") - Decimal(floor_cents) / Decimal("100")
+        tick = tick_size_for_price(market, float(cap))
+        cap = (cap / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+        target = Decimal(config.V2_ROLLBACK_BID_PRICE_DOLLARS)
+        top_tick = tick_size_for_price(market, float(target))
+        top = (target / top_tick).to_integral_value(rounding=ROUND_FLOOR) * top_tick
+        return min(cap, top)
+
+    def test_every_price_on_every_grid_gives_the_formulas_cap(self):
+        prices = ([cents / 100 for cents in range(0, 101)]
+                  + [0.5699999999999998, 0.03, 1.20, 0.2349, 0.2351, 0.125, 0.135,
+                     0.5700000000000001, 0.99999, 0.00001])
+        grids = [*_GRIDS, ("", None)]
+        checked = 0
+        for structure, ranges in grids:
+            market = _grid_market(structure, ranges)
+            for no_price in prices:
+                cap = scanner.unwind_loss_cap_price(no_price, market)
+                assert cap == self._reference_cap(no_price, market), (structure, no_price)
+                checked += 1
+        assert checked == len(grids) * len(prices)
+        # The float-noise and clamp cases by name
+        market = _grid_market()
+        assert scanner.unwind_loss_cap_price(0.5699999999999998, market) == Decimal("0.55")
+        assert scanner.unwind_loss_cap_price(0.03, market) == Decimal("0.99")
+        assert scanner.unwind_loss_cap_price(1.20, market) == Decimal("0.01")
+
     def test_the_top_of_the_grid_is_each_markets_highest_level(self):
         assert scanner.v2_top_of_grid_price(_grid_market("linear_cent")) == Decimal("0.99")
         assert scanner.v2_top_of_grid_price(_grid_market("deci_cent", _DECI_CENT)) == Decimal("0.999")
@@ -11527,8 +11567,8 @@ class TestValidatePairPriceUnwindReach:
         assert ok is False
         assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
             f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
-            "could close only 6.0 of the 139 NO contracts within the 12-cent unwind "
-            "loss cap; dropping"
+            "could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
+            "trades are sized for; dropping"
         ]
 
     def test_the_count_its_unwind_could_close_passes(self, monkeypatch, caplog):
@@ -11571,8 +11611,8 @@ class TestValidatePairPriceUnwindReach:
         assert ok is False
         assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
             f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
-            "could close only 6.0 of the 139 NO contracts within the 12-cent unwind "
-            "loss cap; dropping"
+            "could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
+            "trades are sized for; dropping"
         ]
         ok, records = self._run(monkeypatch, caplog, 139, y=6)
         assert ok is True
@@ -11613,8 +11653,8 @@ class TestValidatePairPriceUnwindReach:
             assert self._check_at(monkeypatch, book_no_ask=0.20, spec_nb=0.23) is False
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
             f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
-            "could close only 6.0 of the 139 NO contracts within the 12-cent unwind "
-            "loss cap; dropping"
+            "could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
+            "trades are sized for; dropping"
         ]
 
 
@@ -11653,17 +11693,17 @@ class TestEnrichmentRecordsTheUnwindSellers:
         assert priced.max_contracts == 139
         assert priced.unwind_levels == tuple(_bids_to_ask_levels(self._B_NO_BIDS))
         assert priced.pB == priced.unwind_levels[0][0]
-        assert [line for line in lines if "unwind loss cap" in line[1]] == [(
+        assert [line for line in lines if "loss cap trades are sized for" in line[1]] == [(
             logging.INFO,
             f"Pair '{priced.canonical_title}': at the most it could buy, 139 contract "
             "pair(s) at an average NO price of 0.2300, the YES asks on the later market "
-            "could close 6.00 NO contract(s) within the 12-cent unwind loss cap")]
+            "could close 6.00 NO contract(s) within the 12-cent loss cap trades are sized for")]
 
     def test_no_line_when_the_sellers_cover_the_prices(self):
         bids = [["0.14", "6"], ["0.12", "200"]]
         priced, _refused, lines = self._enrich(self._books(bids))
         assert priced.tradeable and priced.unwind_levels == tuple(_bids_to_ask_levels(bids))
-        assert not [line for line in lines if "unwind loss cap" in line[1]]
+        assert not [line for line in lines if "loss cap trades are sized for" in line[1]]
 
     def test_a_refused_pair_still_carries_a_tuple_and_logs_no_reach(self):
         # Market B crossed (its YES bid 0.90 above its 0.86 YES ask): refused,
@@ -11672,7 +11712,7 @@ class TestEnrichmentRecordsTheUnwindSellers:
             self._books(self._B_NO_BIDS, b_yes_bids=[["0.90", "139"]]))
         assert refused == scanner.ENRICH_CROSSED
         assert priced.unwind_levels == tuple(_bids_to_ask_levels(self._B_NO_BIDS))
-        assert not [line for line in lines if "unwind loss cap" in line[1]]
+        assert not [line for line in lines if "loss cap trades are sized for" in line[1]]
         # No sellers at all: no reference either, refused, and the tuple is empty
         priced, refused, _lines = self._enrich(self._books([]))
         assert refused == scanner.ENRICH_NO_REFERENCE

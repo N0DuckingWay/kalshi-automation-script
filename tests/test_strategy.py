@@ -2859,15 +2859,20 @@ class TestTimeSeriesKellyParity:
                 if calls:
                     readers[node.name] = calls
         assert readers == {"_enrich_pair": 1, "validate_pair_price": 1}
-        # The unwind order bids at the cap the trade was sized under
-        assert _function_calls(trader, "_v2_rollback_price", "unwind_loss_cap_price")
-        assert _function_calls(trader, "_rollback_floor_cents", "rollback_floor_cents")
+        # The unwind order itself bids at the top of the market's grid, the one
+        # definition in scanner, and reads no loss cap: the cap bounds the
+        # size only, so trader keeps no wrapper of its own around it
+        assert _function_calls(trader, "_build_rollback_order_v2", "_v2_top_of_grid_price")
         assert trader._v2_top_of_grid_price is scanner.v2_top_of_grid_price
+        for gone in ("_v2_rollback_price", "_rollback_floor_cents"):
+            assert not hasattr(trader, gone), gone
+        for cap_reader in ("unwind_loss_cap_price", "rollback_floor_cents"):
+            assert cap_reader not in inspect.getsource(trader), cap_reader
 
     def test_ast_the_unwind_loss_cap_arithmetic_has_one_home(self):
         # ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT enters arithmetic in one place
-        # only, scanner.rollback_floor_cents, so the size bound, the
-        # pre-execution check and the unwind order can never disagree on it
+        # only, scanner.rollback_floor_cents, so the size bound and the
+        # pre-execution check can never disagree on it
         sites = []
         for module in (backtester, config, dashboard, historical, main, scanner, seller,
                        strategy, trader):
