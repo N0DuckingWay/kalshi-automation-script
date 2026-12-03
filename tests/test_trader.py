@@ -43,7 +43,7 @@ import threading
 import time
 import uuid
 from datetime import UTC, datetime
-from decimal import ROUND_FLOOR, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from json import JSONDecodeError
 from pathlib import Path
 from types import SimpleNamespace
@@ -358,6 +358,69 @@ class TestRollbackPriceFloor:
         assert _rollback_floor_cents(_no_leg(make_spec(nB=0.03))) == 1
         # And the upper clamp keeps the price inside the API's 1..99 range.
         assert _rollback_floor_cents(_no_leg(make_spec(nB=1.20))) == 99
+
+
+def _reference_rollback_price(no_leg) -> Decimal:
+    """
+    The price the unwind bid must be, written out in full as the reference.
+
+    The NO leg's entry in whole cents (rounded, not truncated) less the loss
+    cap, kept within 1..99 cents, is the floor; the bid is 1 - floor/100,
+    rounded up onto the grid of the band it falls in and kept at or under
+    the market's top level (config.V2_ROLLBACK_BID_PRICE_DOLLARS rounded down
+    onto its band's grid).
+
+    Args:
+        no_leg: The NO leg (its price_dollars and market).
+
+    Returns:
+        Decimal: 1 - floor/100 rounded up onto the market's grid, at most its top level.
+    """
+    market = no_leg.market
+    entry_cents = int(round(no_leg.price_dollars * 100))
+    floor_cents = max(1, min(99, entry_cents - ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT))
+    cap = Decimal("1") - Decimal(floor_cents) / Decimal("100")
+    tick = tick_size_for_price(market, float(cap))
+    cap = (cap / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+    target = Decimal(config.V2_ROLLBACK_BID_PRICE_DOLLARS)
+    top_tick = tick_size_for_price(market, float(target))
+    top = (target / top_tick).to_integral_value(rounding=ROUND_FLOOR) * top_tick
+    return min(cap, top)
+
+
+class TestRollbackPriceMatchesTheLossCapFormula:
+    """_v2_rollback_price reads scanner.unwind_loss_cap_price, the cap the
+    sizer bounds every trade by (DR-80). The unwind bid it returns must equal
+    the loss-cap formula (_reference_rollback_price) for every NO price and
+    tick regime."""
+
+    _TAPERED = [PriceRange(start=0.0, end=0.1, step=0.001),
+                PriceRange(start=0.1, end=0.9, step=0.01),
+                PriceRange(start=0.9, end=1.0, step=0.001)]
+
+    def test_every_price_on_every_grid_gives_the_formulas_bid(self):
+        prices = ([cents / 100 for cents in range(0, 101)]
+                  + [0.5699999999999998, 0.03, 1.20, 0.2349, 0.2351, 0.125, 0.135,
+                     0.5700000000000001, 0.99999, 0.00001])
+        grids = [("linear_cent", None), ("deci_cent", DECI_CENT_BANDS),
+                 ("center_deci_edge_centi_cent", CENTER_DECI_EDGE_CENTI_BANDS),
+                 ("tapered_deci_cent", self._TAPERED), ("", None)]
+        checked = 0
+        for structure, bands in grids:
+            for no_price in prices:
+                leg = _no_leg(make_spec(nB=no_price, structure=structure, ranges=bands))
+                new = _v2_rollback_price(leg)
+                assert new == _reference_rollback_price(leg), (structure, no_price)
+                # Same Decimal, to the digit the order body formats
+                assert _format_price(new) == _format_price(_reference_rollback_price(leg))
+                checked += 1
+        assert checked == len(grids) * len(prices)
+
+    def test_the_named_float_noise_and_clamp_cases(self):
+        leg = _no_leg(make_spec(nB=0.5699999999999998))
+        assert _v2_rollback_price(leg) == Decimal("0.55")
+        assert _v2_rollback_price(_no_leg(make_spec(nB=0.03))) == Decimal("0.99")
+        assert _v2_rollback_price(_no_leg(make_spec(nB=1.20))) == Decimal("0.01")
 
 
 @pytest.fixture(autouse=True)

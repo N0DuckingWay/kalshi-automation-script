@@ -63,6 +63,13 @@ Dependencies:
     historical.py imports event_series too, so the backtest's event-title
     lookup budget tells a combo ticker from any other exactly as the
     one-series rule does (DR-51).
+    The unwind's arithmetic (DR-80): rollback_floor_cents (the lowest NO
+    price a trade is sized to unwind at), unwind_loss_cap_price (the highest
+    YES price the unwind may pay) and unwind_reach (how many NO contracts the
+    later market's sellers could buy back under it) are its one definition,
+    read by strategy's sizer, validate_pair_price and trader's unwind order;
+    v2_top_of_grid_price is a market's highest level, which trader
+    re-exports for its sales and the order-path probe.
     Live selling's helpers (see CLAUDE.md, live selling): bid_ladder (a held
     market's real bids) and walk_bids (a sale's walk down them, shared with
     the backtest), floor_to_tick and v2_bottom_of_grid_price (sale prices),
@@ -187,6 +194,7 @@ from .config import (
     ORDERS_PAGE_SIZE,
     POSITION_PAGE_SIZE,
     PRICE_EPSILON,
+    ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT,
     SCANNER_MAX_PAGES,
     SCANNER_PROGRESS_LOG_EVERY_PAGES,
     SETTLEMENT_PAGE_SIZE,
@@ -195,6 +203,7 @@ from .config import (
     SPREAD_NOT_POSITIVE,
     TIME_SERIES_LEG_SIDES,
     TIME_SERIES_SAME_EVENT_LADDERS,
+    V2_ROLLBACK_BID_PRICE_DOLLARS,
     LiveSettings,
     closes_far_enough,
     confirmed_fee_multiplier,
@@ -638,7 +647,7 @@ def tick_size_for_price(market: Any, price_dollars: float) -> Decimal:
 # interval — 0 and 1 are settlement values, not tradeable levels — and the
 # finest grid in any regime is $0.0001, so this is the extreme valid bottom
 # tick. The top of grid is not a module constant: it depends on the market's
-# own tick regime and is derived per market by _v2_top_of_grid_price() from
+# own tick regime and is derived per market by v2_top_of_grid_price() from
 # config.V2_ROLLBACK_BID_PRICE_DOLLARS.
 _V2_MIN_PRICE = Decimal("0.0001")
 
@@ -698,6 +707,132 @@ def v2_bottom_of_grid_price(market: Any) -> Decimal:
         Decimal: The lowest valid price level on this market's grid.
     """
     return tick_size_for_price(market, float(_V2_MIN_PRICE))
+
+
+def v2_top_of_grid_price(market: Any) -> Decimal:
+    """
+    The highest tradeable level of one market's own tick grid, in dollars.
+
+    config.V2_ROLLBACK_BID_PRICE_DOLLARS is the target on the finest grid
+    ($0.0001 ticks); this rounds it down onto the grid of the band that
+    contains it. Down, not up, because rounding up would leave the open unit
+    interval (1 is a settlement value, not a tradeable level). The result is
+    0.99 on a linear-cent grid, 0.999 on deci-cent and 0.9999 on a centi-cent
+    edge band; a flat 0.99 would miss asks resting between 0.99 and 1 on the
+    finer grids.
+
+    It is the one definition of a market's top level: unwind_loss_cap_price
+    keeps the unwind's bid at or under it, trader._sale_limit keeps a sale's
+    price at or under it, and the human-run order-path check submits at
+    exactly this level (trader re-exports it as _v2_top_of_grid_price, the
+    name both of those read).
+
+    Args:
+        market (Any): The market whose grid to use. Any object exposing
+            price_level_structure / price_ranges.
+
+    Returns:
+        Decimal: The highest valid price level on this market's grid.
+    """
+    target = Decimal(V2_ROLLBACK_BID_PRICE_DOLLARS)
+    return floor_to_tick(target, tick_size_for_price(market, float(target)))
+
+
+def rollback_floor_cents(no_price_dollars: float) -> int:
+    """
+    Lowest NO price per contract, in cents, that a trade is sized to unwind at.
+
+    If a pair's YES leg does not fill after its NO leg did, the bot unwinds
+    (buys back) the NO leg. This floor is the NO leg's entry price less
+    config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT (the loss cap), kept within 1..99
+    cents: closing the NO at the floor loses at most that much per contract.
+    unwind_loss_cap_price turns it into the highest YES price the unwind may
+    pay, which bounds both the size of every trade (unwind_reach) and the
+    unwind order's own price (trader._v2_rollback_price). This is the one
+    place that arithmetic is written.
+
+    Args:
+        no_price_dollars (float): The NO leg's entry price in dollars, (0, 1):
+            the price the trade pays at its own size (leg_prices of the sized
+            pair, or of a size the sizer is testing).
+
+    Returns:
+        int: The floor in cents, always within [1, 99].
+    """
+    # round() before int(): the price is a depth-weighted average float, so
+    # 0.57 can arrive as 0.5699999999999998, which int() alone would cut to 56
+    entry_cents = int(round(no_price_dollars * 100))
+    return max(1, min(99, entry_cents - ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT))
+
+
+def unwind_loss_cap_price(no_price_dollars: float, market: Any) -> Decimal:
+    """
+    Highest YES price at which buying back the NO leg loses at most the loss cap.
+
+    Holding NO is the same as being short YES, so the unwind buys YES on the
+    NO leg's market. Closing the NO at rollback_floor_cents is a YES price of
+    1 - floor/100 dollars. That price is rounded UP onto the grid of the band
+    it falls in, so it is always a valid level (it is a whole-cent price and
+    every grid holds whole cents, so today the rounding changes nothing), and
+    kept at or under v2_top_of_grid_price, the market's highest level.
+    unwind_reach counts the sellers at or under it, and trader's unwind order
+    bids at exactly this price.
+
+    Args:
+        no_price_dollars (float): The NO leg's entry price in dollars, (0, 1).
+        market (Any): The NO leg's market, for its tick grid (any object
+            exposing price_level_structure / price_ranges).
+
+    Returns:
+        Decimal: A valid grid level in dollars, no higher than the market's
+            top level.
+    """
+    # The loss floor mirrored onto the YES book: closing the NO at floor cents
+    # is a YES buy-back at (1 - floor) dollars
+    cap = Decimal("1") - Decimal(rollback_floor_cents(no_price_dollars)) / Decimal("100")
+    # Rounded up onto the grid of the band the cap sits in, so it is a valid level
+    cap = ceil_to_tick(cap, tick_size_for_price(market, float(cap)))
+    # Never above the highest level this market can quote
+    return min(cap, v2_top_of_grid_price(market))
+
+
+def unwind_reach(pair: Any, unwind_levels: tuple, price_a: float, price_b: float) -> float:
+    """
+    Contracts an unwind of this pair's NO leg could buy back within the loss cap.
+
+    The unwind buys YES on the NO leg's market from the YES asks resting
+    there (unwind_levels, which _no_leg_yes_asks reads off that market's NO
+    bids). It may pay at most unwind_loss_cap_price of the NO leg's own entry
+    price, so only the asks at or under that price count. The sizer buys no
+    more contract pairs than this (strategy._evaluate_size), and
+    validate_pair_price drops a trade whose fresh book holds fewer than its
+    count (DR-80), so on a book that holds still between the two legs the
+    unwind closes the whole NO leg within the loss cap.
+
+    Args:
+        pair (Any): A time-series pair (CandidatePair, or anything exposing
+            pair_type, market_a and market_b): leg_sides says which market
+            carries the NO leg, and that market gives the tick grid.
+        unwind_levels (tuple): (YES ask in dollars, contracts) on the NO leg's
+            market, cheapest first (CandidatePair.unwind_levels).
+        price_a (float): market_a's leg price, in dollars, for the size being
+            tested.
+        price_b (float): market_b's leg price, likewise.
+
+    Returns:
+        float: Contracts resting at or under the unwind's loss-cap price.
+
+    Raises:
+        ValueError: For any pair type but time-series (leg_sides).
+    """
+    # leg_sides is the one source of which market carries the NO leg (market_b
+    # for a time-series pair); its price is the one the NO order pays
+    side_a, _side_b = leg_sides(getattr(pair, "pair_type", None))
+    no_price, no_market = ((price_a, pair.market_a) if side_a == "no"
+                           else (price_b, pair.market_b))
+    cap = float(unwind_loss_cap_price(no_price, no_market))
+    # PRICE_EPSILON: an ask exactly on the cap counts (TS-09)
+    return sum(qty for ask, qty in unwind_levels if ask <= cap + PRICE_EPSILON)
 
 
 def v2_limit_price(leg_kind: str, scanned_price_dollars: float, market: Any) -> Decimal:
@@ -1090,6 +1225,16 @@ class CandidatePair:
             None before that. The finder never sets it. Read it through
             pair_mid_spread(), by type: the sizer refuses a time-series pair
             without a usable one.
+        unwind_levels (tuple | None): The YES asks on the NO leg's market
+            (market_b, the later contract), as (price in dollars, contracts),
+            cheapest first: the sellers an unwind of the NO leg buys from
+            when the YES leg does not fill (DR-80). Enrichment writes them
+            from the book it priced the pair on (_no_leg_yes_asks), and the
+            sizer buys no more contract pairs than unwind_reach counts among
+            them under the unwind's loss cap. None means no book was read
+            (the sizer then has no unwind check; validate_pair_price reads
+            the book again before every order and always checks); () means
+            the book holds no sellers, which leaves no size to buy.
     """
     market_a: Any           # EARLIER contract (close_time, or STATED deadline for a DR-73 ladder)
     market_b: Any           # the later one, by the same ordering
@@ -1118,6 +1263,11 @@ class CandidatePair:
     # Monday's candle quotes; None until then. Read via pair_mid_spread(), by
     # type.
     mid_spread: float | None = None
+    # The YES asks on the NO leg's market, (price, qty) cheapest first: what an
+    # unwind of the NO leg buys from (DR-80). None = no book was read (the
+    # sizer then has no unwind check; validate_pair_price always re-reads it);
+    # () = no sellers, so no size fits.
+    unwind_levels: tuple[tuple[float, float], ...] | None = None
 
 
 def leg_sides(pair_type: str) -> tuple[str, str]:
@@ -5895,7 +6045,7 @@ def _pair_ticker(pair: Any, attr: str) -> str:
     Read one of a pair's market tickers without assuming the market is there.
 
     Used only to name a market in a log line. _leg_ask_levels and
-    _reference_yes_ask are deliberately tolerant of a bare pair stub that
+    _no_leg_yes_asks are deliberately tolerant of a bare pair stub that
     carries no market, so a missing market must degrade to a placeholder
     rather than raise inside the scan.
 
@@ -6134,19 +6284,23 @@ def _leg_ask_levels(
             _bids_to_ask_levels(ob_a["no"], _pair_ticker(pair, "market_a")))
 
 
-def _reference_yes_ask(pair: Any, ob_a: dict, ob_b: dict) -> float | None:
+def _no_leg_yes_asks(pair: Any, ob_a: dict, ob_b: dict) -> list[tuple[float, float]]:
     """
-    Best YES ask on the market that does NOT carry the pair's YES leg.
+    The YES asks on the market that carries the pair's NO leg, cheapest first.
 
-    A pair buys YES on one market and NO on the other, so exactly one
-    market's YES ask is a LEG price; the OTHER market's YES ask is the pair's
-    reference quote: pB for a time-series pair, which the spread rule tests
-    and the mid spread reads. _leg_ask_levels reads only one side of each
-    book, which leaves the side that yields this quote fetched but unused —
-    so deriving it here costs no extra request.
+    A pair buys YES on one market and NO on the other. The NO leg's market's
+    YES asks serve two readers. Their best is the pair's reference quote: pB
+    for a time-series pair, which the spread rule tests and the mid spread
+    reads. And they are the sellers an unwind of the NO leg buys from, since
+    closing a held NO is buying YES back (unwind_reach counts them under the
+    loss cap, DR-80). _leg_ask_levels reads only one side of each book, which
+    leaves this side fetched but unused, so reading it here costs no extra
+    request.
 
-    A YES ask is the complement of a resting NO bid, so the reference comes
-    from the non-YES-leg market's NO bids via _bids_to_ask_levels.
+    A YES ask is the complement of a resting NO bid, so the asks come from the
+    NO leg's market's NO bids via _bids_to_ask_levels. Each caller reads them
+    once and takes the reference from the top, so that book side is parsed
+    once and its drop WARNING is never doubled.
 
     Args:
         pair (Any): CandidatePair (or anything exposing pair_type); only
@@ -6157,22 +6311,22 @@ def _reference_yes_ask(pair: Any, ob_a: dict, ob_b: dict) -> float | None:
         ob_b (dict): market_b's parsed book, same shape.
 
     Returns:
-        float | None: The lowest YES ask on the non-YES-leg market, or None
-            when that side carries no usable resting bids, which drops the
-            time-series pair.
+        list[tuple[float, float]]: [(YES ask in dollars, contracts), ...] on
+            the NO leg's market (market_b for a time-series pair), cheapest
+            first; empty when that side carries no usable resting bids,
+            which drops the time-series pair.
 
     Raises:
         ValueError: For any pair type but time-series (leg_sides), before
             either book is read; both callers refuse such a pair first.
     """
-    # leg_sides is the only source of truth for which market carries the YES
-    # leg: YES on A for a time-series pair
+    # leg_sides is the only source of truth for which market carries the NO
+    # leg: NO on B for a time-series pair
     side_a, _side_b = leg_sides(getattr(pair, "pair_type", None))
-    ob_ref = ob_b if side_a == "yes" else ob_a
-    ref_ticker = _pair_ticker(pair, "market_b" if side_a == "yes" else "market_a")
-    levels = _bids_to_ask_levels(ob_ref["no"], ref_ticker)
+    ob_no_leg = ob_a if side_a == "no" else ob_b
+    no_leg_ticker = _pair_ticker(pair, "market_a" if side_a == "no" else "market_b")
     # _bids_to_ask_levels returns ASCENDING asks, so [0] is the best (lowest)
-    return levels[0][0] if levels else None
+    return _bids_to_ask_levels(ob_no_leg["no"], no_leg_ticker)
 
 
 # Unit tags for an orderbook side-key candidate set. Dollar sets carry bid prices
@@ -6546,7 +6700,13 @@ def _enrich_pair(
     neither leg buys from — the earlier market's YES bids, which the
     earlier-book crossed check reads too, and the later market's NO bids,
     whose complement is the reference YES ask. validate_pair_price never
-    re-checks the mid spread before the orders go out. It needs no client:
+    re-checks the mid spread before the orders go out. A pair priced this far
+    also carries the later market's YES asks (CandidatePair.unwind_levels,
+    from those same NO bids): the sellers an unwind of its NO leg would buy
+    from, which the sizer counts under the unwind's loss cap at each size it
+    tests (DR-80). When, at the most the pair could buy (at the written
+    prices), those asks could buy back fewer NO contracts than that, a
+    tradeable pair gets one INFO line giving both numbers. It needs no client:
     enrich_with_orderbook_prices fetches the books and calls it once per pair.
 
     Args:
@@ -6664,12 +6824,14 @@ def _enrich_pair(
     # Back to SIDE order ("the YES leg"/"the NO leg") for the code below
     avg_yes, avg_no = (fills[1], fills[0]) if a_is_no else (fills[0], fills[1])
 
-    # The REFERENCE quote — the non-leg market's YES ask — read fresh from the
-    # book already in hand. For a time-series pair it is the later market's
-    # YES ask: the spread rule below tests it against the fills, and it is
-    # half of that market's midpoint in the mid spread the sizer's forecast
-    # reads, so a scan-time value would test and price a quote that has moved.
-    ref_yes = _reference_yes_ask(pair, ob_a, ob_b)
+    # The later market's YES asks, read fresh from the book already in hand:
+    # the sellers an unwind of the NO leg would buy from (DR-80). Their best
+    # is the REFERENCE quote, the later market's YES ask: the spread rule
+    # below tests it against the fills, and it is half of that market's
+    # midpoint in the mid spread the sizer's forecast reads, so a scan-time
+    # value would test and price a quote that has moved.
+    unwind_levels = tuple(_no_leg_yes_asks(pair, ob_a, ob_b))
+    ref_yes = unwind_levels[0][0] if unwind_levels else None
 
     # Why the pair is refused, the first check that fails (None: tradeable)
     refused = None
@@ -6779,6 +6941,21 @@ def _enrich_pair(
         # the one definition)
         leg_updates["mid_spread"] = time_series_mid_spread(
             yes_ask_a, no_ask_a, ref_yes, no_levels[0][0])
+    if new_tradeable:
+        # How many NO contracts the later market's YES asks could buy back
+        # within the unwind's loss cap at the most this pair could buy (cap
+        # contract pairs at the averaged prices just written, DR-80). The
+        # sizer checks again at each size it tests, at that size's own
+        # price, so this is a measurement, not the trade's limit; it is
+        # logged only when it falls short of cap
+        reach = unwind_reach(pair, unwind_levels, *fills)
+        if reach < cap:
+            log(logging.INFO,
+                "Pair '%s': at the most it could buy, %d contract pair(s) at an "
+                "average NO price of %.4f, the YES asks on the later market could "
+                "close %.2f NO contract(s) within the %d-cent unwind loss cap",
+                pair.canonical_title, cap, avg_no, reach,
+                ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT)
     return dc_replace(
         pair,
         tradeable=new_tradeable,
@@ -6786,6 +6963,10 @@ def _enrich_pair(
         # bound compute_trade's own depth clamp then honours
         max_contracts=cap,
         depth_levels=depth_levels,
+        # The sellers an unwind of the NO leg would buy from, which the sizer
+        # counts under the loss cap at each size it tests (DR-80); () when
+        # there are none, which leaves no size the sizer can buy
+        unwind_levels=unwind_levels,
         **leg_updates,
     ), refused
 
@@ -6823,7 +7004,7 @@ def enrich_with_orderbook_prices(
         cash_cents (int | None): Keyword-only. The cash on hand in cents; None means it is all cash. Hand compute_trade the same value.
 
     Returns:
-        list: One CandidatePair per input, in order, with prices, tradeable, max_contracts and depth_levels set from the books (and mid_spread, for a time-series pair priced at its fills with a later YES ask).
+        list: One CandidatePair per input, in order, with prices, tradeable, max_contracts and depth_levels set from the books (and mid_spread, for a time-series pair priced at its fills with a later YES ask, and unwind_levels, the later market's YES asks, for one priced at its fills).
     """
     # Resolved once, so every pair below is judged under one rule
     settings = live_settings() if settings is None else settings
@@ -6961,6 +7142,13 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
     Once both books are read, before any price check, it logs one INFO line
     with each leg's scanned and fresh prices (_log_rechecked_prices), so a
     price that moved without dropping the trade still shows in the run log.
+    Last, it checks that an unwind of the NO leg could buy all of that leg's
+    contracts back within the loss cap from the later market's YES asks on
+    the fresh book, at the NO price the trader is about to send (unwind_reach,
+    DR-80). The count is the NO leg's (spec.y when market_b buys NO, as
+    leg_sides says), the count the trader's unwind closes. A shortfall drops
+    the trade with one WARNING; a trade that passes logs one INFO line
+    naming the reach.
 
     Args:
         client: Authenticated KalshiClient from auth.build_client().
@@ -6971,7 +7159,8 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
 
     Returns:
         bool: True if the pair still qualifies; False if it is not a
-            time-series pair, prices moved or order books are unavailable.
+            time-series pair, prices moved, an unwind could not buy the NO leg
+            back within the loss cap, or order books are unavailable.
     """
     # The bot trades time-series pairs only, and nothing forms any other kind:
     # a pair of another type at the last check before its orders is a bug,
@@ -7032,7 +7221,10 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
             "keeps an edge after the fee; dropping", pair.canonical_title)
         return False
 
-    ref_now = _reference_yes_ask(pair, ob_a, ob_b)
+    # The later market's YES asks now: the sellers an unwind of the NO leg
+    # would buy from (DR-80), whose best is the reference quote
+    unwind_now_levels = tuple(_no_leg_yes_asks(pair, ob_a, ob_b))
+    ref_now = unwind_now_levels[0][0] if unwind_now_levels else None
     if ref_now is None:
         # Fail CLOSED, as enrichment does: nothing prices the in-between mass
         logging.warning(
@@ -7071,5 +7263,30 @@ def validate_pair_price(client: Any, spec: Any, *, settings: LiveSettings | None
             pair.canonical_title, total_qty, spec.x,
         )
         return False
+
+    # The unwind's reach (DR-80): if the YES leg does not fill, the NO leg is
+    # bought back from the later market's YES asks, so the NO leg's count must
+    # fit under the loss cap at the NO price the trader is about to send.
+    # Counts follow the market (spec.x is market_a's, spec.y market_b's), so
+    # the NO leg's count is the one on the market leg_sides gives NO: the
+    # count the trader's unwind closes (trader._ordered_legs). A TradeSpec
+    # always has y, equal to x for a time-series pair (each leg buys the same
+    # count); a bare stub carrying only x reads as x
+    no_count = spec.x if side_a == "no" else getattr(spec, "y", spec.x)
+    unwind_now = unwind_reach(pair, unwind_now_levels, price_a, price_b)
+    if unwind_now < no_count:
+        logging.warning(
+            "Pre-execution check failed for '%s' — the YES asks on the later market "
+            "could close only %.1f of the %d NO contracts within the %d-cent "
+            "unwind loss cap; dropping",
+            pair.canonical_title, unwind_now, no_count,
+            ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT)
+        return False
+    # One INFO line for every trade that passes, so a run's log shows how
+    # much room the unwind had (a drop logs only its WARNING above)
+    logging.info(
+        "Unwind reach for '%s': the YES asks on the later market could close %.1f "
+        "NO contract(s) within the %d-cent loss cap; the trade holds %d",
+        pair.canonical_title, unwind_now, ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, no_count)
 
     return True

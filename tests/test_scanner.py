@@ -47,11 +47,11 @@ from kalshi_betting.scanner import (
     _leg_ask_levels,
     _levels_with_edge_after_fee,
     _market_from_dict,
+    _no_leg_yes_asks,
     _pair_max_sum,
     _pair_orderbooks,
     _pair_ticker,
     _parse_price_ranges,
-    _reference_yes_ask,
     _shard_index,
     check_shard_coverage,
     deadline_gap_days,
@@ -3733,7 +3733,7 @@ def _ts_orderbook_client(
 
     pB_ref, when given, additionally rests a NO bid of (1 - pB_ref) on LATE so
     LATE's best YES ask is exactly pB_ref — the reference quote
-    _reference_yes_ask reads. It is NOT a leg side for this pair type, so it
+    _no_leg_yes_asks reads. It is NOT a leg side for this pair type, so it
     changes no fill price. Below LATE's YES bid (1 - nB_fill) the book is
     CROSSED; left None, a time-series pair has no fresh reference and fails
     closed, so a test that keeps its pair tradeable passes an uncrossed pB_ref.
@@ -4221,7 +4221,7 @@ class TestTimeSeriesEnrichmentSides:
         with pytest.raises(ValueError, match="not a time-series pair type"):
             _leg_ask_levels(pair, book, book)
         with pytest.raises(ValueError, match="not a time-series pair type"):
-            _reference_yes_ask(pair, book, book)
+            _no_leg_yes_asks(pair, book, book)
         # Control: as a time-series pair the same books are read, and fail the test
         with pytest.raises(AssertionError, match="side of a book was read"):
             _leg_ask_levels(SimpleNamespace(pair_type="time_series"), book, book)
@@ -4653,7 +4653,7 @@ class TestEnrichmentSpreadRule:
         yes_ask_a = _bids_to_ask_levels(ob_a["no"])[0][0]
         no_ask_a = _bids_to_ask_levels(ob_a["yes"])[0][0]
         assert yes_ask_a + no_ask_a < 1.0
-        assert (_reference_yes_ask(pair, ob_a, ob_b)
+        assert (_no_leg_yes_asks(pair, ob_a, ob_b)[0][0]
                 + _bids_to_ask_levels(ob_b["yes"])[0][0]) >= 1.0
         with caplog.at_level(logging.INFO):
             priced, refused = scanner._enrich_pair(
@@ -4852,7 +4852,9 @@ class TestEnrichmentSpreadRule:
 # types are left out, as every case hands it time-series pairs), but for the
 # mid spread's lines, which are the live code's: the earlier market's best NO
 # ask and YES ask read beside the spread checks, and mid_spread written
-# beside the refreshed pB.
+# beside the refreshed pB; and for the unwind's sellers (DR-80), also the live
+# code's: the later market's YES asks read for the reference quote, written
+# as unwind_levels, and the INFO line when they bind the size.
 def _old_enrich_with_orderbook_prices(
     client: Any, pairs: list, portfolio_value_cents: int, *,
     settings: LiveSettings | None = None, cash_cents: int | None = None,
@@ -5011,8 +5013,10 @@ def _old_enrich_with_orderbook_prices(
 
         # The REFERENCE quote — the non-leg market's YES ask — refreshed from the
         # book already in hand, so the spread rule below and the mid spread
-        # read a quote of this snapshot, never a scan-time one.
-        ref_yes = _reference_yes_ask(pair, ob_a, ob_b)
+        # read a quote of this snapshot, never a scan-time one. The asks under
+        # it are the unwind's sellers (the live code's, DR-80)
+        unwind_levels = tuple(_no_leg_yes_asks(pair, ob_a, ob_b))
+        ref_yes = unwind_levels[0][0] if unwind_levels else None
 
         direction_ok = True
         # pair_gap_days: a same-event ladder is tiered on its STATED gap (DR-73)
@@ -5100,6 +5104,16 @@ def _old_enrich_with_orderbook_prices(
             # The mid spread at the tops of both books
             leg_updates["mid_spread"] = time_series_mid_spread(
                 yes_ask_a, no_ask_a, ref_yes, no_levels[0][0])
+        if new_tradeable:
+            # The live code's line: the unwind's reach at the written prices (DR-80)
+            reach = scanner.unwind_reach(pair, unwind_levels, *fills)
+            if reach < cap:
+                logging.info(
+                    "Pair '%s': at the most it could buy, %d contract pair(s) at an "
+                    "average NO price of %.4f, the YES asks on the later market could "
+                    "close %.2f NO contract(s) within the %d-cent unwind loss cap",
+                    pair.canonical_title, cap, avg_no, reach,
+                    config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT)
         enriched.append(dc_replace(
             pair,
             tradeable=new_tradeable,
@@ -5107,6 +5121,7 @@ def _old_enrich_with_orderbook_prices(
             # bound compute_trade's own depth clamp then honours
             max_contracts=cap,
             depth_levels=depth_levels,
+            unwind_levels=unwind_levels,
             **leg_updates,
         ))
 
@@ -5480,7 +5495,7 @@ class TestEnrichPairRefusesOtherPairTypes:
         # Nothing after the refusal runs: neither book is read, and no level,
         # ceiling, fee multiplier, reference quote or bound is worked out
         for name in ("_leg_ask_levels", "_bids_to_ask_levels", "_pair_max_sum",
-                     "_side_fee_multipliers", "_reference_yes_ask", "max_kelly_fraction"):
+                     "_side_fee_multipliers", "_no_leg_yes_asks", "max_kelly_fraction"):
             monkeypatch.setattr(scanner, name, _must_not_run(name))
         pair = self._odd(pair_type)
         lines = []
@@ -5673,10 +5688,13 @@ class TestValidatePairPriceSpreadRule:
     the top-of-book ceiling, and the fee cut before any depth is counted."""
 
     def test_a_fresh_spread_over_the_ceiling_is_dropped(self, caplog):
-        # Fill 0.30, fresh reference 0.85: 0.55 at the top of the book, over 0.5
-        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.60, nB=0.30)
+        # Fill 0.30, fresh reference 0.85: 0.55 at the top of the book, over 0.5.
+        # The NO leg at 0.27 puts the unwind's loss cap at 0.85 (1 - (27 - 12)
+        # cents), so the reference's sellers can buy the NO leg back (DR-80)
+        # and only the spread rule decides
+        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.60, nB=0.27)
         spec = SimpleNamespace(pair=pair, x=10)
-        client = _ts_orderbook_client(pA_fill=0.30, nB_fill=0.30, pB_ref=0.85)
+        client = _ts_orderbook_client(pA_fill=0.30, nB_fill=0.27, pB_ref=0.85)
         with caplog.at_level(logging.INFO):
             assert validate_pair_price(client, spec, settings=_TIERS_OFF_HALF) is False
         [line] = [r for r in caplog.records if "exceeds the spread band's 0.5 ceiling" in
@@ -11309,8 +11327,9 @@ class TestValidatePairPriceReachableDepth:
             # Market A: NO bids 0.70 x 600 are YES asks of 0.30 x 600
             "A1": {"yes": [], "no": [["0.70", "600"]]},
             # Market B: YES bids 0.68 x 300 and 0.63 x 300 are NO asks of 0.32
-            # and 0.37; its NO bid 0.30 is the later YES ask of 0.70
-            "B1": {"yes": [["0.68", "300"], ["0.63", "300"]], "no": [["0.30", "10"]]},
+            # and 0.37; its NO bids 0.30 x 600 are the later YES ask of 0.70,
+            # enough sellers for an unwind of either count (DR-80)
+            "B1": {"yes": [["0.68", "300"], ["0.63", "300"]], "no": [["0.30", "600"]]},
         }
         monkeypatch.setattr(scanner, "_fetch_orderbook", lambda c, t: books[t])
         return validate_pair_price(MagicMock(), spec)
@@ -11336,6 +11355,328 @@ class TestValidatePairPriceReachableDepth:
             "Pre-execution check failed for 'reachability pair' — only 300.0 contracts"
             " reachable at the FoK limit (need 600); dropping"
         ]
+
+
+# Tick grids for the unwind's arithmetic: whole cents, tenths of a cent
+# everywhere, tenths of a cent in the middle with hundredths at the edges, and
+# a banded grid whose 0.1-0.9 band is whole cents
+_DECI_CENT = [scanner.PriceRange(start=0.0, end=1.0, step=0.001)]
+_CENTI_EDGE = [scanner.PriceRange(start=0.0, end=0.01, step=0.0001),
+               scanner.PriceRange(start=0.01, end=0.99, step=0.001),
+               scanner.PriceRange(start=0.99, end=1.0, step=0.0001)]
+_TAPERED = [scanner.PriceRange(start=0.0, end=0.1, step=0.001),
+            scanner.PriceRange(start=0.1, end=0.9, step=0.01),
+            scanner.PriceRange(start=0.9, end=1.0, step=0.001)]
+_GRIDS = [("linear_cent", None), ("deci_cent", _DECI_CENT),
+          ("center_deci_edge_centi_cent", _CENTI_EDGE), ("tapered_deci_cent", _TAPERED)]
+
+
+def _grid_market(structure: str = "", ranges: list | None = None,
+                 ticker: str = "M") -> SimpleNamespace:
+    """A market stand-in with a ticker and the two fields tick_size_for_price reads."""
+    return SimpleNamespace(ticker=ticker, price_level_structure=structure, price_ranges=ranges)
+
+
+class TestRollbackFloorAndUnwindCap:
+    """rollback_floor_cents and unwind_loss_cap_price, the one definition of
+    the unwind's loss cap: the NO leg's entry price less
+    ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT (kept within 1..99 cents), mirrored
+    onto the YES book as 1 - floor/100 and kept a valid level of the market's
+    grid, never above its top level (v2_top_of_grid_price)."""
+
+    def test_the_floor_is_the_entry_less_the_loss_cap(self):
+        assert scanner.rollback_floor_cents(0.62) == 62 - config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT
+        # Literal guard: at 12 cents this is 50 exactly, so a silent change to
+        # the constant fails here even though the line above would follow it
+        assert config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT == 12
+        assert scanner.rollback_floor_cents(0.62) == 50
+
+    def test_the_floor_rounds_before_it_truncates(self):
+        # 0.57 is stored as 0.5699999999999998; int() alone would make it 56
+        assert 0.57 * 100 < 57
+        assert scanner.rollback_floor_cents(0.57) == 45
+        assert scanner.rollback_floor_cents(0.5699999999999998) == 45
+
+    def test_the_floor_is_kept_within_one_to_ninety_nine_cents(self):
+        assert scanner.rollback_floor_cents(0.03) == 1
+        assert scanner.rollback_floor_cents(1.20) == 99
+
+    @pytest.mark.parametrize("structure, ranges", _GRIDS)
+    def test_the_cap_mirrors_the_floor_on_every_grid(self, structure, ranges):
+        market = _grid_market(structure, ranges)
+        for no_price in (0.23, 0.40, 0.57, 0.62, 0.85):
+            cap = scanner.unwind_loss_cap_price(no_price, market)
+            assert cap == Decimal(1) - Decimal(scanner.rollback_floor_cents(no_price)) / 100
+            # A level of the market's own grid where the cap sits
+            assert cap % tick_size_for_price(market, float(cap)) == 0
+        # The incident's NO price: 1 - (23 - 12) cents
+        assert scanner.unwind_loss_cap_price(0.23, market) == Decimal("0.89")
+
+    @pytest.mark.parametrize("structure, ranges", _GRIDS)
+    def test_the_cap_never_passes_the_markets_top_level(self, structure, ranges):
+        market = _grid_market(structure, ranges)
+        top = scanner.v2_top_of_grid_price(market)
+        for no_price in (0.0, 0.03, 0.05, 0.13, 0.5, 0.99, 1.20):
+            assert scanner.unwind_loss_cap_price(no_price, market) <= top
+        # A cheap NO leg clamps the floor to 1 cent: a cap of 0.99
+        assert scanner.unwind_loss_cap_price(0.05, market) == Decimal("0.99")
+
+    def test_the_top_of_the_grid_is_each_markets_highest_level(self):
+        assert scanner.v2_top_of_grid_price(_grid_market("linear_cent")) == Decimal("0.99")
+        assert scanner.v2_top_of_grid_price(_grid_market("deci_cent", _DECI_CENT)) == Decimal("0.999")
+        assert scanner.v2_top_of_grid_price(
+            _grid_market("center_deci_edge_centi_cent", _CENTI_EDGE)) == Decimal("0.9999")
+
+
+class TestUnwindReach:
+    """unwind_reach counts the YES asks on the NO leg's market (market B of a
+    time-series pair) at or under the unwind's loss cap, from the NO leg's
+    own price (DR-80)."""
+
+    @staticmethod
+    def _pair(b_structure="", b_ranges=None, pair_type="time_series"):
+        return SimpleNamespace(pair_type=pair_type,
+                               market_a=_grid_market(ticker="A1"),
+                               market_b=_grid_market(b_structure, b_ranges, ticker="B1"))
+
+    def test_a_seller_exactly_on_the_cap_counts(self):
+        # NO at 0.23: the cap is 0.89. 1 - 0.11 is the float the book reader
+        # makes of a 0.11 NO bid, and it counts
+        levels = tuple(_bids_to_ask_levels([["0.14", "6"], ["0.11", "50"], ["0.10", "200"]]))
+        assert scanner.unwind_reach(self._pair(), levels, 0.18, 0.23) == 56
+        # A tick above the cap does not
+        assert scanner.unwind_reach(self._pair(), ((0.86, 6.0), (0.8901, 50.0)), 0.18, 0.23) == 6
+
+    def test_the_no_legs_price_and_market_decide_never_the_yes_legs(self):
+        # leg_sides puts the NO leg on market B: its price sets the cap, and a
+        # change to market A's price moves nothing
+        levels = ((0.80, 10.0), (0.85, 10.0), (0.90, 10.0))
+        pair = self._pair()
+        assert scanner.unwind_reach(pair, levels, 0.18, 0.30) == 10   # cap 0.82
+        assert scanner.unwind_reach(pair, levels, 0.18, 0.27) == 20   # cap 0.85
+        assert scanner.unwind_reach(pair, levels, 0.60, 0.27) == 20
+        # No sellers reach nothing
+        assert scanner.unwind_reach(pair, (), 0.18, 0.27) == 0
+
+    def test_the_floor_clamps_at_one_cent(self):
+        # A 0.05 NO leg's floor is 1 cent, so the cap is 0.99: every seller
+        # to 0.99 counts, none above it, on whole-cent and centi-cent grids
+        levels = ((0.95, 5.0), (0.99, 5.0), (0.9950, 5.0))
+        assert scanner.unwind_reach(self._pair(), levels, 0.18, 0.05) == 10
+        assert scanner.unwind_reach(self._pair("center_deci_edge_centi_cent", _CENTI_EDGE),
+                                    levels, 0.18, 0.05) == 10
+
+    def test_a_deci_cent_market_counts_to_the_tenth_of_a_cent(self):
+        levels = ((0.889, 3.0), (0.890, 4.0), (0.891, 5.0))
+        assert scanner.unwind_reach(self._pair("deci_cent", _DECI_CENT),
+                                    levels, 0.18, 0.23) == 7
+
+    @pytest.mark.parametrize("pair_type", _OTHER_PAIR_TYPES, ids=_OTHER_PAIR_TYPE_IDS)
+    def test_any_other_pair_type_raises(self, pair_type):
+        with pytest.raises(ValueError, match="not a time-series pair type"):
+            scanner.unwind_reach(self._pair(pair_type=pair_type), ((0.80, 1.0),), 0.18, 0.23)
+
+
+class TestValidatePairPriceUnwindReach:
+    """
+    The last check before the orders drops a trade whose fresh book could
+    not let an unwind buy its NO leg back within the loss cap (DR-80), at the
+    NO price the trader is about to send.
+
+    The books are the 2026-12-02 incident's, when the bot bought 139 NO on the
+    later market at 0.23 and its unwind closed 6. Market A (the earlier
+    contract) rests NO bids 0.82 x 139: YES asks of 0.18 for the YES leg.
+    Market B (the later one) rests YES bids 0.77 x 139, NO asks of 0.23 for
+    the NO leg, and NO bids 0.14 x 6 and 0.10 x 200: YES asks of 0.86 x 6 and
+    0.90 x 200, the sellers an unwind buys from. At a 0.23 NO price the unwind
+    may pay at most 0.89 for YES, which reaches 6. Tiers off and a 0-1 band, so
+    no other check refuses the trade.
+    """
+
+    _TITLE = "will the government be fully funded"
+
+    @classmethod
+    def _run(cls, monkeypatch, caplog, x, b_no_bids=None, *, y=None):
+        # A TradeSpec's counts follow the market: x is market_a's (the YES
+        # leg), y market_b's (the NO leg, the count the unwind closes); y
+        # defaults to x, as for every time-series trade
+        close = datetime(2026, 12, 10, tzinfo=UTC)
+        mA = SimpleNamespace(ticker="KXGOVTFULLFUND-26DEC-26DEC10", title="A", subtitle="",
+                             event_ticker="EV-A", close_time=close, exchange_index=0,
+                             price_level_structure="", price_ranges=None)
+        mB = SimpleNamespace(ticker="KXGOVTFULLFUND-26DEC-27JAN01", title="B", subtitle="",
+                             event_ticker="EV-B", close_time=close + timedelta(days=22),
+                             exchange_index=0, price_level_structure="", price_ranges=None)
+        pair = CandidatePair(market_a=mA, market_b=mB, pA=0.18, pB=0.86, nA=0.82, nB=0.23,
+                             tradeable=True, canonical_title=cls._TITLE,
+                             pair_type="time_series")
+        books = {mA.ticker: {"yes": [], "no": [["0.82", "139"]]},
+                 mB.ticker: {"yes": [["0.77", "139"]],
+                             "no": ([["0.14", "6"], ["0.10", "200"]]
+                                    if b_no_bids is None else b_no_bids)}}
+        monkeypatch.setattr(scanner, "_fetch_orderbook", lambda client, ticker: books[ticker])
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            ok = validate_pair_price(
+                MagicMock(), SimpleNamespace(pair=pair, x=x, y=x if y is None else y),
+                settings=_live(tier_floors=False))
+        return ok, caplog.records
+
+    def test_the_incident_trade_is_dropped_word_for_word(self, monkeypatch, caplog):
+        ok, records = self._run(monkeypatch, caplog, 139)
+        assert ok is False
+        assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
+            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
+            "could close only 6.0 of the 139 NO contracts within the 12-cent unwind "
+            "loss cap; dropping"
+        ]
+
+    def test_the_count_its_unwind_could_close_passes(self, monkeypatch, caplog):
+        ok, records = self._run(monkeypatch, caplog, 6)
+        assert ok is True
+        assert not [r for r in records if r.levelno >= logging.WARNING]
+
+    def test_a_seller_exactly_on_the_cap_counts(self, monkeypatch, caplog):
+        # A NO bid of 0.11 is a YES ask of exactly 0.89, the cap: 6 + 50 reach
+        bids = [["0.14", "6"], ["0.11", "50"], ["0.10", "200"]]
+        assert self._run(monkeypatch, caplog, 56, bids)[0] is True
+        assert self._run(monkeypatch, caplog, 57, bids)[0] is False
+
+    def test_no_sellers_on_the_later_book_drops_the_trade_first(self, monkeypatch, caplog):
+        # No NO bids at all: no reference ask either, which drops it earlier
+        ok, records = self._run(monkeypatch, caplog, 6, [])
+        assert ok is False
+        assert any("has no YES ask on its book now" in r.getMessage() for r in records)
+
+    def test_a_passing_trade_logs_its_unwind_reach_and_a_drop_only_its_warning(
+            self, monkeypatch, caplog):
+        # A trade that passes: one INFO line, word for word
+        ok, records = self._run(monkeypatch, caplog, 6)
+        assert ok is True
+        assert [(r.levelno, r.getMessage()) for r in records
+                if r.getMessage().startswith("Unwind reach")] == [(
+                    logging.INFO,
+                    f"Unwind reach for '{self._TITLE}': the YES asks on the later market could "
+                    "close 6.0 NO contract(s) within the 12-cent loss cap; the trade holds 6")]
+        # A dropped trade: its WARNING only, no reach line
+        ok, records = self._run(monkeypatch, caplog, 139)
+        assert ok is False
+        assert not [r for r in records if r.getMessage().startswith("Unwind reach")]
+        assert len([r for r in records if r.levelno == logging.WARNING]) == 1
+
+    def test_the_no_legs_count_is_the_one_checked(self, monkeypatch, caplog):
+        # Market B buys NO (leg_sides), so its count, y, is what the unwind
+        # closes and what is checked; x is market A's YES count
+        ok, records = self._run(monkeypatch, caplog, 6, y=139)
+        assert ok is False
+        assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
+            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
+            "could close only 6.0 of the 139 NO contracts within the 12-cent unwind "
+            "loss cap; dropping"
+        ]
+        ok, records = self._run(monkeypatch, caplog, 139, y=6)
+        assert ok is True
+        assert any(r.getMessage().endswith("the trade holds 6") for r in records)
+
+    @classmethod
+    def _check_at(cls, monkeypatch, *, book_no_ask, spec_nb, x=139):
+        """Run the check with the later book's NO ask and the spec's NO price set apart."""
+        close = datetime(2026, 12, 10, tzinfo=UTC)
+        # Market B's YES bid is 1 - its NO ask
+        b_yes_bid = f"{1 - book_no_ask:.2f}"
+        books = {"A1": {"yes": [], "no": [["0.82", "139"]]},
+                 "B1": {"yes": [[b_yes_bid, "139"]], "no": [["0.14", "6"], ["0.10", "200"]]}}
+        mA = SimpleNamespace(ticker="A1", title="A", subtitle="", event_ticker="EV-A",
+                             close_time=close, exchange_index=0,
+                             price_level_structure="", price_ranges=None)
+        mB = SimpleNamespace(ticker="B1", title="B", subtitle="", event_ticker="EV-B",
+                             close_time=close + timedelta(days=22), exchange_index=0,
+                             price_level_structure="", price_ranges=None)
+        pair = CandidatePair(market_a=mA, market_b=mB, pA=0.18, pB=0.86, nA=0.82,
+                             nB=spec_nb, tradeable=True, canonical_title=cls._TITLE,
+                             pair_type="time_series")
+        monkeypatch.setattr(scanner, "_fetch_orderbook", lambda client, ticker: books[ticker])
+        return validate_pair_price(MagicMock(), SimpleNamespace(pair=pair, x=x, y=x),
+                                   settings=_live(tier_floors=False))
+
+    def test_the_cap_comes_from_the_price_the_trader_sends(self, monkeypatch, caplog):
+        # The spec's own NO price decides: on the same sellers, a spec priced
+        # at a NO of 0.20 (cap 0.92) reaches the 0.90 sellers too and passes
+        assert self._check_at(monkeypatch, book_no_ask=0.20, spec_nb=0.20) is True
+
+    def test_the_cap_ignores_a_cheaper_no_ask_on_the_fresh_book(self, monkeypatch, caplog):
+        # The fresh book's NO ask is 0.20 (a cap of 0.92 if it were read), but
+        # the trader sends the spec's 0.23: the cap is 0.89, which reaches
+        # only the 6 at 0.86, so 139 is dropped
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert self._check_at(monkeypatch, book_no_ask=0.20, spec_nb=0.23) is False
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
+            "could close only 6.0 of the 139 NO contracts within the 12-cent unwind "
+            "loss cap; dropping"
+        ]
+
+
+class TestEnrichmentRecordsTheUnwindSellers:
+    """_enrich_pair writes the later market's YES asks on every pair it prices
+    at its fills (CandidatePair.unwind_levels, DR-80), and a tradeable pair
+    whose YES asks, at the most it could buy, could buy back fewer NO
+    contracts than that gets one INFO line giving both numbers."""
+
+    _B_NO_BIDS = [["0.14", "6"], ["0.10", "200"]]
+
+    @staticmethod
+    def _books(b_no_bids, *, b_yes_bids=None):
+        a = {"yes": [], "no": [["0.82", "139"]]}
+        b = {"yes": [["0.77", "139"]] if b_yes_bids is None else b_yes_bids, "no": b_no_bids}
+        return a, b
+
+    @staticmethod
+    def _pair():
+        return _ts_candidate(gap_days=22, pA=0.18, pB=0.86, nB=0.23)
+
+    def _enrich(self, books):
+        lines = []
+
+        def log(level, msg, *args):
+            lines.append((level, msg % args))
+
+        priced, refused = scanner._enrich_pair(
+            self._pair(), *books, _AMPLE_BALANCE_CENTS, settings=_live(tier_floors=False),
+            cash_cents=None, log=log)
+        return priced, refused, lines
+
+    def test_a_priced_pair_carries_the_later_markets_yes_asks(self):
+        priced, refused, lines = self._enrich(self._books(self._B_NO_BIDS))
+        assert (priced.tradeable, refused) == (True, None)
+        assert priced.max_contracts == 139
+        assert priced.unwind_levels == tuple(_bids_to_ask_levels(self._B_NO_BIDS))
+        assert priced.pB == priced.unwind_levels[0][0]
+        assert [line for line in lines if "unwind loss cap" in line[1]] == [(
+            logging.INFO,
+            f"Pair '{priced.canonical_title}': at the most it could buy, 139 contract "
+            "pair(s) at an average NO price of 0.2300, the YES asks on the later market "
+            "could close 6.00 NO contract(s) within the 12-cent unwind loss cap")]
+
+    def test_no_line_when_the_sellers_cover_the_prices(self):
+        bids = [["0.14", "6"], ["0.12", "200"]]
+        priced, _refused, lines = self._enrich(self._books(bids))
+        assert priced.tradeable and priced.unwind_levels == tuple(_bids_to_ask_levels(bids))
+        assert not [line for line in lines if "unwind loss cap" in line[1]]
+
+    def test_a_refused_pair_still_carries_a_tuple_and_logs_no_reach(self):
+        # Market B crossed (its YES bid 0.90 above its 0.86 YES ask): refused,
+        # yet the levels it was priced on are recorded, never None
+        priced, refused, lines = self._enrich(
+            self._books(self._B_NO_BIDS, b_yes_bids=[["0.90", "139"]]))
+        assert refused == scanner.ENRICH_CROSSED
+        assert priced.unwind_levels == tuple(_bids_to_ask_levels(self._B_NO_BIDS))
+        assert not [line for line in lines if "unwind loss cap" in line[1]]
+        # No sellers at all: no reference either, refused, and the tuple is empty
+        priced, refused, _lines = self._enrich(self._books([]))
+        assert refused == scanner.ENRICH_NO_REFERENCE
+        assert priced.unwind_levels == ()
 
 
 class TestValidatePairPriceLogsFreshPrices:

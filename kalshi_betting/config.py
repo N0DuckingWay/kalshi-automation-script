@@ -1387,9 +1387,20 @@ CONFIRMED_FEE_MULTIPLIERS: frozenset[float] = frozenset({1.0})
 # with a reduce-only immediate-or-cancel bid (it fills what it can right away
 # and cancels the rest) capped at 1 - floor/100 dollars, where floor is the
 # entry price in cents less this, kept within 1..99 cents; see
-# trader._rollback_floor_cents and trader._v2_rollback_price. If the book has
-# moved further than that, what is left stays open and the pair is reported
-# as "rollback_failed" for a person to handle.
+# scanner.rollback_floor_cents and scanner.unwind_loss_cap_price, the one
+# definition the unwind order (trader._v2_rollback_price) reads. If the book
+# has moved further than that, what is left stays open and the pair is
+# reported as "rollback_failed" for a person to handle.
+#
+# It also bounds the size of every trade, live and in the backtest, where an
+# order book was read (DR-80; a pair priced with no book, such as the
+# backtest's no-book path, carries no later-market asks and skips this):
+# the sizer buys no more contract pairs than the later market's YES asks at or
+# under that cap could absorb, at the NO price the trade pays at that size
+# (scanner.unwind_reach, read by strategy's sizer), and the last price
+# check before the orders (scanner.validate_pair_price) drops a trade whose
+# fresh book no longer could. So on a book that holds still between the two
+# legs, the unwind closes the whole NO leg within this cap.
 #
 # The allowance must cover the whole bid-ask spread, because the NO leg was
 # bought at the ask and is closed at the bid: the spread alone is lost even
@@ -1524,9 +1535,11 @@ V2_FOK_KILL_ERROR_CODE        = "fill_or_kill_insufficient_resting_volume"
 # This is NOT the price submitted. The submitted bid is the bounded-loss
 # ceiling derived from ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT — (1 - floor/100),
 # ceiling-quantized onto the market's own tick grid — and this constant is only
-# the upper clamp applied to it (trader._v2_rollback_price(no_leg), via
-# min(derived_cap, this_clamp)). With the current ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT
-# value and _rollback_floor_cents(no_leg)'s [1, 99]-cent range, the derived cap can
+# the upper clamp applied to it (scanner.unwind_loss_cap_price, which
+# trader._v2_rollback_price(no_leg) reads, via min(derived_cap, this_clamp),
+# the clamp being scanner.v2_top_of_grid_price). With the current
+# ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT value and scanner.rollback_floor_cents'
+# [1, 99]-cent range, the derived cap can
 # never exceed 0.99 — i.e. this clamp cannot actually bind today, since 0.99
 # is already <= every regime's top-of-grid level. It is kept as a defensive
 # invariant (a future change to the floor's bound could otherwise push the

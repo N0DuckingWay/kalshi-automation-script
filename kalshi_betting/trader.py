@@ -20,6 +20,10 @@ Purpose:
     the YES leg does not fill, the NO leg is undone at once (the "rollback"
     or "unwind") by an order whose price is capped at the NO leg's entry less
     config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, never an unpriced order. The
+    sizer and the last price check before the orders hold every trade to as
+    many contract pairs as the later market's sellers could buy back under
+    that cap (scanner.unwind_reach), so a book that holds still between the
+    two legs lets the unwind close the whole NO leg. The
     unwind's count is always this pair's NO count, and it is sent only once
     this pair's NO order is known to have filled, so on a market the account
     already held it closes only this pair's contracts (Kalshi nets every trade
@@ -104,8 +108,11 @@ Dependencies:
     validate_pair_price); _http.py (signed requests, retried position reads
     and readers for error replies); auth.py (read_shard_balances);
     reporter.py (TradeResult); strategy.py (TradeSpec); and ApiException from
-    the kalshi_python_sync SDK. scanner's ceil_to_tick and v2_limit_price are
-    re-exported here as _ceil_to_tick and _v2_limit_price. Called by main.py
+    the kalshi_python_sync SDK. scanner's ceil_to_tick, v2_limit_price and
+    v2_top_of_grid_price are re-exported here as _ceil_to_tick,
+    _v2_limit_price and _v2_top_of_grid_price; the unwind's loss cap comes
+    from scanner.rollback_floor_cents and unwind_loss_cap_price, the cap the
+    sizer bounds each trade's size by. Called by main.py
     after select_portfolio() picks the trades.
     Selling also uses config.SALE_HEDGE_SLIPPAGE_TICKS, scanner.walk_bids and
     reporter.SaleResult, and reads seller.py's plans by field (never importing seller).
@@ -197,7 +204,6 @@ from .config import (
     ORDER_WRITE_BURST,
     ORDER_WRITES_PER_SECOND,
     PRICE_EPSILON,
-    ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT,
     SALE_HEDGE_SLIPPAGE_TICKS,
     TRADER_MAX_WORKERS,
     TRANSFER_PATH,
@@ -209,7 +215,6 @@ from .config import (
     V2_MAPPING_VERDICT_POLL_SECONDS,
     V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS,
     V2_ORDER_PATH,
-    V2_ROLLBACK_BID_PRICE_DOLLARS,
     V2_SELF_TRADE_PREVENTION_TYPE,
     LiveSettings,
     count_text,
@@ -224,9 +229,12 @@ from .scanner import (
     leg_prices,
     leg_sides,
     pair_held,
+    rollback_floor_cents,
     tick_size_for_price,
+    unwind_loss_cap_price,
     v2_bottom_of_grid_price,
     v2_limit_price,
+    v2_top_of_grid_price,
     validate_pair_price,
     walk_bids,
 )
@@ -806,60 +814,27 @@ def _rollback_floor_cents(no_leg: _Leg) -> int:
     """
     Lowest NO price per contract, in cents, the unwind of a NO leg may take.
 
-    It is the NO leg's scanned entry price less
-    ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, kept within 1..99 cents.
-    _v2_rollback_price turns it into the unwind bid's cap of 1 - floor/100 on
-    the YES book, so a collapsed book stops the unwind instead of taking an
-    unbounded loss; _rollback_no_leg reports whatever is left open as
-    "rollback_failed".
+    The NO leg's entry price less ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, kept
+    within 1..99 cents, from scanner.rollback_floor_cents, the one place that
+    arithmetic is written (the sizer and the pre-execution check bound each
+    trade's size with it too). _v2_rollback_price turns it into the unwind
+    bid's cap.
 
     Args:
         no_leg (_Leg): The NO leg being unwound (see _ordered_legs). Uses
-            no_leg.price_dollars, its scanned entry price in dollars (0, 1).
+            no_leg.price_dollars, its entry price in dollars (0, 1).
 
     Returns:
         int: The floor in cents, always within [1, 99].
     """
-    # round() BEFORE int: this bound is deliberately cent-quantized regardless
-    # of the market's own tick grid, and no_leg.price_dollars (pair.nB of a
-    # time_series pair) is generally NOT a clean cent value by the time it
-    # reaches here — scanner.enrich_with_orderbook_prices
-    # replaces the raw best-ask with a depth-weighted average across qualifying
-    # book levels, so it can land anywhere in (0, 1) as a float (e.g. 0.57
-    # stored as 0.5699999999999998), which int() alone would truncate to 56.
-    entry_cents = int(round(no_leg.price_dollars * 100))
-    return max(1, min(99, entry_cents - ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT))
+    # Cross-module: the floor the trade was sized under, from its one definition
+    return rollback_floor_cents(no_leg.price_dollars)
 
 
-def _v2_top_of_grid_price(market: Any) -> Decimal:
-    """
-    Highest tradeable bid level on one market's own tick grid, in dollars.
-
-    config.V2_ROLLBACK_BID_PRICE_DOLLARS is the finest-grid target ($0.0001
-    ticks); this floors it onto the grid of the band that contains it — floor,
-    not ceiling, because rounding up would leave the open unit interval (1 is a
-    settlement value, not a tradeable level). The result is 0.99 on a
-    linear-cent grid, 0.999 on deci-cent, 0.9999 on a centi-cent edge band.
-
-    Split out of _v2_rollback_price so the top-of-grid level has ONE definition:
-    the rollback uses it as the upper clamp on its loss-floored bid, _sale_limit
-    as the upper clamp on a sale's price, and the human-run V2 probe's
-    unfillable-ask step submits at exactly this level.
-    (Named without the module reference on purpose — a pipeline module must
-    stay textually as well as structurally free of that tool; a test asserts
-    it.) A flat 0.99 would fail to cross asks resting in (0.99, 1) on sub-cent
-    regimes.
-
-    Args:
-        market (Any): The market whose grid to use. Any object exposing
-            price_level_structure / price_ranges.
-
-    Returns:
-        Decimal: The highest valid price level on this market's grid.
-    """
-    target = Decimal(V2_ROLLBACK_BID_PRICE_DOLLARS)
-    # Cross-module: scanner's rounding down onto a grid, which a NO sale's bid uses too
-    return floor_to_tick(target, tick_size_for_price(market, float(target)))
+# The market's highest valid level, defined in scanner (v2_top_of_grid_price);
+# re-exported under this name, which _sale_limit and the human-run order-path
+# check read
+_v2_top_of_grid_price = v2_top_of_grid_price
 
 
 def _v2_rollback_price(no_leg: _Leg) -> Decimal:
@@ -867,35 +842,27 @@ def _v2_rollback_price(no_leg: _Leg) -> Decimal:
     Price of the bid that unwinds a filled NO leg, in dollars.
 
     Holding NO is the same as being short YES, so the unwind buys YES back.
-    Its price is capped at 1 - _rollback_floor_cents(no_leg)/100: paying more
+    Its price is capped at 1 - floor/100 (_rollback_floor_cents): paying more
     for the YES would lose more than ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT per
-    contract. The bid fills only what rests at or under the cap, so a
-    collapsed book leaves part or all of the position open, which is reported
-    as "rollback_failed".
-
-    The cap is rounded UP onto the grid of the price band it falls in, so the
-    bid is always a valid level; that can loosen the cap by less than one
-    tick. The cap is a whole-cent price and every grid contains whole cents,
-    so today the rounding changes nothing. It is then kept at or below
-    _v2_top_of_grid_price(market), the market's highest valid level.
+    contract. The cap is rounded up onto the market's grid and kept at or
+    under its top level, all in scanner.unwind_loss_cap_price, the same price
+    the sizer and the pre-execution check counted this trade's sellers under
+    (scanner.unwind_reach), so a book that held still between the two legs
+    closes the whole NO leg. The bid fills only what rests at or under the
+    cap, so a book that moved leaves part or all of the position open, which
+    is reported as "rollback_failed".
 
     Args:
         no_leg (_Leg): The NO leg being unwound. Uses no_leg.price_dollars
-            (its scanned NO entry, dollars) and no_leg.market (the tick grid).
+            (its NO entry, dollars) and no_leg.market (the tick grid).
 
     Returns:
         Decimal: The bid price in dollars: a valid grid level, no higher than
             the capped price or the market's top level.
     """
-    market = no_leg.market
-    # The loss floor mirrored onto the YES book: closing the NO at floor cents
-    # is a YES buy-back at (1 - floor) dollars
-    cap = Decimal("1") - Decimal(_rollback_floor_cents(no_leg)) / Decimal("100")
-    # Round up onto the grid of the band the cap sits in, so the bid is a
-    # valid level (a no-op today: the cap is whole cents; see docstring)
-    cap = _ceil_to_tick(cap, tick_size_for_price(market, float(cap)))
-    # Top-of-grid clamp: the highest level this market can actually quote
-    return min(cap, _v2_top_of_grid_price(market))
+    # Cross-module: the same cap the sizer and the pre-execution check counted
+    # this trade's sellers under
+    return unwind_loss_cap_price(no_leg.price_dollars, no_leg.market)
 
 
 def _format_price(p: Decimal) -> str:
@@ -1721,8 +1688,10 @@ def pre_execution_check(client: Any, portfolio: list, *,
     Fetches both order books for each spec in parallel and drops any whose gap
     threshold is no longer met or whose available depth is less than the intended
     contract count, or whose fresh book keeps no level with an edge after the
-    fee, or (time-series) whose later book has no YES ask or whose spread tops
-    the run's band ceiling (scanner.validate_pair_price). This reduces the
+    fee, or (time-series) whose later book has no YES ask, whose spread tops
+    the run's band ceiling, or whose later market's YES asks could not buy the
+    NO leg's count back within the unwind's loss cap at the NO price about to
+    be sent (DR-80) (scanner.validate_pair_price). This reduces the
     window between price observation and order submission, lowering the chance
     of submitting against a stale price. Each drop is logged once, with its
     reason, by validate_pair_price (or by the exception handler here), and
