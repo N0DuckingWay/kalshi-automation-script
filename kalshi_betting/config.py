@@ -1976,19 +1976,28 @@ class DailyRuns:
                      for hour, minute in self.times)
 
 
-# When the scheduler starts a live run: every day at 07:00 and 21:00 Pacific
-# time (SCHEDULED_RUN's zone, the bot's own clock), on the host's clock
-# (scheduler.py). Both are clear of Kalshi's nightly maintenance window around
-# 00:30 Pacific, when every shard reports trading inactive and a run scans
-# nothing (a blind 21:00 run's hourly retries do reach into it). The shortest
-# gap between two runs (10 hours) is longer than a blind-run retry chain
-# started at a run time (SCHEDULER_BLIND_MAX_RETRIES hourly attempts), so such
-# a chain ends before the next run; one a startup catch-up starts at another
-# hour can still cross a run time. The backtest
-# does not follow these times: it enters trades once a week, at
-# SCHEDULED_RUN. scheduler.py binds this at import: tests patch
-# scheduler.SCHEDULER_RUN_TIMES, never config.*.
-SCHEDULER_RUN_TIMES = DailyRuns(times=((7, 0), (21, 0)), timezone=SCHEDULED_RUN.timezone)
+# When the scheduler starts a live run: every hour on the hour, 01:00 through
+# 23:00 Pacific time (SCHEDULED_RUN's zone, the bot's own clock), on the host's
+# clock (scheduler.py). 00:00 is left out because Kalshi's nightly maintenance
+# window sits around 00:30 Pacific, when every shard reports trading inactive
+# and a run scans nothing. That is 23 runs a day, and the longest gap between
+# two runs is 2 hours (23:00 to 01:00).
+#
+# Pacific clocks change at 02:00. On the spring day the clock jumps from 01:59
+# to 03:00, so the 02:00 job comes due at 03:00 together with the 03:00 job:
+# the first of them runs the bot for the 03:00 slot and the other is skipped,
+# so that day has one run at 03:00 and no 02:00 run. The scheduler's startup
+# clock check logs this as a CRITICAL line on every start, because it looks
+# two years ahead and always finds a spring change; the line is expected and
+# nothing else is wrong. On the autumn day 01:00 happens twice and the daemon
+# runs once, at the first.
+#
+# A run slot that scans nothing is not retried (SCHEDULER_BLIND_MAX_RETRIES is
+# 0): the next hourly run is the retry. The backtest does not follow these
+# times: it enters trades once a week, at SCHEDULED_RUN. scheduler.py binds
+# this at import: tests patch scheduler.SCHEDULER_RUN_TIMES, never config.*.
+SCHEDULER_RUN_TIMES = DailyRuns(
+    times=tuple((hour, 0) for hour in range(1, 24)), timezone=SCHEDULED_RUN.timezone)
 
 # Maximum seconds a run the scheduler starts may take before it is killed (4
 # hours), so a hung run (for example a network stall inside the SDK) cannot
@@ -2011,15 +2020,14 @@ SCHEDULER_STATE_FILENAME = "scheduler_state.json"
 
 # A run that exits EXIT_NO_TRADEABLE_SHARDS (exchange-wide halt) is retried
 # after this many seconds, at most SCHEDULER_BLIND_MAX_RETRIES times per
-# slot, so a maintenance window overlapping a scheduled run does not silently
-# cost that run (TS-01). Hourly x4 covers a four-hour outage while keeping
-# the scan close to the intended slot, and a chain started at a run time
-# ends before the next one (the runs are at least 10 hours apart,
-# SCHEDULER_RUN_TIMES). Bounded on purpose:
-# a longer outage stops retrying after the cap and scheduler_state.json
-# records the attempts.
+# slot (TS-01). The cap is 0 while runs are hourly (SCHEDULER_RUN_TIMES): the
+# next hourly run is the retry, and a retry chain would put a second run in the
+# same hour as the next slot. With runs further apart, a cap of N retries at
+# SCHEDULER_BLIND_RETRY_SECONDS spacing must end before the next run, so
+# SCHEDULER_BLIND_RETRY_SECONDS * SCHEDULER_BLIND_MAX_RETRIES stays under the
+# shortest gap between runs. scheduler_state.json records the attempts.
 SCHEDULER_BLIND_RETRY_SECONDS = 3600
-SCHEDULER_BLIND_MAX_RETRIES   = 4
+SCHEDULER_BLIND_MAX_RETRIES   = 0
 
 # ── Process exit-code contract ────────────────────────────────────────────────
 # main.py's process exit code is the only signal the scheduler (a separate
