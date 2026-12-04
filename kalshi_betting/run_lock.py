@@ -14,12 +14,18 @@ Purpose:
     Kalshi account, and two at once would size on the same balance and could
     pick the same pairs.
 
+    It also holds a second lock of the same kind for the scheduler daemon
+    (config.SCHEDULER_LOCK_FILE, acquire_scheduler / scheduler_held /
+    scheduler_holder), so only one scheduler runs on this machine.
+
 Dependencies:
-    Imports config (the lock file's path, the waits, and PROJECT_ROOT, which
+    Imports config (the lock files' paths, the waits, and PROJECT_ROOT, which
     the holder record names). main.py imports it to take the lock;
-    scheduler.py reads its holder record for its exit-50 message; and
-    defaults_server.py checks it with held() before it offers a real-money
-    run, naming the run in the way with holder().
+    scheduler.py reads its holder record for its exit-50 message and takes the
+    scheduler lock while it runs; and defaults_server.py checks the live-run
+    lock with held() before it offers a real-money run, naming the run in the
+    way with holder(), and the scheduler lock with scheduler_held() before it
+    offers to start a scheduler.
 
 Notes:
     The lock is an flock on config.LIVE_RUN_LOCK_FILE, read at call time so
@@ -99,7 +105,38 @@ class LockHolder:
 
 def acquire() -> int | None:
     """
-    Take the run lock, retrying for a moment if another process holds it.
+    Take the live-run lock (config.LIVE_RUN_LOCK_FILE); see _acquire.
+
+    Returns:
+        int | None: The open file descriptor holding the lock, or None when
+            another process still holds it.
+
+    Raises:
+        OSError: When the lock file cannot be made, opened, locked or written.
+    """
+    return _acquire(config.LIVE_RUN_LOCK_FILE)
+
+
+def acquire_scheduler() -> int | None:
+    """
+    Take the scheduler daemon's lock (config.SCHEDULER_LOCK_FILE); see _acquire.
+
+    scheduler.main() holds it for as long as the daemon lives, so a second
+    daemon on this machine finds it taken and stops.
+
+    Returns:
+        int | None: The open file descriptor holding the lock, or None when
+            another scheduler holds it.
+
+    Raises:
+        OSError: When the lock file cannot be made, opened, locked or written.
+    """
+    return _acquire(config.SCHEDULER_LOCK_FILE)
+
+
+def _acquire(path) -> int | None:
+    """
+    Take a lock, retrying for a moment if another process holds it.
 
     Creates the lock file's folder when needed, then tries an exclusive flock
     every config.LIVE_RUN_LOCK_POLL_SECONDS until config.LIVE_RUN_LOCK_WAIT_SECONDS
@@ -108,6 +145,9 @@ def acquire() -> int | None:
     making or opening the file propagates: the run then stops with an error
     (exit 1), never with EXIT_RUN_IN_PROGRESS, which the scheduler counts as
     a done slot.
+
+    Args:
+        path (pathlib.Path): The lock file.
 
     Returns:
         int | None: The open file descriptor holding the lock (close it to
@@ -118,7 +158,6 @@ def acquire() -> int | None:
         OSError: When the lock file's folder or the file cannot be made or
             opened, or the lock or the record cannot be written.
     """
-    path = config.LIVE_RUN_LOCK_FILE
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     deadline = time.monotonic() + config.LIVE_RUN_LOCK_WAIT_SECONDS
@@ -146,11 +185,34 @@ def acquire() -> int | None:
 
 def held() -> bool:
     """
-    Tell whether a live trading run holds the lock now, without keeping it.
+    Tell whether a live trading run holds the live-run lock now; see _held.
+
+    Returns:
+        bool: True when held, or when it cannot be checked.
+    """
+    return _held(config.LIVE_RUN_LOCK_FILE)
+
+
+def scheduler_held() -> bool:
+    """
+    Tell whether a scheduler daemon holds its lock now; see _held.
+
+    Returns:
+        bool: True when held, or when it cannot be checked.
+    """
+    return _held(config.SCHEDULER_LOCK_FILE)
+
+
+def _held(path) -> bool:
+    """
+    Tell whether some process holds a lock now, without keeping it.
 
     Takes a shared lock and drops it at once, so a run starting at the same
     moment finds the lock taken for an instant only, which acquire()'s retry
     rides out.
+
+    Args:
+        path (pathlib.Path): The lock file.
 
     Returns:
         bool: True when the lock is held through any other open of the file
@@ -160,7 +222,7 @@ def held() -> bool:
             False when no lock file exists or it is free.
     """
     try:
-        fd = os.open(config.LIVE_RUN_LOCK_FILE, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY)
     except FileNotFoundError:
         return False
     except OSError:
@@ -176,18 +238,41 @@ def held() -> bool:
 
 def holder() -> LockHolder:
     """
-    Read the lock file's record of the current holder.
+    Read the live-run lock file's record of its holder; see _holder.
+
+    Returns:
+        LockHolder: The recorded holder.
+    """
+    return _holder(config.LIVE_RUN_LOCK_FILE)
+
+
+def scheduler_holder() -> LockHolder:
+    """
+    Read the scheduler lock file's record of its holder; see _holder.
+
+    Returns:
+        LockHolder: The recorded holder.
+    """
+    return _holder(config.SCHEDULER_LOCK_FILE)
+
+
+def _holder(path) -> LockHolder:
+    """
+    Read a lock file's record of the current holder.
 
     The record is the last one a run wrote, so it names the current holder
     only while the lock is held; it is for messages, never for deciding
     whether a run may trade.
+
+    Args:
+        path (pathlib.Path): The lock file.
 
     Returns:
         LockHolder: The recorded pid, checkout and start time; each None when
             the file is missing, unreadable or does not say.
     """
     try:
-        record = json.loads(config.LIVE_RUN_LOCK_FILE.read_text(encoding="utf-8"))
+        record = json.loads(path.read_text(encoding="utf-8"))
         pid, checkout, started = (record.get("pid"), record.get("checkout"),
                                   record.get("started_at"))
     except (OSError, ValueError, AttributeError):
