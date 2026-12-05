@@ -31,7 +31,9 @@ Dependencies:
     strategy.py.
     Imports PROJECT_ROOT, create_new_output, count_text (writes the held
     count of an add-on exactly), fee_leg_exact (a sale row's fees), the sale
-    kinds (SALE_KIND_TAKE_PROFIT, SALE_KIND_KELLY_TRIM) and the
+    kinds (SALE_KIND_TAKE_PROFIT, SALE_KIND_KELLY_TRIM), SCHEDULED_RUN
+    (whose time zone, Pacific, is the clock every time this module writes
+    is on; bound at import, so a test patches reporter.SCHEDULED_RUN) and the
     run result's constants (LIVE_RUN_RESULT_FORMAT, RUN_REPORT_MAX_WARNINGS,
     RUN_REPORT_LINE_MAX_CHARS) from config.py. Exports the TradeResult and
     SaleResult dataclasses (built by trader.py), the two public write
@@ -46,6 +48,9 @@ Dependencies:
     PROD_LOG_PATH up when it reads, and matches the fallback copies' name
     pattern, the columns it reads and that Notes start, so those change only
     together with live_portfolio's _FALLBACK_LOG, _LOG_HEADERS and _SALE_NOTE.
+    The Date and Time it writes are on the bot's own clock (Pacific time,
+    _log_clock), whatever time zone this computer is set to, and
+    live_portfolio reads them back in that zone; the two change together.
 
 Notes:
     The TradeResult dataclass is defined here (not in trader.py) because reporter.py
@@ -101,6 +106,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
+from zoneinfo import ZoneInfoNotFoundError
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -113,6 +119,7 @@ from .config import (
     RUN_REPORT_MAX_WARNINGS,
     SALE_KIND_KELLY_TRIM,
     SALE_KIND_TAKE_PROFIT,
+    SCHEDULED_RUN,
     count_text,
     create_new_output,
     fee_leg_exact,
@@ -260,6 +267,36 @@ _SALE_WHOLE_STATUSES = ("sold", "simulated")
 # Market cell of a paid-out partner (the settled other market of a lone held
 # market's pair): no sale order goes there, so live_portfolio skips it
 PAID_OUT_MARKET = "(paid out)"
+
+
+def _log_clock() -> datetime:
+    """
+    Read the time now on the bot's own clock, for every time this module writes.
+
+    The bot's clock is the time zone of config.SCHEDULED_RUN (Pacific time),
+    the zone its runs and its wait rules keep. Every Date, Time, banner and
+    file name written here uses it, whatever time zone this computer is set
+    to, so a trip that moves the computer to another zone never moves a
+    logged time. The Live trading tab (live_portfolio._log_readings) reads
+    the trade log's times back in the same zone, to match each logged
+    purchase to the Kalshi order that made it.
+
+    If that zone cannot be loaded (a damaged time-zone database), this
+    computer's own zone is used instead, with a warning: a row an hour off
+    is better than a trade-log write that fails after real orders were sent.
+    The banner names the zone used either way (_write_separator_row).
+
+    Returns:
+        datetime: Now, in the bot's zone (or this computer's, as above).
+    """
+    now = datetime.now(UTC)
+    try:
+        return now.astimezone(SCHEDULED_RUN.zone())
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        logging.warning("The bot's time zone %r could not be loaded (%s: %s): this run's "
+                        "trade-log times are in this computer's own time zone instead",
+                        SCHEDULED_RUN.timezone, type(exc).__name__, exc)
+        return now.astimezone()
 
 
 def _apply_header_row(ws, fill: PatternFill) -> None:
@@ -583,10 +620,12 @@ def _write_separator_row(
     Add one grey banner row above a batch of rows: time, cash before and after, and counts.
 
     The shared trade log and the fallback file both use it; a non-empty run_note goes at the end.
+    The time is followed by its zone's short name ("PST" or "PDT" on the
+    bot's clock), so a reader of the log knows which zone its times are in.
 
     Args:
         ws: The worksheet to add the row to.
-        run_ts (datetime): When this run happened.
+        run_ts (datetime): When this run happened, with its zone (_log_clock).
         balance_before (float): Cash on all shards together before these rows' orders, in dollars.
         balance_after (float): The same after them.
         n_results (int): How many trade results the rows below hold.
@@ -595,7 +634,7 @@ def _write_separator_row(
     """
     sep_row = ws.max_row + 1
     sep_cell = ws.cell(row=sep_row, column=1,
-                       value=f"── Run: {run_ts.strftime('%Y-%m-%d %H:%M')}  |  "
+                       value=f"── Run: {run_ts.strftime('%Y-%m-%d %H:%M %Z')}  |  "
                              f"Balance before: ${balance_before:.2f}  →  "
                              f"after: ${balance_after:.2f}  |  "
                              f"{n_results} trade(s)"
@@ -743,8 +782,9 @@ def _append_locked(results: list, balance_before: float, balance_after: float, *
         ws.title = "Trade Log"
         _apply_header_row(ws, _HEADER_FILL_PROD)
 
-    # Use local time for the separator row so timestamps are human-readable
-    run_ts = datetime.now(UTC).astimezone()
+    # The bot's own clock (Pacific), whatever zone this computer is in, so the
+    # Live trading tab reads these times back right
+    run_ts = _log_clock()
     _write_separator_row(ws, run_ts, balance_before, balance_after, len(results),
                          run_note=run_note, n_sales=len(sales))
     _write_sale_rows(ws, sales, run_ts)
@@ -783,7 +823,7 @@ def _write_fallback_log(results: list, balance_before: float, balance_after: flo
             project folder ("-N" added when that name is taken), the pattern
             live_portfolio.trade_log_paths reads it back by.
     """
-    run_ts = datetime.now(UTC).astimezone()
+    run_ts = _log_clock()
     # Microseconds keep two near-simultaneous fallbacks off the collision path at
     # all (preserving the existing sort order), and create_new_output guarantees
     # they cannot overwrite each other even if they do collide (TS-18). The name
@@ -882,7 +922,7 @@ def write_dev_simulation(
             a "-1", "-2", … stem suffix on collision — see
             config.create_new_output).
     """
-    run_ts   = datetime.now(UTC).astimezone()
+    run_ts   = _log_clock()
     # Microseconds plus exclusive creation, same reasoning as
     # _write_fallback_log: two dev runs finishing in one second must not
     # overwrite each other's simulation (TS-18)
@@ -899,7 +939,7 @@ def write_dev_simulation(
     # Run summary in row 2
     summary_cell = ws_trades.cell(
         row=2, column=1,
-        value=(f"DEV SIMULATION  |  Run: {run_ts.strftime('%Y-%m-%d %H:%M')}  |  "
+        value=(f"DEV SIMULATION  |  Run: {run_ts.strftime('%Y-%m-%d %H:%M %Z')}  |  "
                f"Balance: ${balance_cents / 100:.2f}  |  "
                f"{len(results)} simulated trade(s)")
     )
