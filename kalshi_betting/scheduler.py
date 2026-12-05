@@ -26,6 +26,12 @@ Dependencies:
     isolate run-time errors and capture stdout/stderr separately. Entry point for
     `python3 -m kalshi_betting.scheduler`.
 
+    Each run it starts is recorded in PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME and
+    writes its result beside the record (main.py --result-file), which the
+    dashboard's Scheduler tab lists. The daemon holds the machine's scheduler
+    lock (run_lock.acquire_scheduler) while it lives, so only one runs;
+    --log-file-only (how the defaults server starts it) drops the console log.
+
 Notes:
     The scheduler runs the bot in production mode (--mode prod) with no live
     toggle flag, so a scheduled run trades exactly the saved live defaults
@@ -83,6 +89,7 @@ import json
 import logging
 import logging.handlers
 import pathlib
+import secrets
 import subprocess
 import sys
 import time
@@ -102,6 +109,7 @@ from .config import (
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
     PROJECT_ROOT,
+    SCHEDULED_RUNS_DIRNAME,
     SCHEDULER_BLIND_MAX_RETRIES,
     SCHEDULER_BLIND_RETRY_SECONDS,
     SCHEDULER_JOB_TIMEOUT_SECONDS,
@@ -144,6 +152,49 @@ def _state_file_path() -> Path:
             ("scheduler_state.json").
     """
     return PROJECT_ROOT / SCHEDULER_STATE_FILENAME
+
+
+def _new_run_record() -> tuple[Path, dict]:
+    """
+    Name the record of a run about to start, in PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME.
+
+    The record is "<UTC start>-<8 hex digits>.json"; the run writes its result
+    beside it as "<same name>.result.json" (main.py --result-file). The
+    dashboard's Scheduler tab reads both.
+
+    Returns:
+        tuple[Path, dict]: The record's path and its first contents
+            (started_at in UTC; finished_at, exit_code and error all None).
+    """
+    started = datetime.now(UTC)
+    name = f"{started:%Y%m%dT%H%M%SZ}-{secrets.token_hex(4)}.json"
+    record = {"started_at": f"{started:%Y-%m-%dT%H:%M:%SZ}", "finished_at": None,
+              "exit_code": None, "error": None}
+    return PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME / name, record
+
+
+def _write_run_record(path: Path, record: dict, **ending: Any) -> None:
+    """
+    Write a run's record whole (a staging file renamed over it); never raises.
+
+    The record only feeds the dashboard's table, so a write that fails is
+    logged and the run goes on: it must never stop a trading run.
+
+    Args:
+        path (Path): The record's path.
+        record (dict): The record, updated in place with `ending`.
+        **ending (Any): When the run has ended: exit_code and error. Giving any
+            also stamps finished_at.
+    """
+    if ending:
+        record.update(ending, finished_at=f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staging = path.with_name(f".{path.name}.tmp")
+        staging.write_text(json.dumps(record), encoding="utf-8")
+        staging.replace(path)
+    except OSError as exc:
+        logging.warning("Could not write the run record %s: %s", path, exc)
 
 
 def _decode(stream) -> str:
@@ -712,12 +763,18 @@ def run_job(retries: int = 0) -> None:
     # restart until one attempt happens to finish cleanly.
     _save_state(last_slot=slot, started_at=started_at, finished_at=None,
                 exit_code=None, retries=retries)
+    # What the dashboard's Scheduler tab lists: this record, and the result the
+    # run writes beside it
+    record_path, record = _new_run_record()
+    _write_run_record(record_path, record)
+    result_path = record_path.with_suffix(".result.json")
 
     try:
         # Use sys.executable to ensure the subprocess uses the same Python environment
         # (venv, conda, etc.) as the scheduler itself
         result = subprocess.run(
-            [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod"],
+            [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
+             "--result-file", str(result_path)],
             capture_output=True,
             text=True,
             # Run from the project root so relative paths in main.py resolve correctly
@@ -730,6 +787,8 @@ def run_job(retries: int = 0) -> None:
             "Job killed after %ds timeout.\nPartial stdout:\n%s\nPartial stderr:\n%s",
             SCHEDULER_JOB_TIMEOUT_SECONDS, _decode(exc.stdout), _decode(exc.stderr),
         )
+        _write_run_record(record_path, record, exit_code=None,
+                          error="stopped at the scheduler's time limit")
         _save_state(
             last_slot=slot, started_at=started_at,
             finished_at=datetime.now(), exit_code=None, retries=retries,
@@ -737,11 +796,15 @@ def run_job(retries: int = 0) -> None:
         return
     except OSError as exc:
         logging.error("Failed to spawn bot subprocess: %s", exc)
+        _write_run_record(record_path, record, exit_code=None,
+                          error=f"could not be started: {exc}")
         _save_state(
             last_slot=slot, started_at=started_at,
             finished_at=datetime.now(), exit_code=None, retries=retries,
         )
         return
+
+    _write_run_record(record_path, record, exit_code=result.returncode, error=None)
 
     if result.stdout:
         logging.info("stdout:\n%s", result.stdout)
@@ -967,7 +1030,7 @@ def _check_live_defaults() -> None:
                       "Trading tab (./start_dashboard.sh)", PROJECT_ROOT)
 
 
-def _setup_logging(log_path: pathlib.Path) -> None:
+def _setup_logging(log_path: pathlib.Path, *, console: bool = True) -> None:
     """
     Configure root logging with both a console handler and a rotating file
     handler.
@@ -990,6 +1053,9 @@ def _setup_logging(log_path: pathlib.Path) -> None:
 
     Args:
         log_path (pathlib.Path): Path to the log file to append to.
+        console (bool): Keyword-only. Whether to log to the console too
+            (default); False when the defaults server starts the daemon, whose
+            console output nothing reads.
 
     Returns:
         None
@@ -999,7 +1065,7 @@ def _setup_logging(log_path: pathlib.Path) -> None:
         format="%(asctime)s %(levelname)-8s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=[
-            logging.StreamHandler(),
+            *((logging.StreamHandler(),) if console else ()),
             logging.handlers.RotatingFileHandler(
                 log_path, maxBytes=5 * 1024 * 1024, backupCount=3, delay=True,
             ),
@@ -1022,7 +1088,16 @@ def main() -> None:
     """
     # The daemon logs to its OWN file — see _SCHEDULER_LOG_PATH for why it
     # must not share kalshi_arb.log with the subprocess that rotates it.
-    _setup_logging(_SCHEDULER_LOG_PATH)
+    # --log-file-only is how the defaults server starts it (the dashboard's
+    # Scheduler tab)
+    _setup_logging(_SCHEDULER_LOG_PATH, console="--log-file-only" not in sys.argv[1:])
+
+    # One scheduler on this machine: the lock is never closed, so it is held
+    # until the process ends, however it ends
+    if run_lock.acquire_scheduler() is None:
+        logging.error("A scheduler is already running on this machine (%s), so this one "
+                      "stops.", run_lock.scheduler_holder().describe())
+        sys.exit(1)
 
     # Check the host's clock before any catch-up run, and only after
     # _setup_logging: an earlier log call would install Python's default

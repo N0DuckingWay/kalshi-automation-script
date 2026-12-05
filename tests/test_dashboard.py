@@ -1605,7 +1605,7 @@ class TestScenarioExplorerControls:
         labels = [m["label"] for m in metrics]
         for m, t in zip(metrics, cap["titles"], strict=True):
             # A figure of the trades names the cap; k-hat does not depend on it
-            if m["key"] in ("empirical_k", "khat_minus_k"):
+            if m["key"] in ("empirical_k", "khat_minus_k", "brier", "log_loss"):
                 assert t == f"{m['label']} by spread band x k — {pop}"
             else:
                 assert t == f"{m['label']} by spread band x k, cap not recorded — {pop}"
@@ -4525,6 +4525,8 @@ class TestEmpiricalKHatByBand:
 
     KHAT = "Empirical k̂ (pooled per band)"
     DELTA = "k̂ − k (pooled per band, minus the column's k)"
+    BRIER = "Brier score of k × mid spread (pooled per band)"
+    LOG_LOSS = "Log loss of k × mid spread (pooled per band)"
 
     @staticmethod
     def _sweep() -> BacktestSweep:
@@ -4570,7 +4572,7 @@ class TestEmpiricalKHatByBand:
         metrics = self._metrics(section)
         trades = metrics["Trade count"]["z"]
         for label, spec in metrics.items():
-            if label in (self.KHAT, self.DELTA):
+            if label in (self.KHAT, self.DELTA, self.BRIER, self.LOG_LOSS):
                 assert spec["custom"] == "empirical_k_n", label
             else:
                 assert spec["customdata"] == trades, label
@@ -7773,8 +7775,8 @@ class TestFilterScript:
         # page Python renders when that tier-off run IS the run it is given:
         # every redrawn chart but the k-hat one (which regroups a calibration,
         # not trades) and the interval-discount one (tier-on whatever the
-        # choice), every card but the two k-hat ones (the tier-off group's,
-        # below) and every table Python writes
+        # choice), every card but the k-hat ones and the forecast scores (the
+        # tier-off group's, below) and every table Python writes
         sweep = _flt_sweep_tiers()
         page = self._page(monkeypatch, tmp_path, sweep, _FLT_SERIES_TIERS)
         data = TestFilterPage._data(page)
@@ -7802,7 +7804,7 @@ class TestFilterScript:
                         assert got[key] == trace[key], (cid, i, key)
         kpis = dict(re.findall(r'<div id="kpi-([a-z_]+)" style="[^"]*">(.*?)</div>',
                                python_page))
-        khat = {"khat", "khat_delta", "khat_note"}
+        khat = {"khat", "khat_delta", "khat_note", "khat_brier", "khat_log_loss"}
         shown = {k[4:]: v for k, v in snap["text"].items() if k.startswith("kpi-")}
         assert {k: v for k, v in shown.items() if k not in khat and not k.startswith("kd_")} \
             == {k: v for k, v in kpis.items() if k not in khat and not k.startswith("kd_")}
@@ -7810,6 +7812,7 @@ class TestFilterScript:
         assert (shown["khat"], shown["khat_delta"]) == (off_all["cells"][4],
                                                         off_all["delta"][1][0])
         assert shown["khat_note"] == off_all["ci"]
+        assert [shown["khat_brier"], shown["khat_log_loss"]] == off_all["scores"][1]
         assert snap["text"]["hdr-trades"] == str(len(off.trades)) == "6"
         assert f'<div id="dec-table">{snap["html"]["dec-table"]}</div>' in python_page
         for part in ("diag-best", "diag-worst"):
@@ -11220,9 +11223,13 @@ class TestKhatCards:
                                     {("Other", "General"): 0, ("Science", "General"): 1,
                                      ("Sports", "Hockey"): 2}, ks=ks)
         assert band["groups"].keys() == plain["groups"].keys()
+        added = ("delta", "scores", "score_raw")
         for key, st in band["groups"].items():
             assert st["delta"] == [list(dashboard._khat_delta(st["k"], k)) for k in ks]
-            assert {f: v for f, v in st.items() if f != "delta"} == plain["groups"][key]
+            assert {f: v for f, v in st.items() if f not in added} == plain["groups"][key]
+            # Only a tag group carries the sums a mix of tags is pooled from
+            assert ("score_raw" in st) == key.startswith("s"), key
+            assert len(st["scores"]) == len(ks) and st["scores"][2] == ["—", "—"]
         # A hand-built calibration's pooled row gains it too
         pooled = IntervalCalibration(
             pooled=IntervalCalibrationBucket("POOLED", 0.0, 12, 0.25, 0.5, 0.5),
@@ -11279,6 +11286,11 @@ class TestKhatCards:
         stat = dashboard._khat_stat(sweep.calibration.observations)
         assert _page_kpi(page, "khat") == (stat["cells"][4], "#2196F3")
         assert _page_kpi(page, "khat_delta") == dashboard._khat_delta(stat["k"], 0.75)
+        # The forecast's scores at the primary k, over the same candidates
+        brier, log_loss = backtester._forecast_scores(sweep.calibration.observations, 0.75)
+        assert _page_kpi(page, "khat_brier") == (f"{brier:.4f}", dashboard._KPI_DEFAULT_COLOR)
+        assert _page_kpi(page, "khat_log_loss") == (f"{log_loss:.4f}",
+                                                    dashboard._KPI_DEFAULT_COLOR)
 
     def test_a_tainted_corpus_carries_its_caveat_onto_the_card(self, monkeypatch, tmp_path):
         sweep = dataclasses.replace(_flt_sweep(), label_coverage=_coverage(2))
@@ -11291,6 +11303,10 @@ class TestKhatCards:
         assert kpis == [("khat", "Empirical k̂ (see caveat in Interval Discount)", "—",
                          dashboard._KPI_DEFAULT_COLOR),
                         ("khat_delta", "k̂ − k (this selection)", "—",
+                         dashboard._KPI_DEFAULT_COLOR),
+                        ("khat_brier", "Brier score (k × mid)", "—",
+                         dashboard._KPI_DEFAULT_COLOR),
+                        ("khat_log_loss", "Log loss (k × mid)", "—",
                          dashboard._KPI_DEFAULT_COLOR)]
 
     def test_an_unsupported_override_prices_the_card_at_the_bar_s_k(
@@ -11331,6 +11347,8 @@ class TestKhatCards:
         page = TestFilterPage()._page(monkeypatch, tmp_path, sweep)
         assert _page_kpi(page, "khat") == ("—", dashboard._KPI_DEFAULT_COLOR)
         assert _page_kpi(page, "khat_delta") == ("—", dashboard._KPI_DEFAULT_COLOR)
+        assert _page_kpi(page, "khat_brier") == ("—", dashboard._KPI_DEFAULT_COLOR)
+        assert _page_kpi(page, "khat_log_loss") == ("—", dashboard._KPI_DEFAULT_COLOR)
         trades = _flt_trades()
         curve = backtester._build_equity_curve(trades, _FLT_START, 1000.0)
         monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
@@ -11358,14 +11376,23 @@ class TestKhatCards:
         def cards(snap):
             return ((snap["text"]["kpi-khat"], snap["colors"]["kpi-khat"]),
                     (snap["text"]["kpi-khat_delta"], snap["colors"]["kpi-khat_delta"]))
+
+        def scores(snap):
+            return [snap["text"]["kpi-khat_brier"], snap["text"]["kpi-khat_log_loss"]]
         # The one category kept: its own k-hat, against the k shown
         assert cards(snaps["cat"]) == ((group["cells"][4], card), tuple(group["delta"][1]))
         assert cards(snaps["k"]) == ((group["cells"][4], card), tuple(group["delta"][0]))
+        # Its forecast scores at the k shown, which move with k
+        assert scores(snaps["cat"]) == group["scores"][1]
+        assert scores(snaps["k"]) == group["scores"][0] != group["scores"][1]
         # A band with no k-hat population: blanks in the default colour
         blank = (data["khat_blank"][4], data["styles"]["kpi_default"])
         assert data["khat"][1] is None and cards(snaps["band"]) == (blank, blank)
+        assert scores(snaps["band"]) == [blank[0], blank[0]]
         # Back at the primary view: exactly the cards Python rendered
         assert cards(snaps["back"]) == (_page_kpi(page, "khat"), _page_kpi(page, "khat_delta"))
+        assert scores(snaps["back"]) == [_page_kpi(page, "khat_brier")[0],
+                                         _page_kpi(page, "khat_log_loss")[0]]
 
     def test_the_script_keeps_the_caveat_colour_on_a_tainted_corpus(
             self, monkeypatch, tmp_path):
@@ -11983,7 +12010,9 @@ _EX_CAPS = (0.05, 0.2, 1.0)
 _EX_METRIC_LABELS = [
     "Mean per trade (equal stake)", "Median per trade (equal stake)", "Total return",
     "Sharpe ratio (365-day base)", "H1 return", "H2 return", "Trade count",
-    "Empirical k̂ (pooled per band)", "k̂ − k (pooled per band, minus the column's k)"]
+    "Empirical k̂ (pooled per band)", "k̂ − k (pooled per band, minus the column's k)",
+    "Brier score of k × mid spread (pooled per band)",
+    "Log loss of k × mid spread (pooled per band)"]
 
 
 class _ExplorerCapSweep(_FakeCapSweep):
@@ -12162,7 +12191,7 @@ class TestExplorerCapAndMetrics:
         assert heat[0]["z"] == matrices[1]["mean_per_trade"]
         assert layout["title"]["text"] == blocks["scn-cap-1"]["titles"][0]
 
-    def test_nine_metrics_in_order_each_on_its_block(self, monkeypatch, tmp_path):
+    def test_eleven_metrics_in_order_each_on_its_block(self, monkeypatch, tmp_path):
         section = _ex_section(_kc_page(monkeypatch, tmp_path, _ex_sweep()))
         data, cap = _scn_data(section), _scn_cap(section)
         assert [m["label"] for m in data["metrics"]] == _EX_METRIC_LABELS
@@ -12171,13 +12200,40 @@ class TestExplorerCapAndMetrics:
         keys = [m["key"] for m in data["metrics"]]
         # The figures of the trades ship per cap, k-hat once
         assert set(cap["matrices"]) == set(keys[:7])
-        assert set(data["matrices"]) == {"empirical_k", "khat_minus_k", "empirical_k_n"}
-        assert len(cap["titles"]) == 9
+        assert set(data["matrices"]) == {"empirical_k", "khat_minus_k", "brier", "log_loss",
+                                         "empirical_k_n"}
+        assert len(cap["titles"]) == 11
         assert cap["titles"][3] == ("Sharpe ratio (365-day base) by spread band x k, 20% cap "
                                     f"per trade — {_TS_LABEL}")
         assert cap["titles"][8] == ("k̂ − k (pooled per band, minus the column's k) by spread "
                                     f"band x k — {_TS_LABEL}")
         assert "updatemenus" not in _first_figure(section)[1]
+
+    def test_the_forecast_scores_are_the_band_s_candidates_scored_at_each_k(
+            self, monkeypatch, tmp_path):
+        sweep = _ex_sweep()
+        section = _ex_section(_kc_page(monkeypatch, tmp_path, sweep))
+        data = _scn_data(section)
+        observations = sweep.calibration.observations
+        # The one definition, over the band's whole population, at each column's k
+        expected = [backtester._forecast_scores(observations, k) for k in (0.6, 0.75)]
+        assert data["matrices"]["brier"][0] == pytest.approx([b for b, _ in expected])
+        assert data["matrices"]["log_loss"][0] == pytest.approx([ll for _, ll in expected])
+        # By hand at k 0.6: forecasts 0.06 (settled in between) and 0.12 (not)
+        assert data["matrices"]["brier"][0][0] == pytest.approx(((0.06 - 1) ** 2 + 0.12 ** 2) / 2)
+        assert data["matrices"]["log_loss"][0][0] == pytest.approx(
+            -(math.log(0.06) + math.log(1 - 0.12)) / 2)
+        # A band without a calibration has none
+        assert data["matrices"]["brier"][1] == data["matrices"]["log_loss"][1] == [None, None]
+        # Lower is better and nothing centres them: darker red is worse; the
+        # hover reads four decimals, as the cards do, with the entries pooled
+        keys = [m["key"] for m in data["metrics"]]
+        import plotly.graph_objects as go
+        for key, word in (("brier", "Brier score"), ("log_loss", "log loss")):
+            spec = data["metrics"][keys.index(key)]
+            assert (spec["zmid"], spec["custom"]) == (None, "empirical_k_n"), key
+            assert spec["colorscale"] == [list(c) for c in go.Heatmap(colorscale="Reds").colorscale]
+            assert f"{word}=%{{z:.4f}}" in spec["hover"], key
 
     def test_sharpe_is_blank_on_a_cell_with_no_trade(self, monkeypatch, tmp_path):
         section = _ex_section(_kc_page(monkeypatch, tmp_path, _ex_sweep()))
@@ -25628,6 +25684,12 @@ class TestMixedSelection:
             text, color = dashboard._khat_delta(bucket.empirical_k, k_shown)
             assert snap["text"]["kpi-khat_delta"] == text, name
             assert snap["colors"]["kpi-khat_delta"] == color, name
+            # The forecast's two scores: the one definition, over the same
+            # joined observations at the k shown, four decimals
+            brier, log_loss = backtester._forecast_scores(joined, k_shown)
+            assert snap["text"]["kpi-khat_brier"] == f"{brier:.4f}", name
+            assert snap["text"]["kpi-khat_log_loss"] == f"{log_loss:.4f}", name
+            assert snap["colors"]["kpi-khat_brier"] == data["styles"]["kpi_default"], name
             # Grouped by spread band: the band's row is the same pooled figures
             stat = dashboard._khat_stat(joined)
             assert snap["rows"]["khat-rows"] == [[data["bands"][0]["label"], *stat["cells"]]]

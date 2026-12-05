@@ -13013,6 +13013,67 @@ class TestSimulationLabelsAndStamps:
                                              population=population)
 
 
+class TestForecastScores:
+    """The Brier score and log loss of the forecast k × mid spread, which the
+    dashboard's cards and scenario explorer show beside k-hat: each candidate's
+    forecast chance of settling in between against whether it did."""
+
+    @staticmethod
+    def _obs(implied: float, between: bool) -> backtester.CalibrationObservation:
+        return backtester.CalibrationObservation(7, implied, between, "KX-1", "Other")
+
+    def test_the_scores_by_hand(self):
+        obs = [self._obs(0.10, True), self._obs(0.20, False), self._obs(0.40, False)]
+        # Forecasts at k 0.5: 0.05, 0.10, 0.20; outcomes 1, 0, 0
+        brier, log_loss = backtester._forecast_scores(obs, 0.5)
+        assert brier == pytest.approx((0.95 ** 2 + 0.10 ** 2 + 0.20 ** 2) / 3)
+        assert log_loss == pytest.approx(
+            -(math.log(0.05) + math.log(0.90) + math.log(0.80)) / 3)
+        # The sums the dashboard pools a mix from, divided by the count
+        squared, logs = backtester._forecast_score_sums(obs, 0.5)
+        assert (squared / 3, logs / 3) == pytest.approx((brier, log_loss))
+
+    def test_the_forecast_is_one_minus_the_strategy_s_chance_of_profit(self):
+        for implied, k in ((0.1, 0.75), (0.33, 0.9), (0.02, 0.6)):
+            assert backtester._in_between_forecast(implied, k) == pytest.approx(
+                1.0 - config.time_series_profit_prob(implied, k))
+
+    def test_a_forecast_of_zero_or_one_is_held_inside_the_floor(self, monkeypatch):
+        floor = config.FORECAST_SCORE_PROB_FLOOR
+        # A crossed earlier quote (a mid spread at or below 0) forecasts 0,
+        # which log loss cannot take: it is held at the floor, so a candidate
+        # that then settles in between costs −ln(floor), not infinity
+        assert backtester._in_between_forecast(-0.05, 0.75) == floor
+        assert backtester._forecast_scores([self._obs(-0.05, True)], 0.75) == pytest.approx(
+            ((1 - floor) ** 2, -math.log(floor)))
+        assert backtester._in_between_forecast(1.5, 1.0) == 1 - floor
+        # The module's own binding is what it reads
+        monkeypatch.setattr(backtester, "FORECAST_SCORE_PROB_FLOOR", 0.01)
+        assert backtester._in_between_forecast(0.0, 0.75) == 0.01
+
+    def test_no_k_or_no_candidate_has_no_score(self):
+        assert backtester._forecast_score_sums([self._obs(0.1, True)], None) is None
+        assert backtester._forecast_scores([self._obs(0.1, True)], None) is None
+        assert backtester._forecast_scores([], 0.75) is None
+        assert backtester._mean_forecast_scores((1.0, 2.0), 0) is None
+
+    def test_a_forecast_right_on_average_but_wrong_pair_by_pair_scores_worse(self):
+        # k-hat equals k in both groups (the same share settled in between at
+        # the same mean mid spread), but only the first forecasts the riskier
+        # pair as riskier: k-hat − k cannot tell them apart, the scores can
+        sharp = [self._obs(0.05, False), self._obs(0.05, False), self._obs(0.40, True),
+                 self._obs(0.40, False)]
+        blunt = [self._obs(0.05, True), self._obs(0.05, False), self._obs(0.40, False),
+                 self._obs(0.40, False)]
+        k_sharp = backtester._calibration_bucket("", 0.0, sharp).empirical_k
+        k_blunt = backtester._calibration_bucket("", 0.0, blunt).empirical_k
+        assert k_sharp == pytest.approx(k_blunt)
+        assert backtester._forecast_scores(sharp, 1.0)[0] < \
+            backtester._forecast_scores(blunt, 1.0)[0]
+        assert backtester._forecast_scores(sharp, 1.0)[1] < \
+            backtester._forecast_scores(blunt, 1.0)[1]
+
+
 class TestIntervalCalibrationBandFloor:
     """_interval_calibration(spread_min=...) labels each gap band with the
     floor its entries were actually detected under."""

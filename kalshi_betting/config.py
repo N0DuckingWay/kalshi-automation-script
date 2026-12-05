@@ -1049,6 +1049,12 @@ LIVE_RUNS_DIR = PROJECT_ROOT / "live_runs"
 # How often, in seconds, the page of a run that is still going reloads itself.
 DEFAULTS_SERVER_RUN_REFRESH_SECONDS = 2
 
+# The most scheduled runs the Scheduler tab's table lists, newest first (about
+# a week of hourly runs), and how often, in seconds, that page reloads itself
+# while a scheduler is running.
+DEFAULTS_SERVER_SCHEDULED_ROWS = 168
+DEFAULTS_SERVER_SCHEDULER_REFRESH_SECONDS = 60
+
 # How much of a run's output.log its page shows: the last this-many lines,
 # read from at most its last this-many bytes, so a long log is never read whole.
 DEFAULTS_SERVER_RUN_LOG_TAIL_LINES = 25
@@ -2040,6 +2046,12 @@ SCHEDULER_JOB_TIMEOUT_SECONDS = 4 * 60 * 60
 # the blind-run retries spent on it.
 SCHEDULER_STATE_FILENAME = "scheduler_state.json"
 
+# The folder under PROJECT_ROOT where the scheduler keeps one small record per
+# run it starts (when it started, how it ended) beside that run's result file
+# (main.py --result-file). The dashboard's Scheduler tab lists them. Operator
+# state (it holds trades and balances), so gitignored.
+SCHEDULED_RUNS_DIRNAME = "scheduled_runs"
+
 # A run that exits EXIT_NO_TRADEABLE_SHARDS (exchange-wide halt) is retried
 # after this many seconds, at most SCHEDULER_BLIND_MAX_RETRIES times per
 # slot (TS-01). The cap is 0 while runs are hourly (SCHEDULER_RUN_TIMES): the
@@ -2111,6 +2123,12 @@ LIVE_PEAK_RSS_WARN_MIB: float | None = 1024
 # checkout and worktree trading this account shares it. Read at call time, so
 # tests point it elsewhere (tests/conftest.py).
 LIVE_RUN_LOCK_FILE = pathlib.Path.home() / ".kalshi_betting" / "live_run.lock"
+
+# The file the scheduler daemon keeps locked while it is alive (run_lock.py),
+# so only one scheduler runs on this machine and the dashboard can tell
+# whether one is. Beside the live-run lock, for the same reason: every
+# checkout trades the same account. Read at call time, so tests redirect it.
+SCHEDULER_LOCK_FILE = pathlib.Path.home() / ".kalshi_betting" / "scheduler.lock"
 
 # How long a run keeps trying a taken lock before it stops with
 # EXIT_RUN_IN_PROGRESS, and how often it tries. This is long enough to ride out
@@ -2435,6 +2453,18 @@ FLAT_RETURN_TOLERANCE: float = 1e-12
 # built from this one number. Reporting only: nothing sizes, prices or trades
 # on it.
 KHAT_CONFIDENCE_LEVEL: float = 0.95
+# The backtest dashboard's "Brier score" and "Log loss" cards and heatmap
+# metrics score the forecast chance that each time-series candidate settles
+# in between (k × its mid spread, backtester._in_between_forecast) against
+# what happened. Log loss takes the logarithm of that chance (or of 1 minus
+# it), which is infinite at 0 or 1, and a candidate whose earlier quote was
+# crossed has a mid spread at or below 0, so a forecast of 0. The forecast
+# scored is therefore held inside [this, 1 − this]: 0.001 is a tenth of a
+# cent, the finest price step Kalshi quotes, so no market quote could state a
+# smaller chance. A forecast held at the floor that then lands costs ln(1000),
+# about 6.9, in log loss. Both scores use the same held forecast. Reporting
+# only: nothing sizes, prices or trades on it.
+FORECAST_SCORE_PROB_FLOOR: float = 0.001
 
 # Number of worker threads used by trader.py for both of its pools: the
 # pre-execution order-book re-checks (pre_execution_check) and the per-pair

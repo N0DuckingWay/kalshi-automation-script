@@ -2638,6 +2638,13 @@ class TestTimeSeriesKellyParity:
                     assert call.args and isinstance(call.args[0], ast.Name), (
                         name, func.name, ast.unparse(call))
                     spread_name = call.args[0].id
+                    if (name, func.name) == ("backtester", "_in_between_forecast"):
+                        # The forecast scores' one forecast takes its spread
+                        # as its first parameter: an observation's implied
+                        # mid spread, which _interval_calibration works out
+                        # with time_series_mid_spread (pinned below)
+                        assert spread_name == func.args.args[0].arg == "implied"
+                        continue
                     bound_from = [n.value for n in own if isinstance(n, ast.Assign)
                                   and any(isinstance(t, ast.Name) and t.id == spread_name
                                           for t in n.targets)]
@@ -2653,10 +2660,16 @@ class TestTimeSeriesKellyParity:
             # None sits outside a def (at module level, or in a lambda)
             assert len([f for f in found if f[0] == name]) == len(every_call), name
             assert mids_in_defs == len(every_mid), name
-        assert sorted(found) == [("backtester", "_simulate_at_discount"),
+        assert sorted(found) == [("backtester", "_in_between_forecast"),
+                                 ("backtester", "_simulate_at_discount"),
                                  ("config", "held_pair_win_prob"),
                                  ("dashboard", "_kelly_fraction"),
                                  ("strategy", "_kelly_p_at")]
+        # The scores' forecast is handed only a calibration observation's
+        # mid spread, never a price
+        tree = ast.parse(inspect.getsource(backtester))
+        handed = [ast.unparse(c.args[0]) for c in _calls_to(tree, "_in_between_forecast")]
+        assert handed == ["o.implied"]
         # Every mid spread is worked out from the earlier market's YES ask and
         # NO ask, then the later market's, in the helper's order. The spread
         # is (pB + nA - pA - nB) / 2, so swapping pB with nA (or pA with nB)
