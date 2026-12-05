@@ -1049,6 +1049,12 @@ LIVE_RUNS_DIR = PROJECT_ROOT / "live_runs"
 # How often, in seconds, the page of a run that is still going reloads itself.
 DEFAULTS_SERVER_RUN_REFRESH_SECONDS = 2
 
+# The most scheduled runs the Scheduler tab's table lists, newest first (about
+# a week of hourly runs), and how often, in seconds, that page reloads itself
+# while a scheduler is running.
+DEFAULTS_SERVER_SCHEDULED_ROWS = 168
+DEFAULTS_SERVER_SCHEDULER_REFRESH_SECONDS = 60
+
 # How much of a run's output.log its page shows: the last this-many lines,
 # read from at most its last this-many bytes, so a long log is never read whole.
 DEFAULTS_SERVER_RUN_LOG_TAIL_LINES = 25
@@ -2018,6 +2024,12 @@ SCHEDULER_JOB_TIMEOUT_SECONDS = 4 * 60 * 60
 # the blind-run retries spent on it.
 SCHEDULER_STATE_FILENAME = "scheduler_state.json"
 
+# The folder under PROJECT_ROOT where the scheduler keeps one small record per
+# run it starts (when it started, how it ended) beside that run's result file
+# (main.py --result-file). The dashboard's Scheduler tab lists them. Operator
+# state (it holds trades and balances), so gitignored.
+SCHEDULED_RUNS_DIRNAME = "scheduled_runs"
+
 # A run that exits EXIT_NO_TRADEABLE_SHARDS (exchange-wide halt) is retried
 # after this many seconds, at most SCHEDULER_BLIND_MAX_RETRIES times per
 # slot (TS-01). The cap is 0 while runs are hourly (SCHEDULER_RUN_TIMES): the
@@ -2089,6 +2101,12 @@ LIVE_PEAK_RSS_WARN_MIB: float | None = 1024
 # checkout and worktree trading this account shares it. Read at call time, so
 # tests point it elsewhere (tests/conftest.py).
 LIVE_RUN_LOCK_FILE = pathlib.Path.home() / ".kalshi_betting" / "live_run.lock"
+
+# The file the scheduler daemon keeps locked while it is alive (run_lock.py),
+# so only one scheduler runs on this machine and the dashboard can tell
+# whether one is. Beside the live-run lock, for the same reason: every
+# checkout trades the same account. Read at call time, so tests redirect it.
+SCHEDULER_LOCK_FILE = pathlib.Path.home() / ".kalshi_betting" / "scheduler.lock"
 
 # How long a run keeps trying a taken lock before it stops with
 # EXIT_RUN_IN_PROGRESS, and how often it tries. This is long enough to ride out

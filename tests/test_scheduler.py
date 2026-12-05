@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -1515,9 +1516,12 @@ class TestRunJob:
         mock_run.side_effect = fake_run
         scheduler.run_job()
 
-        assert captured["argv"] == [
-            sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
+        assert captured["argv"][:6] == [
+            sys.executable, "-m", "kalshi_betting.main", "--mode", "prod", "--result-file",
         ]
+        result = Path(captured["argv"][6])
+        assert len(captured["argv"]) == 7 and result.name.endswith(".result.json")
+        assert result.parent == tmp_path / config.SCHEDULED_RUNS_DIRNAME
         # PROJECT_ROOT is redirected to tmp_path by the autouse fixture, so this
         # asserts run_job reads it live rather than freezing a module constant
         assert captured["kwargs"]["cwd"] == str(tmp_path)
@@ -1903,3 +1907,50 @@ class TestCronLines:
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
             and n.func.id == "_cron_lines"
         ]
+
+
+class TestRunRecords:
+    """Each run leaves a record, which the dashboard's Scheduler tab lists."""
+
+    @staticmethod
+    def _records(root):
+        return [json.loads(p.read_text())
+                for p in sorted((root / config.SCHEDULED_RUNS_DIRNAME).glob("*.json"))]
+
+    @patch("kalshi_betting.scheduler.subprocess.run")
+    def test_a_finished_run_records_its_exit_code(self, mock_run, tmp_path):
+        mock_run.return_value = _completed(EXIT_OK)
+        scheduler.run_job()
+        [record] = self._records(tmp_path)
+        assert record["exit_code"] == EXIT_OK and record["error"] is None
+        assert record["started_at"] and record["finished_at"]
+
+    @patch("kalshi_betting.scheduler.subprocess.run")
+    def test_a_timed_out_run_records_why(self, mock_run, tmp_path):
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="x", timeout=1)
+        scheduler.run_job()
+        [record] = self._records(tmp_path)
+        assert record["exit_code"] is None and "time limit" in record["error"]
+
+    @patch("kalshi_betting.scheduler.subprocess.run")
+    def test_a_record_that_cannot_be_written_never_stops_the_run(self, mock_run, tmp_path):
+        (tmp_path / config.SCHEDULED_RUNS_DIRNAME).write_text("a file, not a folder")
+        mock_run.return_value = _completed(EXIT_OK)
+        scheduler.run_job()
+        assert mock_run.call_count == 1
+
+
+class TestOneSchedulerPerMachine:
+    def test_a_second_daemon_stops_before_running_anything(self, monkeypatch):
+        fd = run_lock.acquire_scheduler()
+        try:
+            assert run_lock.scheduler_held()
+            monkeypatch.setattr(scheduler, "_setup_logging", lambda *a, **k: None)
+            ran = []
+            monkeypatch.setattr(scheduler, "_startup_catch_up", lambda: ran.append(1))
+            with pytest.raises(SystemExit) as stopped:
+                scheduler.main()
+            assert stopped.value.code == 1 and ran == []
+        finally:
+            os.close(fd)
+        assert not run_lock.scheduler_held()
