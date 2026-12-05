@@ -391,11 +391,13 @@ python3 -m kalshi_betting.market_details capture-closes
 # timing fields. Read-only, prints the counts and a few examples of each failing check, exits 1 on any failure
 python3 -m kalshi_betting.market_details check
 
-# Scheduler daemon (runs prod every day at 07:00 and 21:00 on the host's clock —
+# Scheduler daemon (runs prod every hour from 01:00 to 23:00 Pacific, on the host's clock —
 # config.SCHEDULER_RUN_TIMES, from the saved live defaults; logs CRITICAL at startup unless
 # the host keeps America/Los_Angeles, and an ERROR when no live defaults are saved or the
 # file is refused, since every run would exit 2)
 python3 -m kalshi_betting.scheduler
+# (the dashboard's Scheduler tab starts it too, with --log-file-only, and lists each run's
+# trades from scheduled_runs/; one scheduler per machine, a second exits 1)
 
 # The dashboard, the live defaults and trading from a browser. ./start_dashboard.sh starts two
 # servers from this checkout and opens http://127.0.0.1:8766/ on the Live trading tab. The

@@ -103,10 +103,10 @@ Short forms, so every session has them. The full text, with the reasons and the 
 - Count the rebalance wait only with `config.rebalance_rested`, from one last-trade day per path; a missing fill never reads as rested, and a price move (up or down alike) is tested only with `config.price_move_reached`.
 - Apply "Skip if closing within" only through `config.closes_far_enough`, to purchases only (new pairs and add-ons), failing closed. A live run reads its value only from `settings.buy_min_days_to_close` and applies it below every sale and trim in `_run_prod`; a test that runs a live run mode with it on pins main's clock. The backtest applies it only in `_find_entry`, at each Monday checkpoint, on `_buy_rule_close`, which never reads the recorded close, with the run's value read only from `_Candidates.buy_min_days_to_close`.
 - Do not import `trader.py` from `scanner.py` or `strategy.py`.
-- Write output files only under `PROJECT_ROOT` (the one exception is the machine-wide live-run lock, `~/.kalshi_betting/live_run.lock`, which must never move under `PROJECT_ROOT`: every checkout shares it, or two real-money runs could trade at once).
+- Write output files only under `PROJECT_ROOT` (the exceptions are the machine-wide live-run lock and scheduler lock, `~/.kalshi_betting/live_run.lock` and `scheduler.lock`, which must never move under `PROJECT_ROOT`: every checkout shares them, or two real-money runs or two schedulers could trade at once).
 - Run `tests/test_scanner.py::TestNormalizeTitle` after any change to `_DATE_PATTERNS`.
 - Import `defaults_server` from nothing and never let it serve the dashboard; keep every check in front of a save or a run; only the dashboard's tab page may frame its pages, and none of its pages listens for messages.
-- Let the defaults server import only `config` and `run_lock`, start a process only in `_App._start_run`, and never stop a run.
+- Let the defaults server import only `config` and `run_lock`, start a process only in `_App._start_run` (a run) and `_App._start_scheduler` (the scheduler daemon), and never stop either.
 - Write `live_defaults.json` only through `config.save_live_defaults`; add no config.py fallback to `main._resolve_live_settings`.
 - Only a real-money prod run takes the live-run lock, and it holds it until the run ends; a lock file that cannot be made or opened is exit 1, never 50.
 - Spawn the dashboard's Sell workers only under a `__main__` guard (never fork), and publish the page with its chunk folder.
@@ -151,10 +151,10 @@ python3 -m kalshi_betting.backtest --dashboard-only
 # Rebuild the Data page from the cache
 python3 -m kalshi_betting.eda
 
-# Scheduler daemon (prod every day at 07:00 and 21:00 on the host's clock, config.SCHEDULER_RUN_TIMES)
+# Scheduler daemon (prod every hour 01:00-23:00 Pacific, on the host's clock, config.SCHEDULER_RUN_TIMES)
 python3 -m kalshi_betting.scheduler
 
-# The dashboard (Live trading, Backtest, Trading and Data tabs, and Run once a run starts) and the
+# The dashboard (Live trading, Backtest, Trading, Scheduler and Data tabs, and Run once a run starts) and the
 # defaults server, whose pages (the Trading and Run tabs) save the live defaults every live run
 # trades and can start real-money runs
 ./start_dashboard.sh [--seed] [--no-browser]
