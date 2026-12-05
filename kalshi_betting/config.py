@@ -1872,11 +1872,14 @@ class ScheduledRun:
 # UTC under daylight time, 17:00 under standard time). The backtest opens
 # simulated trades only at these moments, so a change here moves every
 # backtest entry and renames its cached market list. Its zone is also the
-# bot's own clock (trade_day, which the live wait rules count days on) and the
-# zone of the live runs (SCHEDULER_RUN_TIMES). The live scheduler does not run
-# at this moment: it runs every day at SCHEDULER_RUN_TIMES. backtester.py and
-# seller.py bind this at import: tests patch backtester.SCHEDULED_RUN /
-# seller.SCHEDULED_RUN, never config.*.
+# bot's own clock (trade_day, which the live wait rules count days on), the
+# zone of the live runs (SCHEDULER_RUN_TIMES) and the zone of every time in
+# the trade log (reporter writes them in it and live_portfolio reads them back
+# in it, whatever zone this computer is set to). The live scheduler does not run
+# at this moment: it runs every day at SCHEDULER_RUN_TIMES. backtester.py,
+# seller.py and reporter.py bind this at import: tests patch
+# backtester.SCHEDULED_RUN / seller.SCHEDULED_RUN / reporter.SCHEDULED_RUN,
+# never config.* (live_portfolio reads config.SCHEDULED_RUN when it runs).
 SCHEDULED_RUN = ScheduledRun(weekday=0, hour=9, minute=0, timezone="America/Los_Angeles")
 
 

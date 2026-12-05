@@ -32,6 +32,8 @@ from kalshi_betting.reporter import TradeResult
 from kalshi_betting.scanner import ApiMarket, CandidatePair, HeldPair, leg_prices, leg_sides
 from kalshi_betting.strategy import TradeSpec
 
+from .test_scheduler import _host_zone
+
 _STATUS_COL_INDEX = 16  # 0-based index of the "Status" column in a data row tuple
 
 
@@ -325,7 +327,7 @@ class TestSeparatorRunNote:
 
     _NOTE = "settings: tier floors off | spread band 0-0.5 | k 0.8"
     _BANNER = re.compile(
-        r"^── Run: \d{4}-\d{2}-\d{2} \d{2}:\d{2}  \|  Balance before: \$100\.00  →  "
+        r"^── Run: \d{4}-\d{2}-\d{2} \d{2}:\d{2} P[SD]T  \|  Balance before: \$100\.00  →  "
         r"after: \$95\.00  \|  1 trade\(s\)$")
 
     def test_the_shared_log_carries_the_note(self, reporter_paths):
@@ -374,6 +376,86 @@ class TestSeparatorRunNote:
             held_fh.close()
         (banner,) = _separator_rows(path)
         assert banner.endswith(f"  |  {self._NOTE}")
+
+
+def _clock_at(at: datetime) -> type:
+    """A stand-in for reporter's `datetime` whose now() is `at` (in the zone asked for)."""
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at if tz is None else at.astimezone(tz)
+    return _Clock
+
+
+class TestTimesAreOnTheBotsClock:
+    """Every time reporter writes is Pacific time, the bot's own clock, whatever
+    zone this computer is set to, so live_portfolio (which reads the trade log's
+    times back as Pacific) still matches each purchase to its Kalshi order after
+    the computer moves to another zone. The banner names the zone."""
+
+    # 06:05:59 UTC on 2026-11-23 is 22:05:59 the day before in Pacific standard time
+    _WINTER = datetime(2026, 11, 23, 6, 5, 59, 123456, tzinfo=UTC)
+
+    @staticmethod
+    def _first_row(path) -> tuple:
+        """The banner and the first data row's Date and Time."""
+        ws = openpyxl.load_workbook(path).active
+        rows = list(ws.iter_rows(min_row=2, values_only=True))
+        return rows[0][0], rows[1][0], rows[1][1]
+
+    @pytest.mark.parametrize("host", ["America/Phoenix", "UTC", "Asia/Tokyo",
+                                      "America/Los_Angeles"])
+    def test_the_shared_log_is_in_pacific_time(self, reporter_paths, monkeypatch, host):
+        log_path, _ = reporter_paths
+        monkeypatch.setattr(reporter, "datetime", _clock_at(self._WINTER))
+        with _host_zone(host):
+            reporter.append_to_prod_log([make_result("1")], 100.0, 95.0)
+        banner, day, clock = self._first_row(log_path)
+        assert banner.startswith("── Run: 2026-11-22 22:05 PST  |  ")
+        assert (day, clock) == ("2026-11-22", "22:05:59")
+
+    def test_daylight_time_is_named_pdt(self, reporter_paths, monkeypatch):
+        log_path, _ = reporter_paths
+        summer = datetime(2026, 7, 1, 16, 30, tzinfo=UTC)
+        monkeypatch.setattr(reporter, "datetime", _clock_at(summer))
+        with _host_zone("America/Phoenix"):
+            reporter.append_to_prod_log([make_result("1")], 100.0, 95.0)
+        banner, day, clock = self._first_row(log_path)
+        assert banner.startswith("── Run: 2026-07-01 09:30 PDT  |  ")
+        assert (day, clock) == ("2026-07-01", "09:30:00")
+
+    def test_the_fallback_file_is_in_pacific_time(self, reporter_paths, monkeypatch):
+        monkeypatch.setattr(reporter, "datetime", _clock_at(self._WINTER))
+        with _host_zone("America/Phoenix"):
+            path = reporter._write_fallback_log([make_result("1")], 100.0, 95.0)
+        assert path.name == "trade_log_2026-11-22_220559_123456.xlsx"
+        banner, day, clock = self._first_row(path)
+        assert banner.startswith("── Run: 2026-11-22 22:05 PST  |  ")
+        assert (day, clock) == ("2026-11-22", "22:05:59")
+
+    def test_the_dev_simulation_is_in_pacific_time(self, reporter_paths, monkeypatch):
+        monkeypatch.setattr(reporter, "datetime", _clock_at(self._WINTER))
+        with _host_zone("America/Phoenix"):
+            path = reporter.write_dev_simulation([make_result("1")], [], balance_cents=100_000)
+        assert path.name == "dev_simulation_2026-11-22_220559_123456.xlsx"
+        summary = openpyxl.load_workbook(path)["Simulated Trades"].cell(row=2, column=1).value
+        assert summary.startswith("DEV SIMULATION  |  Run: 2026-11-22 22:05 PST  |  ")
+
+    def test_a_zone_that_cannot_load_falls_back_to_this_computers(
+        self, reporter_paths, monkeypatch, caplog
+    ):
+        # A row an hour off beats a trade-log write that fails after real orders
+        log_path, _ = reporter_paths
+        monkeypatch.setattr(reporter, "datetime", _clock_at(self._WINTER))
+        monkeypatch.setattr(reporter, "SCHEDULED_RUN",
+                            dataclasses.replace(config.SCHEDULED_RUN, timezone="Nowhere/Missing"))
+        with _host_zone("America/Phoenix"), caplog.at_level(logging.WARNING):
+            reporter.append_to_prod_log([make_result("1")], 100.0, 95.0)
+        banner, day, clock = self._first_row(log_path)
+        assert banner.startswith("── Run: 2026-11-22 23:05 MST  |  ")
+        assert (day, clock) == ("2026-11-22", "23:05:59")
+        assert any("'Nowhere/Missing' could not be loaded" in r.getMessage()
+                   for r in caplog.records)
 
 
 class TestWriteDevSimulationCandidatesSheet:
