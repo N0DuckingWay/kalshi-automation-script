@@ -18,14 +18,25 @@ Purpose:
     Both buy legs carry a price limit, so an order against a book that moved
     since the pre-execution check is killed instead of filling at a loss. If
     the YES leg does not fill, the NO leg is undone at once (the "rollback"
-    or "unwind") by an order whose price is capped at the NO leg's entry less
-    config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, never an unpriced order. The
-    unwind's count is always this pair's NO count, and it is sent only once
-    this pair's NO order is known to have filled, so on a market the account
-    already held it closes only this pair's contracts (Kalshi nets every trade
-    on a market into one position). An unwind that does not close all of this
-    pair's NO contracts is reported as "rollback_failed", naming how many are
-    still open when the reply says. Pairs run in parallel threads
+    or "unwind") by a YES bid at the top of the market's price grid, which
+    buys back from every seller whatever the price: V2 has no market order
+    type, and the bid is a ceiling, not the price paid, since the exchange
+    fills it against the cheapest asks first. The sizer and the last price
+    check before the orders hold every trade to as many contract pairs as the
+    later market's sellers could buy back within
+    config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT (scanner.unwind_reach), so on
+    a book that holds still between the two legs the unwind closes the whole
+    NO leg within that loss. The unwind's count is always this pair's NO
+    count, and it is sent only once this pair's NO order is known to have
+    filled, so on a market the account already held it closes only this
+    pair's contracts (Kalshi nets every trade on a market into one position).
+    When its reply shows it closed only part of them, or none, as a whole
+    number of contracts, the bot waits
+    config.UNWIND_REMAINDER_PAUSE_SECONDS and sends exactly one more unwind
+    for exactly the rest; never a third, and never a second after a reply
+    that does not say what was closed. Anything still open after that is
+    reported as "rollback_failed", naming how many are still open when the
+    replies say. Pairs run in parallel threads
     (ThreadPoolExecutor) — except that until this process has confirmed or
     disproven the NO-leg side mapping they run one at a time (see
     execute_trades) — and every order and collateral-transfer POST first
@@ -104,8 +115,9 @@ Dependencies:
     validate_pair_price); _http.py (signed requests, retried position reads
     and readers for error replies); auth.py (read_shard_balances);
     reporter.py (TradeResult); strategy.py (TradeSpec); and ApiException from
-    the kalshi_python_sync SDK. scanner's ceil_to_tick and v2_limit_price are
-    re-exported here as _ceil_to_tick and _v2_limit_price. Called by main.py
+    the kalshi_python_sync SDK. scanner's ceil_to_tick, v2_limit_price and
+    v2_top_of_grid_price are re-exported here as _ceil_to_tick,
+    _v2_limit_price and _v2_top_of_grid_price (the unwind's price). Called by main.py
     after select_portfolio() picks the trades.
     Selling also uses config.SALE_HEDGE_SLIPPAGE_TICKS, scanner.walk_bids and
     reporter.SaleResult, and reads seller.py's plans by field (never importing seller).
@@ -117,7 +129,10 @@ Notes:
     and must never be wrapped in api_call_with_retry. Each POST first takes
     one place on _ORDER_WRITE_PACER (a YES leg uses the place its NO leg held
     for it); that only delays the request, which is still sent once. An HTTP
-    429 raises like any other error reply.
+    429 raises like any other error reply. The one stated exception is the
+    unwind's follow-up (_rollback_no_leg): a new order for the contracts the
+    first unwind's reply says are still open, never a resend of the first,
+    sized only from that reply and sent at most once per pair.
 
     Position reads (_position_count) ARE retried, since a read cannot trade;
     do not make reads and submissions alike in either direction. Two reads
@@ -197,19 +212,18 @@ from .config import (
     ORDER_WRITE_BURST,
     ORDER_WRITES_PER_SECOND,
     PRICE_EPSILON,
-    ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT,
     SALE_HEDGE_SLIPPAGE_TICKS,
     TRADER_MAX_WORKERS,
     TRANSFER_PATH,
     TRANSFER_POLL_INTERVAL_SECONDS,
     TRANSFER_SETTLE_TIMEOUT_SECONDS,
+    UNWIND_REMAINDER_PAUSE_SECONDS,
     V2_FOK_KILL_ERROR_CODE,
     V2_FOK_KILL_HTTP_STATUS,
     V2_MAPPING_CHECK_SERIAL_BUDGET_SECONDS,
     V2_MAPPING_VERDICT_POLL_SECONDS,
     V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS,
     V2_ORDER_PATH,
-    V2_ROLLBACK_BID_PRICE_DOLLARS,
     V2_SELF_TRADE_PREVENTION_TYPE,
     LiveSettings,
     count_text,
@@ -227,6 +241,7 @@ from .scanner import (
     tick_size_for_price,
     v2_bottom_of_grid_price,
     v2_limit_price,
+    v2_top_of_grid_price,
     validate_pair_price,
     walk_bids,
 )
@@ -802,100 +817,10 @@ class _PairWrites:
             self._held.release()
 
 
-def _rollback_floor_cents(no_leg: _Leg) -> int:
-    """
-    Lowest NO price per contract, in cents, the unwind of a NO leg may take.
-
-    It is the NO leg's scanned entry price less
-    ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, kept within 1..99 cents.
-    _v2_rollback_price turns it into the unwind bid's cap of 1 - floor/100 on
-    the YES book, so a collapsed book stops the unwind instead of taking an
-    unbounded loss; _rollback_no_leg reports whatever is left open as
-    "rollback_failed".
-
-    Args:
-        no_leg (_Leg): The NO leg being unwound (see _ordered_legs). Uses
-            no_leg.price_dollars, its scanned entry price in dollars (0, 1).
-
-    Returns:
-        int: The floor in cents, always within [1, 99].
-    """
-    # round() BEFORE int: this bound is deliberately cent-quantized regardless
-    # of the market's own tick grid, and no_leg.price_dollars (pair.nB of a
-    # time_series pair) is generally NOT a clean cent value by the time it
-    # reaches here — scanner.enrich_with_orderbook_prices
-    # replaces the raw best-ask with a depth-weighted average across qualifying
-    # book levels, so it can land anywhere in (0, 1) as a float (e.g. 0.57
-    # stored as 0.5699999999999998), which int() alone would truncate to 56.
-    entry_cents = int(round(no_leg.price_dollars * 100))
-    return max(1, min(99, entry_cents - ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT))
-
-
-def _v2_top_of_grid_price(market: Any) -> Decimal:
-    """
-    Highest tradeable bid level on one market's own tick grid, in dollars.
-
-    config.V2_ROLLBACK_BID_PRICE_DOLLARS is the finest-grid target ($0.0001
-    ticks); this floors it onto the grid of the band that contains it — floor,
-    not ceiling, because rounding up would leave the open unit interval (1 is a
-    settlement value, not a tradeable level). The result is 0.99 on a
-    linear-cent grid, 0.999 on deci-cent, 0.9999 on a centi-cent edge band.
-
-    Split out of _v2_rollback_price so the top-of-grid level has ONE definition:
-    the rollback uses it as the upper clamp on its loss-floored bid, _sale_limit
-    as the upper clamp on a sale's price, and the human-run V2 probe's
-    unfillable-ask step submits at exactly this level.
-    (Named without the module reference on purpose — a pipeline module must
-    stay textually as well as structurally free of that tool; a test asserts
-    it.) A flat 0.99 would fail to cross asks resting in (0.99, 1) on sub-cent
-    regimes.
-
-    Args:
-        market (Any): The market whose grid to use. Any object exposing
-            price_level_structure / price_ranges.
-
-    Returns:
-        Decimal: The highest valid price level on this market's grid.
-    """
-    target = Decimal(V2_ROLLBACK_BID_PRICE_DOLLARS)
-    # Cross-module: scanner's rounding down onto a grid, which a NO sale's bid uses too
-    return floor_to_tick(target, tick_size_for_price(market, float(target)))
-
-
-def _v2_rollback_price(no_leg: _Leg) -> Decimal:
-    """
-    Price of the bid that unwinds a filled NO leg, in dollars.
-
-    Holding NO is the same as being short YES, so the unwind buys YES back.
-    Its price is capped at 1 - _rollback_floor_cents(no_leg)/100: paying more
-    for the YES would lose more than ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT per
-    contract. The bid fills only what rests at or under the cap, so a
-    collapsed book leaves part or all of the position open, which is reported
-    as "rollback_failed".
-
-    The cap is rounded UP onto the grid of the price band it falls in, so the
-    bid is always a valid level; that can loosen the cap by less than one
-    tick. The cap is a whole-cent price and every grid contains whole cents,
-    so today the rounding changes nothing. It is then kept at or below
-    _v2_top_of_grid_price(market), the market's highest valid level.
-
-    Args:
-        no_leg (_Leg): The NO leg being unwound. Uses no_leg.price_dollars
-            (its scanned NO entry, dollars) and no_leg.market (the tick grid).
-
-    Returns:
-        Decimal: The bid price in dollars: a valid grid level, no higher than
-            the capped price or the market's top level.
-    """
-    market = no_leg.market
-    # The loss floor mirrored onto the YES book: closing the NO at floor cents
-    # is a YES buy-back at (1 - floor) dollars
-    cap = Decimal("1") - Decimal(_rollback_floor_cents(no_leg)) / Decimal("100")
-    # Round up onto the grid of the band the cap sits in, so the bid is a
-    # valid level (a no-op today: the cap is whole cents; see docstring)
-    cap = _ceil_to_tick(cap, tick_size_for_price(market, float(cap)))
-    # Top-of-grid clamp: the highest level this market can actually quote
-    return min(cap, _v2_top_of_grid_price(market))
+# The market's highest valid level, defined in scanner (v2_top_of_grid_price);
+# re-exported under this name, which the unwind (_build_rollback_order_v2),
+# _sale_limit and the human-run order-path check read
+_v2_top_of_grid_price = v2_top_of_grid_price
 
 
 def _format_price(p: Decimal) -> str:
@@ -1020,25 +945,37 @@ def _build_yes_order_v2(leg: _Leg) -> dict:
     }
 
 
-def _build_rollback_order_v2(no_leg: _Leg) -> dict:
+def _build_rollback_order_v2(no_leg: _Leg, count: int) -> dict:
     """
     Build the V2 order body that unwinds (closes) a filled NO leg.
 
     Holding NO is being short YES, so the unwind is a YES bid ("close_no" in
-    _V2_LEG_SIDE). Its count is this pair's NO count, never a position read.
-    reduce_only means it can only shrink an existing position, never open
-    one, but on a market the account already held it would shrink the older
-    contracts just as readily: that is why _execute_one sends it only after
-    this pair's NO order is known to have filled. Its price is the
-    loss-capped bid from _v2_rollback_price. It is immediate_or_cancel (fills
-    what it can at once and cancels the rest), the only time-in-force the
-    endpoint accepts with reduce_only, so it may close only part of this
-    pair's NO contracts; _rollback_no_leg reports anything short of a full
-    close as rollback_failed.
+    _V2_LEG_SIDE). Its count is handed in by _send_unwind for
+    _rollback_no_leg: this pair's NO count for the first unwind, and what the
+    first unwind's reply left open (_unwind_fill_count) for the one
+    follow-up; never a position read. reduce_only means it can
+    only shrink an existing position, never open one, but on a market the
+    account already held it would shrink the older contracts just as
+    readily: that is why _execute_one sends it only after this pair's NO
+    order is known to have filled, and why the follow-up's count comes only
+    from the first reply.
+
+    Its price is the top of the market's own grid (_v2_top_of_grid_price:
+    0.99 on a whole-cent market), so it buys back from every seller whatever
+    the price. V2 has no market order type, and the bid is a ceiling, not the
+    price paid: the exchange fills it against the cheapest asks first, each
+    at its resting order's price, and climbs only as far as the count needs.
+    The trade was sized so that a book that held still closes it within
+    config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT (scanner.unwind_reach). It is
+    immediate_or_cancel (fills what it can at once and cancels the rest), the
+    only time-in-force the endpoint accepts with reduce_only, so it may close
+    only part of the count when too few contracts are for sale.
 
     Args:
         no_leg (_Leg): The NO leg to unwind (market_b, the later contract of
-            a time_series pair). Supplies the price, ticker, shard and count.
+            a time_series pair). Supplies the ticker, the shard and the grid.
+        count (int): Whole contracts this order closes, from 1 up to
+            no_leg.count.
 
     Returns:
         dict: JSON body for POST config.V2_ORDER_PATH.
@@ -1048,15 +985,19 @@ def _build_rollback_order_v2(no_leg: _Leg) -> dict:
         # Client-generated idempotency key — see _build_no_order_v2
         "client_order_id": str(uuid.uuid4()),
         "side": _V2_LEG_SIDE["close_no"],
-        # Loss-floored bid cap on THIS market's grid (see _v2_rollback_price)
-        "price": _format_price(_v2_rollback_price(no_leg)),
-        "count": _format_count(no_leg.count),
+        # The top of THIS market's grid: the bid buys back from every seller,
+        # whatever the price, so a book that moved still closes the position.
+        # The trade was sized so a normal book closes it within
+        # ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT (scanner.unwind_reach)
+        "price": _format_price(_v2_top_of_grid_price(no_leg.market)),
+        # This pair's NO count, or what the first unwind's reply left open;
+        # never a position read
+        "count": _format_count(count),
         # immediate_or_cancel, not fill_or_kill: the exchange rejects a
-        # reduce_only order with any other time in force. It fills what rests
-        # at or under the loss-floored cap and cancels the rest (nothing is
-        # left resting), so it can close only part of this pair's NO
-        # contracts; _rollback_no_leg reports anything short of a full close
-        # as rollback_failed.
+        # reduce_only order with any other time in force. It fills what is
+        # for sale and cancels the rest (nothing is left resting), so it can
+        # close only part of its count; _rollback_no_leg sends one follow-up
+        # for the rest when the reply says how many that is.
         "time_in_force": "immediate_or_cancel",
         # Required by the V2 endpoint — see config.V2_SELF_TRADE_PREVENTION_TYPE
         "self_trade_prevention_type": V2_SELF_TRADE_PREVENTION_TYPE,
@@ -1102,27 +1043,38 @@ def _parse_fixed_point(payload: dict, key: str) -> Decimal | None:
     return None
 
 
-def _v2_fill_status(data: dict, requested_count: int) -> str:
+def _v2_fill_status(
+    data: dict, requested_count: int, *, part_fill_ok: bool = False,
+) -> str:
     """
     Read a V2 order reply as "executed" (all filled) or "canceled" (none).
 
-    _execute_one and _rollback_no_leg branch on these two. A 2xx reply with a
+    _execute_one branches on these two, and the unwind's reader
+    (_unwind_fill_count, through _send_unwind) checks them against the reply
+    itself. A 2xx reply with a
     fill count of zero is "canceled"; so is Kalshi's HTTP 409 kill of a
     fill-or-kill order, which _submit_order_v2 converts before this runs.
 
-    Anything else (a part fill, or no readable fill count) is logged at
-    CRITICAL and raised, never guessed. On a buy leg the exception sends
+    Anything else (a part fill, or no readable fill count) is raised, never
+    guessed. On a buy leg it is logged at CRITICAL, and the exception sends
     _execute_one to check the account's position. On the unwind, where a
-    part fill is a real outcome (it is immediate-or-cancel), _rollback_no_leg
-    reads the fill count from the reply _submit_order_v2 attaches to the
-    error, reports rollback_failed and sends no further order. Never add a
-    part-fill status here: this reader also classifies the buy legs, where a
-    part fill must raise so the position change decides.
+    part fill is a normal outcome (it is immediate-or-cancel), the caller
+    passes part_fill_ok and a fill count strictly between zero and the count
+    is logged at WARNING instead; _send_unwind then reads that count, with
+    stricter checks of its own (_unwind_fill_count), from the reply
+    _submit_order_v2 hands it. A missing or
+    out-of-range count is still CRITICAL there. Never add a part-fill status
+    here: this reader also classifies the buy legs, where a part fill must
+    raise so the position change decides.
 
     Args:
         data (dict): The parsed V2 response body. The order object may be
             wrapped under an "order" key or sent flat; both are accepted.
         requested_count (int): Contract count the order asked for. >= 1.
+        part_fill_ok (bool): Keyword-only. True only for the unwind
+            (_send_unwind, through _submit_order_v2): a finite fill count
+            strictly between zero and requested_count is logged at WARNING
+            rather than CRITICAL. It still raises.
 
     Returns:
         str: "executed" when the full count filled, "canceled" when nothing did.
@@ -1130,8 +1082,8 @@ def _v2_fill_status(data: dict, requested_count: int) -> str:
     Raises:
         ValueError: When the fill count is missing, unparseable, or is a
             partial fill — deliberately routing a buy leg into the
-            position-lookup disambiguation path, and an unwind into
-            rollback_failed.
+            position-lookup disambiguation path, and an unwind to
+            _send_unwind's reading of what it closed (_unwind_fill_count).
     """
     inner = data.get("order")
     order = inner if isinstance(inner, dict) else data
@@ -1141,6 +1093,18 @@ def _v2_fill_status(data: dict, requested_count: int) -> str:
             return "executed"
         if fill == 0:
             return "canceled"
+        # is_finite first: comparing a NaN Decimal with < raises
+        if part_fill_ok and fill.is_finite() and 0 < fill < requested_count:
+            logging.warning(
+                "V2 unwind closed part of its count (fill_count=%s, requested=%d):"
+                " an immediate-or-cancel order fills what is for sale and cancels"
+                " the rest",
+                fill, requested_count,
+            )
+            raise ValueError(
+                f"Unclassifiable V2 order response: fill_count={fill},"
+                f" requested={requested_count}"
+            )
     logging.critical(
         "V2 order response could not be classified (fill_count=%s, requested=%d,"
         " response keys=%s, order keys=%s) — raising: on a buy leg the account's"
@@ -1195,15 +1159,17 @@ class _UnclassifiableV2Response(ValueError):
     It is a ValueError carrying _v2_fill_status's own message, so a caller
     that treats any exception as an ambiguous submission (the two buy legs in
     _execute_one) sees the same error text it would see from _v2_fill_status
-    itself. The one caller that reads the body is _rollback_no_leg: the unwind
-    is immediate_or_cancel, so a fill count between zero and the full count
-    means it closed part of the position, and _rollback_no_leg reads that
-    count from `response` to report how many NO contracts are still open.
+    itself. The unwind (_send_unwind) does not read the attached body: it
+    gets the same reply through _submit_order_v2's reply_out, which it needs
+    for every outcome, and reads it with _unwind_fill_count. To the unwind
+    this error marks a part fill (the order is immediate_or_cancel, so a fill
+    count between zero and the full count means it closed part of the
+    position), which _unwind_fill_count requires before it counts one.
 
     Attributes:
-        response (Any): The parsed response body _v2_fill_status rejected. It
-            is a dict, because _v2_fill_status reads it with .get before it
-            can raise; _rollback_no_leg still checks the type before reading.
+        response (Any): The parsed response body _v2_fill_status rejected,
+            kept for anyone reading the error. It is a dict, because
+            _v2_fill_status reads it with .get before it can raise.
     """
 
     def __init__(self, message: str, response: Any = None) -> None:
@@ -1223,6 +1189,7 @@ class _UnclassifiableV2Response(ValueError):
 
 def _submit_order_v2(
     client: Any, body: dict, *, pace: Callable[[], float] | None = None,
+    part_fill_ok: bool = False, reply_out: list | None = None,
 ) -> str:
     """
     Send one V2 order and return "executed" or "canceled".
@@ -1235,7 +1202,9 @@ def _submit_order_v2(
 
     Never retried: a resent order can fill twice or at a worse price. It
     waits its turn on the write pacer right before the POST; an HTTP 429
-    still raises like any other error.
+    still raises like any other error. (The unwind's one follow-up, sent by
+    _rollback_no_leg, is a second order for a different count, never a
+    resend of this one.)
 
     Args:
         client (Any): Authenticated KalshiClient from auth.build_client().
@@ -1244,6 +1213,15 @@ def _submit_order_v2(
             before the POST, to wait for its place on the write pacer (e.g. a
             _PairWrites method from _execute_one). None takes a place in turn
             (_ORDER_WRITE_PACER.acquire).
+        part_fill_ok (bool): Keyword-only. True only for the unwind
+            (_send_unwind): a reply counting a part fill is logged at WARNING,
+            since immediate-or-cancel closes what is for sale, instead of the
+            buy legs' CRITICAL (see _v2_fill_status). It is still raised.
+        reply_out (list | None): Keyword-only. Given only by the unwind
+            (_send_unwind): the parsed reply is appended to it as soon as the
+            POST returns, before it is classified, so the unwind can check the
+            reply's status, client_order_id and fill-count fields itself. None
+            (the buy legs) keeps nothing.
 
     Returns:
         str: "executed" (full fill) or "canceled" (killed with no fill — a 2xx
@@ -1255,8 +1233,8 @@ def _submit_order_v2(
             the immediate_or_cancel unwind.
         ValueError: A reply whose fill count is missing or partial, raised as
             _UnclassifiableV2Response with the reply attached (_execute_one
-            then checks the position on a buy leg; _rollback_no_leg reads the
-            count on the unwind). A 2xx reply that is not JSON raises
+            then checks the position on a buy leg; _send_unwind reads the
+            count on the unwind, from reply_out). A 2xx reply that is not JSON raises
             json.JSONDecodeError, with nothing attached.
     """
     requested = int(Decimal(body["count"]))
@@ -1272,6 +1250,8 @@ def _submit_order_v2(
         # Retry-free by design (see docstring); signed_request_json contains no
         # retry logic of its own precisely so this call site stays single-shot
         data = signed_request_json(client, "POST", V2_ORDER_PATH, body=body)
+        if reply_out is not None:
+            reply_out.append(data)
     except ApiException as exc:
         # The exchange's kill of a fill-or-kill order is a clean non-fill, not
         # an ambiguous error. Only on a fill_or_kill body: every other error,
@@ -1287,7 +1267,7 @@ def _submit_order_v2(
             return "canceled"
         raise
     try:
-        return _v2_fill_status(data, requested)
+        return _v2_fill_status(data, requested, part_fill_ok=part_fill_ok)
     except ValueError as exc:
         # Re-raised with the same message, still a ValueError, carrying the
         # body: only the unwind's caller reads it, to count what a partial
@@ -1553,36 +1533,205 @@ def _restore_remedy(ticker: str, before: float | None) -> str:
             " account held there before this pair; do not close it to 0)")
 
 
-def _partial_unwind_counts(exc: BaseException, count: int) -> tuple[str, str] | None:
+def _strict_unwind_fill(order: dict) -> Decimal | None:
     """
-    Return how many NO contracts a partial unwind closed and how many are
-    still open.
+    Read an unwind reply's fill count, refusing any doubt between its fields.
 
-    The unwind is immediate-or-cancel, so it may close only part of the
-    position. When it does, _submit_order_v2 raises _UnclassifiableV2Response
-    carrying the order response, and this reads the fill count from it. Only
-    _rollback_no_leg calls it.
+    A V2 order reply can carry the fill count twice: `fill_count` (a number,
+    or a fixed-point string such as "6.00" as on the live unwind reply of
+    2026-12-03) and `fill_count_fp` (a fixed-point string). The buy legs and
+    sales read them leniently (_parse_fixed_point takes the first readable
+    one). The unwind's follow-up is sized from this count, so here a field
+    that is present but unreadable, or two readable fields that disagree,
+    means the count is unknown. Only the unwind's reader
+    (_unwind_reply_fill) calls this.
 
     Args:
-        exc (BaseException): The error the unwind raised.
-        count (int): How many NO contracts the pair bought.
+        order (dict): The order object from the unwind's reply.
 
     Returns:
-        tuple[str, str] | None: Contracts closed and contracts still open, as
-            plain numbers ("3", "2.5"), or None when the error carries no
-            usable fill count. Never raises.
+        Decimal | None: The fill count both fields agree on (or the one that
+            is present), or None when neither is present, either one present
+            cannot be read as a number, or the two differ. Never raises.
+    """
+    values = []
+    for key in ("fill_count_fp", "fill_count"):
+        if key not in order:
+            continue
+        raw = order[key]
+        # A bool is not a count, though str(True) would not parse anyway
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            values.append(Decimal(str(raw)))
+        except (ArithmeticError, TypeError, ValueError):
+            return None
+    if not values or not all(v.is_finite() for v in values):
+        return None
+    if len(values) == 2 and values[0] != values[1]:
+        return None
+    return values[0]
+
+
+def _unwind_reply_check(
+    outcome: str | BaseException, count: int, reply: Any, client_order_id: str | None,
+) -> tuple[Decimal | None, str | None]:
+    """
+    Read how many NO contracts one unwind order closed, and why not when the
+    reply cannot be trusted for it.
+
+    _rollback_no_leg sizes its one follow-up unwind from this count, so every
+    check fails closed (no count, and no follow-up):
+    - the reply must be the JSON object the POST returned (`reply`), with the
+      order object flat or under "order";
+    - a `client_order_id` in the reply must be the one this order was sent
+      with;
+    - the fill count must be readable, with its two fields agreeing
+      (_strict_unwind_fill), and from 0 up to `count`;
+    - it must match what _submit_order_v2 made of the reply: the whole count
+      for "executed", 0 for "canceled", and strictly between for the error
+      it raises on a part fill (_UnclassifiableV2Response);
+    - a `status` in the order object must be "executed" for a full fill and
+      "canceled" for anything less (immediate-or-cancel leaves nothing
+      resting, so "resting", "pending" or any other value means the reply
+      is not what this reader understands).
+    `remaining_count` is not checked: what the exchange puts there after an
+    immediate-or-cancel order cancels its rest is unverified.
+
+    Args:
+        outcome (str | BaseException): What _submit_order_v2 returned
+            ("executed" or "canceled"), or the error it raised.
+        count (int): How many NO contracts that unwind order asked to close.
+        reply (Any): The parsed reply body, or None when the POST returned
+            none (it raised first, or was never sent).
+        client_order_id (str | None): The client_order_id the order was sent
+            with; None when the order body was never built.
+
+    Returns:
+        tuple[Decimal | None, str | None]: Contracts closed, from 0 up to
+            count (a part fill may be fractional), and None; or None and a
+            short plain reason the reply was not trusted ("no reply" when
+            there was none). Never raises.
     """
     try:
-        if not (isinstance(exc, _UnclassifiableV2Response)
-                and isinstance(exc.response, dict)):
-            return None
-        # The order may be nested under "order" or sent at the top level
-        inner = exc.response.get("order")
-        order = inner if isinstance(inner, dict) else exc.response
-        fill = _parse_fixed_point(order, "fill_count")
-        # Only a finite count above zero and below the full count is a
-        # partial fill
-        if fill is None or not fill.is_finite() or not 0 < fill < count:
+        if reply is None or client_order_id is None:
+            return None, "no reply"
+        if not isinstance(reply, dict):
+            return None, "the reply is not a JSON object"
+        inner = reply.get("order")
+        order = inner if isinstance(inner, dict) else reply
+        # The reply must be for the order this pair sent
+        for obj in (reply, order):
+            if "client_order_id" in obj and obj["client_order_id"] != client_order_id:
+                return None, (
+                    f"its client_order_id {obj['client_order_id']!r} is not the"
+                    f" one sent ({client_order_id})"
+                )
+        fill = _strict_unwind_fill(order)
+        if fill is None:
+            return None, (
+                "its fill count is missing, unreadable or given twice with two"
+                f" values (fill_count_fp={order.get('fill_count_fp')!r},"
+                f" fill_count={order.get('fill_count')!r})"
+            )
+        if not 0 <= fill <= count:
+            return None, f"its fill count {fill} is outside 0 to {count}"
+        # What _submit_order_v2 made of the same reply must agree
+        if isinstance(outcome, BaseException):
+            agrees = isinstance(outcome, _UnclassifiableV2Response) and 0 < fill < count
+        else:
+            agrees = ((outcome == "executed" and fill == count)
+                      or (outcome == "canceled" and fill == 0))
+        if not agrees:
+            return None, f"its fill count {fill} does not match how the order was read"
+        # An order that is not finished is not counted
+        if "status" in order:
+            expected = "executed" if fill == count else "canceled"
+            if order["status"] != expected:
+                return None, (
+                    f"its status {order['status']!r} is not {expected!r} for a"
+                    f" fill of {fill} of {count}"
+                )
+        return fill, None
+    except Exception:
+        return None, "the reply could not be read"
+
+
+def _unwind_reply_fill(
+    outcome: str | BaseException, count: int, reply: Any, client_order_id: str | None,
+) -> Decimal | None:
+    """
+    Return how many NO contracts one unwind order closed, when its reply says
+    so without contradicting itself (the checks are _unwind_reply_check's).
+
+    Args:
+        outcome (str | BaseException): What _submit_order_v2 returned
+            ("executed" or "canceled"), or the error it raised.
+        count (int): How many NO contracts that unwind order asked to close.
+        reply (Any): The parsed reply body, or None when there was none.
+        client_order_id (str | None): The client_order_id the order was sent
+            with; None when the order body was never built.
+
+    Returns:
+        Decimal | None: Contracts closed, from 0 up to count (a part fill may
+            be fractional); None when the reply does not say, or contradicts
+            itself. Never raises.
+    """
+    return _unwind_reply_check(outcome, count, reply, client_order_id)[0]
+
+
+def _unwind_fill_count(
+    outcome: str | BaseException, count: int, reply: Any, client_order_id: str | None,
+) -> int | None:
+    """
+    Return how many whole NO contracts one unwind order closed, from its reply.
+
+    _rollback_no_leg sizes its one follow-up unwind from this and from
+    nothing else, so it answers only when the reply says it exactly
+    (_unwind_reply_fill) and the count is a whole number: a full fill closed
+    the whole count, a fill of zero closed none, and a part fill closed what
+    its reply's fill count says. Anything else is None, and no follow-up is
+    sent: a reply that does not say, or contradicts itself, could hide
+    contracts already closed, and a follow-up sized as if they were open
+    could then close contracts the account held before this pair.
+
+    Args:
+        outcome (str | BaseException): What _submit_order_v2 returned
+            ("executed" or "canceled"), or the error it raised.
+        count (int): How many NO contracts that unwind order asked to close.
+        reply (Any): The parsed reply body, or None when there was none.
+        client_order_id (str | None): The client_order_id the order was sent
+            with; None when the body was never built.
+
+    Returns:
+        int | None: Whole contracts closed, from 0 up to count; None when the
+            reply does not say, contradicts itself, or says a part that is
+            not a whole number. Never raises.
+    """
+    fill = _unwind_reply_fill(outcome, count, reply, client_order_id)
+    if fill is None or fill != fill.to_integral_value():
+        return None
+    return int(fill)
+
+
+def _partial_unwind_counts(fill: Decimal | None, count: int) -> tuple[str, str] | None:
+    """
+    Return how many NO contracts a part fill closed and how many are still
+    open, as plain numbers for the alerts.
+
+    Args:
+        fill (Decimal | None): The fill count _unwind_reply_fill read from the
+            unwind's reply, or None when it read none.
+        count (int): How many NO contracts that unwind order asked to close.
+
+    Returns:
+        tuple[str, str] | None: Contracts closed and contracts still open
+            ("3", "2.5"), only for a fill strictly between zero and the
+            count; None otherwise, or when the subtraction would not be
+            exact. Never raises.
+    """
+    try:
+        if fill is None or not 0 < fill < count:
             return None
         # Exact arithmetic only: a count too long to subtract exactly is
         # treated as unknown
@@ -1597,6 +1746,119 @@ def _partial_unwind_counts(exc: BaseException, count: int) -> tuple[str, str] | 
         return None
 
 
+@dataclass(frozen=True)
+class _UnwindReply:
+    """
+    What one unwind order's reply says it closed, for _rollback_no_leg.
+
+    Attributes:
+        filled (int | None): Whole contracts the order closed, from 0 up to
+            its count (_unwind_fill_count); None when the reply does not say,
+            contradicts itself, or says a part that is not a whole number.
+        part (tuple[str, str] | None): For a part fill its reply counts
+            (strictly between 0 and the count, whole or not): contracts closed
+            and still open, as plain numbers (_partial_unwind_counts); None
+            otherwise.
+        error (str | None): One-line description of the error the POST
+            raised (api_error_summary), which includes a counted part fill;
+            None when the reply was a clean full fill or a fill of zero.
+        remaining (str | None): The reply's `remaining_count`, as sent, for
+            the log only (its meaning after an immediate-or-cancel cancel is
+            unverified, so nothing is sized from it); None when absent.
+    """
+
+    filled: int | None
+    part: tuple[str, str] | None
+    error: str | None
+    remaining: str | None = None
+
+
+def _unwind_reply(
+    outcome: str | BaseException, count: int, reply: Any, client_order_id: str | None,
+) -> _UnwindReply:
+    """
+    Sum up one unwind order's outcome and reply for _rollback_no_leg.
+
+    Args:
+        outcome (str | BaseException): What _submit_order_v2 returned
+            ("executed" or "canceled"), or the error the build or the POST
+            raised.
+        count (int): How many NO contracts that unwind order asked to close.
+        reply (Any): The parsed reply body, or None when there was none.
+        client_order_id (str | None): The client_order_id the order was sent
+            with; None when the body was never built.
+
+    Returns:
+        _UnwindReply: What the reply says the order closed. Never raises.
+    """
+    # Contracts closed, read only from a reply that does not contradict
+    # itself, or why the reply was not trusted for it
+    fill, doubt = _unwind_reply_check(outcome, count, reply, client_order_id)
+    error = api_error_summary(outcome) if isinstance(outcome, BaseException) else None
+    if fill is None and isinstance(reply, dict):
+        # The reply came back but says nothing the follow-up could be sized from
+        error = f"{error}; {doubt}" if error else f"the unwind's reply was not trusted: {doubt}"
+    remaining = None
+    if isinstance(reply, dict):
+        inner = reply.get("order")
+        order = inner if isinstance(inner, dict) else reply
+        if order.get("remaining_count") is not None:
+            remaining = str(order["remaining_count"])
+    return _UnwindReply(
+        # Whole contracts closed, only when the reply says exactly
+        filled=_unwind_fill_count(outcome, count, reply, client_order_id),
+        # Closed and still open, when the reply counts a part fill
+        part=_partial_unwind_counts(fill, count),
+        # The POST's error, and why the reply was not trusted, if it was not
+        error=error,
+        remaining=remaining,
+    )
+
+
+def _send_unwind(
+    client: Any, no_leg: _Leg, count: int, *, pace: Callable[[], float],
+) -> _UnwindReply:
+    """
+    Send one unwind order for a filled NO leg, once, and read what it closed.
+
+    The order is the reduce-only immediate-or-cancel YES bid at the top of the
+    market's grid from _build_rollback_order_v2, for exactly `count`
+    contracts. It is sent once, never retried (_submit_order_v2), after one
+    place on the write pacer. Only _rollback_no_leg calls it, at most twice
+    per pair. Its reply is read by _unwind_reply (through _unwind_fill_count),
+    which trusts a count only from a reply that does not contradict itself.
+
+    Args:
+        client (Any): Authenticated KalshiClient from auth.build_client().
+        no_leg (_Leg): The NO leg being unwound (ticker, shard, grid).
+        count (int): Whole contracts this order closes, 1 up to no_leg.count.
+        pace (Callable[[], float]): Keyword-only. Called once, right before
+            the POST, to wait for its place on the write pacer.
+
+    Returns:
+        _UnwindReply: What the reply says the order closed. Never raises: an
+            error building, pacing or sending the order is reported in it,
+            with no count.
+    """
+    # The reply the POST returned, kept by _submit_order_v2 for this reader
+    replies: list = []
+    client_order_id = None
+    try:
+        # A reduce-only bid at the top of this market's grid, for exactly `count`
+        body = _build_rollback_order_v2(no_leg, count)
+        client_order_id = body["client_order_id"]
+        # Signed, single-shot submission (see _submit_order_v2); a part fill
+        # is a normal immediate-or-cancel outcome here, so it is a WARNING
+        status = _submit_order_v2(
+            client, body, pace=pace, part_fill_ok=True, reply_out=replies,
+        )
+    except Exception as exc:
+        # What the reply, if any, says the order closed
+        return _unwind_reply(exc, count, replies[0] if replies else None, client_order_id)
+    # What the reply says the order closed
+    return _unwind_reply(status, count, replies[0] if replies else None, client_order_id)
+
+
 def _rollback_no_leg(
     client: Any, spec: TradeSpec, no_leg: _Leg, reason: str, *,
     pace: Callable[[], float] | None = None,
@@ -1606,111 +1868,174 @@ def _rollback_no_leg(
     Close a filled NO leg after the YES leg failed, and check that it closed.
 
     The NO leg (see _ordered_legs) is the only leg that can be left open when
-    the YES leg fails. The unwind is the reduce-only immediate-or-cancel bid
-    from _build_rollback_order_v2, price-capped by
-    ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, never an unpriced order. Being
-    reduce-only, it cannot open a new position, and its count is this pair's
-    NO count, so on a market the account already held (before) it can close
-    only this pair's contracts and leaves the older ones as they were.
+    the YES leg fails. The unwind is a reduce-only immediate-or-cancel YES bid
+    at the top of the market's grid (_build_rollback_order_v2), so it buys
+    back from every seller whatever the price; the trade was sized so a book
+    that held still closes it within ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT.
+    Being reduce-only, it cannot open a new position, and its count is this
+    pair's NO count, so on a market the account already held (before) it can
+    close only this pair's contracts and leaves the older ones as they were.
 
-    Its own result is checked: a full close is "rolled_back"; no fill, a part
-    fill or an error is "rollback_failed", and no second order is sent. For a
-    part close the CRITICAL names how many NO contracts are still open (the
-    NO count minus the fill count in the unwind's reply, read by
-    _partial_unwind_counts); when that count cannot be read, or the unwind
-    raised for any other reason, it says "up to" the NO count. Both of those
-    alerts say to check the account. An unwind that filled nothing logs
-    ROLLBACK NOT FILLED with the full NO count. When the account held the
-    market before this pair, every one of those alerts also names that
-    holding (_pre_pair_note), which must stay open.
+    At most two unwind orders are sent, each once. The first is for the whole
+    NO count. A full fill is "rolled_back". When its reply says it closed only
+    part of the count, or none, as a whole number of contracts
+    (_unwind_fill_count), the bot waits UNWIND_REMAINDER_PAUSE_SECONDS, for
+    sellers who pulled their quotes to come back, and sends exactly one more
+    unwind for exactly the rest, which with the first fill never exceeds the
+    NO count. A full fill of the rest is "rolled_back"; anything else is
+    "rollback_failed", and the CRITICAL and the error text name how many
+    contracts the two closed and how many are still open, or "up to" that
+    many when the second reply does not say. No third order is ever sent.
+
+    When the first reply does not say what it closed as a whole number (the
+    POST raised for any other reason, a fill count that is missing,
+    fractional or out of range, or a reply that contradicts itself: a status
+    other than a finished order's, another order's client_order_id, or two
+    count fields that disagree; see _unwind_fill_count), no second order is
+    sent, since one sized as
+    if nothing had closed could close contracts the account held before this
+    pair: the pair is "rollback_failed" and the CRITICAL names the exact count
+    still open when the reply gives a fractional part fill, and says "up to"
+    the NO count otherwise. Every CRITICAL, and the warning before the second
+    order, names what the account held on the market before this pair, when
+    anything (_pre_pair_note), which must stay open.
 
     Args:
         client (Any): Authenticated KalshiClient from auth.build_client().
         spec (TradeSpec): The trade being unwound; carried into the TradeResult.
         no_leg (_Leg): The first-submitted NO leg whose position must be
-            closed — supplies the ticker, count, entry price and shard.
+            closed — supplies the ticker, count and shard.
         reason (str): The upstream failure that triggered the rollback; recorded
             in the TradeResult error field.
-        pace (Callable[[], float] | None): Keyword-only. Waits for the
+        pace (Callable[[], float] | None): Keyword-only. Waits for the first
             unwind's place on the write pacer (_execute_one passes
             _PairWrites.hedge). None takes the hedge lane
             (_ORDER_WRITE_PACER.acquire_hedge), ahead of writes waiting in
-            turn.
+            turn. The second unwind always takes its own place in the hedge
+            lane.
         before (float | None): Keyword-only. The NO leg's market's position
             read before this pair's NO order, for the alerts only (the
-            unwind's size is always no_leg.count); None (the default) or 0
-            adds nothing to them.
+            unwinds' sizes come only from no_leg.count and the first reply);
+            None (the default) or 0 adds nothing to them.
 
     Returns:
-        TradeResult: status="rolled_back" when the unwind filled in full;
-            status="rollback_failed" when it did not fill, filled only part
-            of the position, or raised (the error text then ends with how
-            many NO contracts are still open, when known).
+        TradeResult: status="rolled_back" when one unwind, or the two
+            together, closed all of this pair's NO contracts;
+            status="rollback_failed" otherwise (the error text then ends with
+            how many NO contracts are still open, when known).
     """
-    # A reduce-only bid capped at the ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT loss
-    # floor, for this pair's NO contracts
-    rollback = _build_rollback_order_v2(no_leg)
+    total = no_leg.count
+    title, ticker = spec.pair.canonical_title, no_leg.market.ticker
     # For the alerts only: what the market held before this pair, which the
-    # unwind never touches (its count is this pair's)
-    held_note = _pre_pair_note(no_leg.market.ticker, before)
-    try:
-        # Signed, single-shot submission (see _submit_order_v2), in the
-        # pacer's hedge lane unless the caller hands in the pair's own place
-        rb_status = _submit_order_v2(
-            client, rollback,
-            pace=pace if pace is not None else _ORDER_WRITE_PACER.acquire_hedge,
+    # unwinds never touch (their counts are this pair's)
+    held_note = _pre_pair_note(ticker, before)
+    # The first unwind, for all of this pair's NO contracts, in the pacer's
+    # hedge lane unless the caller hands in the pair's own place
+    first = _send_unwind(
+        client, no_leg, total,
+        pace=pace if pace is not None else _ORDER_WRITE_PACER.acquire_hedge,
+    )
+    if first.filled == total:
+        logging.warning(
+            "Rollback executed for '%s' — sold %d NO contracts on %s",
+            title, total, ticker,
         )
-    except Exception as exc:
-        # One-line description of the error
-        rb_error = api_error_summary(exc)
-        # Contracts closed and still open after a partial unwind; None when
-        # not known
-        counts = _partial_unwind_counts(exc, no_leg.count)
-        if counts is not None:
-            closed_text, open_text = counts
+        return TradeResult(spec=spec, status="rolled_back", error=reason)
+    if first.filled is None:
+        # The reply does not say what it closed as a whole number: no second
+        # order, since its count could not be known
+        if first.part is not None:
+            closed_text, open_text = first.part
             logging.critical(
                 "ROLLBACK FAILED for '%s' — ORPHANED POSITION: the unwind's"
                 " response reports it closed %s of the %d NO contracts this"
                 " pair bought on %s, so %s of them are still open (an"
                 " immediate-or-cancel order leaves nothing resting) — check the"
                 " account.%s Manual review required. Error: %s",
-                spec.pair.canonical_title, closed_text, no_leg.count,
-                no_leg.market.ticker, open_text, held_note, rb_error,
+                title, closed_text, total, ticker, open_text, held_note, first.error,
             )
             return TradeResult(
                 spec=spec, status="rollback_failed",
                 error=(
-                    f"{reason}; rollback error: {rb_error}; {open_text} of"
-                    f" {no_leg.count} NO contracts still open"
+                    f"{reason}; rollback error: {first.error}; {open_text} of"
+                    f" {total} NO contracts still open"
                 ),
             )
         logging.critical(
             "ROLLBACK FAILED for '%s' — ORPHANED POSITION: up to %d NO contracts"
             " on %s (the unwind can close part of the position before it stops —"
             " check the account).%s Manual review required. Error: %s",
-            spec.pair.canonical_title, no_leg.count, no_leg.market.ticker, held_note,
-            rb_error,
+            title, total, ticker, held_note, first.error,
         )
         return TradeResult(
             spec=spec, status="rollback_failed",
-            error=f"{reason}; rollback error: {rb_error}",
+            error=f"{reason}; rollback error: {first.error}",
         )
-    if rb_status != "executed":
-        logging.critical(
-            "ROLLBACK NOT FILLED (status=%s) for '%s' — ORPHANED POSITION: %d NO"
-            " contracts on %s.%s Manual review required.",
-            rb_status, spec.pair.canonical_title, no_leg.count, no_leg.market.ticker,
-            held_note,
-        )
-        return TradeResult(
-            spec=spec, status="rollback_failed",
-            error=f"{reason}; rollback FoK not filled: status={rb_status}",
-        )
+
+    # The first reply says exactly how many whole contracts it closed, from 0
+    # up to one short of the count: one more unwind for exactly the rest
+    rest = total - first.filled
     logging.warning(
-        "Rollback executed for '%s' — sold %d NO contracts on %s",
-        spec.pair.canonical_title, no_leg.count, no_leg.market.ticker,
+        "Unwind for '%s' closed %d of the %d NO contracts this pair bought on"
+        " %s, so %d are still open (the reply's remaining_count: %s) — sending"
+        " one more unwind for those %d in %s s.%s",
+        title, first.filled, total, ticker, rest,
+        first.remaining if first.remaining is not None else "not sent", rest,
+        UNWIND_REMAINDER_PAUSE_SECONDS, held_note,
     )
-    return TradeResult(spec=spec, status="rolled_back", error=reason)
+    # A moment for sellers who pulled their quotes when the NO leg filled to
+    # come back; the position stays unhedged meanwhile, so it is short
+    time.sleep(UNWIND_REMAINDER_PAUSE_SECONDS)
+    # The second and last unwind, with its own place in the hedge lane (the
+    # pacer is one place per POST)
+    second = _send_unwind(client, no_leg, rest, pace=_ORDER_WRITE_PACER.acquire_hedge)
+    if second.filled == rest:
+        logging.warning(
+            "Rollback executed for '%s' in two orders — sold %d NO contracts on"
+            " %s: the first unwind closed %d and the second %d",
+            title, total, ticker, first.filled, rest,
+        )
+        return TradeResult(spec=spec, status="rolled_back", error=reason)
+    if second.part is None and second.filled is None:
+        # The second reply does not say what it closed
+        logging.critical(
+            "ROLLBACK FAILED for '%s' — ORPHANED POSITION: the first unwind"
+            " closed %d of the %d NO contracts this pair bought on %s; the second,"
+            " for the %d left, did not report what it closed, so up to %d of"
+            " them are still open (an unwind can close part of the position"
+            " before it stops — check the account).%s Manual review required."
+            " Error: %s",
+            title, first.filled, total, ticker, rest, rest, held_note, second.error,
+        )
+        return TradeResult(
+            spec=spec, status="rollback_failed",
+            error=(
+                f"{reason}; second unwind error: {second.error}; the first unwind"
+                f" closed {first.filled} of {total} NO contracts; up to {rest} of"
+                f" {total} NO contracts still open"
+            ),
+        )
+    # The second reply counts what it closed: none, or a part of the rest (a
+    # counted part fill comes back as an error only because it is not the
+    # whole count, so the alert names the counts, not that error)
+    second_text, open_text = second.part if second.part is not None else ("0", str(rest))
+    closed_text = format((first.filled + Decimal(second_text)).normalize(), "f")
+    logging.critical(
+        "ROLLBACK FAILED for '%s' — ORPHANED POSITION: two unwinds closed %s of"
+        " the %d NO contracts this pair bought on %s (the first %d, the second"
+        " %s of the %d left), so %s of them are still open (an"
+        " immediate-or-cancel order leaves nothing resting) — check the"
+        " account.%s Manual review required.",
+        title, closed_text, total, ticker, first.filled, second_text, rest,
+        open_text, held_note,
+    )
+    return TradeResult(
+        spec=spec, status="rollback_failed",
+        error=(
+            f"{reason}; two unwinds closed {closed_text} of {total}"
+            f" NO contracts; {open_text} of {total} NO contracts still open"
+        ),
+    )
 
 
 def pre_execution_check(client: Any, portfolio: list, *,
@@ -1721,8 +2046,10 @@ def pre_execution_check(client: Any, portfolio: list, *,
     Fetches both order books for each spec in parallel and drops any whose gap
     threshold is no longer met or whose available depth is less than the intended
     contract count, or whose fresh book keeps no level with an edge after the
-    fee, or (time-series) whose later book has no YES ask or whose spread tops
-    the run's band ceiling (scanner.validate_pair_price). This reduces the
+    fee, or (time-series) whose later book has no YES ask, whose spread tops
+    the run's band ceiling, or whose later market's YES asks could not buy the
+    NO leg's count back within the unwind's loss cap at the NO price about to
+    be sent (DR-80) (scanner.validate_pair_price). This reduces the
     window between price observation and order submission, lowering the chance
     of submitting against a stale price. Each drop is logged once, with its
     reason, by validate_pair_price (or by the exception handler here), and
@@ -2956,8 +3283,9 @@ def _execute_legs(client: Any, spec: TradeSpec, writes: _PairWrites) -> TradeRes
                 # worse than a bounded wait and a correct unwind. The residual
                 # is the mirror of that: in the branch where the YES leg truly
                 # did not fill, the NO leg IS unhedged and this read can hold
-                # its loss-floored unwind for up to ~62s of backoff, long
-                # enough to turn a rolled_back into a rollback_failed orphan.
+                # its unwind for up to ~62s of backoff, long enough for the
+                # later market's sellers to leave and the unwind to end
+                # rollback_failed.
                 # The first read above already carried that same exposure.
                 logging.info(
                     "YES leg (%s) raised for '%s' and the ledger reads"
@@ -3048,7 +3376,8 @@ def execute_trades(client: Any, specs: list, dry_run: bool = False) -> list:
     In live mode, each spec is handled by _execute_one(): the NO leg (market_b,
     the later contract of a time_series pair — see _ordered_legs) is
     submitted first, then the YES leg only if the NO leg filled, with a
-    floored-limit rollback of the NO leg if the YES leg fails.
+    top-of-grid rollback of the NO leg if the YES leg fails (at most two
+    unwind orders, see _rollback_no_leg).
     Specs run concurrently via ThreadPoolExecutor, and their POSTs share one
     pacer (_ORDER_WRITE_PACER), where a pair's YES leg and unwind go ahead of
     other pairs' NO legs.

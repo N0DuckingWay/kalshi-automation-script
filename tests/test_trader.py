@@ -1,5 +1,5 @@
 """Tests for trader.py: V2 order bodies and price/tick math, the rollback and
-its loss floor, how uncertain outcomes are judged, the collateral transfers,
+its one follow-up order, how uncertain outcomes are judged, the collateral transfers,
 and the write pacer. All Kalshi calls are mocked, so the tests run offline.
 
 Legs are named by the order they are sent: the NO leg goes first and is the
@@ -56,7 +56,6 @@ from kalshi_betting import _http, config, seller, trader
 from kalshi_betting.config import (
     BUY_SLIPPAGE_TICKS,
     DEFAULT_EXCHANGE_INDEX,
-    ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT,
     SALE_HEDGE_SLIPPAGE_TICKS,
     TRANSFER_PATH,
     V2_ORDER_PATH,
@@ -86,13 +85,11 @@ from kalshi_betting.trader import (
     _plan_transfers,
     _position_count,
     _required_cents_by_shard,
-    _rollback_floor_cents,
     _submit_order_v2,
     _transfers_active,
     _unfunded_shards,
     _v2_fill_status,
     _v2_limit_price,
-    _v2_rollback_price,
     _v2_top_of_grid_price,
     _WritePacer,
     ensure_shard_collateral,
@@ -230,6 +227,12 @@ def _yes_leg(spec) -> trader._Leg:
     return _ordered_legs(spec)[1]
 
 
+def _full_unwind_body(spec) -> dict:
+    """The first unwind's body for a spec: its NO leg, for that leg's whole count."""
+    leg = _no_leg(spec)
+    return _build_rollback_order_v2(leg, leg.count)
+
+
 def shard_status(transfers_active: bool = True) -> dict:
     """One parsed scanner.fetch_shard_statuses() entry."""
     return {
@@ -252,11 +255,16 @@ def transfer_resp(transfer_id: str = "tr_abc123") -> dict:
 
 
 def v2_resp(fill_count, requested: int = 5) -> dict:
-    """Parsed V2 create-order response body (signed_request_json's return)."""
+    """Parsed V2 create-order response body (signed_request_json's return).
+
+    It leaves out client_order_id: the unwind refuses a reply whose
+    client_order_id is not the one its order was sent with (a fresh uuid4 per
+    order), and a scripted list of replies cannot know it. A reply that echoes
+    the id (echo_client_order_id) is tested in TestTheUnwindsOneFollowUp.
+    """
     return {
         "order": {
             "order_id": "ord-1",
-            "client_order_id": "cid-1",
             "fill_count": fill_count,
             "remaining_count": requested - fill_count,
             "ts_ms": 1_700_000_000_000,
@@ -328,36 +336,6 @@ def positions_seq(*readings) -> MagicMock:
         else:
             effects.append(positions_resp(*reading))
     return MagicMock(side_effect=effects)
-
-
-class TestRollbackPriceFloor:
-    """_rollback_floor_cents: the lowest NO price per contract the unwind may
-    take, from the NO leg's own entry price (`nB` here, since market_b is the
-    NO leg of make_spec's time-series pair). The unwind bid is capped at
-    1 - floor/100 (see TestV2OrderBuilders)."""
-
-    def test_floor_is_entry_less_max_loss(self):
-        spec = make_spec(nB=0.62)
-        assert _rollback_floor_cents(_no_leg(spec)) == 62 - ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT
-        # Literal guard: at the current calibration (BS-05, 12 cents to cover
-        # the full bid-ask spread plus adverse movement) this must be 50 cents
-        # exactly, so a silent change to the constant fails this test even
-        # though the assertion above would float along with it.
-        assert ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT == 12
-        assert _rollback_floor_cents(_no_leg(spec)) == 50
-
-    def test_floor_rounds_before_truncating(self):
-        # 0.57 is stored as 0.5699999999999998, so 0.57 * 100 == 56.99999999999999.
-        # int() alone would truncate the entry to 56 and floor a cent too low.
-        spec = make_spec(nB=0.57)
-        assert _rollback_floor_cents(_no_leg(spec)) == 57 - ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT
-
-    def test_floor_clamped_to_valid_limit_price(self):
-        # 3 - 12 (the loss floor) would be a negative limit price the API
-        # rejects outright.
-        assert _rollback_floor_cents(_no_leg(make_spec(nB=0.03))) == 1
-        # And the upper clamp keeps the price inside the API's 1..99 range.
-        assert _rollback_floor_cents(_no_leg(make_spec(nB=1.20))) == 99
 
 
 @pytest.fixture(autouse=True)
@@ -466,7 +444,7 @@ def assert_ambiguous_stop_names_the_remedy(message: str) -> None:
 
 
 class TestRollbackVerification:
-    """_execute_one around the unwind: the capped unwind's own result is
+    """_execute_one around the unwind: the unwind's own result is
     checked, a clean fill-or-kill rejection needs no position read, and both
     baselines are read before any order is sent. The NO-mapping check is
     pre-latched so it does not use up the position scripts."""
@@ -482,25 +460,34 @@ class TestRollbackVerification:
         monkeypatch.setattr(trader, "signed_request_json", mock)
         return mock
 
-    def test_floored_rollback_killed_by_price_reports_rollback_failed(self, post):
-        # The unwind finds nothing at or under its cap: "rollback_failed",
-        # and the unwind sent carried the cap (1 - (62c entry - max loss))
+    def test_an_unwind_that_finds_no_sellers_twice_is_rollback_failed(
+        self, post, monkeypatch,
+    ):
+        # Both unwinds find nothing for sale: "rollback_failed", with all 5
+        # still open. Each bid at the top of the grid ($0.99 here), whatever
+        # the NO leg paid, and the second was for all 5 again
+        monkeypatch.setattr(trader.time, "sleep", lambda s: None)
         post.side_effect = [
             v2_resp(5),   # NO leg
             v2_resp(0),   # YES leg rejected
-            v2_resp(0),   # floored unwind finds nothing at or under its cap
+            v2_resp(0),   # the first unwind finds nothing for sale
+            v2_resp(0),   # and so does the second
         ]
         client = MagicMock()
         client.get_positions_without_preload_content = positions_seq(None, None)
         result = _execute_one(client, make_spec(nB=0.62))
         assert result.status == "rollback_failed"
-        assert "rollback FoK not filled" in result.error
-        rollback_body = post.call_args_list[2].kwargs["body"]
-        assert rollback_body["price"] == _format_price(
-            Decimal("1") - Decimal(62 - ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT) / Decimal("100")
+        assert result.error == (
+            "YES leg FoK not filled: status=canceled; two unwinds closed 0 of 5 NO"
+            " contracts; 5 of 5 NO contracts still open"
         )
-        assert rollback_body["reduce_only"] is True
-        assert rollback_body["time_in_force"] == "immediate_or_cancel"
+        for call in post.call_args_list[2:]:
+            body = call.kwargs["body"]
+            assert body["price"] == "0.9900"
+            assert body["count"] == "5.00"
+            assert body["reduce_only"] is True
+            assert body["time_in_force"] == "immediate_or_cancel"
+        assert post.call_count == 4
 
     def test_no_leg_fok_rejection_is_failed_without_position_check(self, post):
         # A 2xx with nothing filled is a non-fill: no extra read, no
@@ -1386,9 +1373,12 @@ class TestEnsureShardCollateral:
         assert _calls_retry_wrapper(trader._position_count)
 
     def test_order_submission_call_sites_bypass_the_retry_wrapper(self):
-        # Neither caller of _submit_order_v2 retries it, and nothing on the
-        # sale path retries _submit_sale_v2
-        for fn in (trader._execute_one, trader._rollback_no_leg, trader._sell_leg,
+        # Neither caller of _submit_order_v2 (_execute_one for the two buy
+        # legs, _send_unwind for each unwind) nor _rollback_no_leg, which
+        # sends at most two unwinds, retries it, and nothing on the sale path
+        # retries _submit_sale_v2
+        for fn in (trader._execute_one, trader._rollback_no_leg, trader._send_unwind,
+                   trader._sell_leg,
                    trader._sell_lone, trader._sell_pair, trader._sell_one,
                    trader.sell_positions):
             assert not _calls_retry_wrapper(fn), (
@@ -1540,67 +1530,35 @@ class TestV2OrderBuilders:
         assert body["side"] == "bid"
         assert body["price"] == "0.3600"
 
-    def test_rollback_is_reduce_only_bid_at_the_loss_floored_price(self):
-        # The unwind is a reduce-only YES bid capped at 1 - the NO loss floor:
-        # nB=0.40 -> floor 40-12=28c -> cap 0.72
-        body = _build_rollback_order_v2(_no_leg(make_spec()))
-        assert body["ticker"] == "TICK-B"
-        assert body["side"] == "bid"
-        assert body["reduce_only"] is True
-        assert body["price"] == "0.7200"
-
-    def test_rollback_price_is_the_yes_book_mirror_of_the_loss_floor(self):
-        # The bid cap is 1 - the NO loss floor
-        for nB in (0.40, 0.57, 0.62, 0.85):
-            spec = make_spec(nB=nB)
-            floor_cents = _rollback_floor_cents(_no_leg(spec))
-            assert _v2_rollback_price(_no_leg(spec)) == (
-                Decimal("1") - Decimal(floor_cents) / Decimal("100")
-            )
-
-    def test_rollback_price_never_exceeds_the_markets_top_of_grid(self):
-        # A very cheap NO leg clamps the loss floor to 1c, which mirrors to a
-        # 0.99 cap — the highest tradeable level on a whole-cent grid. The
-        # invariant asserted here is the INEQUALITY: the cap may never exceed
-        # the market's own top-of-grid level on any regime, which is what keeps
-        # the bid a quotable price rather than a settlement value.
-        #
-        # On every grid Kalshi actually serves today the clamp does not BIND:
-        # on linear_cent the cap TIES top-of-grid (0.99 == 0.99), and on the
-        # finer regimes top-of-grid is strictly higher (0.999 / 0.9999), so the
-        # cap sits strictly below it. The clamp exists for a hypothetical
-        # coarser-than-cent band, where the mirrored floor could land above the
-        # highest quotable level. Hence `<=`, not `==` — a change that made the
-        # clamp bind would still be correct, and this test would still hold.
-        assert _v2_rollback_price(_no_leg(make_spec(nB=0.05))) == Decimal("0.99")
-        for structure, bands in (
-            ("linear_cent", None),
-            ("deci_cent", DECI_CENT_BANDS),
-            ("center_deci_edge_centi_cent", CENTER_DECI_EDGE_CENTI_BANDS),
-        ):
-            spec = make_spec(nB=0.05, structure=structure, ranges=bands)
-            assert _v2_rollback_price(_no_leg(spec)) <= _v2_top_of_grid_price(_no_leg(spec).market)
-
-    def test_rollback_price_lands_on_the_markets_own_tick_grid(self):
-        # Ceiling-quantization onto the band containing the cap. With a whole-
-        # cent floor this is a no-op on every nested grid, which is exactly the
-        # point: the cap must never end up BELOW every level of its band, which
-        # is what a floor-quantized off-grid cap would do — structurally killing
-        # the unwind and orphaning the position.
-        for structure, bands, tick in (
-            ("linear_cent", None, Decimal("0.01")),
-            ("deci_cent", DECI_CENT_BANDS, Decimal("0.001")),
-            ("center_deci_edge_centi_cent", CENTER_DECI_EDGE_CENTI_BANDS, Decimal("0.001")),
-        ):
-            price = _v2_rollback_price(_no_leg(make_spec(nB=0.40, structure=structure, ranges=bands)))
-            assert price == Decimal("0.72")
-            assert price % tick == 0
+    @pytest.mark.parametrize("structure, bands, top", [
+        ("linear_cent", None, "0.9900"),
+        ("deci_cent", DECI_CENT_BANDS, "0.9990"),
+        ("center_deci_edge_centi_cent", CENTER_DECI_EDGE_CENTI_BANDS, "0.9999"),
+    ], ids=["linear-cent", "deci-cent", "centi-cent-edge"])
+    @pytest.mark.parametrize("nB", [0.05, 0.23, 0.40, 0.85])
+    def test_the_unwind_bids_the_top_of_its_markets_grid(self, structure, bands, top, nB):
+        # The unwind buys back from every seller, whatever the price: a
+        # reduce-only immediate-or-cancel YES bid at the top of the NO leg's
+        # own grid, whatever the NO leg paid, for exactly the count it is
+        # handed, on the NO leg's own shard
+        spec = make_spec(x=139, nB=nB, structure=structure, ranges=bands, shard_b=3)
+        leg = _no_leg(spec)
+        for count in (139, 133, 1):
+            body = _build_rollback_order_v2(leg, count)
+            assert body["ticker"] == "TICK-B"
+            assert body["side"] == "bid"
+            assert body["price"] == top
+            assert body["price"] == _format_price(_v2_top_of_grid_price(leg.market))
+            assert body["reduce_only"] is True
+            assert body["time_in_force"] == "immediate_or_cancel"
+            assert body["exchange_index"] == 3
+            assert body["count"] == _format_count(count)
 
     def test_top_of_grid_price_floors_to_market_grid(self):
         # Regression (found in adversarial review): a flat $0.99 bid cannot
         # cross asks resting in (0.99, 1) on sub-cent regimes. The top-of-grid
-        # level — the rollback bid's upper clamp, and what v2_probe's
-        # unfillable-ask step submits — must be THIS market's highest level.
+        # level — the unwind's bid, and what v2_probe's unfillable-ask step
+        # submits — must be THIS market's highest level.
         assert _v2_top_of_grid_price(make_market("linear_cent")) == Decimal("0.99")
         assert _v2_top_of_grid_price(
             make_market("deci_cent", DECI_CENT_BANDS)
@@ -1616,7 +1574,7 @@ class TestV2OrderBuilders:
         spec = make_spec()
         no_body = _build_no_order_v2(_no_leg(spec))
         yes_body = _build_yes_order_v2(_yes_leg(spec))
-        rollback_body = _build_rollback_order_v2(_no_leg(spec))
+        rollback_body = _full_unwind_body(spec)
         assert no_body["time_in_force"] == "fill_or_kill"
         assert yes_body["time_in_force"] == "fill_or_kill"
         assert rollback_body["time_in_force"] == "immediate_or_cancel"
@@ -1641,7 +1599,7 @@ class TestV2OrderBuilders:
         return [
             _build_no_order_v2(_no_leg(spec)),
             _build_yes_order_v2(_yes_leg(spec)),
-            _build_rollback_order_v2(_no_leg(spec)),
+            _full_unwind_body(spec),
             trader._build_sale_order_v2(spec.pair.market_a, "yes", 5, Decimal("0.45")),
             trader._build_sale_order_v2(spec.pair.market_b, "no", 5, Decimal("0.55")),
         ]
@@ -1684,7 +1642,7 @@ class TestV2OrderBuilders:
         spec = make_spec(shard_a=2, shard_b=3)
         no_body = _build_no_order_v2(_no_leg(spec))
         yes_body = _build_yes_order_v2(_yes_leg(spec))
-        rollback_body = _build_rollback_order_v2(_no_leg(spec))
+        rollback_body = _full_unwind_body(spec)
         assert no_body["exchange_index"] == 3
         assert yes_body["exchange_index"] == 2
         assert rollback_body["exchange_index"] == 3
@@ -1709,7 +1667,7 @@ class TestV2OrderBuilders:
         # The universal case today: everything is on DEFAULT_EXCHANGE_INDEX.
         spec = make_spec()
         for body in (
-            _build_no_order_v2(_no_leg(spec)), _build_yes_order_v2(_yes_leg(spec)), _build_rollback_order_v2(_no_leg(spec)),
+            _build_no_order_v2(_no_leg(spec)), _build_yes_order_v2(_yes_leg(spec)), _full_unwind_body(spec),
         ):
             assert body["exchange_index"] == DEFAULT_EXCHANGE_INDEX
 
@@ -1718,7 +1676,7 @@ class TestV2OrderBuilders:
         ids = [
             _build_no_order_v2(_no_leg(spec))["client_order_id"],
             _build_yes_order_v2(_yes_leg(spec))["client_order_id"],
-            _build_rollback_order_v2(_no_leg(spec))["client_order_id"],
+            _full_unwind_body(spec)["client_order_id"],
             _build_no_order_v2(_no_leg(spec))["client_order_id"],
         ]
         assert len(set(ids)) == len(ids)
@@ -1729,7 +1687,7 @@ class TestV2OrderBuilders:
         spec = make_spec(x=7)
         assert _build_no_order_v2(_no_leg(spec))["count"] == "7.00"
         assert _build_yes_order_v2(_yes_leg(spec))["count"] == "7.00"
-        assert _build_rollback_order_v2(_no_leg(spec))["count"] == "7.00"
+        assert _full_unwind_body(spec)["count"] == "7.00"
 
     def test_buy_legs_are_not_reduce_only(self):
         # Only the unwind closes exposure; a reduce_only buy leg would never fill.
@@ -1886,7 +1844,7 @@ class TestSubmitOrderV2KillResponse:
         # The immediate_or_cancel unwind never gets the fill-or-kill reading:
         # an error on it stays an error, which _rollback_no_leg reports as
         # rollback_failed.
-        body = _build_rollback_order_v2(_no_leg(make_spec()))
+        body = _full_unwind_body(make_spec())
         assert body["time_in_force"] == "immediate_or_cancel"
         err = fok_kill_error()
         post.side_effect = err
@@ -1955,34 +1913,42 @@ class TestV2ExecuteOne:
         # body carries the required self-trade-prevention field
         assert rollback_body["time_in_force"] == "immediate_or_cancel"
         assert rollback_body["self_trade_prevention_type"] == "taker_at_cross"
-        # Loss-floored, not a flat top-of-grid bid: default spec nB=0.40 ->
-        # floor 40-12=28c -> bid cap 1 - 0.28 = 0.72 on the $0.01 grid
-        assert rollback_body["price"] == "0.7200"
+        # The top of the $0.01 grid, whatever the NO leg paid (nB=0.40 here):
+        # the bid buys back from every seller, at each one's own price
+        assert rollback_body["price"] == "0.9900"
+        assert rollback_body["count"] == "5.00"
+        # One unwind: it closed all 5
+        assert post.call_count == 3
 
-    def test_v2_unfilled_rollback_is_rollback_failed(self, post):
-        post.side_effect = [v2_resp(5), v2_resp(0), v2_resp(0)]
+    def test_v2_unfilled_rollback_is_rollback_failed(self, post, monkeypatch):
+        # Neither unwind finds anything for sale: all 5 stay open
+        monkeypatch.setattr(trader.time, "sleep", lambda s: None)
+        post.side_effect = [v2_resp(5), v2_resp(0), v2_resp(0), v2_resp(0)]
         result = _execute_one(MagicMock(), make_spec())
         assert result.status == "rollback_failed"
-        assert "rollback FoK not filled" in result.error
+        assert result.error.endswith(
+            "; two unwinds closed 0 of 5 NO contracts; 5 of 5 NO contracts still open")
+        assert post.call_count == 4
 
-    def test_v2_partial_unwind_is_rollback_failed(self, post, caplog):
+    def test_v2_partial_unwind_is_rollback_failed(self, post, caplog, monkeypatch):
         # The immediate-or-cancel unwind closes 3 of the 5 NO contracts and
-        # cancels the rest. That is never reported as flat: the fill count
-        # makes _v2_fill_status raise, _rollback_no_leg reports
-        # rollback_failed, and no second order is sent. Its alert and the
-        # error text name the exact count still open, 5 - 3 = 2, read from the
-        # unwind's own response, not the "up to 5" said when it is unknown.
-        post.side_effect = [v2_resp(5), v2_resp(0), v2_resp(3)]
+        # cancels the rest; the one follow-up, for the other 2, closes
+        # nothing. That is never reported as flat: its alert and the error
+        # text name the exact counts, 3 closed and 2 still open, read from the
+        # two unwinds' own replies, not the "up to" said when one is unknown.
+        monkeypatch.setattr(trader.time, "sleep", lambda s: None)
+        post.side_effect = [v2_resp(5), v2_resp(0), v2_resp(3), v2_resp(0, 2)]
         with caplog.at_level(logging.CRITICAL):
             result = _execute_one(MagicMock(), make_spec())
         assert result.status == "rollback_failed"
-        assert "fill_count=3" in result.error
-        assert result.error.endswith("; 2 of 5 NO contracts still open")
-        assert post.call_count == 3
+        assert result.error.endswith(
+            "; two unwinds closed 3 of 5 NO contracts; 2 of 5 NO contracts still open")
+        assert post.call_count == 4
+        assert post.call_args_list[3].kwargs["body"]["count"] == "2.00"
         orphan = [r.getMessage() for r in caplog.records
                   if r.levelno == logging.CRITICAL and "ORPHANED POSITION" in r.getMessage()]
         assert len(orphan) == 1
-        assert "closed 3 of the 5 NO contracts this pair bought on TICK-B," in orphan[0]
+        assert "two unwinds closed 3 of the 5 NO contracts this pair bought on TICK-B" in orphan[0]
         assert "so 2 of them are still open" in orphan[0]
         assert "up to" not in orphan[0]
 
@@ -2110,11 +2076,13 @@ class TestPartialUnwindCount:
     The V2 unwind is immediate_or_cancel, so its 2xx response can report a
     fill count strictly between zero and the NO leg's count: it closed that
     many and left nothing resting. _rollback_no_leg reads that count from the
-    body _submit_order_v2 attaches to its error and names the exact number
-    still open (count minus fill). Every other failure leaves the number
-    unknown and the alert says "up to" the count. Either way the pair is
-    rollback_failed and no further order is sent. The two buy legs keep
-    raising on a partial fill into _execute_one's position check.
+    body _submit_order_v2 attaches to its error. A whole number (or a fill of
+    zero) gets one follow-up unwind for exactly the rest, after one pause
+    (TestTheUnwindsOneFollowUp covers it in full); a fractional one is named
+    exactly, with no follow-up. Every other failure leaves the number unknown,
+    the alert says "up to" the count, and no further order is sent. The two
+    buy legs keep raising on a partial fill into _execute_one's position
+    check.
     """
 
     @pytest.fixture(autouse=True)
@@ -2143,12 +2111,14 @@ class TestPartialUnwindCount:
             if r.levelno == logging.CRITICAL and "ORPHANED POSITION" in r.getMessage()
         ]
 
-    def _unwind(self, post, caplog, rollback_reply, spec=None):
+    def _unwind(self, post, caplog, rollback_reply, spec=None, second=None):
         """Run one pair whose NO leg fills, whose YES leg is killed, and whose
         unwind answers with `rollback_reply` (a body, or an exception to
-        raise). Returns the result and the client, whose position reads are
-        scripted for the two up-front baselines only."""
-        post.side_effect = [v2_resp(5), v2_resp(0), rollback_reply]
+        raise), and its follow-up, when one is sent, with `second`. Returns
+        the result and the client, whose position reads are scripted for the
+        two up-front baselines only."""
+        replies = [v2_resp(5), v2_resp(0), rollback_reply]
+        post.side_effect = replies if second is None else [*replies, second]
         client = MagicMock()
         client.get_positions_without_preload_content = positions_seq(None, None)
         with caplog.at_level(logging.CRITICAL):
@@ -2158,22 +2128,53 @@ class TestPartialUnwindCount:
     @pytest.mark.parametrize(
         "body, closed, still_open",
         [
-            pytest.param({"order": {"fill_count": 1}}, "1", "4", id="int-1"),
-            pytest.param({"order": {"fill_count": 4}}, "4", "1", id="int-4"),
-            pytest.param({"order": {"fill_count_fp": "3.00"}}, "3", "2", id="fp-string"),
+            pytest.param({"order": {"fill_count": 1}}, 1, 4, id="int-1"),
+            pytest.param({"order": {"fill_count": 4}}, 4, 1, id="int-4"),
+            pytest.param({"order": {"fill_count_fp": "3.00"}}, 3, 2, id="fp-string"),
             # A flat body, not wrapped under "order"
-            pytest.param({"fill_count_fp": "3.00"}, "3", "2", id="flat"),
-            # Fractional contracts are counted exactly
-            pytest.param({"order": {"fill_count_fp": "2.50"}}, "2.5", "2.5", id="fractional"),
-            pytest.param({"order": {"fill_count_fp": "0.01"}}, "0.01", "4.99", id="one-hundredth"),
-            # The _fp field wins when both are present, as in _v2_fill_status
+            pytest.param({"fill_count_fp": "3.00"}, 3, 2, id="flat"),
+            # Both fields, agreeing (the live reply sent fill_count as "6.00")
             pytest.param(
-                {"order": {"fill_count_fp": "1.00", "fill_count": 4}}, "1", "4",
-                id="fp-over-int",
+                {"order": {"fill_count_fp": "3.00", "fill_count": 3}}, 3, 2,
+                id="fp-and-int-agree",
             ),
         ],
     )
-    def test_a_partial_close_names_the_exact_count_still_open(
+    def test_a_whole_partial_close_sends_one_follow_up_for_the_rest(
+        self, post, caplog, slept, body, closed, still_open,
+    ):
+        # The follow-up is for exactly the rest, read from the first reply;
+        # here it finds nothing for sale, so the rest stays open and both
+        # counts are named
+        result, client = self._unwind(post, caplog, body, second=v2_resp(0, still_open))
+        assert result.status == "rollback_failed"
+        assert result.error == (
+            f"YES leg FoK not filled: status=canceled; two unwinds closed {closed}"
+            f" of 5 NO contracts; {still_open} of 5 NO contracts still open"
+        )
+        (alert,) = self._orphan_alerts(caplog)
+        assert (
+            f"two unwinds closed {closed} of the 5 NO contracts this pair bought on"
+            f" TICK-B (the first {closed}, the second 0 of the {still_open} left), so"
+            f" {still_open} of them are still open"
+        ) in alert
+        assert "up to" not in alert
+        assert post.call_count == 4
+        assert post.call_args_list[3].kwargs["body"]["count"] == _format_count(still_open)
+        # No position read after the unwinds, and one pause before the second
+        assert client.get_positions_without_preload_content.call_count == 2
+        assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
+
+    @pytest.mark.parametrize(
+        "body, closed, still_open",
+        [
+            # Fractional contracts are counted exactly, but a follow-up is
+            # sized only from a whole number
+            pytest.param({"order": {"fill_count_fp": "2.50"}}, "2.5", "2.5", id="fractional"),
+            pytest.param({"order": {"fill_count_fp": "0.01"}}, "0.01", "4.99", id="one-hundredth"),
+        ],
+    )
+    def test_a_fractional_partial_close_names_the_exact_count_still_open(
         self, post, caplog, slept, body, closed, still_open,
     ):
         result, client = self._unwind(post, caplog, body)
@@ -2198,28 +2199,31 @@ class TestPartialUnwindCount:
         assert slept == []
 
     def test_a_time_series_partial_close_names_market_b(self, post, caplog, slept):
-        # For a time-series pair the NO leg is market_b, so the unwind — and
-        # its alert — are on TICK-B.
+        # For a time-series pair the NO leg is market_b, so both unwinds — and
+        # the alert — are on TICK-B.
         result, client = self._unwind(
             post, caplog, v2_resp(2), spec=make_spec(pair_type="time_series"),
+            second=v2_resp(0, 3),
         )
         assert result.status == "rollback_failed"
         assert post.call_args_list[2].kwargs["body"]["ticker"] == "TICK-B"
+        assert post.call_args_list[3].kwargs["body"]["ticker"] == "TICK-B"
         (alert,) = self._orphan_alerts(caplog)
         assert "closed 2 of the 5 NO contracts this pair bought on TICK-B" in alert
         assert "so 3 of them are still open" in alert
         assert result.error.endswith("; 3 of 5 NO contracts still open")
-        assert post.call_count == 3
+        assert post.call_count == 4
         assert client.get_positions_without_preload_content.call_count == 2
-        assert slept == []
+        assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
 
     def test_a_partial_close_after_an_ambiguous_no_leg_is_counted_too(
         self, post, caplog, slept,
     ):
         # The other way into the unwind: the NO leg's submission raised, and
         # the ledger moved by exactly -5, our NO buy. The partial unwind is
-        # counted the same way, with no further order or read after it.
-        post.side_effect = [TimeoutError("read timed out"), v2_resp(2)]
+        # counted the same way: one follow-up for the other 3, and no read
+        # after either.
+        post.side_effect = [TimeoutError("read timed out"), v2_resp(2), v2_resp(0, 3)]
         client = MagicMock()
         client.get_positions_without_preload_content = positions_seq(
             None, None, ("TICK-B", -5),
@@ -2231,9 +2235,9 @@ class TestPartialUnwindCount:
         assert result.error.endswith("; 3 of 5 NO contracts still open")
         (alert,) = self._orphan_alerts(caplog)
         assert "closed 2 of the 5 NO contracts this pair bought on TICK-B" in alert
-        assert post.call_count == 2
+        assert post.call_count == 3
         assert client.get_positions_without_preload_content.call_count == 3
-        assert slept == []
+        assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
 
     @pytest.mark.parametrize(
         "reply",
@@ -2298,8 +2302,10 @@ class TestPartialUnwindCount:
         # unknown.
         submitted: list = []
 
-        def submit(client, order, *, pace=None):
+        def submit(client, order, *, pace=None, part_fill_ok=False, reply_out=None):
             submitted.append(order)
+            # The reply, handed back as _submit_order_v2 does for the unwind
+            reply_out.append([{"fill_count": 3}])
             raise trader._UnclassifiableV2Response("unclassifiable", [{"fill_count": 3}])
 
         monkeypatch.setattr(trader, "_submit_order_v2", submit)
@@ -2321,8 +2327,10 @@ class TestPartialUnwindCount:
         np = pytest.importorskip("numpy")
         submitted: list = []
 
-        def submit(client, order, *, pace=None):
+        def submit(client, order, *, pace=None, part_fill_ok=False, reply_out=None):
             submitted.append(order)
+            # The reply, handed back as _submit_order_v2 does for the unwind
+            reply_out.append(v2_resp(3))
             raise trader._UnclassifiableV2Response("unclassifiable", v2_resp(3))
 
         monkeypatch.setattr(trader, "_submit_order_v2", submit)
@@ -2335,19 +2343,24 @@ class TestPartialUnwindCount:
         assert "up to 5 NO contracts on TICK-B" in alert
         assert len(submitted) == 1
 
-    def test_a_zero_fill_names_the_full_count(self, post, caplog):
+    def test_a_zero_fill_names_the_full_count(self, post, caplog, slept):
         # A 2xx fill count of zero is a clean "canceled", not an unknown: the
-        # unwind closed nothing, so all 5 are open, and the alert says so.
-        result, _ = self._unwind(post, caplog, {"order": {"fill_count_fp": "0.00"}})
+        # unwind closed nothing, so the follow-up is for all 5. When it too
+        # closes nothing, all 5 are open, and the alert says so.
+        result, _ = self._unwind(
+            post, caplog, {"order": {"fill_count_fp": "0.00"}},
+            second={"order": {"fill_count_fp": "0.00"}},
+        )
         assert result.status == "rollback_failed"
         assert result.error == (
-            "YES leg FoK not filled: status=canceled; rollback FoK not filled:"
-            " status=canceled"
+            "YES leg FoK not filled: status=canceled; two unwinds closed 0 of 5 NO"
+            " contracts; 5 of 5 NO contracts still open"
         )
         (alert,) = self._orphan_alerts(caplog)
-        assert "ROLLBACK NOT FILLED (status=canceled)" in alert
-        assert "5 NO contracts on TICK-B" in alert
+        assert "two unwinds closed 0 of the 5 NO contracts this pair bought on TICK-B" in alert
+        assert "so 5 of them are still open" in alert
         assert "up to" not in alert
+        assert post.call_args_list[3].kwargs["body"]["count"] == "5.00"
 
     def test_a_full_fill_is_rolled_back(self, post, caplog):
         result, _ = self._unwind(post, caplog, {"order": {"fill_count_fp": "5.00"}})
@@ -2361,7 +2374,7 @@ class TestPartialUnwindCount:
         body = v2_resp(3)
         post.return_value = body
         with pytest.raises(ValueError) as exc_info:
-            _submit_order_v2(MagicMock(), _build_rollback_order_v2(_no_leg(make_spec())))
+            _submit_order_v2(MagicMock(), _full_unwind_body(make_spec()))
         err = exc_info.value
         assert isinstance(err, trader._UnclassifiableV2Response)
         assert err.response is body
@@ -2407,6 +2420,507 @@ class TestPartialUnwindCount:
         assert "delta=3" in result.error
         assert post.call_count == 2
 
+
+
+class TestTheUnwindsOneFollowUp:
+    """After an unwind that closed part of a pair's NO contracts, or none, the
+    bot waits config.UNWIND_REMAINDER_PAUSE_SECONDS and sends exactly one more
+    unwind for exactly the rest, counted from the first unwind's reply. The
+    contract this class pins: at most two unwind POSTs per pair, each sent
+    once and never retried, each after its own pacer place; the second only
+    after a reply that states a whole-number fill (a fill of zero included),
+    never after an error or an unreadable count; the two counts together never
+    more than the pair's NO count; never a third order.
+
+    The incident replay is the 2026-12-02 KXGOVTFULLFUND trade: 139 NO
+    contracts filled, the YES leg was killed, and the first unwind found only
+    6 contracts for sale."""
+
+    @pytest.fixture(autouse=True)
+    def _use_v2(self, v2_mapping_confirmed):
+        """NO-leg mapping already latched (see TestV2ExecuteOne)."""
+
+    @pytest.fixture
+    def post(self, monkeypatch):
+        """Mock of signed_request_json as imported into trader's namespace."""
+        mock = MagicMock()
+        monkeypatch.setattr(trader, "signed_request_json", mock)
+        return mock
+
+    @pytest.fixture
+    def slept(self, monkeypatch):
+        """Every pause the trader takes, recorded instead of slept."""
+        pauses: list = []
+        monkeypatch.setattr(trader.time, "sleep", pauses.append)
+        return pauses
+
+    @staticmethod
+    def _criticals(caplog) -> list[str]:
+        """Every CRITICAL line logged."""
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
+
+    @staticmethod
+    def _unwinds(post) -> list[dict]:
+        """The bodies of every unwind sent (the reduce-only orders)."""
+        return [call.kwargs["body"] for call in post.call_args_list
+                if call.kwargs["body"]["reduce_only"]]
+
+    def _incident(self, post, caplog, *unwind_replies, spec=None):
+        """
+        Run the incident's pair: NO 139 filled, YES killed by the exchange's
+        HTTP 409, then the unwinds answered with `unwind_replies` in order.
+
+        Returns:
+            tuple: (TradeResult, client).
+        """
+        post.side_effect = [v2_resp(139, 139), fok_kill_error(), *unwind_replies]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(None, None))
+        with caplog.at_level(logging.INFO):
+            result = _execute_one(client, spec or make_spec(x=139, nB=0.23))
+        return result, client
+
+    def test_the_incident_closed_by_the_follow_up_is_rolled_back(self, post, caplog, slept):
+        # (a) The first unwind closes 6 of 139; one pause; the second, for
+        # exactly 133, closes them all
+        result, client = self._incident(post, caplog, v2_resp(6, 139), v2_resp(133, 133))
+        assert result.status == "rolled_back"
+        assert result.error == "YES leg FoK not filled: status=canceled"
+        first, second = self._unwinds(post)
+        assert first["count"] == "139.00"
+        assert second == {**first, "count": "133.00",
+                          "client_order_id": second["client_order_id"]}
+        assert second["client_order_id"] != first["client_order_id"]
+        assert (second["ticker"], second["side"], second["price"]) == ("TICK-B", "bid", "0.9900")
+        assert second["reduce_only"] is True
+        assert second["time_in_force"] == "immediate_or_cancel"
+        assert second["exchange_index"] == DEFAULT_EXCHANGE_INDEX
+        assert post.call_count == 4
+        assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
+        # The count came from the reply, never from the account
+        assert client.get_positions_without_preload_content.call_count == 2
+        assert self._criticals(caplog) == []
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert (
+            "Unwind for 'test pair' closed 6 of the 139 NO contracts this pair bought on"
+            " TICK-B, so 133 are still open (the reply's remaining_count: 133) — sending"
+            f" one more unwind for those 133 in {config.UNWIND_REMAINDER_PAUSE_SECONDS} s."
+        ) in warnings
+        assert (
+            "Rollback executed for 'test pair' in two orders — sold 139 NO contracts on"
+            " TICK-B: the first unwind closed 6 and the second 133"
+        ) in warnings
+        # The first unwind's readable part fill is a WARNING, not the buy
+        # legs' "could not be classified" CRITICAL
+        assert not [r for r in caplog.records if "could not be classified" in r.getMessage()]
+        assert any("V2 unwind closed part of its count (fill_count=6, requested=139)"
+                   in line for line in warnings)
+
+    @pytest.mark.parametrize("second, closed, still_open", [
+        pytest.param(v2_resp(100, 133), "106", "33", id="part-filled"),
+        pytest.param(v2_resp(0, 133), "6", "133", id="nothing-filled"),
+    ])
+    def test_the_incident_left_open_by_the_follow_up_is_rollback_failed(
+        self, post, caplog, slept, second, closed, still_open,
+    ):
+        # (b) and (c): the second closes 100 of the 133, or none. The error
+        # and the CRITICAL name the total closed and the count still open
+        result, _ = self._incident(post, caplog, v2_resp(6, 139), second)
+        assert result.status == "rollback_failed"
+        assert result.error == (
+            f"YES leg FoK not filled: status=canceled; two unwinds closed {closed} of 139"
+            f" NO contracts; {still_open} of 139 NO contracts still open"
+        )
+        second_closed = int(closed) - 6
+        assert self._criticals(caplog) == [
+            f"ROLLBACK FAILED for 'test pair' — ORPHANED POSITION: two unwinds closed"
+            f" {closed} of the 139 NO contracts this pair bought on TICK-B (the first 6,"
+            f" the second {second_closed} of the 133 left), so {still_open} of them are"
+            " still open (an immediate-or-cancel order leaves nothing resting) — check"
+            " the account. Manual review required."
+        ]
+        assert [body["count"] for body in self._unwinds(post)] == ["139.00", "133.00"]
+        assert post.call_count == 4
+        assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
+
+    def test_a_first_unwind_that_closed_nothing_sends_the_follow_up_for_all(
+        self, post, caplog, slept,
+    ):
+        result, _ = self._incident(post, caplog, v2_resp(0, 139), v2_resp(139, 139))
+        assert result.status == "rolled_back"
+        assert [body["count"] for body in self._unwinds(post)] == ["139.00", "139.00"]
+        assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
+
+    @pytest.mark.parametrize("first", [
+        pytest.param(ConnectionError("connection reset"), id="network-error"),
+        pytest.param(TimeoutError("read timed out"), id="timeout"),
+        pytest.param(ApiException(status=500, reason="Server Error"), id="http-500"),
+        pytest.param(JSONDecodeError("Expecting value", "", 0), id="not-json"),
+        pytest.param({"order": {"order_id": "ord-1"}}, id="no-count"),
+        pytest.param({"order": {"fill_count": 140}}, id="over-count"),
+        pytest.param({"order": {"fill_count": -6}}, id="negative"),
+        pytest.param({"order": {"fill_count_fp": "NaN"}}, id="nan"),
+        pytest.param({"order": {"fill_count_fp": "6.50"}}, id="fractional"),
+    ])
+    def test_no_follow_up_after_a_reply_that_does_not_say_what_closed(
+        self, post, caplog, slept, first,
+    ):
+        # The rest cannot be counted, so nothing more is sent: one sized as if
+        # nothing closed could close contracts the account held before
+        result, _ = self._incident(post, caplog, first, v2_resp(139, 139))
+        assert result.status == "rollback_failed"
+        # The NO leg, the YES leg and the one unwind: three signed POSTs
+        assert post.call_count == 3
+        assert len(self._unwinds(post)) == 1
+        assert slept == []
+        (alert,) = [line for line in self._criticals(caplog) if "ORPHANED POSITION" in line]
+        if first == {"order": {"fill_count_fp": "6.50"}}:
+            assert "closed 6.5 of the 139 NO contracts" in alert
+            assert result.error.endswith("; 132.5 of 139 NO contracts still open")
+        else:
+            assert "up to 139 NO contracts on TICK-B" in alert
+            assert "still open" not in result.error
+
+    @pytest.mark.parametrize("second", [
+        pytest.param(v2_resp(100, 133), id="part-filled"),
+        pytest.param(v2_resp(0, 133), id="nothing-filled"),
+        pytest.param(ConnectionError("connection reset"), id="network-error"),
+        pytest.param({"order": {"order_id": "ord-1"}}, id="no-count"),
+        pytest.param({"order": {"fill_count_fp": "20.5"}}, id="fractional"),
+    ])
+    def test_never_a_third_unwind(self, post, caplog, slept, second):
+        # Whatever the second reply says, nothing follows it, though more
+        # replies are waiting to be used
+        result, _ = self._incident(
+            post, caplog, v2_resp(6, 139), second, v2_resp(133, 133), v2_resp(133, 133),
+        )
+        assert result.status == "rollback_failed"
+        assert post.call_count == 4
+        assert [body["count"] for body in self._unwinds(post)] == ["139.00", "133.00"]
+        assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
+
+    def test_a_follow_up_that_does_not_say_what_it_closed_says_up_to(
+        self, post, caplog, slept,
+    ):
+        result, _ = self._incident(post, caplog, v2_resp(6, 139), ConnectionError("reset"))
+        assert result.status == "rollback_failed"
+        assert result.error == (
+            "YES leg FoK not filled: status=canceled; second unwind error:"
+            " ConnectionError: reset; the first unwind closed 6 of 139 NO contracts;"
+            " up to 133 of 139 NO contracts still open"
+        )
+        (alert,) = self._criticals(caplog)
+        assert alert == (
+            "ROLLBACK FAILED for 'test pair' — ORPHANED POSITION: the first unwind closed"
+            " 6 of the 139 NO contracts this pair bought on TICK-B; the second, for the 133"
+            " left, did not report what it closed, so up to 133 of them are still open (an"
+            " unwind can close part of the position before it stops — check the account)."
+            " Manual review required. Error: ConnectionError: reset"
+        )
+
+    def test_a_fractional_follow_up_is_counted_exactly(self, post, caplog, slept):
+        result, _ = self._incident(post, caplog, v2_resp(6, 139),
+                                   {"order": {"fill_count_fp": "20.50"}})
+        assert result.status == "rollback_failed"
+        assert result.error.endswith(
+            "; two unwinds closed 26.5 of 139 NO contracts; 112.5 of 139 NO contracts"
+            " still open")
+
+    def test_the_pause_is_the_one_trader_binds(self, post, caplog, slept, monkeypatch):
+        # One pause, read from trader's own binding of the config value
+        assert trader.UNWIND_REMAINDER_PAUSE_SECONDS == config.UNWIND_REMAINDER_PAUSE_SECONDS
+        monkeypatch.setattr(trader, "UNWIND_REMAINDER_PAUSE_SECONDS", 2.5)
+        self._incident(post, caplog, v2_resp(6, 139), v2_resp(133, 133))
+        assert slept == [2.5]
+
+    def test_a_full_first_unwind_takes_no_pause(self, post, caplog, slept):
+        result, _ = self._incident(post, caplog, v2_resp(139, 139))
+        assert result.status == "rolled_back"
+        assert post.call_count == 3
+        assert slept == []
+
+    @pytest.mark.parametrize("handed_in", [False, True], ids=["no-place", "pair-place"])
+    def test_each_unwind_takes_its_own_hedge_place(
+        self, post, monkeypatch, slept, handed_in,
+    ):
+        # One pacer place right before each of the two POSTs. A place the
+        # caller hands in (_execute_one's _PairWrites.hedge) serves the first
+        # unwind only, once; the follow-up always takes its own in the hedge
+        # lane. With none handed in, both take the hedge lane
+        events: list = []
+        pacer = MagicMock()
+        pacer.acquire_hedge.side_effect = lambda: events.append("hedge") or 0.0
+        monkeypatch.setattr(trader, "_ORDER_WRITE_PACER", pacer)
+        pace = MagicMock(side_effect=lambda: events.append("pace") or 0.0)
+        replies = [v2_resp(6, 139), v2_resp(133, 133)]
+        post.side_effect = lambda *a, **k: events.append("post") or replies.pop(0)
+        monkeypatch.setattr(trader.time, "sleep", lambda s: events.append("pause"))
+        spec = make_spec(x=139)
+        result = trader._rollback_no_leg(
+            MagicMock(), spec, _no_leg(spec), "why", pace=pace if handed_in else None,
+        )
+        assert result.status == "rolled_back"
+        first_place = "pace" if handed_in else "hedge"
+        assert events == [first_place, "post", "pause", "hedge", "post"]
+        assert pace.call_count == (1 if handed_in else 0)
+        assert pacer.acquire_hedge.call_count == (1 if handed_in else 2)
+        pacer.acquire.assert_not_called()
+
+    def test_an_add_on_follow_up_stays_within_this_pairs_contracts(
+        self, post, caplog, slept,
+    ):
+        # 30 NO held on TICK-B before this pair of 10: the two unwinds
+        # together close at most this pair's 10, so the 30 stay open
+        post.side_effect = [v2_resp(10, 10), fok_kill_error(), v2_resp(4, 10), v2_resp(6, 6)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            ("TICK-B", -30), ("TICK-A", 30),
+        ))
+        result = _execute_one(client, make_add_on_spec())
+        assert result.status == "rolled_back"
+        counts = [Decimal(body["count"]) for body in self._unwinds(post)]
+        assert counts == [10, 6]
+        # The second is the rest of the first's count, never more
+        assert 4 + counts[1] <= 10
+        assert client.get_positions_without_preload_content.call_count == 2
+
+    @pytest.mark.parametrize("second", [
+        pytest.param({"order": {"fill_count": 134}}, id="134-of-133"),
+        pytest.param({"order": {"fill_count": -1}}, id="minus-1"),
+    ])
+    def test_a_second_count_out_of_range_says_up_to(self, post, caplog, slept, second):
+        # A second reply counting more than its 133, or less than none, is
+        # not believed: "up to 133", and nothing follows it
+        result, _ = self._incident(post, caplog, v2_resp(6, 139), second, v2_resp(133, 133))
+        assert result.status == "rollback_failed"
+        assert post.call_count == 4
+        assert result.error.endswith("; up to 133 of 139 NO contracts still open")
+        (alert,) = [line for line in self._criticals(caplog) if "ORPHANED" in line]
+        assert "so up to 133 of them are still open" in alert
+
+    def test_a_pacer_error_before_the_first_unwind_sends_nothing(
+        self, post, monkeypatch, caplog, slept,
+    ):
+        # The place is taken inside the unwind's one try: an error there
+        # sends no POST, no follow-up, and says "up to" the whole count
+        pacer = MagicMock()
+        pacer.acquire_hedge.side_effect = RuntimeError("pacer broke")
+        monkeypatch.setattr(trader, "_ORDER_WRITE_PACER", pacer)
+        spec = make_spec()
+        with caplog.at_level(logging.CRITICAL):
+            result = trader._rollback_no_leg(MagicMock(), spec, _no_leg(spec), "why")
+        assert result.status == "rollback_failed"
+        post.assert_not_called()
+        assert slept == []
+        (alert,) = self._criticals(caplog)
+        assert "up to 5 NO contracts on TICK-B" in alert
+        assert result.error == "why; rollback error: RuntimeError: pacer broke"
+
+    def test_a_pacer_error_before_the_second_unwind_says_up_to_the_rest(
+        self, post, monkeypatch, caplog, slept,
+    ):
+        pacer = MagicMock()
+        pacer.acquire_hedge.side_effect = [0.0, RuntimeError("pacer broke")]
+        monkeypatch.setattr(trader, "_ORDER_WRITE_PACER", pacer)
+        post.side_effect = [v2_resp(6, 139), v2_resp(133, 133), v2_resp(133, 133)]
+        spec = make_spec(x=139)
+        with caplog.at_level(logging.CRITICAL):
+            result = trader._rollback_no_leg(MagicMock(), spec, _no_leg(spec), "why")
+        assert result.status == "rollback_failed"
+        # Only the first unwind was sent; no third is ever tried
+        assert post.call_count == 1
+        assert pacer.acquire_hedge.call_count == 2
+        assert slept == [config.UNWIND_REMAINDER_PAUSE_SECONDS]
+        assert result.error == (
+            "why; second unwind error: RuntimeError: pacer broke; the first unwind"
+            " closed 6 of 139 NO contracts; up to 133 of 139 NO contracts still open"
+        )
+
+    @pytest.mark.parametrize("status", ["resting", "pending", "open", "", None])
+    @pytest.mark.parametrize("fill", [0, 6])
+    def test_an_unfinished_status_sends_no_follow_up(
+        self, post, caplog, slept, status, fill,
+    ):
+        # A reply whose order is not finished could still fill: its count
+        # sizes nothing, so no follow-up, and the alert says "up to"
+        first = {"order": {"fill_count": fill, "status": status}}
+        result, _ = self._incident(post, caplog, first, v2_resp(139, 139))
+        assert result.status == "rollback_failed"
+        assert post.call_count == 3
+        assert slept == []
+        (alert,) = [line for line in self._criticals(caplog) if "ORPHANED" in line]
+        assert "up to 139 NO contracts on TICK-B" in alert
+        assert f"its status {status!r} is not 'canceled'" in result.error
+
+    @pytest.mark.parametrize("fill", [0, 6])
+    def test_a_canceled_status_sends_the_follow_up(self, post, caplog, slept, fill):
+        first = {"order": {"fill_count": fill, "status": "canceled"}}
+        result, _ = self._incident(
+            post, caplog, first, {"order": {"fill_count": 139 - fill, "status": "executed"}},
+        )
+        assert result.status == "rolled_back"
+        assert [b["count"] for b in self._unwinds(post)] == ["139.00", f"{139 - fill}.00"]
+
+    def test_an_executed_status_on_a_part_fill_sends_no_follow_up(self, post, caplog, slept):
+        first = {"order": {"fill_count": 6, "status": "executed"}}
+        result, _ = self._incident(post, caplog, first, v2_resp(133, 133))
+        assert result.status == "rollback_failed"
+        assert post.call_count == 3
+
+    @staticmethod
+    def _echoing(post, *replies):
+        """Answer each POST with the next reply, carrying the client_order_id
+        the order was sent with (flat, as the live unwind reply was), unless
+        the reply already names one."""
+        queue = list(replies)
+
+        def answer(*args, **kwargs):
+            reply = queue.pop(0)
+            if isinstance(reply, BaseException):
+                raise reply
+            if "client_order_id" in reply:
+                return reply
+            return {**reply, "client_order_id": kwargs["body"]["client_order_id"]}
+
+        post.side_effect = answer
+
+    def test_the_live_reply_shape_sends_the_follow_up(self, post, caplog, slept):
+        # The live unwind reply of 2026-12-03: flat, fill_count as "6.00", the
+        # order's own client_order_id, no status and no fill_count_fp
+        def live(fill, remaining):
+            return {"average_fee_paid": "0.0100", "average_fill_price": "0.7700",
+                    "fill_count": fill, "order_id": "ord-1",
+                    "remaining_count": remaining, "ts_ms": 1_764_730_845_000}
+        self._echoing(post, v2_resp(139, 139), fok_kill_error(),
+                      live("6.00", "133.00"), live("133.00", "0.00"))
+        client = MagicMock(get_positions_without_preload_content=positions_seq(None, None))
+        with caplog.at_level(logging.INFO):
+            result = _execute_one(client, make_spec(x=139, nB=0.23))
+        assert result.status == "rolled_back"
+        assert [b["count"] for b in self._unwinds(post)] == ["139.00", "133.00"]
+        assert any("(the reply's remaining_count: 133.00)" in r.getMessage()
+                   for r in caplog.records)
+
+    @pytest.mark.parametrize("where", ["flat", "order"])
+    def test_a_mismatched_client_order_id_sends_no_follow_up(
+        self, post, caplog, slept, where,
+    ):
+        # A reply for some other order says nothing about this one
+        body = {"fill_count": 6, "client_order_id": "someone-else"}
+        first = body if where == "flat" else {"order": body}
+        result, _ = self._incident(post, caplog, first, v2_resp(133, 133))
+        assert result.status == "rollback_failed"
+        assert post.call_count == 3
+        assert slept == []
+        assert "its client_order_id 'someone-else' is not the one sent" in result.error
+
+    @pytest.mark.parametrize("first", [
+        pytest.param({"order": {"fill_count_fp": "6.00", "fill_count": 7}}, id="disagree"),
+        pytest.param({"order": {"fill_count_fp": "1.00", "fill_count": 4}}, id="fp-lower"),
+        pytest.param({"order": {"fill_count_fp": "junk", "fill_count": 6}}, id="fp-unreadable"),
+        pytest.param({"order": {"fill_count_fp": None, "fill_count": 6}}, id="fp-null"),
+        pytest.param({"order": {"fill_count_fp": "6.00", "fill_count": "x"}},
+                     id="int-unreadable"),
+    ])
+    def test_count_fields_that_disagree_send_no_follow_up(self, post, caplog, slept, first):
+        result, _ = self._incident(post, caplog, first, v2_resp(133, 133))
+        assert result.status == "rollback_failed"
+        assert post.call_count == 3
+        assert slept == []
+        (alert,) = [line for line in self._criticals(caplog) if "ORPHANED" in line]
+        assert "up to 139 NO contracts on TICK-B" in alert
+
+    @pytest.mark.parametrize("fields", [
+        {"fill_count_fp": "6.00", "fill_count": 6},
+        {"fill_count_fp": "6", "fill_count": "6.00"},
+    ])
+    def test_count_fields_that_agree_send_the_follow_up(self, post, caplog, slept, fields):
+        result, _ = self._incident(post, caplog, {"order": fields}, v2_resp(133, 133))
+        assert result.status == "rolled_back"
+        assert [b["count"] for b in self._unwinds(post)] == ["139.00", "133.00"]
+
+    def test_the_buy_legs_still_read_the_count_fields_leniently(self):
+        # Only the unwind is strict: the buy legs' reader still takes
+        # fill_count_fp first and skips a field it cannot read
+        assert _v2_fill_status({"order": {"fill_count_fp": "5.00", "fill_count": 4}}, 5) == (
+            "executed")
+        assert _v2_fill_status({"order": {"fill_count_fp": "junk", "fill_count": 0}}, 5) == (
+            "canceled")
+        assert trader._parse_fixed_point(
+            {"fill_count_fp": "1.00", "fill_count": 4}, "fill_count") == Decimal("1.00")
+
+    def test_the_unwind_code_sends_at_most_two_orders(self):
+        # The shape of the code, read from its syntax tree: _send_unwind makes
+        # the one _submit_order_v2 call of an unwind, outside any loop, and
+        # _rollback_no_leg calls it at exactly two sites, outside any loop,
+        # and never calls _submit_order_v2 itself
+        def calls(fn, name):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            return [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                    and getattr(node.func, "id", None) == name]
+
+        def loops(fn):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            return [node for node in ast.walk(tree)
+                    if isinstance(node, (ast.For, ast.While, ast.comprehension))]
+
+        assert len(calls(trader._send_unwind, "_submit_order_v2")) == 1
+        assert loops(trader._send_unwind) == []
+        assert len(calls(trader._rollback_no_leg, "_send_unwind")) == 2
+        assert calls(trader._rollback_no_leg, "_submit_order_v2") == []
+        assert loops(trader._rollback_no_leg) == []
+        # The one pause sits between the two
+        assert len(calls(trader._rollback_no_leg, "sleep")) + len(
+            [node for node in ast.walk(ast.parse(textwrap.dedent(
+                inspect.getsource(trader._rollback_no_leg))))
+             if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "sleep"]
+        ) == 1
+        # Only the unwind passes part_fill_ok
+        for fn in (trader._execute_one, trader._sell_leg, trader._sell_one):
+            assert "part_fill_ok" not in inspect.getsource(fn), fn.__name__
+
+    def test_only_the_unwind_logs_a_part_fill_at_warning(self, caplog):
+        # The buy legs keep the CRITICAL for a part fill; the unwind's
+        # readable one is a WARNING. A count the unwind cannot read stays
+        # CRITICAL there too
+        with caplog.at_level(logging.WARNING):
+            for kwargs in ({}, {"part_fill_ok": True}):
+                with pytest.raises(ValueError):
+                    _v2_fill_status({"order": {"fill_count": 4}}, 10, **kwargs)
+            with pytest.raises(ValueError):
+                _v2_fill_status({"order": {"fill_count": 11}}, 10, part_fill_ok=True)
+        levels = [r.levelno for r in caplog.records]
+        assert levels == [logging.CRITICAL, logging.WARNING, logging.CRITICAL]
+
+    @pytest.mark.parametrize("outcome, reply, expected", [
+        ("executed", v2_resp(139, 139), 139),
+        ("canceled", v2_resp(0, 139), 0),
+        (trader._UnclassifiableV2Response("x", None), v2_resp(6, 139), 6),
+        (trader._UnclassifiableV2Response("x", None), {"fill_count_fp": "133.00"}, 133),
+        # A fractional part is not a whole count
+        (trader._UnclassifiableV2Response("x", None), {"order": {"fill_count_fp": "6.5"}}, None),
+        # The count must agree with how the order was read
+        (trader._UnclassifiableV2Response("x", None), {"order": {"fill_count": 139}}, None),
+        (trader._UnclassifiableV2Response("x", None), {"order": {"fill_count": 0}}, None),
+        ("executed", v2_resp(6, 139), None),
+        ("canceled", v2_resp(6, 139), None),
+        # Some other error, even with a reply that counts a part
+        (ValueError("x"), v2_resp(6, 139), None),
+        (trader._UnclassifiableV2Response("x", None), {"order": {}}, None),
+        (trader._UnclassifiableV2Response("x", None), None, None),
+        (trader._UnclassifiableV2Response("x", None), [v2_resp(6, 139)], None),
+        (ConnectionError("reset"), None, None),
+        ("anything else", v2_resp(6, 139), None),
+        # A client_order_id must be this order's
+        ("canceled", {"fill_count": 0, "client_order_id": "cid-1"}, 0),
+        ("canceled", {"fill_count": 0, "client_order_id": "other"}, None),
+    ])
+    def test_the_fill_count_is_read_only_from_a_reply_that_states_it(
+        self, outcome, reply, expected,
+    ):
+        assert trader._unwind_fill_count(outcome, 139, reply, "cid-1") == expected
+
+    def test_no_order_body_means_no_count(self):
+        # The order was never built, so no reply can be matched to it
+        assert trader._unwind_fill_count("canceled", 139, v2_resp(0, 139), None) is None
 
 
 class TestV2NoMappingBackstop:
@@ -3388,40 +3902,40 @@ class TestAddOnRollbacksTouchOnlyTheNewTrade:
         ],
     )
     @pytest.mark.parametrize(
-        "reply, head, tail, error_tail",
+        "replies, head, tail, error_tail, counts",
         [
             pytest.param(
-                v2_resp(4, 10), "ROLLBACK FAILED for 'test pair' — ORPHANED POSITION:"
-                " the unwind's response reports it closed 4 of the 10 NO contracts",
-                " Manual review required. Error: _UnclassifiableV2Response:",
-                "; 6 of 10 NO contracts still open", id="partial",
+                (v2_resp(4, 10), v2_resp(0, 6)), "ROLLBACK FAILED for 'test pair' —"
+                " ORPHANED POSITION: two unwinds closed 4 of the 10 NO contracts",
+                " Manual review required.",
+                "; 6 of 10 NO contracts still open", ["10.00", "6.00"], id="partial",
             ),
             pytest.param(
-                ConnectionError("reset"), "ROLLBACK FAILED for 'test pair' — ORPHANED"
+                (ConnectionError("reset"),), "ROLLBACK FAILED for 'test pair' — ORPHANED"
                 " POSITION: up to 10 NO contracts on TICK-B",
                 " Manual review required. Error: ConnectionError: reset",
-                "; rollback error: ConnectionError: reset", id="unknown",
+                "; rollback error: ConnectionError: reset", ["10.00"], id="unknown",
             ),
             pytest.param(
-                v2_resp(0, 10), "ROLLBACK NOT FILLED (status=canceled) for 'test pair' —"
-                " ORPHANED POSITION: 10 NO contracts on TICK-B.",
+                (v2_resp(0, 10), v2_resp(0, 10)), "ROLLBACK FAILED for 'test pair' —"
+                " ORPHANED POSITION: two unwinds closed 0 of the 10 NO contracts",
                 " Manual review required.",
-                "; rollback FoK not filled: status=canceled", id="zero-fill",
+                "; 10 of 10 NO contracts still open", ["10.00", "10.00"], id="zero-fill",
             ),
         ],
     )
     def test_every_orphan_alert_names_the_earlier_holding(
-        self, post, caplog, site, reply, head, tail, error_tail,
+        self, post, caplog, site, replies, head, tail, error_tail, counts,
     ):
         """Pins that every ORPHANED alert, from both places that unwind a NO
         leg, names the earlier holding just before "Manual review required",
         so a person unwinding this pair's 10 contracts never touches the 30
         held."""
         if site == "killed-yes":
-            post.side_effect = [v2_resp(10, 10), fok_kill_error(), reply]
+            post.side_effect = [v2_resp(10, 10), fok_kill_error(), *replies]
             readings = (("TICK-B", -30), ("TICK-A", 30))
         else:
-            post.side_effect = [TimeoutError("timeout"), reply]
+            post.side_effect = [TimeoutError("timeout"), *replies]
             readings = (("TICK-B", -30), ("TICK-A", 30), ("TICK-B", -40))
         client = MagicMock(get_positions_without_preload_content=positions_seq(*readings))
         with caplog.at_level(logging.CRITICAL):
@@ -3433,23 +3947,27 @@ class TestAddOnRollbacksTouchOnlyTheNewTrade:
         # The earlier holding is named just before "Manual review required"
         assert _HELD_NO_NOTE + tail in alert
         assert "flatten" not in alert
-        # The unwind is the last order sent, and it is this pair's 10
-        assert post.call_args_list[-1].kwargs["body"]["count"] == "10.00"
-        assert post.call_args_list[-1].kwargs["body"]["reduce_only"] is True
-        assert post.call_count == (3 if site == "killed-yes" else 2)
+        # The unwinds are the last orders sent: this pair's 10, then the rest
+        # its reply named, never more than the 10 together
+        unwinds = post.call_args_list[-len(counts):]
+        assert [call.kwargs["body"]["count"] for call in unwinds] == counts
+        assert all(call.kwargs["body"]["reduce_only"] is True for call in unwinds)
+        assert post.call_count == len(counts) + (2 if site == "killed-yes" else 1)
 
     @pytest.mark.parametrize(
-        "reply", [v2_resp(4, 10), ConnectionError("reset"), v2_resp(0, 10)],
+        "replies",
+        [(v2_resp(4, 10), v2_resp(0, 6)), (ConnectionError("reset"),),
+         (v2_resp(0, 10), v2_resp(0, 10))],
         ids=["partial", "unknown", "zero-fill"],
     )
-    def test_the_error_is_what_an_ordinary_pair_gets(self, post, caplog, reply):
+    def test_the_error_is_what_an_ordinary_pair_gets(self, post, caplog, replies):
         # Only the alerts name the earlier holding: the result's error, which
         # the trade log and the run result record, is unchanged
         errors = []
         for spec, baselines in ((make_add_on_spec(), (("TICK-B", -30), ("TICK-A", 30))),
                                 (make_spec(x=10, pair_type="time_series"), (None, None))):
             post.reset_mock()
-            post.side_effect = [v2_resp(10, 10), fok_kill_error(), reply]
+            post.side_effect = [v2_resp(10, 10), fok_kill_error(), *replies]
             client = MagicMock(get_positions_without_preload_content=positions_seq(*baselines))
             errors.append(_execute_one(client, spec).error)
         assert errors[0] == errors[1]
@@ -3457,13 +3975,15 @@ class TestAddOnRollbacksTouchOnlyTheNewTrade:
     def test_a_flat_start_alert_is_unchanged(self, post, caplog):
         # An ordinary pair on markets the account did not hold gets the alert
         # it always had, with nothing added
-        post.side_effect = [v2_resp(10, 10), fok_kill_error(), v2_resp(0, 10)]
+        post.side_effect = [v2_resp(10, 10), fok_kill_error(), v2_resp(0, 10), v2_resp(0, 10)]
         client = MagicMock(get_positions_without_preload_content=positions_seq(None, None))
         with caplog.at_level(logging.CRITICAL):
             _execute_one(client, make_spec(x=10, pair_type="time_series"))
         assert self._criticals(caplog) == [
-            "ROLLBACK NOT FILLED (status=canceled) for 'test pair' — ORPHANED POSITION: 10"
-            " NO contracts on TICK-B. Manual review required."
+            "ROLLBACK FAILED for 'test pair' — ORPHANED POSITION: two unwinds closed 0 of"
+            " the 10 NO contracts this pair bought on TICK-B (the first 0, the second 0 of"
+            " the 10 left), so 10 of them are still open (an immediate-or-cancel order"
+            " leaves nothing resting) — check the account. Manual review required."
         ]
 
     def test_a_disproof_names_the_holding_to_restore(self, post, caplog, monkeypatch):
@@ -3979,21 +4499,28 @@ class TestAnOrdinaryPairOnAHeldMarket:
     def test_the_orphan_alert_names_the_holding(self, post, caplog):
         """Pins that an ordinary pair's ORPHANED alert names the -95 held on
         its NO market before "Manual review required"."""
-        post.side_effect = [v2_resp(5), fok_kill_error(), v2_resp(0)]
+        post.side_effect = [v2_resp(5), fok_kill_error(), v2_resp(0), v2_resp(0)]
         client = MagicMock(get_positions_without_preload_content=positions_seq(
             ("TICK-B", -95), None,
         ))
-        with caplog.at_level(logging.CRITICAL):
+        with caplog.at_level(logging.WARNING):
             result = _execute_one(client, make_spec())
         assert result.status == "rollback_failed"
         assert result.error == (
-            "YES leg FoK not filled: status=canceled; rollback FoK not filled:"
-            " status=canceled")
+            "YES leg FoK not filled: status=canceled; two unwinds closed 0 of 5 NO"
+            " contracts; 5 of 5 NO contracts still open")
         criticals = [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
         assert criticals == [
-            "ROLLBACK NOT FILLED (status=canceled) for 'test pair' — ORPHANED POSITION: 5 NO"
-            " contracts on TICK-B." + self._NOTE + " Manual review required."
+            "ROLLBACK FAILED for 'test pair' — ORPHANED POSITION: two unwinds closed 0 of"
+            " the 5 NO contracts this pair bought on TICK-B (the first 0, the second 0 of"
+            " the 5 left), so 5 of them are still open (an immediate-or-cancel order"
+            " leaves nothing resting) — check the account." + self._NOTE
+            + " Manual review required."
         ]
+        # The warning before the follow-up names the holding too
+        (before_second,) = [r.getMessage() for r in caplog.records
+                            if "sending one more unwind" in r.getMessage()]
+        assert before_second.endswith(self._NOTE)
 
     def test_the_unattributed_no_leg_names_the_holding(self, post, caplog):
         """Pins that an ordinary pair's NO-leg "could NOT be attributed"
@@ -4673,11 +5200,10 @@ class TestTimeSeriesWireIdentity:
     shard 2 for 5.
 
     Each price follows from the order builders on the $0.01 grid that
-    make_spec's markets fall back to, with BUY_SLIPPAGE_TICKS of 1 tick and a
-    loss floor (ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT) of 12 cents: the NO leg
-    asks on the YES book at 1 - (0.40 + 0.01) = $0.59, the YES leg bids
-    0.35 + 0.01 = $0.36, and the unwind bids at most 1 - (0.40 - 0.12) =
-    $0.72."""
+    make_spec's markets fall back to, with BUY_SLIPPAGE_TICKS of 1 tick: the
+    NO leg asks on the YES book at 1 - (0.40 + 0.01) = $0.59, the YES leg
+    bids 0.35 + 0.01 = $0.36, and the unwind bids the top of that grid,
+    $0.99, so it buys back from every seller whatever the price."""
 
     # The three bodies, without client_order_id
     _NO_BODY = {
@@ -4693,7 +5219,7 @@ class TestTimeSeriesWireIdentity:
         "reduce_only": False, "post_only": False,
     }
     _ROLLBACK_BODY = {
-        "ticker": "TICK-B", "side": "bid", "price": "0.7200", "count": "6.00",
+        "ticker": "TICK-B", "side": "bid", "price": "0.9900", "count": "6.00",
         "time_in_force": "immediate_or_cancel",
         "self_trade_prevention_type": "taker_at_cross", "exchange_index": 3,
         "reduce_only": True, "post_only": False,
@@ -4719,7 +5245,7 @@ class TestTimeSeriesWireIdentity:
         spec = self._spec()
         no_body = _build_no_order_v2(_no_leg(spec))
         yes_body = _build_yes_order_v2(_yes_leg(spec))
-        rollback_body = _build_rollback_order_v2(_no_leg(spec))
+        rollback_body = _full_unwind_body(spec)
         for body in (no_body, yes_body, rollback_body):
             uuid.UUID(body.pop("client_order_id"))
         assert no_body == self._NO_BODY
@@ -4846,12 +5372,9 @@ class TestTimeSeriesLegOrder:
             "TICK-B", "bid", 3)
         assert rollback["reduce_only"] is True
         assert rollback["count"] == _format_count(spec.y)
-        # Loss floor from the LATER contract's NO entry (nB), not from nA
-        floor_cents = _rollback_floor_cents(_no_leg(spec))
-        assert floor_cents == 40 - ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT
-        assert rollback["price"] == _format_price(
-            Decimal("1") - Decimal(floor_cents) / Decimal("100")
-        )
+        # The top of the LATER contract's own grid (market_b's), whatever the
+        # NO leg paid
+        assert rollback["price"] == _format_price(_v2_top_of_grid_price(spec.pair.market_b))
 
     def test_no_leg_kill_is_failed_before_anything_touches_market_a(
         self, v2_mapping_confirmed, post
@@ -5976,6 +6499,22 @@ class TestWritesArePaced:
         assert post.call_args_list[2].kwargs["body"]["reduce_only"] is True
         pacer.acquire.assert_not_called()
 
+    def test_the_unwinds_follow_up_takes_a_place_of_its_own(
+        self, pacer, post, events, v2_mapping_confirmed, monkeypatch,
+    ):
+        # The YES leg is killed; the first unwind closes 2 of 5 and the
+        # follow-up the other 3. Each unwind takes one hedge-lane place right
+        # before its one POST
+        monkeypatch.setattr(trader.time, "sleep", lambda s: events.append("pause"))
+        post.replies.extend([v2_resp(5), fok_kill_error(), v2_resp(2), v2_resp(3, 3)])
+        client = MagicMock()
+        client.get_positions_without_preload_content = positions_seq(None, None)
+        result = _execute_one(client, make_spec())
+        assert result.status == "rolled_back"
+        assert events == ["opening", "post", "held", "post", "hedge", "post", "pause",
+                          "hedge", "post"]
+        pacer.acquire.assert_not_called()
+
     def test_a_dry_run_takes_no_place(self, pacer):
         results = execute_trades(MagicMock(), [make_spec()], dry_run=True)
         assert [r.status for r in results] == ["simulated"]
@@ -6403,10 +6942,10 @@ class TestFailedRequestsAreLoggedOnOneLine:
     def test_no_handler_logs_or_records_an_exception_whole(self):
         # Every exception trader.py catches by name is either used only inside
         # a raise statement or passed, as the first argument, only to
-        # api_error_summary, _is_fok_kill or _partial_unwind_counts — so no log
+        # api_error_summary, _is_fok_kill or _unwind_reply — so no log
         # line or error field contains the exception's own multi-line text
         tree = ast.parse(inspect.getsource(trader))
-        allowed = {"api_error_summary", "_is_fok_kill", "_partial_unwind_counts"}
+        allowed = {"api_error_summary", "_is_fok_kill", "_unwind_reply"}
         handlers = [n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler) and n.name]
         assert len(handlers) >= 10
         for handler in handlers:
