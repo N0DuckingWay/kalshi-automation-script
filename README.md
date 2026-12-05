@@ -589,11 +589,13 @@ backtest.py (CLI)
   ├─ dashboard.generate_dashboard()          — write HTML report: a header line saying how many
                                                 trades walked a modeled order book, an Extra data line
                                                 (scheduled close, stale quotes, volume cap, fees by
-                                                series, integrity checks), a k section and two k̂ cards
-                                                that follow the filter bar, a k̂ breakdown by
+                                                series, integrity checks), a k section, two k̂ cards
+                                                and two forecast-score cards (Brier score and
+                                                log loss of k × mid spread) that follow the
+                                                filter bar, a k̂ breakdown by
                                                 category / tag / band (regrouped from each band's
                                                 calibration observations), the scenario-explorer section
-                                                (band x k heatmap per size cap, nine metrics,
+                                                (band x k heatmap per size cap, eleven metrics,
                                                 per-population KPIs, and a Tier floors select over its
                                                 tier-floors-off grid at every cap), and a sticky
                                                 filter bar whose every band x tier floors x k x size cap
@@ -2111,9 +2113,12 @@ time-series entries further; every population is labelled on the page.
 it: the primary scenario still runs, but the dashboard's "Scenario
 Explorer" section has no scenarios to show, and its filter bar offers the
 primary band only, with the Tier floors select disabled. The heatmap's
-metric menu always offers nine metrics, among them the Sharpe ratio and
+metric menu always offers eleven metrics, among them the Sharpe ratio,
 `k̂ − k` (each band's pooled empirical `k̂` minus the column's `k`; it and
-the `k̂` view are both red where `k̂` exceeds `k`, as on the cards). With
+the `k̂` view are both red where `k̂` exceeds `k`, as on the cards), and the
+Brier score and log loss of the forecast `k` × mid spread over the band's
+qualifying pairs at the column's `k` (lower is better; `k̂ − k` checks only
+that the forecast is right on average, these score it pair by pair). With
 the size-cap sweep on (the default, `--no-cap-sweep` the opt-out) the
 explorer also offers every per-trade size cap, each cap's figures simulated
 as the dashboard is built and shipped in a block of its own. The explorer's

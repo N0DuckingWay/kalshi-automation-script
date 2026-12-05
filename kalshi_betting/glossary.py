@@ -192,16 +192,19 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      _BOTH),
     ("Brier score",
      "The average squared gap between a forecast chance and the result (1 if it "
-     "happened, 0 if not): the backtest page scores each time-series trade's entry "
-     "mid spread against whether it settled in between, the Data page scores prices "
+     "happened, 0 if not): the backtest page's Calibration Analysis scores each "
+     "time-series trade's entry mid spread against whether it settled in between, its "
+     "\"Brier score (k × mid)\" card and heatmap score k × mid spread for every "
+     "qualifying time-series pair (traded or not), and the Data page scores prices "
      "against whether the market settled Yes.",
      "One number for how well forecasts match outcomes; 0 is perfect, always "
      "saying 50% scores 0.25, and lower is better.",
      _BOTH),
     ("Log loss",
-     "Like the Brier score (each time-series trade's entry mid spread against "
-     "whether it settled in between), but a confident forecast that turns out "
-     "wrong is punished far more.",
+     "Like the Brier score (each time-series trade's entry mid spread, or on the "
+     "\"Log loss (k × mid)\" card and heatmap k × mid spread for every qualifying "
+     "pair, against whether it settled in between), but a confident forecast that "
+     "turns out wrong is punished far more.",
      "Shows whether a forecaster ever claims certainty it has not earned; lower "
      "is better.",
      _BACKTEST),
