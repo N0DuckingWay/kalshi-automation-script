@@ -173,6 +173,7 @@ from .config import (
     BUY_MIN_DAYS_TO_CLOSE_CHOICES,
     BUY_MIN_DAYS_TO_CLOSE_DEFAULT,
     CATEGORY_FILTER_MAX_NAMED_SERIES,
+    CATEGORY_K_FIXED_TOGGLES,
     CONTRACT_PAYOUT_DOLLARS,
     EXIT_NO_TRADEABLE_SHARDS,
     EXIT_OK,
@@ -180,6 +181,7 @@ from .config import (
     EXIT_SKIPPED_LOW_BALANCE,
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
+    K_TABLE_MAX_BYTES,
     LIVE_DEFAULTS_FROM_CONFIG,
     LIVE_PEAK_RSS_WARN_MIB,
     MIN_BALANCE_CENTS,
@@ -205,7 +207,10 @@ from .config import (
     held_pair_fraction,
     live_defaults,
     live_rule_warnings,
+    live_setting_label,
+    live_setting_text,
     live_settings,
+    load_k_table_json,
     order_api_version_error,
     rebalance_change_warnings,
     split_tag,
@@ -1407,6 +1412,8 @@ _LIVE_FLAGS = (
     ("no_exclude_category", "--no-exclude-category"),
     ("exclude_tag", "--exclude-tag"),
     ("no_exclude_tag", "--no-exclude-tag"),
+    ("category_k", "--category-k"),
+    ("no_category_k", "--no-category-k"),
 )
 
 # The cap flag, which takes a whole percent where LiveSettings holds a fraction
@@ -1424,14 +1431,21 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     saved value, and the result keeps the defaults' origin.
     --exclude-category and --exclude-tag each replace the whole saved list.
     --category, --any-category, --tag and --any-tag, which the exclude flags
-    replaced, are refused with the replacement named, in that order, and then
-    --same-title-size-cap, whose setting is gone (the bot trades time-series
-    pairs only), whatever value it is given.
+    replaced, are refused with the replacement named, in that order; then
+    --no-category, which is no flag but a near miss of --no-exclude-category
+    and --no-category-k, naming both; and then --same-title-size-cap, whose
+    setting is gone (the bot trades time-series pairs only), whatever value
+    it is given.
     --no-sell also clears the minimum of days, and --no-rebalance the minimum
     price move and the days to maturity, since none of them is allowed without
     its switch. --buy-min-days-to-close N sets the run's "Skip if closing
     within" days and --no-buy-min-days-to-close turns it off; it needs no
-    switch. A saved file an older version wrote (holding add_to_held_pairs,
+    switch. --category-k JSON sets the run's per-category k table, read by
+    config.load_k_table_json (a refused table is exit 2, naming the problem),
+    and --no-category-k turns per-category k off. A table needs the toggles
+    config.CATEGORY_K_FIXED_TOGGLES holds fixed at their values, saved or
+    given, so one laid over saved defaults that break them is refused,
+    naming each. A saved file an older version wrote (holding add_to_held_pairs,
     trim_to_kelly, trim_min_rise, categories, tags or same_title_size_cap) is
     refused too, with the remedy: save it again through the defaults server,
     whose pages offer its settings in their new form when they have one. Runs
@@ -1467,6 +1481,11 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
                      "(repeatable), or --no-exclude-tag to exclude none")
     if getattr(args, "retired_any_tag", None):
         parser.error("--any-tag no longer exists: use --no-exclude-tag (exclude no tag)")
+    # Not a flag, but a near miss of two: refused naming both, so it is never
+    # read as --no-category-k, which turns per-category k off
+    if getattr(args, "refused_no_category", None):
+        parser.error("--no-category is not a flag: use --no-exclude-category to exclude no "
+                     "category this run, or --no-category-k to turn per-category k off")
     # The same-title cap went with same-title pairs. A defaults server still
     # running older code passes this flag on every run it starts, so the
     # refusal names the remedy as well as the reason
@@ -1553,6 +1572,17 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
         overrides["exclude_tags"] = tuple(args.exclude_tag)
     elif getattr(args, "no_exclude_tag", None):
         overrides["exclude_tags"] = None
+    # Per-category k: --no-category-k turns it off for this run, --category-k
+    # sets this run's table (argparse keeps the two exclusive)
+    if getattr(args, "no_category_k", None):
+        overrides["category_k"] = None
+    if getattr(args, "category_k", None) is not None:
+        try:
+            # The one strict reader of a table's text, which the saved file's
+            # reader shares, so a flag meets the saved file's rules
+            overrides["category_k"] = load_k_table_json(args.category_k)
+        except ValueError as exc:
+            parser.error(f"--category-k: {exc}")   # exit 2, before any market data is read
     try:
         # replace re-validates every field (LiveSettings.__post_init__)
         return dc_replace(reference, **overrides), reference
@@ -1592,8 +1622,10 @@ def _log_live_settings(settings: LiveSettings, reference: LiveSettings, *,
     that departs from reference: "(default: X)" against the saved live
     defaults, "(config: X)" against a reference built from config.py (tests
     and direct calls only). Only a real-money run WARNs about a departure,
-    and, with Rebalance yes, when a lower size cap or a higher k would
-    make it sell more of the held pairs (config.rebalance_change_warnings).
+    and, with Rebalance yes, when a lower size cap or a higher k would make
+    it sell more of the held pairs (config.rebalance_change_warnings, which
+    also compares the k of a per-category k table cell by cell, and names
+    turning the table off for pairs whose series has no Kalshi category).
     Resolves neither object itself (TestLiveSettingsReachEverySite).
 
     Args:
@@ -1620,7 +1652,8 @@ def _log_live_settings(settings: LiveSettings, reference: LiveSettings, *,
                 "\"(default: …)\" marks on the line above): its trades follow the "
                 "flags, not the saved defaults")
     if real_money:
-        # With Rebalance yes, a lower cap or a higher k sells more of the held
+        # With Rebalance yes, a lower cap or a higher k (the run's single k,
+        # or any cell of a per-category k table) can sell more of the held
         # pairs: warn before any trim is made
         for text in rebalance_change_warnings(reference, settings):
             logging.warning("Live settings: %s", text)
@@ -2689,6 +2722,32 @@ def _build_parser() -> argparse.ArgumentParser:
                         dest="retired_tag", help=argparse.SUPPRESS)
     parser.add_argument("--any-tag", action="store_true", default=None,
                         dest="retired_any_tag", help=argparse.SUPPRESS)
+    # The toggles a table needs, each at its value, named and worded as the
+    # "Live settings:" line names and words them (config.live_setting_label,
+    # config.live_setting_text)
+    held = ", ".join(f"{live_setting_label(name)} {live_setting_text(name, value)}"
+                     for name, value in CATEGORY_K_FIXED_TOGGLES.items())
+    category_k = live.add_mutually_exclusive_group()
+    category_k.add_argument(
+        "--category-k", default=None, metavar="JSON",
+        help="Turn per-category k on for this run with this table (a k for each Kalshi "
+             "category in each band of mid spread): its JSON text, as "
+             "config.k_table_text writes it, in one argument of at most "
+             f"{K_TABLE_MAX_BYTES} bytes (quote it in a shell). Text that is not such "
+             f"a table is refused. Needs {held}, saved or given (default: the saved live "
+             "defaults)",
+    )
+    category_k.add_argument(
+        "--no-category-k", action="store_true", default=None,
+        help="Turn per-category k off this run, whatever the saved live defaults say",
+    )
+    # No flag, but a near miss of --no-exclude-category and --no-category-k:
+    # hidden, and refused naming both (_resolve_live_settings). Without it,
+    # argparse would read --no-category, or a shorter start of it down to
+    # --no-c, as --no-category-k (the only flag those start); beside it, such
+    # a start matches two flags, which argparse refuses as ambiguous (exit 2)
+    parser.add_argument("--no-category", action="store_true", default=None,
+                        dest="refused_no_category", help=argparse.SUPPRESS)
     return parser
 
 

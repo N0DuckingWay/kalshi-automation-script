@@ -466,6 +466,7 @@ from .config import (
     TIME_SERIES_INTERVAL_PROB_DISCOUNT,
     TIME_SERIES_SAME_EVENT_LADDERS,
     KellyTrim,
+    KTable,
     LiveDefaultsError,
     LiveDefaultsMissing,
     LiveSettings,
@@ -4627,6 +4628,11 @@ class BacktestSweep:
             within" days (3, 7 or 14); None for off (or not recorded).
             Reporting only: this run applied its own minimum
             (buy_min_days_to_close).
+        live_category_k (KTable | None): Their per-category k table (one k
+            per Kalshi category in each band of mid spread); None for off (or
+            not recorded). Reporting only: this run sized at its own k
+            (primary.k), never at the table's. A plain default, so a sweep
+            saved before the field existed reads None.
         entry_checkpoint (str | None): SCHEDULED_RUN.label() of the schedule
             the entry checkpoints were placed by (e.g. "Monday 09:00
             America/Los_Angeles"), for the dashboard header. None = not
@@ -4720,6 +4726,8 @@ class BacktestSweep:
     live_sell_min_days: int | None = None
     # The saved live defaults' "Skip if closing within" days (None: off or not recorded)
     live_buy_min_days_to_close: int | None = None
+    # The saved live defaults' per-category k table (None: off or not recorded)
+    live_category_k: KTable | None = None
     # The dashboard's "Sell" family, lazy (None unless run_backtest_sweep(sell_sweep=True))
     sell_sweep: SellSweep | None = None
     # The depth model the trades' synthetic books came from (None: top of the book)
@@ -11207,7 +11215,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
     """
     Name the BacktestSweep keywords that record the saved live defaults.
 
-    Both production BacktestSweep constructions spread this, so the thirteen
+    Both production BacktestSweep constructions spread this, so the fourteen
     fields (one per live toggle, and where the defaults were read) are
     recorded together from one read or not at all.
 
@@ -11215,7 +11223,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
         live (LiveSettings | None): _live_settings_for_report()'s result.
 
     Returns:
-        dict: The thirteen live_* keywords from live; {} when live is None.
+        dict: The fourteen live_* keywords from live; {} when live is None.
     """
     if live is None:
         return {}
@@ -11226,7 +11234,8 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
             "live_rebalance": live.rebalance, "live_min_price_move": live.min_price_move,
             "live_rebalance_min_days_to_maturity": live.rebalance_min_days_to_maturity,
             "live_sell_at": live.sell_at, "live_sell_min_days": live.sell_min_days,
-            "live_buy_min_days_to_close": live.buy_min_days_to_close}
+            "live_buy_min_days_to_close": live.buy_min_days_to_close,
+            "live_category_k": live.category_k}
 
 
 # The label a recorded live rule is named with, in the log line and page header
@@ -15385,7 +15394,7 @@ def _sweep_from_candidates(
             (carried from candidates), config_same_event_ladders (the
             configured switch, read beside same_event_ladders's
             resolution), tier_off_scenarios, tier_off_calibrations_by_band,
-            cap_sweep, tier_off_cap_sweep, the thirteen
+            cap_sweep, tier_off_cap_sweep, the fourteen
             live_* fields, entry_checkpoint, sell_sweep, depth_model,
             rebalance_sweep, the run's settings (scheduled_close,
             stale_quote_max_age, max_volume_share, buy_min_days_to_close,

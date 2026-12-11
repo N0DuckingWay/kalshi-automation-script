@@ -1,6 +1,8 @@
 """Tests for config.py fee helpers, the time-series probability model, the
 leg-side tuple, the deadline-gap tier (with the backtest's spread band and
-tier-floors switch), the live toggles (LiveSettings and its helpers), the saved
+tier-floors switch), the live toggles (LiveSettings and its helpers), the
+per-category k table (its cells and bands, its JSON and its one loader of
+text) and the k rule that reads a pair's k from it, the saved
 live defaults (their file's reader and writer, the seed, and the comparison of
 two sets of defaults), the backtest's weekly entry checkpoint (ScheduledRun),
 the live scheduler's daily run times (DailyRuns), the wait
@@ -29,6 +31,7 @@ from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import numpy as np
 import pytest
 
 from kalshi_betting import backtester, config, scanner
@@ -71,23 +74,23 @@ from . import claude_docs
 # Modules, never their Test* classes, which pytest would collect twice here
 from . import test_backtester as _tb
 from . import test_scanner as _ts
-from .conftest import apply_pre_toggle_defaults
+from .conftest import apply_pre_toggle_defaults, make_k_table
 
 
 def _settings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, size_cap=0.20,
               exclude_categories=None, exclude_tags=None, rebalance=False,
               min_price_move=None, rebalance_min_days_to_maturity=None, sell_at=None,
-              sell_min_days=None, buy_min_days_to_close=None):
+              sell_min_days=None, buy_min_days_to_close=None, category_k=None):
     """A LiveSettings with every toggle named, defaulting to the pre-toggle
     values conftest's apply_pre_toggle_defaults pins (no rebalancing, no
-    selling, no "Skip if closing within")."""
+    selling, no "Skip if closing within", per-category k off)."""
     return LiveSettings(tier_floors=tier_floors, spread_band=spread_band,
                         interval_discount=interval_discount, size_cap=size_cap,
                         exclude_categories=exclude_categories, exclude_tags=exclude_tags,
                         rebalance=rebalance, min_price_move=min_price_move,
                         rebalance_min_days_to_maturity=rebalance_min_days_to_maturity,
                         sell_at=sell_at, sell_min_days=sell_min_days,
-                        buy_min_days_to_close=buy_min_days_to_close)
+                        buy_min_days_to_close=buy_min_days_to_close, category_k=category_k)
 
 
 # An origin as read_saved_live_defaults writes it: any origin but config.py's
@@ -1434,13 +1437,26 @@ class TestLiveSettings:
                              rebalance_min_days_to_maturity=7,
                              sell_at=0.85, sell_min_days=3, buy_min_days_to_close=3)
         assert live_settings() == expected
-        # A minimum needs rebalancing on, so rebalance itself is checked apart
+        # A minimum needs rebalancing on, and a per-category k table needs eight
+        # of these at fixed values, so those two are checked apart
         assert all(getattr(expected, name) != getattr(shipped, name)
-                   for name in config.LIVE_TOGGLE_FIELDS if name != "rebalance")
+                   for name in config.LIVE_TOGGLE_FIELDS
+                   if name not in ("rebalance", "category_k"))
         monkeypatch.setattr(config, "REBALANCE", not shipped.rebalance)
         monkeypatch.setattr(config, "MIN_PRICE_MOVE", None)
         monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_TO_MATURITY", None)
         assert live_settings().rebalance is (not shipped.rebalance)
+        # Per-category k, with the toggles it holds at their fixed values
+        table = make_k_table()
+        assert shipped.category_k is None
+        for constant, value in (("CATEGORY_K", table), ("TIME_SERIES_TIER_FLOORS", False),
+                                ("TIME_SERIES_SPREAD_BAND", (0.0, 1.0)),
+                                ("TRADE_EXCLUDE_CATEGORIES", None),
+                                ("TRADE_EXCLUDE_TAGS", None), ("MIN_PRICE_MOVE", None),
+                                ("SELL_AT", None), ("SELL_MIN_DAYS", None),
+                                ("BUY_MIN_DAYS_TO_CLOSE", None)):
+            monkeypatch.setattr(config, constant, value)
+        assert live_settings().category_k == table
 
     def test_live_settings_refuses_an_invalid_constant(self, monkeypatch):
         monkeypatch.setattr(config, "BUDGET_FRACTION", 0.37)
@@ -1553,15 +1569,15 @@ class TestLiveSettings:
         assert s.rebalance is False and s.min_price_move is None
         assert s.rebalance_min_days_to_maturity is None
         assert s.sell_at is None and s.sell_min_days is None
-        assert s.buy_min_days_to_close is None
+        assert s.buy_min_days_to_close is None and s.category_k is None
         # Defaulted and last of the toggles, after the four required ones;
         # origin, not a toggle, comes after them
         assert list(config.LIVE_TOGGLE_FIELDS)[:4] == [
             "tier_floors", "spread_band", "interval_discount", "size_cap"]
-        assert list(config.LIVE_TOGGLE_FIELDS)[-8:] == [
+        assert list(config.LIVE_TOGGLE_FIELDS)[-9:] == [
             "exclude_categories", "exclude_tags", "rebalance", "min_price_move",
             "rebalance_min_days_to_maturity", "sell_at", "sell_min_days",
-            "buy_min_days_to_close"]
+            "buy_min_days_to_close", "category_k"]
         assert [f.name for f in dataclasses.fields(LiveSettings)][-1] == "origin"
         assert LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
                             size_cap=0.2, exclude_categories=("Sports",),
@@ -1938,13 +1954,14 @@ class TestTradeFilter:
     def test_the_argv_spells_a_tied_tag_as_one_flag(self):
         settings = _settings(exclude_categories=("Economics", "Politics"),
                              exclude_tags=("Sports · Basketball", "Fed"))
-        assert config.live_settings_argv(settings)[-4:] == [
+        # The exclusions come last but for the per-category k flag
+        assert config.live_settings_argv(settings)[-5:] == [
             "--exclude-category=Economics", "--exclude-category=Politics",
-            "--exclude-tag=Sports · Basketball", "--exclude-tag=Fed"]
+            "--exclude-tag=Sports · Basketball", "--exclude-tag=Fed", "--no-category-k"]
         assert config.describe_trade_filter(settings) == (
             "exclude categories Economics, Politics; exclude tags Sports · Basketball, Fed")
-        assert config.live_settings_argv(_settings())[-2:] == [
-            "--no-exclude-category", "--no-exclude-tag"]
+        assert config.live_settings_argv(_settings())[-3:] == [
+            "--no-exclude-category", "--no-exclude-tag", "--no-category-k"]
         assert config.describe_trade_filter(_settings()) == (
             "exclude categories none; exclude tags none")
 
@@ -3482,7 +3499,8 @@ class TestDescribeLiveSettings:
             "tier floors on | spread band none | k 0.75 | per-trade cap 20% | "
             "exclude categories none | exclude tags none | "
             "rebalance no | min price movement any | rebalance until maturity | "
-            "sell at off | min days to maturity any | skip if closing within off")
+            "sell at off | min days to maturity any | skip if closing within off | "
+            "per-category k off")
         assert config.describe_live_settings(s) == config.describe_live_settings(s, s)
 
     def test_the_shipped_values_render_with_no_mark(self):
@@ -3493,8 +3511,12 @@ class TestDescribeLiveSettings:
     # mark it must carry; a new toggle fails test_every_field_has_a_departure_row
     # until it has a row. _REFERENCE sells and rebalances, since a minimum of
     # days needs a sell level and a minimum price move needs rebalancing; those
-    # two depart by turning off
+    # two depart by turning off. A k table needs the tier floors off and no
+    # selling (config.CATEGORY_K_FIXED_TOGGLES), so per-category k departs from
+    # _K_REFERENCE instead (_reference_for)
     _REFERENCE = _settings(sell_at=0.85, rebalance=True)
+    _K_REFERENCE = _settings(tier_floors=False, rebalance=True)
+    _K_TABLE = make_k_table()
     _DEPARTURES = {
         "tier_floors": (False, "tier floors off (config: on)"),
         "spread_band": ((0.1, 1.0), "spread band 0.1-1 (config: none)"),
@@ -3509,7 +3531,22 @@ class TestDescribeLiveSettings:
         "sell_at": (None, "sell at off (config: 85% of potential profit)"),
         "sell_min_days": (3, "min days to maturity 3 (config: any)"),
         "buy_min_days_to_close": (3, "skip if closing within 3 days (config: off)"),
+        "category_k": (_K_TABLE, f"per-category k on (table {_K_TABLE.digest}, 1 category, "
+                                 "k 0.80-0.80) (config: off)"),
     }
+
+    @classmethod
+    def _reference_for(cls, name: str) -> LiveSettings:
+        """
+        Return the settings a toggle's departure (_DEPARTURES) is laid over.
+
+        Args:
+            name (str): The toggle's field name.
+
+        Returns:
+            LiveSettings: _K_REFERENCE for per-category k, else _REFERENCE.
+        """
+        return cls._K_REFERENCE if name == "category_k" else cls._REFERENCE
 
     def test_every_field_has_a_departure_row(self):
         assert set(self._DEPARTURES) == set(config.LIVE_TOGGLE_FIELDS)
@@ -3522,11 +3559,13 @@ class TestDescribeLiveSettings:
             "k 0.8 (config: 0.75) | per-trade cap 100% (no cap) (config: 20%) | "
             "exclude categories none | exclude tags none | "
             "rebalance no | min price movement any | rebalance until maturity | "
-            "sell at off | min days to maturity any | skip if closing within off")
+            "sell at off | min days to maturity any | skip if closing within off | "
+            "per-category k off")
         for name in config.LIVE_TOGGLE_FIELDS:
             value, mark = self._DEPARTURES[name]
+            reference = self._reference_for(name)
             line = config.describe_live_settings(
-                dataclasses.replace(self._REFERENCE, **{name: value}), self._REFERENCE)
+                dataclasses.replace(reference, **{name: value}), reference)
             assert line.count("(config:") == 1, line
             assert mark in line, (name, line)
 
@@ -3584,27 +3623,52 @@ class TestDescribeLiveSettings:
             assert f"sell at {percent}% of potential profit |" in line, (percent, line)
         line = config.describe_live_settings(_settings(sell_at=0.85, sell_min_days=7))
         assert line.endswith("sell at 85% of potential profit | min days to maturity 7 | "
-                             "skip if closing within off")
+                             "skip if closing within off | per-category k off")
 
     def test_skip_if_closing_within_renders_off_or_its_days(self):
-        # Last on the line: None is "off", each of the menu's days names its days
+        # Last on the line but per-category k: None is "off", each of the menu's
+        # days names its days
         for days, text in ((None, "off"), (3, "3 days"), (7, "7 days"), (14, "14 days")):
             line = config.describe_live_settings(_settings(buy_min_days_to_close=days))
-            assert line.endswith(f"| min days to maturity any | skip if closing within {text}")
+            assert line.endswith(f"| min days to maturity any | skip if closing within {text} "
+                                 "| per-category k off")
         # The mark names the reference's value, and only this field departs
         ref = _settings(buy_min_days_to_close=7)
         line = config.describe_live_settings(_settings(), ref)
-        assert line.endswith("skip if closing within off (config: 7 days)")
+        assert line.endswith("skip if closing within off (config: 7 days) | per-category k off")
         assert line.count("(config:") == 1
         saved = dataclasses.replace(ref, origin=_SAVED_ORIGIN)
         line = config.describe_live_settings(_settings(buy_min_days_to_close=14), saved)
-        assert line.endswith("skip if closing within 14 days (default: 7 days)")
+        assert line.endswith("skip if closing within 14 days (default: 7 days) | "
+                             "per-category k off")
 
     def test_k_renders_exactly(self):
         # 0.751 and 0.75 must never print alike: a departure would read as none
         ref = _settings()
         line = config.describe_live_settings(_settings(interval_discount=0.751), ref)
         assert "k 0.751 (config: 0.75)" in line
+
+    def test_k_shows_as_it_is_while_per_category_k_is_on(self):
+        # A run given a table still sizes and trims every pair at the run's
+        # single k (strategy, seller), so the k row carries no note: it reads,
+        # and is marked, exactly as with the mode off
+        table = _varied_table()
+        on = _settings(tier_floors=False, interval_discount=0.6, category_k=table)
+        line = config.describe_live_settings(on, _settings(tier_floors=False))
+        assert "| k 0.6 (config: 0.75) | per-trade cap" in line
+        assert line.endswith(f"| per-category k on (table {table.digest}, 2 categories, "
+                             "k 0.30-1.00) (config: off)")
+        assert line.count("(config:") == 2
+        assert "unused" not in line
+        assert "| k 0.6 | per-trade cap" in config.describe_live_settings(on)
+        # Turning the mode on marks only its own row
+        off = dataclasses.replace(on, category_k=None)
+        line = config.describe_live_settings(on, off)
+        assert line.count("(config:") == 1
+        assert "| k 0.6 | per-trade cap" in line
+        assert config.describe_live_settings(on).replace(
+            f"on (table {table.digest}, 2 categories, k 0.30-1.00)", "off") == (
+                config.describe_live_settings(off))
 
     def test_a_band_bound_renders_exactly_when_the_short_form_would_not(self):
         # %g keeps six significant digits: 0.3 and 0.3000001 print alike there
@@ -3621,7 +3685,7 @@ class TestDescribeLiveSettings:
                         "exclude categories none | exclude tags none | rebalance no | "
                         "min price movement any | rebalance until maturity | "
                         "sell at off | min days to maturity any | "
-                        "skip if closing within off")
+                        "skip if closing within off | per-category k off")
 
     def test_a_filter_renders_its_names_and_none_for_none(self):
         # Each field renders the run's value, then config's in the mark; None is
@@ -3664,12 +3728,13 @@ class TestDescribeLiveSettings:
             "k 0.8 (default: 0.75) | per-trade cap 100% (no cap) (default: 20%) | "
             "exclude categories none | exclude tags none | "
             "rebalance no | min price movement any | rebalance until maturity | "
-            "sell at off | min days to maturity any | skip if closing within off")
+            "sell at off | min days to maturity any | skip if closing within off | "
+            "per-category k off")
         assert "(config:" not in line
         # Every field's mark follows the reference's origin, one mark per departure
-        saved = dataclasses.replace(self._REFERENCE, origin=_SAVED_ORIGIN)
         for name in config.LIVE_TOGGLE_FIELDS:
             value, mark = self._DEPARTURES[name]
+            saved = dataclasses.replace(self._reference_for(name), origin=_SAVED_ORIGIN)
             line = config.describe_live_settings(
                 dataclasses.replace(saved, **{name: value}), saved)
             assert line.count("(default:") == 1 and "(config:" not in line, line
@@ -3786,6 +3851,14 @@ class TestLiveRuleWarnings:
         (text,) = config.live_rule_warnings(_settings(interval_discount=1.0))
         assert text.startswith("k = 1.0: ") and "no time-series trade can size" in text
 
+    def test_a_table_whose_every_k_is_one_is_named_instead_of_k(self):
+        # With per-category k on, every pair's k comes from the table: when
+        # every k there is 1, the sentence names the table, not the run's k
+        on = _settings(tier_floors=False, interval_discount=1.0, category_k=make_k_table(1.0))
+        assert config.live_rule_warnings(on) == [
+            "every k in the per-category k table is 1.00: time-series Kelly cannot be "
+            "positive, so no time-series trade can size"]
+
     @pytest.mark.parametrize("cap", [0.05, 0.10, 0.20, 0.35, 0.60, 1.0])
     @pytest.mark.parametrize("k", [0.4, 0.75, 0.8, 1.0])
     def test_rebalancing_adds_no_sentence(self, cap, k):
@@ -3892,6 +3965,163 @@ class TestRebalanceChangeWarnings:
         off = dataclasses.replace(self._NOW, rebalance=False)
         assert config.rebalance_change_warnings(off, dataclasses.replace(self._NOW, size_cap=0.1))
 
+    # Per-category k: with a table on either side, each side's k is compared
+    # cell by cell too (a category in one band of mid spread). _varied_table's
+    # cells, band by band (Politics, Sports, a category it does not name):
+    #   0-0.2: 0.5, 0.4, 0.5    0.2-0.4: 0.3, 0.55, 0.6    0.4-0.6: 0.9, 0.7, 0.7
+    #   0.6-0.8: 1.0, 0.8, 1.0  0.8-1: 0.65, 0.65, 0.65
+    # _yes_settings rebalances, at k 0.8 and a 10% per-trade cap
+
+    _NO_CATEGORY = ("pairs whose series Kalshi's category listing lacks, never trimmed with "
+                    "per-category k on, can be trimmed at k 0.8")
+
+    def test_yes_to_no_names_each_cell_below_the_single_k_and_the_pairs_with_no_category(self):
+        on = _yes_settings(_varied_table())
+        off = dataclasses.replace(on, category_k=None)
+        # 11 cells rise to 0.8; the three largest rises are named (a tie in a
+        # band names the category the table names first) and the rest counted.
+        # Each table change holds commas, so ", and" starts the next one
+        assert config.rebalance_change_warnings(on, off) == self._sentence(
+            "k rises in 11 cells of a category and a band of mid spread ('Politics' in band "
+            "0.2-0.4 from 0.30 to 0.80, 'Sports' in band 0-0.2 from 0.40 to 0.80, 'Politics' "
+            "in band 0-0.2 from 0.50 to 0.80 and 8 more), which lowers a time-series pair's "
+            f"chance of paying in those cells, and {self._NO_CATEGORY}")
+
+    @pytest.mark.parametrize("k", [0.8, 0.9, 1.0])
+    def test_yes_to_no_names_the_pairs_with_no_category_whatever_the_cells_hold(self, k):
+        # Every cell at or above the single k: no cell rises, but a pair whose
+        # series has no category, never trimmed with the table, now can be
+        on = _yes_settings(make_k_table(k))
+        off = dataclasses.replace(on, category_k=None)
+        assert config.rebalance_change_warnings(on, off) == self._sentence(self._NO_CATEGORY)
+
+    def test_no_to_yes_names_only_the_cells_above_the_single_k(self):
+        on = _yes_settings(_varied_table())
+        off = dataclasses.replace(on, category_k=None)
+        # A pair with no category is never trimmed with the table, so that
+        # row says nothing; three cells rise above 0.8
+        assert config.rebalance_change_warnings(off, on) == self._sentence(
+            "k rises in 3 cells of a category and a band of mid spread ('Politics' in band "
+            "0.6-0.8 from 0.80 to 1.00, any other category in band 0.6-0.8 from 0.80 to 1.00 "
+            "and 'Politics' in band 0.4-0.6 from 0.80 to 0.90), which lowers a time-series "
+            "pair's chance of paying in those cells")
+        # A table at or below the single k everywhere sells nothing more
+        low = _yes_settings(make_k_table(0.8))
+        assert config.rebalance_change_warnings(dataclasses.replace(low, category_k=None),
+                                                low) == []
+
+    def test_a_new_table_that_keeps_the_largest_k_but_raises_one_cell_warns(self):
+        before = _varied_table()
+        sports = (_own(50, 0.6), *_VARIED_SPORTS[1:])
+        after = _varied_table(cells=(("Politics", _VARIED_POLITICS), ("Sports", sports)))
+        assert (after.smallest_k, after.largest_k) == (before.smallest_k, before.largest_k)
+        assert config.rebalance_change_warnings(
+            _yes_settings(before), _yes_settings(after)) == self._sentence(
+                "k rises in 1 cell of a category and a band of mid spread ('Sports' in band "
+                "0-0.2 from 0.40 to 0.60), which lowers a time-series pair's chance of paying "
+                "in that cell")
+        # ... and back down sells nothing more
+        assert config.rebalance_change_warnings(
+            _yes_settings(after), _yes_settings(before)) == []
+
+    def test_a_category_one_table_lacks_reads_its_band_s_k_there(self):
+        # The new table names Economics: the old one gave it its band's k
+        before = make_k_table(0.7, categories=("Politics",))
+        after = make_k_table(0.7, categories=("Economics", "Politics"))
+        raised = (_own(40, 0.75),) + after.cells[0][1][1:]
+        after = dataclasses.replace(after, cells=(("Economics", raised), after.cells[1]))
+        assert config.rebalance_change_warnings(
+            _yes_settings(before), _yes_settings(after)) == self._sentence(
+                "k rises in 1 cell of a category and a band of mid spread ('Economics' in band "
+                "0-0.2 from 0.70 to 0.75), which lowers a time-series pair's chance of paying "
+                "in that cell")
+
+    def test_an_identical_table_at_the_same_single_k_never_warns(self):
+        on = _yes_settings(_varied_table())
+        assert config.rebalance_change_warnings(on, on) == []
+        # A table measured elsewhere but holding the same k sells nothing more
+        elsewhere = _yes_settings(_varied_table(built_from="another backtest"))
+        assert elsewhere != on
+        assert config.rebalance_change_warnings(on, elsewhere) == []
+        # ... nor does a lower single k under it
+        assert config.rebalance_change_warnings(
+            on, dataclasses.replace(on, interval_discount=0.6)) == []
+
+    _HIGHER_K = "k goes from 0.8 to 0.95, which lowers a time-series pair's chance of paying"
+
+    def test_a_higher_single_k_is_named_under_the_same_table(self):
+        # Every live Kelly trim reads the run's own k (seller._trim_one), with
+        # per-category k on or off, so a higher one is named whatever the cells
+        on = _yes_settings(_varied_table())
+        assert config.rebalance_change_warnings(
+            on, dataclasses.replace(on, interval_discount=0.95)) == self._sentence(self._HIGHER_K)
+        # Beside a lower cap, joined as with the mode off
+        assert config.rebalance_change_warnings(
+            on, dataclasses.replace(on, interval_discount=0.95, size_cap=0.05)) == (
+                self._sentence(f"the per-trade cap goes from 10% to 5% and {self._HIGHER_K}"))
+
+    def test_a_higher_single_k_is_named_on_turning_per_category_k_on(self):
+        # Every cell at or below the old single k: only the single k rises
+        low = _yes_settings(make_k_table(0.5))
+        assert config.rebalance_change_warnings(
+            dataclasses.replace(low, category_k=None),
+            dataclasses.replace(low, interval_discount=0.95)) == self._sentence(self._HIGHER_K)
+
+    def test_a_higher_single_k_on_turning_per_category_k_off_comes_first(self):
+        # The single k, then the cells below the new one, then the pairs with
+        # no category: each table change after ", and"
+        on = _yes_settings(make_k_table(0.9))
+        off = dataclasses.replace(on, category_k=None, interval_discount=0.95)
+        assert config.rebalance_change_warnings(on, off) == self._sentence(
+            f"{self._HIGHER_K}, and k rises in 10 cells of a category and a band of mid spread "
+            "('Politics' in band 0-0.2 from 0.90 to 0.95, any other category in band 0-0.2 "
+            "from 0.90 to 0.95, 'Politics' in band 0.2-0.4 from 0.90 to 0.95 and 7 more), "
+            "which lowers a time-series pair's chance of paying in those cells, and pairs "
+            "whose series Kalshi's category listing lacks, never trimmed with per-category k "
+            "on, can be trimmed at k 0.95")
+
+    def test_a_k_too_close_to_print_apart_is_written_exactly(self):
+        # 0.8 and 0.801 both print as 0.80, so both are written exactly
+        on = _yes_settings(make_k_table(0.801))
+        [text] = config.rebalance_change_warnings(dataclasses.replace(on, category_k=None), on)
+        assert ("k rises in 10 cells of a category and a band of mid spread ('Politics' in "
+                "band 0-0.2 from 0.8 to 0.801, any other category in band 0-0.2 from 0.8 to "
+                "0.801, 'Politics' in band 0.2-0.4 from 0.8 to 0.801 and 7 more)") in text
+
+    def test_a_name_holding_and_or_a_comma_reads_as_one_name(self):
+        on = _yes_settings(make_k_table(0.9, categories=("Climate and Weather", "A, B")))
+        [text] = config.rebalance_change_warnings(dataclasses.replace(on, category_k=None), on)
+        assert ("('A, B' in band 0-0.2 from 0.80 to 0.90, 'Climate and Weather' in band 0-0.2 "
+                "from 0.80 to 0.90, any other category in band 0-0.2 from 0.80 to 0.90 and "
+                "12 more)") in text
+
+    def test_a_lower_cap_and_the_pairs_with_no_category_are_named_together(self):
+        on = _yes_settings(make_k_table(0.9))
+        off = dataclasses.replace(on, category_k=None, size_cap=0.05)
+        assert config.rebalance_change_warnings(on, off) == self._sentence(
+            f"the per-trade cap goes from 10% to 5%, and {self._NO_CATEGORY}")
+
+    def test_the_cells_are_compared_only_with_rebalance_yes(self):
+        on = _yes_settings(_varied_table())
+        assert config.rebalance_change_warnings(
+            on, dataclasses.replace(on, category_k=None, rebalance=False)) == []
+        assert config.rebalance_change_warnings(
+            dataclasses.replace(on, category_k=None),
+            dataclasses.replace(on, rebalance=False)) == []
+
+    @pytest.mark.parametrize("change", [{"min_price_move": 0.1},
+                                        {"rebalance_min_days_to_maturity": 7}])
+    def test_the_price_move_and_rebalance_until_stay_unnamed_with_a_table(self, change):
+        # Both only hold a trim back: with a table on either side, the sentence
+        # still names only the cells and the pairs with no category
+        on = _yes_settings(make_k_table(0.9))
+        off = dataclasses.replace(on, category_k=None, **change)
+        assert config.rebalance_change_warnings(on, off) == self._sentence(self._NO_CATEGORY)
+        if "rebalance_min_days_to_maturity" in change:
+            # Rebalance until may change under the table too
+            assert config.rebalance_change_warnings(
+                on, dataclasses.replace(on, **change)) == []
+
 
 class TestShippedLiveToggles:
     """The live toggles config.py ships, read unpatched end to end: any
@@ -3919,6 +4149,9 @@ class TestShippedLiveToggles:
         # no limit on how close to maturity a position is rebalanced
         assert (config.LIVE_DEFAULTS_SEED.rebalance, config.LIVE_DEFAULTS_SEED.min_price_move,
                 config.LIVE_DEFAULTS_SEED.rebalance_min_days_to_maturity) == (True, None, None)
+        # Per-category k ships off, and the seed proposes it off
+        assert config.CATEGORY_K is None and live_settings().category_k is None
+        assert config.LIVE_DEFAULTS_SEED.category_k is None
 
     def test_the_finder_admits_any_positive_spread_up_to_the_ceiling(self, caplog):
         # 0.10 at 10 days and 0.20 at 20 days sit under their tiers and are
@@ -4047,7 +4280,7 @@ class TestPreToggleDefaults:
         "TIME_SERIES_INTERVAL_PROB_DISCOUNT", "BUDGET_FRACTION",
         "TRADE_EXCLUDE_CATEGORIES", "TRADE_EXCLUDE_TAGS", "REBALANCE", "MIN_PRICE_MOVE",
         "REBALANCE_MIN_DAYS_TO_MATURITY", "SELL_AT", "SELL_MIN_DAYS",
-        "BUY_MIN_DAYS_TO_CLOSE"})
+        "BUY_MIN_DAYS_TO_CLOSE", "CATEGORY_K"})
 
     @classmethod
     def _by_value_binders(cls, directory: pathlib.Path) -> list[tuple[str, str, str]]:
@@ -4068,15 +4301,16 @@ class TestPreToggleDefaults:
                 ("backtester", "TIME_SERIES_INTERVAL_PROB_DISCOUNT"),
                 ("backtest", "TIME_SERIES_INTERVAL_PROB_DISCOUNT")} <= {
             (module, toggle) for module, _, toggle in binders}
-        # config.py ships this one at its pre-toggle value, so it is moved off
-        # it first: the helper's own pin, not the shipped value, must read back
+        # config.py ships these at their pre-toggle values, so they are moved off
+        # them first: the helper's own pins, not the shipped values, must read back
         monkeypatch.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", 14)
+        monkeypatch.setattr(config, "CATEGORY_K", make_k_table())
         apply_pre_toggle_defaults(monkeypatch)
         assert live_settings() == LiveSettings(
             tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, size_cap=0.20,
             exclude_categories=None, exclude_tags=None, rebalance=False,
             min_price_move=None, rebalance_min_days_to_maturity=None, sell_at=None,
-            sell_min_days=None, buy_min_days_to_close=None)
+            sell_min_days=None, buy_min_days_to_close=None, category_k=None)
         for module, bound, toggle in binders:
             assert getattr(importlib.import_module(f"kalshi_betting.{module}"), bound) == (
                 getattr(config, toggle)), (module, toggle)
@@ -4364,21 +4598,22 @@ class TestLiveSettingsOrigin:
         assert dataclasses.replace(s, size_cap=0.35).origin == _SAVED_ORIGIN
         assert dataclasses.replace(s, exclude_categories=("Sports",)).origin == _SAVED_ORIGIN
 
-    def test_the_toggle_fields_are_the_twelve(self):
+    def test_the_toggle_fields_are_the_thirteen(self):
         assert config.LIVE_TOGGLE_FIELDS == (
             "tier_floors", "spread_band", "interval_discount", "size_cap",
             "exclude_categories", "exclude_tags", "rebalance", "min_price_move",
             "rebalance_min_days_to_maturity", "sell_at", "sell_min_days",
-            "buy_min_days_to_close")
-        assert len(config.LIVE_TOGGLE_FIELDS) == 12
-        # The six a saved file may leave out, in field order, at the end
+            "buy_min_days_to_close", "category_k")
+        assert len(config.LIVE_TOGGLE_FIELDS) == 13
+        # The seven a saved file may leave out, in field order, at the end
         assert config._OPTIONAL_TOGGLES == ("rebalance", "min_price_move",
                                             "rebalance_min_days_to_maturity", "sell_at",
-                                            "sell_min_days", "buy_min_days_to_close")
+                                            "sell_min_days", "buy_min_days_to_close",
+                                            "category_k")
         assert config._TOGGLE_DEFAULTS == {
             "rebalance": False, "min_price_move": None,
             "rebalance_min_days_to_maturity": None, "sell_at": None, "sell_min_days": None,
-            "buy_min_days_to_close": None}
+            "buy_min_days_to_close": None, "category_k": None}
         # One of them a file that leaves it out reads as something other than
         # its default: "Skip if closing within" reads as 7 days there
         assert config._UNSAVED_TOGGLE_VALUES == {"buy_min_days_to_close": 7}
@@ -4617,7 +4852,7 @@ class TestSavedLiveDefaults:
         assert '"exclude_categories": ["Sports"],' in text and '"exclude_tags": ["Basketball"],\n' in text
         # "Skip if closing within" off is written as null, last
         assert text.endswith('"buy_min_days_to_close": null\n  }\n}\n')
-        # No same-title cap is written: the file holds the twelve toggles' names only
+        # No same-title cap is written: the file holds the thirteen toggles' names only
         assert "same_title_size_cap" not in text
 
     def test_the_written_text_is_pinned(self, monkeypatch):
@@ -4793,7 +5028,7 @@ class TestSavedLiveDefaults:
                             sell_min_days=3),
     ])
     def test_the_writer_never_writes_a_retired_key(self, settings):
-        # Only the twelve toggles' names reach the file, so a save always
+        # Only the thirteen toggles' names reach the file, so a save always
         # writes a file every live run reads
         config.save_live_defaults(settings, source="")
         record = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))
@@ -5341,7 +5576,8 @@ class TestSavedLiveDefaults:
         for data, words in [
             (_text(_valid_record()) + b" " * config.LIVE_DEFAULTS_MAX_BYTES, "over 65536 bytes"),
             (b"[" * 60_000, "recursion"),
-            (_text(_with_toggles(interval_discount=float("nan"))), "NaN"),
+            (_text(_with_toggles(interval_discount=float("nan"))),
+             "NaN is not a number the saved live defaults may hold"),
             (_text(_valid_record()).replace(b'"size_cap": 0.1,',
                                             b'"size_cap": 0.1, "size_cap": 1.0,'), "twice"),
             (_text(_with_toggles(exclude_categories=["Sports\u200b"])), "printable"),
@@ -5354,8 +5590,8 @@ class TestSavedLiveDefaults:
             (_text(_with_toggles(rebalance=1)), "rebalance must be True or False"),
             (_text(_with_toggles(exclude_tags=_DROP)),
              "(rebalance, min_price_move, rebalance_min_days_to_maturity, sell_at, "
-             "sell_min_days, buy_min_days_to_close may be left out, and then each reads "
-             "as off, except buy_min_days_to_close, which reads as 7)"),
+             "sell_min_days, buy_min_days_to_close, category_k may be left out, and then "
+             "each reads as off, except buy_min_days_to_close, which reads as 7)"),
             (_text(_with_toggles(buy_min_days_to_close=True)),
              '"buy_min_days_to_close" must be a number or null'),
             (_text(_with_toggles(buy_min_days_to_close=False)),
@@ -5538,6 +5774,778 @@ _OLD_VERSION_BYTES = (
     b'    "trim_min_rise": 0.1\n'
     b'  }\n'
     b'}\n')
+
+
+def _own(count: int, measured: float) -> config.KCell:
+    """
+    Build a cell of the per-category k table that uses its own k-hat.
+
+    Args:
+        count (int): How many candidates it measured.
+        measured (float): Their k-hat; the cell's k is it held at 1 at most.
+
+    Returns:
+        config.KCell: The cell.
+    """
+    return config.KCell(count=count, measured=measured, k=min(1.0, measured), source="own")
+
+
+# The bands of _varied_table: the top band holds no candidate, so it reads the
+# overall k (0.65), and the fourth's k-hat of 1.3 is held at 1
+_VARIED_OVERALL = _own(300, 0.65)
+_VARIED_BANDS = (_own(90, 0.5), _own(80, 0.6), _own(70, 0.7), _own(60, 1.3),
+                 config.KCell(count=0, measured=None, k=0.65, source="overall"))
+# Politics: too few candidates in the lowest band (its band's k, 0.5), its own
+# k-hat in the next three (0.3, 0.9, and 1.5 held at 1), none in the top band
+_VARIED_POLITICS = (config.KCell(count=5, measured=0.2, k=0.5, source="band"),
+                    _own(40, 0.3), _own(30, 0.9), _own(20, 1.5),
+                    config.KCell(count=0, measured=None, k=0.65, source="band"))
+# Sports: its own k-hat but in the middle band (11 candidates, under the 12 a
+# cell needs) and the top band (none); 12 candidates in the fourth are enough
+_VARIED_SPORTS = (_own(50, 0.4), _own(25, 0.55),
+                  config.KCell(count=11, measured=0.95, k=0.7, source="band"), _own(12, 0.8),
+                  config.KCell(count=0, measured=None, k=0.65, source="band"))
+
+
+def _varied_table(**changes) -> config.KTable:
+    """
+    Build a per-category k table whose cells differ: own, band and overall cells.
+
+    Args:
+        **changes: KTable fields to replace (cells, bands, overall, min_count,
+            built_from).
+
+    Returns:
+        config.KTable: The table: Politics and Sports, min_count 12.
+    """
+    fields = {"cells": (("Politics", _VARIED_POLITICS), ("Sports", _VARIED_SPORTS)),
+              "bands": _VARIED_BANDS, "overall": _VARIED_OVERALL, "min_count": 12.0,
+              "built_from": "backtest 2025-12-01 to 2026-12-07"}
+    return config.KTable(**{**fields, **changes})
+
+
+def _yes_settings(table: config.KTable | None = None, **changes) -> LiveSettings:
+    """
+    Build live settings with per-category k on: the seed's free toggles, the held ones fixed.
+
+    Args:
+        table (config.KTable | None): The table; None (default) is make_k_table().
+        **changes: Toggles to replace, after the held ones are fixed.
+
+    Returns:
+        LiveSettings: The settings.
+    """
+    return dataclasses.replace(
+        config.LIVE_DEFAULTS_SEED, category_k=make_k_table() if table is None else table,
+        **{**config.CATEGORY_K_FIXED_TOGGLES, **changes})
+
+
+class TestKTable:
+    """The per-category k table (DR-80): its band rule (category_k_band), its
+    cells and their checks (KCell, KTable), its lookup, its JSON
+    (k_table_to_json, k_table_text, k_table_from_json) and its digest."""
+
+    @pytest.mark.parametrize("mid_spread, band", [
+        # A spread of cent prices a float step under an edge counts above it
+        (0.19999999999999998, 1), (0.2, 1), (0.9999, 4), (1.0, 4),
+        (0.05, 0), (0.4, 2), (0.6, 3), (0.8, 4), (0.39, 1),
+        # No usable spread: none, not finite, or PRICE_EPSILON or less
+        (None, None), (float("nan"), None), (float("inf"), None), (0.0, None),
+        (PRICE_EPSILON, None), (-0.1, None),
+    ])
+    def test_the_band_of_a_mid_spread(self, mid_spread, band):
+        assert config.category_k_band(mid_spread) == band
+
+    def test_the_json_round_trips(self):
+        table = _varied_table()
+        obj = config.k_table_to_json(table)
+        assert list(obj) == ["format", "built_from", "min_count", "overall", "bands", "cells"]
+        assert obj["format"] == config.K_TABLE_FORMAT == "k-table-v1"
+        assert list(obj["cells"]) == ["Politics", "Sports"]
+        assert obj["bands"][4] == {"count": 0, "measured": None, "k": 0.65, "source": "overall"}
+        back = config.k_table_from_json(json.loads(json.dumps(obj)))
+        assert back == table and hash(back) == hash(table)
+        # The compact text reads back through the one loader of text
+        text = config.k_table_text(table)
+        assert " " not in text.replace("backtest 2025-12-01 to 2026-12-07", "")
+        assert config.load_k_table_json(text) == table
+        # A digest is 16 hex digits, the same for the table read back
+        assert re.fullmatch(r"[0-9a-f]{16}", table.digest)
+        assert back.digest == table.digest
+
+    def test_the_digest_is_stable(self):
+        # Pinned: a change to the JSON's shape or to the hash must be a choice
+        assert _varied_table().digest == "ec6babce1833be4d"
+        assert make_k_table().digest == "2008f350ab437cc5"
+        # Rows given in either order are one table, stored in name order
+        swapped = _varied_table(cells=(("Sports", _VARIED_SPORTS),
+                                       ("Politics", _VARIED_POLITICS)))
+        assert swapped == _varied_table() and swapped.digest == _varied_table().digest
+        assert [name for name, _ in swapped.cells] == ["Politics", "Sports"]
+        # Lists are taken and stored as tuples, so the table stays hashable
+        listed = _varied_table(cells=[["Politics", list(_VARIED_POLITICS)],
+                                      ["Sports", list(_VARIED_SPORTS)]],
+                               bands=list(_VARIED_BANDS))
+        assert listed == _varied_table() and hash(listed) == hash(_varied_table())
+        # Any change to a k, the minimum count or the line it was built from is
+        # another digest (11.5 keeps every cell's source: Sports' 11 and 12)
+        assert len({_varied_table().digest, make_k_table(0.7).digest, make_k_table().digest,
+                    _varied_table(built_from="another backtest").digest,
+                    _varied_table(min_count=11.5).digest}) == 5
+
+    def test_it_is_frozen_and_its_repr_is_one_short_line(self):
+        table = _varied_table()
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            table.min_count = 3.0
+        assert repr(table) == (f"KTable({table.digest}, 2 categories, built from "
+                               "'backtest 2025-12-01 to 2026-12-07')")
+
+    def test_lookup_gives_the_category_s_cell_or_its_band_s(self):
+        table = _varied_table()
+        # Politics' own k-hat in band 1, its band's k in band 0
+        assert table.lookup("Politics", 0.25) == _VARIED_POLITICS[1]
+        assert table.lookup("Politics", 0.1).k == 0.5
+        # A category the table lacks reads its band's cell; the match is exact
+        assert table.lookup("Economics", 0.25) == _VARIED_BANDS[1]
+        assert table.lookup("politics", 0.25) == _VARIED_BANDS[1]
+        # The top band held no candidate: every category reads the overall k there
+        assert table.lookup("Sports", 0.95).k == table.lookup("Economics", 0.95).k == 0.65
+        # No category, or no usable mid spread: no cell
+        for category, spread in ((None, 0.25), ("Politics", 0.0), ("Politics", None),
+                                 ("Politics", float("nan")), (7, 0.25)):
+            assert table.lookup(category, spread) is None
+
+    def test_the_smallest_and_largest_k(self):
+        assert (_varied_table().smallest_k, _varied_table().largest_k) == (0.3, 1.0)
+        assert (make_k_table(0.4).smallest_k, make_k_table(0.4).largest_k) == (0.4, 0.4)
+        # A category the table lacks reads its band's k, which can be the lowest
+        # though no category's cell holds it (Politics' lowest band is its own 0.35)
+        low_band = _varied_table(bands=(_own(90, 0.1), *_VARIED_BANDS[1:]),
+                                 cells=(("Politics", (_own(40, 0.35), *_VARIED_POLITICS[1:])),))
+        assert low_band.smallest_k == 0.1
+
+    def test_a_cell_is_normalised(self):
+        # numpy's numbers, which a backtest's counts and k-hats may be, are
+        # stored as Python's, so equal cells compare and hash alike
+        cell = config.KCell(count=np.int64(40), measured=np.float64(1.0), k=1, source="own")
+        assert (cell.count, cell.measured, cell.k) == (40, 1.0, 1.0)
+        assert type(cell.count) is int and type(cell.measured) is float and type(cell.k) is float
+        assert cell == config.KCell(count=40, measured=1.0, k=1.0, source="own")
+        assert hash(cell) == hash(config.KCell(count=40, measured=1.0, k=1.0, source="own"))
+        # -0.0 is stored as 0.0, so it always prints the same way
+        zero = config.KCell(count=3, measured=-0.0, k=-0.0, source="own")
+        assert str(zero.k) == str(zero.measured) == "0.0"
+        # numpy's true is not a whole number or a number here either
+        with pytest.raises(ValueError, match="count must be a whole number"):
+            config.KCell(count=np.bool_(True), measured=0.5, k=0.5, source="own")
+        with pytest.raises(ValueError, match="k must be a number"):
+            config.KCell(count=3, measured=0.5, k=np.bool_(True), source="band")
+
+    @pytest.mark.parametrize("fields, words", [
+        ({"count": -1}, "count must be a whole number"),
+        ({"count": True}, "count must be a whole number"),
+        ({"count": 4.0}, "count must be a whole number"),
+        ({"k": 1.5}, "k must be a finite number from 0 to 1"),
+        ({"k": -0.1}, "k must be a finite number from 0 to 1"),
+        ({"k": float("nan")}, "k must be a finite number from 0 to 1"),
+        ({"k": True}, "k must be a number"),
+        ({"k": "0.5"}, "k must be a number"),
+        ({"measured": None}, "measured must be None exactly when"),
+        ({"count": 0}, "measured must be None exactly when"),
+        ({"measured": -0.5}, "measured must be a finite number 0 or more"),
+        ({"measured": float("inf")}, "measured must be a finite number 0 or more"),
+        ({"measured": 10 ** 400, "k": 1.0}, "measured must be a finite number"),
+        ({"source": "mine"}, "source must be one of own, band, overall"),
+        ({"source": None}, "source must be one of own, band, overall"),
+        # An own cell's k is its k-hat held at 1 at most, nothing else
+        ({"source": "own", "k": 0.4}, "an own cell's k must be its measured k-hat"),
+        ({"source": "own", "measured": 1.5, "k": 0.9}, "an own cell's k must be"),
+    ])
+    def test_a_bad_cell_is_refused(self, fields, words):
+        cell = {"count": 10, "measured": 0.5, "k": 0.5, "source": "band", **fields}
+        with pytest.raises(ValueError, match=re.escape(words)):
+            config.KCell(**cell)
+
+    @pytest.mark.parametrize("changes, words", [
+        # A missing band, in a category's row or in the bands
+        ({"cells": (("Politics", _VARIED_POLITICS[:4]),)}, "'Politics' must hold 5 cells"),
+        ({"bands": _VARIED_BANDS[:4]}, "bands must hold 5 cells"),
+        ({"bands": (*_VARIED_BANDS[:4], "0.65")}, "bands must hold 5 cells"),
+        # A name given twice, a blank one, one that does not print, one that is no string
+        ({"cells": (("Politics", _VARIED_POLITICS), ("Politics", _VARIED_POLITICS))},
+         "the category 'Politics' is given twice"),
+        ({"cells": (("  ", _VARIED_POLITICS),)}, "a category's name must be printable text"),
+        ({"cells": (("Poli​tics", _VARIED_POLITICS),)},
+         "a category's name must be printable text"),
+        ({"cells": ((5, _VARIED_POLITICS),)}, "a category's name must be printable text"),
+        # Spaces around a name, or two in a row, as an excluded category's name
+        # (a lookup matches names exactly, so "Politics " would be a second
+        # category beside "Politics")
+        ({"cells": (("Politics ", _VARIED_POLITICS),)},
+         "a category's name must be one printable name with no spaces around it, "
+         "got 'Politics '"),
+        ({"cells": ((" Politics", _VARIED_POLITICS),)},
+         "a category's name must be one printable name with no spaces around it"),
+        ({"cells": (("World  Politics", _VARIED_POLITICS),)},
+         "a category's name must not hold two spaces in a row, got 'World  Politics'"),
+        ({"cells": {"Politics": _VARIED_POLITICS}}, "cells must be a tuple of (name, cells) rows"),
+        ({"cells": (("Politics", _VARIED_POLITICS, 1),)}, "each row of cells must be (name, cells)"),
+        # A band cell whose k is not its band's
+        ({"cells": (("Politics", (config.KCell(5, 0.2, 0.45, "band"), *_VARIED_POLITICS[1:])),)},
+         "a band cell's k must be its band's k 0.5, got 0.45"),
+        # Own exactly when a cell has enough candidates
+        ({"cells": (("Politics", (_own(5, 0.2), *_VARIED_POLITICS[1:])),)},
+         "must be band, got 'own'"),
+        ({"cells": (("Politics", (_VARIED_POLITICS[0], config.KCell(40, 0.3, 0.6, "band"),
+                                  *_VARIED_POLITICS[2:])),)},
+         "must be own, got 'band'"),
+        ({"cells": (("Politics", (*_VARIED_POLITICS[:4],
+                                  config.KCell(0, None, 0.65, "overall"))),)},
+         "must be band, got 'overall'"),
+        # A band's cell: own with candidates, overall (at the overall k) without
+        ({"bands": (*_VARIED_BANDS[:4], config.KCell(0, None, 0.6, "overall"))},
+         "an overall cell's k must be the overall k 0.65, got 0.6"),
+        ({"bands": (config.KCell(90, 0.5, 0.5, "band"), *_VARIED_BANDS[1:])},
+         "a band's cell must be own with candidates and overall without"),
+        ({"bands": (config.KCell(90, 0.5, 0.65, "overall"), *_VARIED_BANDS[1:])},
+         "a band's cell must be own with candidates and overall without"),
+        ({"overall": config.KCell(0, None, 0.65, "overall")},
+         "overall must be an own cell measured on at least one candidate"),
+        ({"overall": 0.65}, "overall must be an own cell"),
+        ({"min_count": -1.0}, "min_count must be a finite number 0 or more"),
+        ({"min_count": float("nan")}, "min_count must be a finite number 0 or more"),
+        ({"min_count": True}, "min_count must be a number"),
+        ({"built_from": ""}, "built_from must be one printable line"),
+        ({"built_from": "two\nlines"}, "built_from must be one printable line"),
+        ({"built_from": None}, "built_from must be one printable line"),
+        ({"built_from": "x" * config.K_TABLE_MAX_BYTES},
+         f"over the {config.K_TABLE_MAX_BYTES}-byte limit"),
+    ])
+    def test_a_bad_table_is_refused(self, changes, words):
+        with pytest.raises(ValueError, match=re.escape(words)):
+            _varied_table(**changes)
+
+    def test_a_table_of_no_category_reads_its_bands(self):
+        # A backtest whose candidates' series were all missing from the listing
+        table = _varied_table(cells=(), min_count=0.0)
+        assert table.lookup("Politics", 0.5) == _VARIED_BANDS[2]
+        assert config.load_k_table_json(config.k_table_text(table)) == table
+
+
+def _table_text(change=None) -> str:
+    """
+    Write _varied_table's JSON as text, with one change made to the parsed object first.
+
+    Args:
+        change (Callable[[dict], None] | None): Changes the object in place;
+            None (default) for the table's own compact text (k_table_text).
+
+    Returns:
+        str: The JSON text.
+    """
+    if change is None:
+        return config.k_table_text(_varied_table())
+    obj = config.k_table_to_json(_varied_table())
+    change(obj)
+    return json.dumps(obj)
+
+
+class TestLoadKTableJson:
+    """load_k_table_json, the one strict loader of a table's text, and
+    k_table_from_json, the reader of a parsed table: every damaged table is a
+    ValueError naming its first problem, never a crash."""
+
+    # Each damaged text (made when its test runs) and the words of its refusal
+    _DAMAGED = [
+        ("a key given twice", lambda: _table_text().replace(
+            '"format":', '"format":"k-table-v1","format":', 1),
+         "the key 'format' is given twice"),
+        # Politics' second band's k (0.3), as a bare word JSON has no number for
+        # ... refused in words that name a table, not the saved live defaults
+        ("NaN", lambda: _table_text().replace('"k":0.3', '"k":NaN', 1),
+         "NaN is not a number a k table may hold"),
+        ("Infinity", lambda: _table_text().replace('"k":0.3', '"k":Infinity', 1),
+         "Infinity is not a number a k table may hold"),
+        ("-Infinity", lambda: _table_text().replace('"k":0.3', '"k":-Infinity', 1),
+         "-Infinity is not a number a k table may hold"),
+        # A number too large for a float reads as infinite, and KCell refuses it
+        ("a k too large for a float", lambda: _table_text().replace('"k":0.3', '"k":1e999', 1),
+         "'Politics', band 0.2-0.4: k must be a finite number from 0 to 1, got inf"),
+        ("10,000-deep nesting", lambda: "[" * 10_000 + "]" * 10_000, "nested too deeply"),
+        ("a list for the table", lambda: "[]", "a k table must be an object, got a list"),
+        ("a list for a cell", lambda: _table_text(lambda o: o.update(overall=[300, 0.65])),
+         "overall must be an object, got a list"),
+        ("no bands", lambda: _table_text(lambda o: o.pop("bands")),
+         'the k table lacks "bands"'),
+        ("a cell with no k", lambda: _table_text(lambda o: o["cells"]["Politics"][1].pop("k")),
+         '\'Politics\', band 0.2-0.4 lacks "k"'),
+        ("over the size limit", lambda: _table_text() + " " * config.K_TABLE_MAX_BYTES,
+         f"over the {config.K_TABLE_MAX_BYTES}-byte limit"),
+        ("another format", lambda: _table_text(lambda o: o.update(format="k-table-v2")),
+         "the k table's \"format\" must be 'k-table-v1', got 'k-table-v2'"),
+        ("an extra key", lambda: _table_text(lambda o: o.update(note="hello")),
+         "the k table holds an unknown key 'note'"),
+        ("an extra key in a cell",
+         lambda: _table_text(lambda o: o["overall"].update(weight=1)),
+         "overall holds an unknown key 'weight'"),
+        ("a count of true", lambda: _table_text(lambda o: o["overall"].update(count=True)),
+         'overall: "count" must be a whole number, got True'),
+        ("a count with a decimal point",
+         lambda: _table_text(lambda o: o["cells"]["Politics"][1].update(count=40.0)),
+         '\'Politics\', band 0.2-0.4: "count" must be a whole number, got 40.0'),
+        ("a k as a string",
+         lambda: _table_text(lambda o: o["cells"]["Politics"][1].update(k="0.3")),
+         '"k" must be a number, got \'0.3\''),
+        ("a k of true", lambda: _table_text(lambda o: o["bands"][1].update(k=True)),
+         'bands, band 0.2-0.4: "k" must be a number, got True'),
+        ("a measured list", lambda: _table_text(lambda o: o["bands"][0].update(measured=[0.5])),
+         'bands, band 0-0.2: "measured" must be a number or null, got [0.5]'),
+        ("a source that is no string",
+         lambda: _table_text(lambda o: o["bands"][0].update(source=1)),
+         '"source" must be a string, got 1'),
+        ("a min_count of false", lambda: _table_text(lambda o: o.update(min_count=False)),
+         "the k table's \"min_count\" must be a number, got False"),
+        ("a built_from that is no string",
+         lambda: _table_text(lambda o: o.update(built_from=None)),
+         "the k table's \"built_from\" must be a string, got None"),
+        # A category named with a space after it, which a lookup would never match
+        ("a name with a space after it", lambda: _table_text(lambda o: o.update(
+            cells={f"{name} ": row for name, row in o["cells"].items()})),
+         "a category's name must be one printable name with no spaces around it, "
+         "got 'Politics '"),
+        ("a short row", lambda: _table_text(lambda o: o["cells"]["Politics"].pop()),
+         "the k table's \"cells\" 'Politics' must be a list of 5 cells, got a list of 4"),
+        ("an object for the bands", lambda: _table_text(lambda o: o.update(bands={})),
+         "the k table's \"bands\" must be a list of 5 cells, got an object"),
+        ("a list for the cells", lambda: _table_text(lambda o: o.update(cells=[])),
+         "the k table's \"cells\" must be an object, got a list"),
+        ("a number for the table", lambda: "1e999", "a k table must be an object, got a number"),
+        ("not JSON", lambda: "not json", "Expecting value"),
+    ]
+
+    @pytest.mark.parametrize("label, make, words", _DAMAGED,
+                             ids=[label for label, _, _ in _DAMAGED])
+    def test_a_damaged_text_is_refused(self, label, make, words):
+        with pytest.raises(ValueError, match=re.escape(words)):
+            config.load_k_table_json(make())
+
+    def test_nesting_past_any_recursion_limit_is_refused(self):
+        # As deep as the size limit allows, with nothing closed
+        with pytest.raises(ValueError, match="nested too deeply"):
+            config.load_k_table_json("[" * (config.K_TABLE_MAX_BYTES - 1))
+
+    def test_only_text_is_read(self):
+        text = config.k_table_text(_varied_table())
+        with pytest.raises(ValueError, match="must be given as JSON text, got bytes"):
+            config.load_k_table_json(text.encode("ascii"))
+        # A lone surrogate (an undecodable byte from a command line) is refused
+        with pytest.raises(ValueError, match="not valid Unicode"):
+            config.load_k_table_json(text[:-1] + "\ud800}")
+
+    def test_text_at_the_size_limit_is_read(self):
+        text = config.k_table_text(_varied_table())
+        padded = text + " " * (config.K_TABLE_MAX_BYTES - len(text))
+        assert len(padded.encode("utf-8")) == config.K_TABLE_MAX_BYTES
+        assert config.load_k_table_json(padded) == _varied_table()
+        with pytest.raises(ValueError, match="over the"):
+            config.load_k_table_json(padded + " ")
+
+    @pytest.mark.parametrize("error", [KeyError("k"), IndexError("band 5"),
+                                       AttributeError("items"), TypeError("not a list")])
+    def test_whatever_slips_past_the_checks_is_a_refusal(self, monkeypatch, error):
+        def slip(obj):
+            """
+            Raise the error a check might have missed.
+
+            Args:
+                obj: The parsed table (ignored).
+
+            Raises:
+                Exception: The parametrized error.
+            """
+            raise error
+
+        monkeypatch.setattr(config, "_k_table_from_json", slip)
+        with pytest.raises(ValueError, match=f"the k table cannot be read \\({type(error).__name__}"):
+            config.k_table_from_json({})
+        with pytest.raises(ValueError, match="the k table cannot be read"):
+            config.load_k_table_json(config.k_table_text(_varied_table()))
+
+
+class TestPerCategoryKToggle:
+    """LiveSettings.category_k, the per-category k toggle: a table or None,
+    with the toggles it holds fixed refused at any other value; live_settings()
+    reads CATEGORY_K; pair_interval_discount and held_pair_kelly_prob read a
+    pair's k; live_toggle_values writes every toggle as JSON can hold it."""
+
+    @pytest.mark.parametrize("changes, named", [
+        ({"tier_floors": True}, "tier_floors"),
+        ({"spread_band": (0.0, 0.5)}, "spread_band"),
+        ({"exclude_categories": ("Sports",)}, "exclude_categories"),
+        ({"exclude_tags": ("Basketball",)}, "exclude_tags"),
+        ({"min_price_move": 0.10}, "min_price_move"),
+        ({"sell_at": 0.85}, "sell_at"),
+        ({"sell_at": 0.85, "sell_min_days": 3}, "sell_min_days"),
+        ({"buy_min_days_to_close": 7}, "buy_min_days_to_close"),
+    ])
+    def test_each_held_toggle_is_refused_by_name(self, changes, named):
+        with pytest.raises(ValueError, match=re.escape(
+                "per-category k needs tier_floors False, spread_band (0.0, 1.0), "
+                "exclude_categories None, exclude_tags None, min_price_move None, "
+                "sell_at None, sell_min_days None, buy_min_days_to_close None; got ")) as err:
+            _yes_settings(**changes)
+        got = str(err.value).split("; got ", 1)[1]
+        assert f"{named} " in got
+        # Every held toggle is named, so this list must name each one tested
+        assert set(config.CATEGORY_K_FIXED_TOGGLES) == {
+            "tier_floors", "spread_band", "exclude_categories", "exclude_tags",
+            "min_price_move", "sell_at", "sell_min_days", "buy_min_days_to_close"}
+
+    def test_two_held_toggles_are_both_named(self):
+        with pytest.raises(ValueError, match=re.escape(
+                "; got spread_band (0.0, 0.5), buy_min_days_to_close 7")):
+            _yes_settings(spread_band=(0.0, 0.5), buy_min_days_to_close=7)
+
+    def test_the_free_toggles_stay_free(self):
+        for changes in ({"rebalance": False}, {"rebalance_min_days_to_maturity": 7},
+                        {"interval_discount": 0.5}, {"size_cap": 0.35},
+                        {"buy_min_days_to_close": 0}, {"spread_band": (0, 1)}):
+            settings = _yes_settings(**changes)
+            assert settings.category_k == make_k_table()
+        # "Skip if closing within" 0 is stored as off, as the table needs
+        assert _yes_settings(buy_min_days_to_close=0).buy_min_days_to_close is None
+
+    @pytest.mark.parametrize("value", [
+        "a table", {"format": "k-table-v1"}, 0.8, True, (make_k_table(),)])
+    def test_only_a_table_or_none_is_taken(self, value):
+        with pytest.raises(ValueError, match="category_k must be a k table or None"):
+            _yes_settings(value)
+
+    def test_settings_with_a_table_compare_and_hash_by_value(self):
+        a, b, other = _yes_settings(), _yes_settings(make_k_table()), _yes_settings(
+            make_k_table(0.7))
+        assert a == b and hash(a) == hash(b)
+        assert a != other and len({a, b, other}) == 2
+        # Turning it off is a change of the toggle, as any other
+        assert dataclasses.replace(a, category_k=None) != a
+        # Shown by its digest, so the settings print on one short line
+        assert f"category_k=KTable({a.category_k.digest}, 1 category, " in repr(a)
+        assert "\n" not in repr(a) and len(repr(a)) < 500
+
+    def test_the_seed_and_config_py_are_off(self):
+        assert config.CATEGORY_K is None
+        assert config.LIVE_DEFAULTS_SEED.category_k is None
+        assert live_settings().category_k is None
+
+    def test_live_settings_refuses_a_table_beside_config_py_s_other_values(self, monkeypatch):
+        # config.py ships a 0-0.5 spread band, which a table holds at 0-1, so
+        # the constant alone is refused, naming that toggle (a table read with
+        # the held values: TestLiveSettings.test_live_settings_reads_config_at_call_time)
+        monkeypatch.setattr(config, "CATEGORY_K", make_k_table())
+        with pytest.raises(ValueError, match=re.escape(
+                "; got spread_band (0.0, 0.5)")):
+            live_settings()
+
+    def test_the_k_rule_reads_the_run_s_k_while_off(self):
+        settings = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
+        for category, spread in (("Politics", 0.25), (None, None), ("Economics", 0.0)):
+            assert config.pair_interval_discount(settings, category, spread) == 0.6
+
+    def test_the_k_rule_reads_the_table_while_on(self):
+        settings = _yes_settings(_varied_table())
+        assert config.pair_interval_discount(settings, "Politics", 0.25) == 0.3
+        assert config.pair_interval_discount(settings, "Politics", 0.1) == 0.5
+        assert config.pair_interval_discount(settings, "Politics", 0.7) == 1.0
+        assert config.pair_interval_discount(settings, "Economics", 0.25) == 0.6
+        assert config.pair_interval_discount(settings, "Sports", 0.95) == 0.65
+        # No category, or no usable mid spread: no k
+        assert config.pair_interval_discount(settings, None, 0.25) is None
+        assert config.pair_interval_discount(settings, "Politics", 0.0) is None
+        assert config.pair_interval_discount(settings, "Politics", None) is None
+
+    # Four asks whose mid spread is 0.25 (band 0.2-0.4) and four whose is 0.45
+    # (band 0.4-0.6): A's midpoint 0.30, B's 0.55 or 0.75
+    _BAND_1 = (0.30, 0.70, 0.55, 0.45)
+    _BAND_2 = (0.30, 0.70, 0.75, 0.25)
+
+    def test_a_held_pair_s_chance_is_read_at_its_own_k(self):
+        assert config.time_series_mid_spread(*self._BAND_1) == pytest.approx(0.25)
+        assert config.time_series_mid_spread(*self._BAND_2) == pytest.approx(0.45)
+        off = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
+        assert config.held_pair_kelly_prob("time_series", *self._BAND_1, settings=off,
+                                           category="Politics") == (
+            config.held_pair_win_prob("time_series", *self._BAND_1, 0.6))
+        on = _yes_settings(_varied_table())
+        # The band the k comes from is the band of these same four asks
+        for asks, category, k in ((self._BAND_1, "Politics", 0.3),
+                                  (self._BAND_2, "Politics", 0.9),
+                                  (self._BAND_1, "Economics", 0.6),
+                                  (self._BAND_2, "Sports", 0.7)):
+            assert config.held_pair_kelly_prob("time_series", *asks, settings=on,
+                                               category=category) == (
+                config.held_pair_win_prob("time_series", *asks, k)), (asks, category)
+        # No category: no k, so no chance; nor for a pair the model cannot read
+        assert config.held_pair_kelly_prob("time_series", *self._BAND_1, settings=on,
+                                           category=None) is None
+        assert config.held_pair_kelly_prob("same_title", *self._BAND_1, settings=on,
+                                           category="Politics") is None
+        assert config.held_pair_kelly_prob("time_series", 0.30, 0.60, 0.55, 0.45,
+                                           settings=on, category="Politics") is None
+
+    @pytest.mark.parametrize("pair_type, asks", [
+        # A pair of another type, at quotes a time-series pair could read
+        ("same_title", _BAND_1),
+        # A quote that is not a finite number, turned away before any mid
+        # spread is worked out
+        ("time_series", (math.nan, 0.70, 0.55, 0.45)),
+        ("time_series", (0.30, 0.70, math.inf, 0.45)),
+        ("time_series", (0.30, -math.inf, 0.55, 0.45)),
+        # Quotes a time-series pair reads, and a crossed book it refuses
+        ("time_series", _BAND_1),
+        ("time_series", (0.30, 0.60, 0.55, 0.45)),
+    ])
+    def test_with_per_category_k_off_it_is_held_pair_win_prob_at_the_run_s_k(
+        self, pair_type, asks,
+    ):
+        off = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
+        for category in ("Politics", None):
+            assert config.held_pair_kelly_prob(pair_type, *asks, settings=off,
+                                               category=category) == (
+                config.held_pair_win_prob(pair_type, *asks, 0.6)), (pair_type, asks)
+        # With it on, a pair it turns away reads as no chance, never a crash
+        if pair_type != "time_series" or not all(map(math.isfinite, asks)):
+            assert config.held_pair_kelly_prob(pair_type, *asks,
+                                               settings=_yes_settings(_varied_table()),
+                                               category="Politics") is None
+
+    def test_a_k_of_zero_from_a_cell_reads_as_a_sure_pay(self):
+        # A cell may measure no in-between mass at all; the run's k never is 0
+        zero = make_k_table(0.0)
+        assert config.held_pair_kelly_prob("time_series", *self._BAND_1,
+                                           settings=_yes_settings(zero),
+                                           category="Politics") == 1.0
+
+    def test_the_toggle_values_are_what_json_can_hold(self):
+        table = _varied_table()
+        settings = _yes_settings(table, interval_discount=0.6)
+        values = config.live_toggle_values(settings)
+        assert list(values) == list(config.LIVE_TOGGLE_FIELDS)
+        assert values["spread_band"] == [0.0, 1.0]
+        assert values["category_k"] == config.k_table_to_json(table)
+        assert values["interval_discount"] == 0.6 and values["rebalance"] is True
+        json.dumps(values, allow_nan=False)
+        named = dataclasses.replace(config.LIVE_DEFAULTS_SEED, exclude_categories=("Sports",),
+                                    exclude_tags=("Basketball", "Soccer"))
+        off = config.live_toggle_values(named)
+        assert off["exclude_categories"] == ["Sports"]
+        assert off["exclude_tags"] == ["Basketball", "Soccer"] and off["category_k"] is None
+
+
+class TestPerCategoryKSavedFile:
+    """The saved live defaults with per-category k: a table is saved inside
+    live_defaults.json and read back equal, a file saved with it off holds no
+    key for it, a damaged table is refused naming the file, and
+    stage_live_defaults runs save_live_defaults' own check without writing."""
+
+    def test_a_yes_file_reads_back_equal(self):
+        settings = _yes_settings(_varied_table())
+        saved = config.save_live_defaults(settings, source="a note")
+        assert saved == settings and saved.category_k == _varied_table()
+        assert config.read_saved_live_defaults() == settings
+        text = config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8")
+        # The table is written last, on its own line, after the held values
+        assert '    "buy_min_days_to_close": null,\n    "category_k": {"format": ' in text
+        assert text.endswith("}\n  }\n}\n")
+        assert json.loads(text)["settings"]["category_k"] == config.k_table_to_json(
+            _varied_table())
+
+    def test_a_no_file_holds_no_category_k_key(self):
+        for settings in (config.LIVE_DEFAULTS_SEED, TestSavedLiveDefaults._SETTINGS):
+            config.save_live_defaults(settings, source="")
+            assert "category_k" not in config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8")
+            assert config.read_saved_live_defaults().category_k is None
+
+    def test_a_file_saying_null_reads_off(self):
+        config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(category_k=None)))
+        assert config.read_saved_live_defaults() == _SEED_REBALANCE_OFF
+
+    @staticmethod
+    def _yes_record(table) -> dict:
+        """
+        Build a saved record with per-category k on: the held values fixed, the table as given.
+
+        Args:
+            table: The "category_k" value, as JSON holds it.
+
+        Returns:
+            dict: The record, ready for json.dumps.
+        """
+        return _with_toggles(spread_band=[0.0, 1.0], buy_min_days_to_close=None,
+                             category_k=table)
+
+    def test_a_hand_written_yes_record_reads_as_its_table(self):
+        config.LIVE_DEFAULTS_FILE.write_bytes(_text(self._yes_record(
+            config.k_table_to_json(_varied_table()))))
+        assert config.read_saved_live_defaults() == _yes_settings(_varied_table(),
+                                                                  rebalance=False)
+
+    @pytest.mark.parametrize("damage, words", [
+        (lambda o: o["cells"]["Politics"][1].update(k=1.5), "k must be a finite number"),
+        (lambda o: o.pop("bands"), 'lacks "bands"'),
+        (lambda o: o.update(format="k-table-v2"), '"format" must be'),
+        (lambda o: o["cells"]["Politics"][0].update(k=0.45), "a band cell's k must be"),
+        (lambda o: o["cells"].update(Sports=o["cells"]["Politics"][:3]), "must be a list of 5"),
+    ], ids=["a k over 1", "no bands", "another format", "a band cell off its band's k",
+            "a short row"])
+    def test_a_damaged_table_is_refused_naming_the_file(self, damage, words):
+        obj = config.k_table_to_json(_varied_table())
+        damage(obj)
+        path = config.LIVE_DEFAULTS_FILE
+        path.write_bytes(_text(self._yes_record(obj)))
+        with pytest.raises(config.LiveDefaultsError, match=re.escape(words)) as err:
+            config.read_saved_live_defaults()
+        assert str(err.value).startswith(f"{path}: ")
+        assert '"category_k": ' in str(err.value)
+        assert not isinstance(err.value, config.LiveDefaultsOutdated)
+
+    @pytest.mark.parametrize("value, words", [
+        (True, "a k table must be an object, got true or false"),
+        ([1, 2], "a k table must be an object, got a list"),
+        ("k-table-v1", "a k table must be an object, got a string"),
+        (0.8, "a k table must be an object, got a number"),
+    ])
+    def test_a_table_of_another_json_type_is_refused(self, value, words):
+        config.LIVE_DEFAULTS_FILE.write_bytes(_text(self._yes_record(value)))
+        with pytest.raises(config.LiveDefaultsError, match=re.escape(words)):
+            config.read_saved_live_defaults()
+
+    def test_a_table_beside_other_values_is_refused(self):
+        # _valid_record's band 0-0.5, and its missing "Skip if closing within" (7 days)
+        config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(
+            category_k=config.k_table_to_json(_varied_table()))))
+        with pytest.raises(config.LiveDefaultsError, match=re.escape(
+                "; got spread_band (0.0, 0.5), buy_min_days_to_close 7")):
+            config.read_saved_live_defaults()
+
+    def test_an_outdated_file_with_a_table_gets_no_proposal(self):
+        # No version that saved a retired setting had per-category k: the file
+        # says two things at once
+        err = _outdated(_text(_older_toggles(
+            add_to_held_pairs=True, trim_to_kelly=True, spread_band=[0.0, 1.0],
+            buy_min_days_to_close=None, category_k=config.k_table_to_json(_varied_table()))))
+        assert err.proposal is None
+        assert ("it also holds a per-category k table (category_k), which no version saved "
+                "beside add_to_held_pairs, trim_to_kelly, same_title_size_cap") in str(err)
+
+    def test_an_outdated_file_saying_null_reads_it_off(self):
+        # A null category_k is per-category k off, as in any saved file
+        err = _outdated(_text(_older_toggles(add_to_held_pairs=True, trim_to_kelly=True,
+                                             category_k=None)))
+        assert err.proposal == config.LIVE_DEFAULTS_SEED
+        assert err.proposal.category_k is None
+
+    @staticmethod
+    def _largest_table() -> config.KTable:
+        """
+        Build the largest table KTable takes: as many categories as fit, then a padded line.
+
+        Returns:
+            config.KTable: A table whose compact JSON is exactly K_TABLE_MAX_BYTES.
+        """
+        names: list[str] = []
+        table = make_k_table(categories=())
+        while True:
+            try:
+                bigger = make_k_table(categories=(*names, f"C{len(names):04d}"))
+            except ValueError:
+                break
+            names.append(f"C{len(names):04d}")
+            table = bigger
+        room = config.K_TABLE_MAX_BYTES - len(config.k_table_text(table))
+        return make_k_table(categories=tuple(names), built_from="test table" + "x" * room)
+
+    def test_the_largest_allowed_table_saves(self):
+        table = self._largest_table()
+        assert len(config.k_table_text(table)) == config.K_TABLE_MAX_BYTES
+        assert len(table.cells) > 50
+        # A byte more is refused when built, so no table is too large to pass on
+        with pytest.raises(ValueError, match="over the"):
+            dataclasses.replace(table, built_from=table.built_from + "x")
+        settings = _yes_settings(table, size_cap=1.0)
+        assert config.save_live_defaults(settings, source="a note") == settings
+        assert config.read_saved_live_defaults() == settings
+        assert len(config.LIVE_DEFAULTS_FILE.read_bytes()) <= config.LIVE_DEFAULTS_MAX_BYTES
+        assert config.load_k_table_json(config.k_table_text(table)) == table
+
+    @pytest.mark.parametrize("changes, source, words", [
+        ({"exclude_categories": ("Sports​",)}, "", "printable"),
+        ({"exclude_tags": ("Basket‮ball",)}, "", "printable"),
+        ({"exclude_categories": tuple(f"Category {i:05d}" for i in range(5000))}, "",
+         f"over {config.LIVE_DEFAULTS_MAX_BYTES} bytes"),
+        ({}, "two\nlines", "source"),
+    ], ids=["zero-width category", "text-direction tag", "a filter over the size limit",
+            "a source of two lines"])
+    def test_stage_refuses_exactly_what_save_refuses_and_writes_nothing(
+            self, monkeypatch, changes, source, words):
+        monkeypatch.setattr(config, "datetime", _FrozenDatetime)
+        renamed = []
+        monkeypatch.setattr(os, "replace", lambda src, dst: renamed.append(src))
+        bad = dataclasses.replace(TestSavedLiveDefaults._SETTINGS, **changes)
+        with pytest.raises(config.LiveDefaultsError, match=re.escape(words)) as staged:
+            config.stage_live_defaults(bad, source=source)
+        with pytest.raises(config.LiveDefaultsError) as saved:
+            config.save_live_defaults(bad, source=source)
+        assert str(staged.value) == str(saved.value)
+        assert str(staged.value).startswith(f"{config.LIVE_DEFAULTS_FILE}: not saved: ")
+        assert renamed == [] and _only(config.LIVE_DEFAULTS_FILE.parent) == []
+
+    def test_stage_refuses_settings_that_would_read_back_differently(self, monkeypatch):
+        real_text = config._saved_text
+        # A renderer that drops the table: the text would read back with it off
+        monkeypatch.setattr(config, "_saved_text", lambda record: real_text(
+            {**record, "settings": {k: v for k, v in record["settings"].items()
+                                    if k != "category_k"}}))
+        for check in (config.stage_live_defaults, config.save_live_defaults):
+            with pytest.raises(config.LiveDefaultsError,
+                               match="not saved: it would read back as"):
+                check(_yes_settings(), source="")
+        assert _only(config.LIVE_DEFAULTS_FILE.parent) == []
+
+    def test_stage_accepts_what_save_accepts_and_writes_nothing(self, monkeypatch):
+        monkeypatch.setattr(config, "datetime", _FrozenDatetime)
+        for settings in (_yes_settings(_varied_table()), config.LIVE_DEFAULTS_SEED):
+            staged = config.stage_live_defaults(settings, source="a note")
+            assert staged == settings
+            assert staged.origin == ("live_defaults.json, saved 2026-09-27T21:05:13Z "
+                                     "from a note")
+            assert _only(config.LIVE_DEFAULTS_FILE.parent) == []
+        # A file already in place is left exactly as it was
+        config.save_live_defaults(config.LIVE_DEFAULTS_SEED, source="")
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        config.stage_live_defaults(_yes_settings(), source="")
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+
+    def test_save_runs_the_one_save_check(self, monkeypatch):
+        # One definition: refusing in the shared check refuses both, before
+        # anything is written
+        def refuse(settings, source):
+            """
+            Refuse every save.
+
+            Args:
+                settings (LiveSettings): Ignored.
+                source (str): Ignored.
+
+            Raises:
+                config.LiveDefaultsError: Always.
+            """
+            raise config.LiveDefaultsError("refused by the one check")
+
+        monkeypatch.setattr(config, "_staged_live_defaults", refuse)
+        for check in (config.stage_live_defaults, config.save_live_defaults):
+            with pytest.raises(config.LiveDefaultsError, match="refused by the one check"):
+                check(config.LIVE_DEFAULTS_SEED, source="")
+        assert _only(config.LIVE_DEFAULTS_FILE.parent) == []
 
 
 def _outdated(data: bytes) -> config.LiveDefaultsOutdated:
@@ -6100,12 +7108,13 @@ class TestSameTitleCapRetirement:
                 continue
             assert getattr(err.proposal, name) == (
                 tuple(value) if isinstance(value, list) else value), name
-        # ... the two sell settings it leaves out read as off, and "Skip if
-        # closing within", which it leaves out too, as 7 days
+        # ... the two sell settings and per-category k it leaves out read as
+        # off, and "Skip if closing within", which it leaves out too, as 7 days
         assert err.proposal.sell_at is None and err.proposal.sell_min_days is None
+        assert err.proposal.category_k is None
         assert err.proposal.buy_min_days_to_close == 7
         assert set(settings) - {"same_title_size_cap"} | {
-            "sell_at", "sell_min_days", "buy_min_days_to_close"} == set(
+            "sell_at", "sell_min_days", "buy_min_days_to_close", "category_k"} == set(
             config.LIVE_TOGGLE_FIELDS)
         assert err.proposal.origin == (
             "live_defaults.json, saved 2026-11-09T22:38:14Z from backtest dashboard for "
@@ -6374,15 +7383,17 @@ class TestLiveSettingsChanges:
             ("sell at", "off", "off", False),
             ("min days to maturity", "any", "any", False),
             ("skip if closing within", "off", "off", False),
+            ("per-category k", "off", "off", False),
         ]
 
     def test_changed_flags_exactly_the_fields_that_differ(self):
-        ref = TestDescribeLiveSettings._REFERENCE
         for name in config.LIVE_TOGGLE_FIELDS:
             value, _ = TestDescribeLiveSettings._DEPARTURES[name]
+            ref = TestDescribeLiveSettings._reference_for(name)
             rows = config.live_settings_changes(ref, dataclasses.replace(ref, **{name: value}))
             assert [changed for *_, changed in rows] == [
                 other == name for other in config.LIVE_TOGGLE_FIELDS], name
+        ref = TestDescribeLiveSettings._REFERENCE
         # Equal toggles change nothing, whatever the origins say
         rows = config.live_settings_changes(dataclasses.replace(ref, origin=_SAVED_ORIGIN), ref)
         assert not any(changed for *_, changed in rows)
@@ -6393,11 +7404,11 @@ class TestLiveSettingsChanges:
 
     def test_no_current_defaults_changes_every_row(self):
         rows = config.live_settings_changes(None, config.LIVE_DEFAULTS_SEED)
-        assert len(rows) == len(config.LIVE_TOGGLE_FIELDS) == 12
+        assert len(rows) == len(config.LIVE_TOGGLE_FIELDS) == 13
         assert all(old == "—" and changed for _, old, _, changed in rows)
         assert [new for _, _, new, _ in rows] == [
             "off", "0-0.5", "0.8", "10%", "none", "none", "yes", "any", "maturity",
-            "off", "any", "7 days"]
+            "off", "any", "7 days", "off"]
         # No row names a same-title cap
         assert not any("same-title" in label for label, *_ in rows)
 
@@ -6468,20 +7479,81 @@ class TestLiveSettingsChanges:
         rows = config.live_settings_changes(config.read_saved_live_defaults(), seed)
         assert [row[0] for row in rows if row[3]] == ["rebalance"]
 
+    def test_turning_per_category_k_on_shows_as_its_row_alone(self):
+        # The k row reads the k alone on either side (a run given a table
+        # still sizes and trims at it), so only the per-category k row changes
+        table = _varied_table()
+        on = _yes_settings(table)
+        off = dataclasses.replace(on, category_k=None)
+        assert off.interval_discount == on.interval_discount == 0.8
+        named = f"on (table {table.digest}, 2 categories, k 0.30-1.00)"
+        rows = config.live_settings_changes(off, on)
+        assert rows[2] == ("k", "0.8", "0.8", False)
+        assert [row for row in rows if row[3]] == [("per-category k", "off", named, True)]
+        # ... and back off again
+        rows = config.live_settings_changes(on, off)
+        assert rows[2] == ("k", "0.8", "0.8", False)
+        assert [row for row in rows if row[3]] == [("per-category k", named, "off", True)]
+        # A k changed under the mode is a change to the k row alone
+        rows = config.live_settings_changes(on, dataclasses.replace(on, interval_discount=0.6))
+        assert [row for row in rows if row[3]] == [("k", "0.8", "0.6", True)]
+        # With nothing saved, every row is the proposal's value
+        rows = config.live_settings_changes(None, on)
+        assert rows[2] == ("k", "—", "0.8", True)
+        assert rows[-1] == ("per-category k", "—", named, True)
+        # The rows are still the "Live settings:" line's words
+        assert [f"{label} {new}" for label, _, new, _ in config.live_settings_changes(
+            off, on)] == config.describe_live_settings(on).split(" | ")
+
+    def test_a_new_table_is_a_change_even_with_the_same_range(self):
+        # Two tables with the same count of categories and range of k still
+        # read differently, by their digests
+        one = make_k_table(0.8, categories=("Politics",))
+        other = make_k_table(0.8, categories=("Sports",))
+        rows = config.live_settings_changes(_yes_settings(one), _yes_settings(other))
+        [(label, old, new, changed)] = [row for row in rows if row[3]]
+        assert label == "per-category k" and changed and old != new
+        assert old == f"on (table {one.digest}, 1 category, k 0.80-0.80)"
+        assert new == f"on (table {other.digest}, 1 category, k 0.80-0.80)"
+
 
 class TestLiveSettingText:
     """live_setting_text: one toggle's value in the words of the "Live settings:" line and the
     confirmation table, which the defaults server's dropdowns use for their choices."""
 
     def test_it_words_every_toggle_as_the_table_does(self):
-        reference = TestDescribeLiveSettings._REFERENCE
         for name in config.LIVE_TOGGLE_FIELDS:
             value, _ = TestDescribeLiveSettings._DEPARTURES[name]
+            reference = TestDescribeLiveSettings._reference_for(name)
             for settings in (reference, dataclasses.replace(reference, **{name: value})):
                 rows = config.live_settings_changes(None, settings)
                 [new] = [row[2] for row, field in zip(rows, config.LIVE_TOGGLE_FIELDS,
                                                       strict=True) if field == name]
                 assert config.live_setting_text(name, getattr(settings, name)) == new, name
+
+    def test_a_k_reads_as_the_table_shows_it_with_per_category_k_on(self):
+        # A menu's choice of k reads as the confirmation table's k row, with
+        # per-category k on as with it off
+        on = _yes_settings()
+        [k_row] = [row for row in config.live_settings_changes(None, on) if row[0] == "k"]
+        assert config.live_setting_text("interval_discount", on.interval_discount) == "0.8"
+        assert k_row[2] == "0.8"
+
+    def test_every_toggle_is_labelled_as_the_line_labels_it(self):
+        # live_setting_label names a toggle as the "Live settings:" line does,
+        # so a part of that line is the label and live_setting_text's words
+        settings = config.LIVE_DEFAULTS_SEED
+        parts = config.describe_live_settings(settings).split(" | ")
+        assert parts == [
+            f"{config.live_setting_label(name)} "
+            f"{config.live_setting_text(name, getattr(settings, name))}"
+            for name in config.LIVE_TOGGLE_FIELDS]
+        assert config.live_setting_label("min_price_move") == "min price movement"
+        assert config.live_setting_label("buy_min_days_to_close") == "skip if closing within"
+        assert config.live_setting_label("category_k") == "per-category k"
+        for name in ("origin", "k", ""):
+            with pytest.raises(KeyError):
+                config.live_setting_label(name)
 
     @pytest.mark.parametrize("field, value, words", [
         ("tier_floors", True, "on"), ("spread_band", (0.0, 1.0), "none"),
@@ -6494,9 +7566,26 @@ class TestLiveSettingText:
         ("sell_at", None, "off"), ("sell_at", 0.8, "80% of potential profit"),
         ("sell_min_days", None, "any"), ("sell_min_days", 14, "14"),
         ("buy_min_days_to_close", None, "off"), ("buy_min_days_to_close", 3, "3 days"),
-        ("buy_min_days_to_close", 7, "7 days"), ("buy_min_days_to_close", 14, "14 days")])
+        ("buy_min_days_to_close", 7, "7 days"), ("buy_min_days_to_close", 14, "14 days"),
+        ("category_k", None, "off")])
     def test_its_words(self, field, value, words):
         assert config.live_setting_text(field, value) == words
+
+    def test_a_table_is_named_by_its_digest_its_categories_and_its_range_of_k(self):
+        # The range is the lowest and highest k any pair could get, to two
+        # decimals: a k-hat of 1.5 is held at 1.00, and a cell's measured
+        # k-hat below its band's never shows when the cell uses its band's k
+        table = _varied_table()
+        assert (table.smallest_k, table.largest_k) == (0.3, 1.0)
+        assert config.live_setting_text("category_k", table) == (
+            f"on (table {table.digest}, 2 categories, k 0.30-1.00)")
+        one = make_k_table(0.55)
+        assert config.live_setting_text("category_k", one) == (
+            f"on (table {one.digest}, 1 category, k 0.55-0.55)")
+        # The digest is the table's: 16 hex digits, the same for an equal table
+        assert re.fullmatch(r"[0-9a-f]{16}", table.digest)
+        assert config.live_setting_text("category_k", _varied_table()) == (
+            config.live_setting_text("category_k", table))
 
     def test_a_name_that_is_not_a_toggle_is_a_key_error(self):
         for name in ("origin", "k", "same_title_size_cap", ""):

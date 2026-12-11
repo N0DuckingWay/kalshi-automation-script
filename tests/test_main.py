@@ -147,7 +147,7 @@ from kalshi_betting.historical import infer_category
 from kalshi_betting.reporter import TradeResult
 
 from . import claude_docs
-from .conftest import apply_pre_toggle_defaults, save_config_live_defaults
+from .conftest import apply_pre_toggle_defaults, make_k_table, save_config_live_defaults
 
 
 def _held_positions(*tickers: str, count: float = 1.0):
@@ -369,7 +369,7 @@ class TestNoPairsMsg:
 @pytest.fixture
 def pinned_config_toggles(monkeypatch, _isolate_live_defaults):
     """
-    Pin the twelve live toggles and save them as this test's live defaults.
+    Pin the thirteen live toggles and save them as this test's live defaults.
 
     Through conftest's apply_pre_toggle_defaults, the one definition of their
     values, then save_config_live_defaults into the test's own path (requested
@@ -1000,7 +1000,7 @@ class TestLiveSettingsFlags:
         assert seen["reference"].buy_min_days_to_close == 7
         assert seen["settings"].buy_min_days_to_close is None
         line = describe_live_settings(seen["settings"], seen["reference"])
-        assert line.endswith("skip if closing within off (default: 7 days)")
+        assert line.endswith("skip if closing within off (default: 7 days) | per-category k off")
         assert line.count("(default:") == 1
 
     @pytest.mark.parametrize("value", ["5", "1", "2", "21", "-7", "100"])
@@ -1036,6 +1036,101 @@ class TestLiveSettingsFlags:
         err = capsys.readouterr().err
         assert "not allowed with argument" in err, err
         assert "--buy-min-days-to-close" in err and "--no-buy-min-days-to-close" in err
+
+    @pytest.mark.parametrize("mode", ["dev", "prod"])
+    def test_a_table_is_laid_over_defaults_that_can_hold_one(self, monkeypatch, mode):
+        # The pinned toggles hold every toggle a table fixes but the tier floors
+        saved = _save_live_defaults(tier_floors=False)
+        table = make_k_table(0.7, categories=("Economics", "Politics"))
+        for argv in ([f"--category-k={config.k_table_text(table)}"],
+                     ["--category-k", config.k_table_text(table)]):
+            seen = _main_with(monkeypatch, ["--mode", mode, *argv])
+            assert seen["code"] == EXIT_OK and seen["mode"] == mode
+            assert seen["reference"] == saved and saved.category_k is None
+            assert seen["settings"] == dataclasses.replace(saved, category_k=table)
+
+    def test_no_category_k_turns_a_saved_table_off_and_keeps_the_rest(self, monkeypatch):
+        saved = _save_live_defaults(tier_floors=False, rebalance=True,
+                                    category_k=make_k_table())
+        assert saved.category_k == make_k_table()
+        seen = _main_with(monkeypatch, ["--mode", "prod", "--no-category-k"])
+        assert seen["code"] == EXIT_OK and seen["reference"] == saved
+        assert seen["settings"] == dataclasses.replace(saved, category_k=None)
+        # Only its own row is marked, and the k row carries no note
+        line = describe_live_settings(seen["settings"], seen["reference"])
+        assert line.endswith(f"| per-category k off (default: on (table "
+                             f"{saved.category_k.digest}, 1 category, k 0.80-0.80))")
+        assert line.count("(default:") == 1 and "unused" not in line
+
+    # Each table text the one strict reader refuses, and the words of its refusal
+    _REFUSED_TABLES = [
+        ("a-key-given-twice", lambda: config.k_table_text(make_k_table()).replace(
+            '"format":', '"format":"k-table-v1","format":', 1),
+         "the key 'format' is given twice"),
+        ("nan", lambda: config.k_table_text(make_k_table()).replace('"k":0.8', '"k":NaN', 1),
+         "NaN is not a number a k table may hold"),
+        ("deep-nesting", lambda: "[" * 10_000 + "]" * 10_000, "nested too deeply"),
+        ("a-list-for-the-table", lambda: "[]", "a k table must be an object, got a list"),
+        ("a-missing-key", lambda: json.dumps({
+            key: value for key, value in config.k_table_to_json(make_k_table()).items()
+            if key != "bands"}), 'the k table lacks "bands"'),
+    ]
+
+    @pytest.mark.parametrize("label, make, words", _REFUSED_TABLES,
+                             ids=[label for label, _, _ in _REFUSED_TABLES])
+    def test_a_table_the_strict_reader_refuses_is_a_usage_error(
+        self, monkeypatch, capsys, label, make, words,
+    ):
+        _save_live_defaults(tier_floors=False)
+        seen = _main_with(monkeypatch, ["--mode", "prod", f"--category-k={make()}"])
+        assert seen["code"] == 2
+        # Refused before logging, the client and either run mode: no market
+        # data is read
+        assert not seen["logging_set_up"] and not seen["client_built"]
+        assert "settings" not in seen
+        err = capsys.readouterr().err
+        assert "error: --category-k: " in err and words in err, err
+
+    def test_the_table_flag_and_its_off_twin_are_mutually_exclusive(self, monkeypatch, capsys):
+        _save_live_defaults(tier_floors=False)
+        seen = _main_with(monkeypatch, [
+            "--mode", "prod", f"--category-k={config.k_table_text(make_k_table())}",
+            "--no-category-k"])
+        assert seen["code"] == 2
+        assert not seen["logging_set_up"] and not seen["client_built"]
+        err = capsys.readouterr().err
+        assert "not allowed with argument" in err, err
+        assert "--category-k" in err and "--no-category-k" in err
+
+    @pytest.mark.parametrize("changes, wrong", [
+        # A band of 0-0.5 saved: the table needs 0-1, and the message names it
+        ({"tier_floors": False, "spread_band": (0.0, 0.5)}, "got spread_band (0.0, 0.5)"),
+        # The pinned tier floors on beside it: each wrong field is named
+        ({"spread_band": (0.0, 0.5)}, "got tier_floors True, spread_band (0.0, 0.5)"),
+        ({"tier_floors": False, "rebalance": True, "min_price_move": 0.1},
+         "got min_price_move 0.1"),
+        ({"tier_floors": False, "sell_at": 0.85, "sell_min_days": 3},
+         "got sell_at 0.85, sell_min_days 3"),
+    ])
+    def test_a_table_over_defaults_that_break_its_fixed_toggles_is_refused(
+        self, monkeypatch, capsys, changes, wrong,
+    ):
+        _save_live_defaults(**changes)
+        seen = _main_with(monkeypatch, [
+            "--mode", "prod", f"--category-k={config.k_table_text(make_k_table())}"])
+        assert seen["code"] == 2
+        assert not seen["logging_set_up"] and not seen["client_built"]
+        err = capsys.readouterr().err
+        assert "invalid live setting for this run (--category-k): per-category k needs " in err
+        assert wrong in err, err
+        # The flags that would fix them lift the refusal: all of them at once
+        seen = _main_with(monkeypatch, [
+            "--mode", "prod", f"--category-k={config.k_table_text(make_k_table())}",
+            "--no-tier-floors", "--spread-min", "0", "--spread-max", "1", "--no-min-price-move",
+            "--no-sell", "--no-exclude-category", "--no-exclude-tag",
+            "--no-buy-min-days-to-close"])
+        assert seen["code"] == EXIT_OK
+        assert seen["settings"].category_k == make_k_table()
 
     def test_no_flag_hands_the_run_the_saved_defaults_themselves(self, monkeypatch):
         # The scheduler's exact argv (tests/test_scheduler.py pins it)
@@ -1322,17 +1417,51 @@ class TestLiveSettingsFlags:
         }[flag]
         assert expected in err, err
 
+    @pytest.mark.parametrize("mode", ["dev", "prod"])
+    def test_no_category_is_refused_naming_the_two_flags_it_may_mean(
+        self, monkeypatch, capsys, mode,
+    ):
+        # Not a flag, but argparse would read it as --no-category-k (the only
+        # flag it starts) and the run would trade the saved defaults
+        seen = _main_with(monkeypatch, ["--mode", mode, "--no-category"])
+        assert seen["code"] == 2
+        assert not seen["logging_set_up"] and not seen["client_built"]
+        assert "settings" not in seen
+        err = " ".join(capsys.readouterr().err.split())
+        assert ("--no-category is not a flag: use --no-exclude-category to exclude no "
+                "category this run, or --no-category-k to turn per-category k off") in err
+
+    @pytest.mark.parametrize("start", ["--no-c", "--no-cat", "--no-categ", "--no-categor"])
+    def test_a_shorter_start_of_no_category_is_refused_as_ambiguous(
+        self, monkeypatch, capsys, start,
+    ):
+        # Every shorter start matches both --no-category and --no-category-k
+        seen = _main_with(monkeypatch, ["--mode", "prod", start])
+        assert seen["code"] == 2 and "settings" not in seen
+        err = " ".join(capsys.readouterr().err.split())
+        assert f"ambiguous option: {start} could match" in err and "--no-category-k" in err
+
+    def test_the_full_no_category_k_flag_still_reads_as_itself(self, monkeypatch):
+        seen = _main_with(monkeypatch, ["--mode", "prod", "--dry-run", "--no-category-k"])
+        assert seen["code"] == EXIT_OK and seen["settings"].category_k is None
+
     def test_the_retired_filter_flags_are_hidden_from_help(self, monkeypatch, capsys):
         monkeypatch.setattr(sys, "argv", ["kalshi_betting.main", "--help"])
         with pytest.raises(SystemExit):
             main.main()
         out = capsys.readouterr().out
-        assert "--category" not in out.replace("--exclude-category", "")
+        # --category-k is per-category k's flag, not the retired category filter
+        assert "--category" not in out.replace("--exclude-category", "").replace(
+            "--category-k", "")
+        assert "--category-k" in out
         assert "--any-category" not in out
         assert "--tag" not in out.replace("--exclude-tag", "").replace("--no-exclude-tag", "")
         assert "--any-tag" not in out
         # The same-title cap's flag too, in the usage line and the help alike
         assert "--same-title-size-cap" not in out and "same-title" not in out
+        # ... and --no-category, which is refused rather than read
+        assert re.search(r"--no-category(?!-k)", out) is None
+        assert "--no-category-k" in out
 
     # What main.py prints for the same-title cap's flag, whatever its value
     _NO_SAME_TITLE_CAP = (
@@ -1424,7 +1553,8 @@ class TestLiveSettingsFlags:
                      "--no-rebalance-min-days-to-maturity",
                      "--sell-at", "--no-sell", "--sell-min-days", "--no-sell-min-days",
                      "--buy-min-days-to-close", "--no-buy-min-days-to-close",
-                     "--exclude-category", "--no-exclude-category", "--exclude-tag", "--no-exclude-tag"):
+                     "--exclude-category", "--no-exclude-category", "--exclude-tag", "--no-exclude-tag",
+                     "--category-k", "--no-category-k"):
             assert flag in out, flag
         # None of the flags the rebalance flags replaced is left, nor the
         # same-title cap's (hidden, and refused)
@@ -1432,8 +1562,26 @@ class TestLiveSettingsFlags:
                      "--same-title-size-cap"):
             assert gone not in out, gone
         # Every value flag defaults to the saved live defaults, never a config.py constant
-        assert out.count("default: the saved live defaults") == 13
-        assert out.count("whatever the saved live defaults say") == 7
+        assert out.count("default: the saved live defaults") == 14
+        assert out.count("whatever the saved live defaults say") == 8
+        # Per-category k names the toggles a table needs, from the one
+        # definition, in the "Live settings:" line's labels and words, and the
+        # most a table's text may hold
+        held = ", ".join(
+            f"{config.live_setting_label(name)} {config.live_setting_text(name, value)}"
+            for name, value in config.CATEGORY_K_FIXED_TOGGLES.items())
+        assert held == ("tier floors off, spread band none, exclude categories none, "
+                        "exclude tags none, min price movement any, sell at off, min days "
+                        "to maturity any, skip if closing within off")
+        assert (f"Needs {held}, saved or given (default: the saved live defaults)") in out
+        # ... each as that line names it for the held values
+        line = config.describe_live_settings(dataclasses.replace(
+            config.LIVE_DEFAULTS_SEED, **config.CATEGORY_K_FIXED_TOGGLES))
+        for part in held.split(", "):
+            assert f"| {part} |" in f"| {line} |", part
+        assert f"in one argument of at most {config.K_TABLE_MAX_BYTES} bytes" in out
+        assert ("Turn per-category k off this run, whatever the saved live defaults "
+                "say") in out
         # "Skip if closing within" names its four choices from the one tuple,
         # what it never holds back, and what a file without it reads as
         skip_help = ("Skip if closing within N days: buy a pair, or add to a held one, "
@@ -1595,12 +1743,18 @@ class TestLogLiveSettings:
         "sell_min_days": (["--sell-min-days", "3"], "min days to maturity 3 (default: any)"),
         "buy_min_days_to_close": (["--buy-min-days-to-close", "3"],
                                   "skip if closing within 3 days (default: off)"),
+        "category_k": (["--category-k", config.k_table_text(make_k_table())],
+                       f"per-category k on (table {make_k_table().digest}, 1 category, "
+                       "k 0.80-0.80) (default: off)"),
     }
     # Extra saved defaults a flag needs: a minimum of days needs a sell level,
-    # a minimum price move and days to maturity need rebalancing on
+    # a minimum price move and days to maturity need rebalancing on, and a
+    # table needs the tier floors off (the pinned toggles hold every other
+    # toggle it fixes at its value)
     _SAVED_FOR_FIELD = {"sell_min_days": {"sell_at": 0.85},
                         "min_price_move": {"rebalance": True},
-                        "rebalance_min_days_to_maturity": {"rebalance": True}}
+                        "rebalance_min_days_to_maturity": {"rebalance": True},
+                        "category_k": {"tier_floors": False}}
 
     def test_every_field_has_a_departing_flag(self):
         # A new toggle needs a row, so its departure WARNING is tested
@@ -4466,10 +4620,10 @@ class TestLiveSettingsReachEverySite:
         settings = self._SETTINGS if settings is None else settings
         balance_payload = _LIVE_BALANCE_PAYLOAD if balance_payload is None else balance_payload
         if reference is None:
-            # config.py's toggles, read before the tripwire; every toggle must differ
+            # config.py's toggles, read before the tripwire; every toggle must
+            # differ (per-category k is off on both: neither can hold a table)
             reference = live_settings()
-            for name in config.LIVE_TOGGLE_FIELDS:
-                assert getattr(settings, name) != getattr(reference, name), name
+            _assert_every_toggle_differs(settings, reference)
 
         client = _live_shape_client(
             monkeypatch, balance_payload=balance_payload, include_time_series=True,
@@ -4689,8 +4843,9 @@ class TestLiveSettingsReachEverySite:
 
         # pre_execution_check swallows exceptions — so none may have happened
         assert "Pre-execution check raised" not in caplog.text
-        # The run named its rule, its settings (all twelve marked) and the
-        # lifted time-series exposure, and no other pair type's
+        # The run named its rule, its settings (every toggle but per-category k,
+        # off on both sides, marked) and the lifted time-series exposure, and no
+        # other pair type's
         assert ("Time-series entry rule: "
                 + config.describe_time_series_rule(False, (0.05, 0.9))) in caplog.text
         echo = f"Live settings: {describe_live_settings(settings, reference)}"
@@ -4763,9 +4918,9 @@ class TestLiveSettingsReachEverySite:
                 defaults they were built from).
         """
         cfg = live_settings()
-        # Every toggle of the saved defaults differs from config.py's
-        for name in config.LIVE_TOGGLE_FIELDS:
-            assert getattr(self._SETTINGS, name) != getattr(cfg, name), name
+        # Every toggle of the saved defaults differs from config.py's (per-category
+        # k is off on both: neither can hold a table)
+        _assert_every_toggle_differs(self._SETTINGS, cfg)
         config.save_live_defaults(self._SETTINGS, source="a note")
         args = SimpleNamespace(mode="prod", dry_run=True)
         settings, reference = main._resolve_live_settings(args, MagicMock())
@@ -4856,8 +5011,8 @@ class TestSavedLiveDefaults:
                 file and the "a note" source).
         """
         cfg = live_settings()
-        for name in config.LIVE_TOGGLE_FIELDS:
-            assert getattr(self._SAVED, name) != getattr(cfg, name), name
+        # Per-category k is off on both: neither can hold a table
+        _assert_every_toggle_differs(self._SAVED, cfg)
         return config.save_live_defaults(self._SAVED, source="a note")
 
     def test_the_schedulers_argv_runs_on_the_saved_defaults_read_once(
@@ -12435,14 +12590,58 @@ class TestResultFile:
         assert _read_result(path)["exit_code"] == EXIT_OK
 
 
+def _can_hold_a_table(settings: LiveSettings) -> bool:
+    """
+    Say whether settings hold every toggle a per-category k table needs at its fixed value.
+
+    Args:
+        settings (LiveSettings): The settings.
+
+    Returns:
+        bool: True when each toggle config.CATEGORY_K_FIXED_TOGGLES names is
+            at its value there, so a table could be laid over them.
+    """
+    return all(getattr(settings, name) == value
+               for name, value in config.CATEGORY_K_FIXED_TOGGLES.items())
+
+
+def _assert_every_toggle_differs(settings: LiveSettings, reference: LiveSettings) -> None:
+    """
+    Assert two sets of live settings differ in every toggle but a per-category k neither can hold.
+
+    Per-category k needs every toggle config.CATEGORY_K_FIXED_TOGGLES names at
+    its value there, so when each side moves at least one of them, neither
+    can hold a table and per-category k is off on both: the one toggle left
+    equal.
+
+    Args:
+        settings (LiveSettings): The run's settings.
+        reference (LiveSettings): The defaults they must depart from.
+
+    Raises:
+        AssertionError: Naming the first toggle that does not differ.
+    """
+    for name in config.LIVE_TOGGLE_FIELDS:
+        if (name == "category_k" and not _can_hold_a_table(settings)
+                and not _can_hold_a_table(reference)):
+            assert settings.category_k is None and reference.category_k is None
+            continue
+        assert getattr(settings, name) != getattr(reference, name), name
+
+
 def _other_toggles(target: LiveSettings) -> LiveSettings:
     """
-    Build live defaults that differ from target in every one of the twelve toggles.
+    Build live defaults that differ from target in every one of the thirteen toggles.
 
-    All but two cases: a target that rebalances with no minimum price move, or
+    All but three cases: a target that rebalances with no minimum price move, or
     with no days to maturity, meets defaults that do not rebalance, and so hold
     neither (test_rebalancing_with_no_minimum_clears_a_saved_one and
-    test_rebalancing_with_no_days_to_maturity_clears_saved_days cover clearing them).
+    test_rebalancing_with_no_days_to_maturity_clears_saved_days cover clearing them);
+    and a target with per-category k off meets defaults with it off too unless
+    the target moves every toggle a table holds fixed
+    (config.CATEGORY_K_FIXED_TOGGLES), since only then can defaults that
+    differ from it in each of those hold a table. A target with a table meets
+    defaults with none.
 
     Args:
         target (LiveSettings): The settings a run should trade.
@@ -12472,16 +12671,83 @@ def _other_toggles(target: LiveSettings) -> LiveSettings:
         # nothing needs --no-buy-min-days-to-close to win over it
         buy_min_days_to_close=3 if target.buy_min_days_to_close != 3 else None,
     )
+    fixed = config.CATEGORY_K_FIXED_TOGGLES
+    # Defaults that differ from the target in each toggle a table holds fixed
+    # can hold one only when the target moves every one of them, both ends
+    # of the spread band included
+    opposable = (all(getattr(target, name) != value for name, value in fixed.items())
+                 and target.spread_band[0] != fixed["spread_band"][0]
+                 and target.spread_band[1] != fixed["spread_band"][1])
+    if target.category_k is None and opposable:
+        # So --no-category-k has to win over a saved table
+        other = dataclasses.replace(other, category_k=make_k_table(0.9), **fixed)
     for name in config.LIVE_TOGGLE_FIELDS:
         if name == "min_price_move" and target.rebalance and target.min_price_move is None:
             continue
         if (name == "rebalance_min_days_to_maturity" and target.rebalance
                 and target.rebalance_min_days_to_maturity is None):
             continue
+        if name == "category_k" and target.category_k is None and not opposable:
+            # Off on both: the target keeps one of those toggles at its fixed
+            # value, so defaults that differ from it there cannot hold a table
+            assert other.category_k is None
+            continue
         assert getattr(other, name) != getattr(target, name), name
     assert other.spread_band[0] != target.spread_band[0]
     assert other.spread_band[1] != target.spread_band[1]
     return other
+
+
+def _varied_k_table() -> config.KTable:
+    """
+    Build a per-category k table whose cells differ, for the flags' round trip.
+
+    One category has too few candidates in its lowest band (its band's k),
+    the top band holds none (every candidate's k), k-hats above 1 are held at
+    1, a k needs every digit of its float, and the names hold a space, a
+    comma, quotes and a character outside ASCII.
+
+    Returns:
+        config.KTable: The table.
+    """
+    def own(count: int, measured: float) -> config.KCell:
+        """
+        Build one cell that uses its own k-hat.
+
+        Args:
+            count (int): How many candidates it measured.
+            measured (float): Their k-hat; the cell's k is it held at 1 at most.
+
+        Returns:
+            config.KCell: The cell.
+        """
+        return config.KCell(count=count, measured=measured, k=min(1.0, measured), source="own")
+
+    def band(count: int, measured: float | None, k: float) -> config.KCell:
+        """
+        Build one cell with too few candidates, at its band's k.
+
+        Args:
+            count (int): How many candidates it measured.
+            measured (float | None): Their k-hat; None with none.
+            k (float): Its band's k.
+
+        Returns:
+            config.KCell: The cell.
+        """
+        return config.KCell(count=count, measured=measured, k=k, source="band")
+
+    long_k = 0.7123456789012345
+    bands = (own(90, 0.5), own(80, 0.6), own(70, long_k), own(60, 1.3),
+             config.KCell(count=0, measured=None, k=0.65, source="overall"))
+    climate = (band(5, 0.2, 0.5), own(40, 0.3), own(30, 0.9), own(20, 1.5),
+               band(0, None, 0.65))
+    sports = (own(50, 0.4), own(25, 1 / 3), band(11, 0.95, long_k), own(12, 0.8),
+              band(0, None, 0.65))
+    return config.KTable(
+        cells=(('Sports · Basketball, "pro"', sports), ("Climate and Weather", climate)),
+        bands=bands, overall=own(300, 0.65), min_count=12.0,
+        built_from="backtest 2025-12-01 to 2026-12-07 (365 days)")
 
 
 # Settings config.live_settings_argv must spell so a run trades them exactly
@@ -12553,6 +12819,19 @@ _ARGV_TARGETS = {
         tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
         size_cap=0.2, rebalance=True, rebalance_min_days_to_maturity=7,
         sell_at=0.85, sell_min_days=3, buy_min_days_to_close=14),
+    # Per-category k on: the seed's free toggles with the held ones fixed, and
+    # a table whose cells differ beside rebalancing until 7 days
+    "per-category-k-on": dataclasses.replace(
+        config.LIVE_DEFAULTS_SEED, category_k=make_k_table(0.8), **config.CATEGORY_K_FIXED_TOGGLES),
+    "per-category-k-varied-rebalancing-until-7-days": LiveSettings(
+        tier_floors=False, spread_band=(0.0, 1.0), interval_discount=0.65, size_cap=0.35,
+        rebalance=True, rebalance_min_days_to_maturity=7, category_k=_varied_k_table()),
+    # Per-category k off with every toggle a table holds fixed moved, so the
+    # saved defaults hold a table that --no-category-k has to turn off
+    "per-category-k-off-over-a-saved-table": LiveSettings(
+        tier_floors=True, spread_band=(0.1, 0.9), interval_discount=0.75, size_cap=0.2,
+        exclude_categories=("Economics",), exclude_tags=("Soccer",), rebalance=True,
+        min_price_move=0.10, sell_at=0.85, sell_min_days=3, buy_min_days_to_close=14),
 }
 
 
@@ -12618,6 +12897,22 @@ class TestLiveSettingsArgv:
         else:
             assert args.buy_min_days_to_close == target.buy_min_days_to_close
             assert args.no_buy_min_days_to_close is None
+        # Per-category k is given either way: the table's text or the flag
+        # that turns it off, so a saved table never decides it
+        if target.category_k is None:
+            assert args.category_k is None and args.no_category_k is True
+        else:
+            assert args.category_k == config.k_table_text(target.category_k)
+            assert args.no_category_k is None
+        # A target with a table is laid over saved defaults with none
+        assert target.category_k is None or saved.category_k is None
+
+    def test_the_round_trip_covers_a_table_on_either_side(self):
+        # A target with a table over defaults with none, and one with none over
+        # defaults holding a table (so --no-category-k takes effect)
+        assert _other_toggles(_ARGV_TARGETS["per-category-k-on"]).category_k is None
+        assert _other_toggles(
+            _ARGV_TARGETS["per-category-k-off-over-a-saved-table"]).category_k is not None
 
     def test_the_seed_is_spelled_flag_by_flag(self):
         assert config.live_settings_argv(config.LIVE_DEFAULTS_SEED) == [
@@ -12625,7 +12920,20 @@ class TestLiveSettingsArgv:
             "--interval-discount=0.8", "--size-cap=10",
             "--rebalance", "--no-min-price-move", "--no-rebalance-min-days-to-maturity",
             "--no-sell", "--no-sell-min-days", "--buy-min-days-to-close=7",
-            "--no-exclude-category", "--no-exclude-tag"]
+            "--no-exclude-category", "--no-exclude-tag", "--no-category-k"]
+
+    @pytest.mark.parametrize("name", ["per-category-k-on",
+                                      "per-category-k-varied-rebalancing-until-7-days"])
+    def test_a_table_is_spelled_last_as_one_argument(self, name):
+        # The table's compact JSON after "=", one argument whatever its names
+        # hold, read back by the one strict reader as an equal table
+        table = _ARGV_TARGETS[name].category_k
+        argv = config.live_settings_argv(_ARGV_TARGETS[name])
+        assert argv[-1] == f"--category-k={config.k_table_text(table)}"
+        assert [flag for flag in argv if "category-k" in flag] == [argv[-1]]
+        assert config.load_k_table_json(argv[-1].removeprefix("--category-k=")) == table
+        args = main._build_parser().parse_args(["--mode", "prod", *argv])
+        assert args.category_k == config.k_table_text(table)
 
     @pytest.mark.parametrize("days, spelled", [
         (None, "--no-buy-min-days-to-close"), (3, "--buy-min-days-to-close=3"),

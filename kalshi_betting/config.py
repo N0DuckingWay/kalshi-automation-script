@@ -52,12 +52,19 @@ Notes:
     production run both trims held pairs (and lone legs: the later market of
     a time-series pair, still held after the earlier one paid out $0) and may
     add to them.
+    Per-category k (DR-80) lives here too: a table the backtest measures, one
+    k per Kalshi category in each band of mid spread (KTable), which a run
+    carries as LiveSettings.category_k and the saved file holds as JSON
+    (k_table_to_json, k_table_from_json). load_k_table_json is the one strict
+    loader of a table's text, and pair_interval_discount the rule that reads
+    a pair's k from it (the run's single k while it is off).
     A saved file written by an older version, which held add_to_held_pairs,
     trim_to_kelly and trim_min_rise instead, is refused as
     LiveDefaultsOutdated, which carries what it reads as now (its proposal)
     for the defaults server to offer for one more save.
 """
 import fcntl
+import hashlib
 import json
 import math
 import numbers
@@ -562,12 +569,13 @@ KELLY_TRIM_MAX_BID_DROP = 0.20
 
 # ── Live trading toggles ──────────────────────────────────────────────────────
 #
-# Twelve live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
+# Thirteen live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
 # TRADE_EXCLUDE_CATEGORIES, TRADE_EXCLUDE_TAGS, REBALANCE, MIN_PRICE_MOVE,
-# REBALANCE_MIN_DAYS_TO_MATURITY, SELL_AT, SELL_MIN_DAYS and
-# BUY_MIN_DAYS_TO_CLOSE below; k and BUDGET_FRACTION above). They are NOT the
-# live defaults: a live run starts only from the saved ones (LIVE_DEFAULTS_FILE,
-# below) and never falls back to these. k and BUDGET_FRACTION are also the backtest's k and
+# REBALANCE_MIN_DAYS_TO_MATURITY, SELL_AT, SELL_MIN_DAYS,
+# BUY_MIN_DAYS_TO_CLOSE and CATEGORY_K below; k and BUDGET_FRACTION above).
+# They are NOT the live defaults: a live run starts only from the saved ones
+# (LIVE_DEFAULTS_FILE, below) and never falls back to these. k and
+# BUDGET_FRACTION are also the backtest's k and
 # per-trade cap (backtester binds both by value, backtest binds k). All of them
 # are what live_settings() returns: the settings a live entry point
 # falls back to when a caller hands it none, which only tests and direct
@@ -761,9 +769,46 @@ SIZE_CAP_STEP = 0.05
 # LIVE_DEFAULTS_SEED stay within it.
 LIVE_EXPOSURE_WARN_FRACTION = 0.20
 
+# ── Per-category k (DR-80) ────────────────────────────────────────────────────
+# Per-category k is a table the backtest measures (KTable): one k per Kalshi
+# category in each band of mid spread (the later market's mid price minus the
+# earlier's, time_series_mid_spread). A live run carries it as
+# LiveSettings.category_k, and pair_interval_discount reads a pair's k from it.
+# The bands are this wide, in dollars, from 0 to 1: 0-0.2, 0.2-0.4, 0.4-0.6,
+# 0.6-0.8 and 0.8-1.0. A mid spread less than PRICE_EPSILON below an edge
+# counts in the band above it, so cent prices never cross an edge by float noise.
+CATEGORY_K_BAND_WIDTH = 0.20
+CATEGORY_K_BAND_COUNT = 5
+# A cell (one category in one band) uses its own k-hat (the k the backtest
+# measured on the cell's candidate pairs) only when it holds at least this
+# percentile of the candidate counts of the cells that hold any; a cell with
+# fewer uses its band's k (every category together)
+CATEGORY_K_MIN_COUNT_PERCENTILE = 30
+# What the other toggles are held at while per-category k is on; LiveSettings
+# refuses a table saved or run with any other value. Rebalance, Rebalance
+# until, k and the size cap stay free
+CATEGORY_K_FIXED_TOGGLES = {
+    "tier_floors": False, "spread_band": (0.0, 1.0),
+    "exclude_categories": None, "exclude_tags": None, "min_price_move": None,
+    "sell_at": None, "sell_min_days": None, "buy_min_days_to_close": None,
+}
+# config.py's own value of the toggle, read only by live_settings() (tests and
+# direct library calls): off. Live runs read the saved live defaults. Setting
+# it also needs the held toggles at CATEGORY_K_FIXED_TOGGLES' values
+CATEGORY_K: "KTable | None" = None
+# The format tag a k table's JSON carries (k_table_to_json); a table with any
+# other tag is refused
+K_TABLE_FORMAT = "k-table-v1"
+# The longest k table load_k_table_json takes, as JSON text, in bytes: small
+# enough that a saved live defaults file holding a table this size still fits
+# LIVE_DEFAULTS_MAX_BYTES with every other setting. KTable refuses a table
+# whose compact JSON (k_table_text) is longer, so every table there is can be
+# read back through load_k_table_json
+K_TABLE_MAX_BYTES = 32_768
+
 # ── Saved live defaults ───────────────────────────────────────────────────────
 
-# The live defaults every live run starts from: one JSON record of the twelve
+# The live defaults every live run starts from: one JSON record of the thirteen
 # live toggles (any of _OPTIONAL_TOGGLES may be left out, and then reads as off,
 # except buy_min_days_to_close, which then reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT,
 # 7 days: _UNSAVED_TOGGLE_VALUES),
@@ -785,7 +830,9 @@ LIVE_DEFAULTS_FILE = PROJECT_ROOT / "live_defaults.json"
 LIVE_DEFAULTS_FORMAT = "live-defaults-v1"
 
 # The largest saved file read; its record is well under 1 KB with a short
-# category/tag filter, and tens of KB with hundreds of excluded tags.
+# category/tag filter, tens of KB with hundreds of excluded tags, and under
+# 40 KB with a per-category k table of K_TABLE_MAX_BYTES (which excludes
+# nothing: CATEGORY_K_FIXED_TOGGLES).
 LIVE_DEFAULTS_MAX_BYTES = 65_536
 
 # LiveSettings.origin for toggles built from this module's constants.
@@ -3396,7 +3443,9 @@ def check_filter_name(text: str, field: str) -> str:
     defaults_server._name reads every exclude_category and exclude_tag field
     through it, and filter_name_refusal asks it for the backtest page, whose
     filter bar passes the Trading tab only names the server takes, so the two
-    never disagree.
+    never disagree. KTable checks each category name in a per-category k
+    table with it too, so a table's category names follow the same rule as
+    excluded categories' names.
 
     Args:
         text (str): The name.
@@ -3556,6 +3605,604 @@ def _check_tied_tags(exclude_tags: tuple[str, ...] | None) -> None:
                              f"{category!r}, exclude the category")
 
 
+def category_k_band(mid_spread: float | None) -> int | None:
+    """
+    Return the band of the per-category k table (0 to 4) a mid spread falls in.
+
+    The bands are CATEGORY_K_BAND_WIDTH ($0.20) wide, lowest first: band 0
+    holds mid spreads up to $0.20 and band 4 those from $0.80 to $1. A mid
+    spread less than PRICE_EPSILON below an edge counts in the band above it,
+    so a spread of cent prices never falls below an edge by float noise
+    (0.19999999999999998 is band 1, as 0.2 is), and $1 is band 4.
+
+    Args:
+        mid_spread (float | None): The later market's mid price minus the
+            earlier's, in dollars (time_series_mid_spread).
+
+    Returns:
+        int | None: The band, 0 to CATEGORY_K_BAND_COUNT - 1; None for no
+            usable spread (None, not finite, or PRICE_EPSILON or less).
+    """
+    if mid_spread is None or not math.isfinite(mid_spread) or mid_spread <= PRICE_EPSILON:
+        return None
+    return min(CATEGORY_K_BAND_COUNT - 1,
+               int((mid_spread + PRICE_EPSILON) // CATEGORY_K_BAND_WIDTH))
+
+
+def _k_band_text(band: int) -> str:
+    """
+    Name a band of the per-category k table by its mid spreads, for a refusal's message.
+
+    Args:
+        band (int): The band, 0 to CATEGORY_K_BAND_COUNT - 1.
+
+    Returns:
+        str: E.g. "band 0.2-0.4" for band 1.
+    """
+    return f"band {band * CATEGORY_K_BAND_WIDTH:g}-{(band + 1) * CATEGORY_K_BAND_WIDTH:g}"
+
+
+def _table_number(value, name: str, *, at_most: float | None = None) -> float:
+    """
+    Check one number of a per-category k table: finite, 0 or more, and at most a bound.
+
+    Args:
+        value: The number as given; a bool is refused, though Python counts
+            it as a number.
+        name (str): What the number is, for the message.
+        at_most (float | None): The largest value allowed; None for no bound.
+
+    Returns:
+        float: The number as a float (-0.0 becomes 0.0, so it always prints
+            the same way).
+
+    Raises:
+        ValueError: If it is not a real number, is not finite (an int too
+            large for a float included), is below 0 or is above at_most.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(number) or number < 0 or (at_most is not None and number > at_most):
+        bound = "0 or more" if at_most is None else f"from 0 to {at_most:g}"
+        raise ValueError(f"{name} must be a finite number {bound}, got {value!r}")
+    return number + 0.0
+
+
+# Where a cell's k comes from (KCell.source): the cell's own k-hat; its band's
+# k, for a category cell with too few candidates; or the k of every candidate,
+# for a band that holds none
+_K_CELL_SOURCES = ("own", "band", "overall")
+
+
+@dataclass(frozen=True)
+class KCell:
+    """
+    One cell of the per-category k table: the k the table gives its pairs, and where that k came from.
+
+    Checked and normalised on construction: count is a whole number, 0 or
+    more; measured is None exactly when count is 0, and otherwise a finite
+    number, 0 or more; k is a number from 0 to 1; source is "own", "band" or
+    "overall"; and an "own" cell's k is its measured k-hat held at 1 at most.
+    measured and k are stored as floats and count as an int, so equal cells
+    compare and hash alike however they were given.
+
+    Attributes:
+        count (int): How many candidates the backtest measured in the cell.
+        measured (float | None): Their k-hat before the 0-1 bound; None with no candidates.
+        k (float): The k the cell gives, in [0, 1].
+        source (str): "own" (the cell's k-hat), "band" (too few candidates: the
+            band's k) or "overall" (a band with none: every candidate's k).
+
+    Raises:
+        ValueError: If a field breaks a rule above, naming it.
+    """
+    count: int
+    measured: float | None
+    k: float
+    source: str
+
+    def __post_init__(self) -> None:
+        """
+        Check every field and normalise it in place (the object is frozen).
+
+        Raises:
+            ValueError: If a field breaks a rule of the class's description.
+        """
+        count = self.count
+        if isinstance(count, bool) or not isinstance(count, numbers.Integral) or count < 0:
+            raise ValueError(f"count must be a whole number, 0 or more, got {count!r}")
+        object.__setattr__(self, "count", int(count))
+        if (self.measured is None) != (self.count == 0):
+            raise ValueError("measured must be None exactly when the cell holds no "
+                             f"candidates, got count {self.count} with measured "
+                             f"{self.measured!r}")
+        if self.measured is not None:
+            object.__setattr__(self, "measured", _table_number(self.measured, "measured"))
+        object.__setattr__(self, "k", _table_number(self.k, "k", at_most=1.0))
+        if not isinstance(self.source, str) or self.source not in _K_CELL_SOURCES:
+            raise ValueError(f"source must be one of {', '.join(_K_CELL_SOURCES)}, "
+                             f"got {self.source!r}")
+        # A cell that uses its own k-hat uses exactly that, held at 1 at most
+        if self.source == "own" and (self.measured is None
+                                     or self.k != min(1.0, self.measured)):
+            raise ValueError("an own cell's k must be its measured k-hat held at 1 at most, "
+                             f"got k {self.k!r} with measured {self.measured!r}")
+
+
+@dataclass(frozen=True, repr=False)
+class KTable:
+    """
+    Per-category k: one k per Kalshi category in each mid-spread band, measured by the backtest.
+
+    Frozen and built of tuples, so a LiveSettings holding one stays hashable
+    and compares by value. Checked and normalised on construction:
+    - overall is an "own" cell with at least one candidate;
+    - bands holds CATEGORY_K_BAND_COUNT cells, lowest band first, each "own"
+      when it holds candidates and "overall" (at the overall k) when it
+      holds none;
+    - each category's name is a printable string that is not blank, with no
+      spaces around it and never two spaces in a row (check_filter_name, the
+      rule the excluded categories' names follow, so a name prints on a page
+      as itself), no name appears twice, and the rows are stored sorted by
+      name;
+    - each category holds CATEGORY_K_BAND_COUNT cells, each "own" when it
+      holds at least one candidate and at least min_count of them, and
+      otherwise "band" (at its band's k);
+    - min_count is a finite number, 0 or more, and built_from one printable
+      line;
+    - the table's compact JSON (k_table_text) is at most K_TABLE_MAX_BYTES,
+      so every table there is can be read back through load_k_table_json.
+    Its repr names it by its digest rather than printing every cell, so a
+    message that shows a LiveSettings stays one short line.
+
+    Attributes:
+        cells (tuple[tuple[str, tuple[KCell, ...]], ...]): Each category the
+            backtest saw, sorted by name, with one cell per band, lowest first.
+        bands (tuple[KCell, ...]): Each band over every candidate (a series the
+            listing lacks included): the k a cell with too few candidates, or
+            a category the table lacks, gets.
+        overall (KCell): Every candidate: the k a band with none gets.
+        min_count (float): The 30th percentile of the non-empty cells' counts
+            (CATEGORY_K_MIN_COUNT_PERCENTILE); 0 when no category cell holds
+            any.
+        built_from (str): What the backtest measured it on, one printable line.
+
+    Raises:
+        ValueError: If any part breaks a rule above, naming the first one.
+    """
+    cells: tuple[tuple[str, tuple[KCell, ...]], ...]
+    bands: tuple[KCell, ...]
+    overall: KCell
+    min_count: float
+    built_from: str
+
+    def __post_init__(self) -> None:
+        """
+        Check every part of the table and normalise it in place (the object is frozen).
+
+        Raises:
+            ValueError: If any part breaks a rule of the class's description.
+        """
+        overall = self.overall
+        if not isinstance(overall, KCell) or overall.source != "own" or overall.count < 1:
+            raise ValueError("overall must be an own cell measured on at least one "
+                             f"candidate, got {overall!r}")
+        bands = _k_row(self.bands, "bands")
+        for band, cell in enumerate(bands):
+            # A band with candidates uses their k-hat; a band with none, every candidate's
+            if cell.source == "band" or (cell.source == "overall") != (cell.count == 0):
+                raise ValueError(f"bands, {_k_band_text(band)}: a band's cell must be own "
+                                 f"with candidates and overall without, got {cell!r}")
+            if cell.source == "overall" and cell.k != overall.k:
+                raise ValueError(f"bands, {_k_band_text(band)}: an overall cell's k must be "
+                                 f"the overall k {overall.k!r}, got {cell.k!r}")
+        min_count = _table_number(self.min_count, "min_count")
+        if not isinstance(self.cells, (tuple, list)):
+            raise ValueError(f"cells must be a tuple of (name, cells) rows, got {self.cells!r}")
+        rows = []
+        for item in self.cells:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise ValueError(f"each row of cells must be (name, cells), got {item!r}")
+            name, row = item
+            if not isinstance(name, str) or not name.strip() or not name.isprintable():
+                raise ValueError(f"a category's name must be printable text, got {name!r}")
+            # No spaces around it and never two in a row, as an excluded
+            # category's name: a lookup matches names exactly, so "Politics "
+            # would be a second category beside "Politics"
+            check_filter_name(name, "a category's name")
+            row = _k_row(row, f"{name!r}")
+            for band, cell in enumerate(row):
+                # A cell uses its own k-hat only with enough candidates
+                own = cell.count >= 1 and cell.count >= min_count
+                if cell.source != ("own" if own else "band"):
+                    raise ValueError(
+                        f"{name!r}, {_k_band_text(band)}: a cell with {cell.count} "
+                        f"candidates (at least {min_count:g} use their own k-hat) must be "
+                        f"{'own' if own else 'band'}, got {cell.source!r}")
+                if cell.source == "band" and cell.k != bands[band].k:
+                    raise ValueError(f"{name!r}, {_k_band_text(band)}: a band cell's k must "
+                                     f"be its band's k {bands[band].k!r}, got {cell.k!r}")
+            rows.append((name, row))
+        seen: set[str] = set()
+        for name, _ in rows:
+            if name in seen:
+                raise ValueError(f"the category {name!r} is given twice")
+            seen.add(name)
+        if not isinstance(self.built_from, str) or not self.built_from.strip() \
+                or not self.built_from.isprintable():
+            raise ValueError(f"built_from must be one printable line, got {self.built_from!r}")
+        object.__setattr__(self, "cells", tuple(sorted(rows, key=lambda row: row[0])))
+        object.__setattr__(self, "bands", bands)
+        object.__setattr__(self, "min_count", min_count)
+        size = len(k_table_text(self))
+        if size > K_TABLE_MAX_BYTES:
+            raise ValueError(f"the table's JSON is {size} bytes, over the "
+                             f"{K_TABLE_MAX_BYTES}-byte limit (K_TABLE_MAX_BYTES)")
+
+    def __repr__(self) -> str:
+        """
+        Name the table by its digest, its count of categories and where it came from.
+
+        Returns:
+            str: E.g. "KTable(3f9a1c2b5d6e7f80, 9 categories, built from ...)".
+        """
+        count = len(self.cells)
+        return (f"KTable({self.digest}, {count} {'category' if count == 1 else 'categories'}, "
+                f"built from {self.built_from!r})")
+
+    def lookup(self, category: str | None, mid_spread: float | None) -> KCell | None:
+        """
+        Return the cell a pair of this category and mid spread reads its k from.
+
+        The category's own cell in the band of the mid spread; for a category
+        the table lacks, that band's cell (every category together).
+
+        Args:
+            category (str | None): The pair's Kalshi category, matched
+                exactly; None when it has none.
+            mid_spread (float | None): The pair's mid spread, in dollars
+                (time_series_mid_spread).
+
+        Returns:
+            KCell | None: The cell; None with no category or no band
+                (category_k_band).
+        """
+        band = category_k_band(mid_spread)
+        if band is None or not isinstance(category, str):
+            return None
+        row = next((cells for name, cells in self.cells if name == category), None)
+        return self.bands[band] if row is None else row[band]
+
+    @property
+    def smallest_k(self) -> float:
+        """
+        Return the lowest k any pair could get from the table.
+
+        Every category cell and every band's cell (what a category the table
+        lacks gets); the overall cell is reached only through a band's cell.
+
+        Returns:
+            float: The lowest k, in [0, 1].
+        """
+        return min(cell.k for cell in self._reachable_cells())
+
+    @property
+    def largest_k(self) -> float:
+        """
+        Return the highest k any pair could get from the table.
+
+        Returns:
+            float: The highest k, in [0, 1], over the cells smallest_k reads.
+        """
+        return max(cell.k for cell in self._reachable_cells())
+
+    @property
+    def digest(self) -> str:
+        """
+        Return the first 16 hex digits of the SHA-256 of the table's compact JSON (k_table_text).
+
+        Equal tables give the same digest, and any change to a count, a k, a
+        name or the line it was built from gives another.
+
+        Returns:
+            str: 16 lowercase hex digits.
+        """
+        return hashlib.sha256(k_table_text(self).encode("ascii")).hexdigest()[:16]
+
+    def _reachable_cells(self) -> list[KCell]:
+        """
+        List the cells a lookup can return: every category's and every band's.
+
+        Returns:
+            list[KCell]: The cells, categories first.
+        """
+        return [cell for _, row in self.cells for cell in row] + list(self.bands)
+
+
+def _k_row(row, where: str) -> tuple[KCell, ...]:
+    """
+    Check one row of the per-category k table: a cell for each band.
+
+    Args:
+        row: The row as given (a tuple or a list).
+        where (str): Which row it is ("bands" or a category's name), for the message.
+
+    Returns:
+        tuple[KCell, ...]: The row as a tuple.
+
+    Raises:
+        ValueError: If it is not a tuple or list of CATEGORY_K_BAND_COUNT KCells.
+    """
+    if not isinstance(row, (tuple, list)) or len(row) != CATEGORY_K_BAND_COUNT \
+            or not all(isinstance(cell, KCell) for cell in row):
+        raise ValueError(f"{where} must hold {CATEGORY_K_BAND_COUNT} cells, one per band, "
+                         f"got {row!r}")
+    return tuple(row)
+
+
+# The keys of a k table's JSON object and of each cell's, in the order
+# k_table_to_json writes them
+_K_TABLE_KEYS = ("format", "built_from", "min_count", "overall", "bands", "cells")
+_K_CELL_KEYS = ("count", "measured", "k", "source")
+
+
+def _k_cell_json(cell: KCell) -> dict:
+    """
+    Write one cell of a per-category k table as a JSON object.
+
+    Args:
+        cell (KCell): The cell.
+
+    Returns:
+        dict: Its count, measured, k and source.
+    """
+    return {"count": cell.count, "measured": cell.measured, "k": cell.k, "source": cell.source}
+
+
+def k_table_to_json(table: KTable) -> dict:
+    """
+    Write a per-category k table as a JSON object: how it is saved and passed on.
+
+    The saved live defaults hold the table in this shape (live_toggle_values),
+    and k_table_from_json reads it back as an equal table. The object holds
+    "format" (K_TABLE_FORMAT), "built_from", "min_count", "overall" (a cell),
+    "bands" (a list of a cell per band, lowest first) and "cells" (each
+    category's name, in name order, mapped to its list of a cell per band);
+    each cell holds "count", "measured", "k" and "source".
+
+    Args:
+        table (KTable): The table.
+
+    Returns:
+        dict: The object, which json.dumps writes as it is.
+    """
+    return {
+        "format": K_TABLE_FORMAT,
+        "built_from": table.built_from,
+        "min_count": table.min_count,
+        "overall": _k_cell_json(table.overall),
+        "bands": [_k_cell_json(cell) for cell in table.bands],
+        "cells": {name: [_k_cell_json(cell) for cell in row] for name, row in table.cells},
+    }
+
+
+def k_table_text(table: KTable) -> str:
+    """
+    Write a per-category k table as one line of compact JSON, keys sorted, ASCII only.
+
+    The table's one text: its digest (KTable.digest) hashes it, and KTable
+    refuses a table whose text is over K_TABLE_MAX_BYTES, so
+    load_k_table_json reads every table back from this text.
+
+    Args:
+        table (KTable): The table.
+
+    Returns:
+        str: k_table_to_json's object as JSON, with no spaces.
+    """
+    return json.dumps(k_table_to_json(table), sort_keys=True, separators=(",", ":"),
+                      allow_nan=False)
+
+
+def _json_kind(value) -> str:
+    """
+    Say what kind of JSON value json.loads read, for a refusal's message.
+
+    Args:
+        value: The value.
+
+    Returns:
+        str: "an object", "a list", "a string", "true or false", "null" or "a number".
+    """
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, list):
+        return "a list"
+    if isinstance(value, str):
+        return "a string"
+    if isinstance(value, bool):
+        return "true or false"
+    return "null" if value is None else "a number"
+
+
+def _exact_keys(obj: dict, keys: tuple[str, ...], where: str) -> None:
+    """
+    Refuse a JSON object of the per-category k table that lacks a key or holds another.
+
+    Args:
+        obj (dict): The object.
+        keys (tuple[str, ...]): Exactly the keys it must hold.
+        where (str): Which object it is, for the message.
+
+    Raises:
+        ValueError: Naming the first key missing, or else the first unknown key.
+    """
+    missing = [key for key in keys if key not in obj]
+    if missing:
+        raise ValueError(f'{where} lacks "{missing[0]}"')
+    unknown = sorted(set(obj) - set(keys))
+    if unknown:
+        raise ValueError(f"{where} holds an unknown key {unknown[0]!r}")
+
+
+def _k_cell_from_json(value, where: str) -> KCell:
+    """
+    Read one cell of a per-category k table from its JSON object.
+
+    Args:
+        value: The cell as json.loads read it.
+        where (str): Which cell it is, for the message.
+
+    Returns:
+        KCell: The cell.
+
+    Raises:
+        ValueError: If it is not an object with exactly the cell's keys, a
+            count is not a whole number, measured is neither a number nor
+            null, k is not a number or source is not a string (each named),
+            or KCell refuses it.
+    """
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be an object, got {_json_kind(value)}")
+    _exact_keys(value, _K_CELL_KEYS, where)
+    count, measured, k, source = (value[key] for key in _K_CELL_KEYS)
+    # type() refuses a JSON true or false, which Python counts as a number
+    if type(count) is not int:
+        raise ValueError(f'{where}: "count" must be a whole number, got {count!r}')
+    if measured is not None and type(measured) not in (int, float):
+        raise ValueError(f'{where}: "measured" must be a number or null, got {measured!r}')
+    if type(k) not in (int, float):
+        raise ValueError(f'{where}: "k" must be a number, got {k!r}')
+    if not isinstance(source, str):
+        raise ValueError(f'{where}: "source" must be a string, got {source!r}')
+    try:
+        return KCell(count=count, measured=measured, k=k, source=source)
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+
+
+def _k_table_from_json(obj) -> KTable:
+    """
+    Read a per-category k table from its JSON object, naming the first problem (k_table_from_json).
+
+    Args:
+        obj: The table as json.loads read it.
+
+    Returns:
+        KTable: The table.
+
+    Raises:
+        ValueError: Naming the first problem with its shape, its types or its values.
+    """
+    if not isinstance(obj, dict):
+        raise ValueError(f"a k table must be an object, got {_json_kind(obj)}")
+    _exact_keys(obj, _K_TABLE_KEYS, "the k table")
+    if obj["format"] != K_TABLE_FORMAT:
+        raise ValueError(f'the k table\'s "format" must be {K_TABLE_FORMAT!r}, '
+                         f'got {obj["format"]!r}')
+    if not isinstance(obj["built_from"], str):
+        raise ValueError(f'the k table\'s "built_from" must be a string, '
+                         f'got {obj["built_from"]!r}')
+    if type(obj["min_count"]) not in (int, float):
+        raise ValueError(f'the k table\'s "min_count" must be a number, '
+                         f'got {obj["min_count"]!r}')
+    bands, cells = obj["bands"], obj["cells"]
+    if not isinstance(bands, list) or len(bands) != CATEGORY_K_BAND_COUNT:
+        raise ValueError(f'the k table\'s "bands" must be a list of {CATEGORY_K_BAND_COUNT} '
+                         f"cells, got {_json_kind(bands)}"
+                         + (f" of {len(bands)}" if isinstance(bands, list) else ""))
+    if not isinstance(cells, dict):
+        raise ValueError(f'the k table\'s "cells" must be an object, got {_json_kind(cells)}')
+    rows = []
+    for name, row in cells.items():
+        if not isinstance(row, list) or len(row) != CATEGORY_K_BAND_COUNT:
+            raise ValueError(f'the k table\'s "cells" {name!r} must be a list of '
+                             f"{CATEGORY_K_BAND_COUNT} cells, got {_json_kind(row)}"
+                             + (f" of {len(row)}" if isinstance(row, list) else ""))
+        rows.append((name, tuple(_k_cell_from_json(cell, f"{name!r}, {_k_band_text(band)}")
+                                 for band, cell in enumerate(row))))
+    return KTable(
+        cells=tuple(rows),
+        bands=tuple(_k_cell_from_json(cell, f"bands, {_k_band_text(band)}")
+                    for band, cell in enumerate(bands)),
+        overall=_k_cell_from_json(obj["overall"], "overall"),
+        min_count=obj["min_count"],
+        built_from=obj["built_from"],
+    )
+
+
+def k_table_from_json(obj) -> KTable:
+    """
+    Read a per-category k table from its JSON object (k_table_to_json's shape), or refuse it.
+
+    The one reader of a table already parsed: the saved live defaults go
+    straight through it (_settings_from_toggles), and load_k_table_json
+    parses text into it. It checks the format tag, that every object holds
+    exactly its keys, every list its length, and every value its JSON type
+    (a JSON true or false is never a number), then KTable and KCell check
+    the values. Whatever slips past those checks (a KeyError, IndexError,
+    AttributeError or TypeError) is refused too, so a damaged table can only
+    ever be a refusal.
+
+    Args:
+        obj: The table as json.loads read it.
+
+    Returns:
+        KTable: The table, equal to the one k_table_to_json wrote.
+
+    Raises:
+        ValueError: Naming the first problem.
+    """
+    try:
+        return _k_table_from_json(obj)
+    except (KeyError, IndexError, AttributeError, TypeError) as exc:
+        raise ValueError(f"the k table cannot be read ({type(exc).__name__}: {exc})") from exc
+
+
+def load_k_table_json(text: str) -> KTable:
+    """
+    Read a per-category k table from its JSON text, or refuse it: the one strict loader of table text.
+
+    Refuses text over K_TABLE_MAX_BYTES (as UTF-8) before parsing it, then
+    parses it with the same guards as the saved live defaults: a key given
+    twice is refused (_unique_keys, the saved file's own guard), and so are
+    NaN, Infinity and -Infinity (_no_table_constant, which refuses what the
+    saved file's _no_constant refuses, in words that name a table). Text
+    nested too deeply to parse is refused rather than crashing. The parsed
+    object goes through k_table_from_json.
+
+    Args:
+        text (str): The JSON text, e.g. k_table_text's.
+
+    Returns:
+        KTable: The table.
+
+    Raises:
+        ValueError: If the text is not a str, cannot be written as UTF-8, is
+            over K_TABLE_MAX_BYTES, is not JSON (json.JSONDecodeError is a
+            ValueError), breaks a guard above, or k_table_from_json refuses
+            what it holds.
+    """
+    if not isinstance(text, str):
+        raise ValueError(f"a k table must be given as JSON text, got {type(text).__name__}")
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"the k table's text is not valid Unicode ({exc})") from exc
+    if size > K_TABLE_MAX_BYTES:
+        raise ValueError(f"the k table's text is {size} bytes, over the {K_TABLE_MAX_BYTES}-byte "
+                         "limit (K_TABLE_MAX_BYTES)")
+    try:
+        obj = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_no_table_constant)
+    except RecursionError as exc:
+        raise ValueError("the k table's text is nested too deeply to read") from exc
+    return k_table_from_json(obj)
+
+
 @dataclass(frozen=True)
 class LiveSettings:
     """
@@ -3630,6 +4277,16 @@ class LiveSettings:
             applies it through closes_far_enough; the backtest applies the
             same test at each Monday checkpoint, at its own value of the
             setting (backtester._find_entry), never this field.
+        category_k (KTable | None): Per-category k: the table the backtest
+            measured, one k per Kalshi category in each band of mid spread,
+            which pair_interval_discount reads a pair's k from; None
+            (default) is off. While it is on, the toggles in
+            CATEGORY_K_FIXED_TOGGLES must hold their values there (tier
+            floors off, band 0-1, nothing excluded, no minimum price
+            movement, no selling, "Skip if closing within" off), and any
+            other value is refused, naming each; Rebalance, Rebalance until,
+            k and the size cap stay free. A saved file that leaves it out
+            reads it as off.
         origin (str): Where these toggles' defaults were read: the saved defaults
             file with when (and from what) it was saved, or LIVE_DEFAULTS_FROM_CONFIG
             for toggles built from this module's constants (the default).
@@ -3639,8 +4296,9 @@ class LiveSettings:
     Raises:
         ValueError: If any field is out of range or of the wrong type; if a
             category is written as a tag tied to a category
-            (_check_category_names); or if a tied tag has a blank half or
-            names "any" as its tag (_check_tied_tags).
+            (_check_category_names); if a tied tag has a blank half or
+            names "any" as its tag (_check_tied_tags); or if per-category k
+            is on while a toggle it holds fixed has another value.
     """
     tier_floors: bool
     spread_band: tuple[float, float]
@@ -3654,6 +4312,7 @@ class LiveSettings:
     sell_at: float | None = None
     sell_min_days: int | None = None
     buy_min_days_to_close: int | None = None
+    category_k: KTable | None = None
     origin: str = field(default=LIVE_DEFAULTS_FROM_CONFIG, compare=False)
 
     def __post_init__(self) -> None:
@@ -3736,6 +4395,19 @@ class LiveSettings:
             raise ValueError("buy_min_days_to_close must be "
                              f"{', '.join(str(d) for d in choices[:-1])} or {choices[-1]} "
                              f"days, or {off} for off, got {days!r}")
+        if self.category_k is not None:
+            if not isinstance(self.category_k, KTable):
+                raise ValueError(f"category_k must be a k table or None, got {self.category_k!r}")
+            # Per-category k holds every toggle but Rebalance, Rebalance until,
+            # k and the size cap at one value; a mix is refused, naming each
+            # (read after the checks above, so each value is in its normal form)
+            wrong = [f"{name} {getattr(self, name)!r}"
+                     for name, value in CATEGORY_K_FIXED_TOGGLES.items()
+                     if getattr(self, name) != value]
+            if wrong:
+                raise ValueError("per-category k needs " + ", ".join(
+                    f"{n} {v!r}" for n, v in CATEGORY_K_FIXED_TOGGLES.items())
+                    + f"; got {', '.join(wrong)}")
         # One printable line: no newline, control, zero-width or text-direction
         # character, so it prints on one log line and cannot pass for other
         # text. Printable is not HTML-safe: a web page must still escape it
@@ -3744,15 +4416,50 @@ class LiveSettings:
             raise ValueError(f"origin must be a printable description, got {self.origin!r}")
 
 
-# The twelve toggles by field name: every LiveSettings field except origin
+# The thirteen toggles by field name: every LiveSettings field except origin
 LIVE_TOGGLE_FIELDS = tuple(f.name for f in fields(LiveSettings) if f.compare)
+
+
+def live_toggle_values(toggles: LiveSettings) -> dict:
+    """
+    Each live toggle's value in a form JSON can hold: a k table as k_table_to_json, a tuple as a list.
+
+    save_live_defaults writes these into live_defaults.json, and the defaults
+    server hashes them (defaults_server._fingerprint) to tell whether the saved
+    defaults changed under an open page. One mapping, so the two never disagree.
+    Its parameter is not named settings: that name is kept for a run's own
+    toggles (tests/test_strategy.py pins how a function taking settings is
+    called), and the server hands this the saved defaults or a proposal.
+
+    Args:
+        toggles (LiveSettings): Any set of live toggles: the defaults being
+            saved, the saved defaults, or the values an outdated file is read as.
+
+    Returns:
+        dict: Every name in LIVE_TOGGLE_FIELDS, in that order, mapped to its
+            value: the per-category k table (category_k) as k_table_to_json's
+            object, the spread band and any excluded names as lists, and
+            every other value as LiveSettings holds it.
+    """
+    values = {}
+    for name in LIVE_TOGGLE_FIELDS:
+        value = getattr(toggles, name)
+        if isinstance(value, KTable):
+            value = k_table_to_json(value)
+        elif isinstance(value, tuple):
+            # JSON has no tuples
+            value = list(value)
+        values[name] = value
+    return values
+
 
 # Toggles a saved file may leave out. A missing one reads as its LiveSettings
 # default (all off, whatever config.py ships), since nobody confirmed a value
 # for it in that file, except a toggle in _UNSAVED_TOGGLE_VALUES.
 # save_live_defaults leaves one out while it is at its default, except those.
+# So a file saved with per-category k off (category_k) holds no key for it
 _OPTIONAL_TOGGLES = ("rebalance", "min_price_move", "rebalance_min_days_to_maturity",
-                     "sell_at", "sell_min_days", "buy_min_days_to_close")
+                     "sell_at", "sell_min_days", "buy_min_days_to_close", "category_k")
 # The optional toggles a file that leaves them out reads as something other
 # than off, and what each then reads as: "Skip if closing within" reads as
 # 7 days in a file saved before the setting existed. save_live_defaults always
@@ -3951,21 +4658,24 @@ class _RetiredSettings(ValueError):
 
 def live_settings() -> LiveSettings:
     """
-    Return config.py's own twelve toggle constants as LiveSettings, validated.
+    Return config.py's own thirteen toggle constants as LiveSettings, validated.
 
     Read at call time, so a test that monkeypatches a constant here takes
     effect. It is NOT the live defaults: a live run starts only from the saved
     ones (live_defaults()). It is what a live entry point falls back to when a
     caller hands it no settings — tests and direct library calls only, since
     the AST pin makes every live call path hand the run's settings — and what
-    tests save as the defaults they run under (tests/conftest.py).
+    tests save as the defaults they run under (tests/conftest.py). Per-category
+    k (CATEGORY_K) ships off; a table set there needs the toggles it holds
+    fixed (CATEGORY_K_FIXED_TOGGLES) set to match, or LiveSettings refuses it.
 
     Returns:
         LiveSettings: Built from this module's toggle constants; its origin is
             LIVE_DEFAULTS_FROM_CONFIG.
 
     Raises:
-        ValueError: If any constant is out of range.
+        ValueError: If any constant is out of range, or CATEGORY_K is set
+            while a toggle it holds fixed has another value.
     """
     return LiveSettings(
         tier_floors=TIME_SERIES_TIER_FLOORS,
@@ -3980,6 +4690,7 @@ def live_settings() -> LiveSettings:
         sell_at=SELL_AT,
         sell_min_days=SELL_MIN_DAYS,
         buy_min_days_to_close=BUY_MIN_DAYS_TO_CLOSE,
+        category_k=CATEGORY_K,
     )
 
 
@@ -4024,7 +4735,8 @@ def _unique_keys(pairs: list) -> dict:
     Build a JSON object for json.loads, refusing a key given twice.
 
     json.loads' default keeps the last of two equal keys without a word; the
-    saved defaults must say one thing only.
+    saved defaults, and a per-category k table's text (load_k_table_json),
+    must say one thing only.
 
     Args:
         pairs (list): The object's (key, value) pairs, in file order.
@@ -4056,6 +4768,24 @@ def _no_constant(name: str):
     raise ValueError(f"{name} is not a number the saved live defaults may hold")
 
 
+def _no_table_constant(name: str):
+    """
+    Refuse NaN, Infinity and -Infinity in a per-category k table's text.
+
+    The table's own form of _no_constant, which guards the saved file:
+    load_k_table_json parses with it, so the refusal names a table rather
+    than the saved live defaults, which a table given on the command line
+    (main.py --category-k) is not.
+
+    Args:
+        name (str): The constant's spelling in the text.
+
+    Raises:
+        ValueError: Always.
+    """
+    raise ValueError(f"{name} is not a number a k table may hold")
+
+
 def _filter_names(value, name: str) -> None:
     """
     Refuse a category or tag name that is not printable, before LiveSettings strips it.
@@ -4083,7 +4813,7 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     """
     Turn a saved file's "settings" object into LiveSettings, or refuse it.
 
-    Checks what LiveSettings cannot see in JSON: exactly the twelve toggle
+    Checks what LiveSettings cannot see in JSON: exactly the thirteen toggle
     names (a toggle in _OPTIONAL_TOGGLES may be left out, and then takes its
     LiveSettings default, off, except buy_min_days_to_close, which a file
     saved before it existed leaves out and which then reads as
@@ -4091,8 +4821,11 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     band of two real numbers (LiveSettings would read a JSON true as 1), no
     JSON true or false as a sell level, minimum of days, minimum price move,
     rebalance-until days or skip-if-closing-within days (refused here so the
-    error names the field), and printable filter names. LiveSettings then
-    validates every value.
+    error names the field), and printable filter names. A per-category k
+    table (category_k, a JSON object; null or left out is off) is read
+    through k_table_from_json, which checks its shape and KTable its
+    values. LiveSettings then validates every value, the toggles a table
+    holds fixed included.
 
     Args:
         raw: The file's "settings" value, as json.loads returned it.
@@ -4124,6 +4857,13 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
             raise ValueError(f'"{name}" must be a number or null, got {raw[name]!r}')
     for name in ("exclude_categories", "exclude_tags"):
         _filter_names(raw[name], name)
+    # The table travels as a JSON object; k_table_from_json checks its shape
+    # and KTable its values, and LiveSettings the toggles held with it
+    if raw.get("category_k") is not None:
+        try:
+            raw = {**raw, "category_k": k_table_from_json(raw["category_k"])}
+        except ValueError as exc:
+            raise ValueError(f'"category_k": {exc}') from exc
     # A toggle left out by a file saved before it existed reads as the value
     # chosen for such files, not as off
     unsaved = {name: value for name, value in _UNSAVED_TOGGLE_VALUES.items()
@@ -4299,9 +5039,16 @@ def _retired_proposal(raw: dict, origin: str
             rebalance_min_days_to_maturity beside the Rebalance ones), or a
             key of the new category/tag filter that no version saved beside a
             retired filter key (_RETIRED_FILTER_COMPANIONS: exclude_categories
-            or exclude_tags beside categories, exclude_tags beside tags), so
-            it says two things at once.
+            or exclude_tags beside categories, exclude_tags beside tags), or a
+            per-category k table (category_k), which no version saved beside
+            any retired setting, so it says two things at once (a null
+            category_k is per-category k off, read as any saved file reads it).
     """
+    # No version that saved a retired setting had per-category k
+    if raw.get("category_k") is not None:
+        raise ValueError("it also holds a per-category k table (category_k), which no "
+                         "version saved beside "
+                         f"{', '.join(name for name in _RETIRED_TOGGLES if name in raw)}")
     toggles = {name: value for name, value in raw.items() if name not in _RETIRED_TOGGLES}
     # Two filters at once cannot be read as one: a retired filter key beside
     # a new filter key no version ever saved with it has no reading
@@ -4551,7 +5298,7 @@ def read_saved_live_defaults() -> LiveSettings | None:
     - "format": LIVE_DEFAULTS_FORMAT;
     - "saved_at": UTC, e.g. 2026-09-27T21:05:13Z;
     - "source": a note (live_defaults_source's rules);
-    - "settings": the twelve toggles by LiveSettings field name. tier_floors is
+    - "settings": the thirteen toggles by LiveSettings field name. tier_floors is
       true/false, spread_band is [floor, ceiling], interval_discount and
       size_cap are numbers (the cap as a fraction),
       exclude_categories is null (none excluded) or a list of names,
@@ -4563,7 +5310,8 @@ def read_saved_live_defaults() -> LiveSettings | None:
       sell_min_days (whole days) are numbers, or null or left out for off.
       buy_min_days_to_close is 3, 7 or 14 (days), or null for off; left out
       (a file saved before the setting existed) it reads as 7
-      (BUY_MIN_DAYS_TO_CLOSE_DEFAULT).
+      (BUY_MIN_DAYS_TO_CLOSE_DEFAULT). category_k is a per-category k table
+      (k_table_to_json's object), or null or left out for off.
 
     Refused on top of that: a repeated key, NaN or Infinity, a file over
     LIVE_DEFAULTS_MAX_BYTES, any value LiveSettings rejects, and anything at
@@ -4712,6 +5460,91 @@ def _saved_text(record: dict) -> str:
     return "{\n" + ",\n".join(top) + "\n}\n"
 
 
+def _staged_live_defaults(settings: LiveSettings, source: str) -> tuple[str, LiveSettings]:
+    """
+    Build the saved file's text for settings and check that it reads back as them: the save check.
+
+    The one check before a save, which save_live_defaults runs before it
+    writes and stage_live_defaults runs alone. The record holds every toggle
+    as live_toggle_values writes it, but that a toggle in _OPTIONAL_TOGGLES is
+    left out while it is at its default (except one in
+    _UNSAVED_TOGGLE_VALUES, buy_min_days_to_close, which is always written,
+    as null for off, since a file that leaves it out reads it as
+    BUY_MIN_DAYS_TO_CLOSE_DEFAULT, 7 days), and the save time is now. Its
+    text is parsed exactly as read_saved_live_defaults will parse the file,
+    and must read back equal to settings: LiveSettings takes some values the
+    file's rules refuse (a name that is not printable, a filter too long for
+    LIVE_DEFAULTS_MAX_BYTES), and such a file must never replace the one in
+    place.
+
+    Args:
+        settings (LiveSettings): The defaults to save.
+        source (str): What they were saved from (live_defaults_source's rules).
+
+    Returns:
+        tuple[str, LiveSettings]: The file's text, and the settings it reads
+            back as (equal to settings; their origin names the file).
+
+    Raises:
+        LiveDefaultsError: source is refused, or settings would make a file
+            read_saved_live_defaults refuses or reads differently.
+    """
+    path = LIVE_DEFAULTS_FILE
+    try:
+        source = live_defaults_source(source)
+    except ValueError as exc:
+        raise LiveDefaultsError(f"{path}: not saved: {exc}") from exc
+    # JSON has no tuples or tables: the band, any names and a per-category k
+    # table in the form the file holds them
+    values = live_toggle_values(settings)
+    # An optional toggle is written only when it differs from its default; a
+    # read gives a missing one back as that default (_OPTIONAL_TOGGLES). A key
+    # that reads as something else when missing is always written
+    for name in _OPTIONAL_TOGGLES:
+        if name not in _UNSAVED_TOGGLE_VALUES and values[name] == _TOGGLE_DEFAULTS[name]:
+            del values[name]
+    record = {
+        "format": LIVE_DEFAULTS_FORMAT,
+        "saved_at": datetime.now(UTC).strftime(_SAVED_AT_FORMAT),
+        "source": source,
+        "settings": values,
+    }
+    try:
+        text = _saved_text(record)
+        staged = _settings_from_bytes(text.encode("utf-8"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise LiveDefaultsError(f"{path}: not saved: {exc}") from exc
+    if staged != settings:
+        raise LiveDefaultsError(
+            f"{path}: not saved: it would read back as {staged!r}, not the settings given")
+    return text, staged
+
+
+def stage_live_defaults(settings: LiveSettings, *, source: str) -> LiveSettings:
+    """
+    Check that settings would save, writing nothing: save_live_defaults' own check, run alone.
+
+    Builds the record save_live_defaults would write, renders its text,
+    parses it exactly as read_saved_live_defaults will, and requires that it
+    read back equal to settings (_staged_live_defaults). save_live_defaults
+    runs this same check before it writes anything, so whatever one refuses
+    the other refuses too, with the same message.
+
+    Args:
+        settings (LiveSettings): The defaults a save would write.
+        source (str): What they would be saved from (live_defaults_source's rules).
+
+    Returns:
+        LiveSettings: The settings as the saved file would read back (equal
+            to settings; their origin names the file and the save time).
+
+    Raises:
+        LiveDefaultsError: source is refused, or settings would make a file
+            read_saved_live_defaults refuses or reads differently.
+    """
+    return _staged_live_defaults(settings, source)[1]
+
+
 def save_live_defaults(settings: LiveSettings, *, source: str) -> LiveSettings:
     """
     Write settings as the saved live defaults, and return them as read back.
@@ -4719,25 +5552,28 @@ def save_live_defaults(settings: LiveSettings, *, source: str) -> LiveSettings:
     Its one caller outside the tests is defaults_server's
     _App._post_confirm, on Confirm and save and on Confirm and trade. The
     record's text is first parsed exactly as read_saved_live_defaults
-    will parse it, and must equal settings, so a file the reader would refuse
+    will parse it, and must equal settings (the check stage_live_defaults
+    runs alone: _staged_live_defaults), so a file the reader would refuse
     is never written. It is then written next to the file under a name holding
     this process id, flushed, and renamed over the file, so a reader at the
     same moment sees the old file or the new one, never part of one. The
     directory is flushed too, so the rename survives a power cut. The file is
-    then read back from disk and must equal settings (the twelve toggles;
+    then read back from disk and must equal settings (the thirteen toggles;
     origin is not compared). A toggle in _OPTIONAL_TOGGLES is written only
     when it is not at its default, except one in _UNSAVED_TOGGLE_VALUES
     (buy_min_days_to_close), which is always written, as null for off, since
     a file that leaves it out reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT (7 days);
     if the text ever left that null out, the check of the text above would
-    read it back as 7 and refuse the save. So a file with the other five
+    read it back as 7 and refuse the save. So a file with the other six
     optional toggles off holds the six required toggles and
-    buy_min_days_to_close. Only the twelve toggles' names are written, never one
+    buy_min_days_to_close, and one saved with per-category k off holds no
+    category_k key. Only the thirteen toggles' names are written, never one
     of _RETIRED_TOGGLES, so a save replaces a file an older version saved
-    with one every live run reads. No older version reads a file this one
-    writes: each of them refuses the always-written buy_min_days_to_close as
-    an extra key, and those from before same-title pairs were removed also
-    require same_title_size_cap.
+    with one every live run reads. The version before per-category k reads a
+    file saved with it off as this one does, and refuses one that holds a
+    table (category_k is an extra key there); versions older still refuse
+    the always-written buy_min_days_to_close as an extra key, and those from
+    before same-title pairs were removed also require same_title_size_cap.
 
     Args:
         settings (LiveSettings): The new defaults.
@@ -4753,36 +5589,9 @@ def save_live_defaults(settings: LiveSettings, *, source: str) -> LiveSettings:
             not read back as settings.
     """
     path = LIVE_DEFAULTS_FILE
-    try:
-        source = live_defaults_source(source)
-    except ValueError as exc:
-        raise LiveDefaultsError(f"{path}: not saved: {exc}") from exc
-    values = {name: getattr(settings, name) for name in LIVE_TOGGLE_FIELDS}
-    # An optional toggle is written only when it differs from its default; a
-    # read gives a missing one back as that default (_OPTIONAL_TOGGLES). A key
-    # that reads as something else when missing is always written
-    for name in _OPTIONAL_TOGGLES:
-        if name not in _UNSAVED_TOGGLE_VALUES and values[name] == _TOGGLE_DEFAULTS[name]:
-            del values[name]
-    record = {
-        "format": LIVE_DEFAULTS_FORMAT,
-        "saved_at": datetime.now(UTC).strftime(_SAVED_AT_FORMAT),
-        "source": source,
-        # JSON has no tuples: the band and any names as lists
-        "settings": {k: list(v) if isinstance(v, tuple) else v for k, v in values.items()},
-    }
-    # Parse the text exactly as the reader will before anything is written:
-    # LiveSettings takes some values the file's rules refuse (a name that is
-    # not printable, a filter too long for LIVE_DEFAULTS_MAX_BYTES), and such a
-    # file must never replace the one in place
-    try:
-        text = _saved_text(record)
-        staged = _settings_from_bytes(text.encode("utf-8"))
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise LiveDefaultsError(f"{path}: not saved: {exc}") from exc
-    if staged != settings:
-        raise LiveDefaultsError(
-            f"{path}: not saved: it would read back as {staged!r}, not the settings given")
+    # The save check (stage_live_defaults runs it alone): the text written is
+    # exactly the text that was parsed as the reader will parse it
+    text, _ = _staged_live_defaults(settings, source)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     replaced = False
     try:
@@ -5190,11 +5999,13 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     time-series pairs only, so any other pair type (anything but the exact
     string "time_series") has no chance this can read, whatever its quotes.
 
-    Both callers keep a pair whose chance is None: a live Kelly trim
+    Both Kelly trims keep a pair whose chance is None: a live Kelly trim
     (seller._trim_one, which reaches this only with a pair
     scanner.held_pair_kind reads as time-series) logs one "Not trimming" line
     and plans no sale, and the backtest's (backtester._kelly_trim, on the
     time-series trades the backtest holds) sells nothing.
+    held_pair_kelly_prob, which reads it at a pair's own k, hands a None on
+    to its own caller.
 
     Args:
         pair_type (str): The pair's type.
@@ -5202,7 +6013,9 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
         no_ask_a (float): Market A's best NO ask (1 minus its best YES bid).
         yes_ask_b (float): Market B's best YES ask.
         no_ask_b (float): Market B's best NO ask.
-        k (float): The share of the mid spread the model believes, in (0, 1].
+        k (float): The share of the mid spread the model believes, in [0, 1]
+            (a run's k is never 0, but a cell of a per-category k table can
+            be: held_pair_kelly_prob).
 
     Returns:
         float | None: The chance, in [0, 1]. None for any other pair type,
@@ -5228,6 +6041,75 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     if not spread > PRICE_EPSILON:
         return None
     return time_series_profit_prob(spread, k)
+
+
+def pair_interval_discount(settings: LiveSettings, category: str | None,
+                           mid_spread: float | None) -> float | None:
+    """
+    Return the k the run's settings give one time-series pair; None when they give none.
+
+    The run's k (settings.interval_discount) while per-category k is off.
+    With it on, the k the run's table gives the pair's category in the band
+    of its mid spread (KTable.lookup): the cell's own k-hat, its band's k, or
+    the overall k; None when per-category k is on and the pair has no
+    category or no usable mid spread. The sell warnings
+    (rebalance_change_warnings) read a pair's k here, and so does
+    held_pair_kelly_prob, so neither reads it differently.
+
+    Args:
+        settings (LiveSettings): The run's toggles.
+        category (str | None): The pair's Kalshi category; None when it has
+            none (its series is not in Kalshi's category listing).
+        mid_spread (float | None): The pair's mid spread, in dollars
+            (time_series_mid_spread); None when it has none.
+
+    Returns:
+        float | None: The k, in [0, 1] (the run's k is in (0, 1]); None with
+            per-category k on and no category or no band for the pair.
+    """
+    if settings.category_k is None:
+        return settings.interval_discount
+    cell = settings.category_k.lookup(category, mid_spread)
+    return None if cell is None else cell.k
+
+
+def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
+                         yes_ask_b: float, no_ask_b: float, *,
+                         settings: LiveSettings, category: str | None) -> float | None:
+    """
+    Return held_pair_win_prob at the pair's own k, read at these four asks' mid spread.
+
+    The pair's k is pair_interval_discount's, at the mid spread of the same
+    four asks held_pair_win_prob reads, so the band the k comes from and the
+    chance it prices always come from one set of quotes. With per-category k
+    off it returns exactly what held_pair_win_prob returns at the run's k,
+    for any input: a pair of another type, or a quote that is not a finite
+    number, reads as no chance before any mid spread is worked out, as
+    there.
+
+    Args:
+        pair_type (str): The pair's type.
+        yes_ask_a (float): Market A's (the earlier deadline's) best YES ask, in dollars.
+        no_ask_a (float): Market A's best NO ask (1 minus its best YES bid).
+        yes_ask_b (float): Market B's (the later deadline's) best YES ask.
+        no_ask_b (float): Market B's best NO ask.
+        settings (LiveSettings): The run's toggles.
+        category (str | None): The pair's Kalshi category; None when it has none.
+
+    Returns:
+        float | None: The chance, in [0, 1]; None when the pair has no k
+            (pair_interval_discount) or held_pair_win_prob reads no chance.
+    """
+    # held_pair_win_prob's own first two refusals, in its order, so a quote it
+    # turns away never reaches the mid spread below
+    if pair_type != "time_series":
+        return None
+    if not all(math.isfinite(quote) for quote in (yes_ask_a, no_ask_a, yes_ask_b, no_ask_b)):
+        return None
+    spread = time_series_mid_spread(yes_ask_a, no_ask_a, yes_ask_b, no_ask_b)
+    k = pair_interval_discount(settings, category, spread)
+    return None if k is None else held_pair_win_prob(
+        pair_type, yes_ask_a, no_ask_a, yes_ask_b, no_ask_b, k)
 
 
 def settled_bids(result: str) -> tuple[float, float]:
@@ -5772,6 +6654,30 @@ def _rebalance_until_text(days: int | None) -> str:
     return f"{days} day{'' if days == 1 else 's'} before maturity"
 
 
+def _k_table_text(table: KTable | None) -> str:
+    """
+    Name the per-category k setting on the "Live settings:" line: off, or its table in short.
+
+    A table is named by its digest (KTable.digest), how many categories it
+    holds and the range of the k it gives, never cell by cell, so the line
+    stays short however big the table is, and two different tables still
+    print differently, by their digests.
+
+    Args:
+        table (KTable | None): LiveSettings.category_k: the table, or None for off.
+
+    Returns:
+        str: "off" for None, else e.g. "on (table 3f9a1c2b5d6e7f80, 9 categories,
+            k 0.00-1.00)": the lowest and highest k any pair could get
+            (KTable.smallest_k, KTable.largest_k), to two decimals.
+    """
+    if table is None:
+        return "off"
+    count = len(table.cells)
+    return (f"on (table {table.digest}, {count} {'category' if count == 1 else 'categories'}, "
+            f"k {table.smallest_k:.2f}-{table.largest_k:.2f})")
+
+
 # Every live toggle as the "Live settings:" line (describe_live_settings) and
 # the comparison of two sets of defaults (live_settings_changes) name it:
 # (label, field, renderer), each exact where a short form would print two
@@ -5790,6 +6696,7 @@ _LIVE_SETTING_FIELDS = (
     ("min days to maturity", "sell_min_days", lambda v: "any" if v is None else str(v)),
     ("skip if closing within", "buy_min_days_to_close",
      lambda v: "off" if v is None else f"{v} days"),
+    ("per-category k", "category_k", _k_table_text),
 )
 
 
@@ -5905,7 +6812,7 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
             100% (no cap) | exclude categories none | exclude tags none |
             rebalance yes | min price movement any | rebalance until maturity |
             sell at off | min days to maturity any | skip if closing within
-            off",
+            off | per-category k off",
             with " (default: X)" after each field that differs from reference's
             when reference is the saved live defaults (its origin is anything
             but LIVE_DEFAULTS_FROM_CONFIG), " (config: X)" when it was built
@@ -5963,11 +6870,13 @@ def live_setting_text(field: str, value: object) -> str:
     Args:
         field (str): A LiveSettings toggle's name (one of LIVE_TOGGLE_FIELDS).
         value (object): A value of that toggle, as LiveSettings holds it (None
-            for an unset minimum, sell level or days limit).
+            for an unset minimum, sell level or days limit, or for per-category
+            k off).
 
     Returns:
-        str: The words, e.g. "0-0.5" for a spread band, "10%" for a size cap
-            or "any" for no minimum price movement.
+        str: The words, e.g. "0-0.5" for a spread band, "10%" for a size cap,
+            "any" for no minimum price movement or "off" for per-category k
+            off.
 
     Raises:
         KeyError: When field is not a toggle's name.
@@ -5978,9 +6887,33 @@ def live_setting_text(field: str, value: object) -> str:
     raise KeyError(field)
 
 
+def live_setting_label(field: str) -> str:
+    """
+    Name one live toggle as the "Live settings:" line and the confirmation table name it.
+
+    main.py's --category-k help names the toggles a per-category k table
+    holds fixed this way, each followed by its value in live_setting_text's
+    words, so they read exactly as on that line.
+
+    Args:
+        field (str): A LiveSettings toggle's name (one of LIVE_TOGGLE_FIELDS).
+
+    Returns:
+        str: Its label, e.g. "min price movement" for min_price_move or "skip
+            if closing within" for buy_min_days_to_close.
+
+    Raises:
+        KeyError: When field is not a toggle's name.
+    """
+    for label, name, _ in _LIVE_SETTING_FIELDS:
+        if name == field:
+            return label
+    raise KeyError(field)
+
+
 def live_settings_argv(settings: LiveSettings) -> list[str]:
     """
-    Spell a run's settings as main.py's toggle flags, all twelve toggles.
+    Spell a run's settings as main.py's toggle flags, all thirteen toggles.
 
     A program that starts main.py with these flags gets a run that trades
     exactly these settings, whatever the saved live defaults say:
@@ -5997,8 +6930,11 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     / --no-min-price-move), how close to maturity it still rebalances
     (--rebalance-min-days-to-maturity=7 / --no-rebalance-min-days-to-maturity),
     the sell level and its minimum (--sell-at=85 / --no-sell,
-    --sell-min-days=7 / --no-sell-min-days), and "Skip if closing within"
-    (--buy-min-days-to-close=7 / --no-buy-min-days-to-close).
+    --sell-min-days=7 / --no-sell-min-days), "Skip if closing within"
+    (--buy-min-days-to-close=7 / --no-buy-min-days-to-close) and per-category
+    k: its table as one argument, --category-k= followed by the table's
+    compact JSON (k_table_text, at most K_TABLE_MAX_BYTES, which main.py reads
+    back through load_k_table_json as an equal table), or --no-category-k.
 
     Args:
         settings (LiveSettings): The settings to spell.
@@ -6008,7 +6944,8 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
             switch, --spread-min, --spread-max, --interval-discount,
             --size-cap, the rebalance switch, its minimum and its days to
             maturity, the two sell flags, the skip-if-closing-within flag,
-            then the excluded-category flags and the excluded-tag flags.
+            the excluded-category flags and the excluded-tag flags, then the
+            per-category k flag.
     """
     argv = ["--tier-floors" if settings.tier_floors else "--no-tier-floors",
             f"--spread-min={settings.spread_band[0]!r}",
@@ -6034,6 +6971,10 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
              if settings.exclude_categories is not None else ["--no-exclude-category"])
     argv += ([f"--exclude-tag={name}" for name in settings.exclude_tags]
              if settings.exclude_tags is not None else ["--no-exclude-tag"])
+    # The table as one argument, its compact JSON on one line (a category's
+    # name may hold spaces, so a shell would need it quoted)
+    argv += ([f"--category-k={k_table_text(settings.category_k)}"]
+             if settings.category_k is not None else ["--no-category-k"])
     return argv
 
 
@@ -6055,7 +6996,10 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
           LIVE_EXPOSURE_WARN_FRACTION: one pair's stake, or a held pair's
           whole position, as a share of the portfolio value. Only a
           time-series pair is checked: every other type's bound is 0.
-      k = 1: max_kelly_fraction("time_series") is 0, so no time-series trade sizes.
+      k = 1: max_kelly_fraction("time_series") is 0, so no time-series trade
+          sizes. With per-category k on and every k its table gives at 1
+          (KTable.smallest_k), the sentence says that instead of naming the
+          run's own k.
 
     Rebalancing (rebalance) adds no sentence. Kelly sizes an add-on on the
     held pair's whole position, which stays within max_kelly_fraction of the
@@ -6109,9 +7053,96 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
             f"value, above the {_percent_text(LIVE_EXPOSURE_WARN_FRACTION)} this check "
             "accepts")
     if bound == 0:
-        out.append(f"k = {settings.interval_discount!r}: time-series Kelly cannot be "
-                   "positive, so no time-series trade can size")
+        if settings.category_k is not None and settings.category_k.smallest_k >= 1.0:
+            # Every k a pair could be given is 1, the run's own (the bound is
+            # 0) and every k its table holds, so the sentence names the table
+            out.append("every k in the per-category k table is 1.00: time-series Kelly "
+                       "cannot be positive, so no time-series trade can size")
+        else:
+            out.append(f"k = {settings.interval_discount!r}: time-series Kelly cannot be "
+                       "positive, so no time-series trade can size")
     return out
+
+
+# How many cells whose k rises the sell warning names one by one; it counts the rest
+_K_RISES_NAMED = 3
+
+
+def _k_cell_rises(current: LiveSettings,
+                  proposed: LiveSettings) -> list[tuple[int, str | None, float, float]]:
+    """
+    List every cell (one category in one band of mid spread) whose k rises.
+
+    For rebalance_change_warnings when either side has per-category k on. In
+    each of the CATEGORY_K_BAND_COUNT bands it takes every category either
+    side's table names, plus one category neither names (which a table gives
+    its band's k), and reads on each side the k pair_interval_discount gives
+    a pair there, at the mid spread in the middle of the band, so a side with
+    the mode off reads its single k. A pair with no category is left to the
+    caller.
+
+    Args:
+        current (LiveSettings): The settings in force.
+        proposed (LiveSettings): The run's settings, or what a save would write.
+
+    Returns:
+        list[tuple[int, str | None, float, float]]: (band, category, k before,
+            k after) for each cell whose k is higher after, the category None
+            for the one neither table names; the largest rise first, then by
+            band, then by name (the unnamed category last).
+    """
+    names = sorted({name for side in (current, proposed) if side.category_k is not None
+                    for name, _ in side.category_k.cells})
+    rises = []
+    for band in range(CATEGORY_K_BAND_COUNT):
+        # The middle of the band, far from either edge
+        mid_spread = (band + 0.5) * CATEGORY_K_BAND_WIDTH
+        for name in [*names, None]:
+            # A table refuses a blank name, so "" is a category neither table
+            # names and reads the band's own k
+            category = "" if name is None else name
+            before = pair_interval_discount(current, category, mid_spread)
+            after = pair_interval_discount(proposed, category, mid_spread)
+            if before is not None and after is not None and after > before:
+                rises.append((band, name, before, after))
+    rises.sort(key=lambda rise: (rise[2] - rise[3], rise[0], rise[1] is None, rise[1] or ""))
+    return rises
+
+
+def _k_rises_text(rises: list[tuple[int, str | None, float, float]]) -> str:
+    """
+    Word the cells whose k rises, for the sell warning: up to _K_RISES_NAMED and a count.
+
+    Each k is written to two decimals, as the "Live settings:" line writes a
+    table's range, unless the two of one cell would then print alike; both
+    are then written exactly (_exact_number).
+
+    Args:
+        rises (list[tuple[int, str | None, float, float]]): _k_cell_rises'
+            list, not empty.
+
+    Returns:
+        str: E.g. "k rises in 4 cells of a category and a band of mid spread
+            ('Politics' in band 0.2-0.4 from 0.30 to 0.80, 'Sports' in band
+            0-0.2 from 0.75 to 0.80, any other category in band 0-0.2 from
+            0.75 to 0.80 and 1 more), which lowers a time-series pair's
+            chance of paying in those cells".
+    """
+    named = []
+    for band, name, before, after in rises[:_K_RISES_NAMED]:
+        old, new = f"{before:.2f}", f"{after:.2f}"
+        if old == new:
+            old, new = _exact_number(before), _exact_number(after)
+        # A name is quoted, so one holding "and" or a comma still reads as one name
+        who = "any other category" if name is None else repr(name)
+        named.append(f"{who} in {_k_band_text(band)} from {old} to {new}")
+    if len(rises) > _K_RISES_NAMED:
+        named.append(f"{len(rises) - _K_RISES_NAMED} more")
+    listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
+    cells, where = (("1 cell", "that cell") if len(rises) == 1
+                    else (f"{len(rises)} cells", "those cells"))
+    return (f"k rises in {cells} of a category and a band of mid spread ({listed}), which "
+            f"lowers a time-series pair's chance of paying in {where}")
 
 
 def rebalance_change_warnings(current: LiveSettings,
@@ -6127,7 +7158,23 @@ def rebalance_change_warnings(current: LiveSettings,
     proposed settings rebalancing, a lower per-trade cap (as pair_size_cap
     applies it to a time-series pair) or a higher k can sell pairs and lone
     legs the current settings would keep. A held pair of any other type is
-    never trimmed (scanner.held_pair_kind gives it no kind).
+    never trimmed (scanner.held_pair_kind gives it no kind). The price-move
+    and Rebalance-until rules only hold a trim back, so no change to them is
+    named.
+
+    Every live Kelly trim reads the run's own k (settings.interval_discount,
+    in seller._trim_one), so a higher one is named whether per-category k is
+    on or off. With per-category k on either side, the k
+    pair_interval_discount gives a pair is compared too, cell by cell
+    (_k_cell_rises): every category either table names and one neither
+    names, in each band of mid spread. pair_interval_discount gives a pair
+    whose series Kalshi's category listing lacks no k with the mode on and
+    the single k with it off, so turning the mode off is named for those
+    pairs whatever the cells hold: this function cannot see which pairs are
+    held. An identical table at the same single k never warns. The cells and
+    the pairs with no category each hold commas of their own, so each
+    follows the changes before it after ", and ".
+
     main._log_live_settings logs the sentence as a WARNING on a real-money
     run whose flags depart from the saved defaults; the defaults server's
     confirmation page shows it in red.
@@ -6150,14 +7197,34 @@ def rebalance_change_warnings(current: LiveSettings,
     if after < before:
         changes.append(f"the per-trade cap goes from {_cap_text(before, 'no cap')} to "
                        f"{_cap_text(after, 'no cap')}")
+    # The run's own k, which every live Kelly trim reads (seller._trim_one),
+    # with per-category k on or off
     if proposed.interval_discount > current.interval_discount:
         changes.append(f"k goes from {_exact_number(current.interval_discount)} to "
                        f"{_exact_number(proposed.interval_discount)}, which lowers a "
                        "time-series pair's chance of paying")
-    if not changes:
+    table_changes = []
+    if current.category_k is not None or proposed.category_k is not None:
+        # The k pair_interval_discount gives a pair, cell by cell
+        rises = _k_cell_rises(current, proposed)
+        if rises:
+            table_changes.append(_k_rises_text(rises))
+        # A pair with no category: pair_interval_discount gives it no k on a
+        # side with a table and the run's k on a side without, so only a
+        # move to a side without one is named (any band reads alike)
+        mid_spread = 0.5 * CATEGORY_K_BAND_WIDTH
+        if (pair_interval_discount(current, None, mid_spread) is None
+                and pair_interval_discount(proposed, None, mid_spread) is not None):
+            table_changes.append("pairs whose series Kalshi's category listing lacks, never "
+                                 "trimmed with per-category k on, can be trimmed at k "
+                                 f"{_exact_number(proposed.interval_discount)}")
+    if not changes and not table_changes:
         return []
-    named = " and ".join(changes)
-    # Both changes reach a lone leg as well as a pair
+    # Each table change holds commas of its own: a comma before its "and"
+    # marks where it starts
+    parts = ([" and ".join(changes)] if changes else []) + table_changes
+    named = ", and ".join(parts)
+    # Every change reaches a lone leg as well as a pair
     return [f"with Rebalance yes, these settings can sell more of the held pairs: {named}; "
             "each exact held time-series pair, or lone leg whose partner has paid out, worth "
             "more than its new Kelly size is sold down to it before anything is bought, once "

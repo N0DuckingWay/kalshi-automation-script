@@ -77,7 +77,7 @@ Purpose:
     or press its buttons.
 
     Each run is its own `python -m kalshi_betting.main --mode prod` process,
-    started with all twelve toggles as explicit flags (config.live_settings_argv)
+    started with all thirteen toggles as explicit flags (config.live_settings_argv)
     so it trades exactly what its page showed, in a new session (so Ctrl-C on
     this server, or closing its terminal, never reaches it), from
     config.PROJECT_ROOT, writing everything it prints to its own folder under
@@ -87,8 +87,9 @@ Purpose:
 
 Dependencies:
     Imports config and run_lock only (besides the standard library). From
-    config: LiveSettings, LIVE_TOGGLE_FIELDS (the twelve toggle names the
-    fingerprint reads), LiveDefaultsError (a refused saved file),
+    config: LiveSettings, live_toggle_values (each toggle's value as the
+    saved file writes it, which the fingerprint hashes), LiveDefaultsError
+    (a refused saved file),
     LiveDefaultsOutdated (a file an older version saved, which carries what
     it reads as now, offered here for one more save), _RETIREMENTS (the old
     settings each change retired; the notice about such a file reads which
@@ -280,7 +281,6 @@ from .config import (
     LIVE_DEFAULTS_SEED_SOURCE,
     LIVE_DEFAULTS_SOURCE_PATTERN,
     LIVE_RUN_RESULT_FORMAT,
-    LIVE_TOGGLE_FIELDS,
     MIN_PRICE_MOVES,
     REBALANCE_MATURITY_DAYS,
     SALE_KIND_KELLY_TRIM,
@@ -303,6 +303,7 @@ from .config import (
     live_setting_text,
     live_settings_argv,
     live_settings_changes,
+    live_toggle_values,
     read_saved_live_defaults,
     rebalance_change_warnings,
     save_live_defaults,
@@ -1220,6 +1221,13 @@ def _proposal(params: dict[str, list[str]],
     the two shapes config.LIVE_DEFAULTS_SOURCE_PATTERN allows (ASCII digits
     only); the seed's note may label only the seed values.
 
+    Per-category k (category_k) is not one of a link's fields: the proposal
+    keeps the saved table, or the seed's (off) when none is saved or the
+    link carries the seed's note. So the defaults in force read back as
+    they are, and with a table saved, LiveSettings refuses a link whose
+    values differ from the ones it holds fixed
+    (config.CATEGORY_K_FIXED_TOGGLES).
+
     Args:
         params (dict[str, list[str]]): The request's fields (_params).
         current (LiveSettings | None): The saved values a left-out field
@@ -1332,6 +1340,8 @@ def _proposal(params: dict[str, list[str]],
         buy_min_days_to_close = _kept("buy_min_days_to_close", current, source)
     exclude_categories = _name_list(params, "exclude_category")
     exclude_tags = _name_list(params, "exclude_tag")
+    # Per-category k: no link carries it, so the saved table (or the seed's off) is kept
+    category_k = _kept("category_k", current, source)
     # re.ASCII: the pattern's digits are 0-9 only, never a digit of another
     # script (which could show a date out of order on the page)
     if source and not re.fullmatch(LIVE_DEFAULTS_SOURCE_PATTERN, source, re.ASCII):
@@ -1342,8 +1352,8 @@ def _proposal(params: dict[str, list[str]],
     if live_defaults_source(source) != source:
         raise ValueError(f"source must have no spaces around it, got {source!r}")
     # LiveSettings checks every value (the band, k, the cap on its grid, the
-    # names and a tied tag's two halves, a minimum without its switch) and names
-    # the field it refuses
+    # names and a tied tag's two halves, a minimum without its switch, the
+    # values a per-category k table holds fixed) and names the field it refuses
     settings = LiveSettings(
         tier_floors=value["tier_floors"] == "on",
         spread_band=(_number(value["spread_min"], "spread_min"),
@@ -1358,6 +1368,7 @@ def _proposal(params: dict[str, list[str]],
         sell_at=sell_at,
         sell_min_days=sell_min_days,
         buy_min_days_to_close=buy_min_days_to_close,
+        category_k=category_k,
     )
     # The seed's note names the seed values, so it may label nothing else
     if source == LIVE_DEFAULTS_SEED_SOURCE and settings != LIVE_DEFAULTS_SEED:
@@ -1408,7 +1419,8 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
     "Skip if closing within" days as off, an unset days-to-maturity limit
     ("maturity") as 0, and each excluded category and each excluded tag as a
     field of its own, in the values' order. Every field is named, so the page proposes these
-    settings whatever is saved.
+    settings whatever is saved, but for per-category k (category_k), which no field
+    carries: the page keeps the saved table, or none (_proposal).
 
     Args:
         values (LiveSettings): The settings to propose.
@@ -1533,20 +1545,22 @@ def _fingerprint(current: LiveSettings | None,
 
     Returns:
         str: The SHA-256 hex digest of "none", of the outdated file's
-            refusal, or of the origin and the twelve toggles as JSON.
+            refusal, or of the origin and the thirteen toggles as JSON, each
+            toggle as the saved file writes it (config.live_toggle_values: a
+            per-category k table as its JSON object), so a change to the
+            table alone changes the fingerprint.
     """
     if outdated is not None:
         proposal = outdated.proposal
+        # Each toggle in the form the saved file holds it, which JSON can write
         text = "outdated\n" + str(outdated) + "\n" + (
             "none" if proposal is None else json.dumps(
-                {"origin": proposal.origin,
-                 **{name: getattr(proposal, name) for name in LIVE_TOGGLE_FIELDS}},
-                sort_keys=True))
+                {"origin": proposal.origin, **live_toggle_values(proposal)}, sort_keys=True))
     elif current is None:
         text = "none"
     else:
-        text = json.dumps({"origin": current.origin,
-                           **{name: getattr(current, name) for name in LIVE_TOGGLE_FIELDS}},
+        # Each toggle in the form the saved file holds it, which JSON can write
+        text = json.dumps({"origin": current.origin, **live_toggle_values(current)},
                           sort_keys=True)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -4732,7 +4746,7 @@ class _App:
         The one place the server starts a process. It makes the run's folder
         under config.LIVE_RUNS_DIR, writes run.json (what the run is) before
         anything starts, locks output.log and starts
-        `python -m kalshi_betting.main --mode prod` with all twelve toggles as
+        `python -m kalshi_betting.main --mode prod` with all thirteen toggles as
         flags (config.live_settings_argv), --result-file in the folder and,
         for a dry run, --dry-run, from config.PROJECT_ROOT, its output going
         to output.log. The process inherits the lock through its output, so
@@ -4762,7 +4776,7 @@ class _App:
         started = datetime.now(UTC)
         folder = config.LIVE_RUNS_DIR / f"{started.strftime(_FOLDER_TIME)}-{run_id}"
         folder.mkdir(parents=True)
-        # All twelve toggles as flags, so the run trades exactly these settings
+        # All thirteen toggles as flags, so the run trades exactly these settings
         argv = [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
                 *live_settings_argv(settings), "--result-file", str(folder / _RESULT_NAME)]
         if dry_run:

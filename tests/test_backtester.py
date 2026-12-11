@@ -74,7 +74,7 @@ from kalshi_betting.scanner import CandidatePair, HeldPair, pair_held
 from kalshi_betting.strategy import compute_trade
 
 from . import claude_docs
-from .conftest import apply_pre_toggle_defaults, save_config_live_defaults
+from .conftest import apply_pre_toggle_defaults, make_k_table, save_config_live_defaults
 from .test_scheduler import _host_zone
 
 
@@ -15306,12 +15306,12 @@ class TestLiveRuleLine:
         assert messages[-1].startswith(self._PREFIX)
         assert any(m.startswith("Size-cap sweep:") for m in messages[:-1])
 
-    # The thirteen fields a saved-defaults read records, all or none
+    # The fourteen fields a saved-defaults read records, all or none
     _LIVE_FIELDS = ("live_tier_floors", "live_spread_band", "live_exclude_categories", "live_exclude_tags",
                     "live_origin", "live_interval_discount", "live_size_cap",
                     "live_rebalance", "live_min_price_move",
                     "live_rebalance_min_days_to_maturity", "live_sell_at", "live_sell_min_days",
-                    "live_buy_min_days_to_close")
+                    "live_buy_min_days_to_close", "live_category_k")
 
     @pytest.mark.parametrize("feasible", [False, True])
     def test_a_refused_file_records_none_and_warns_once(self, monkeypatch, caplog, feasible):
@@ -15366,7 +15366,7 @@ class TestLiveRuleLine:
             "when this run started, and live runs refuse to start without them")
         assert bool(res.calibrations_by_band) is feasible
 
-    def test_the_thirteen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
+    def test_the_fourteen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
         from kalshi_betting import config
         saved = config.save_live_defaults(
             config.LiveSettings(tier_floors=False, spread_band=(0.1, 0.8), interval_discount=0.6,
@@ -15401,15 +15401,29 @@ class TestLiveRuleLine:
             "live_rebalance": True, "live_min_price_move": 0.10,
             "live_rebalance_min_days_to_maturity": 7,
             "live_sell_at": 0.85, "live_sell_min_days": 3,
-            "live_buy_min_days_to_close": 14}
+            "live_buy_min_days_to_close": 14, "live_category_k": None}
         # There is no same-title cap to save or record
         assert not hasattr(res, "live_same_title_size_cap")
 
-    def test_the_live_rule_fields_are_thirteen_keys_or_none(self):
+    def test_a_per_category_k_table_is_recorded_from_the_same_read(self, monkeypatch, caplog):
+        # Saved with per-category k on: the table is recorded beside the toggles
+        # it holds at their fixed values, from the run's one read
+        from kalshi_betting import config
+        table = make_k_table(0.7, categories=("Economics", "Politics"))
+        saved = config.save_live_defaults(
+            dc_replace(config.LIVE_DEFAULTS_SEED, category_k=table,
+                       **config.CATEGORY_K_FIXED_TOGGLES), source="a note")
+        res = self._infeasible(monkeypatch, caplog)
+        assert res.live_category_k == table
+        assert res.live_origin == saved.origin
+        assert (res.live_tier_floors, res.live_spread_band, res.live_buy_min_days_to_close) == (
+            False, (0.0, 1.0), None)
+
+    def test_the_live_rule_fields_are_fourteen_keys_or_none(self):
         from kalshi_betting import config
         assert backtester._live_rule_fields(None) == {}
         fields = backtester._live_rule_fields(config.LIVE_DEFAULTS_SEED)
-        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 13
+        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 14
         # One per live toggle, and where the defaults were read
         assert len(fields) == len(config.LIVE_TOGGLE_FIELDS) + 1
         # Each is a BacktestSweep field, so it can be passed straight to the sweep
@@ -15445,6 +15459,12 @@ class TestLiveRuleLine:
         off = backtester._live_rule_fields(dc_replace(config.LIVE_DEFAULTS_SEED,
                                                       buy_min_days_to_close=None))
         assert off["live_buy_min_days_to_close"] is None
+        # The seed has per-category k off; defaults with a table record the table
+        assert fields["live_category_k"] is None
+        table = make_k_table()
+        on = backtester._live_rule_fields(dc_replace(
+            config.LIVE_DEFAULTS_SEED, category_k=table, **config.CATEGORY_K_FIXED_TOGGLES))
+        assert on["live_category_k"] == table
 
     def test_claude_md_spells_every_backtest_sweep_field(self):
         # The notes (CLAUDE.md and docs/claude/) list BacktestSweep's fields in order,

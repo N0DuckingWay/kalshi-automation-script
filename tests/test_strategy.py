@@ -2674,6 +2674,10 @@ class TestTimeSeriesKellyParity:
             ("backtester", "_candidate_pair"): [["c['pA']", "c['nA']", "c['pB']", "c['nB']"]],
             ("config", "held_pair_win_prob"): [["yes_ask_a", "no_ask_a", "yes_ask_b",
                                                  "no_ask_b"]],
+            # The same four asks choose a held pair's k (per-category k reads
+            # it in the band of their mid spread)
+            ("config", "held_pair_kelly_prob"): [["yes_ask_a", "no_ask_a", "yes_ask_b",
+                                                   "no_ask_b"]],
             ("backtester", "_simulate_at_discount"): [["pA", "nA", "pB", "nB"]],
             ("backtester", "_interval_calibration"): [["entry['pA']", "entry['nA']",
                                                         "entry['pB']", "entry['nB']"]],
@@ -3347,6 +3351,7 @@ class TestTimeSeriesKellyParity:
             "SELL_AT",
             "SELL_MIN_DAYS",
             "BUY_MIN_DAYS_TO_CLOSE",
+            "CATEGORY_K",
         } | self._SAVED_FILE_INTERNALS
         # Every toggle constant config.live_settings() builds the toggles from is
         # forbidden, one per toggle, so a toggle added there cannot slip past
