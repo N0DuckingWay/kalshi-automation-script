@@ -21,7 +21,7 @@ The full description is in `docs/claude/overview.md`.
 
 ## Where the Detail Is
 
-Every file here but `writing-for-people.md` was moved word for word from this file, and most start with a list of their paragraphs. Read the one for the code you are changing.
+Every file here but `writing-for-people.md` and `known-gotchas/per-category-k.md` was moved word for word from this file, and most start with a list of their paragraphs. Read the one for the code you are changing.
 
 | File (under `docs/claude/`) | What it holds |
 |---|---|
@@ -45,6 +45,7 @@ Every file here but `writing-for-people.md` was moved word for word from this fi
 | `known-gotchas/time-series-pairing.md` | The inverted strategy, the cumulative-deadline wording rule (DR-67 to DR-72), same-event ladders (DR-73), the outcome label (DR-01), one series (DR-02/54/55), the held-pair close bound with DR-74's figures, `yes_sub_title` and its drift, MVE event titles, `_DATE_PATTERNS` order |
 | `known-gotchas/ladders-and-held-pairs.md` | One open time-series trade per ladder (DR-76, live and backtest), adding to held pairs and lone legs (DR-77) |
 | `known-gotchas/forecast.md` | The mid-spread forecast (DR-78) |
+| `known-gotchas/per-category-k.md` | Per-category k (DR-80): a k for each Kalshi category and mid-spread band, the one rule for a pair's k, filing by category, the flags, what fails closed |
 | `known-gotchas/backtest-sweeps.md` | Interval-discount calibration and `k̂`, the band × `k` sweep, the tier-floors-off family, the filter bar and scenario explorer, `BacktestSweep`'s fields, the size-cap sweep |
 | `known-gotchas/backtest-selling-and-rebalancing.md` | The Rebalance family and its selects, the backtest's take-profit rule, the Sell select's workers and chunk files, rebuilding from the saved sweep, the backtest Kelly trim and its wait, the live trim against it |
 | `known-gotchas/backtest-valuation.md` | The equity curve, open trades at market, the modeled order book, Sharpe and Sortino net of the T-bill |
@@ -73,6 +74,7 @@ Short forms, so every session has them. The full text, with the reasons and the 
 - Money has three units: contract prices in dollars; balances and order costs in integer cents (but a `balance_breakdown` entry's `balance` is a dollar string, floored); a collateral transfer's `amount` in centicents, converted only by `trader._cents_to_centicents`. Kalshi's `portfolio_value` is the open positions alone, in cents.
 - Kelly sizes on the portfolio value (the cash plus Kalshi's value of the open positions, kept only when `main._checked_positions_value` accepts it) and spends only the cash (`config.kelly_budget`). Kelly's `b` divides by the contract cost PLUS the fee (DR-62), in all three sizers. Use `fee_per_pair_approx` to filter and `fee_leg_exact` to validate, never the other way round, and charge each leg its own market's confirmed fee multiplier, named at every fee call.
 - The time-series forecast is `config.time_series_profit_prob` of the MID spread (DR-78), never of the fills or the YES-ask gap; the entry rules still read the YES-ask gap.
+- In live runs, a pair's k comes only from `config.pair_interval_discount` (DR-80): the run's k, or with per-category k on, the cell of the run's table for its category and mid-spread band.
 - The live toggles reach live code only through the run's one `config.LiveSettings`, built from the saved `live_defaults.json` and `main.py`'s toggle flags. No saved file, a refused one, or one an older version saved means every live run exits 2; there is no fallback to config.py's toggle constants. Only `config.save_live_defaults`, called from the defaults server's confirmation page, writes that file.
 - The exit code is the scheduler's only signal: 0, 10, 20, 30, 40 and 50 (`config.EXIT_*`) each mean something different. Never collapse one into another.
 

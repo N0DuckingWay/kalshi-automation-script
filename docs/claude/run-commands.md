@@ -71,13 +71,14 @@ python3 -m kalshi_betting.main --mode prod --dry-run --result-file /tmp/run_resu
 
 # Production dry run replaying the live rule as it stood before the 2026-09-27
 # decision, for this run only (for time-series pairs, the only kind the bot trades).
-# It gives all twelve toggles, because a toggle no flag gives keeps its saved value (--no-rebalance, --no-sell and --no-buy-min-days-to-close too, so a saved "yes", a
-# saved sell level or a saved "Skip if closing within" does not leak into a replay of a rule that never rebalanced, sold or
-# skipped a market for closing soon; --no-rebalance clears the saved minimum price movement and "rebalance until" setting as
-# well); each flag that
+# It gives all thirteen toggles, because a toggle no flag gives keeps its saved value (--no-rebalance, --no-sell,
+# --no-buy-min-days-to-close and --no-category-k too, so a saved "yes", a saved sell level, a saved "Skip if closing
+# within" or a saved per-category k table does not leak into a replay of a rule that never rebalanced, sold, skipped a
+# market for closing soon or sized at more than one k; --no-rebalance clears the saved minimum price movement and
+# "rebalance until" setting as well, and a saved table would also refuse --tier-floors, so the run would exit 2); each flag that
 # departs from the saved live defaults is marked "(default: X)" on the "Live
 # settings:" line
-python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag
+python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag --no-category-k
 
 # Production dry run that rebalances (no orders, nothing saved): before buying, sell part of each
 # exact held time-series pair, and of each lone leg whose earlier market paid out $0 (the later
@@ -150,17 +151,17 @@ python3 -m kalshi_betting.main --mode prod --dry-run --no-sell
 # "Skip if closing within" for this run only: 3, 7 or 14 days (0 is off;
 # --no-buy-min-days-to-close turns it off whatever is saved; the two are mutually
 # exclusive, and any other number exits 2 naming the flag). It needs no other setting.
-# The "Live settings:" line ends `skip if closing within 14 days`, marked "(default: X)"
-# when the saved value differs; a saved file that leaves the setting out reads 7 days,
-# and the Run tab's runs always pass one of the two flags. With it set, a run (prod or
-# dev) buys and adds to nothing closing sooner than that many 24-hour spans after the
-# moment it reads the markets, and logs `Skip if closing within 14 days: kept X of Y
-# markets closing on or after <time> (Z with no readable close)`, with Z above 0 also one
-# WARNING `Left out Z market(s) because their close time could not be read, …` (a held
-# pair held back from an add-on logs `Not adding to N held pair(s) and M lone leg(s)
-# this run: …`); a run left with nothing to buy ends as any run that finds no pairs,
-# its "No qualifying pairs found" line adding "and both markets closing at least 14
-# days after this run". Sales and trims are never held back
+# The "Live settings:" line reads `skip if closing within 14 days` next to last, before
+# per-category k, marked "(default: X)" when the saved value differs; a saved file that
+# leaves the setting out reads 7 days, and a run the Trading tab starts always passes one
+# of the two flags. With it set, a run (prod or dev) buys and adds to nothing closing
+# sooner than that many 24-hour spans after the moment it reads the markets, and logs
+# `Skip if closing within 14 days: kept X of Y markets closing on or after <time> (Z with
+# no readable close)`, with Z above 0 also one WARNING `Left out Z market(s) because their
+# close time could not be read, …` (a held pair held back from an add-on logs `Not adding
+# to N held pair(s) and M lone leg(s) this run: …`); a run left with nothing to buy ends
+# as any run that finds no pairs, its "No qualifying pairs found" line adding "and both
+# markets closing at least 14 days after this run". Sales and trims are never held back
 python3 -m kalshi_betting.main --mode prod --dry-run --buy-min-days-to-close 14
 python3 -m kalshi_betting.main --mode prod --dry-run --no-buy-min-days-to-close
 
@@ -172,7 +173,10 @@ python3 -m kalshi_betting.main --mode prod --dry-run --no-buy-min-days-to-close
 # --exclude-tag list every saved excluded tag. While any category or tag is excluded, a
 # pair whose series Kalshi's /series listing lacks is not traded (its category and tag are
 # not known), with one WARNING. --category, --any-category, --tag and --any-tag, the old
-# include-list flags, exit 2 naming their replacement
+# include-list flags, exit 2 naming their replacement. --no-category, no flag but a near
+# miss of two, exits 2 naming --no-exclude-category and --no-category-k, so it is never read
+# as the second; a shorter start (--no-c to --no-categor, or --c to --categor, which also
+# start the retired --category) matches two flags and exits 2 as ambiguous
 python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics
 
 # Every category but Politics, and of Sports every tag but Hockey: a tag written
@@ -181,6 +185,27 @@ python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics
 # Politics ticked in the Exclude categories menu and Sports · Hockey ticked in the Exclude
 # tags menu (the page's Live rule line names these boxes)
 python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics --exclude-tag "Sports · Hockey"
+
+# Per-category k for this run only (--category-k JSON; DR-80, known-gotchas/per-category-k.md):
+# each time-series pair is sized, added to and trimmed at the k a table gives its Kalshi
+# category in the band of its mid spread, and the run's k (--interval-discount) is kept but
+# unused. Give the table's JSON text in one argument, as config.k_table_text writes it, at
+# most 32,768 bytes (config.K_TABLE_MAX_BYTES), quoted for the shell; nothing in the project
+# builds a table yet. A table needs the eight toggles config.CATEGORY_K_FIXED_TOGGLES holds
+# fixed (tier floors off, spread band 0-1, no category or tag excluded, no minimum price
+# movement, no sell level or minimum of days, "Skip if closing within" off), saved or
+# given, or the run exits 2 naming each one that differs; so does a table the strict reader
+# (config.load_k_table_json) refuses, and so do both flags together. --no-category-k turns
+# per-category k off this run whatever is saved. With it on, the run files each pair under
+# the Kalshi category its earlier market's series is listed under (main._with_categories);
+# with no category listing it buys, adds to and trims nothing, and its "No qualifying pairs
+# found" line names the missing listing. The "Live settings:" line names the table
+# (`per-category k on (table <digest>, N categories, k <lowest>-<highest>)`, then
+# `(default: off)` while the saved defaults hold no table) and reads the k field
+# `k 0.8 (unused: per-category k on)`. The scheduler passes no flag, so scheduled runs
+# trade the saved file
+python3 -m kalshi_betting.main --mode prod --dry-run --category-k '<the table JSON>'
+python3 -m kalshi_betting.main --mode prod --dry-run --no-category-k
 
 # Live trading (either mode), only consider markets closing within 14 days from now.
 # Below the run's "Skip if closing within" days (say --max-horizon-days 5 under 7) no
@@ -411,7 +436,8 @@ python3 -m kalshi_betting.scheduler
 # backtest), and Run, the latest run's page, shown once a run starts. The Trading tab opens
 # on the live defaults in force (an outdated file's values in their new form; with none
 # saved, the seed values); its dropdowns, the backtest bar's twelve settings, propose other
-# values, and the Backtest tab's filter bar and the Trading tab follow each other. The
+# values (none for per-category k: the page keeps the saved table, off with none saved),
+# and the Backtest tab's filter bar and the Trading tab follow each other. The
 # launcher takes only --seed, --no-browser and -h/--help, spelled in full (anything else
 # exits 2 before anything starts), runs from its own folder (so from any directory), checks
 # that its Python (KALSHI_PYTHON, else python3) can import the live bot and the live
@@ -429,7 +455,7 @@ python3 -m kalshi_betting.scheduler
 # saved file, or one an older version saved (every file saved before the same-title cap was
 # removed), every live run exits 2. Confirm and trade (it saves first when the settings
 # change anything; with nothing changed it trades the saved defaults) and Dry run (no
-# orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all twelve
+# orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all thirteen
 # toggles as flags, in its own session; each run's folder is under live_runs/, and its page,
 # /runs/<id>, opens in the Run tab. Confirm and save with nothing changed writes nothing
 # (/saved?unchanged=1), and /trade answers with a redirect to /confirm. Run it again
