@@ -3859,6 +3859,28 @@ class TestLiveRuleWarnings:
             "every k in the per-category k table is 1.00: time-series Kelly cannot be "
             "positive, so no time-series trade can size"]
 
+    def test_a_table_whose_every_k_is_one_warns_over_a_lower_run_k(self):
+        # The bound (max_kelly_fraction) reads the table's smallest k, not the
+        # run's own: a run k of 0.75 does not keep the table's pairs sizable
+        on = _settings(tier_floors=False, interval_discount=0.75, category_k=make_k_table(1.0))
+        assert config.max_kelly_fraction("time_series", on) == 0.0
+        assert config.live_rule_warnings(on) == [
+            "every k in the per-category k table is 1.00: time-series Kelly cannot be "
+            "positive, so no time-series trade can size"]
+
+    def test_a_run_k_of_one_under_a_table_with_a_lower_k_warns_nothing_about_k(self):
+        # Under a table the run's own k sizes no pair, so its k = 1 is no
+        # warning: at the table's 0.8 the bound is the 20% cap
+        on = _settings(tier_floors=False, interval_discount=1.0, category_k=make_k_table(0.8))
+        assert config.max_kelly_fraction("time_series", on) == pytest.approx(0.20)
+        assert config.live_rule_warnings(on) == []
+        # ... and with no cap the stake bound is 1 minus the table's smallest
+        # k (0.4 here), never 1 minus the run's
+        lifted = dataclasses.replace(on, size_cap=1.0, category_k=make_k_table(0.4))
+        assert config.live_rule_warnings(lifted) == [
+            "one time-series pair may stake up to 60% of the portfolio value, above the "
+            "20% this check accepts"]
+
     @pytest.mark.parametrize("cap", [0.05, 0.10, 0.20, 0.35, 0.60, 1.0])
     @pytest.mark.parametrize("k", [0.4, 0.75, 0.8, 1.0])
     def test_rebalancing_adds_no_sentence(self, cap, k):
@@ -6258,7 +6280,7 @@ class TestPerCategoryKToggle:
         assert config.pair_interval_discount(settings, "Politics", 0.7) == 1.0
         assert config.pair_interval_discount(settings, "Economics", 0.25) == 0.6
         assert config.pair_interval_discount(settings, "Sports", 0.95) == 0.65
-        # No category, or no usable mid spread: no k
+        # No category, or no usable mid spread: no k, so nothing is sized
         assert config.pair_interval_discount(settings, None, 0.25) is None
         assert config.pair_interval_discount(settings, "Politics", 0.0) is None
         assert config.pair_interval_discount(settings, "Politics", None) is None

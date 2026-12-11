@@ -18,11 +18,12 @@ Purpose:
 
 Dependencies:
     Imports config (fees, budget and size-cap rules, the chance-of-profit
-    model, LiveSettings, held_pair_fraction, which sizes a trade that adds to
-    a pair the account holds, and count_text for the "adds to N held"
-    marker) and scanner (CandidatePair, pair_held, pair_mid_spread, the
-    forecast's input, pair_log_name, which names a refused pair in its log
-    line, and order-book pricing helpers). main calls
+    model, LiveSettings, pair_interval_discount, the rule that gives each
+    pair its k, held_pair_fraction, which sizes a trade that adds to a pair
+    the account holds, and count_text for the "adds to N held" marker) and
+    scanner (CandidatePair, pair_held, pair_mid_spread, the forecast's input,
+    pair_log_name, which names a refused pair in its log line, and order-book
+    pricing helpers). main calls
     compute_trade and select_portfolio; trader and reporter read TradeSpec.
 
 Notes:
@@ -34,8 +35,12 @@ Notes:
     cash_need_cents is never below what shard funding asks for, so the cash set aside covers it in total.
     backtester and dashboard copy the Kelly formula, and backtester the ticker and ladder rules.
     Change every copy together.
-    k (the time-series model's discount) and the per-trade cap come from the LiveSettings
-    each call is handed, or config.py's when none is.
+    Each pair is sized at its own k (the time-series model's discount, pair_k:
+    the run's k, or with per-category k on, the k the run's table gives the
+    pair's category in the band of its mid spread) and at the run's per-trade
+    cap, both from the LiveSettings each call is handed, or config.py's when
+    none is. With per-category k on, a pair the table gives no k (one with no
+    category) is not sized.
     An add-on is a candidate that buys more of a pair the account already holds
     (CandidatePair.held, read through scanner.pair_held). Kelly sizes the whole
     position: the add-on takes only what the held pair's stake (its worth at
@@ -61,6 +66,7 @@ from .config import (
     leg_cash_cents,
     live_settings,
     max_affordable_pairs,
+    pair_interval_discount,
     pair_size_cap,
     time_series_profit_prob,
 )
@@ -100,8 +106,11 @@ class TradeSpec:
         cost_with_fees_a (float): market_a's leg cost with its fee; trader funds that market's shard from it.
         cost_with_fees_b (float): market_b's leg cost with its fee. Both default to 0.0.
         cash_need_cents (int | None): Most cash the two orders can take, in whole cents; None if built by hand.
-        interval_discount (float | None): The k (time-series discount) the spec was sized at;
-            None only for a spec built by hand without one, which is never shrunk.
+        interval_discount (float | None): The k (time-series discount) the spec was sized at:
+            the pair's own k (pair_k: the run's k, or with per-category k on, the k the run's
+            table gives the pair), in [0, 1]; select_portfolio's shrink (_spec_at_count)
+            prices the smaller trade at it. None only for a spec built by hand without one,
+            which is never shrunk.
         fee_multipliers (tuple[float, float]): The fee multiplier each leg was priced at,
             (market_a's, market_b's) in market order (scanner.leg_fee_multipliers). (1.0, 1.0)
             is the full fee on both.
@@ -139,23 +148,58 @@ def _depth_levels(pair: CandidatePair) -> tuple:
     return tuple(levels) if isinstance(levels, (tuple, list)) else ()
 
 
-def _kelly_p(pair: CandidatePair, settings: LiveSettings) -> float | None:
+def pair_k(pair: CandidatePair, settings: LiveSettings) -> float | None:
     """
-    The pair's chance of profit under the run's k; None when it has no forecast.
+    Return the k (the time-series model's discount) a pair is sized at; None when it has none.
 
-    _kelly_p_at with the run's k (settings.interval_discount); see it for the
-    model.
+    config.pair_interval_discount at the pair's category
+    (CandidatePair.category) and mid spread (scanner.pair_mid_spread): the
+    run's k while per-category k is off; with it on, the k the run's table
+    gives the pair's category in the band of its mid spread. None only with
+    per-category k on, for a pair with no category or no usable mid spread.
+    compute_trade reads it once per pair, and prices every size it checks,
+    and the spec it returns, at it.
 
     Args:
-        pair (CandidatePair): Supplies pair_type and, for time_series, mid_spread.
-        settings (LiveSettings): The run's toggles; reads interval_discount (k).
+        pair (CandidatePair): Supplies category and mid_spread.
+        settings (LiveSettings): The run's toggles.
+
+    Returns:
+        float | None: The k, in [0, 1] (the run's k is in (0, 1]); None when
+            per-category k is on and the table gives the pair no k.
+    """
+    # The one rule for a pair's k, which the sell warnings read too, so the
+    # sizer and the warnings never read a pair's k differently
+    return pair_interval_discount(settings, getattr(pair, "category", None),
+                                  pair_mid_spread(pair))
+
+
+def _kelly_p(pair: CandidatePair, settings: LiveSettings) -> float | None:
+    """
+    The pair's chance of profit at its own k; None when it has no k or no forecast.
+
+    _kelly_p_at at the k pair_k gives the pair; see it for the model. Only
+    tests call it. A pair that is not time-series has no forecast and is
+    refused first, before its k or its mid spread is read, as compute_trade
+    refuses it. With per-category k on, a pair the table gives no k has no
+    chance of profit here: it never falls back to the run's single k or
+    config.py's.
+
+    Args:
+        pair (CandidatePair): Supplies pair_type and, for time_series,
+            category and mid_spread.
+        settings (LiveSettings): The run's toggles; read for the pair's k.
 
     Returns:
         float | None: p, the "p" in compute_trade's Kelly formula; None for a
-            pair that is not time-series, or a time-series pair without a
-            usable mid spread.
+            pair that is not time-series, a time-series pair without a
+            usable mid spread, or one per-category k gives no k.
     """
-    return _kelly_p_at(pair, settings.interval_discount)
+    # The bot trades time-series pairs only: nothing to forecast on
+    if pair.pair_type != "time_series":
+        return None
+    k = pair_k(pair, settings)
+    return None if k is None else _kelly_p_at(pair, k)
 
 
 def _kelly_p_at(pair: CandidatePair, k: float | None) -> float | None:
@@ -184,10 +228,10 @@ def _kelly_p_at(pair: CandidatePair, k: float | None) -> float | None:
 
     Args:
         pair (CandidatePair): Supplies pair_type and, for time_series, mid_spread.
-        k (float | None): The run's time-series discount. None reads config.py's
-            TIME_SERIES_INTERVAL_PROB_DISCOUNT (time_series_profit_prob's
-            default); no caller passes None: each hands it the run's k or the
-            k a spec was sized at.
+        k (float | None): The time-series discount the pair is sized at, in
+            [0, 1]. None reads config.py's TIME_SERIES_INTERVAL_PROB_DISCOUNT
+            (time_series_profit_prob's default); no caller passes None: each
+            hands it the pair's own k (pair_k) or the k a spec was sized at.
 
     Returns:
         float | None: The chance of profit, in (0, 1]; None for a pair that is
@@ -262,26 +306,30 @@ def _reachable_contracts(
 
 def _evaluate_size(
     pair: CandidatePair, levels: tuple, n: int, portfolio_value_cents: int,
-    settings: LiveSettings, *, cash_cents: int | None = None,
+    settings: LiveSettings, *, k: float, cash_cents: int | None = None,
     refusal_out: dict | None = None,
 ) -> _Sizing | None:
     """
     Price n contract pairs off the book and return how many the budget then buys.
 
     Every sizing check runs here, at n's own price; the chance of profit p
-    (_kelly_p_at) is the same at every n. With no book, the pair's stored
-    leg prices are used and n is ignored. For an add-on
-    (scanner.pair_held), Kelly sizes the whole position: the capped fraction
-    becomes config.held_pair_fraction's, what the held pair's stake (its
-    worth at today's prices plus the fees paid for it, HeldPair.stake_dollars)
-    is missing of that share of the portfolio value.
+    (_kelly_p_at, at the k the pair is sized at) is the same at every n.
+    With no book, the pair's stored leg prices are used and n is ignored.
+    For an add-on (scanner.pair_held), Kelly sizes the whole position: the
+    capped fraction becomes config.held_pair_fraction's, what the held pair's
+    stake (its worth at today's prices plus the fees paid for it,
+    HeldPair.stake_dollars) is missing of that share of the portfolio value.
 
     Args:
         pair (CandidatePair): The pair being sized.
         levels (tuple): The pair's book levels; () means use the stored prices.
         n (int): Contract pairs to price; ignored when levels is empty.
         portfolio_value_cents (int): The value the Kelly share is taken of, in cents.
-        settings (LiveSettings): The run's settings (k and the per-trade cap).
+        settings (LiveSettings): The run's settings (the per-trade cap).
+        k (float): Keyword-only, required. The k the pair is sized at, in
+            [0, 1]: compute_trade reads it once (pair_k: the run's k, or with
+            per-category k on, the k the run's table gives the pair) and
+            hands it to every size it checks.
         cash_cents (int | None): Keyword-only. The cash on hand in cents; None means it is all cash.
         refusal_out (dict | None): Keyword-only. When given, its "holds_kelly_share" key is
             set True if an add-on's held pair already holds its Kelly share at this price
@@ -325,9 +373,10 @@ def _evaluate_size(
     # Reported return on contract cost (ranking + prod log) — not Kelly's b
     profit_ratio = net_spread / (price_a + price_b)
 
-    # The forecast at the run's k: the same at every size, since it reads the
-    # market's odds (the mid spread), not the prices this size pays
-    p = _kelly_p_at(pair, settings.interval_discount)
+    # The forecast at the k the pair is sized at: the same at every size,
+    # since it reads the market's odds (the mid spread), not the prices this
+    # size pays
+    p = _kelly_p_at(pair, k)
     if p is None:
         # A time-series pair with no mid spread has nothing to forecast on
         return None
@@ -387,19 +436,26 @@ def _evaluate_size(
 
 def _solve_marginal_size(
     pair: CandidatePair, levels: tuple, portfolio_value_cents: int, settings: LiveSettings,
-    *, cash_cents: int | None = None,
+    *, k: float, cash_cents: int | None = None,
 ) -> _Sizing | None:
     """
     Find the largest contract count whose own fill price still justifies buying it.
 
     Searches 1 to pair.max_contracts by repeatedly halving the range. It can
-    land low, but every count it returns has been checked by _evaluate_size.
+    land low, but every count it returns has been checked by _evaluate_size,
+    each at the same k. Where it lands depends on that range, not only on
+    the checks: with per-category k on, enrichment writes max_contracts at
+    the smallest k the run's table holds, so a pair whose own k is higher
+    can settle on a different count than in a run whose one k is its own,
+    never more than its own k allows (config.max_kelly_fraction says why).
 
     Args:
         pair (CandidatePair): The pair being sized; max_contracts bounds the search.
         levels (tuple): The pair's book levels (not empty).
         portfolio_value_cents (int): The value the Kelly share is taken of, in cents.
-        settings (LiveSettings): The run's settings.
+        settings (LiveSettings): The run's settings (the per-trade cap).
+        k (float): Keyword-only, required. The k the pair is sized at
+            (compute_trade's pair_k), handed to every count it checks.
         cash_cents (int | None): Keyword-only. The cash on hand in cents; None means it is all cash.
 
     Returns:
@@ -412,7 +468,7 @@ def _solve_marginal_size(
             return best
         mid = (lo + hi) // 2
         sized = _evaluate_size(pair, levels, mid, portfolio_value_cents, settings,
-                               cash_cents=cash_cents)
+                               k=k, cash_cents=cash_cents)
         if sized is None or sized.target < mid:
             # Too big: a gate fails at this price, or Kelly won't fund this many
             hi = mid - 1
@@ -430,23 +486,24 @@ def _solve_marginal_size(
 
 def _holds_kelly_share(
     pair: CandidatePair, levels: tuple, portfolio_value_cents: int, settings: LiveSettings,
-    *, cash_cents: int | None,
+    *, k: float, cash_cents: int | None,
 ) -> bool:
     """
     Say whether an add-on is refused because its held pair already holds its Kelly share.
 
     Prices the smallest size (one contract pair off the book, or the pair's
     stored prices with no book) through _evaluate_size, the one set of
-    checks, and reports whether config.held_pair_fraction is what refused it
-    there. A book search that refuses every size ends on that smallest size,
-    so this names the reason it met last. An ordinary pair answers False
-    without pricing anything.
+    checks, at the k compute_trade sized the pair at, and reports whether
+    config.held_pair_fraction is what refused it there. A book search that
+    refuses every size ends on that smallest size, so this names the reason
+    it met last. An ordinary pair answers False without pricing anything.
 
     Args:
         pair (CandidatePair): The pair compute_trade could not size.
         levels (tuple): The pair's book levels; () means use the stored prices.
         portfolio_value_cents (int): The value the Kelly share is taken of, in cents.
-        settings (LiveSettings): The run's settings (k and the per-trade cap).
+        settings (LiveSettings): The run's settings (the per-trade cap).
+        k (float): Keyword-only, required. The k compute_trade sized the pair at (pair_k).
         cash_cents (int | None): Keyword-only. The cash on hand in cents, as compute_trade
             got it; None means it is all cash.
 
@@ -459,13 +516,39 @@ def _holds_kelly_share(
         return False
     refusal: dict = {}
     _evaluate_size(pair, levels, 1 if levels else 0, portfolio_value_cents, settings,
-                   cash_cents=cash_cents, refusal_out=refusal)
+                   k=k, cash_cents=cash_cents, refusal_out=refusal)
     return refusal.get("holds_kelly_share", False)
+
+
+def _no_k_text(pair: CandidatePair) -> str:
+    """
+    Name the category and mid spread a pair's k was looked up at, for the line refusing it.
+
+    compute_trade's refusal of a pair per-category k gives no k (pair_k)
+    names both, for a new pair and for an add-on alike, so the two lines
+    never word them differently. compute_trade has already refused a pair
+    with no usable mid spread, so the table had a band to read, and only a
+    pair with no category gets no k there.
+
+    Args:
+        pair (CandidatePair): The pair compute_trade could not size.
+
+    Returns:
+        str: E.g. "category none, mid spread 0.300"; a category the pair
+            carries is quoted ("category 'Politics', ...").
+    """
+    category = getattr(pair, "category", None)
+    named = repr(category) if isinstance(category, str) else "none"
+    # Read by type, as compute_trade reads it; never None here (see above),
+    # but a log line must never raise
+    spread = pair_mid_spread(pair)
+    spread_text = "none" if spread is None else f"{spread:.3f}"
+    return f"category {named}, mid spread {spread_text}"
 
 
 def _log_no_add_on(pair: CandidatePair, holds_kelly_share: bool, *,
                    portfolio_value_cents: int, level: int = logging.INFO,
-                   no_forecast: bool = False) -> None:
+                   no_forecast: bool = False, no_k: bool = False) -> None:
     """
     Log why compute_trade adds nothing to a held pair; an ordinary pair logs nothing.
 
@@ -489,6 +572,11 @@ def _log_no_add_on(pair: CandidatePair, holds_kelly_share: bool, *,
         no_forecast (bool): Keyword-only. True when a time-series add-on has
             no usable mid spread, so there is no chance of profit to size it
             on; its line says so instead of "no size fits this run".
+        no_k (bool): Keyword-only. True when per-category k gives a
+            time-series add-on no k (pair_k: it has no category), so there
+            is no k to size it at; its line says so, naming the category and
+            mid spread the k was looked up at (_no_k_text), instead of "no
+            size fits this run".
     """
     held = pair_held(pair)
     if held is None:
@@ -505,6 +593,9 @@ def _log_no_add_on(pair: CandidatePair, holds_kelly_share: bool, *,
     elif no_forecast:
         logging.log(level, "Not adding to held pair '%s': no forecast (no usable "
                     "mid spread)", pair.canonical_title)
+    elif no_k:
+        logging.log(level, "Not adding to held pair '%s': no k (%s)",
+                    pair.canonical_title, _no_k_text(pair))
     else:
         logging.log(level, "Not adding to held pair '%s': no size fits this run",
                     pair.canonical_title)
@@ -599,6 +690,17 @@ def compute_trade(
     order books) is refused with one INFO line (DEBUG when quiet); for an
     add-on that line is its add-on line, naming the missing forecast.
 
+    The pair is sized at its own k (pair_k: the run's k while per-category k
+    is off; with it on, the k the run's table gives the pair's category in
+    the band of its mid spread), read once, after the checks above, so a
+    pair refused there keeps its reason. Every size it checks, and the spec
+    it returns (TradeSpec.interval_discount, which a later shrink prices
+    at), use that k. With per-category k on, a pair the table gives no k
+    (one with no category) is refused with one INFO line (DEBUG when quiet),
+    "No k for '<title>' (category none, mid spread 0.300): not sized"; for
+    an add-on that line is its add-on line, "Not adding to held pair
+    '<title>': no k (category none, mid spread 0.300)".
+
     An add-on to a held pair (pair.held, read through scanner.pair_held) is
     sized on its whole position: the capped Kelly fraction becomes
     config.held_pair_fraction's, what the held pair's stake (its worth at
@@ -616,8 +718,9 @@ def compute_trade(
 
     Returns:
         TradeSpec | None: The sized trade, or None if the pair is not a time-series pair, is
-            not tradeable, has no mid spread to forecast on, no size is worth buying, or it
-            is an add-on whose held pair already holds its Kelly share.
+            not tradeable, has no mid spread to forecast on, has no k (per-category k on and
+            no category), no size is worth buying, or it is an add-on whose held pair
+            already holds its Kelly share.
 
     Raises:
         AttributeError/TypeError: If a market's close_time is None (only a hand-built pair can have one).
@@ -653,28 +756,43 @@ def compute_trade(
                        portfolio_value_cents=portfolio_value_cents, level=info,
                        no_forecast=True)
         return None
+    # The k this pair is sized at (pair_k): the run's k, or with per-category
+    # k on, the k the run's table gives its category in the band of its mid
+    # spread. Read once, after the checks above so a pair they refuse keeps
+    # its reason, and handed to every size below and to the spec
+    k = pair_k(pair, settings)
+    if k is None:
+        # Per-category k is on and the table gives the pair no k (it has no
+        # category): nothing to size it at. An add-on says so on its add-on
+        # line instead, so every refused pair gets one line
+        if pair_held(pair) is None:
+            logging.log(info, "No k for '%s' (%s): not sized", pair.canonical_title,
+                        _no_k_text(pair))
+        _log_no_add_on(pair, holds_kelly_share=False,
+                       portfolio_value_cents=portfolio_value_cents, level=info, no_k=True)
+        return None
 
     # Book levels from enrichment; () means size on the scalar leg prices
     levels = _depth_levels(pair)
 
     if levels:
         sized = _solve_marginal_size(pair, levels, portfolio_value_cents, settings,
-                                     cash_cents=cash_cents)
+                                     k=k, cash_cents=cash_cents)
         if sized is None:
             # For an add-on, say whether its Kelly share or something else refused it
             _log_no_add_on(pair, _holds_kelly_share(pair, levels, portfolio_value_cents,
-                                                    settings, cash_cents=cash_cents),
+                                                    settings, k=k, cash_cents=cash_cents),
                            portfolio_value_cents=portfolio_value_cents, level=info)
             return None
         # The size whose OWN fill price justifies it, and that price
         n = sized.n
     else:
         sized = _evaluate_size(pair, levels, 0, portfolio_value_cents, settings,
-                               cash_cents=cash_cents)
+                               k=k, cash_cents=cash_cents)
         if sized is None:
             # For an add-on, say whether its Kelly share or something else refused it
             _log_no_add_on(pair, _holds_kelly_share(pair, levels, portfolio_value_cents,
-                                                    settings, cash_cents=cash_cents),
+                                                    settings, k=k, cash_cents=cash_cents),
                            portfolio_value_cents=portfolio_value_cents, level=info)
             return None
         # No book (e.g. the bare pair the backtester's Kelly-parity test builds):
@@ -825,8 +943,9 @@ def compute_trade(
         cost_with_fees_a=cost_with_fees_a,
         cost_with_fees_b=cost_with_fees_b,
         cash_need_cents=cash_need_cents,
-        # The k p was read at, which a shrink (_spec_at_count) re-prices p with
-        interval_discount=settings.interval_discount,
+        # The pair's own k, which p was read at and a shrink (_spec_at_count)
+        # re-prices p with
+        interval_discount=k,
         fee_multipliers=(mult_a, mult_b),
     )
 
@@ -862,8 +981,9 @@ def _spec_at_count(spec: TradeSpec, n: int) -> TradeSpec | None:
     figures (kelly_p, kelly_fraction, the profit ratios, days_to_close) keep
     the spec's values. The Kelly, spread and edge checks are not repeated,
     since buying fewer contracts never raises the price per contract and the
-    chance of profit (_kelly_p_at, read from the mid spread) is the same at
-    every size. What can fail at a smaller n is checked: the book must hold n,
+    chance of profit (_kelly_p_at, read from the mid spread at the k the
+    spec was sized at, spec.interval_discount: the pair's own k) is the same
+    at every size. What can fail at a smaller n is checked: the book must hold n,
     each order must reach n at its own limit price, a win must still pay after
     fees, and the expected profit must stay positive with the real, rounded-up
     fees.

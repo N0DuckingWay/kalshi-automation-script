@@ -9,6 +9,7 @@ import ast
 import dataclasses
 import importlib
 import inspect
+import itertools
 import json
 import logging
 import random
@@ -50,6 +51,8 @@ from kalshi_betting.scanner import (
     prefix_fill_prices,
 )
 from kalshi_betting.strategy import TradeSpec, _kelly_p, compute_trade, select_portfolio
+
+from .conftest import make_k_table
 
 # Balance handed to enrich_with_orderbook_prices. Deliberately far larger than
 # any fixture book: the affordability cap is min(book depth, what the budget
@@ -256,9 +259,9 @@ class TestKellyP:
         pairs = [make_pair(pA=0.30, pB=0.60, nB=0.40), make_pair(pA=0.10, pB=0.20, nB=0.80)]
         assert [_kelly_p(pair, live_settings()) for pair in pairs] == [
             pytest.approx(1.0 - 0.75 * 0.30), pytest.approx(1.0 - 0.75 * 0.10)]
-        # As any other type each has none, at every k, and neither the mid
-        # spread nor the model is read for it
-        for name in ("pair_mid_spread", "time_series_profit_prob"):
+        # As any other type each has none, at every k, and neither its k, its
+        # mid spread nor the model is read for it
+        for name in ("pair_k", "pair_mid_spread", "time_series_profit_prob"):
             monkeypatch.setattr(strategy, name, _must_not_run(name))
         for pair in pairs:
             pair.pair_type = pair_type
@@ -289,10 +292,11 @@ class TestComputeTrade:
         booked = make_booked_pair([(_TS_PA, _TS_NB, 100)], pB=_TS_PB)
         assert compute_trade(booked, 1_000_000) is not None
         # As any other type it is refused before anything else: before the
-        # settings are resolved (none are handed in) and before any size is
-        # priced or any add-on line logged
-        for name in ("live_settings", "pair_mid_spread", "_depth_levels", "_evaluate_size",
-                     "_solve_marginal_size", "_log_no_add_on"):
+        # settings are resolved (none are handed in), its k is read, any size
+        # is priced or any add-on line logged
+        for name in ("live_settings", "pair_mid_spread", "pair_k", "_depth_levels",
+                     "_evaluate_size", "_solve_marginal_size", "_holds_kelly_share",
+                     "_log_no_add_on"):
             monkeypatch.setattr(strategy, name, _must_not_run(name))
         caplog.clear()
         with caplog.at_level(logging.DEBUG):
@@ -877,7 +881,7 @@ class TestForecastReadsTheMidSpread:
         fills, ps = set(), set()
         for n in range(1, 301):
             sized = strategy._evaluate_size(pair, pair.depth_levels, n,
-                                            _AMPLE_BALANCE_CENTS, _live())
+                                            _AMPLE_BALANCE_CENTS, _live(), k=0.75)
             if sized is not None:
                 fills.add(round(sized.price_a, 9))
                 ps.add(sized.p)
@@ -1940,6 +1944,103 @@ def _quiet_level_problems(source: str) -> list[str]:
     return problems
 
 
+def _pair_k_problems(source: str) -> list[str]:
+    """
+    Check that strategy.py sizes each pair at the one k compute_trade reads for it.
+
+    compute_trade reads the pair's k once, as k = pair_k(pair, settings), and
+    hands that k by keyword (k=k) to every size it checks (_evaluate_size,
+    _solve_marginal_size, _holds_kelly_share) and to the spec it returns
+    (interval_discount=k). Those three take k keyword-only with no default,
+    never bind it again, and hand it on as they got it: _solve_marginal_size
+    and _holds_kelly_share to _evaluate_size, and _evaluate_size to the
+    forecast, _kelly_p_at(pair, k). pair_k reads the one rule for a pair's k,
+    pair_interval_discount(settings, getattr(pair, "category", None),
+    pair_mid_spread(pair)), and _kelly_p prices at its k too. The module
+    reads no run's k (settings.interval_discount): the one interval_discount
+    it reads is the spec's, in _spec_at_count, the k the spec was sized at.
+
+    Args:
+        source (str): Source text of strategy.py (its own, or a changed copy).
+
+    Returns:
+        list[str]: One short sentence per rule it breaks; empty when it keeps them all.
+    """
+    helpers = ("_evaluate_size", "_solve_marginal_size", "_holds_kelly_share")
+
+    def binds_k(func: ast.AST) -> int:
+        """How many times func's own body binds the name k (an assignment, a loop...)."""
+        return len([n for n in _own_nodes(func) if isinstance(n, ast.Name) and n.id == "k"
+                    and isinstance(n.ctx, ast.Store)])
+
+    def passes_k(call: ast.Call) -> bool:
+        """Whether a call hands on the bare name k, by keyword."""
+        return [ast.unparse(kw.value) for kw in call.keywords if kw.arg == "k"] == ["k"]
+
+    def unparsed(func: ast.AST, callee: str) -> list[str]:
+        """Every call of callee inside func, as source text."""
+        return [ast.unparse(c) for c in _calls_to(func, callee)]
+
+    problems = []
+    trade = _def_named(source, "compute_trade")
+    reads = _calls_to(trade, "pair_k")
+    if [ast.unparse(c) for c in reads] != ["pair_k(pair, settings)"]:
+        problems.append("compute_trade does not read the pair's k once, as "
+                        "pair_k(pair, settings)")
+    elif _bound_from(trade, reads[0]) != ["k"] or binds_k(trade) != 1:
+        problems.append("compute_trade's k is not bound once, from pair_k")
+    for callee in helpers:
+        calls = _calls_to(trade, callee)
+        if not calls:
+            problems.append(f"compute_trade does not call {callee}")
+        for call in calls:
+            if not passes_k(call):
+                problems.append(f"compute_trade calls {callee} without k=k (line {call.lineno})")
+    spec_k = [[ast.unparse(kw.value) for kw in call.keywords if kw.arg == "interval_discount"]
+              for call in _calls_to(trade, "TradeSpec")]
+    if spec_k != [["k"]]:
+        problems.append("the spec compute_trade returns does not carry the pair's k")
+    for name in helpers:
+        func = _def_named(source, name)
+        kwonly = {arg.arg: default for arg, default in zip(
+            func.args.kwonlyargs, func.args.kw_defaults, strict=True)}
+        if "k" not in kwonly or kwonly["k"] is not None:
+            problems.append(f"{name} does not take k keyword-only, with no default")
+        if binds_k(func):
+            problems.append(f"{name} binds k again")
+    for name in ("_solve_marginal_size", "_holds_kelly_share"):
+        calls = _calls_to(_def_named(source, name), "_evaluate_size")
+        if not calls or not all(passes_k(call) for call in calls):
+            problems.append(f"{name} does not hand _evaluate_size its k")
+    if unparsed(_def_named(source, "_evaluate_size"), "_kelly_p_at") != [
+            "_kelly_p_at(pair, k)"]:
+        problems.append("_evaluate_size does not forecast at its k")
+    if unparsed(_def_named(source, "pair_k"), "pair_interval_discount") != [
+            "pair_interval_discount(settings, getattr(pair, 'category', None), "
+            "pair_mid_spread(pair))"]:
+        problems.append("pair_k does not read the one rule at the pair's category and "
+                        "mid spread")
+    kelly_p = _def_named(source, "_kelly_p")
+    if (unparsed(kelly_p, "pair_k") != ["pair_k(pair, settings)"] or binds_k(kelly_p) != 1
+            or unparsed(kelly_p, "_kelly_p_at") != ["_kelly_p_at(pair, k)"]):
+        problems.append("_kelly_p does not price at the pair's own k")
+    # The one interval_discount read: the spec's, in _spec_at_count; and no
+    # attribute read by name, as getattr(settings, "interval_discount") would
+    tree = ast.parse(source)
+    shrink = [n for n in ast.walk(tree)
+              if isinstance(n, ast.FunctionDef) and n.name == "_spec_at_count"]
+    attributes = [n for n in ast.walk(tree)
+                  if isinstance(n, ast.Attribute) and n.attr == "interval_discount"]
+    if (len(attributes) != 1 or ast.unparse(attributes[0]) != "spec.interval_discount"
+            or len(shrink) != 1 or not any(attributes[0] is n for n in ast.walk(shrink[0]))):
+        problems.append("strategy.py reads an interval_discount other than the spec's, "
+                        "in _spec_at_count")
+    if any(isinstance(n, ast.Constant) and n.value == "interval_discount"
+           for n in ast.walk(tree)):
+        problems.append("strategy.py names interval_discount as text")
+    return problems
+
+
 def _live_held_pair_problems(source: str) -> list[str]:
     """
     Check how main._run_prod finds, values and checks the held pairs it may add to.
@@ -2415,7 +2516,8 @@ class TestRepricedCostFitsTheBudget:
         """True when, at this balance, the count the fee shrink first settles
         on costs more than the budget once it is priced at its own fill."""
         pair = self._pair()
-        sized = strategy._solve_marginal_size(pair, pair.depth_levels, balance, self.SETTINGS)
+        sized = strategy._solve_marginal_size(pair, pair.depth_levels, balance, self.SETTINGS,
+                                              k=self.SETTINGS.interval_discount)
         if sized is None:
             return False
         n = sized.n
@@ -2429,7 +2531,8 @@ class TestRepricedCostFitsTheBudget:
     def test_the_re_priced_count_is_shrunk_again(self):
         pair = self._pair()
         sized = strategy._solve_marginal_size(
-            pair, pair.depth_levels, self.BALANCE_CENTS, self.SETTINGS)
+            pair, pair.depth_levels, self.BALANCE_CENTS, self.SETTINGS,
+            k=self.SETTINGS.interval_discount)
         # The search settles on 42 pairs: 31 at 0.64 and 11 at 0.646 average
         # 0.64157 on the earlier market's YES, and the 0.11 NO ask is flat
         assert sized.n == 42
@@ -2582,7 +2685,8 @@ class TestTimeSeriesKellyParity:
     def test_ast_strategy_kelly_p_calls_helper(self):
         # A two-link chain, same shape (and same intent) as the backtester pin
         # below: _kelly_p prices through _kelly_p_at, which every sizing step
-        # calls with the run's k.
+        # calls with the pair's own k (strategy.pair_k: the run's k, or with
+        # per-category k on, the k the run's table gives the pair).
         assert _function_calls(strategy, "_kelly_p_at", "time_series_profit_prob")
         assert _function_calls(strategy, "_kelly_p", "_kelly_p_at")
 
@@ -2695,6 +2799,69 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(strategy, "_solve_marginal_size", "_evaluate_size")
         assert _function_calls(strategy, "compute_trade", "_evaluate_size")
         assert _function_calls(strategy, "compute_trade", "_solve_marginal_size")
+
+    def test_ast_each_pair_is_sized_at_its_own_k(self):
+        # compute_trade -> pair_k -> config.pair_interval_discount, the one
+        # rule for a pair's k (the run's k, or with per-category k on, the k
+        # the run's table gives the pair): read once per pair and handed to
+        # every size checked and to the spec (_pair_k_problems)
+        assert _function_calls(strategy, "compute_trade", "pair_k")
+        assert _function_calls(strategy, "_kelly_p", "pair_k")
+        assert _function_calls(strategy, "pair_k", "pair_interval_discount")
+        assert strategy.pair_interval_discount is config.pair_interval_discount
+        assert _pair_k_problems(inspect.getsource(strategy)) == []
+        # strategy.py never reads the run's k (settings.interval_discount)
+        # itself: only the rule does, and only while per-category k is off
+        tree = ast.parse(inspect.getsource(strategy))
+        assert not [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+                    and n.attr == "interval_discount" and ast.unparse(n.value) == "settings"]
+
+    def test_ast_the_own_k_check_catches_its_mutants(self):
+        # The check above, run on changed copies of strategy.py: each change
+        # sizes some pair, or prices some spec, at a k other than its own
+        source = inspect.getsource(strategy)
+        forecast = ("    p = _kelly_p_at(pair, k)\n    if p is None:\n"
+                    "        # A time-series pair with no mid spread has nothing to forecast on\n")
+        spec_k = "        interval_discount=k,\n"
+        read = "    k = pair_k(pair, settings)\n    if k is None:\n"
+        rule = ('    return pair_interval_discount(settings, getattr(pair, "category", None),\n'
+                "                                  pair_mid_spread(pair))\n")
+        step = ("        sized = _evaluate_size(pair, levels, mid, portfolio_value_cents, "
+                "settings,\n                               k=k, cash_cents=cash_cents)\n")
+        check = "settings, k=k, cash_cents=cash_cents),"
+        signature = "    *, k: float, cash_cents: int | None,\n) -> bool:\n"
+        refusal = "    refusal: dict = {}\n"
+        kelly_p = ("    k = pair_k(pair, settings)\n"
+                   "    return None if k is None else _kelly_p_at(pair, k)\n")
+        for text, count in ((forecast, 1), (spec_k, 1), (read, 1), (rule, 1), (step, 1),
+                            (check, 2), (signature, 1), (refusal, 1), (kelly_p, 1)):
+            assert source.count(text) == count, text
+        run_k = "settings.interval_discount"
+        mutants = {
+            "the run's k in the forecast": source.replace(
+                forecast, forecast.replace("(pair, k)", f"(pair, {run_k})")),
+            "the run's k on the spec": source.replace(
+                spec_k, f"        interval_discount={run_k},\n"),
+            "the run's k read by name": source.replace(
+                spec_k, '        interval_discount=getattr(settings, "interval_discount"),\n'),
+            "k read from the settings": source.replace(
+                read, read.replace("pair_k(pair, settings)", run_k)),
+            "a rule that ignores the table": source.replace(rule, f"    return {run_k}\n"),
+            "a rule read at no category": source.replace(
+                rule, rule.replace('getattr(pair, "category", None)', "None")),
+            "a size checked at the run's k": source.replace(
+                step, step.replace("k=k,", f"k={run_k},")),
+            "the refusal check at the run's k": source.replace(
+                check, f"settings, k={run_k}, cash_cents=cash_cents),", 1),
+            "a k with a default": source.replace(
+                signature, signature.replace("k: float,", "k: float = 0.75,")),
+            "k bound again": source.replace(refusal, "    k = min(k, 0.75)\n" + refusal),
+            "_kelly_p at the run's k": source.replace(
+                kelly_p, kelly_p.replace("pair_k(pair, settings)", run_k)),
+        }
+        for name, mutant in mutants.items():
+            assert mutant != source, name
+            assert _pair_k_problems(mutant), name
 
     def test_ast_dashboard_kelly_fraction_calls_helper(self):
         assert _function_calls(dashboard, "_kelly_fraction", "time_series_profit_prob")
@@ -3288,7 +3455,9 @@ class TestTimeSeriesKellyParity:
         #     too), with the bare name `settings`, never None or the `reference`,
         #     and every whitelisted def, and only those, defaults it to None;
         #   - time_series_profit_prob, _kelly_p_at and max_affordable_pairs always
-        #     get k / the fraction, never None, and are never passed around uncalled.
+        #     get k / the fraction, never None, and are never passed around uncalled;
+        #     the sizer's own steps (_evaluate_size, _solve_marginal_size and
+        #     _holds_kelly_share) always get the pair's k, by keyword, never None.
         # A toggle value hardcoded inline as a literal is outside this pin's
         # reach; the constants-live-in-config rule covers that.
         import importlib
@@ -3370,11 +3539,16 @@ class TestTimeSeriesKellyParity:
         for name in (*tracked, *self._SAVED_FILE_INTERNALS):
             assert hasattr(config, name), name
         # Helpers that read config.py's k / fraction when handed None (or, where
-        # it is defaulted, nothing): name -> (positional index, keyword name)
+        # it is defaulted, nothing), and the sizer's steps, which size at the k
+        # they are handed: name -> (positional index, or None when it is
+        # keyword-only, and keyword name)
         explicit_args = {
             "time_series_profit_prob": (1, "k"),
             "_kelly_p_at": (1, "k"),
             "max_affordable_pairs": (2, "fraction"),
+            "_evaluate_size": (None, "k"),
+            "_solve_marginal_size": (None, "k"),
+            "_holds_kelly_share": (None, "k"),
         }
 
         def short(module):
@@ -3436,14 +3610,24 @@ class TestTimeSeriesKellyParity:
                           if isinstance(n, ast.FunctionDef) and n.name == "_kelly_p_at")
         declared, default = param_default(kelly_p_at, "k")
         assert declared and default is None, "strategy._kelly_p_at must require k"
+        # ... and the sizer's steps take the pair's k keyword-only, with no default
+        for name in ("_evaluate_size", "_solve_marginal_size", "_holds_kelly_share"):
+            [step] = [n for n in ast.walk(trees["strategy"])
+                      if isinstance(n, ast.FunctionDef) and n.name == name]
+            declared, default = param_default(step, "k")
+            assert declared and default is None and "k" in [
+                a.arg for a in step.args.kwonlyargs], (
+                f"strategy.{name} must take k keyword-only, with no default")
 
         def passes_explicitly(call, fn_name):
-            """Whether the call hands fn_name its k/fraction, never a literal None."""
+            """Whether the call hands fn_name its k/fraction, never a literal None:
+            positionally or by keyword, or by keyword alone where it is keyword-only."""
             index, keyword = explicit_args[fn_name]
             for kw in call.keywords:
                 if kw.arg == keyword:
                     return not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
-            if any(isinstance(a, ast.Starred) for a in call.args) or len(call.args) <= index:
+            if (index is None or any(isinstance(a, ast.Starred) for a in call.args)
+                    or len(call.args) <= index):
                 return False
             value = call.args[index]
             return not (isinstance(value, ast.Constant) and value.value is None)
@@ -3816,11 +4000,18 @@ class TestTimeSeriesKellyParity:
         main_calls = {call_name(n.func) for n in ast.walk(main_fn) if isinstance(n, ast.Call)}
         # (so the walk's check cannot pass on a main() missing a dispatch or the resolution)
         assert {"_run_dev", "_run_prod", "_resolve_live_settings"} <= main_calls, main_calls
-        # Non-vacuous: _kelly_p and _evaluate_size price at the run's k, and the
-        # sizer and enrichment each turn a fraction into a count
+        # Non-vacuous: _kelly_p and _evaluate_size price at the pair's own k
+        # (strategy.pair_k), the sizer and enrichment each turn a fraction
+        # into a count, and the pair's k reaches each of the sizer's steps:
+        # _evaluate_size from compute_trade, _solve_marginal_size and
+        # _holds_kelly_share, _solve_marginal_size from compute_trade, and
+        # _holds_kelly_share from compute_trade's two refusals
         assert explicit_calls.get("time_series_profit_prob", 0) >= 1, explicit_calls
         assert explicit_calls.get("_kelly_p_at", 0) >= 2, explicit_calls
         assert explicit_calls.get("max_affordable_pairs", 0) >= 2, explicit_calls
+        assert explicit_calls.get("_evaluate_size", 0) >= 3, explicit_calls
+        assert explicit_calls.get("_solve_marginal_size", 0) >= 1, explicit_calls
+        assert explicit_calls.get("_holds_kelly_share", 0) >= 2, explicit_calls
 
         # Every live site of the spread rule (and enrichment's bound) goes through
         # its one definition
@@ -4203,6 +4394,14 @@ class TestTimeSeriesKellyParity:
                           + _keyword_values(strategy, func, "_solve_marginal_size",
                                             "cash_cents")):
                 assert isinstance(value, ast.Name) and value.id == "cash_cents", func
+        # ... and the pair's own k, the one compute_trade read (strategy.pair_k)
+        handed = 0
+        for func in ("compute_trade", "_solve_marginal_size", "_holds_kelly_share"):
+            for callee in ("_evaluate_size", "_solve_marginal_size", "_holds_kelly_share"):
+                for value in _keyword_values(strategy, func, callee, "k"):
+                    assert isinstance(value, ast.Name) and value.id == "k", (func, callee)
+                    handed += 1
+        assert handed == 6, handed
         # The portfolio walk shrinks rather than skips, and spends whole cents
         # rounded the way the shard funder rounds them
         assert _function_calls(strategy, "select_portfolio", "_shrink_to_cash")
@@ -4260,9 +4459,12 @@ class TestTimeSeriesKellyParity:
         assert _add_on_sizing_problems(inspect.getsource(strategy)) == []
         assert _refusal_line_problems(inspect.getsource(strategy)) == []
         # The refusal check prices through the same sizer, with the same cash
+        # and at the same k
         [value] = _keyword_values(strategy, "_holds_kelly_share", "_evaluate_size",
                                   "cash_cents")
         assert isinstance(value, ast.Name) and value.id == "cash_cents"
+        [k_value] = _keyword_values(strategy, "_holds_kelly_share", "_evaluate_size", "k")
+        assert isinstance(k_value, ast.Name) and k_value.id == "k"
         [refusal] = _keyword_values(strategy, "_holds_kelly_share", "_evaluate_size",
                                     "refusal_out")
         assert isinstance(refusal, ast.Name) and refusal.id == "refusal"
@@ -4283,7 +4485,7 @@ class TestTimeSeriesKellyParity:
                    "                       portfolio_value_cents=portfolio_value_cents, "
                    "level=info)\n")
         assert source.count(refusal) == 1
-        cash = "settings, cash_cents=cash_cents),"
+        cash = "settings, k=k, cash_cents=cash_cents),"
         assert source.count(cash) == 2
         type_refusal = (
             '    if pair.pair_type != "time_series":\n'
@@ -4318,7 +4520,7 @@ class TestTimeSeriesKellyParity:
             assert _add_on_sizing_problems(mutant), name
         refusals = {
             "a silent refusal": source.replace(refusal, "    if min_payoff <= 0:\n"),
-            "the cash not handed on": source.replace(cash, "settings),", 1),
+            "the cash not handed on": source.replace(cash, "settings, k=k),", 1),
             # An add-on of another type would then get an add-on line, or be
             # sized, before it is refused
             "no type refusal": source.replace(type_refusal, ""),
@@ -7092,3 +7294,985 @@ class TestComputeTradeChargesEachLegItsMultiplier:
         assert self._fields(listed) == self._fields(full)
         assert leg_prices(listed.pair) == leg_prices(full.pair)
         assert "fee multipliers" not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Each pair sized at its own k (strategy.pair_k)
+# ---------------------------------------------------------------------------
+
+# The regression matrix: one pair sized every way the sizer sizes a pair, at
+# several run k (the share of the mid spread the forecast counts as the
+# chance of a loss) and size caps (the most of the portfolio value one trade
+# may stake), with the cash above or below what Kelly would spend
+_MATRIX_PATHS = ("book", "bookless")
+_MATRIX_KINDS = ("new", "add-on")
+_MATRIX_KS = (0.3, 0.6, 0.9, 1.0)
+_MATRIX_CAPS = (0.05, 0.25, 1.0)
+# The portfolio value every case is sized on: $5,000, in cents
+_MATRIX_VALUE_CENTS = 500_000
+# The cash, in cents: $4,000 is more than any case's Kelly budget (each under
+# 70% of the portfolio value, $3,500) and $60 less than every one
+_MATRIX_CASH_CENTS = {"ample": 400_000, "short": 6_000}
+# The pair's book in market order, as enrichment writes it: (YES price on the
+# earlier market, NO price on the later market, contract pairs at that level),
+# 29,000 pairs from $0.10 + $0.10 at the top to $0.17 + $0.18
+_MATRIX_LEVELS = ((0.10, 0.10, 300.0), (0.11, 0.11, 700.0), (0.12, 0.13, 2_000.0),
+                  (0.14, 0.15, 6_000.0), (0.17, 0.18, 20_000.0))
+
+
+def _matrix_pair(path: str, kind: str) -> CandidatePair:
+    """
+    The regression matrix's pair: YES on the earlier market at $0.10 and NO on the later at $0.10.
+
+    Neither market's book has any width (the earlier's YES ask is $0.10 and
+    its NO ask $0.90, the later's YES ask $0.90 and its NO ask $0.10), so its
+    mid spread (the later market's midpoint minus the earlier one's) is
+    $0.80. With path "book" it carries _MATRIX_LEVELS, and max_contracts
+    is their whole depth, as enrichment writes a book no budget limits; with
+    "bookless" it carries no book and is sized on its stored prices. Kind
+    "add-on" adds it to a held pair of 1,500 contracts each, worth $299.10
+    with $0.90 of fees paid: a $300 stake, 6% of the $5,000 portfolio value.
+    The later market closes 30 days from now, so a spec's days to close is
+    29. It carries no category (a test that needs one sets it with
+    dataclasses.replace).
+
+    Args:
+        path (str): "book" or "bookless".
+        kind (str): "new" or "add-on".
+
+    Returns:
+        CandidatePair: The pair.
+    """
+    now = datetime.now(UTC)
+    market_a = SimpleNamespace(ticker="MX-A", title="M", close_time=now + timedelta(days=15),
+                               exchange_index=0)
+    market_b = SimpleNamespace(ticker="MX-B", title="M later",
+                               close_time=now + timedelta(days=30), exchange_index=0)
+    levels = _MATRIX_LEVELS if path == "book" else ()
+    held = (HeldPair(sides=(("MX-A", "yes"), ("MX-B", "no")), count=1_500.0,
+                     cost_dollars=300.0, value_dollars=299.10, fees_dollars=0.90)
+            if kind == "add-on" else None)
+    return CandidatePair(
+        market_a=market_a, market_b=market_b, pA=0.10, pB=0.90, nA=0.90, tradeable=True,
+        canonical_title="matrix pair", pair_type="time_series",
+        max_contracts=int(sum(qty for _a, _b, qty in levels)), nB=0.10, depth_levels=levels,
+        held=held, mid_spread=config.time_series_mid_spread(0.10, 0.90, 0.90, 0.10))
+
+
+def _matrix_cases() -> list[tuple]:
+    """
+    Every case of the regression matrix, in the order of its pins.
+
+    Returns:
+        list[tuple]: (case id, path, kind, k, cap, cash name) per case.
+    """
+    return [(f"{path}-{kind}-k{k}-cap{cap}-{cash}", path, kind, k, cap, cash)
+            for path in _MATRIX_PATHS for kind in _MATRIX_KINDS for k in _MATRIX_KS
+            for cap in _MATRIX_CAPS for cash in _MATRIX_CASH_CENTS]
+
+
+# The fields of a spec the regression matrix pins, in the order of its pins
+_MATRIX_SPEC_FIELDS = ("x", "total_cost", "total_cost_with_fees", "min_payoff",
+                       "profit_ratio", "monthly_profit_ratio", "kelly_p", "kelly_fraction",
+                       "cost_with_fees_a", "cost_with_fees_b", "cash_need_cents")
+# The fields of a shrunk spec it pins; select_portfolio's shrink keeps the rest
+_MATRIX_SHRINK_FIELDS = ("x", "total_cost", "total_cost_with_fees", "min_payoff",
+                         "cost_with_fees_a", "cost_with_fees_b", "cash_need_cents")
+# The fields of a spec's pair it pins: the leg prices the count is filled at,
+# and that count (a pair with no book keeps its own)
+_MATRIX_PAIR_FIELDS = ("pA", "nB", "max_contracts")
+
+# The regression matrix's pins, by _matrix_cases' id: None where compute_trade
+# sizes nothing; otherwise the spec's _MATRIX_SPEC_FIELDS then its pair's
+# _MATRIX_PAIR_FIELDS, and the same for the spec select_portfolio shrinks it
+# to with half its cash need (_MATRIX_SHRINK_FIELDS, then the pair's). They
+# are the figures of sizing each pair at the run's one k, which is how a run
+# with per-category k off sizes every pair. Whole numbers are exact and the
+# rest rounded to 13 significant digits.
+_MATRIX_PINS = {
+    "book-new-k0.3-cap0.05-ample": (
+        (1000, 214.0, 227.38, 772.62, 3.610387196262, 3.734883306478, 0.76, 0.05, 113.69, 113.69,
+         25_480, 0.107, 0.107, 1000),
+        (500, 104.0, 110.54, 389.46, 55.27, 55.27, 12_740, 0.104, 0.104, 500)),
+    "book-new-k0.3-cap0.05-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.76, 0.05, 29.98, 29.98, 6592, 0.1, 0.1,
+         282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-new-k0.3-cap0.25-ample": (
+        (3000, 714.0, 758.04, 2241.96, 3.140017208217, 3.248293663672, 0.76, 0.25, 368.49, 389.55,
+         85_905, 0.1156666666667, 0.1223333333333, 3000),
+        (1557, 353.25, 375.19, 1181.81, 184.66, 190.53, 42_948, 0.1116506101477, 0.115228002569,
+         1557)),
+    "book-new-k0.3-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.76, 0.25, 29.98, 29.98, 6592, 0.1, 0.1,
+         282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-new-k0.3-cap1.0-ample": (
+        (9000, 2454.0, 2602.35, 6397.65, 2.607035138097, 2.696932901479, 0.76, 0.6623767795993,
+         1259.14, 1343.21, 295_501, 0.1318888888889, 0.1407777777778, 9000),
+        (4807, 1238.03, 1313.53, 3493.47, 636.74, 676.79, 147_746, 0.1248138131891, 0.132733513626,
+         4807)),
+    "book-new-k0.3-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.76, 0.6951993903988, 29.98, 29.98, 6592,
+         0.1, 0.1, 282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-new-k0.6-cap0.05-ample": (
+        (1000, 214.0, 227.38, 772.62, 3.610387196262, 3.734883306478, 0.52, 0.05, 113.69, 113.69,
+         25_480, 0.107, 0.107, 1000),
+        (500, 104.0, 110.54, 389.46, 55.27, 55.27, 12_740, 0.104, 0.104, 500)),
+    "book-new-k0.6-cap0.05-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.52, 0.05, 29.98, 29.98, 6592, 0.1, 0.1,
+         282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-new-k0.6-cap0.25-ample": (
+        (3000, 714.0, 758.04, 2241.96, 3.140017208217, 3.248293663672, 0.52, 0.25, 368.49, 389.55,
+         85_905, 0.1156666666667, 0.1223333333333, 3000),
+        (1557, 353.25, 375.19, 1181.81, 184.66, 190.53, 42_948, 0.1116506101477, 0.115228002569,
+         1557)),
+    "book-new-k0.6-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.52, 0.25, 29.98, 29.98, 6592, 0.1, 0.1,
+         282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-new-k0.6-cap1.0-ample": (
+        (3000, 714.0, 758.04, 2241.96, 3.140017208217, 3.248293663672, 0.52, 0.3577083853516,
+         368.49, 389.55, 85_905, 0.1156666666667, 0.1223333333333, 3000),
+        (1557, 353.25, 375.19, 1181.81, 184.66, 190.53, 42_948, 0.1116506101477, 0.115228002569,
+         1557)),
+    "book-new-k0.6-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.52, 0.3903987807976, 29.98, 29.98, 6592,
+         0.1, 0.1, 282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-new-k0.9-cap0.05-ample": (
+        (1000, 214.0, 227.38, 772.62, 3.610387196262, 3.734883306478, 0.28, 0.05, 113.69, 113.69,
+         25_480, 0.107, 0.107, 1000),
+        (500, 104.0, 110.54, 389.46, 55.27, 55.27, 12_740, 0.104, 0.104, 500)),
+    "book-new-k0.9-cap0.05-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.28, 0.05, 29.98, 29.98, 6592, 0.1, 0.1,
+         282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-new-k0.9-cap0.25-ample": (
+        (1000, 214.0, 227.38, 772.62, 3.610387196262, 3.734883306478, 0.28, 0.06810937486369,
+         113.69, 113.69, 25_480, 0.107, 0.107, 1000),
+        (500, 104.0, 110.54, 389.46, 55.27, 55.27, 12_740, 0.104, 0.104, 500)),
+    "book-new-k0.9-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.28, 0.08559817119634, 29.98, 29.98,
+         6592, 0.1, 0.1, 282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-new-k0.9-cap1.0-ample": (
+        (1000, 214.0, 227.38, 772.62, 3.610387196262, 3.734883306478, 0.28, 0.06810937486369,
+         113.69, 113.69, 25_480, 0.107, 0.107, 1000),
+        (500, 104.0, 110.54, 389.46, 55.27, 55.27, 12_740, 0.104, 0.104, 500)),
+    "book-new-k0.9-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.28, 0.08559817119634, 29.98, 29.98,
+         6592, 0.1, 0.1, 282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-new-k1.0-cap0.05-ample": None,
+    "book-new-k1.0-cap0.05-short": None,
+    "book-new-k1.0-cap0.25-ample": None,
+    "book-new-k1.0-cap0.25-short": None,
+    "book-new-k1.0-cap1.0-ample": None,
+    "book-new-k1.0-cap1.0-short": None,
+    "book-add-on-k0.3-cap0.05-ample": None,
+    "book-add-on-k0.3-cap0.05-short": None,
+    "book-add-on-k0.3-cap0.25-ample": (
+        (3000, 714.0, 758.04, 2241.96, 3.140017208217, 3.248293663672, 0.76, 0.19, 368.49, 389.55,
+         85_905, 0.1156666666667, 0.1223333333333, 3000),
+        (1557, 353.25, 375.19, 1181.81, 184.66, 190.53, 42_948, 0.1116506101477, 0.115228002569,
+         1557)),
+    "book-add-on-k0.3-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.76, 0.19, 29.98, 29.98, 6592, 0.1, 0.1,
+         282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-add-on-k0.3-cap1.0-ample": (
+        (9000, 2454.0, 2602.35, 6397.65, 2.607035138097, 2.696932901479, 0.76, 0.6023767795993,
+         1259.14, 1343.21, 295_501, 0.1318888888889, 0.1407777777778, 9000),
+        (4807, 1238.03, 1313.53, 3493.47, 636.74, 676.79, 147_746, 0.1248138131891, 0.132733513626,
+         4807)),
+    "book-add-on-k0.3-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.76, 0.6351993903988, 29.98, 29.98, 6592,
+         0.1, 0.1, 282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-add-on-k0.6-cap0.05-ample": None,
+    "book-add-on-k0.6-cap0.05-short": None,
+    "book-add-on-k0.6-cap0.25-ample": (
+        (3000, 714.0, 758.04, 2241.96, 3.140017208217, 3.248293663672, 0.52, 0.19, 368.49, 389.55,
+         85_905, 0.1156666666667, 0.1223333333333, 3000),
+        (1557, 353.25, 375.19, 1181.81, 184.66, 190.53, 42_948, 0.1116506101477, 0.115228002569,
+         1557)),
+    "book-add-on-k0.6-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.52, 0.19, 29.98, 29.98, 6592, 0.1, 0.1,
+         282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-add-on-k0.6-cap1.0-ample": (
+        (3000, 714.0, 758.04, 2241.96, 3.140017208217, 3.248293663672, 0.52, 0.2977083853516,
+         368.49, 389.55, 85_905, 0.1156666666667, 0.1223333333333, 3000),
+        (1557, 353.25, 375.19, 1181.81, 184.66, 190.53, 42_948, 0.1116506101477, 0.115228002569,
+         1557)),
+    "book-add-on-k0.6-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.52, 0.3303987807976, 29.98, 29.98, 6592,
+         0.1, 0.1, 282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-add-on-k0.9-cap0.05-ample": None,
+    "book-add-on-k0.9-cap0.05-short": None,
+    "book-add-on-k0.9-cap0.25-ample": (
+        (409, 83.98, 89.26, 319.74, 3.78746199403, 3.918064131755, 0.28, 0.01796381104208, 44.63,
+         44.63, 10_422, 0.1026650366748, 0.1026650366748, 409),
+        (222, 44.4, 47.2, 174.8, 23.6, 23.6, 5190, 0.1, 0.1, 222)),
+    "book-add-on-k0.9-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.28, 0.02559817119634, 29.98, 29.98,
+         6592, 0.1, 0.1, 282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-add-on-k0.9-cap1.0-ample": (
+        (409, 83.98, 89.26, 319.74, 3.78746199403, 3.918064131755, 0.28, 0.01796381104208, 44.63,
+         44.63, 10_422, 0.1026650366748, 0.1026650366748, 409),
+        (222, 44.4, 47.2, 174.8, 23.6, 23.6, 5190, 0.1, 0.1, 222)),
+    "book-add-on-k0.9-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.28, 0.02559817119634, 29.98, 29.98,
+         6592, 0.1, 0.1, 282),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 141)),
+    "book-add-on-k1.0-cap0.05-ample": None,
+    "book-add-on-k1.0-cap0.05-short": None,
+    "book-add-on-k1.0-cap0.25-ample": None,
+    "book-add-on-k1.0-cap0.25-short": None,
+    "book-add-on-k1.0-cap1.0-ample": None,
+    "book-add-on-k1.0-cap1.0-short": None,
+    "bookless-new-k0.3-cap0.05-ample": (
+        (1175, 235.0, 249.82, 925.18, 3.937, 4.07275862069, 0.76, 0.05, 124.91, 124.91, 27_462,
+         0.1, 0.1, 0),
+        (587, 117.4, 124.8, 462.2, 62.4, 62.4, 13_720, 0.1, 0.1, 0)),
+    "bookless-new-k0.3-cap0.05-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.76, 0.05, 29.98, 29.98, 6592, 0.1, 0.1,
+         0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-new-k0.3-cap0.25-ample": (
+        (5879, 1175.8, 1249.88, 4629.12, 3.937, 4.07275862069, 0.76, 0.25, 624.94, 624.94, 137_396,
+         0.1, 0.1, 0),
+        (2939, 587.8, 624.84, 2314.16, 312.42, 312.42, 68_688, 0.1, 0.1, 0)),
+    "bookless-new-k0.3-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.76, 0.25, 29.98, 29.98, 6592, 0.1, 0.1,
+         0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-new-k0.3-cap1.0-ample": (
+        (16_349, 3269.8, 3475.8, 12873.2, 3.937, 4.07275862069, 0.76, 0.6951993903988, 1737.9,
+         1737.9, 382_086, 0.1, 0.1, 0),
+        (8174, 1634.8, 1737.8, 6436.2, 868.9, 868.9, 191_032, 0.1, 0.1, 0)),
+    "bookless-new-k0.3-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.76, 0.6951993903988, 29.98, 29.98, 6592,
+         0.1, 0.1, 0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-new-k0.6-cap0.05-ample": (
+        (1175, 235.0, 249.82, 925.18, 3.937, 4.07275862069, 0.52, 0.05, 124.91, 124.91, 27_462,
+         0.1, 0.1, 0),
+        (587, 117.4, 124.8, 462.2, 62.4, 62.4, 13_720, 0.1, 0.1, 0)),
+    "bookless-new-k0.6-cap0.05-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.52, 0.05, 29.98, 29.98, 6592, 0.1, 0.1,
+         0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-new-k0.6-cap0.25-ample": (
+        (5879, 1175.8, 1249.88, 4629.12, 3.937, 4.07275862069, 0.52, 0.25, 624.94, 624.94, 137_396,
+         0.1, 0.1, 0),
+        (2939, 587.8, 624.84, 2314.16, 312.42, 312.42, 68_688, 0.1, 0.1, 0)),
+    "bookless-new-k0.6-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.52, 0.25, 29.98, 29.98, 6592, 0.1, 0.1,
+         0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-new-k0.6-cap1.0-ample": (
+        (9181, 1836.2, 1951.9, 7229.1, 3.937, 4.07275862069, 0.52, 0.3903987807976, 975.95, 975.95,
+         214_566, 0.1, 0.1, 0),
+        (4590, 918.0, 975.84, 3614.16, 487.92, 487.92, 107_272, 0.1, 0.1, 0)),
+    "bookless-new-k0.6-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.52, 0.3903987807976, 29.98, 29.98, 6592,
+         0.1, 0.1, 0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-new-k0.9-cap0.05-ample": (
+        (1175, 235.0, 249.82, 925.18, 3.937, 4.07275862069, 0.28, 0.05, 124.91, 124.91, 27_462,
+         0.1, 0.1, 0),
+        (587, 117.4, 124.8, 462.2, 62.4, 62.4, 13_720, 0.1, 0.1, 0)),
+    "bookless-new-k0.9-cap0.05-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.28, 0.05, 29.98, 29.98, 6592, 0.1, 0.1,
+         0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-new-k0.9-cap0.25-ample": (
+        (2013, 402.6, 427.98, 1585.02, 3.937, 4.07275862069, 0.28, 0.08559817119634, 213.99,
+         213.99, 47_046, 0.1, 0.1, 0),
+        (1006, 201.2, 213.88, 792.12, 106.94, 106.94, 23_512, 0.1, 0.1, 0)),
+    "bookless-new-k0.9-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.28, 0.08559817119634, 29.98, 29.98,
+         6592, 0.1, 0.1, 0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-new-k0.9-cap1.0-ample": (
+        (2013, 402.6, 427.98, 1585.02, 3.937, 4.07275862069, 0.28, 0.08559817119634, 213.99,
+         213.99, 47_046, 0.1, 0.1, 0),
+        (1006, 201.2, 213.88, 792.12, 106.94, 106.94, 23_512, 0.1, 0.1, 0)),
+    "bookless-new-k0.9-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.28, 0.08559817119634, 29.98, 29.98,
+         6592, 0.1, 0.1, 0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-new-k1.0-cap0.05-ample": None,
+    "bookless-new-k1.0-cap0.05-short": None,
+    "bookless-new-k1.0-cap0.25-ample": None,
+    "bookless-new-k1.0-cap0.25-short": None,
+    "bookless-new-k1.0-cap1.0-ample": None,
+    "bookless-new-k1.0-cap1.0-short": None,
+    "bookless-add-on-k0.3-cap0.05-ample": None,
+    "bookless-add-on-k0.3-cap0.05-short": None,
+    "bookless-add-on-k0.3-cap0.25-ample": (
+        (4468, 893.6, 949.9, 3518.1, 3.937, 4.07275862069, 0.76, 0.19, 474.95, 474.95, 104_420,
+         0.1, 0.1, 0),
+        (2234, 446.8, 474.96, 1759.04, 237.48, 237.48, 52_210, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.3-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.76, 0.19, 29.98, 29.98, 6592, 0.1, 0.1,
+         0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.3-cap1.0-ample": (
+        (14_938, 2987.6, 3175.82, 11762.18, 3.937, 4.07275862069, 0.76, 0.6351993903988, 1587.91,
+         1587.91, 349_112, 0.1, 0.1, 0),
+        (7469, 1493.8, 1587.92, 5881.08, 793.96, 793.96, 174_556, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.3-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.76, 0.6351993903988, 29.98, 29.98, 6592,
+         0.1, 0.1, 0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.6-cap0.05-ample": None,
+    "bookless-add-on-k0.6-cap0.05-short": None,
+    "bookless-add-on-k0.6-cap0.25-ample": (
+        (4468, 893.6, 949.9, 3518.1, 3.937, 4.07275862069, 0.52, 0.19, 474.95, 474.95, 104_420,
+         0.1, 0.1, 0),
+        (2234, 446.8, 474.96, 1759.04, 237.48, 237.48, 52_210, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.6-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.52, 0.19, 29.98, 29.98, 6592, 0.1, 0.1,
+         0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.6-cap1.0-ample": (
+        (7770, 1554.0, 1651.92, 6118.08, 3.937, 4.07275862069, 0.52, 0.3303987807976, 825.96,
+         825.96, 181_590, 0.1, 0.1, 0),
+        (3884, 776.8, 825.74, 3058.26, 412.87, 412.87, 90_772, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.6-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.52, 0.3303987807976, 29.98, 29.98, 6592,
+         0.1, 0.1, 0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.9-cap0.05-ample": None,
+    "bookless-add-on-k0.9-cap0.05-short": None,
+    "bookless-add-on-k0.9-cap0.25-ample": (
+        (601, 120.2, 127.78, 473.22, 3.937, 4.07275862069, 0.28, 0.02559817119634, 63.89, 63.89,
+         14_046, 0.1, 0.1, 0),
+        (300, 60.0, 63.78, 236.22, 31.89, 31.89, 7012, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.9-cap0.25-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.28, 0.02559817119634, 29.98, 29.98,
+         6592, 0.1, 0.1, 0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.9-cap1.0-ample": (
+        (601, 120.2, 127.78, 473.22, 3.937, 4.07275862069, 0.28, 0.02559817119634, 63.89, 63.89,
+         14_046, 0.1, 0.1, 0),
+        (300, 60.0, 63.78, 236.22, 31.89, 31.89, 7012, 0.1, 0.1, 0)),
+    "bookless-add-on-k0.9-cap1.0-short": (
+        (282, 56.4, 59.96, 222.04, 3.937, 4.07275862069, 0.28, 0.02559817119634, 29.98, 29.98,
+         6592, 0.1, 0.1, 0),
+        (141, 28.2, 29.98, 111.02, 14.99, 14.99, 3296, 0.1, 0.1, 0)),
+    "bookless-add-on-k1.0-cap0.05-ample": None,
+    "bookless-add-on-k1.0-cap0.05-short": None,
+    "bookless-add-on-k1.0-cap0.25-ample": None,
+    "bookless-add-on-k1.0-cap0.25-short": None,
+    "bookless-add-on-k1.0-cap1.0-ample": None,
+    "bookless-add-on-k1.0-cap1.0-short": None,
+}
+
+
+def _check_pinned(obj, names: tuple, values: tuple, where: str) -> None:
+    """
+    Check an object's fields against pinned literals: whole numbers exactly, the rest to 12 digits.
+
+    Args:
+        obj: A TradeSpec, or the CandidatePair it carries.
+        names (tuple): The fields, in the order of values.
+        values (tuple): The pins. An int pins a whole-number field exactly; a
+            float pins a float field to a relative 1e-12.
+        where (str): Names the case and the object in a failure.
+    """
+    assert len(names) == len(values), where
+    for name, want in zip(names, values, strict=True):
+        got = getattr(obj, name)
+        if isinstance(want, int):
+            assert type(got) is int and got == want, (where, name, got, want)
+        else:
+            assert isinstance(got, float) and got == pytest.approx(want, rel=1e-12), (
+                where, name, got, want)
+
+
+def _one_k(k: float, cap: float) -> LiveSettings:
+    """
+    A run's settings with per-category k off: one k for every pair.
+
+    The eight toggles per-category k holds fixed (config.CATEGORY_K_FIXED_TOGGLES)
+    are at those values, as _k_table_on's are, so at the same size cap the
+    two differ only in the table and the run's k.
+
+    Args:
+        k (float): The run's k, in (0, 1].
+        cap (float): The size cap, the most of the portfolio value one trade may stake.
+
+    Returns:
+        LiveSettings: The settings.
+    """
+    return LiveSettings(**config.CATEGORY_K_FIXED_TOGGLES, interval_discount=k, size_cap=cap)
+
+
+def _k_table_on(table: config.KTable, cap: float, run_k: float = 0.9) -> LiveSettings:
+    """
+    A run's settings with per-category k on, sizing each pair at the table's k for it.
+
+    Args:
+        table (config.KTable): The per-category k table.
+        cap (float): The size cap.
+        run_k (float): The run's own k, which neither the sizer nor
+            enrichment reads while a table is on; 0.9 by default, far from
+            most k in these tests' tables, so a pair sized at it would show.
+
+    Returns:
+        LiveSettings: The settings, with the eight held toggles at their fixed values.
+    """
+    return LiveSettings(**config.CATEGORY_K_FIXED_TOGGLES, interval_discount=run_k,
+                        size_cap=cap, category_k=table)
+
+
+class TestOneKSizesAsPinned:
+    """With per-category k off every pair is sized at the run's one k:
+    compute_trade's spec, and the spec select_portfolio shrinks it to, match
+    _MATRIX_PINS field for field over the regression matrix (with a book and
+    without, new and adding to a held pair, k 0.3 to 1.0, size caps 5% to
+    100%, cash above and below the Kelly budget). So nothing that reads a
+    pair's own k moves a figure of a run that has one k."""
+
+    def test_every_case_has_its_pin(self):
+        ids = [case[0] for case in _matrix_cases()]
+        assert len(ids) == len(set(ids)) == 96
+        assert list(_MATRIX_PINS) == ids
+        # Non-vacuous: 60 cases size and each shrinks; k 1.0 sizes nothing,
+        # and an add-on whose $300 stake is over its 5% share adds nothing
+        sized = {case_id: pin for case_id, pin in _MATRIX_PINS.items() if pin is not None}
+        assert len(sized) == 60 and all(pin[1] is not None for pin in sized.values())
+        assert {case_id for case_id in ids if case_id not in sized} == {
+            case_id for case_id, _path, kind, k, cap, _cash in _matrix_cases()
+            if k == 1.0 or (kind == "add-on" and cap == 0.05)}
+
+    @pytest.mark.parametrize(("case_id", "path", "kind", "k", "cap", "cash"), _matrix_cases(),
+                             ids=[case[0] for case in _matrix_cases()])
+    def test_each_spec_is_the_pinned_one(self, case_id, path, kind, k, cap, cash):
+        pair = _matrix_pair(path, kind)
+        spec = compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_live(k=k, cap=cap),
+                             cash_cents=_MATRIX_CASH_CENTS[cash], quiet=True)
+        pin = _MATRIX_PINS[case_id]
+        if pin is None:
+            assert spec is None
+            return
+        spec_pin, shrink_pin = pin
+        assert spec is not None
+        n_spec, n_shrink = len(_MATRIX_SPEC_FIELDS), len(_MATRIX_SHRINK_FIELDS)
+        _check_pinned(spec, _MATRIX_SPEC_FIELDS, spec_pin[:n_spec], f"{case_id} spec")
+        _check_pinned(spec.pair, _MATRIX_PAIR_FIELDS, spec_pin[n_spec:], f"{case_id} pair")
+        # The fields not pinned: the same in every case, or the pair's own
+        assert spec.y == spec.x and spec.days_to_close == 29
+        assert spec.interval_discount == k and spec.fee_multipliers == (1.0, 1.0)
+        assert dataclasses.replace(spec.pair, pA=pair.pA, nB=pair.nB,
+                                   max_contracts=pair.max_contracts) == pair
+        assert {*_MATRIX_SPEC_FIELDS, "pair", "y", "days_to_close", "interval_discount",
+                "fee_multipliers"} == {f.name for f in dataclasses.fields(TradeSpec)}
+        # The cash is above or below the Kelly budget, as the case says
+        budget_cents = _MATRIX_VALUE_CENTS * spec.kelly_fraction
+        assert (budget_cents < _MATRIX_CASH_CENTS[cash]) == (cash == "ample")
+        # select_portfolio, with half the cash the spec's orders can take,
+        # shrinks it to the pinned size and keeps every figure it does not re-price
+        [shrunk] = select_portfolio([spec], spec.cash_need_cents // 2)
+        _check_pinned(shrunk, _MATRIX_SHRINK_FIELDS, shrink_pin[:n_shrink],
+                      f"{case_id} shrunk")
+        _check_pinned(shrunk.pair, _MATRIX_PAIR_FIELDS, shrink_pin[n_shrink:],
+                      f"{case_id} shrunk pair")
+        assert shrunk.y == shrunk.x < spec.x
+        for name in ("profit_ratio", "monthly_profit_ratio", "kelly_p", "kelly_fraction",
+                     "days_to_close", "interval_discount", "fee_multipliers"):
+            assert getattr(shrunk, name) == getattr(spec, name), name
+        assert dataclasses.replace(shrunk.pair, pA=pair.pA, nB=pair.nB,
+                                   max_contracts=pair.max_contracts) == pair
+
+
+class TestATableOfOneKSizesAsThatK:
+    """A per-category k table whose every k is 0.55 (each category's cells,
+    each band's and the overall one) sizes every pair exactly as a run k of
+    0.55 does with the same other settings: the eight toggles the table holds
+    fixed (config.CATEGORY_K_FIXED_TOGGLES) at those values on both sides,
+    and the same size cap. TradeSpec's own == compares the specs, so every
+    field matches exactly: for a pair in the category the table lists and one
+    in a category it lacks (its band's k), with a book and without, new and
+    adding to a held pair, and through select_portfolio's shrink. The run's
+    k beside the table is not read: 0.3 or 0.9 there changes nothing."""
+
+    @pytest.mark.parametrize("run_k", [0.55, 0.3, 0.9])
+    @pytest.mark.parametrize("category", ["Politics", "Sports"], ids=["listed", "lacked"])
+    def test_every_spec_matches(self, run_k, category):
+        table = make_k_table(0.55)
+        assert table.smallest_k == table.largest_k == 0.55
+        assert [name for name, _cells in table.cells] == ["Politics"]
+        sized = 0
+        for path, kind, cap, cash in itertools.product(
+                _MATRIX_PATHS, _MATRIX_KINDS, _MATRIX_CAPS, _MATRIX_CASH_CENTS.values()):
+            where = (path, kind, cap, cash)
+            pair = dataclasses.replace(_matrix_pair(path, kind), category=category)
+            want = compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_one_k(0.55, cap),
+                                 cash_cents=cash, quiet=True)
+            got = compute_trade(pair, _MATRIX_VALUE_CENTS,
+                                settings=_k_table_on(table, cap, run_k), cash_cents=cash,
+                                quiet=True)
+            assert got == want, where
+            if want is None:
+                continue
+            sized += 1
+            assert got.interval_discount == 0.55, where
+            half = want.cash_need_cents // 2
+            shrunk = select_portfolio([got], half)
+            assert shrunk == select_portfolio([want], half) and shrunk, where
+        # Non-vacuous: every new pair sizes, and every add-on but those whose
+        # $300 stake is over a 5% share
+        assert sized == 20, sized
+
+    def test_random_books_enrich_and_size_alike(self):
+        # Random two-sided books through enrichment and the sizer: the same
+        # priced pair and the same spec with the table on as at a run k of
+        # 0.55, at each case's own size cap and cash
+        table = make_k_table(0.55)
+        rng = random.Random(20261210)
+        sized = 0
+        for _ in range(1_500):
+            pair, ob_a, ob_b, s, value, cash = _random_ts_case(rng)
+            pair = dataclasses.replace(pair, category=rng.choice(("Politics", "Sports")))
+            one_k = _one_k(0.55, s.size_cap)
+            on = _k_table_on(table, s.size_cap, rng.choice((0.3, 0.75, 1.0)))
+            want = scanner._enrich_pair(pair, ob_a, ob_b, value, settings=one_k,
+                                        cash_cents=cash, log=_silent)
+            got = scanner._enrich_pair(pair, ob_a, ob_b, value, settings=on, cash_cents=cash,
+                                       log=_silent)
+            assert got == want
+            priced, refused = got
+            if refused is not None:
+                continue
+            spec = compute_trade(priced, value, settings=on, cash_cents=cash, quiet=True)
+            assert spec == compute_trade(priced, value, settings=one_k, cash_cents=cash,
+                                         quiet=True)
+            sized += spec is not None
+        assert sized > 800, sized
+
+
+def _each_cell_table() -> config.KTable:
+    """
+    A per-category k table with a category in each kind of cell of the $0.80 to $1 band.
+
+    _matrix_pair's $0.80 mid spread falls in that band (band 4). There,
+    Economics has its own k 0.35 (measured on 40 candidates), Politics a band
+    cell (5 candidates, fewer than the table's minimum of 12, so it takes
+    the band's k 0.6), Crypto its own k 0, and Weather its own k 1 (it
+    measured 1.3, held at 1). Every category's cell in the other bands has
+    its own k 0.95, and the other bands' k run from 0.5 to 0.8, so a pair
+    read in the wrong band is sized otherwise. Sports is not in the table, so
+    a pair in it gets the band's k, 0.6.
+
+    Returns:
+        config.KTable: The table.
+    """
+    def own(count: int, measured: float) -> config.KCell:
+        """A cell that uses its own k: what it measured, held at 1 at most."""
+        return config.KCell(count=count, measured=measured, k=min(1.0, measured), source="own")
+
+    band_4 = {"Crypto": own(40, 0.0), "Economics": own(40, 0.35),
+              "Politics": config.KCell(count=5, measured=0.2, k=0.6, source="band"),
+              "Weather": own(40, 1.3)}
+    return config.KTable(
+        cells=tuple((name, (own(40, 0.95),) * 4 + (cell,)) for name, cell in band_4.items()),
+        bands=(own(100, 0.5), own(100, 0.8), own(100, 0.7), own(100, 0.65), own(100, 0.6)),
+        overall=own(500, 0.7), min_count=12.0, built_from="one category in each kind of cell")
+
+
+class TestEachPairIsSizedAtItsOwnK:
+    """With per-category k on, compute_trade sizes a pair at the k the run's
+    table gives its category in the band of its mid spread (strategy.pair_k,
+    config.pair_interval_discount), never at the run's own k, and the spec
+    carries that k as its interval_discount, which select_portfolio's shrink
+    prices at. One pair in each kind of cell of _each_cell_table: a cell with
+    its own k, a band cell, a category the table lacks, a k of 0 (sized at
+    the size cap, never above), a k of 1 (never sized), and no category (not
+    sized, with its own line)."""
+
+    @pytest.mark.parametrize(("category", "k"),
+                             [("Economics", 0.35), ("Politics", 0.6), ("Sports", 0.6)],
+                             ids=["own", "band", "lacked"])
+    def test_the_pair_is_sized_as_a_run_at_its_cells_k(self, category, k):
+        table = _each_cell_table()
+        sized = 0
+        for path, kind, cap, cash in itertools.product(
+                _MATRIX_PATHS, _MATRIX_KINDS, _MATRIX_CAPS, _MATRIX_CASH_CENTS.values()):
+            where = (path, kind, cap, cash)
+            pair = dataclasses.replace(_matrix_pair(path, kind), category=category)
+            got = compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_k_table_on(table, cap),
+                                cash_cents=cash, quiet=True)
+            want = compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_one_k(k, cap),
+                                 cash_cents=cash, quiet=True)
+            assert got == want, where
+            if got is None:
+                continue
+            sized += 1
+            assert got.interval_discount == k, where
+            assert got.kelly_p == pytest.approx(1.0 - k * 0.80), where
+            half = got.cash_need_cents // 2
+            shrunk = select_portfolio([got], half)
+            assert shrunk == select_portfolio([want], half) and shrunk, where
+            assert shrunk[0].interval_discount == k, where
+        # Non-vacuous: every new pair sizes, and every add-on but those whose
+        # $300 stake is over a 5% share
+        assert sized == 20, sized
+
+    @pytest.mark.parametrize("path", _MATRIX_PATHS)
+    def test_an_add_on_refusal_is_judged_at_its_own_k(self, caplog, path):
+        # At its own k 0.95 the add-on's Kelly share (about 3.5% of the
+        # portfolio value) is under its $300 stake (6%): it holds its share,
+        # and its line says so. Were the refusal judged at the run's k 0.3
+        # (a share of about 69%, over the 6% stake) while the size was
+        # searched at 0.95, the line would read "no size fits this run"
+        line = ("Not adding to held pair 'matrix pair': it already holds its Kelly share "
+                "(1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
+                "portfolio value $5000.00)")
+        pair = dataclasses.replace(_matrix_pair(path, "add-on"), category="Politics")
+        for settings in (_k_table_on(make_k_table(0.95), 1.0, run_k=0.3), _one_k(0.95, 1.0)):
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=settings) is None
+            assert [r.getMessage() for r in caplog.records] == [line]
+
+    @pytest.mark.parametrize("cap", _MATRIX_CAPS)
+    def test_a_k_of_zero_sizes_at_the_size_cap_and_never_above(self, cap):
+        # Crypto's k 0 forecasts a sure win (p = 1), so Kelly's share is the
+        # whole portfolio value; the size cap is what holds it
+        value_dollars = _MATRIX_VALUE_CENTS / 100.0
+        sized = 0
+        for path, kind, cash in itertools.product(
+                _MATRIX_PATHS, _MATRIX_KINDS, (None, *_MATRIX_CASH_CENTS.values())):
+            where = (path, kind, cash)
+            pair = dataclasses.replace(_matrix_pair(path, kind), category="Crypto")
+            spec = compute_trade(pair, _MATRIX_VALUE_CENTS,
+                                 settings=_k_table_on(_each_cell_table(), cap),
+                                 cash_cents=cash, quiet=True)
+            # A new pair's share is the cap; an add-on's what its stake lacks of it
+            share = (cap if kind == "new" else
+                     config.held_pair_fraction(cap, pair.held.stake_dollars, value_dollars))
+            if share <= 0:
+                assert spec is None, where
+                continue
+            sized += 1
+            assert spec is not None, where
+            assert spec.interval_discount == 0.0 and spec.kelly_p == 1.0, where
+            assert spec.kelly_fraction == share <= cap, where
+            budget = value_dollars * share if cash is None else min(
+                value_dollars * share, cash / 100.0)
+            assert spec.total_cost_with_fees <= budget + 1e-9, where
+            if path == "bookless":
+                # As many pairs as that budget buys, fees included
+                assert spec.x == _shrunk_count(budget, 0.10, 0.10), where
+        assert sized == (6 if cap == 0.05 else 12), sized
+
+    @pytest.mark.parametrize("path", _MATRIX_PATHS)
+    def test_a_spec_sized_at_k_zero_is_shrunk_at_k_zero(self, path):
+        # select_portfolio's shrink prices each smaller count at the k the
+        # spec was sized at (TradeSpec.interval_discount), here Crypto's k 0,
+        # a sure win at every count. So it keeps the count it keeps at a k
+        # of 1e-12, whose forecast is a sure win to within 1e-12. A shrink
+        # that read k 0 as no k would keep nothing, and one that priced it
+        # at k 0.75 keeps fewer: these prices lose money at 0.75 past the
+        # book's top level and, with no book, at the pair's own prices
+        quotes = (0.40, 0.60, 0.55, 0.45) if path == "book" else (0.41, 0.60, 0.55, 0.46)
+        yes_ask_a, no_ask_a, yes_ask_b, no_ask_b = quotes
+        levels = (((0.40, 0.45, 50.0), (0.41, 0.46, 500.0), (0.43, 0.47, 5_000.0))
+                  if path == "book" else ())
+        now = datetime.now(UTC)
+        pair = CandidatePair(
+            market_a=SimpleNamespace(ticker="K0-A", title="K", exchange_index=0,
+                                     close_time=now + timedelta(days=10)),
+            market_b=SimpleNamespace(ticker="K0-B", title="K later", exchange_index=0,
+                                     close_time=now + timedelta(days=20)),
+            pA=yes_ask_a, pB=yes_ask_b, nA=no_ask_a, nB=no_ask_b, tradeable=True,
+            canonical_title="k0 pair", pair_type="time_series",
+            max_contracts=int(sum(qty for _a, _b, qty in levels)), depth_levels=levels,
+            mid_spread=config.time_series_mid_spread(*quotes), category="Crypto")
+        # Crypto's k is 0 in every band of this table
+        settings = _k_table_on(_depth_table(with_zero=True), 0.20)
+        spec = compute_trade(pair, 1_000_000, settings=settings, cash_cents=1_000_000,
+                             quiet=True)
+        assert spec is not None and spec.interval_discount == 0.0 and spec.kelly_p == 1.0
+        half = spec.cash_need_cents // 2
+        [shrunk] = select_portfolio([spec], half)
+        assert shrunk.interval_discount == 0.0 and shrunk.kelly_p == 1.0
+        assert shrunk.x < spec.x and shrunk.cash_need_cents <= half
+        [near] = select_portfolio([dataclasses.replace(spec, interval_discount=1e-12)], half)
+        assert shrunk.x == near.x
+        # Non-vacuous: priced at k 0.75, the same shrink keeps fewer, or none
+        at_other_k = select_portfolio([dataclasses.replace(spec, interval_discount=0.75)], half)
+        assert not at_other_k or at_other_k[0].x < shrunk.x
+
+    def test_a_k_of_one_never_sizes_the_pair(self):
+        # Weather's k 1 (it measured 1.3): the forecast is 1 - the mid
+        # spread, and no Kelly share is positive on books with no width.
+        # Control: the same pairs in Economics' cell (k 0.35) size
+        table = _each_cell_table()
+        for path, kind, cap, cash in itertools.product(
+                _MATRIX_PATHS, _MATRIX_KINDS, _MATRIX_CAPS, _MATRIX_CASH_CENTS.values()):
+            where = (path, kind, cap, cash)
+            pair = _matrix_pair(path, kind)
+            settings = _k_table_on(table, cap)
+            assert compute_trade(dataclasses.replace(pair, category="Weather"),
+                                 _MATRIX_VALUE_CENTS, settings=settings, cash_cents=cash,
+                                 quiet=True) is None, where
+            if kind == "new":
+                assert compute_trade(dataclasses.replace(pair, category="Economics"),
+                                     _MATRIX_VALUE_CENTS, settings=settings,
+                                     cash_cents=cash, quiet=True) is not None, where
+
+    @pytest.mark.parametrize("path", _MATRIX_PATHS)
+    def test_a_pair_with_no_category_is_not_sized_and_says_so(self, caplog, path):
+        # One line per pair: a new pair's "No k" line, or an add-on's add-on
+        # line alone, at INFO, or DEBUG when quiet
+        lines = {"new": "No k for 'matrix pair' (category none, mid spread 0.800): not sized",
+                 "add-on": "Not adding to held pair 'matrix pair': no k (category none, "
+                           "mid spread 0.800)"}
+        settings = _k_table_on(_each_cell_table(), 1.0)
+        for kind, line in lines.items():
+            pair = _matrix_pair(path, kind)
+            assert pair.category is None
+            for quiet, level in ((False, logging.INFO), (True, logging.DEBUG)):
+                caplog.clear()
+                with caplog.at_level(logging.DEBUG):
+                    assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=settings,
+                                         quiet=quiet) is None
+                assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+                    (level, line)], (kind, quiet)
+            # Control: per-category k off, the same pair is sized at the run's k
+            assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_one_k(0.9, 1.0),
+                                 quiet=True) is not None
+
+    def test_a_category_that_is_not_text_gives_no_k(self, caplog):
+        # A test double's auto-attribute is no category: the pair is not
+        # sized, and its line says it has none
+        pair = make_pair(pA=_TS_PA, pB=_TS_PB, nA=_TS_NA, nB=_TS_NB, pair_type="time_series")
+        assert not isinstance(pair.category, str)
+        settings = _k_table_on(make_k_table(0.5), 1.0)
+        with caplog.at_level(logging.INFO):
+            assert compute_trade(pair, 1_000_000, settings=settings) is None
+        assert [r.getMessage() for r in caplog.records] == [
+            "No k for 'test pair' (category none, mid spread 0.300): not sized"]
+        assert strategy._kelly_p(pair, settings) is None
+        # Control: named a category the table lists, the same pair is sized
+        pair.category = "Politics"
+        assert compute_trade(pair, 1_000_000, settings=settings) is not None
+
+    def test_a_pair_refused_before_its_k_is_read_keeps_its_reason(self, caplog, monkeypatch):
+        # A pair with no category that an earlier check refuses is refused
+        # for that, as with per-category k off, and its k is never looked up
+        monkeypatch.setattr(strategy, "pair_k", _must_not_run("pair_k"))
+        settings = _k_table_on(_each_cell_table(), 1.0)
+        no_forecast = dataclasses.replace(_matrix_pair("book", "new"), mid_spread=None)
+        not_tradeable = dataclasses.replace(_matrix_pair("book", "add-on"), tradeable=False)
+        for pair, line in (
+                (no_forecast, "No forecast for 'matrix pair': no usable mid spread — skipping"),
+                (not_tradeable, "Not adding to held pair 'matrix pair': no size fits this run")):
+            caplog.clear()
+            with caplog.at_level(logging.DEBUG):
+                assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=settings) is None
+            assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+                (logging.INFO, line)]
+
+
+def _depth_table(with_zero: bool) -> config.KTable:
+    """
+    A per-category k table whose cells hold k from 0 (or 0.2) to 1, for random books.
+
+    Economics has its own k in every band (0.2 to 0.4), Politics a band cell
+    in every band (3 candidates, under the minimum of 12, so each band's k,
+    0.5 to 0.9), Weather its own k 1 everywhere (it measured 1.2) and, with
+    with_zero, Crypto its own k 0 everywhere. A category it lacks gets each
+    band's k.
+
+    Args:
+        with_zero (bool): Whether Crypto's k 0 cells are in the table, which
+            makes its smallest k 0 rather than 0.2.
+
+    Returns:
+        config.KTable: The table.
+    """
+    def own(count: int, measured: float) -> config.KCell:
+        """A cell that uses its own k: what it measured, held at 1 at most."""
+        return config.KCell(count=count, measured=measured, k=min(1.0, measured), source="own")
+
+    bands = tuple(own(100, k) for k in (0.5, 0.6, 0.7, 0.8, 0.9))
+    rows = {"Economics": tuple(own(40, k) for k in (0.2, 0.25, 0.3, 0.35, 0.4)),
+            "Politics": tuple(config.KCell(count=3, measured=0.1, k=band.k, source="band")
+                              for band in bands),
+            "Weather": (own(40, 1.2),) * config.CATEGORY_K_BAND_COUNT}
+    if with_zero:
+        rows["Crypto"] = (own(40, 0.0),) * config.CATEGORY_K_BAND_COUNT
+    return config.KTable(cells=tuple(sorted(rows.items())), bands=bands,
+                         overall=own(500, 0.7), min_count=12.0, built_from="random books")
+
+
+class TestEnrichmentReadsDeepEnough:
+    """With per-category k on, enrichment bounds how deep it reads a pair's
+    book (max_contracts) at the smallest k the run's table gives any pair
+    (config.max_kelly_fraction), not at the run's own k, so it never reads
+    less than the pair's own k sizes: on random two-sided books, the count
+    compute_trade sizes a pair to at its own k, bounded by the book alone,
+    is never above the max_contracts enrichment wrote."""
+
+    @pytest.mark.parametrize("with_zero", [True, False], ids=["k0-cell", "no-k0-cell"])
+    def test_max_contracts_covers_every_pairs_own_size(self, with_zero):
+        table = _depth_table(with_zero)
+        assert table.smallest_k == (0.0 if with_zero else 0.2)
+        rng = random.Random(20261211)
+        categories = ("Crypto", "Economics", "Politics", "Weather", "Sports")
+        sized = deeper = 0
+        for _ in range(3_000):
+            pair, ob_a, ob_b, s, value, cash = _random_ts_case(rng)
+            pair = dataclasses.replace(pair, category=rng.choice(categories))
+            # A run k well above the table's, so a bound read at it would be shallow
+            run_k = rng.choice((0.8, 0.9, 0.95, 1.0))
+            settings = _k_table_on(table, s.size_cap, run_k)
+            priced, refused = scanner._enrich_pair(pair, ob_a, ob_b, value, settings=settings,
+                                                   cash_cents=cash, log=_silent)
+            if refused is not None:
+                continue
+            depth = int(sum(qty for _a, _b, qty in priced.depth_levels))
+            spec = compute_trade(dataclasses.replace(priced, max_contracts=depth), value,
+                                 settings=settings, cash_cents=cash, quiet=True)
+            if spec is None:
+                continue
+            sized += 1
+            assert spec.x <= priced.max_contracts, (pair.category, run_k, ob_a, ob_b)
+            # What enrichment would read with the bound at the run's own k
+            top_a, top_b, _qty = priced.depth_levels[0]
+            at_run_k = min(depth, max_affordable_pairs(
+                value, top_a + top_b, min(s.size_cap, round(1.0 - run_k, 12)),
+                cash_cents=cash))
+            deeper += spec.x > at_run_k
+        # Non-vacuous: many pairs sized, and many of them past where a bound
+        # at the run's own k would have stopped reading
+        assert sized > 1_200 and deeper > 500, (sized, deeper)
+
+
+def _two_row_table(own_k: float, low_k: float) -> config.KTable:
+    """
+    A per-category k table giving Politics own_k and Crypto low_k in every band.
+
+    Each band's k, and the overall k, is own_k too, so a Politics pair (or
+    one in a category the table lacks) is sized at own_k, while the table's
+    smallest k, which bounds how deep enrichment reads every pair's book
+    (config.max_kelly_fraction), is Crypto's low_k.
+
+    Args:
+        own_k (float): Politics' k, in [0, 1].
+        low_k (float): Crypto's k, in [0, 1]; below own_k in these tests.
+
+    Returns:
+        config.KTable: The table.
+    """
+    def own(count: int, k: float) -> config.KCell:
+        """A cell that uses its own k, measured as exactly that k."""
+        return config.KCell(count=count, measured=k, k=k, source="own")
+
+    rows = {"Crypto": (own(40, low_k),) * config.CATEGORY_K_BAND_COUNT,
+            "Politics": (own(40, own_k),) * config.CATEGORY_K_BAND_COUNT}
+    return config.KTable(cells=tuple(sorted(rows.items())),
+                         bands=(own(100, own_k),) * config.CATEGORY_K_BAND_COUNT,
+                         overall=own(500, own_k), min_count=12.0,
+                         built_from="one pair's k and a lower one")
+
+
+class TestNoPairIsSizedPastItsOwnK:
+    """With per-category k on, enrichment reads every pair's book as deep as
+    the table's smallest k allows (config.max_kelly_fraction), which can be
+    deeper than a pair whose own k is higher could buy. The sizer's search
+    (strategy._solve_marginal_size) then runs over that longer range, and on
+    a book whose sizes that pass every check do not run unbroken from 1
+    upward it can settle on a different count than a run whose one k is the
+    pair's own, more contracts or fewer. It never sizes the pair past what
+    its own k allows: the count is never above the max_contracts enrichment
+    writes for that one-k run, and a pair that run cannot afford one contract
+    pair of is never sized."""
+
+    def test_on_random_books_the_count_stays_within_the_pairs_own_bound(self):
+        rng = random.Random(20261212)
+        sized = deeper = 0
+        for _ in range(3_000):
+            pair, ob_a, ob_b, s, _value, _cash = _random_ts_case(rng)
+            pair = dataclasses.replace(pair, category="Politics")
+            # Portfolio values from $200 to $10,000, where the budget, not the
+            # book's depth, often sets how deep enrichment reads
+            value = rng.choice((20_000, 200_000, 1_000_000))
+            cash = rng.choice((None, value, value // 3, 500))
+            own_k = rng.choice((0.3, 0.55, 0.75, 0.9, 0.95))
+            on = _k_table_on(_two_row_table(own_k, rng.choice((0.0, 0.05, 0.2))), s.size_cap)
+            priced, refused = scanner._enrich_pair(pair, ob_a, ob_b, value, settings=on,
+                                                   cash_cents=cash, log=_silent)
+            if refused is not None:
+                continue
+            spec = compute_trade(priced, value, settings=on, cash_cents=cash, quiet=True)
+            if spec is None:
+                continue
+            sized += 1
+            where = (own_k, s.size_cap, value, cash, ob_a, ob_b)
+            assert spec.interval_discount == own_k, where
+            # The same pair priced by a run whose one k is the pair's own
+            alone, why = scanner._enrich_pair(pair, ob_a, ob_b, value,
+                                              settings=_one_k(own_k, s.size_cap),
+                                              cash_cents=cash, log=_silent)
+            assert why is None and spec.x <= alone.max_contracts, (why, spec.x, where)
+            deeper += priced.max_contracts > alone.max_contracts
+        # Non-vacuous: many pairs sized, and many of them read deeper than a
+        # run at their own k reads
+        assert sized > 900 and deeper > 140, (sized, deeper)
+
+    # Two books on which the deeper read moves the count, one each way: the
+    # pair's own k, Crypto's lower k, the size cap, the portfolio value and
+    # cash in cents, the two books, then the max_contracts and the count of
+    # the run whose one k is the pair's own, and the table run's
+    _MOVED = (
+        (0.3, 0.0, 1.0, 20_000, None,
+         {"no": [["0.83", "35"], ["0.8", "26"], ["0.79", "2637"], ["0.76", "9"]],
+          "yes": [["0.17", "3582"], ["0.16", "185082"], ["0.15", "2049"], ["0.12", "3400"]]},
+         {"yes": [["0.27", "341934"]], "no": [["0.66", "366805"], ["0.64", "38"], ["0.62", "30"]]},
+         155, 35, 222, 61),
+        (0.75, 0.0, 1.0, 1_000_000, 1_000_000,
+         {"no": [["0.76", "231"], ["0.74", "6589"], ["0.72", "3303"]],
+          "yes": [["0.24", "247296"], ["0.22", "331965"], ["0.19", "124411"],
+                  ["0.17", "1653"], ["0.15", "391719"]]},
+         {"yes": [["0.87", "2111"], ["0.84", "254804"]],
+          "no": [["0.12", "19"], ["0.1", "159590"], ["0.07", "251440"], ["0.06", "54619"]]},
+         6756, 3997, 10123, 2111),
+    )
+
+    @pytest.mark.parametrize("case", _MOVED, ids=["more", "fewer"])
+    def test_the_count_can_move_either_way_within_that_bound(self, case):
+        # The residual config.max_kelly_fraction's docstring describes: the
+        # table run settles on more contracts than the one-k run on the
+        # first book and fewer on the second, each within the one-k run's
+        # max_contracts. A change that sizes every pair exactly as a run at
+        # its own k would make the two counts equal here
+        own_k, low_k, cap, value, cash, ob_a, ob_b, *want = case
+        early = datetime.now(UTC) + timedelta(days=20)
+        pair = CandidatePair(
+            market_a=SimpleNamespace(ticker="EARLY", close_time=early),
+            market_b=SimpleNamespace(ticker="LATE", close_time=early + timedelta(days=10)),
+            pA=0.5, pB=0.5, nA=0.5, nB=0.5, tradeable=True, canonical_title="moved pair",
+            pair_type="time_series", category="Politics")
+        got = []
+        for settings in (_one_k(own_k, cap), _k_table_on(_two_row_table(own_k, low_k), cap)):
+            priced, refused = scanner._enrich_pair(pair, ob_a, ob_b, value, settings=settings,
+                                                   cash_cents=cash, log=_silent)
+            assert refused is None
+            spec = compute_trade(priced, value, settings=settings, cash_cents=cash, quiet=True)
+            assert spec is not None and spec.interval_discount == own_k
+            got += [priced.max_contracts, spec.x]
+        assert got == want
+        bound, _alone_x, _deep, table_x = want
+        assert table_x <= bound

@@ -3063,10 +3063,14 @@ def time_series_profit_prob(spread: float, k: float | None = None) -> float:
     backtester._simulate_at_discount and dashboard._kelly_fraction all call
     it, so the three can never drift.
 
-    The optional k overrides that constant for one call; every live call
-    passes the run's LiveSettings.interval_discount (strategy._kelly_p_at), or
-    main.py --interval-discount would be ignored. None is resolved at call
-    time, so a test that monkeypatches the constant takes effect.
+    The optional k overrides that constant for one call. No live call passes
+    None, which would read this file's constant instead of the run's
+    settings (main.py --interval-discount would then be ignored): the sizer
+    (strategy._kelly_p_at) passes the k the pair is sized at (strategy.pair_k:
+    the run's LiveSettings.interval_discount, or with per-category k on the k
+    the run's table gives the pair), and held_pair_win_prob the k its caller
+    hands it. None is resolved at call time, so a test that monkeypatches
+    the constant takes effect.
 
     Args:
         spread (float): The pair's mid spread, in dollars
@@ -3681,7 +3685,7 @@ _K_CELL_SOURCES = ("own", "band", "overall")
 @dataclass(frozen=True)
 class KCell:
     """
-    One cell of the per-category k table: the k the table gives its pairs, and where that k came from.
+    One cell of the per-category k table: the k its pairs are sized at, and where that k came from.
 
     Checked and normalised on construction: count is a whole number, 0 or
     more; measured is None exactly when count is 0, and otherwise a finite
@@ -3693,7 +3697,7 @@ class KCell:
     Attributes:
         count (int): How many candidates the backtest measured in the cell.
         measured (float | None): Their k-hat before the 0-1 bound; None with no candidates.
-        k (float): The k the cell gives, in [0, 1].
+        k (float): The k the cell's pairs are sized at, in [0, 1].
         source (str): "own" (the cell's k-hat), "band" (too few candidates: the
             band's k) or "overall" (a band with none: every candidate's k).
 
@@ -3763,9 +3767,10 @@ class KTable:
         cells (tuple[tuple[str, tuple[KCell, ...]], ...]): Each category the
             backtest saw, sorted by name, with one cell per band, lowest first.
         bands (tuple[KCell, ...]): Each band over every candidate (a series the
-            listing lacks included): the k a cell with too few candidates, or
-            a category the table lacks, gets.
-        overall (KCell): Every candidate: the k a band with none gets.
+            listing lacks included): the k a pair is sized at in a cell with
+            too few candidates, or in a category the table lacks.
+        overall (KCell): Every candidate: the k a pair is sized at in a band
+            with none.
         min_count (float): The 30th percentile of the non-empty cells' counts
             (CATEGORY_K_MIN_COUNT_PERCENTILE); 0 when no category cell holds
             any.
@@ -3884,6 +3889,8 @@ class KTable:
 
         Every category cell and every band's cell (what a category the table
         lacks gets); the overall cell is reached only through a band's cell.
+        max_kelly_fraction bounds enrichment's depth with it, so no pair's
+        book is read too shallow for its own k.
 
         Returns:
             float: The lowest k, in [0, 1].
@@ -5750,22 +5757,46 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
     both read the run's one LiveSettings. For a time-series pair it is
     pair_size_cap's cap, further bounded by the ceiling on f*:
 
-    time_series: f* = 1 - k*s/(1 - c), where s is the mid spread
-        (time_series_mid_spread) and c = pA + nB + fee at the fills. A
-        crossed book is one whose YES ask sits below its own YES bid. On books
-        neither of which is crossed by more than PRICE_EPSILON, the later
-        market's midpoint is at least its YES bid (1 - its best NO ask, at
-        least 1 - nB) and the earlier market's midpoint at most its YES ask
-        (at most pA), each to within PRICE_EPSILON / 2. So
+    time_series: f* = 1 - k*s/(1 - c), where k is the k the pair is sized
+        at (strategy.pair_k), s the mid spread (time_series_mid_spread) and
+        c = pA + nB + fee at the fills. A crossed book is one whose YES ask
+        sits below its own YES bid. On books neither of which is crossed by
+        more than PRICE_EPSILON, the later market's midpoint is at least its
+        YES bid (1 - its best NO ask, at least 1 - nB) and the earlier
+        market's midpoint at most its YES ask (at most pA), each to within
+        PRICE_EPSILON / 2. So
         s >= (1 - nB) - pA - PRICE_EPSILON = 1 - c + fee - PRICE_EPSILON,
         which is above 1 - c since the fee exceeds PRICE_EPSILON, and
-        f* < 1 - k. That is why enrichment drops a pair whose later book has
-        no current YES ask or is crossed, or whose earlier book is crossed,
-        and why the backtest's Kelly gate skips a Monday whose quotes are
-        crossed on either market. The bound is 1 - k rounded to 12
-        places: 1.0 - 0.8 is 0.19999999999999996, which would shift
-        max_contracts down by one on round-number books. At k = 1 it is 0,
-        and no time-series trade can size.
+        f* < 1 - k (f* = 1 at k = 0, which only a cell of a per-category k
+        table can hold; the cap alone then bounds the size). That is why
+        enrichment drops a pair whose later book has no current YES ask or
+        is crossed, or whose earlier book is crossed, and why the backtest's
+        Kelly gate skips a Monday whose quotes are crossed on either market.
+        The k is the run's (settings.interval_discount) while per-category
+        k is off. With it on, each pair is sized at the k the run's table
+        gives it (pair_interval_discount), and this bound, one for every
+        pair the run prices, reads the smallest k the table gives any pair
+        (KTable.smallest_k): 1 minus that is the largest share any pair
+        could be sized at, so no pair's book is read too shallow for its
+        own k. A pair whose own k is above that smallest k can then have its
+        book read deeper than its own k could buy, with three effects, none
+        of which sizes it past what its own k allows. Enrichment tests its
+        average fill over the deeper read, so its spread and profit checks
+        can skip a pair that a read at its own k would keep, never the
+        reverse. A pair whose own k cannot afford one contract pair can
+        pass enrichment, and the sizer then skips it with no log line if it
+        is a new pair (strategy.compute_trade logs none for a new pair no
+        size fits). And the sizer's search (strategy._solve_marginal_size)
+        runs over the longer range: on a book whose sizes that pass every
+        check do not run unbroken from 1 upward, it can settle on a
+        different count than a run whose one k is the pair's own, more
+        contracts or fewer, but never more than a read bounded at the
+        pair's own k allows, since it checks every count at that k. The
+        bound is 1 - k rounded to 12 places:
+        1.0 - 0.8 is 0.19999999999999996, which would shift max_contracts
+        down by one on round-number books. At k = 1 (with per-category k
+        on, every k the table gives at 1) it is 0, and no time-series trade
+        can size.
     any other type (anything but the exact string "time_series"): 0. The
         bot trades time-series pairs only, so no other type is ever sized
         (pair_size_cap caps one at 0 too).
@@ -5787,8 +5818,11 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
     if pair_type != "time_series":
         # The bot trades time-series pairs only: no other type is ever sized
         return 0.0
-    return min(pair_size_cap(pair_type, settings.size_cap),
-               round(1.0 - settings.interval_discount, 12))
+    # The lowest k any pair of the run is sized at: the run's own, or with
+    # per-category k on, the smallest its table gives any pair
+    k = (settings.interval_discount if settings.category_k is None
+         else settings.category_k.smallest_k)
+    return min(pair_size_cap(pair_type, settings.size_cap), round(1.0 - k, 12))
 
 
 # ── Selling a held position early ─────────────────────────────────────────────
@@ -6046,15 +6080,17 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
 def pair_interval_discount(settings: LiveSettings, category: str | None,
                            mid_spread: float | None) -> float | None:
     """
-    Return the k the run's settings give one time-series pair; None when they give none.
+    Return the k one time-series pair is sized at under the run's settings; None when it has none.
 
     The run's k (settings.interval_discount) while per-category k is off.
     With it on, the k the run's table gives the pair's category in the band
     of its mid spread (KTable.lookup): the cell's own k-hat, its band's k, or
     the overall k; None when per-category k is on and the pair has no
-    category or no usable mid spread. The sell warnings
-    (rebalance_change_warnings) read a pair's k here, and so does
-    held_pair_kelly_prob, so neither reads it differently.
+    category or no usable mid spread, and the sizer then sizes nothing for
+    it. The sizer (strategy.compute_trade, through strategy.pair_k, for a
+    new pair or an add-on to a held one) reads a pair's k here, as do the
+    sell warnings (rebalance_change_warnings) and held_pair_kelly_prob, so
+    none of them reads it differently.
 
     Args:
         settings (LiveSettings): The run's toggles.
@@ -6997,9 +7033,10 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
           whole position, as a share of the portfolio value. Only a
           time-series pair is checked: every other type's bound is 0.
       k = 1: max_kelly_fraction("time_series") is 0, so no time-series trade
-          sizes. With per-category k on and every k its table gives at 1
-          (KTable.smallest_k), the sentence says that instead of naming the
-          run's own k.
+          sizes. With per-category k on, that bound reads the smallest k the
+          table gives any pair (KTable.smallest_k) instead of the run's own,
+          so it is 0 only when every k the table gives is 1, and the
+          sentence says that instead of naming the run's own k.
 
     Rebalancing (rebalance) adds no sentence. Kelly sizes an add-on on the
     held pair's whole position, which stays within max_kelly_fraction of the
@@ -7053,9 +7090,10 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
             f"value, above the {_percent_text(LIVE_EXPOSURE_WARN_FRACTION)} this check "
             "accepts")
     if bound == 0:
-        if settings.category_k is not None and settings.category_k.smallest_k >= 1.0:
-            # Every k a pair could be given is 1, the run's own (the bound is
-            # 0) and every k its table holds, so the sentence names the table
+        if settings.category_k is not None:
+            # With per-category k on, the bound reads the smallest k the
+            # table gives any pair, not the run's own, so a bound of 0 means
+            # every k the table gives is 1: the sentence names the table
             out.append("every k in the per-category k table is 1.00: time-series Kelly "
                        "cannot be positive, so no time-series trade can size")
         else:
