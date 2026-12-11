@@ -17,7 +17,7 @@ import time
 import weakref
 from array import array
 from collections import Counter, defaultdict
-from dataclasses import astuple, fields
+from dataclasses import MISSING, astuple, fields
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -7205,27 +7205,36 @@ class TestRunBacktestSameDateLegOrder:
 
 
 def _cal_entry(gap_days, pA, pB, result_a, result_b, pair_type="time_series",
-               event_ticker=None, *, nA=None, nB=None):
+               event_ticker=None, *, nA=None, nB=None, settled_a=None, settled_b=None,
+               entry_date=date(2026, 1, 5)):
     """Build one _prepare_entries record shaped as _interval_calibration reads it.
 
     event_ticker, when given, is market A's event ticker; by default mA carries
     no event_ticker key at all, the shape every older fixture here uses. nA and
     nB are the NO asks; by default each is 1 minus its YES ask (a book with no
-    width), so the mid spread the calibration reads is the YES-ask gap."""
+    width), so the mid spread the calibration reads is the YES-ask gap.
+    settled_a and settled_b, when given, are the two markets' "settlement_ts"
+    values, written as given (any value, a non-string included); by default
+    neither market carries the key, so its observation has no known_on.
+    entry_date is the first qualifying Monday (2026-01-05 by default)."""
     mA = {"ticker": "A", "result": result_a}
+    mB = {"ticker": "B", "result": result_b}
     if event_ticker is not None:
         mA["event_ticker"] = event_ticker
+    for market, settled in ((mA, settled_a), (mB, settled_b)):
+        if settled is not None:
+            market["settlement_ts"] = settled
     return {
         "pair_type": pair_type,
         "canon": "canon",
         "group_key": "group",
         "entry": {
-            "entry_date": date(2026, 1, 5),
+            "entry_date": entry_date,
             "pA": pA, "pB": pB,
             "nA": 1.0 - pA if nA is None else nA,
             "nB": 1.0 - pB if nB is None else nB,
             "mA": mA,
-            "mB": {"ticker": "B", "result": result_b},
+            "mB": mB,
             "gap_days": gap_days,
         },
     }
@@ -7545,13 +7554,24 @@ class TestCalibrationObservationsAreCarried:
             assert (t.event_ticker, t.category) in observed
 
     def test_the_carrier_is_immutable_and_hand_built_calibrations_still_build(self):
-        obs = backtester.CalibrationObservation(3, 0.5, True, "KX-1", "Other")
+        obs = backtester.CalibrationObservation(3, 0.5, True, "KX-1", "Other",
+                                                date(2026, 2, 14), date(2026, 1, 5))
         with pytest.raises(AttributeError):
             obs.implied = 0.1  # frozen
         # event_ticker and category are required (DR-71's reasoning): a
         # construction that forgot them must fail, not file under ""
         with pytest.raises(TypeError):
             backtester.CalibrationObservation(3, 0.5, True)
+        # ... and so are the two dates: one that forgot them must fail, not
+        # put the observation on no day
+        with pytest.raises(TypeError):
+            backtester.CalibrationObservation(3, 0.5, True, "KX-1", "Other")
+        # The shape: seven fields in this order, none with a default
+        assert [f.name for f in fields(backtester.CalibrationObservation)] == [
+            "gap_days", "implied", "in_between", "event_ticker", "category",
+            "known_on", "entry_on"]
+        assert all(f.default is MISSING and f.default_factory is MISSING
+                   for f in fields(backtester.CalibrationObservation))
         bucket = backtester.IntervalCalibrationBucket("POOLED", 0.0, 1, 0.0, 0.5, 0.0)
         # observations is appended with a default, so "not carried" is told
         # from "no candidate" by len(observations) != pooled.n
@@ -7559,6 +7579,223 @@ class TestCalibrationObservationsAreCarried:
         assert hand_built.observations == ()
         assert len(hand_built.observations) != hand_built.pooled.n
         assert isinstance(_interval_calibration(self._mixed_entries()).observations, tuple)
+
+
+class TestCalibrationObservationDates:
+    """Each k-hat observation's two dates: known_on, the UTC date by which
+    both of its markets had settled, and entry_on, its first qualifying
+    Monday. Nothing reads them yet: they are carried for the backtest's
+    per-category k tables, where a day's table will count only observations
+    known before that day (so known_on must never come early), and a
+    forecast will be scored with the table of the Monday that priced it.
+    Carrying them changes no k-hat figure."""
+
+    # Monday 2026-03-02, whose 09:00 Pacific checkpoint is 17:00 UTC
+    _MONDAY = date(2026, 3, 2)
+
+    @staticmethod
+    def _one(**kwargs) -> backtester.CalibrationObservation:
+        """The one observation of one in-between entry built with these
+        _cal_entry keywords."""
+        (obs,) = _interval_calibration([_cal_entry(3, 0.10, 0.70, "no", "yes",
+                                                   **kwargs)]).observations
+        return obs
+
+    @pytest.mark.parametrize("settled_a, settled_b, known_on", [
+        ("2026-02-01T12:00:00Z", "2026-02-14T12:00:00Z", date(2026, 2, 14)),
+        ("2026-02-20T12:00:00Z", "2026-02-14T12:00:00Z", date(2026, 2, 20)),
+        ("2026-02-14T01:00:00Z", "2026-02-14T23:00:00Z", date(2026, 2, 14)),
+    ], ids=["the later market settled last", "the earlier market settled last",
+            "both on one day"])
+    def test_known_on_is_the_later_settlement_date(self, settled_a, settled_b, known_on):
+        assert self._one(settled_a=settled_a, settled_b=settled_b).known_on == known_on
+
+    @pytest.mark.parametrize("settled_a, settled_b", [
+        (None, "2026-02-14T12:00:00Z"),
+        ("2026-02-01T12:00:00Z", None),
+        ("", "2026-02-14T12:00:00Z"),
+        ("2026-02-01T12:00:00Z", "soon"),
+        ("2026-02-01T12:00:00Z", 1771070400),
+    ], ids=["the earlier market has none", "the later market has none", "empty",
+            "cannot be read", "not a string"])
+    def test_with_either_settlement_time_unreadable_it_has_no_known_on_but_still_counts(
+            self, settled_a, settled_b):
+        # None (_cal_entry writes no settlement_ts key at all) means missing
+        other = _cal_entry(20, 0.30, 0.80, "no", "no", settled_a="2026-02-01T12:00:00Z",
+                           settled_b="2026-02-21T12:00:00Z")
+        unreadable = _interval_calibration([
+            _cal_entry(3, 0.10, 0.70, "no", "yes", settled_a=settled_a, settled_b=settled_b),
+            other])
+        readable = _interval_calibration([
+            _cal_entry(3, 0.10, 0.70, "no", "yes", settled_a="2026-02-01T12:00:00Z",
+                       settled_b="2026-02-14T12:00:00Z"),
+            other])
+        assert [o.known_on for o in unreadable.observations] == [None, date(2026, 2, 21)]
+        # It counts in every k-hat figure as if both times could be read
+        assert unreadable.pooled == readable.pooled
+        assert unreadable.buckets == readable.buckets
+        assert unreadable.pooled.n == 2
+        assert (unreadable.pooled.realised_rate, unreadable.pooled.empirical_k) == (
+            0.5, pytest.approx(0.5 / 0.55))
+
+    def test_a_sunday_evening_pacific_settlement_is_known_on_the_monday(self):
+        # 02:00 UTC on Monday 2026-03-02 is 18:00 on Sunday 2026-03-01 Pacific
+        # time, before that Monday's 09:00 Pacific checkpoint. Read in UTC it
+        # is known on the Monday itself, so a table for that Monday (counting
+        # only known_on before the day) will not count it: late, never early.
+        # Written with the Pacific offset, the same moment gives the same date
+        utc, pacific = "2026-03-02T02:00:00Z", "2026-03-01T18:00:00-08:00"
+        assert datetime.fromisoformat(utc) == datetime.fromisoformat(pacific)
+        assert datetime.fromisoformat(utc) < backtester._checkpoint_datetime(self._MONDAY)
+        for settled in (utc, pacific):
+            obs = self._one(settled_a="2026-02-27T12:00:00Z", settled_b=settled)
+            assert obs.known_on == self._MONDAY
+            assert not obs.known_on < self._MONDAY
+        assert self._MONDAY.weekday() == 0
+
+    def test_entry_on_is_the_entry_s_first_qualifying_monday(self):
+        assert self._one().entry_on == date(2026, 1, 5)
+        assert self._one(entry_date=date(2026, 1, 12)).entry_on == date(2026, 1, 12)
+
+    def test_the_notes_spell_every_field_in_order(self):
+        # The notes (CLAUDE.md and docs/claude/) write out the observation's
+        # fields, so a new field must be added there too
+        spelled = re.findall(r"`CalibrationObservation\((\w+(?:, \w+)*)\)`",
+                             claude_docs.notes_text())
+        assert spelled, "the notes no longer write out CalibrationObservation's fields"
+        names = [f.name for f in fields(backtester.CalibrationObservation)]
+        assert all(fields_spelled.split(", ") == names for fields_spelled in spelled)
+
+    def test_on_kalshi_s_utc_times_known_on_is_the_exit_date_the_trade_reads(self,
+                                                                              monkeypatch):
+        # The golden fixture with its settlement times written as Kalshi
+        # writes them (UTC, ending in "Z"), through the real entry pass: each
+        # traded candidate's known_on is the exit date the simulation reads
+        # with _parse_iso_date, and each observation's entry_on is the first
+        # qualifying Monday _find_entry found for its record
+        golden = TestPrepareEntriesGolden()
+        markets = [{**m, "settlement_ts": m["settlement_ts"].replace("+00:00", "Z")}
+                   for m in golden._markets()]
+        assert all(m["settlement_ts"].endswith("Z") for m in markets)
+        monkeypatch.setattr(backtester, "fetch_all_settled_markets", lambda *a, **k: markets)
+        monkeypatch.setattr(backtester, "fetch_candlesticks",
+                            lambda _c, ticker, *a, **k: golden._CANDLES[ticker])
+        entries, _ = backtester._prepare_entries(
+            MagicMock(), MagicMock(), golden._START, True, None, same_event_ladders=True)
+        observations = _interval_calibration(entries).observations
+        first_monday = {r["entry"]["mA"]["event_ticker"]: r["entry"]["entry_date"]
+                        for r in entries}
+        assert [(o.event_ticker, o.entry_on) for o in observations] == [
+            ("EVA", date(2026, 1, 5)), ("KXSTARSHIP-14", date(2026, 1, 12))]
+        assert all(o.entry_on == first_monday[o.event_ticker] for o in observations)
+        point = backtester._simulate_at_discount(entries, golden._START, 10_000.0)
+        assert [(t.event_ticker, t.exit_date) for t in point.trades] == [
+            ("EVA", date(2026, 2, 14)), ("KXSTARSHIP-14", date(2026, 3, 20))]
+        known = {o.event_ticker: o.known_on for o in observations}
+        assert all(known[t.event_ticker] == t.exit_date for t in point.trades)
+
+    @pytest.mark.parametrize("value", [
+        "2026-03-01T23:59:59Z", "2026-03-02T00:00:00Z", "2026-03-02T02:00:00Z",
+        "2026-03-02T17:30:00.123456Z", "2026-03-02T02:00:00+00:00"])
+    def test_on_utc_times_it_agrees_with_the_exit_date_reader(self, value):
+        assert backtester._settled_utc_date(value) == _parse_iso_date(value)
+
+    @pytest.mark.parametrize("value, utc_date, own_date", [
+        # 05:00 on Monday at +14:00 is 15:00 on Sunday in UTC
+        ("2026-03-02T05:00:00+14:00", date(2026, 3, 1), date(2026, 3, 2)),
+        # 20:00 on Sunday at -08:00 (Pacific standard time) is 04:00 on Monday in UTC
+        ("2026-03-01T20:00:00-08:00", date(2026, 3, 2), date(2026, 3, 1)),
+        # 23:00 on Sunday at -23:59 is 22:59 on Monday in UTC
+        ("2026-03-01T23:00:00-23:59", date(2026, 3, 2), date(2026, 3, 1)),
+    ], ids=["+14:00", "-08:00", "-23:59"])
+    def test_a_time_written_with_an_offset_is_read_in_utc(self, value, utc_date, own_date):
+        assert backtester._settled_utc_date(value) == utc_date
+        # The exit date reader takes the date in the time's own offset
+        assert _parse_iso_date(value) == own_date
+
+    def test_reading_the_time_s_own_offset_could_count_an_outcome_early(self):
+        # 23:00 on Sunday at -23:59 is 22:59 on Monday in UTC, after that
+        # Monday's checkpoint. Its own offset names the Sunday, which a table
+        # for that Monday would count before the outcome was known; its UTC
+        # date is the Monday, which that table will not count
+        value = "2026-03-01T23:00:00-23:59"
+        assert datetime.fromisoformat(value) > backtester._checkpoint_datetime(self._MONDAY)
+        assert _parse_iso_date(value) < self._MONDAY
+        assert backtester._settled_utc_date(value) == self._MONDAY
+
+    def test_a_time_written_with_no_offset_is_read_as_utc(self):
+        assert backtester._settled_utc_date("2026-03-02T02:00:00") == date(2026, 3, 2)
+        assert backtester._settled_utc_date("2026-03-01T23:59:59") == date(2026, 3, 1)
+        assert backtester._settled_utc_date("2026-03-02") == date(2026, 3, 2)
+
+    @pytest.mark.parametrize("value", [
+        None, "", "soon", "2026-13-01T00:00:00Z", 1771070400, 20260302.0,
+        b"2026-03-02T02:00:00Z",
+        # Moved to UTC, each would pass the first or last date Python can hold
+        "0001-01-01T00:00:00+01:00", "9999-12-31T23:00:00-05:00"])
+    def test_a_value_that_is_not_a_readable_time_gives_no_date(self, value):
+        # Never an exception: a record a hand-edited cache spoiled must not
+        # end the sweep
+        assert backtester._settled_utc_date(value) is None
+
+    def test_the_calibration_reads_the_event_ticker_through_one_helper(self):
+        # Market A's event ticker; missing or not a string reads as ""
+        assert backtester._record_event_ticker({"mA": {"event_ticker": "KXFED-26"}}) == \
+            "KXFED-26"
+        assert backtester._record_event_ticker({"mA": {}}) == ""
+        assert backtester._record_event_ticker({"mA": {"event_ticker": 12345}}) == ""
+        assert backtester._record_event_ticker({"mA": {"event_ticker": None}}) == ""
+        # The calibration reads it only there: it never reads the key itself
+        source = textwrap.dedent(inspect.getsource(backtester._interval_calibration))
+        calls = {node.func.id for node in ast.walk(ast.parse(source))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        assert "_record_event_ticker" in calls
+        assert "event_ticker" not in {node.value for node in ast.walk(ast.parse(source))
+                                      if isinstance(node, ast.Constant)}
+
+    def test_the_report_is_unchanged_but_for_the_two_dates(self, monkeypatch):
+        # Carrying the dates changes no k-hat figure, bucket, count or order.
+        # The figures are literals, the report these two fixtures gave with
+        # no dates carried, never re-derived from the code under test:
+        # TestCalibrationObservationsAreCarried's mixed population (two gap
+        # bands, a premise violation, an unsettled pair, a record of another
+        # pair type and a pair with no gap) and the golden fixture through
+        # the real entry pass (a cross-event pair and a ladder)
+        def without_dates(calib):
+            return (calib.pooled, calib.buckets, calib.excluded_premise_violations,
+                    [(o.gap_days, o.implied, o.in_between, o.event_ticker, o.category)
+                     for o in calib.observations])
+
+        bucket = backtester.IntervalCalibrationBucket
+        mixed = _interval_calibration(TestCalibrationObservationsAreCarried()._mixed_entries(),
+                                      spread_min=0.30)
+        assert without_dates(mixed) == (
+            bucket("POOLED", 0.0, 4, 0.5, 0.525, 0.9523809523809523),
+            [bucket("0-7d", min_price_diff_for_gap(7, spread_min=0.30), 2, 0.5, 0.5, 1.0),
+             bucket("16-30d", min_price_diff_for_gap(MAX_DEADLINE_GAP_DAYS, spread_min=0.30),
+                    1, 0.0, 0.5, 0.0)],
+            1,
+            [(3, 0.6, True, "KXSPACEX-14", historical.infer_category("KXSPACEX-14")),
+             (5, 0.39999999999999997, False, "KXFED-26", historical.infer_category("KXFED-26")),
+             (20, 0.5, False, "KXFED-27", historical.infer_category("KXFED-27")),
+             (None, 0.6, True, "KXNOGAP-1", historical.infer_category("KXNOGAP-1"))])
+        # Its records carry no settlement time, and all share one first Monday
+        assert [(o.known_on, o.entry_on) for o in mixed.observations] == [
+            (None, date(2026, 1, 5))] * 4
+
+        entries, _ = TestPrepareEntriesGolden()._prepare(monkeypatch, True)
+        golden = _interval_calibration(entries)
+        assert without_dates(golden) == (
+            bucket("POOLED", 0.0, 2, 0.5, 0.35, 1.4285714285714286),
+            [bucket("8-15d", min_price_diff_for_gap(15), 1, 0.0, 0.3, 0.0),
+             bucket("16-30d", min_price_diff_for_gap(MAX_DEADLINE_GAP_DAYS), 1, 1.0,
+                    0.39999999999999997, 2.5)],
+            0,
+            [(13, 0.3, False, "EVA", historical.infer_category("EVA")),
+             (19, 0.39999999999999997, True, "KXSTARSHIP-14",
+              historical.infer_category("KXSTARSHIP-14"))])
+        assert [(o.known_on, o.entry_on) for o in golden.observations] == [
+            (date(2026, 2, 14), date(2026, 1, 5)), (date(2026, 3, 20), date(2026, 1, 12))]
 
 
 class TestLogIntervalCalibration:
@@ -13012,7 +13249,9 @@ class TestForecastScores:
 
     @staticmethod
     def _obs(implied: float, between: bool) -> backtester.CalibrationObservation:
-        return backtester.CalibrationObservation(7, implied, between, "KX-1", "Other")
+        return backtester.CalibrationObservation(7, implied, between, "KX-1", "Other",
+                                                 known_on=date(2026, 2, 14),
+                                                 entry_on=date(2026, 1, 5))
 
     def test_the_scores_by_hand(self):
         obs = [self._obs(0.10, True), self._obs(0.20, False), self._obs(0.40, False)]

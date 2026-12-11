@@ -2215,10 +2215,12 @@ class CalibrationObservation:
     entries count. Reduce any subset of them with
     _calibration_bucket(), the one definition of the k-hat arithmetic.
 
-    Holds scalars and strings only, never a market record: a band sweep keeps
-    one calibration per band for the whole simulation phase, and a reference
-    to a market dict here would pin it alive long after the entry pass
-    released the candles and the pair list (TS-07's residency rule).
+    Holds scalars, strings and dates only, never a market record: a band
+    sweep keeps one calibration per band for the whole simulation phase, and
+    a reference to a market dict here would pin it alive long after the entry
+    pass released the candles and the pair list (TS-07's residency rule). A
+    date counts as a scalar for that rule: it holds no reference to any
+    record.
 
     Attributes:
         gap_days (int | None): Deadline gap the pair's price tier was selected
@@ -2246,18 +2248,54 @@ class CalibrationObservation:
         category (str): infer_category(event_ticker) — the ticker-prefix label
             BacktestTrade.category carries, which a report falls back to when
             the series is missing from Kalshi's category listing.
+        known_on (date | None): The day the candidate's outcome was known:
+            the later of its two markets' settlement dates, each read in UTC
+            (_settled_utc_date of the market's "settlement_ts"). None when
+            either market's settlement time is missing or cannot be read;
+            such an observation still counts in every k-hat figure. Nothing
+            reads it yet: it is carried for the backtest's per-category k
+            tables, where a day's table will count only the observations
+            known before that day, and one with no known_on will enter no
+            table. The UTC date errs late, never early: a market that settled
+            on a Sunday evening Pacific time settled early on Monday in UTC,
+            so its known_on is that Monday, and that Monday's table will not
+            count it, though it settled before the Monday's 09:00 Pacific
+            checkpoint.
+        entry_on (date): The candidate's first qualifying Monday (the
+            entry's "entry_date", as _find_entry found it), where `implied`
+            was measured. Nothing reads it yet: it is carried so that a
+            per-category k forecast can be scored with the table of the
+            Monday that would have priced the candidate.
 
-    event_ticker and category are REQUIRED, with no default, for the reason
-    DR-71 made OutcomeLabelCoverage's phrasing fields required: a construction
-    that forgot them would silently file its observation under "" — not even
-    the "Other" infer_category("") gives a missing ticker — and a report would
-    render that as a real category.
+    All seven fields are REQUIRED, with no default. For event_ticker and
+    category that is the reason DR-71 made OutcomeLabelCoverage's phrasing
+    fields required: a construction that forgot them would silently file its
+    observation under "" — not even the "Other" infer_category("") gives a
+    missing ticker — and a report would render that as a real category. The
+    two dates are required for the same reason: a construction that forgot
+    one must fail, rather than quietly put the observation on no day or on a
+    wrong one.
     """
     gap_days: int | None
     implied: float
     in_between: bool
     event_ticker: str
     category: str
+    # The UTC date by which both markets had settled (the later of the two
+    # settlement_ts dates): a day's per-category k table will count only
+    # observations known before that day. None when either date cannot be
+    # read, and then it will enter no table. The date is read in UTC, which
+    # runs 7 or 8 hours ahead of Pacific time, so it errs late, never early:
+    # a market that settled on a Sunday evening Pacific time, early Monday in
+    # UTC, has known_on that Monday, and a table for that Monday (counting
+    # only known_on before the day) will not count it, though it settled
+    # before the Monday's 09:00 Pacific checkpoint. Required, like
+    # event_ticker (DR-71's reason)
+    known_on: date | None
+    # The candidate's first qualifying Monday, where implied was measured:
+    # the Monday whose table would have priced it, which a forecast
+    # comparison will score it with. Required, like event_ticker
+    entry_on: date
 
 
 @dataclass
@@ -14179,6 +14217,69 @@ def _mean_forecast_scores(sums: tuple[float, float] | None, n: int) -> tuple[flo
     return sums[0] / n, sums[1] / n
 
 
+def _record_event_ticker(entry: dict) -> str:
+    """
+    The event ticker a k-hat observation of this entry is filed under.
+
+    Market A's event ticker as the entry carries it: the earlier leg, as
+    _find_entry ordered the pair, and the one BacktestTrade.event_ticker
+    records for a traded pair, so a report files an observation under the
+    same series its trade would be filed under. _interval_calibration reads
+    every observation's event ticker here.
+
+    Args:
+        entry (dict): One prepared record's "entry" (_find_entry's result),
+            whose "mA" is the earlier market's record.
+
+    Returns:
+        str: The event ticker. "" when the record carries none, or carries
+            one that is not a string (only a hand-edited cache can hold one):
+            read as absent rather than raising out of infer_category and
+            ending the whole sweep, the fail-safe reading
+            scanner.event_series gives the same field.
+    """
+    raw_event = entry["mA"].get("event_ticker")
+    return raw_event if isinstance(raw_event, str) else ""
+
+
+def _settled_utc_date(value: object) -> date | None:
+    """
+    The UTC date of a market's settlement time, for the day its outcome became known.
+
+    _interval_calibration reads each market's "settlement_ts" here to set a
+    k-hat observation's known_on. A time written with an offset is moved to
+    UTC first; one written with none is read as UTC already (Kalshi writes
+    its settlement times in UTC, ending in "Z"). So the date is the UTC day
+    the market settled on, whatever offset the time was written in.
+    _parse_iso_date, which the simulation reads a trade's exit date with,
+    takes the date in the time's own offset instead. The two agree on every
+    time whose own date is its UTC date, Kalshi's "Z" times among them. They
+    differ only when the offset carries the time across midnight, and then
+    the own-offset date can be too early for a table: a time written with an
+    offset below about -16:00 can name a date before the Monday whose 09:00
+    Pacific checkpoint it settled after, and a table for that Monday would
+    then count an outcome that was not yet known there.
+
+    Args:
+        value (object): A market record's "settlement_ts": an ISO 8601 time
+            such as "2026-03-02T02:00:00Z", or whatever else the record holds.
+
+    Returns:
+        date | None: The UTC date. None when the value is missing, empty,
+            not a string or cannot be read as a time, or when moving it to
+            UTC would pass the first or last date Python can hold. Never
+            raises.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+        # Moved to UTC when an offset is written; read as UTC when none is
+        return (moment.astimezone(UTC) if moment.tzinfo is not None else moment).date()
+    except (ValueError, OverflowError):
+        return None
+
+
 def _interval_calibration(
     raw_entries: list[dict],
     spread_min: float | None = None,
@@ -14313,16 +14414,15 @@ def _interval_calibration(
             excluded += 1
             continue
 
-        # Market A's event ticker as the entry carries it — the earlier leg,
-        # as _find_entry ordered the pair, the one BacktestTrade.event_ticker
-        # records for a traded pair — so a report files an observation under
-        # the same series its trade would be filed under. Read by TYPE: a
-        # non-string (only a hand-edited cache can hold one) reads as absent
-        # rather than raising out of infer_category and ending the whole
-        # sweep, the fail-safe reading scanner.event_series gives the same
-        # field.
-        raw_event = mA.get("event_ticker")
-        event_ticker = raw_event if isinstance(raw_event, str) else ""
+        # Market A's event ticker, so a report files the observation under
+        # the series its trade would be filed under ("" when it is missing,
+        # and when it is not a string, which would otherwise raise out of
+        # infer_category)
+        event_ticker = _record_event_ticker(entry)
+        # The UTC date each market settled on (None when its settlement time
+        # cannot be read): the outcome was known once both had settled
+        settled_a = _settled_utc_date(mA.get("settlement_ts"))
+        settled_b = _settled_utc_date(mB.get("settlement_ts"))
         observations.append(CalibrationObservation(
             # Carried out of _find_entry rather than recomputed, so a
             # candidate is always bucketed under the very gap its price tier
@@ -14339,6 +14439,13 @@ def _interval_calibration(
             # The ticker-prefix label BacktestTrade.category carries, which a
             # report falls back to when the series has no Kalshi category
             category=infer_category(event_ticker),
+            # The later of the two settlement dates, or None when either is
+            # unreadable; it changes no k-hat figure here
+            known_on=(None if settled_a is None or settled_b is None
+                      else max(settled_a, settled_b)),
+            # The first qualifying Monday, the one whose quotes implied was
+            # measured at
+            entry_on=entry["entry_date"],
         ))
 
     if not observations and not excluded:

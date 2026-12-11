@@ -4965,9 +4965,11 @@ _FLT_IMPLIED = (0.1, 0.2, 0.3, 0.35)
 
 
 def _flt_observations(filed: list[tuple[str, str]]) -> tuple:
-    """One observation per (event ticker, fallback category)."""
+    """One observation per (event ticker, fallback category), each entered on
+    the fixture's first Monday and settled two weeks later."""
     return tuple(backtester.CalibrationObservation(
-        5, _FLT_IMPLIED[i % len(_FLT_IMPLIED)], i % 2 == 0, ticker, category)
+        5, _FLT_IMPLIED[i % len(_FLT_IMPLIED)], i % 2 == 0, ticker, category,
+        known_on=_FLT_START + timedelta(days=14), entry_on=_FLT_START)
         for i, (ticker, category) in enumerate(filed))
 
 
@@ -11454,8 +11456,11 @@ class TestKhatCards:
 
 
 def _ci_obs(event: str, implied: float, between: bool) -> backtester.CalibrationObservation:
-    """One k-hat observation of an event, for the confidence-interval tests."""
-    return backtester.CalibrationObservation(5, implied, between, event, "Other")
+    """One k-hat observation of an event, for the confidence-interval tests
+    (entered on Monday 2026-01-05 and settled by 2026-02-14)."""
+    return backtester.CalibrationObservation(5, implied, between, event, "Other",
+                                             known_on=date(2026, 2, 14),
+                                             entry_on=date(2026, 1, 5))
 
 
 def _ci_note(page: str) -> tuple[str, str]:
@@ -22080,9 +22085,12 @@ class TestExplorerFullGrid:
                     points[(band, k, cap)] = {
                         "all": point,
                         "time_series": dataclasses.replace(point, population="time_series")}
+        # Each entered on the first Monday and settled a month later (the
+        # dates draw nothing from rng, so the trades and draws are unchanged)
         obs = tuple(backtester.CalibrationObservation(
             rng.randint(1, 30), rng.uniform(0.15, 0.8), rng.random() < 0.4,
-            f"{rng.choice(series)}-{j}", "Other") for j in range(300))
+            f"{rng.choice(series)}-{j}", "Other",
+            known_on=start + timedelta(days=30), entry_on=start) for j in range(300))
         cal = IntervalCalibration(pooled=backtester._calibration_bucket("POOLED", 0.0, obs),
                                   buckets=[], excluded_premise_violations=0, observations=obs)
         primary = points[(bands[0], 0.75, 0.2)]["all"]
@@ -22272,9 +22280,12 @@ class TestFilterPageSize:
                               **stamp)
 
         def calibration() -> IntervalCalibration:
+            # Each entered on the first Monday and settled a month later (the
+            # dates draw nothing from rng, so the trades and draws are unchanged)
             obs = tuple(backtester.CalibrationObservation(
                 rng.randint(1, 30), rng.uniform(0.15, 0.8), rng.random() < 0.4,
-                f"{rng.choice(series)}-{j}", "Other") for j in range(300))
+                f"{rng.choice(series)}-{j}", "Other",
+                known_on=start + timedelta(days=30), entry_on=start) for j in range(300))
             return IntervalCalibration(
                 pooled=backtester._calibration_bucket("POOLED", 0.0, obs), buckets=[],
                 excluded_premise_violations=0, observations=obs)
@@ -23990,12 +24001,14 @@ class TestOpenTradesAtMarket:
 # ─── Several categories and tags ticked at once: the menus and the mix ────────
 
 def _mix_observations(seed: int, n: int = 60) -> tuple:
-    """Seeded k-hat observations over _MIX_SERIES' events, several per tag."""
+    """Seeded k-hat observations over _MIX_SERIES' events, several per tag,
+    each entered on the fixture's first Monday and settled a month later."""
     rng = random.Random(seed)
     names = sorted(_MIX_SERIES)
     return tuple(backtester.CalibrationObservation(
         rng.randint(1, 30), rng.uniform(0.15, 0.8), rng.random() < 0.4,
-        f"{rng.choice(names)}-{rng.randint(0, 9)}", "Other") for _ in range(n))
+        f"{rng.choice(names)}-{rng.randint(0, 9)}", "Other",
+        known_on=_MIX_START + timedelta(days=30), entry_on=_MIX_START) for _ in range(n))
 
 
 def _mix_sweep(trades: list[BacktestTrade], observations: tuple = (),
@@ -26019,7 +26032,8 @@ class TestMixedSelection:
         rng = random.Random(81)
         observations = tuple(backtester.CalibrationObservation(
             rng.randint(1, 30), rng.uniform(0.15, 0.8), rng.random() < 0.4,
-            f"{ticker}-{rng.randint(0, 9)}", "Other")
+            f"{ticker}-{rng.randint(0, 9)}", "Other",
+            known_on=_MIX_START + timedelta(days=30), entry_on=_MIX_START)
             for ticker in sorted(series) for _ in range(12))
         page = _mix_page(monkeypatch, tmp_path, _counted_trades(series), series=series,
                          observations=observations)
