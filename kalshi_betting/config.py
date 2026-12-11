@@ -794,7 +794,10 @@ CATEGORY_K_MIN_COUNT_PERCENTILE = 30
 # that day; a day before that reads the all-time table, built from every such
 # candidate, since a table from one or two settlements could read k = 0
 # everywhere. When fewer than this many settle before a backtest's last
-# Monday, no Monday of it reads a walk-forward table
+# Monday, no Monday of it would read a walk-forward table, so the backtest
+# does not run the per-category k option at all (backtester._category_k_results:
+# every figure would rest on outcomes that came later) and keeps only the
+# all-time table and its counts
 CATEGORY_K_MIN_TABLE_CANDIDATES = 100
 # What the other toggles are held at while per-category k is on; LiveSettings
 # refuses a table saved or run with any other value. Rebalance, Rebalance
@@ -1076,12 +1079,19 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v9: BacktestSweep gained close_sweep, the
-# lazy family holding the other "Skip if closing within" choices' entries
-# and results (backtester.CloseSweep); v8 files, from before, are refused.
-# (v8 added buy_min_days_to_close, the run's own value, and
-# live_buy_min_days_to_close, the saved live defaults' value.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v9"
+# refused rather than misread. v10 adds the per-category k fields:
+# BacktestSweep.live_category_k (the saved live defaults' per-category k
+# table) and BacktestSweep.category_k (the per-category k results,
+# backtester.CategoryKResults), CalibrationObservation.known_on and
+# entry_on (the day a candidate's outcome became known and the Monday that
+# priced it), BacktestTrade.kalshi_category and interval_discount (the
+# Kalshi category a trade was filed under and the k it was sized at) and
+# SweepPoint.category_k_digest (the table a run sized from). v9 files, from
+# before, are refused: an observation unpickled from one lacks both dates,
+# so reading, comparing, hashing or printing it raises AttributeError.
+# (v9 added BacktestSweep.close_sweep, the lazy family holding the other
+# "Skip if closing within" choices' entries and results.)
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v10"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -6133,19 +6143,24 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
     reads a pair's k here, as do a live Kelly trim (seller._trim_one,
     through held_pair_kelly_prob) and the sell warnings
     (rebalance_change_warnings), so none of them reads it differently. The
-    backtest reads it in three places: its simulation's Kelly gate
+    backtest reads it in four places: its simulation's Kelly gate
     (backtester._simulate_at_discount) calls it at each candidate Monday,
     and its sizing (the live sizer, through backtester._size_trade) and
     its Kelly trims (backtester._kelly_trim, through held_pair_kelly_prob)
     read it, each with that day's settings: the simulation's own on a
     single-k run, or a copy of them holding that day's per-category k
-    table. The log lines that name a pair's k (pair_k_text) do not call
-    it: they read the same cell themselves, through KTable.lookup, and a
-    test holds the k they name equal to this one's.
+    table; and per-category k's forecast scores
+    (backtester._category_k_results) read each scored candidate's k here,
+    under the table of the Monday that priced it. The log lines that name a
+    pair's k (pair_k_text) do not call it: they read the same cell
+    themselves, through KTable.lookup, and a test holds the k they name
+    equal to this one's.
 
     Args:
         settings (LiveSettings): The run's toggles (in the backtest, that
-            day's: the simulation's own, or a copy holding that day's table).
+            day's: the simulation's own, or a copy holding that day's table;
+            per-category k's forecast scores hand settings holding the table
+            of the Monday that priced the candidate).
         category (str | None): The pair's Kalshi category; None when it has
             none (its series is not in Kalshi's category listing).
         mid_spread (float | None): The pair's mid spread, in dollars

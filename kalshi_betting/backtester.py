@@ -56,9 +56,12 @@ Dependencies:
     held_pair_fraction (the one definition of an add-on's size, shared with
     live sizing), LiveSettings (one per simulation, handed to the live
     sizer; a simulation given per-category k tables makes one more from it
-    for each table it reads), pair_interval_discount (the one rule for a
-    pair's k, which the simulation's Kelly gate reads, as live sizing
-    does) and held_pair_kelly_prob (the chance a held pair pays at its own
+    for each table it reads, and _category_k_results builds one at
+    CATEGORY_K_FIXED_TOGGLES, with a copy per table, for its forecast
+    scores), pair_interval_discount (the one rule for a pair's k, which
+    the simulation's Kelly gate reads, as live sizing does, and which
+    per-category k's forecast scores read each candidate's k by) and
+    held_pair_kelly_prob (the chance a held pair pays at its own
     k, which the backtest's Kelly trim reads, as a live trim does),
     _step_cap (the size-cap grid LiveSettings accepts),
     live_defaults with its LiveDefaultsError / LiveDefaultsMissing refusals,
@@ -78,10 +81,12 @@ Dependencies:
     config.*), SETTLED_PREFILTER_CACHE_TAG (the prefilter's version name),
     SHORT_DEADLINE_GAP_DAYS, TIME_SERIES_INTERVAL_PROB_DISCOUNT and
     TIME_SERIES_SAME_EVENT_LADDERS, KTable (the per-category k table, which
-    types BacktestSweep.live_category_k and which _category_k_table builds),
-    and for the per-category k tables (_category_k_table, _DayTables)
-    KTableTooLarge (KTable's one refusal the builder catches), KCell,
-    category_k_band, check_filter_name (the rule a table row's name
+    types BacktestSweep.live_category_k and CategoryKResults.table and which
+    _category_k_table builds),
+    and for the per-category k tables (_category_k_table, _DayTables,
+    _category_k_results) KTableTooLarge (KTable's one refusal the builder
+    catches), KCell, category_k_band (which _category_k_results' scores
+    read too), check_filter_name (the rule a table row's name
     follows), CATEGORY_K_MIN_COUNT_PERCENTILE and
     CATEGORY_K_MIN_TABLE_CANDIDATES (bound by value: tests patch
     backtester's binding) and CATEGORY_K_BAND_COUNT (bound by value too,
@@ -89,7 +94,9 @@ Dependencies:
     category_k_band and KTable read config's own, so the two must stay
     equal), and CATEGORY_K_FIXED_TOGGLES (the values per-category k holds
     every other choice at, which _simulate_at_discount requires of the
-    entries it is handed with per-category k tables), from config.py;
+    entries it is handed with per-category k tables, and at which
+    _category_k_results runs its four runs and builds its scores'
+    settings), from config.py;
     fetch_all_settled_markets(),
     fetch_candlesticks(), infer_category() and listed_category() (the one
     rule live runs file a pair's Kalshi category by, which the per-category
@@ -113,7 +120,8 @@ Dependencies:
     the forecast read from that Monday's mid spread as live sizing reads it.
     Exports BacktestTrade, HalfSplit, SaleCheck, SweepPoint,
     CalibrationObservation, IntervalCalibrationBucket, IntervalCalibration,
-    OutcomeLabelCoverage, CapSweep, SIZE_CAP_SWEEP and BacktestSweep
+    OutcomeLabelCoverage, CapSweep, SIZE_CAP_SWEEP, CategoryKResults and
+    BacktestSweep
     (BacktestTrade, BacktestSweep,
     IntervalCalibration, OutcomeLabelCoverage and SweepPoint are consumed by
     dashboard.py, which also imports the private helpers _exact_label,
@@ -368,8 +376,16 @@ Notes:
     when it is handed them (its day_tables): its Kelly gate, its sizing
     and its Kelly trims read each pair's k from the table of the day they
     act on, each candidate filed by the same rule (_record_category).
-    Nothing in the package builds a _DayTables or hands one to a
-    simulation yet: no run builds a table, and none is saved or shown.
+    With category_k_sweep, run_backtest_sweep builds them: _sweep_from_candidates
+    takes the entries per-category k's own rules find, and _category_k_results
+    makes the run's one _DayTables from their observations and, once 100
+    candidates settled before the run's last Monday, runs the four
+    per-category k runs with it (Rebalance no, and yes until maturity, 1 day
+    and 7 days) and scores the table's forecast against the single k's over
+    the candidates priced by a walk-forward table, returning a
+    CategoryKResults on BacktestSweep.category_k (with fewer settled, it
+    holds the all-time table and its counts alone). Its runs are kept there
+    alone. No page shows them yet.
 
     An ENTRY CHECKPOINT is a moment at which the backtest may open a
     simulated trade: the weekly moment config.SCHEDULED_RUN names (Monday
@@ -828,6 +844,9 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
     single-k simulation files no candidate), so the listing is always handed
     to the simulation by name, never inside an unpacked dict, and every
     such call carries that one keyword besides the ones built here.
+    Per-category k's four runs (_category_k_results), which hand the
+    simulation the listing and the day tables, call _simulate_at_discount
+    directly with every keyword named, never through this.
 
     Args:
         size_cap (float | None): The cap the caller simulates under; None or
@@ -1885,7 +1904,9 @@ class BacktestTrade:
             of a per-category k table the trade was sized at and is trimmed
             at. Not the same as category, which is a label guessed from the
             event ticker's prefix. None when the simulation was handed no
-            listing (no sweep hands one yet) or the listing lacks the series.
+            listing or the listing lacks the series: only per-category k's
+            four runs (_category_k_results) hand it one, so every other
+            run's trades carry None.
         interval_discount (float | None): The k the trade was sized at (its
             TradeSpec's): the run's k, or with per-category k, the cell of
             that day's table for kalshi_category in the band of the trade's
@@ -2264,9 +2285,10 @@ class SweepPoint:
         category_k_digest (str | None): The digest (config.KTable.digest)
             of the all-time per-category k table of the tables the point
             was simulated with (_simulate_at_discount's day_tables), which
-            names the run; None for a single-k run (no sweep simulates
-            with tables yet, so every point a sweep holds has None).
-            Defaults to None.
+            names the run; None for a single-k run. Only per-category k's
+            four runs (CategoryKResults.runs) have one: every point among a
+            sweep's points, scenarios and families has None. Defaults to
+            None.
     """
     k: float
     trades: list[BacktestTrade]
@@ -2359,11 +2381,13 @@ class CalibrationObservation:
             checkpoint.
         entry_on (date): The candidate's first qualifying Monday (the
             entry's "entry_date", as _find_entry found it), where `implied`
-            was measured. Only _table_order reads it yet, as one sort key of
-            the fixed order a per-category k table adds its observations up
-            in; it is carried so that a per-category k forecast can be
-            scored with the table of the Monday that would have priced the
-            candidate.
+            was measured. Per-category k's forecast scores
+            (_category_k_results) read it to score the candidate with the
+            table of that Monday: they score it only when that Monday reads
+            a walk-forward table (_DayTables.walk_forward_on) and take its k
+            from that Monday's table (_DayTables.table_on). _table_order
+            reads it too, as one sort key of the fixed order a per-category
+            k table adds its observations up in.
 
     All seven fields are REQUIRED, with no default. For event_ticker and
     category that is the reason DR-71 made OutcomeLabelCoverage's phrasing
@@ -2393,8 +2417,9 @@ class CalibrationObservation:
     # (DR-71's reason)
     known_on: date | None
     # The candidate's first qualifying Monday, where implied was measured:
-    # the Monday whose table would have priced it, which a forecast
-    # comparison will score it with. Required, like event_ticker
+    # the Monday whose table would have priced it, which per-category k's
+    # forecast scores (_category_k_results) score it with. Required, like
+    # event_ticker
     entry_on: date
 
 
@@ -4592,6 +4617,144 @@ class CloseSweep:
 
 
 @dataclass
+class CategoryKResults:
+    """
+    What the backtest found for per-category k (DR-80): the table, its four runs and its forecast scores.
+
+    Per-category k sizes, adds to and trims each pair at the k measured on
+    its own Kalshi category's candidates in the band of its mid spread,
+    rather than at one k for every pair. _category_k_results builds this
+    from the candidates per-category k's own rules find (tier floors off,
+    spread band 0-1, "Skip if closing within" off). Each Monday of its runs
+    reads a table built only from candidates settled before it (a
+    walk-forward table), once CATEGORY_K_MIN_TABLE_CANDIDATES (100) have
+    settled; the Mondays before read the all-time table, which knows
+    outcomes that came later. When fewer than 100 settle before the run's
+    last Monday, the walk-forward tables never start, so nothing is run or
+    scored: runs and both score sums are None, and only the table and the
+    counts are kept.
+
+    The four runs' points live here alone: never in BacktestSweep.points,
+    scenarios, a CapSweep or any other family, and never handed to the
+    checks that re-simulate a point at its k (the split-half and
+    excluding-top-event checks, a size-cap cell). Each run's k (SweepPoint.k)
+    is the run's own single k, stamped but never used: each pair was sized
+    at its own k from a day's table, which the point names by its
+    category_k_digest.
+
+    The forecast scores compare the table's forecast with the run's own
+    single k's over one set of candidates (the scored set): those priced on
+    a Monday that reads a walk-forward table, which that day's table gives a
+    k (a band and a listed category). Each sum is _forecast_score_sums',
+    the one forecast definition; dividing both by `scored`
+    (_mean_forecast_scores) gives the Brier score and the log loss. The
+    other candidates are counted by why they were left out, each under the
+    first reason that applies, in this order: no band (a mid spread in no
+    band), priced by the all-time table, no listed category, no table that
+    day (the day's walk-forward table was too large to keep).
+
+    Attributes:
+        table (KTable): The all-time table: built from every candidate whose
+            band and settlement day can be read. It is the table a live run
+            would be offered, and each Monday before first_walk_forward_day
+            read it.
+        runs (dict[str, SweepPoint] | None): The four runs: "no" (Rebalance
+            no), "maturity" (Rebalance yes until maturity), and one per other
+            "Rebalance until" choice of config.REBALANCE_MATURITY_DAYS, keyed
+            by its days as text ("1" and "7": until 1 day and until 7 days
+            before maturity). None when the option was not run.
+        first_walk_forward_day (date | None): The first day that read a
+            walk-forward table: the day after the 100th candidate's
+            settlement day. None when fewer than 100 settled.
+        last_monday (date | None): The run's last Monday checkpoint (the
+            last config.SCHEDULED_RUN weekday from the start date to the
+            day its curves end on); None when the window holds none.
+        all_time_mondays (int): How many of the run's Monday checkpoints
+            came before first_walk_forward_day and so read the all-time
+            table (every one of them when it is None).
+        candidates (int): Every candidate measured: the k-hat observations
+            of the option's entries.
+        table_candidates (int): Those the tables count: with a band and a
+            settlement day (_DayTables.candidate_count); the all-time
+            table's overall count.
+        no_category (int): Of table_candidates, how many Kalshi's /series
+            listing gives no category; they count toward their band's and
+            the overall k only.
+        settled_before_last_monday (int): Of table_candidates, how many
+            settled before last_monday (_DayTables.known_before); the
+            walk-forward tables need CATEGORY_K_MIN_TABLE_CANDIDATES of
+            them.
+        cells_at_zero (int): The table's category cells at k = 0 (whatever
+            the k's source), whose pairs read as always paying and are
+            bought at the full size cap.
+        cells_at_one (int): The table's category cells at k = 1, whose pairs
+            are never bought.
+        size_cap (float): The per-trade cap the four runs used, as a
+            fraction in (0, 1]; 1.0 is no cap.
+        cap_source (str): Where it came from: "saved live defaults" (the
+            run read them) or "the run's own" (it did not).
+        single_k (float): The run's own single k, which the table's forecast
+            is scored against.
+        table_score_sums (tuple[float, float] | None): The table's forecast
+            over the scored set: (sum of squared errors, sum of log losses).
+            None when nothing was scored.
+        single_k_score_sums (tuple[float, float] | None): The single k's,
+            over the same set. None when nothing was scored.
+        scored (int): How many candidates both sums run over.
+        left_no_band (int): Candidates left out of the scores with no band.
+        left_all_time (int): Left out as priced on a Monday that read the
+            all-time table, which counts their own outcome.
+        left_no_category (int): Left out with no listed category, so no
+            table gives them a k.
+        left_no_table (int): Left out because the day's table could not be
+            built (too large to keep).
+    """
+    table: KTable
+    runs: dict[str, SweepPoint] | None
+    first_walk_forward_day: date | None
+    last_monday: date | None
+    all_time_mondays: int
+    candidates: int
+    table_candidates: int
+    no_category: int
+    settled_before_last_monday: int
+    cells_at_zero: int
+    cells_at_one: int
+    size_cap: float
+    cap_source: str
+    single_k: float
+    table_score_sums: tuple[float, float] | None = None
+    single_k_score_sums: tuple[float, float] | None = None
+    scored: int = 0
+    left_no_band: int = 0
+    left_all_time: int = 0
+    left_no_category: int = 0
+    left_no_table: int = 0
+
+    @property
+    def table_scores(self) -> tuple[float, float] | None:
+        """
+        The table's forecast scores over the scored set.
+
+        Returns:
+            tuple[float, float] | None: (Brier score, log loss), each sum
+                divided by scored; None when nothing was scored.
+        """
+        return _mean_forecast_scores(self.table_score_sums, self.scored)
+
+    @property
+    def single_k_scores(self) -> tuple[float, float] | None:
+        """
+        The single k's forecast scores over the same set.
+
+        Returns:
+            tuple[float, float] | None: (Brier score, log loss), each sum
+                divided by scored; None when nothing was scored.
+        """
+        return _mean_forecast_scores(self.single_k_score_sums, self.scored)
+
+
+@dataclass
 class BacktestSweep:
     """
     Everything one backtest run produces across every interval discount — and,
@@ -4744,8 +4907,9 @@ class BacktestSweep:
             from the same read; reporting only (this run sized at its own k,
             primary.k).
         live_size_cap (float | None): The saved live defaults' per-trade cap,
-            from the same read; reporting only (this run sized at its own,
-            primary.size_cap).
+            from the same read: the cap per-category k's four runs size at
+            (CategoryKResults.size_cap); for the run's own points reporting
+            only (they sized at their own, primary.size_cap).
         live_rebalance (bool | None): Whether the saved live defaults
             rebalance held pairs (add to them and sell them down to their
             Kelly size), from the same read; reporting only (this run's own
@@ -4769,8 +4933,9 @@ class BacktestSweep:
         live_category_k (KTable | None): Their per-category k table (one k
             per Kalshi category in each band of mid spread); None for off (or
             not recorded). Reporting only: this run sized at its own k
-            (primary.k), never at the table's. A plain default, so a sweep
-            saved before the field existed reads None.
+            (primary.k), or per-category k's four runs at the table they
+            built from the run's own candidates, never at this one. A plain
+            default, so a hand-built sweep may leave it out.
         entry_checkpoint (str | None): SCHEDULED_RUN.label() of the schedule
             the entry checkpoints were placed by (e.g. "Monday 09:00
             America/Los_Angeles"), for the dashboard header. None = not
@@ -4830,6 +4995,17 @@ class BacktestSweep:
             "all" population only, never adding, trimming or selling). None
             unless run_backtest_sweep(close_sweep=True) ran on a feasible
             window. Every other field here is the run's own choice's.
+        category_k (CategoryKResults | None): Per-category k's results: the
+            all-time table, the four runs (Rebalance no, and yes until
+            maturity, 1 day and 7 days) and the forecast scores. Its runs'
+            points are held there alone, out of points, scenarios and every
+            other family, since each pair in them was sized at its own k
+            rather than at the point's k. None unless
+            run_backtest_sweep(category_k_sweep=True) ran on a feasible
+            window and a table could be built (Kalshi's category listing
+            was read, at least one candidate had a band and a settlement
+            day, and the all-time table was small enough to keep,
+            config.K_TABLE_MAX_BYTES).
     """
     primary: SweepPoint
     points: list[SweepPoint]
@@ -4885,6 +5061,9 @@ class BacktestSweep:
     # The other "Skip if closing within" choices, lazy (None unless
     # run_backtest_sweep(close_sweep=True))
     close_sweep: CloseSweep | None = None
+    # Per-category k's table, four runs and scores (None unless
+    # run_backtest_sweep(category_k_sweep=True) could build a table)
+    category_k: CategoryKResults | None = None
 
 
 def _settlement_receipt(n: int, outcome_a: str, outcome_b: str, pair_type: str) -> float:
@@ -8797,8 +8976,8 @@ def _attach_leg_quotes(records: Iterable[dict], candles_by_ticker: dict,
             days old); every record still gets its quotes. None (the
             default) counts every market handed in. _sweep_from_candidates
             names its run's own records' markets, so the lines read as a run
-            without the other "Skip if closing within" choices would write
-            them.
+            without the other "Skip if closing within" choices, or
+            per-category k's own scan, would write them.
     """
     by_ticker: dict[str, LegQuotes | None] = {}
     by_pair: dict[tuple[str, str], dict] = {}
@@ -11352,12 +11531,14 @@ _LIVE_NOT_READ = object()
 
 def _live_settings_for_report() -> LiveSettings | None:
     """
-    Read the saved live defaults for this run's report, failing soft.
+    Read the saved live defaults for this run's report and per-category k's cap, failing soft.
 
-    Reporting only: the backtest itself sizes at this module's own k and
-    per-trade cap (config.py's, bound by value), never the saved defaults'.
-    With none saved it logs one INFO line, and with a refused file one
-    WARNING, instead of aborting the run.
+    The backtest's own points size at this module's own k and per-trade cap
+    (config.py's, bound by value), never the saved defaults'; for them this
+    read is reporting only. Per-category k's four runs alone
+    (_category_k_results, with category_k_sweep) size at the per-trade cap
+    read here (CategoryKResults.size_cap). With none saved it logs one INFO
+    line, and with a refused file one WARNING, instead of aborting the run.
 
     Returns:
         LiveSettings | None: The saved defaults; None when none are saved or
@@ -11412,23 +11593,36 @@ _LIVE_RULE_NONE = ("none recorded — no usable live defaults were saved when th
 
 def _live_sizing_note(sweep: BacktestSweep) -> str:
     """
-    State the saved defaults' k and per-trade cap when this run's primary sized at others.
+    State how the saved defaults size (their k and cap, or their per-category table) when it differs from this run's primary.
 
-    A backtest sizes at config.py's k and cap (this module's by-value
-    bindings), not the saved defaults', so its primary scenario can hold the
-    live rule's band but not its sizing. The page adds where its filter bar
+    A backtest's own points size at config.py's k and cap (this module's
+    by-value bindings), not the saved defaults', so its primary scenario can
+    hold the live rule's band but not its sizing. The page adds where its filter bar
     shows the live sizing (dashboard._live_rule_html); the log line cannot
-    know.
+    know. When the saved defaults hold a per-category k table, a live run
+    sizes each pair at its own k from that table and never at the saved k,
+    so the note names the table by its digest (as the "Live settings:" line
+    does) and says the saved k is unused, then the saved per-trade cap when
+    the primary capped at another.
 
     Args:
         sweep (BacktestSweep): The run's sweep.
 
     Returns:
-        str: A "; ..." clause, or "" when a value is unrecorded or both agree.
+        str: A "; ..." clause, or "" when a value is unrecorded or both
+            agree. Never "" when the saved defaults hold a table.
 
     Raises:
         Nothing. It only formats values the sweep already holds.
     """
+    if sweep.live_category_k is not None:
+        note = (f"; live runs size each pair from the saved per-category table "
+                f"{sweep.live_category_k.digest}; its k is unused")
+        caps = (sweep.live_size_cap, sweep.primary.size_cap)
+        if None not in caps and caps[0] != caps[1]:
+            note += (f", and the live defaults cap each trade at {_cap_text(caps[0], 'no cap')}, "
+                     f"where this run's primary capped it at {_cap_text(caps[1], 'no cap')}")
+        return note
     live = (sweep.live_interval_discount, sweep.live_size_cap)
     run = (sweep.primary.k, sweep.primary.size_cap)
     if None in live or None in run or live == run:
@@ -11628,7 +11822,8 @@ def _live_rule_line(sweep: BacktestSweep) -> str:
     the tags it leaves out of each category it keeps only in part; the page's
     own Live rule line names the boxes), [; <ladder note>] when the run's
     ladder switch departs from config.py's, _live_sizing_note when the saved
-    defaults size differently from this run's primary, then
+    defaults size differently from this run's primary (always when they hold
+    a per-category k table, which it names), then
     _live_rebalance_note and _live_sell_note when they rebalance held pairs
     or sell. A rule this run did not simulate has no filter-bar clause or
     ladder note.
@@ -11810,7 +12005,9 @@ def _entries_for_band(
     (buy_min_days_to_close, resolved once per run), so every pass of a run
     applies the one value the run resolved, unless _close_days names another
     of the menu's choices for this pass alone (the other choices'
-    entries, _sweep_from_candidates' close_sweep). With the rule on, each
+    entries, _sweep_from_candidates' close_sweep, and per-category k's own
+    scan there, at "off" as config.CATEGORY_K_FIXED_TOGGLES holds it, when
+    no family already holds its entries). With the rule on, each
     market's close for it is worked out once per pass (a dict handed to
     every _find_entry call), not once per pair.
     The flag is carried UNRESOLVED, so this pass hands _find_entry the same
@@ -11853,8 +12050,9 @@ def _entries_for_band(
             within" choice of the menu (config.BUY_MIN_DAYS_TO_CLOSE_CHOICES)
             to apply in this pass instead of the run's own: its days, or 0
             for off. None (the default, and what every caller but
-            _sweep_from_candidates' other choices passes) applies the run's
-            own minimum, candidates.buy_min_days_to_close. Pair extraction
+            _sweep_from_candidates' other choices and per-category k's own
+            scan passes) applies the run's own minimum,
+            candidates.buy_min_days_to_close. Pair extraction
             and the candle fetch are never redone for a choice: they read
             nothing of the rule.
 
@@ -14454,7 +14652,9 @@ def _in_between_forecast(implied: float, k: float) -> float:
     Args:
         implied (float): The candidate's mid spread at entry, in dollars
             (CalibrationObservation.implied).
-        k (float): The interval discount scored, in (0, 1].
+        k (float): The interval discount scored, in [0, 1]: a run's k is
+            above 0, while a per-category k table's cell can be 0
+            (_category_k_results scores each cell's k).
 
     Returns:
         float: The held forecast, in [FORECAST_SCORE_PROB_FLOOR,
@@ -15055,7 +15255,8 @@ def _k_table_warning(warned: set[str] | None, kind: str, message: str, *args: ob
     _DayTables builds many tables from one set of observations and hands
     each build one set of the kinds logged, so one _DayTables logs each kind
     of WARNING once however many tables it builds; the repeats go to the
-    DEBUG log.
+    DEBUG log. A backtest run makes one _DayTables (_category_k_results), so
+    the run logs each kind at most once.
 
     Args:
         warned (set[str] | None): The kinds already logged at WARNING for
@@ -15126,10 +15327,14 @@ def _category_k_table(
         KTable | None: The table. None when series_categories is None or
             empty (Kalshi's listing could not be read: a table filed by
             guesses would not match what live runs look up; nothing is
-            logged here), when no observation is kept, and when the table's
-            compact JSON would be over config.K_TABLE_MAX_BYTES (KTable's
-            config.KTableTooLarge; one WARNING names its size and the
-            limit).
+            logged here, since _category_k_results checks the listing first
+            and logs the run's one WARNING for it), when no observation is
+            kept, and when the table's compact JSON would be over
+            config.K_TABLE_MAX_BYTES (KTable's config.KTableTooLarge; one
+            WARNING names its size and the limit). When the all-time table
+            is None, _category_k_results does not run the per-category k
+            option; a walk-forward table that is None leaves its days with
+            no table, on which nothing is bought, added to or trimmed.
 
     Raises:
         ValueError: If built_from is not one printable line (KTable's
@@ -15251,8 +15456,13 @@ class _DayTables:
     in, and all of them share one record of the WARNINGs logged
     (_category_k_table's warned), so together they log at most one WARNING
     about categories left out of the rows and one about a table too large
-    to keep, however many tables are built. Nothing in the package makes
-    one, or hands one to a simulation, yet.
+    to keep, however many tables are built. _category_k_results makes the
+    run's one _DayTables and reads its counts (candidate_count, observations
+    and known_before), so the counts it reports are the ones the tables were
+    built from. When the all-time table exists and 100 candidates settled
+    before the run's last Monday, it also hands it to each of per-category
+    k's four runs, and reads walk_forward_on and table_on at each
+    candidate's pricing Monday to score the table's forecast.
     """
 
     def __init__(self, observations: Iterable[CalibrationObservation],
@@ -15311,6 +15521,33 @@ class _DayTables:
         return len(self._kept)
 
     @property
+    def observations(self) -> tuple[CalibrationObservation, ...]:
+        """
+        The observations the tables count (_table_observations'), in the order their outcomes became known.
+
+        Returns:
+            tuple[CalibrationObservation, ...]: candidate_count observations,
+                sorted by known_on (a stable sort).
+        """
+        return tuple(self._kept)
+
+    def known_before(self, day: date) -> int:
+        """
+        Count the observations the tables count whose outcome was known before a day.
+
+        The count table_on reads a day's table by: those with known_on < day,
+        an outcome known on the day itself not counted.
+
+        Args:
+            day (date): Any day.
+
+        Returns:
+            int: The count, from 0 to candidate_count.
+        """
+        # The list is in known_on order, so the ones known before the day come first
+        return bisect.bisect_left(self._known_on, day)
+
+    @property
     def first_walk_forward_day(self) -> date | None:
         """
         The first day that reads a walk-forward table: the day after the 100th known_on.
@@ -15358,9 +15595,9 @@ class _DayTables:
             KTable | None: The table; None when there is none (no listing,
                 no kept observation, or one too large to keep).
         """
-        # How many outcomes were known before the day (the list is in
-        # known_on order, and an outcome known on the day itself is not)
-        count = bisect.bisect_left(self._known_on, day)
+        # How many outcomes were known before the day (an outcome known on
+        # the day itself is not)
+        count = self.known_before(day)
         if count < CATEGORY_K_MIN_TABLE_CANDIDATES:
             return self._all_time
         if count not in self._walk_forward:
@@ -15372,6 +15609,320 @@ class _DayTables:
                 built_from=(f"{self._built_from}; walk-forward: the {count:,} candidates "
                             f"settled by {last.isoformat()}"))
         return self._walk_forward[count]
+
+
+def _category_k_results(
+    entries: list[dict],
+    *,
+    start_date: date,
+    initial_balance: float,
+    end_date: date | None,
+    series_categories: Mapping | None,
+    live_cap: float | None,
+    run_cap: float,
+    single_k: float,
+) -> CategoryKResults | None:
+    """
+    Build per-category k's tables from the backtest's own candidates, run its four runs and score its forecast.
+
+    Per-category k (DR-80) sizes, adds to and trims each pair at the k
+    measured on its own Kalshi category's candidates in the band of its mid
+    spread, rather than at one k for every pair. _sweep_from_candidates
+    calls this once per run with category_k_sweep on, after the primary
+    point, handing it the entries found under per-category k's own rules
+    (config.CATEGORY_K_FIXED_TOGGLES: tier floors off, spread band 0-1,
+    "Skip if closing within" off), each already carrying its quotes.
+
+      1. The k-hat observations of those entries (_interval_calibration)
+         go into the run's one _DayTables, which builds the all-time table
+         from every one with a band and a settlement day, and a
+         walk-forward table for each Monday once
+         CATEGORY_K_MIN_TABLE_CANDIDATES (100) have settled before it.
+      2. When fewer than 100 settled before the run's last Monday (the last
+         config.SCHEDULED_RUN weekday from start_date to the day the
+         curves end, listed by _sale_checkpoints, as the simulation lists
+         its checkpoints), no Monday would read a walk-forward table, so
+         every figure would rest on outcomes that came later: nothing is run
+         or scored, and the result keeps the all-time table and its counts.
+      3. Otherwise four runs, each a direct _simulate_at_discount call
+         handed the _DayTables, at the fixed rules, with no selling and no
+         minimum price move: Rebalance no, and Rebalance yes (adding to and
+         trimming held pairs) until maturity and until each other "Rebalance
+         until" choice of config.REBALANCE_MATURITY_DAYS (1 and 7 days).
+         They run at the saved live defaults' per-trade cap when the run
+         read them (live_cap), otherwise at the run's own (run_cap), and
+         their curves end on end_date, the day the run's primary curve ends.
+      4. The forecast scores, over the scored set (see CategoryKResults):
+         each candidate's k is config.pair_interval_discount under the
+         table of the Monday that priced it (its entry_on), at its listed
+         category (_observation_category, never
+         CalibrationObservation.category, a label guessed from the ticker)
+         and its mid spread. The table's forecast is summed one group per k
+         through _forecast_score_sums, and the single k's over the same set.
+
+    The four runs' points are kept on the result alone, and nothing else of
+    the sweep reads them: the families and checks that re-simulate a point
+    at its k (a CapSweep cell, the split-half and excluding-top-event
+    checks) would re-simulate one at the run's single k, which sized no pair
+    of these runs.
+
+    Logs one INFO line with the table, its counts, the cap, each run's
+    return and the scores; one INFO line instead when the option is not run
+    or no table is built; one WARNING when Kalshi's category listing could
+    not be read.
+
+    Args:
+        entries (list[dict]): The records found under per-category k's
+            rules, each carrying its quotes (_attach_leg_quotes).
+        start_date (date): The backtest's start date.
+        initial_balance (float): The balance each run starts from, in dollars.
+        end_date (date | None): The day every run's curve ends on (the run's
+            primary curve's last day); None reads today (UTC), as a
+            simulation does.
+        series_categories (Mapping | None): Kalshi's /series listing
+            (historical.load_series_categories' map); None or empty when it
+            could not be read.
+        live_cap (float | None): The saved live defaults' per-trade cap, as
+            a fraction; None when the run read no saved defaults.
+        run_cap (float): The run's own per-trade cap (its primary point's).
+        single_k (float): The run's own k (its primary point's resolved k),
+            in (0, 1]: stamped on each run's point and scored against the
+            table.
+
+    Returns:
+        CategoryKResults | None: The results; their runs and score sums are
+            None when the option was not run. None when no table could be
+            built: the listing could not be read, no candidate had a band and
+            a settlement day, or the all-time table was too large to keep.
+
+    Raises:
+        ValueError: From _simulate_at_discount for a bad cap or k, or from
+            _resolve_maturity_days for a bad REBALANCE_MATURITY_DAYS.
+    """
+    if not series_categories:
+        # A table filed by guesses would not match the category a live pair
+        # reads its k by, so none is built
+        logging.warning("Per-category k: no table was built because Kalshi's category listing "
+                        "could not be read; the option is not run")
+        return None
+    # Every candidate the option measures: the k-hat observations of its own
+    # entries (labelled with the tier floors off, the rule they were found under)
+    calibration = _interval_calibration(entries, tier_floors=False)
+    observations = () if calibration is None else calibration.observations
+    # The last day the runs cover; a simulation handed none reads today (UTC)
+    last_day = datetime.now(UTC).date() if end_date is None else end_date
+    fixed = CATEGORY_K_FIXED_TOGGLES
+    built_from = (f"backtest candidates from {start_date.isoformat()} to {last_day.isoformat()}, "
+                  f"tier floors off, spread band {_band_label(fixed['spread_band'])}, "
+                  "Skip if closing within off")
+    # The run's one set of tables: the all-time table now, each walk-forward
+    # table the first time a day asks for it
+    day_tables = _DayTables(observations, series_categories, built_from=built_from)
+    table = day_tables.all_time
+    if table is None:
+        if day_tables.candidate_count:
+            # _category_k_table's WARNING has named the table's size and the limit
+            logging.info("Per-category k: not run: the table built from %s is too large to keep",
+                         _counted(day_tables.candidate_count, "candidate", "candidates"))
+        elif observations:
+            logging.info("Per-category k: no table was built: none of the %s has a mid-spread "
+                         "band and a settlement day the backtest can read",
+                         _counted(len(observations), "candidate", "candidates"))
+        else:
+            logging.info("Per-category k: no table was built: its rules found no candidate "
+                         "whose outcome can be measured")
+        return None
+
+    # Of the candidates the tables count (the tables' own list, never a
+    # second count), those Kalshi's listing files under no category
+    no_category = sum(1 for o in day_tables.observations
+                      if _observation_category(o, series_categories) is None)
+    # The run's Monday checkpoints, as the simulation's walk lists them, and
+    # how many read the all-time table
+    mondays = _sale_checkpoints(start_date, last_day)
+    last_monday = mondays[-1] if mondays else None
+    first_walk_forward = day_tables.first_walk_forward_day
+    # Settled before the last Monday: the count a table that Monday would be built from
+    settled_before = 0 if last_monday is None else day_tables.known_before(last_monday)
+    category_cells = [cell for _name, row in table.cells for cell in row]
+    cap, cap_source = ((live_cap, _LIVE_RULE_LABEL) if live_cap is not None
+                       else (run_cap, "the run's own"))
+    results = CategoryKResults(
+        table=table, runs=None, first_walk_forward_day=first_walk_forward,
+        last_monday=last_monday,
+        all_time_mondays=sum(1 for day in mondays if not day_tables.walk_forward_on(day)),
+        candidates=len(observations), table_candidates=day_tables.candidate_count,
+        no_category=no_category,
+        settled_before_last_monday=settled_before,
+        # k is held to 0-1, so these are the two ends
+        cells_at_zero=sum(1 for cell in category_cells if cell.k <= 0.0),
+        cells_at_one=sum(1 for cell in category_cells if cell.k >= 1.0),
+        size_cap=cap, cap_source=cap_source, single_k=single_k)
+    if (first_walk_forward is None or last_monday is None
+            or first_walk_forward > last_monday):
+        # The walk-forward tables would never start: every figure would rest
+        # on outcomes that came later
+        logging.info("Per-category k: not run: %d candidate%s settled before the last Monday, "
+                     "and the walk-forward table needs %d; %s is kept, with no run and no score",
+                     settled_before, "" if settled_before == 1 else "s",
+                     CATEGORY_K_MIN_TABLE_CANDIDATES, _category_k_table_text(results))
+        return results
+
+    # The four runs: Rebalance no, then yes until maturity and until each
+    # other "Rebalance until" choice, keyed as the page keys them
+    choices = [("no", False, None), ("maturity", True, None),
+               *((str(days), True, days) for days in _resolve_maturity_days())]
+    runs: dict[str, SweepPoint] = {}
+    for key, rebalance, until in choices:
+        # Called directly, never through _sim_options' forwarding callers,
+        # so the tables, the listing and the fixed "Skip if closing within"
+        # reach the simulation; each pair is bought, added to and trimmed at
+        # its own k from the day's table
+        runs[key] = _simulate_at_discount(
+            entries, start_date, initial_balance, k=single_k,
+            spread_band=fixed["spread_band"], population="all",
+            tier_floors=fixed["tier_floors"], size_cap=cap, quiet=True, end_date=last_day,
+            add_to_held=rebalance, trim_to_kelly=rebalance,
+            rebalance_min_days_to_maturity=until, day_tables=day_tables,
+            series_categories=series_categories,
+            buy_min_days_to_close=fixed["buy_min_days_to_close"])
+    results.runs = runs
+
+    # The scored set: each candidate priced on a Monday that reads a
+    # walk-forward table, which gives it a k. Every other candidate is
+    # counted once, under the first reason that applies
+    base = LiveSettings(**fixed, interval_discount=single_k, size_cap=cap)
+    # One copy of the settings per table, by the table's id (the table is
+    # kept beside it, so no other object can take its id meanwhile)
+    settings_by_table: dict[int, tuple[KTable, LiveSettings]] = {}
+    groups: dict[float, list[CalibrationObservation]] = {}
+    scored: list[CalibrationObservation] = []
+    for o in observations:
+        if category_k_band(o.implied) is None:
+            results.left_no_band += 1
+            continue
+        if not day_tables.walk_forward_on(o.entry_on):
+            # The all-time table counts this candidate's own outcome
+            results.left_all_time += 1
+            continue
+        filed_under = _observation_category(o, series_categories)
+        if filed_under is None:
+            results.left_no_category += 1
+            continue
+        day_table = day_tables.table_on(o.entry_on)
+        if day_table is None:
+            results.left_no_table += 1
+            continue
+        known = settings_by_table.get(id(day_table))
+        if known is None:
+            # LiveSettings checks the table and the values per-category k holds fixed
+            known = settings_by_table[id(day_table)] = (day_table,
+                                                        replace(base, category_k=day_table))
+        # The one rule a pair's k is read by; with a band and a category, the
+        # table always gives one (KTable.lookup)
+        k = pair_interval_discount(known[1], filed_under, o.implied)
+        groups.setdefault(k, []).append(o)
+        scored.append(o)
+    results.scored = len(scored)
+    if scored:
+        # One forecast definition: each group's sums at its own k, added up
+        sums = [_forecast_score_sums(group, k) for k, group in groups.items()]
+        results.table_score_sums = (sum(s[0] for s in sums), sum(s[1] for s in sums))
+        results.single_k_score_sums = _forecast_score_sums(scored, single_k)
+
+    logging.info("Per-category k: %s", _category_k_line(results, initial_balance))
+    return results
+
+
+def _category_k_table_text(results: CategoryKResults) -> str:
+    """
+    Name per-category k's all-time table and the candidates it was built from, for the run's log.
+
+    Args:
+        results (CategoryKResults): The results.
+
+    Returns:
+        str: E.g. "table 0123456789abcdef from 4,812 candidates in 9
+            categories (61 with no listed category)".
+    """
+    rows = len(results.table.cells)
+    return (f"table {results.table.digest} from "
+            f"{_counted(results.table_candidates, 'candidate', 'candidates')} in "
+            f"{_counted(rows, 'category', 'categories')} ({results.no_category:,} with no "
+            "listed category)")
+
+
+def _counted(count: int, one: str, many: str) -> str:
+    """
+    Write a count with its noun, singular for 1 and plural otherwise, for a log line.
+
+    Args:
+        count (int): The count, 0 or more.
+        one (str): The noun for one, e.g. "candidate".
+        many (str): The noun for any other count, e.g. "candidates".
+
+    Returns:
+        str: E.g. "1 candidate" or "4,812 candidates".
+    """
+    return f"{count:,} {one if count == 1 else many}"
+
+
+def _category_k_line(results: CategoryKResults, initial_balance: float) -> str:
+    """
+    Word per-category k's results for the run's log, after "Per-category k: ".
+
+    Args:
+        results (CategoryKResults): Results whose four runs exist.
+        initial_balance (float): The balance each run started from, in
+            dollars, which each run's return is measured against.
+
+    Returns:
+        str: The table and its counts, the walk-forward start, the cap, each
+            run's total return and the two forecasts' scores, e.g. "table
+            0123456789abcdef from 4,812 candidates in 9 categories (61 with
+            no listed category); 23 of 45 cells use their own k; 3 cells at
+            k = 0 and 1 at k = 1; walk-forward tables from 2024-02-26, once
+            100 had settled (7 Mondays used the all-time table); size cap
+            10% (saved live defaults); Rebalance no +12.4%, Rebalance until
+            maturity +9.1%, until 1 day before maturity +9.0%, until 7 days
+            before maturity +8.7%; forecast over 3,980 candidates: Brier score
+            0.0912 and log loss 0.3101, against 0.0950 and 0.3222 at the
+            single k 0.8; left out: 700 priced by the all-time table, 61
+            with no listed category, 71 with no band, 0 with no table that
+            day".
+    """
+    table = results.table
+    cells = [cell for _name, row in table.cells for cell in row]
+    own = sum(1 for cell in cells if cell.source == "own")
+    returns = []
+    for key, point in (results.runs or {}).items():
+        # "Rebalance no", "Rebalance until maturity", then "until 1 day before maturity", ...
+        label = ("Rebalance no" if key == "no" else "Rebalance until maturity"
+                 if key == "maturity" else f"until {_rebalance_until_text(int(key))}")
+        returns.append(f"{label} {_total_return(point, initial_balance):+.1%}")
+    table_scores, single_scores = results.table_scores, results.single_k_scores
+    if table_scores is None or single_scores is None:
+        # Every candidate was left out, for one of the reasons counted after this
+        scores = ("no forecast is scored, since no candidate priced by a walk-forward table "
+                  "had a band, a listed category and a table that day")
+    else:
+        scores = (f"forecast over {_counted(results.scored, 'candidate', 'candidates')}: "
+                  f"Brier score {table_scores[0]:.4f} and log loss {table_scores[1]:.4f}, "
+                  f"against {single_scores[0]:.4f} and {single_scores[1]:.4f} at the single k "
+                  f"{_exact_number(results.single_k)}")
+    left = (f"left out: {results.left_all_time:,} priced by the all-time table, "
+            f"{results.left_no_category:,} with no listed category, {results.left_no_band:,} "
+            f"with no band, {results.left_no_table:,} with no table that day")
+    uses = "uses its own k" if own == 1 else "use their own k"
+    return (f"{_category_k_table_text(results)}; {own} of "
+            f"{_counted(len(cells), 'cell', 'cells')} {uses}; "
+            f"{_counted(results.cells_at_zero, 'cell', 'cells')} at k = 0 and "
+            f"{results.cells_at_one} at k = 1; walk-forward tables from "
+            f"{results.first_walk_forward_day.isoformat()}, once "
+            f"{CATEGORY_K_MIN_TABLE_CANDIDATES} had settled "
+            f"({_counted(results.all_time_mondays, 'Monday', 'Mondays')} used the all-time "
+            f"table); size cap {_cap_text(results.size_cap, 'no cap')} "
+            f"({results.cap_source}); {', '.join(returns)}; {scores}; {left}")
 
 
 def run_backtest(
@@ -16087,6 +16638,8 @@ def _sweep_from_candidates(
     move_sweep: bool = False,
     maturity_sweep: bool = False,
     close_sweep: bool = False,
+    category_k_sweep: bool = False,
+    series_categories: Mapping | None = None,
 ) -> BacktestSweep:
     """
     Run every entry pass and every simulation of one backtest over one fetch.
@@ -16242,6 +16795,22 @@ def _sweep_from_candidates(
     per choice and Tier floors setting (its entries over its bands), then
     one naming the family's grid once it is built.
 
+    With category_k_sweep, Phase 1 also takes the entries per-category k's
+    own rules find (config.CATEGORY_K_FIXED_TOGGLES: tier floors off,
+    spread band 0-1, "Skip if closing within" off) from the first source
+    that holds them: the close family's tier-off no-band entries at "off"
+    (a run whose own choice is on, with the close and tier-off families);
+    the tier-off family's no-band entries when the run's own choice is off;
+    otherwise one more full entry pass, whose records join the one
+    _attach_leg_quotes call (its report lines still count only the run's
+    own records' markets). Every one of those records carries its quotes.
+    After the families, Phase 2 hands them to _category_k_results, which
+    builds the tables, runs per-category k's four runs (at the saved live
+    defaults' per-trade cap when the run read them, else the primary's,
+    their curves ending where the primary's ends) and scores its forecast
+    against the primary's k: BacktestSweep.category_k. Those four runs are
+    kept there alone, never among the points, scenarios or any family.
+
     Args:
         candidates (_Candidates): _prepare_candidates() output. CONSUMED: its
             candles_by_ticker and all_pairs attributes are deleted after
@@ -16308,6 +16877,15 @@ def _sweep_from_candidates(
             BacktestSweep.close_sweep. False (default) finds none and returns
             None: the run's passes and log lines are exactly those of a run
             without it.
+        category_k_sweep (bool): Keyword-only. When True, per-category k's
+            entries are taken in Phase 1 and its results returned on
+            BacktestSweep.category_k, as described above. False (default)
+            takes none and returns None: the run is exactly a run without
+            it.
+        series_categories (Mapping | None): Keyword-only. Kalshi's /series
+            listing, which files each candidate for the per-category k
+            tables (_category_k_results); None (default) or an empty listing
+            builds no table. Read only with category_k_sweep.
 
     Returns:
         BacktestSweep: primary, points (the primary band's k sweep),
@@ -16321,7 +16899,8 @@ def _sweep_from_candidates(
             live_* fields, entry_checkpoint, sell_sweep, depth_model,
             rebalance_sweep, the run's settings (scheduled_close,
             stale_quote_max_age, max_volume_share, buy_min_days_to_close,
-            carried from candidates) and close_sweep — see BacktestSweep.
+            carried from candidates), close_sweep and category_k — see
+            BacktestSweep.
 
     Raises:
         ValueError: If tier_off_sweep is set without band_sweep (the tier-off
@@ -16532,20 +17111,46 @@ def _sweep_from_candidates(
                 candidates, close_days, tier_off_bands, tier_floors=False,
                 free_scan=(off_no_band_entries, off_rescan) if own_off else None)
 
+    # ── Per-category k (category_k_sweep): the entries its own rules find ──
+    # Tier floors off, spread band 0-1 and "Skip if closing within" off
+    # (config.CATEGORY_K_FIXED_TOGGLES), from the first source that already
+    # holds them, else one more full scan. Kept under this name, which the
+    # release step below leaves alone, for _category_k_results in Phase 2
+    category_k_entries: list[dict] = []
+    # Whether they come from a scan of their own, whose records no other
+    # list hands to the quotes step
+    category_k_scanned = False
+    if category_k_sweep:
+        if 0 in close_off_entries and no_band in close_off_entries[0]:
+            # The close family's tier-off no-band entries at "off": a run
+            # whose own choice is on, with the close and tier-off families
+            category_k_entries = close_off_entries[0][no_band]
+        elif own_off and no_band in tier_off_entries:
+            # The tier-off family's no-band entries, found under the run's
+            # own choice, which is off
+            category_k_entries = tier_off_entries[no_band]
+        else:
+            logging.info("Per-category k: scanning every time-series pair at %s with the tier "
+                         "floors off and \"Skip if closing within\" off", _band_label(no_band))
+            category_k_entries = _entries_for_band(candidates, no_band, tier_floors=False,
+                                                   _close_days=0)
+            category_k_scanned = True
+
     # The prices that value every entry's trades at market while open (every
-    # band's records, tier floors on and off, every closing choice's
-    # included), taken from the candles before they are released, with the
-    # depth model their synthetic books are built from. Each market's
-    # LegQuotes is shared by every record that holds it. The call's two
-    # report lines (markets with no readable volume, stale legs) count the
-    # run's own records' markets only, so they read as they would in a run
-    # without the other closing choices.
+    # band's records, tier floors on and off, every closing choice's and
+    # per-category k's included), taken from the candles before they are
+    # released, with the depth model their synthetic books are built from.
+    # Each market's LegQuotes is shared by every record that holds it. The
+    # call's two report lines (markets with no readable volume, stale legs)
+    # count the run's own records' markets only, so they read as they would
+    # in a run without the other closing choices or per-category k.
     own_records = [rec for entries in (*entries_by_band.values(), *tier_off_entries.values())
                    for rec in entries]
     choice_entries = [entries for by_band in (*close_entries.values(), *close_off_entries.values())
                       for entries in by_band.values()]
     _attach_leg_quotes(
-        [*own_records, *(rec for entries in choice_entries for rec in entries)],
+        [*own_records, *(rec for entries in choice_entries for rec in entries),
+         *(category_k_entries if category_k_scanned else ())],
         candidates.candles_by_ticker, candidates.start_date, depth_model,
         stale_max_age=candidates.stale_quote_max_age,
         volume_share=candidates.max_volume_share,
@@ -16560,8 +17165,9 @@ def _sweep_from_candidates(
     # label_coverage, start_date, same_event_ladders, corpus_provenance — are
     # read after this point. The pre-passes' rescan lists are lists of pair
     # tuples too, so they go with them (their entries already live on in
-    # entries_by_band and tier_off_entries, and the other closing choices'
-    # in close_entries and close_off_entries).
+    # entries_by_band and tier_off_entries, the other closing choices' in
+    # close_entries and close_off_entries, and per-category k's in
+    # category_k_entries).
     del candidates.candles_by_ticker, candidates.all_pairs
     del rescan, no_band_entries, off_rescan, off_no_band_entries
     del close_rescan, close_off_rescan, choice_entries, own_records
@@ -16862,6 +17468,19 @@ def _sweep_from_candidates(
                      ", ".join(_close_choice_label(days) for days in close_days) or "none",
                      len(close_caps), len(bands), len(tier_off_bands), len(grid))
 
+    category_k = None
+    if category_k_sweep:
+        # Per-category k's tables, four runs and scores, from its own
+        # entries: at the saved live defaults' per-trade cap when the run read
+        # them, else the primary's, every curve ending where the primary's
+        # ends, the forecast scored against the primary's k. Its runs stay on
+        # the result alone: no point, scenario or family above holds them
+        category_k = _category_k_results(
+            category_k_entries, start_date=start_date, initial_balance=initial_balance,
+            end_date=_curve_end_date(primary), series_categories=series_categories,
+            live_cap=live.size_cap if isinstance(live, LiveSettings) else None,
+            run_cap=primary.size_cap, single_k=effective_k)
+
     return BacktestSweep(
         primary=primary, points=points, calibration=calibration,
         label_coverage=candidates.label_coverage,
@@ -16901,6 +17520,8 @@ def _sweep_from_candidates(
         extra_data_report=candidates.extra_data_report,
         # The other "Skip if closing within" choices, lazy (None: not asked for)
         close_sweep=closed,
+        # Per-category k's results (None: not asked for, or no table built)
+        category_k=category_k,
     )
 
 
@@ -16930,6 +17551,8 @@ def run_backtest_sweep(
     max_volume_share: Any = None,
     buy_min_days_to_close: Any = None,
     close_sweep: bool = False,
+    category_k_sweep: bool = False,
+    series_categories: Mapping | None = None,
 ) -> BacktestSweep:
     """
     Replay the time-series pair strategy at one interval discount, or at a grid
@@ -16983,9 +17606,10 @@ def run_backtest_sweep(
     pattern); backtest.py turns it on together with the band sweep.
 
     This function never writes config.py or the saved live defaults. The
-    calibration it reports is a recommendation for a human to act on: live
-    sizing keeps reading the saved live defaults' k (or main.py's
-    --interval-discount) whatever is passed here; no band or tier setting
+    calibration it reports, and the per-category k table it builds, are for
+    a human to act on: live sizing keeps reading the saved live defaults' k
+    or per-category k table (or main.py's --interval-discount or
+    --category-k) whatever is passed here; no band, tier setting or table
     here reaches live.
 
     It reports the saved live defaults' time-series rule, category/tag
@@ -17023,6 +17647,18 @@ def run_backtest_sweep(
     results over the same grid, tier floors on and off, simulated only when
     a report reads them, with no adding to held pairs, no trimming and no
     selling. _sweep_from_candidates logs what it found and one summary line.
+
+    With category_k_sweep, the result also carries per-category k's results
+    (BacktestSweep.category_k, _category_k_results): the table built from
+    the run's own candidates, filed by Kalshi's /series listing
+    (series_categories), its four runs (Rebalance no, and yes until
+    maturity, 1 day and 7 days before maturity) and the forecast scores,
+    logged in one line. They are None when the listing could not be read
+    (one WARNING says so), no candidate could build a table, or the all-time
+    table was too large to keep (config.K_TABLE_MAX_BYTES), and the runs
+    and scores are left out when fewer than
+    config.CATEGORY_K_MIN_TABLE_CANDIDATES candidates settled before the
+    run's last Monday (one line says so).
 
     Args:
         hist_client (Any): Signed client for the historical archive/live endpoints.
@@ -17159,6 +17795,19 @@ def run_backtest_sweep(
             passes to the run and no simulation. False (default) returns
             None, as does the infeasible window. Backtest-only: a live run
             applies its own saved choice.
+        category_k_sweep (bool): Keyword-only. When True, also return
+            BacktestSweep.category_k, per-category k's results, built after
+            the run's primary point from the entries per-category k's own
+            rules find (tier floors off, spread band 0-1, "Skip if closing
+            within" off): taken from the close family or the tier-off family
+            when either already holds them, else found by one more entry
+            pass. False (default) returns None, as does the infeasible
+            window, and the run is exactly a run without it.
+        series_categories (Mapping | None): Keyword-only. Kalshi's /series
+            listing (historical.load_series_categories' map), which files
+            each candidate by the category live runs file a pair by. Read
+            only with category_k_sweep; None (default) or an empty listing
+            builds no table.
 
     Returns:
         BacktestSweep: primary (the effective-discount, primary-band result),
@@ -17175,8 +17824,8 @@ def run_backtest_sweep(
             the live_* fields, entry_checkpoint, the
             lazy sell_sweep, depth_model, the lazy rebalance_sweep, the
             run's settings (scheduled_close, stale_quote_max_age,
-            max_volume_share, buy_min_days_to_close) and the lazy
-            close_sweep — see BacktestSweep.
+            max_volume_share, buy_min_days_to_close), the lazy close_sweep
+            and category_k — see BacktestSweep.
 
     Raises:
         ValueError: Before any fetch or log line, if tier_off_sweep is set
@@ -17505,6 +18154,8 @@ def run_backtest_sweep(
                                                       else buy_min_days),
                                # No entries were found, so no other choice either
                                close_sweep=None,
+                               # ... and no candidate to build a per-category k table from
+                               category_k=None,
                                **_live_rule_fields(live))
     else:
         # Every entry pass and simulation. It deletes the candles and pair list
@@ -17517,7 +18168,10 @@ def run_backtest_sweep(
             sell_sweep=sell_sweep, live=live,
             depth_model=depth_model, rebalance_sweep=rebalance_sweep,
             move_sweep=move_sweep, maturity_sweep=maturity_sweep,
-            close_sweep=close_sweep,
+            close_sweep=close_sweep, category_k_sweep=category_k_sweep,
+            # Kalshi's category listing, which files each candidate for the
+            # per-category k tables as live runs file a pair
+            series_categories=series_categories,
         )
     # On every path, "none recorded" included, so the report never omits it
     logging.info("%s", _live_rule_line(result))

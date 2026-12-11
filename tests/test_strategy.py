@@ -6500,14 +6500,16 @@ class TestTimeSeriesKellyParity:
         assert users("_buy_rule_close") == {"_find_entry"}
         assert users("_wording_close") == {"_buy_rule_close"}
 
-    def test_ast_only_the_other_choices_passes_name_a_close_choice(self):
+    def test_ast_only_the_other_choices_and_per_category_k_name_a_close_choice(self):
         # _entries_for_band's private _close_days makes one pass apply a
         # "Skip if closing within" choice other than the run's own. Only the
         # code that finds the other choices' entries names it:
         # _close_choice_entries (a band sweep's, once per Tier floors
         # setting) and _sweep_from_candidates' branch for a run without a
-        # band sweep. Every other pass, the run's own included, leaves it
-        # out and applies the run's minimum
+        # band sweep, and per-category k's own scan in _sweep_from_candidates
+        # (its fixed rules: "off", the tier floors off, band 0-1), when no
+        # family already holds its entries. Every other pass, the run's own
+        # included, leaves it out and applies the run's minimum
         functions = {node.name: node for node in ast.walk(ast.parse(inspect.getsource(backtester)))
                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
         naming: dict[str, list] = {}
@@ -6534,9 +6536,17 @@ class TestTimeSeriesKellyParity:
                     and ast.unparse(n.test) == "close_days and (not band_sweep)"]
         [loop] = [n for n in branch.body if isinstance(n, ast.For)]
         assert (ast.unparse(loop.target), ast.unparse(loop.iter)) == ("days", "close_days")
-        [call] = naming["_sweep_from_candidates"]
+        call, own_scan = naming["_sweep_from_candidates"]
         assert call in [c for stmt in loop.body for c in _calls_to(stmt, "_entries_for_band")]
         assert chosen(call) == "days"
+        # ... and per-category k's one scan of its own, inside the branch
+        # its switch opens, at "off" with the tier floors off at band 0-1
+        [category_k] = [n for n in sweep.body if isinstance(n, ast.If)
+                        and ast.unparse(n.test) == "category_k_sweep"
+                        and _calls_to(n, "_entries_for_band")]
+        assert _calls_to(category_k, "_entries_for_band") == [own_scan]
+        assert ast.unparse(own_scan) == ("_entries_for_band(candidates, no_band, "
+                                         "tier_floors=False, _close_days=0)")
         # ... and the choices it loops over are the resolver's, with the
         # family on only
         [assigned] = [n for n in ast.walk(sweep) if isinstance(n, ast.Assign)
