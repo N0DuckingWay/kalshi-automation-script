@@ -14,6 +14,7 @@ import json
 import logging
 import random
 import re
+import sys
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1427,9 +1428,19 @@ class TestComputeTradeQuiet:
         assert source.count(trade_line) == 1
         info = "info = logging.DEBUG if quiet else logging.INFO"
         assert source.count(info) == 1
+        no_size_call = ("    if min_payoff <= 0:\n"
+                        "        _log_no_size(pair, settings, level=info)\n")
+        assert source.count(no_size_call) == 1
+        no_size_line = ('        logging.log(level, "No size fits \'%s\' this run at %s", '
+                        "pair.canonical_title, text)\n")
+        assert source.count(no_size_line) == 1
         mutants = {
             "a refusal line at INFO": source.replace(
                 not_tradeable, not_tradeable.replace(", level=info", "")),
+            "a no-size line at a fixed level": source.replace(
+                no_size_call, no_size_call.replace("level=info", "level=logging.INFO")),
+            "the no-size line at INFO whatever it is handed": source.replace(
+                no_size_line, no_size_line.replace("logging.log(level, ", "logging.info(")),
             "the trade line at INFO": source.replace(
                 trade_line, "    logging.info(\n        \"Trade computed:"),
             "the trade line at a fixed level": source.replace(
@@ -1865,7 +1876,12 @@ def _refusal_line_problems(source: str) -> list[str]:
     _log_no_add_on call in the same block, and there must be as many such
     calls as those returns, so an add-on refused on any other path says why
     in exactly one line. The calls that ask _holds_kelly_share hand it the
-    cash compute_trade got.
+    cash compute_trade got. Every `return None` after the pair's k is read
+    and checked (`if k is None:`), each a size the sizer turns down, must
+    also have a _log_no_size call, handed the pair and the run's settings,
+    right before that add-on line, as many as those returns and none before
+    the k is checked, so with per-category k on a new pair no size fits is
+    named with its k on every such path.
 
     Args:
         source (str): Source text holding def compute_trade (strategy.py's own,
@@ -1897,6 +1913,39 @@ def _refusal_line_problems(source: str) -> list[str]:
     lines = len(_calls_to(func, "_log_no_add_on"))
     if returns == 0 or returns != lines:
         problems.append(f"{returns} returns of None but {lines} refusal lines")
+    # The sizes turned down once the pair's k is read and checked: each names
+    # the k (a new pair's line with per-category k on) before the add-on line
+    k_checks = [n for n in ast.walk(func) if isinstance(n, ast.If)
+                and ast.unparse(n.test) == "k is None"]
+    if len(k_checks) != 1:
+        problems.append("compute_trade does not check its k exactly once")
+    else:
+        checked = k_checks[0].end_lineno
+        sized = 0
+        for node in ast.walk(func):
+            for field in ("body", "orelse", "finalbody"):
+                block = getattr(node, field, None)
+                if not isinstance(block, list):
+                    continue
+                for i, stmt in enumerate(block):
+                    if not _returns_none(stmt) or stmt.lineno <= checked:
+                        continue
+                    sized += 1
+                    named = block[i - 2] if i >= 2 else None
+                    if not (isinstance(named, ast.Expr) and isinstance(named.value, ast.Call)
+                            and getattr(named.value.func, "id", None) == "_log_no_size"):
+                        problems.append(f"the size turned down at line {stmt.lineno} names "
+                                        "no k")
+        no_size = _calls_to(func, "_log_no_size")
+        if sized == 0 or len(no_size) != sized:
+            problems.append(f"{sized} sizes turned down but {len(no_size)} no-size lines")
+        for call in no_size:
+            if call.lineno <= checked:
+                problems.append(f"the no-size line at line {call.lineno} comes before the k "
+                                "is checked")
+            if [ast.unparse(a) for a in call.args] != ["pair", "settings"]:
+                problems.append(f"the no-size line at line {call.lineno} is not handed the "
+                                "pair and the run's settings")
     for call in _calls_to(func, "_holds_kelly_share"):
         if [ast.unparse(k.value) for k in call.keywords if k.arg == "cash_cents"] != [
                 "cash_cents"]:
@@ -1909,8 +1958,10 @@ def _quiet_level_problems(source: str) -> list[str]:
     Check that compute_trade's quiet setting reaches every line it covers.
 
     compute_trade sets `info` once, to DEBUG when quiet and INFO otherwise;
-    every refusal line (_log_no_add_on) and the "Trade computed" line must be
-    logged at that level, so a quiet caller gets no INFO line from any path.
+    every refusal line (_log_no_add_on), every no-size line (_log_no_size)
+    and the "Trade computed" line must be logged at that level, and
+    _log_no_size must log only at the level it is handed, so a quiet caller
+    gets no INFO line from any path.
 
     Args:
         source (str): Source text holding def compute_trade (strategy.py's own,
@@ -1931,6 +1982,17 @@ def _quiet_level_problems(source: str) -> list[str]:
     for call in refusals:
         if [ast.unparse(k.value) for k in call.keywords if k.arg == "level"] != ["info"]:
             problems.append(f"the refusal line at line {call.lineno} is not logged at info")
+    for call in _calls_to(func, "_log_no_size"):
+        if [ast.unparse(k.value) for k in call.keywords if k.arg == "level"] != ["info"]:
+            problems.append(f"the no-size line at line {call.lineno} is not logged at info")
+    # The no-size line's own logging reads the level it is handed, and nothing else
+    no_size = _def_named(source, "_log_no_size")
+    for call in [n for n in ast.walk(no_size) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute)
+                 and isinstance(n.func.value, ast.Name) and n.func.value.id == "logging"]:
+        if call.func.attr != "log" or not call.args or ast.unparse(call.args[0]) != "level":
+            problems.append(f"_log_no_size's line at line {call.lineno} is not logged at the "
+                            "level it is handed")
     for call in [n for n in ast.walk(func) if isinstance(n, ast.Call)
                  and isinstance(n.func, ast.Attribute)
                  and isinstance(n.func.value, ast.Name) and n.func.value.id == "logging"]:
@@ -2782,6 +2844,11 @@ class TestTimeSeriesKellyParity:
             # it in the band of their mid spread)
             ("config", "held_pair_kelly_prob"): [["yes_ask_a", "no_ask_a", "yes_ask_b",
                                                    "no_ask_b"]],
+            # A live Kelly trim's line names the k it read, in the band of the
+            # mid spread of the four asks it hands held_pair_kelly_prob (each
+            # 1 minus the other side's best bid), in the same order
+            ("seller", "_trim_one"): [["1.0 - no_bid_a", "1.0 - yes_bid_a", "1.0 - no_bid_b",
+                                       "1.0 - yes_bid_b"]],
             ("backtester", "_simulate_at_discount"): [["pA", "nA", "pB", "nB"]],
             ("backtester", "_interval_calibration"): [["entry['pA']", "entry['nA']",
                                                         "entry['pB']", "entry['nB']"]],
@@ -3117,12 +3184,32 @@ class TestTimeSeriesKellyParity:
             [category_filter] = _calls_to(func, "_filter_by_category")
             assert [ast.unparse(k.value) for k in category_filter.keywords
                     if k.arg == "series_categories"] == ["series_categories"], mode
+            # ... and so is the step that files each pair under its category
+            # for per-category k: once, on the pairs the filter kept and the
+            # run's own settings, before enrichment prices them (each priced
+            # copy keeps the category its k is read by)
+            [filed] = _calls_to(func, "_with_categories")
+            assert [ast.unparse(arg) for arg in filed.args] == [
+                "candidate_pairs", "settings", "series_categories"], mode
+            assert not filed.keywords, mode
+            [enriched] = _calls_to(func, "enrich_with_orderbook_prices")
+            assert category_filter.lineno < filed.lineno < enriched.lineno, mode
+            for step in (category_filter, filed):
+                [assigned] = [n for n in ast.walk(func) if isinstance(n, ast.Assign)
+                              and n.value is step]
+                assert [ast.unparse(t) for t in assigned.targets] == ["candidate_pairs"], mode
+            assert ast.unparse(enriched.args[1]) == "candidate_pairs", mode
         # Dev reads the cached copy only: the sandbox key never signs a
         # production request
         dev = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                    and node.name == "_run_dev")
         [dev_read] = _calls_to(dev, "load_series_categories")
         assert ast.unparse(dev_read) == "load_series_categories(None)"
+        # The filing rule is historical.listed_category, the one rule a Kelly
+        # trim files a held pair by too
+        assert main.listed_category is historical.listed_category
+        assert _function_calls(main, "_with_categories", "listed_category")
+        assert _function_calls(seller, "_trim_one", "listed_category")
 
     def test_ast_the_scheduled_close_has_one_reader_and_its_readers_are_listed(self):
         # C5: the close a live run would have read is read only through
@@ -4481,10 +4568,16 @@ class TestTimeSeriesKellyParity:
                   "kelly_fraction_capped, cash)")
         assert source.count(budget) == 1
         refusal = ("    if min_payoff <= 0:\n"
+                   "        _log_no_size(pair, settings, level=info)\n"
                    "        _log_no_add_on(pair, holds_kelly_share=False,\n"
                    "                       portfolio_value_cents=portfolio_value_cents, "
                    "level=info)\n")
         assert source.count(refusal) == 1
+        unnamed = "        _log_no_size(pair, settings, level=info)\n"
+        assert source.count(unnamed) == 5
+        no_k = ("            logging.log(info, \"No k for '%s' (%s): not sized\", "
+                "pair.canonical_title,\n")
+        assert source.count(no_k) == 1
         cash = "settings, k=k, cash_cents=cash_cents),"
         assert source.count(cash) == 2
         type_refusal = (
@@ -4520,6 +4613,17 @@ class TestTimeSeriesKellyParity:
             assert _add_on_sizing_problems(mutant), name
         refusals = {
             "a silent refusal": source.replace(refusal, "    if min_payoff <= 0:\n"),
+            # With per-category k on, a new pair no size fits there would
+            # then be turned down with no line
+            "a size turned down naming no k": source.replace(
+                refusal, refusal.replace(unnamed, "")),
+            "the no-size line after the add-on line": source.replace(
+                refusal, "    if min_payoff <= 0:\n" + refusal.split(unnamed)[1] + unnamed),
+            "the no-size line before the k is checked": source.replace(
+                no_k, unnamed.replace("        ", "            ") + no_k),
+            "the no-size line handed no settings": source.replace(
+                refusal, refusal.replace("_log_no_size(pair, settings, ",
+                                         "_log_no_size(pair, None, ")),
             "the cash not handed on": source.replace(cash, "settings, k=k),", 1),
             # An add-on of another type would then get an add-on line, or be
             # sized, before it is refused
@@ -5714,6 +5818,11 @@ class TestTimeSeriesKellyParity:
         assert trim_keywords["cash_cents"] == "cash_cents"
         assert trim_keywords["positions_value_cents"] == "checked_value_cents"
         assert trim_keywords["skip"] == "_plan_tickers(plans)"
+        # ... and on the run's one read of Kalshi's /series listing, which
+        # files each held pair under the category per-category k trims it at
+        assert trim_keywords["series_categories"] == "series_categories"
+        [listing] = _call_nodes(main, "_run_prod", "load_series_categories")
+        assert listing.lineno < trims.lineno
         assert _function_calls(main, "_run_prod", "_emptied_tickers")
         later = (_call_nodes(main, "_run_prod", "find_time_series_pairs")
                  + _call_nodes(main, "_run_prod", "held_pairs")
@@ -8276,3 +8385,359 @@ class TestNoPairIsSizedPastItsOwnK:
         assert got == want
         bound, _alone_x, _deep, table_x = want
         assert table_x <= bound
+
+
+# The plan's example of a pair its own k cannot afford: YES on market A at
+# 0.30 and NO on market B at 0.40, 100 contracts at each best ask, on books
+# one cent wide (a mid spread of 0.31, in the band of 0.2 to 0.4), sized on
+# $10 of portfolio value, all of it cash, under a 20% size cap
+_NO_SIZE_BOOKS = ({"no": [["0.70", "100"]], "yes": [["0.29", "100"]]},
+                  {"yes": [["0.60", "100"]], "no": [["0.39", "100"]]})
+_NO_SIZE_CENTS = 1_000
+# Where the k of a Politics pair in that band comes from, as the line names it
+_NO_SIZE_K_TEXT = "k 0.95 ('Politics' in band 0.2-0.4: the cell's own k)"
+
+
+def _no_size_settings(on: bool) -> LiveSettings:
+    """
+    The example's settings, which size a Politics pair at k 0.95 with per-category k on or off.
+
+    On, the table gives Politics k 0.95 in every band and Crypto k 0
+    (_two_row_table), so enrichment reads every book as deep as a k of 0
+    could buy, and the run's own k beside the table is 0.3, at which the
+    example pair would size: a sizer that read the run's k would show. Off,
+    the run's one k is 0.95.
+
+    Args:
+        on (bool): Whether per-category k is on.
+
+    Returns:
+        LiveSettings: The settings, with a 20% size cap.
+    """
+    if on:
+        return _k_table_on(_two_row_table(0.95, 0.0), 0.20, run_k=0.3)
+    return _one_k(0.95, 0.20)
+
+
+def _no_size_pair(held: HeldPair | None = None) -> CandidatePair:
+    """
+    The example pair, in Politics, as enrichment prices it with per-category k on.
+
+    Enrichment bounds its read of the books at the table's smallest k
+    (Crypto's 0): a 20% share of $10, which buys 2 contract pairs, though
+    Politics' own k 0.95 affords none.
+
+    Args:
+        held (HeldPair | None): The held pair it adds to; None for a new pair.
+
+    Returns:
+        CandidatePair: The priced pair.
+    """
+    early = datetime.now(UTC) + timedelta(days=20)
+    pair = CandidatePair(
+        market_a=SimpleNamespace(ticker="NS-A", title="A", exchange_index=0, close_time=early),
+        market_b=SimpleNamespace(ticker="NS-B", title="B", exchange_index=0,
+                                 close_time=early + timedelta(days=10)),
+        pA=0.5, pB=0.5, nA=0.5, nB=0.5, tradeable=True, canonical_title="no-size pair",
+        pair_type="time_series", category="Politics")
+    priced, refused = scanner._enrich_pair(pair, *_NO_SIZE_BOOKS, _NO_SIZE_CENTS,
+                                           settings=_no_size_settings(True),
+                                           cash_cents=_NO_SIZE_CENTS, log=_silent)
+    assert refused is None
+    return dataclasses.replace(priced, held=held)
+
+
+def _in_politics(pair: CandidatePair, held: HeldPair | None) -> CandidatePair:
+    """
+    A copy of a test pair filed in Politics, adding to `held` (None: a new pair).
+
+    Args:
+        pair (CandidatePair): The pair.
+        held (HeldPair | None): The held pair it adds to.
+
+    Returns:
+        CandidatePair: The copy.
+    """
+    return dataclasses.replace(pair, category="Politics", held=held)
+
+
+# compute_trade's five returns that size a pair to nothing once its k is read:
+# case -> (the pair, adding to a held pair or not; the sizing step a test
+# makes return a fixed result, or None to size as it is; that result's
+# fields). The first two refuse on their own at k 0.95; the other three are
+# reached only past a sizing step, so the step is made to return what leads
+# there: a count whose fees overrun its budget, prices the book cannot fill
+# at a count it cannot reach, and two legs whose fees eat the cent they win
+_NO_SIZE_CASES = {
+    "no count Kelly allows, on a book": (_no_size_pair, None, None),
+    "no count Kelly allows, with no book": (
+        lambda held: _in_politics(_bookless_pair(0.30, 0.40), held), None, None),
+    "fees that eat the budget": (
+        lambda held: _in_politics(_bookless_pair(0.30, 0.40), held), "_evaluate_size",
+        {"n": 0, "target": 1, "price_a": 0.30, "price_b": 0.40, "budget_dollars": 0.70}),
+    "nothing the book can reach": (
+        lambda held: _in_politics(make_booked_pair([(0.30, 0.40, 10.0)]), held),
+        "_solve_marginal_size",
+        {"n": 50, "target": 50, "price_a": 0.20, "price_b": 0.20, "budget_dollars": 19.0}),
+    "no profit after the exact fees": (
+        lambda held: _in_politics(_bookless_pair(0.30, 0.40), held), "_evaluate_size",
+        {"n": 0, "target": 1, "price_a": 0.50, "price_b": 0.49, "budget_dollars": 10.0}),
+}
+
+
+class _Lines(logging.Handler):
+    """
+    Collect (level, message) of every record logged while it is entered, DEBUG and up.
+
+    Attributes:
+        lines (list): The records' (level number, message), in order.
+    """
+
+    def __init__(self) -> None:
+        """Start with no lines, taking every level."""
+        super().__init__(logging.DEBUG)
+        self.lines: list = []
+        self._root_level = logging.NOTSET
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Keep one record's level and message."""
+        self.lines.append((record.levelno, record.getMessage()))
+
+    def __enter__(self) -> "_Lines":
+        """Listen on the root logger, at DEBUG."""
+        root = logging.getLogger()
+        self._root_level = root.level
+        root.setLevel(logging.DEBUG)
+        root.addHandler(self)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        """Stop listening and put the root logger's level back."""
+        root = logging.getLogger()
+        root.removeHandler(self)
+        root.setLevel(self._root_level)
+
+
+def _sized_at_none(pair: CandidatePair, step: str | None, fields: dict | None,
+                   settings: LiveSettings, quiet: bool) -> tuple:
+    """
+    Run compute_trade on one refusal case, with its sizing step made to return its result.
+
+    Args:
+        pair (CandidatePair): The case's pair.
+        step (str | None): The strategy function made to return a fixed
+            sizing; None to size as it is.
+        fields (dict | None): That sizing's fields (the rest are fixed:
+            p at k 0.95, a 5% profit ratio and a 20% Kelly fraction).
+        settings (LiveSettings): The run's toggles.
+        quiet (bool): compute_trade's quiet flag.
+
+    Returns:
+        tuple: (the spec or None, the (level, message) of every line logged).
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        if step is not None:
+            forced = strategy._Sizing(**{"p": strategy._kelly_p_at(pair, 0.95),
+                                         "profit_ratio": 0.05, "kelly_fraction": 0.20,
+                                         **fields})
+            patch.setattr(strategy, step, lambda *args, **kwargs: forced)
+        with _Lines() as got:
+            spec = compute_trade(pair, _NO_SIZE_CENTS, settings=settings,
+                                 cash_cents=_NO_SIZE_CENTS, quiet=quiet)
+    return spec, got.lines
+
+
+def _no_size_problems() -> list[str]:
+    """
+    Check the no-size line at each of compute_trade's five refusals, and say what is wrong.
+
+    For each case, new and adding to a held pair, with per-category k on and
+    off, loud and quiet: nothing may be sized; a new pair with the mode on
+    gets exactly one line, "No size fits '<title>' this run at <its k and
+    its source>", at INFO or DEBUG when quiet, in the words
+    config.pair_k_text gives its category and mid spread; a new pair with
+    the mode off gets no line at all; an add-on gets its own "Not adding to
+    held pair" line alone, the same in both modes (both size it at k 0.95).
+
+    Returns:
+        list[str]: One entry per problem; empty when every case is right.
+    """
+    problems = []
+    on, off = _no_size_settings(True), _no_size_settings(False)
+    for name, (build, step, fields) in _NO_SIZE_CASES.items():
+        for kind in ("new", "add-on"):
+            pair = build(None if kind == "new" else _held_pair(value=1.0, count=1.0, fees=0.02))
+            for quiet in (False, True):
+                level = logging.DEBUG if quiet else logging.INFO
+                by_mode = {}
+                for mode, settings in (("on", on), ("off", off)):
+                    where = f"{name}, {kind}, per-category k {mode}, quiet {quiet}"
+                    spec, lines = _sized_at_none(pair, step, fields, settings, quiet)
+                    by_mode[mode] = lines
+                    if spec is not None:
+                        problems.append(f"{where}: sized {spec.x}")
+                    if kind == "new" and mode == "on":
+                        text = config.pair_k_text(on, pair.category, pair.mid_spread)
+                        want = [(level, f"No size fits '{pair.canonical_title}' this run at "
+                                        f"{text}")]
+                        if text != _NO_SIZE_K_TEXT:
+                            problems.append(f"{where}: the pair's k reads {text!r}")
+                    elif kind == "new":
+                        want = []
+                    else:
+                        want = [line for line in lines
+                                if line[1].startswith(f"Not adding to held pair "
+                                                      f"'{pair.canonical_title}': ")]
+                        if [line[0] for line in want] != [level]:
+                            problems.append(f"{where}: add-on lines {want}")
+                    if lines != want:
+                        problems.append(f"{where}: logged {lines}, want {want}")
+                if kind == "add-on" and by_mode["on"] != by_mode["off"]:
+                    problems.append(f"{name}, add-on, quiet {quiet}: the modes differ "
+                                    f"({by_mode['on']} / {by_mode['off']})")
+    return problems
+
+
+class TestNoSizeLine:
+    """With per-category k on, enrichment reads every book as deep as the
+    table's smallest k could buy (config.max_kelly_fraction), so a new pair
+    whose own k affords nothing passes enrichment and is turned away by the
+    sizer. compute_trade then logs one line naming the k and where it came
+    from (strategy._log_no_size, in config.pair_k_text's words, the words a
+    live Kelly trim's check line uses), at INFO or DEBUG when quiet, at each
+    of its five returns that size a pair to nothing; an add-on keeps its own
+    line alone, and with the mode off a new pair Kelly turns away logs
+    nothing. The plan's example: $10 of portfolio value
+    and cash, Politics at k 0.95 and Crypto at k 0, a 20% size cap."""
+
+    def test_the_plans_example_is_turned_away_with_one_line(self, caplog):
+        on = _no_size_settings(True)
+        # Enrichment's bound is the cap, as Crypto's k 0 caps nothing, and it
+        # reads 2 contract pairs of the book
+        assert config.max_kelly_fraction("time_series", on) == 0.20
+        pair = _no_size_pair()
+        assert (pair.max_contracts, pair.depth_levels) == (2, ((pytest.approx(0.30), 0.40,
+                                                                100.0),))
+        assert pair.mid_spread == pytest.approx(0.31)
+        for quiet, level in ((False, logging.INFO), (True, logging.DEBUG)):
+            caplog.clear()
+            with caplog.at_level(logging.DEBUG):
+                assert compute_trade(pair, _NO_SIZE_CENTS, settings=on,
+                                     cash_cents=_NO_SIZE_CENTS, quiet=quiet) is None
+            assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+                (level, f"No size fits 'no-size pair' this run at {_NO_SIZE_K_TEXT}")]
+        # A category the table has no row for is named with its own source
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert compute_trade(dataclasses.replace(pair, category="Sports"), _NO_SIZE_CENTS,
+                                 settings=on, cash_cents=_NO_SIZE_CENTS) is None
+        assert [r.getMessage() for r in caplog.records] == [
+            "No size fits 'no-size pair' this run at k 0.95 ('Sports' in band 0.2-0.4: the "
+            "band's k, as the table has no row for this category)"]
+        # Controls: the same pair sizes at Crypto's k 0, and at the run's k 0.3,
+        # so the line is about the pair's own k
+        crypto = compute_trade(dataclasses.replace(pair, category="Crypto"), _NO_SIZE_CENTS,
+                               settings=on, cash_cents=_NO_SIZE_CENTS, quiet=True)
+        assert crypto is not None and (crypto.x, crypto.interval_discount) == (2, 0.0)
+        at_run_k = compute_trade(pair, _NO_SIZE_CENTS, settings=_one_k(0.3, 0.20),
+                                 cash_cents=_NO_SIZE_CENTS, quiet=True)
+        assert at_run_k is not None and at_run_k.x == 2
+
+    def test_with_the_mode_off_kelly_turns_the_pair_away_silently(self, caplog):
+        off = _no_size_settings(False)
+        # A run at the one k 0.95 never reaches the sizer with it: enrichment
+        # reads the books only as deep as 1 - 0.95 of $10 buys, none
+        assert config.max_kelly_fraction("time_series", off) == pytest.approx(0.05)
+        unpriced = dataclasses.replace(_no_size_pair(), pA=0.5, pB=0.5, nA=0.5, nB=0.5,
+                                       max_contracts=0, depth_levels=(), mid_spread=None)
+        _priced, refused = scanner._enrich_pair(unpriced, *_NO_SIZE_BOOKS, _NO_SIZE_CENTS,
+                                                settings=off, cash_cents=_NO_SIZE_CENTS,
+                                                log=_silent)
+        assert refused == "unaffordable"
+        # Handed the priced pair all the same, the sizer turns it away and
+        # logs nothing, as a run with one k does
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG):
+            assert compute_trade(_no_size_pair(), _NO_SIZE_CENTS, settings=off,
+                                 cash_cents=_NO_SIZE_CENTS) is None
+        assert caplog.records == []
+
+    def test_each_refusal_logs_the_line_for_a_new_pair_alone(self):
+        assert _no_size_problems() == []
+
+    def test_each_of_the_five_returns_is_reached(self, monkeypatch):
+        # The cases reach compute_trade's five calls of _log_no_size, one each
+        source = inspect.getsource(strategy)
+        sites = {call.lineno for call in _calls_to(_def_named(source, "compute_trade"),
+                                                   "_log_no_size")}
+        assert len(sites) == 5
+        reached: dict = {}
+        running: list = []
+        real = strategy._log_no_size
+
+        def spy(pair, settings, *, level):
+            """Note the line of compute_trade that called, under the case being run."""
+            reached.setdefault(running[-1], set()).add(sys._getframe(1).f_lineno)
+            real(pair, settings, level=level)
+
+        monkeypatch.setattr(strategy, "_log_no_size", spy)
+        on = _no_size_settings(True)
+        for name, (build, step, fields) in _NO_SIZE_CASES.items():
+            running.append(name)
+            _sized_at_none(build(None), step, fields, on, False)
+        assert all(len(lines) == 1 for lines in reached.values()), reached
+        assert {line for lines in reached.values() for line in lines} == sites
+        assert len(reached) == 5
+
+    def test_the_check_catches_its_deliberate_mistakes(self, monkeypatch):
+        real = strategy._log_no_size
+
+        def fires_with_the_mode_off(pair, settings, *, level):
+            """The line with the mode off too, naming the run's k."""
+            if strategy.pair_held(pair) is not None:
+                return
+            text = config.pair_k_text(settings, pair.category, strategy.pair_mid_spread(pair))
+            logging.log(level, "No size fits '%s' this run at %s", pair.canonical_title,
+                        text or f"k {strategy.pair_k(pair, settings):.2f}")
+
+        def for_an_add_on_too(pair, settings, *, level):
+            """The line for an add-on as well as its own line."""
+            text = config.pair_k_text(settings, pair.category, strategy.pair_mid_spread(pair))
+            if text is not None:
+                logging.log(level, "No size fits '%s' this run at %s", pair.canonical_title,
+                            text)
+
+        def always_at_info(pair, settings, *, level):
+            """The line at INFO, whatever quiet says."""
+            real(pair, settings, level=logging.INFO)
+
+        mistakes = {
+            # The sizer reads the run's k (0.3), so the pair sizes and the line is gone
+            "the sizer reads the run's k": (
+                "pair_k", lambda pair, settings: settings.interval_discount),
+            "the line fires with the mode off": ("_log_no_size", fires_with_the_mode_off),
+            "the line names the run's k": (
+                "pair_k_text", lambda settings, category, mid_spread: (
+                    None if settings.category_k is None
+                    else f"k {settings.interval_discount:.2f} ({category!r})")),
+            "an add-on gets the line too": ("_log_no_size", for_an_add_on_too),
+            "the line ignores quiet": ("_log_no_size", always_at_info),
+            "no line at all": ("_log_no_size", lambda pair, settings, *, level: None),
+        }
+        for name, (target, mistake) in mistakes.items():
+            with monkeypatch.context() as patch:
+                patch.setattr(strategy, target, mistake)
+                assert _no_size_problems(), name
+
+    def test_ast_the_line_reads_the_k_where_the_sizer_does(self):
+        # The line names the k pair_k reads, from the same three inputs (the
+        # run's settings, the pair's category and its mid spread), in the one
+        # wording a live trim's line uses too
+        source = inspect.getsource(strategy)
+        [named] = _calls_to(_def_named(source, "_log_no_size"), "pair_k_text")
+        [rule] = _calls_to(_def_named(source, "pair_k"), "pair_interval_discount")
+        assert [ast.unparse(arg) for arg in named.args] == [
+            ast.unparse(arg) for arg in rule.args] == [
+            "settings", "getattr(pair, 'category', None)", "pair_mid_spread(pair)"]
+        assert strategy.pair_k_text is config.pair_k_text
+        assert seller.pair_k_text is config.pair_k_text

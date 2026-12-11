@@ -18,7 +18,13 @@ partner has paid out, that has outgrown the size the Kelly rule allows) is
 checked the same way: one exact pair, and one lone leg, live and in the
 backtest, must sell the count backtester._kelly_trim sells, and what is left of
 the lone leg must then be valued alike for a take-profit sale. Its 7-day wait
-after a trade is tested on each of the 8 days after a purchase.
+after a trade is tested on each of the 8 days after a purchase. With
+per-category k on, the same parity holds at the k of the position's own
+cell of the k table: each held pair is filed by its earlier market's series
+in Kalshi's /series listing (a lone leg by its paid-out partner), a pair
+the listing lacks is not trimmed, a run with no listing trims nothing (the
+take-profit planner takes no listing, though per-category k holds its sell
+level off), and the check line names the k and its source.
 
 seller.plan_add_ons (which held pairs a run may add to) waits as the trim
 does, and its price move must equal the backtest's (backtester._held_pair_move
@@ -208,18 +214,19 @@ class _World:
     def trims(self, monkeypatch, settings: config.LiveSettings | None = None, *,
               now: datetime = _NOW, cash_cents: float = 5_000,
               positions_value_cents: float | None = 5_000, skip=frozenset(),
-              labels: dict | None = None) -> list:
+              labels: dict | None = None, series_categories: dict | None = None) -> list:
         """Run seller.plan_trims against this world, its reads stubbed and recorded.
 
         By default rebalancing is on with no minimum price move, with $50 of cash and
-        $50 as Kalshi's value of the open positions."""
+        $50 as Kalshi's value of the open positions, and no category listing (only
+        per-category k depends on one)."""
         self.stub_reads(monkeypatch)
         client = MagicMock()
         plans = seller.plan_trims(
             client, dict(self.positions), self.labels() if labels is None else labels,
             dict(self.markets), settings=_trim_settings() if settings is None else settings,
             now=now, cash_cents=cash_cents, positions_value_cents=positions_value_cents,
-            skip=skip)
+            skip=skip, series_categories=series_categories)
         # Every read went through a stub: the client itself is never touched
         assert client.mock_calls == []
         return plans
@@ -1842,6 +1849,144 @@ _LONE_TRIM_PARITY_CASES = {
 }
 
 
+def _trim_k_table() -> config.KTable:
+    """
+    The per-category k table the trim cases read: 12 candidates make a cell's own k.
+
+    Politics measured its own k in the two lowest bands of mid spread (0.9
+    below 0.2, 0.95 from 0.2 to 0.4). Sports holds too few candidates in
+    every band, so it reads each band's own k (0.62 below 0.2, 0.8 from 0.2
+    to 0.4, 0.7 above), and Economics has no row at all, so it reads the
+    same band k's. The whole table measured 0.7.
+
+    Returns:
+        config.KTable: The table.
+    """
+    def own(count: int, k: float) -> config.KCell:
+        """
+        A cell that uses its own k, measured on `count` candidates.
+
+        Args:
+            count (int): How many candidates it measured.
+            k (float): Their k.
+
+        Returns:
+            config.KCell: The cell.
+        """
+        return config.KCell(count=count, measured=k, k=k, source="own")
+
+    bands = (own(100, 0.62), own(100, 0.8), own(100, 0.7), own(100, 0.7), own(100, 0.7))
+
+    def few(band: int) -> config.KCell:
+        """
+        A cell of 5 candidates, too few, so it holds its band's k.
+
+        Args:
+            band (int): The band's index, 0 for the lowest mid spreads.
+
+        Returns:
+            config.KCell: The cell.
+        """
+        return config.KCell(count=5, measured=0.3, k=bands[band].k, source="band")
+
+    return config.KTable(
+        cells=(("Politics", (own(40, 0.9), own(40, 0.95), few(2), few(3), few(4))),
+               ("Sports", tuple(few(band) for band in range(config.CATEGORY_K_BAND_COUNT)))),
+        bands=bands, overall=own(500, 0.7), min_count=12.0, built_from="the trim cases' table")
+
+
+def _k_table_trim_settings(*, cap: float = 1.0, run_k: float = 0.5,
+                           until: int | None = None) -> config.LiveSettings:
+    """
+    The run's settings with per-category k on (_trim_k_table) and rebalancing on.
+
+    The eight toggles per-category k holds fixed (config.CATEGORY_K_FIXED_TOGGLES)
+    are at their fixed values, so there is no minimum price move. The run's
+    own k beside the table is run_k, which a trim never reads while the table
+    is on: at 0.5 none of the table cases would sell anything.
+
+    Args:
+        cap (float): The size cap, as a fraction of the portfolio value.
+        run_k (float): The run's own k, in [0, 1].
+        until (int | None): "Rebalance until" days before maturity; None is maturity.
+
+    Returns:
+        config.LiveSettings: The settings.
+    """
+    return dc_replace(config.live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
+                      category_k=_trim_k_table(), rebalance=True,
+                      rebalance_min_days_to_maturity=until, interval_discount=run_k,
+                      size_cap=cap)
+
+
+def _listing(series_a: str | None, series_b: str | None) -> dict:
+    """
+    Kalshi's /series listing as load_series_categories gives it, for the rocket ladder.
+
+    Args:
+        series_a (str | None): The category market A's series (KXRKTA) is
+            listed under; None leaves that series out.
+        series_b (str | None): The same for market B's series (KXRKTB).
+
+    Returns:
+        dict: Series ticker -> (category, tags).
+    """
+    return {series: (category, ()) for series, category in (
+        (series_ticker(_EV_A), series_a), (series_ticker(_EV_B), series_b))
+        if category is not None}
+
+
+# Each case with per-category k on: (builder of the position, portfolio value in
+# cents, the categories markets A and B are listed under, the category and
+# source its k is read by, what is sold). Each position is held past its Kelly
+# share under a 100% cap, at quotes whose mid spread falls in the band of 0.2
+# to 0.4 (0.32 for the pair, 0.29 for the lone leg), so its count follows its
+# k: at the run's own k of 0.5 none would sell, and a planner that filed the
+# position by market B would read the other category's k
+_TABLE_TRIM_PARITY_CASES = {
+    "a pair whose category has its own k there": (
+        lambda: _TrimCase(a_now=(0.30, 0.72), b_now=(0.62, 0.40)), 5_000,
+        ("Politics", "Sports"), "Politics", "the cell's own k", 16),
+    "a pair whose category holds too few candidates there": (
+        lambda: _TrimCase(a_now=(0.30, 0.72), b_now=(0.62, 0.40)), 5_000,
+        ("Sports", "Politics"), "Sports", "the band's k, as the cell holds too few candidates",
+        6),
+    "a pair whose category the table has no row for": (
+        lambda: _TrimCase(a_now=(0.30, 0.72), b_now=(0.62, 0.40)), 5_000,
+        ("Economics", "Politics"), "Economics",
+        "the band's k, as the table has no row for this category", 6),
+    # A lone leg is filed by its paid-out partner, the earlier market A
+    "a lone leg whose partner's category has its own k there": (
+        lambda: _LoneTrimCase(b_now=(0.30, 0.72)), 5_000, ("Politics", "Sports"), "Politics",
+        "the cell's own k", 21),
+    "a lone leg whose partner's category holds too few candidates there": (
+        lambda: _LoneTrimCase(b_now=(0.30, 0.72)), 5_000, ("Sports", "Politics"), "Sports",
+        "the band's k, as the cell holds too few candidates", 11),
+}
+
+
+def _quotes_of(case: _TrimCase | _LoneTrimCase) -> tuple:
+    """
+    The four asks a live trim reads the case's k at: (YES ask, NO ask) of A, then of B.
+
+    Each is 1 minus the other side's best bid in the live books, as
+    seller._trim_one reads them. A lone leg's paid-out partner A reads as
+    its settlement price: a YES bid of 0 and a NO bid of 1.
+
+    Args:
+        case (_TrimCase | _LoneTrimCase): The position.
+
+    Returns:
+        tuple: (yes_ask_a, no_ask_a, yes_ask_b, no_ask_b), in dollars.
+    """
+    if isinstance(case, _LoneTrimCase):
+        bids_a = {"yes": 0.0, "no": 1.0}
+    else:
+        bids_a = {side: case.world.books[_A][side][0][0] for side in ("yes", "no")}
+    bids_b = {side: case.world.books[_B][side][0][0] for side in ("yes", "no")}
+    return (1.0 - bids_a["no"], 1.0 - bids_a["yes"], 1.0 - bids_b["no"], 1.0 - bids_b["yes"])
+
+
 class TestTrimParityWithTheBacktest:
     """seller.plan_trims sells the count backtester._kelly_trim sells of the same
     pair, or the same lone leg, at the same quotes, portfolio value, k and caps,
@@ -2120,6 +2265,172 @@ class TestTrimParityWithTheBacktest:
                   if backtester._reached_every_day(level, profits))
         assert case.world.plan(monkeypatch, top)
         assert top < 1.0 and not case.world.plan(monkeypatch, round(top + 0.01, 2))
+
+    @pytest.mark.parametrize("name", list(_TABLE_TRIM_PARITY_CASES))
+    def test_with_per_category_k_on_it_sells_what_the_backtest_sells_at_the_cells_k(
+            self, monkeypatch, name):
+        build, value_cents, (category_a, category_b), category, source, sells = (
+            _TABLE_TRIM_PARITY_CASES[name])
+        case = build()
+        settings = _k_table_trim_settings()
+        # The k the rule gives the position's category in the band of its mid spread
+        mid_spread = config.time_series_mid_spread(*_quotes_of(case))
+        assert config.category_k_band(mid_spread) == 1
+        k = config.pair_interval_discount(settings, category, mid_spread)
+        assert config.pair_k_text(settings, category, mid_spread) == (
+            f"k {k:.2f} ({category!r} in band 0.2-0.4: {source})")
+        decision, sale = case.backtest(value_cents, k=k, cap=1.0)
+        assert decision.sell == sells
+        plans = case.world.trims(monkeypatch, settings,
+                                 cash_cents=value_cents - case.positions_cents,
+                                 positions_value_cents=case.positions_cents,
+                                 series_categories=_listing(category_a, category_b))
+        assert [plan.count for plan in plans] == [sells]
+        (plan,) = plans
+        sold, ((sale_value, _fees, _prices),) = sale
+        assert sold == [sells]
+        assert plan.proceeds_dollars == pytest.approx(sale_value, abs=1e-9)
+        # The run's own k, and market B's category's k, sell another count:
+        # the live count is the cell's, filed by market A
+        assert case.backtest(value_cents, k=settings.interval_discount, cap=1.0)[0].sell != sells
+        k_b = config.pair_interval_discount(settings, category_b, mid_spread)
+        assert case.backtest(value_cents, k=k_b, cap=1.0)[0].sell != sells
+
+
+# ─── Trims with per-category k on ─────────────────────────────────────────────
+
+class TestTrimsWithPerCategoryK:
+    """With per-category k on, seller.plan_trims files each held pair by its
+    earlier market's series in Kalshi's /series listing (historical.listed_category;
+    a lone leg by its paid-out partner, which is that earlier market) and
+    trims it at its cell's k (config.held_pair_kelly_prob). A pair whose
+    series the listing lacks is not trimmed, and a run whose listing could
+    not be read trims nothing; neither touches the take-profit sales
+    (plan_sales reads no listing). The check line names the k and its source
+    in config.pair_k_text's words."""
+
+    def test_the_check_line_names_the_k_and_its_source(self, monkeypatch, caplog):
+        # The standard pair's mid spread is 0.045, in the lowest band, where
+        # Politics measured its own k of 0.9. The same trim at the one k 0.9,
+        # with the mode off, logs the very same line without the k's words
+        settings = _k_table_trim_settings(cap=0.10)
+        quotes = _quotes_of(_TrimCase())
+        assert config.time_series_mid_spread(*quotes) == pytest.approx(0.045)
+
+        def check_line(settings, listing) -> tuple[list, str]:
+            """The plans and the one "Kelly trim check" line of a run of the standard case."""
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                plans = _TrimCase().world.trims(monkeypatch, settings, cash_cents=5_000,
+                                                positions_value_cents=5_000,
+                                                series_categories=listing)
+            (line,) = [r.getMessage() for r in caplog.records
+                       if r.getMessage().startswith("Kelly trim check: ")]
+            return plans, line
+
+        on_plans, on_line = check_line(settings, _listing("Politics", "Sports"))
+        off_plans, off_line = check_line(_trim_settings(k=0.9, cap=0.10), None)
+        # The win chance is 1 - 0.9 x 0.045, on both
+        win = config.held_pair_kelly_prob("time_series", *quotes, settings=settings,
+                                          category="Politics")
+        assert win == pytest.approx(0.9595)
+        pays = f"pays {win:.1%}, "
+        assert off_line.count(pays) == 1
+        named = " at k 0.90 ('Politics' in band 0-0.2: the cell's own k)"
+        assert on_line == off_line.replace(pays, f"pays {win:.1%}{named}, ")
+        assert on_line.endswith("may keep 10.0% of $100.00 -> sell 19")
+        assert [p.count for p in on_plans] == [p.count for p in off_plans] == [19]
+
+    def test_a_pair_whose_series_is_not_listed_is_not_trimmed(self, monkeypatch, caplog):
+        # Market B's series is listed, market A's is not: the pair is filed by
+        # A, so it has no category, so no k to be trimmed at
+        case = _TrimCase()
+        with caplog.at_level(logging.INFO):
+            plans = case.world.trims(monkeypatch, _k_table_trim_settings(cap=0.10),
+                                     series_categories=_listing(None, "Politics"))
+        assert plans == []
+        lines = [r.getMessage() for r in caplog.records]
+        assert f"Not trimming {_PAIR_TEXT}: the series of {_A} is not in Kalshi's category " \
+               "listing, so with per-category k on it has no k to be trimmed at" in lines
+        assert not [line for line in lines if line.startswith("Kelly trim check: ")]
+        assert lines[-1] == "Pairs to trim this run: 0 of 1"
+        # Listed, the same pair is trimmed
+        assert [p.count for p in _TrimCase().world.trims(
+            monkeypatch, _k_table_trim_settings(cap=0.10),
+            series_categories=_listing("Politics", None))] == [19]
+
+    def test_a_lone_leg_is_filed_by_its_paid_out_partner(self, monkeypatch, caplog):
+        # B is held alone; its partner A paid out $0. A's series filed alone
+        # trims the leg at A's category's k; B's series filed alone leaves it
+        settings = _k_table_trim_settings(cap=0.10)
+        case = _LoneTrimCase()
+        with caplog.at_level(logging.INFO):
+            plans = case.world.trims(monkeypatch, settings,
+                                     series_categories=_listing("Politics", None))
+        assert [p.count for p in plans] == [19]
+        (check,) = [r.getMessage() for r in caplog.records
+                    if r.getMessage().startswith("Kelly trim check: ")]
+        assert " at k 0.90 ('Politics' in band 0-0.2: the cell's own k), " in check
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            plans = _LoneTrimCase().world.trims(monkeypatch, settings,
+                                                series_categories=_listing(None, "Politics"))
+        assert plans == []
+        assert (f"Not trimming NO {_B} (alone: YES {_A} paid out $0): the series of {_A} "
+                "is not in Kalshi's category listing, so with per-category k on it has no k "
+                "to be trimmed at") in [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.parametrize("listing", [None, {}])
+    def test_with_no_listing_nothing_is_trimmed_and_the_sale_planner_takes_none(
+            self, monkeypatch, caplog, listing):
+        # The run could not read Kalshi's listing: no held position has a
+        # category, so none is trimmed, and nothing is read for it. The lone
+        # leg here is past its 10% cap: listed, 19 of its 30 would be sold
+        case = _LoneTrimCase()
+        with caplog.at_level(logging.INFO):
+            plans = case.world.trims(monkeypatch, _k_table_trim_settings(cap=0.10),
+                                     series_categories=listing)
+        assert plans == []
+        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+            (logging.WARNING, "Not trimming any held pair this run: per-category k is on but "
+                              "Kalshi's category listing could not be read, so no held pair's "
+                              "category, and so no k to trim it at, is known"),
+            (logging.INFO, "Pairs to trim this run: 0 of 0")]
+        assert case.world.calls == _NO_READS and case.world.fill_reads == 0
+        assert [p.count for p in _LoneTrimCase().world.trims(
+            monkeypatch, _k_table_trim_settings(cap=0.10),
+            series_categories=_listing("Politics", None))] == [19]
+        # The take-profit planner takes no listing at all, so a missing one
+        # never changes what it sells. Per-category k holds the sell level off
+        # (so a run with a table plans no sale); given a sell level, as here
+        # with the mode off, it still sells the same position whole once the
+        # level is reached
+        assert "series_categories" not in inspect.signature(seller.plan_sales).parameters
+        (sale,) = case.world.plan(monkeypatch, 0.01)
+        assert (sale.kind, sale.count) == (config.SALE_KIND_TAKE_PROFIT, case.n)
+        # ... while on the run's settings with the table, whose sell level is
+        # held off, it plans none
+        table_settings = _k_table_trim_settings(cap=0.10)
+        assert table_settings.sell_at is None
+        case.world.stub_reads(monkeypatch)
+        assert seller.plan_sales(MagicMock(), dict(case.world.positions), case.world.labels(),
+                                 dict(case.world.markets), settings=table_settings, now=_NOW,
+                                 fee_multipliers=None) == []
+
+    def test_with_the_mode_off_the_listing_changes_nothing(self, monkeypatch, caplog):
+        # The run's one k trims alike whatever the listing holds or lacks: the
+        # same plans and the very same log lines for every listing
+        runs = []
+        for listing in (None, {}, _listing(None, None), _listing("Politics", "Sports")):
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                plans = _TrimCase().world.trims(monkeypatch, _trim_settings(k=0.9, cap=0.10),
+                                                series_categories=listing)
+            assert [p.count for p in plans] == [19], listing
+            lines = [r.getMessage() for r in caplog.records]
+            assert not [line for line in lines if "per-category" in line or " at k " in line]
+            runs.append((plans, lines))
+        assert all(run == runs[0] for run in runs[1:])
 
 
 # ─── The wait after a trade, however often the bot runs ───────────────────────
@@ -4411,7 +4722,7 @@ class TestRawCandlesThatCannotBeReadAreNoPrice:
             MagicMock(), dict(world.positions), world.labels(), dict(world.markets),
             settings=_trim_settings(cap=0.10, min_move=0.10), now=_NOW,
             cash_cents=10_000 - case.positions_cents,
-            positions_value_cents=case.positions_cents)
+            positions_value_cents=case.positions_cents, series_categories=None)
 
     def test_with_true_candles_the_flat_pair_is_held_back(self, monkeypatch, caplog):
         # The control: read through the real parse, the price then is $0.97, as now
@@ -4657,9 +4968,11 @@ class TestIsolation:
 
     def test_plan_trims_requires_the_runs_settings_and_both_amounts(self):
         # Nothing a trim is sized on has a default: the run's settings, its
-        # moment, its cash and Kalshi's value of the open positions
+        # moment, its cash, Kalshi's value of the open positions and the
+        # category listing per-category k files each held pair by
         signature = inspect.signature(seller.plan_trims)
-        for name in ("settings", "now", "cash_cents", "positions_value_cents"):
+        for name in ("settings", "now", "cash_cents", "positions_value_cents",
+                     "series_categories"):
             parameter = signature.parameters[name]
             assert parameter.kind is inspect.Parameter.KEYWORD_ONLY, name
             assert parameter.default is inspect.Parameter.empty, name
@@ -4668,19 +4981,48 @@ class TestIsolation:
 
     def test_a_trim_is_decided_through_the_shared_rule(self):
         # The rule, the forecast, the wait, the price move and the cap are config's
-        # own functions, the ones the backtest trims with
-        for name in ("kelly_trim_count", "kelly_trim_bids", "held_pair_win_prob",
+        # own functions, the ones the backtest trims with. The forecast is read at
+        # the pair's own k through held_pair_kelly_prob, which prices it with the
+        # backtest's held_pair_win_prob; the category it reads that k by is
+        # historical's one filing rule
+        for name in ("kelly_trim_count", "kelly_trim_bids", "held_pair_kelly_prob",
                      "rebalance_rested", "rebalance_min_days", "trade_day", "pair_price_move",
                      "price_move_reached", "pair_size_cap", "fee_per_pair_approx",
-                     "settled_bids"):
+                     "settled_bids", "pair_k_text"):
             assert getattr(seller, name) is getattr(config, name), name
             assert getattr(backtester, name, getattr(config, name)) is getattr(config, name)
+        # The backtest's trim reads its forecast straight from config's
+        # held_pair_win_prob, the very function held_pair_kelly_prob prices with
+        assert backtester.held_pair_win_prob is config.held_pair_win_prob
+        assert seller.listed_category is historical.listed_category
+        # held_pair_kelly_prob reads the pair's k through the one rule, then
+        # prices the chance with held_pair_win_prob at that k
+        kelly_prob = ast.parse(inspect.getsource(config.held_pair_kelly_prob))
+        reads = sorted((node for node in ast.walk(kelly_prob) if isinstance(node, ast.Call)
+                        and ast.unparse(node.func) in ("held_pair_win_prob",
+                                                       "pair_interval_discount")),
+                       key=lambda node: node.lineno)
+        assert [ast.unparse(node.func) for node in reads] == [
+            "pair_interval_discount", "held_pair_win_prob"]
+        # ... the k at the mid spread of the four asks (worked out by
+        # time_series_mid_spread, whose order tests/test_strategy.py pins), and
+        # the chance at that k from the same four asks, handed on in the order
+        # _trim_one hands them in (pinned below as the backtest's order)
+        assert [ast.unparse(arg) for arg in reads[0].args] == ["settings", "category", "spread"]
+        assert [ast.unparse(arg) for arg in reads[1].args] == [
+            "pair_type", "yes_ask_a", "no_ask_a", "yes_ask_b", "no_ask_b", "k"]
+        assert not reads[0].keywords and not reads[1].keywords
         trim_one = _calls("_trim_one")
-        assert {"kelly_trim_count", "kelly_trim_bids", "held_pair_win_prob",
+        assert {"kelly_trim_count", "kelly_trim_bids", "held_pair_kelly_prob",
+                "listed_category", "pair_k_text",
                 "rebalance_rested", "pair_price_move", "price_move_reached", "pair_size_cap",
                 "fee_per_pair_approx", "fee_leg_exact", "walk_bids", "bid_ladder",
                 "candle_reads_bid", "held_pair_kind", "leg_sides", "_fetch_orderbook",
                 "ask_then", "_day", "_other"} <= trim_one
+        # The k is never read apart from the one rule: no run's k, no table
+        assert "held_pair_win_prob" not in trim_one
+        assert not [node for node in ast.walk(_def("_trim_one"))
+                    if isinstance(node, ast.Attribute) and node.attr == "interval_discount"]
         # A lone leg is trimmed on the same pair arithmetic: its paid-out partner reads as
         # its settlement price (config.settled_bids), is found, scaled and dated as a
         # take-profit sale's is, and the wait and price move count from the one reading of
@@ -4712,10 +5054,15 @@ class TestIsolation:
         (book,) = _calls_of("_trim_one", "_fetch_orderbook")
         (measured,) = _calls_of("_trim_one", "pair_price_move")
         (tested,) = _calls_of("_trim_one", "price_move_reached")
-        (forecast,) = _calls_of("_trim_one", "held_pair_win_prob")
+        (filed,) = _calls_of("_trim_one", "listed_category")
+        (forecast,) = _calls_of("_trim_one", "held_pair_kelly_prob")
         (decided,) = _calls_of("_trim_one", "kelly_trim_count")
         assert (rested.lineno < kind.lineno < book.lineno < measured.lineno < tested.lineno
-                < forecast.lineno < decided.lineno)
+                < filed.lineno < forecast.lineno < decided.lineno)
+        # The category is market A's (a lone leg's paid-out partner standing in for
+        # it), read through the listing plan_trims was handed
+        assert [ast.unparse(arg) for arg in filed.args] == [
+            "market_a.event_ticker", "series_categories"]
         # A lone leg's partner is found after the wait and before the kind is read
         (found,) = _calls_of("_trim_one", "_find_partner")
         assert rested.lineno < found.lineno < kind.lineno
@@ -4788,10 +5135,19 @@ class TestIsolation:
         # Each market's YES ask, then its NO ask (an ask is 1 minus the other
         # side's bid), in backtester._kelly_trim's order. A swap can keep the
         # mid spread yet misread a crossed book
-        (forecast,) = _calls_of("_trim_one", "held_pair_win_prob")
+        (forecast,) = _calls_of("_trim_one", "held_pair_kelly_prob")
         assert [ast.unparse(arg) for arg in forecast.args] == [
             "pair_type", "1.0 - no_bid_a", "1.0 - yes_bid_a", "1.0 - no_bid_b",
-            "1.0 - yes_bid_b", "settings.interval_discount"] and not forecast.keywords
+            "1.0 - yes_bid_b"]
+        # ... at the pair's own k: the run's settings and the category just read
+        assert [(kw.arg, ast.unparse(kw.value)) for kw in forecast.keywords] == [
+            ("settings", "settings"), ("category", "category")]
+        # The k the line names is read at the mid spread of the same four quotes
+        (named,) = _calls_of("_trim_one", "pair_k_text")
+        assert [ast.unparse(arg) for arg in named.args] == [
+            "settings", "category",
+            "time_series_mid_spread(1.0 - no_bid_a, 1.0 - yes_bid_a, 1.0 - no_bid_b, "
+            "1.0 - yes_bid_b)"]
         source = ast.parse(inspect.getsource(backtester))
         (theirs,) = [sub for node in ast.walk(source)
                      if isinstance(node, ast.FunctionDef) and node.name == "_kelly_trim"

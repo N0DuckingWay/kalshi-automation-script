@@ -35,7 +35,11 @@ Purpose:
     markets and, with LiveSettings.min_price_move set, once its price has
     moved that far since, up or down. A trim sells only into bids within
     config.KELLY_TRIM_MAX_BID_DROP of the best bid, never into a gap in a
-    book.
+    book. Its chance of paying is read at the pair's own k: the run's k, or
+    with per-category k on, the k the run's table gives the Kalshi category
+    its earlier market's series is listed under (historical.listed_category),
+    in the band of its quotes' mid spread, so with the mode on a pair whose
+    series Kalshi's listing lacks is not trimmed.
 
     And it decides which held pairs a run may add to (plan_add_ons): an
     add-on is the other half of a rebalance, so it waits as a trim does,
@@ -90,10 +94,11 @@ from .config import (
     days_to_maturity,
     fee_leg_exact,
     fee_per_pair_approx,
-    held_pair_win_prob,
+    held_pair_kelly_prob,
     kelly_hold_fraction,
     kelly_trim_bids,
     kelly_trim_count,
+    pair_k_text,
     pair_price_move,
     pair_size_cap,
     price_move_reached,
@@ -102,9 +107,17 @@ from .config import (
     rebalance_rested,
     settled_bids,
     take_profit_reached,
+    time_series_mid_spread,
     trade_day,
 )
-from .historical import ask_before, bid_before, candle_reads_bid, recent_candles, series_ticker
+from .historical import (
+    ask_before,
+    bid_before,
+    candle_reads_bid,
+    listed_category,
+    recent_candles,
+    series_ticker,
+)
 from .scanner import (
     FillTimes,
     HeldPair,
@@ -1172,8 +1185,8 @@ def _too_near_maturity(pair: HeldPair, markets_by_ticker: dict, utc_date: date,
 
 def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
               settings: LiveSettings, min_days: int, now_date: date, utc_date: date,
-              value: float, positions_value: float,
-              fetched: list) -> tuple[SalePlan | None, str | None]:
+              value: float, positions_value: float, fetched: list,
+              series_categories: dict | None) -> tuple[SalePlan | None, str | None]:
     """
     Judge one exact held pair or lone leg for a Kelly trim, log the verdict, and plan the part sale.
 
@@ -1185,16 +1198,25 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
     since its last trade (_last_fill), the partner (_find_partner), its kind
     (only a time-series pair has one, so a held same-title pair stops there),
     readable books (their fetch value goes into `fetched`), the minimum price
-    move, and a readable chance of paying. Only bids within
-    KELLY_TRIM_MAX_BID_DROP of each best bid are sold into.
+    move, a category with per-category k on, and a readable chance of paying.
+    Only bids within KELLY_TRIM_MAX_BID_DROP of each best bid are sold into.
+
+    The chance of paying is read at the pair's own k
+    (config.held_pair_kelly_prob): the run's k while per-category k is off;
+    with it on, the k the run's table gives the category market A's series
+    is listed under (historical.listed_category; for a lone leg, market A
+    is its paid-out partner) in the band of the quotes' mid spread. With it
+    on, a pair whose series the listing lacks has no k and is not trimmed,
+    and the check's line names the k and where it came from
+    (config.pair_k_text); with it off the line names no k.
 
     Args:
         pair (HeldPair): An exact held pair or a lone leg, from scanner.held_pairs.
         reads (_Reads): This planner call's reads.
         fills (FillTimes | None): When each market last traded; None only with no
             wait in days and no minimum price move.
-        settings (LiveSettings): The run's settings: k, the per-trade cap and
-            the minimum price move.
+        settings (LiveSettings): The run's settings: k (or with per-category k
+            on, its table), the per-trade cap and the minimum price move.
         min_days (int): Days a position must go without a trade (_rebalance_min_days).
         now_date (date): Today on the bot's own clock (_day).
         utc_date (date): Today in UTC, for the days left before maturity.
@@ -1202,6 +1224,10 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
         positions_value (float): The open positions' part of that value, in dollars.
         fetched (list): Once its best bids are read, what it would fetch at its
             held sides' best bids after the fee, in dollars, is appended here.
+        series_categories (dict | None): Kalshi's /series listing
+            (historical.load_series_categories), which files the pair under
+            its category; the category changes nothing while per-category k
+            is off.
 
     Returns:
         tuple[SalePlan | None, str | None]: (plan, None) when part of it is
@@ -1402,11 +1428,22 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
             return None, None
         move_text = prices + ", "
 
-    # Cross-module: the chance the pair pays, as a new trade of it would be sized
-    # (each ask is 1 minus the other side's best bid; a paid-out partner's are its
-    # settlement price)
-    win_prob = held_pair_win_prob(pair_type, 1.0 - no_bid_a, 1.0 - yes_bid_a,
-                                  1.0 - no_bid_b, 1.0 - yes_bid_b, settings.interval_discount)
+    # Cross-module: the Kalshi category market A's series is listed under (for a
+    # lone leg, its paid-out partner's), with no ticker-prefix guess; None when
+    # the listing lacks it
+    category = listed_category(market_a.event_ticker, series_categories)
+    if settings.category_k is not None and category is None:
+        # Per-category k gives a pair with no category no k to trim it at
+        not_trimming(f"the series of {market_a.ticker} is not in Kalshi's category listing, "
+                     "so with per-category k on it has no k to be trimmed at")
+        return None, None
+    # Cross-module: the chance the pair pays at its own k, as a new trade of it
+    # would be sized (each ask is 1 minus the other side's best bid; a paid-out
+    # partner's are its settlement price): the run's k, or with per-category k
+    # on, its category's k in the band of these quotes' mid spread
+    win_prob = held_pair_kelly_prob(pair_type, 1.0 - no_bid_a, 1.0 - yes_bid_a,
+                                    1.0 - no_bid_b, 1.0 - yes_bid_b,
+                                    settings=settings, category=category)
     if win_prob is None:
         not_trimming("its chance of paying cannot be read from its quotes (a market's YES "
                      "ask sits below its own YES bid, or the two markets' midpoints leave "
@@ -1436,8 +1473,14 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
     held_words = (f"{count_text(count)} contracts" if pair.lone
                   else f"{count_text(count)} each")
     each = "a contract" if pair.lone else "a pair"
+    # Cross-module: with per-category k on, the k the chance was read at and where
+    # it came from, in the sizer's words; None with it off, when the line names no
+    # k. The mid spread is that of the four quotes the chance was read from
+    k_text = pair_k_text(settings, category, time_series_mid_spread(
+        1.0 - no_bid_a, 1.0 - yes_bid_a, 1.0 - no_bid_b, 1.0 - yes_bid_b))
+    at_k = "" if k_text is None else f" at {k_text}"
     head = (f"Kelly trim check: {text} ({_KIND_WORDS.get(pair_type, pair_type)}), "
-            f"{held_words}, {waited}, {move_text}pays {win_prob:.1%}, "
+            f"{held_words}, {waited}, {move_text}pays {win_prob:.1%}{at_k}, "
             f"{_dollars(top_value)} {each} at the best bids, may keep {keep:.1%} of "
             f"{_dollars(value)}")
     sell = decision.sell
@@ -1478,7 +1521,7 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
 
 def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_ticker: dict,
                *, settings: LiveSettings, now: datetime, cash_cents: float,
-               positions_value_cents: float | None,
+               positions_value_cents: float | None, series_categories: dict | None,
                skip: frozenset = frozenset()) -> list[SalePlan]:
     """
     Plan this run's Kelly trims: part sales of held positions grown past their Kelly share.
@@ -1494,6 +1537,9 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
 
       - Kalshi's value of the open positions is known and above zero (a trim
         sized on too small a value sells too much).
+      - With per-category k on, Kalshi's category listing could be read: a
+        held pair's k is its category's (_trim_one), and with no listing no
+        pair has one.
       - Every held market's ladder is known.
       - With a wait in days or a minimum price move set, the account's fills
         could be read, and with a wait, the list reaches back that many days.
@@ -1521,11 +1567,18 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
         held_labels (dict): Ticker -> ladder labels (scanner.resolve_held_ladders' labels_out).
         markets_by_ticker (dict): This run's whole market list by ticker, held markets included.
         settings (LiveSettings): rebalance (off: trim and read nothing), min_price_move,
-            rebalance_min_days_to_maturity, k and the per-trade cap.
+            rebalance_min_days_to_maturity, k (or with per-category k on, its
+            table) and the per-trade cap.
         now (datetime): The run's moment, timezone-aware.
         cash_cents (float): The account's cash on every shard, in cents.
         positions_value_cents (float | None): Kalshi's value of the open positions, in
             cents; None when it was not read or was refused.
+        series_categories (dict | None): Keyword-only, required. Kalshi's /series
+            listing as the run read it (historical.load_series_categories); {} or
+            None when it could not be read. _trim_one files each held pair under
+            its category by it, which with per-category k on is the row of the
+            run's k table its k is read from; with it off the category changes
+            nothing.
         skip (frozenset): Held tickers picked for a take-profit sale this run; a pair
             or lone leg with one is not looked at.
 
@@ -1548,6 +1601,14 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
             or not math.isfinite(cash_cents) or cash_cents < 0):
         raise ValueError(f"cash_cents must be a finite number at least 0, got {cash_cents!r}")
     if not held_positions:
+        _log_trim_summary(0, 0, 0, 0)
+        return []
+    if settings.category_k is not None and not series_categories:
+        # Fails closed: a held pair's k is its category's, and no category can be read
+        logging.warning(
+            "Not trimming any held pair this run: per-category k is on but Kalshi's "
+            "category listing could not be read, so no held pair's category, and so "
+            "no k to trim it at, is known")
         _log_trim_summary(0, 0, 0, 0)
         return []
     # `not ... > 0` is also true for NaN
@@ -1658,7 +1719,7 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
         plan, doubt = _trim_one(pairs[key], reads, fills, settings=settings,
                                 min_days=min_days, now_date=now_date, utc_date=utc_date,
                                 value=value, positions_value=positions_value,
-                                fetched=fetched)
+                                fetched=fetched, series_categories=series_categories)
         if doubt is not None:
             doubts.append(doubt)
         elif plan is not None:

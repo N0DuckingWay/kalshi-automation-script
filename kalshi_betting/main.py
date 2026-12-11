@@ -48,8 +48,14 @@ Purpose:
 
     Every run reads Kalshi's /series listing once, right after the market
     fetch: the category/tag filter and the run summary file each pair under
-    its series' category and first tag from it (_pair_labels). The same
-    listing's fee multipliers are read beside it
+    its series' category and first tag from it (_pair_labels). With
+    per-category k on, each pair the run may buy or add to is also filed
+    under its listed category (_with_categories, through
+    historical.listed_category), the row of the run's k table its k is read
+    from, and a Kelly trim files each held pair the same way
+    (seller.plan_trims); with it off, no pair carries a category
+    (CandidatePair.category) and a held pair's category changes nothing.
+    The same listing's fee multipliers are read beside it
     (historical.load_series_fee_multipliers) and set on each market as
     _fee_multiplier (_attach_fee_multipliers), which prices that market's
     leg fees (scanner.leg_fee_multipliers) and the fees of a sale on it
@@ -106,8 +112,10 @@ Dependencies:
     Imports auth.py (the client, and the one balance read, which also checks
     the credentials), config.py (constants, exit codes, the order-path check
     and the live-settings helpers), historical.py (Kalshi's series categories,
-    which decide the category/tag filter and name each trade's category in
-    the run summary, and each series' fee multiplier),
+    which decide the category/tag filter, name each trade's category in
+    the run summary and, with per-category k on, file each pair under the
+    category its k is read by (listed_category), and each series' fee
+    multiplier),
     reporter.py (Excel output and the run summary), _http.py (a one-line
     description of an error), scanner.py (finding markets and pairs, and
     pricing them from the order book), seller.py (which held positions to
@@ -219,6 +227,7 @@ from .config import (
 )
 from .historical import (
     infer_category,
+    listed_category,
     load_series_categories,
     load_series_fee_multipliers,
     series_labels,
@@ -906,7 +915,8 @@ def _print_portfolio(portfolio: list, label: str) -> None:
 
 
 def _no_pairs_msg(sandbox: bool = False, settings: LiveSettings | None = None, *,
-                  time_series_searched: bool = True) -> str:
+                  time_series_searched: bool = True,
+                  category_listing_read: bool = True) -> str:
     """
     Build the "no qualifying pairs found" log message with the run's live rule.
 
@@ -918,6 +928,16 @@ def _no_pairs_msg(sandbox: bool = False, settings: LiveSettings | None = None, *
     empty the list on its own, but only after a search: a run that asked no
     finder had no list for them to empty.
 
+    With per-category k on and no category listing, the filing step
+    (_with_categories) keeps no pair whatever the finder found, so the
+    message names the missing listing instead of the entry rule, pointing
+    at the WARNING the filing step logged. A production run's listing is
+    empty only when Kalshi's /series read and its saved copy both failed; a
+    dev run reads only the saved copy, so its message says so and names
+    the runs that fetch and save the listing. A run that did not search for
+    time-series pairs names only that, the earlier cause, and not the
+    listing.
+
     Args:
         sandbox (bool): True to phrase the message for a dev/sandbox run
             ("... found in sandbox ..."), False for a production run.
@@ -925,6 +945,12 @@ def _no_pairs_msg(sandbox: bool = False, settings: LiveSettings | None = None, *
         settings (LiveSettings | None): The run's toggles; None reads config.py's.
         time_series_searched (bool): Keyword-only. False says the run did not
             look for time-series pairs, instead of naming their rule.
+        category_listing_read (bool): Keyword-only. False says Kalshi's
+            category listing could not be read (the run's listing is empty).
+            Read only with per-category k on, when no listing means no pair
+            is filed and so none is kept. With it off, a missing listing
+            matters only to a set category/tag filter, which the message
+            names already.
 
     Returns:
         str: The fully formatted log message, ready to pass to logging.info().
@@ -934,7 +960,12 @@ def _no_pairs_msg(sandbox: bool = False, settings: LiveSettings | None = None, *
     """
     # The run's toggles, or config.py's for a caller that hands none
     settings = live_settings() if settings is None else settings
-    if time_series_searched:
+    # With per-category k on and no listing, the filing step kept no pair, so
+    # the entry rule decided nothing: neither it nor the clauses after it are named
+    unfiled = (time_series_searched and settings.category_k is not None
+               and not category_listing_read)
+    rule_decided = time_series_searched and not unfiled
+    if rule_decided:
         time_series = (
             "time-series: both legs worded as cumulative deadlines "
             "(“by <date>”, two different ones) with the later leg's YES ask above "
@@ -942,17 +973,28 @@ def _no_pairs_msg(sandbox: bool = False, settings: LiveSettings | None = None, *
             # In the finder's own rule-line words, so the two cannot disagree
             f"{describe_time_series_rule(settings.tier_floors, settings.spread_band)}"
         )
+    elif unfiled and sandbox:
+        # A dev run reads only the saved copy, which a production run or a
+        # backtest fetches and saves
+        time_series = ("time-series: none bought this run, because per-category k is "
+                       "on and a dev run reads only the saved copy of Kalshi's category "
+                       "listing, which could not be read (a production run or a "
+                       "backtest fetches and saves it; see the WARNING above)")
+    elif unfiled:
+        time_series = ("time-series: none bought or added to this run, because "
+                       "per-category k is on and Kalshi's category listing could not "
+                       "be read (see the WARNING above)")
     else:
         time_series = ("time-series: not searched this run, because a held market "
                        "could not be identified (see the ERROR above)")
     thresholds = time_series
-    if time_series_searched and settings.buy_min_days_to_close is not None:
+    if rule_decided and settings.buy_min_days_to_close is not None:
         # The run's "Skip if closing within", which held back every market
         # closing sooner than this
         thresholds += (f" — and both markets closing at least "
                        f"{settings.buy_min_days_to_close} days after this run")
-    if time_series_searched and (settings.exclude_categories is not None
-                                 or settings.exclude_tags is not None):
+    if rule_decided and (settings.exclude_categories is not None
+                         or settings.exclude_tags is not None):
         # The run's category/tag filter, in the "Live settings:" line's words
         thresholds += (f" — among pairs filed under the run's category/tag filter "
                        f"({describe_trade_filter(settings)})")
@@ -1151,6 +1193,76 @@ def _filter_by_category(pairs: list, settings: LiveSettings, listing_client, *,
                 "of %d series, nor any this run's pairs were filed under — check the "
                 "spelling; it excludes nothing", name, len(series_categories))
     return kept
+
+
+def _with_categories(pairs: list, settings: LiveSettings, series_categories: dict | None) -> list:
+    """
+    With per-category k on, file each pair under its Kalshi category (CandidatePair.category).
+
+    The category is the row of the run's k table the pair's k is read from.
+    Each pair a run may buy or add to (an add-on comes out of the
+    time-series finder as a candidate pair too, with held set) is filed by
+    market A's event ticker through historical.listed_category, the one
+    filing rule per-category k reads, which never guesses a category from
+    the ticker prefix. Both run modes call it right after the category/tag
+    filter and before enrichment, whose copies of each pair keep the
+    category, so compute_trade sizes each pair at the k the run's table
+    gives its category in the band of its mid spread (strategy.pair_k).
+
+    With per-category k off nothing reads a pair's category, so the pairs
+    are handed back as they came, unfiled, and nothing is logged: a run
+    with the mode off sizes, logs and records exactly what it would
+    without this step. With it on and no category listing at all (a
+    production run's /series read and its saved copy both failed, or a dev
+    run, which reads the saved copy only, found none), nothing is kept, with
+    one WARNING: the run buys and adds nothing rather than size pairs it
+    cannot file (sales, and trims through their own check, are decided
+    before). With it on, the pairs whose series the listing lacks are
+    counted in one WARNING, by series (silent at zero); they keep no
+    category, and the sizer refuses them.
+
+    Args:
+        pairs (list): CandidatePairs from the time-series finder, after the
+            category/tag filter.
+        settings (LiveSettings): The run's toggles (category_k).
+        series_categories (dict | None): Kalshi's /series listing, as the
+            run read it (historical.load_series_categories); {} or None when
+            it could not be read.
+
+    Returns:
+        list: With per-category k on, copies of the pairs, each with its
+            category (None when the listing lacks its series), in their
+            original order, or [] with no listing; with it off, the pairs
+            themselves.
+    """
+    if settings.category_k is None:
+        # Nothing reads the category with the mode off: the pairs as they came
+        return pairs
+    if not series_categories:
+        logging.warning("Per-category k is on but Kalshi's category listing could not be "
+                        "read: no pair is bought or added to this run")
+        return []
+    # Cross-module: the one filing rule per-category k reads (no ticker-prefix guess)
+    filed = [dc_replace(pair, category=listed_category(pair.market_a.event_ticker,
+                                                        series_categories))
+             for pair in pairs]
+    # The series of the pairs filed under no category, which the sizer refuses
+    unlisted: Counter = Counter()
+    for pair in filed:
+        if pair.category is None:
+            event = pair.market_a.event_ticker
+            # Cross-module: market A's literal series, the key the listing files by
+            series = series_ticker(event) if isinstance(event, str) else ""
+            unlisted[series or "(no event ticker)"] += 1
+    if unlisted:
+        named = [name for name, _ in unlisted.most_common(CATEGORY_FILTER_MAX_NAMED_SERIES)]
+        more = len(unlisted) - len(named)
+        logging.warning(
+            "Per-category k: %d candidate pair(s) have no category, because their series is "
+            "not in Kalshi's /series listing, so the k table gives them no k and they are "
+            "not bought or added to (series: %s%s)", sum(unlisted.values()),
+            ", ".join(named), f", and {more} more" if more else "")
+    return filed
 
 
 def print_pairs_table(candidate_pairs: list, display_specs: dict) -> None:
@@ -1441,8 +1553,10 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     its switch. --buy-min-days-to-close N sets the run's "Skip if closing
     within" days and --no-buy-min-days-to-close turns it off; it needs no
     switch. --category-k JSON sets the run's per-category k table, read by
-    config.load_k_table_json (a refused table is exit 2, naming the problem),
-    and --no-category-k turns per-category k off. A table needs the toggles
+    config.load_k_table_json (a refused table is exit 2, naming the problem):
+    the run then sizes, adds to and trims each pair at its own k from it, and
+    keeps its k (--interval-discount) but uses it nowhere.
+    --no-category-k turns per-category k off. A table needs the toggles
     config.CATEGORY_K_FIXED_TOGGLES holds fixed at their values, saved or
     given, so one laid over saved defaults that break them is refused,
     naming each. A saved file an older version wrote (holding add_to_held_pairs,
@@ -1623,9 +1737,10 @@ def _log_live_settings(settings: LiveSettings, reference: LiveSettings, *,
     defaults, "(config: X)" against a reference built from config.py (tests
     and direct calls only). Only a real-money run WARNs about a departure,
     and, with Rebalance yes, when a lower size cap or a higher k would make
-    it sell more of the held pairs (config.rebalance_change_warnings, which
-    also compares the k of a per-category k table cell by cell, and names
-    turning the table off for pairs whose series has no Kalshi category).
+    it sell more of the held pairs (config.rebalance_change_warnings: the
+    run's single k while neither side has a per-category k table, and
+    otherwise the k a held pair is trimmed at, cell by cell, naming turning
+    the table off for pairs whose series has no Kalshi category).
     Resolves neither object itself (TestLiveSettingsReachEverySite).
 
     Args:
@@ -1653,8 +1768,8 @@ def _log_live_settings(settings: LiveSettings, reference: LiveSettings, *,
                 "flags, not the saved defaults")
     if real_money:
         # With Rebalance yes, a lower cap or a higher k (the run's single k,
-        # or any cell of a per-category k table) can sell more of the held
-        # pairs: warn before any trim is made
+        # or the k a held pair is trimmed at in any cell of a per-category k
+        # table) can sell more of the held pairs: warn before any trim is made
         for text in rebalance_change_warnings(reference, settings):
             logging.warning("Live settings: %s", text)
     # A setting that empties part of the strategy or lifts one pair's stake
@@ -1674,6 +1789,10 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     time-series finder sees no market that stops trading sooner than that
     many days after the moment the run read the markets
     (scanner.filter_markets_closing_far_enough), as in a production run.
+    With per-category k on, each pair is filed under its Kalshi category
+    from the cached /series listing (_with_categories) and sized at the k
+    the run's table gives its category in the band of its mid spread, as in
+    a production run; with no cached listing the run then buys nothing.
     It logs the process's peak memory (memory_use.log_peak_rss) after the
     market fetch, beside the number of markets kept, and after pair finding.
 
@@ -1736,7 +1855,8 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
         return EXIT_NO_TRADEABLE_SHARDS
 
     # Kalshi's /series listing, the cached copy only (the sandbox key never signs
-    # a production request): what the category/tag filter files each pair by
+    # a production request): what the category/tag filter, and per-category k,
+    # file each pair by
     series_categories = load_series_categories(None)
     # Each series' fee multiplier, from the same cached copy (each leg's fee reads it when confirmed)
     fee_multipliers = load_series_fee_multipliers(None)
@@ -1763,6 +1883,9 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     # sandbox key never signs a prod request
     candidate_pairs   = _filter_by_category(candidate_pairs, settings, None,
                                             series_categories=series_categories)
+    # With per-category k on, file each pair by category, on the same listing:
+    # the row of the run's k table its k is read from (off: the pairs pass unfiled)
+    candidate_pairs   = _with_categories(candidate_pairs, settings, series_categories)
     # Price each pair from its order book, up to what one trade's budget could buy
     candidate_pairs   = enrich_with_orderbook_prices(
         client, candidate_pairs, portfolio_value_cents, settings=settings,
@@ -1773,10 +1896,13 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
         # BS-26: write_dev_simulation() already logs "Dev simulation written: %s" —
         # this line carries the qualifier (why the file is empty) instead of
         # repeating the artifact path a second time. The thresholds come from
-        # _no_pairs_msg, handed the run's settings, so they match the rule the run applied.
+        # _no_pairs_msg, handed the run's settings, so they match the rule the
+        # run applied; with per-category k on and no listing, it names the
+        # missing listing instead of the rule.
         logging.info(
             "%s Simulation file will contain headers only.",
-            _no_pairs_msg(sandbox=True, settings=settings),
+            _no_pairs_msg(sandbox=True, settings=settings,
+                          category_listing_read=bool(series_categories)),
         )
         # Write an empty simulation file so the run is still recorded
         write_dev_simulation([], [], sandbox_balance_cents)
@@ -1899,10 +2025,15 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     then the filter leaves out any pair whose series the copy lacks): the
     category/tag filter
     and, handed a report (--result-file), each trade's category and tag in
-    the report read it. Each market's fee multiplier, from the same cache
+    the report read it, and with per-category k on it files each pair the
+    run may buy or add to, and each held pair a Kelly trim looks at, under
+    the category its k is read from (_with_categories, seller.plan_trims).
+    Each market's fee multiplier, from the same cache
     file, is set right after (_attach_fee_multipliers), before the sale
     block, whose fees read it as every leg's does. With no listing a trade's
-    category is left unknown.
+    category is left unknown, and with per-category k on nothing is bought,
+    added to or trimmed (nor sold by the take-profit rule, whose sell level
+    per-category k holds off, listing or not).
 
     Args:
         client: KalshiClient for production, from auth.build_client("prod").
@@ -2038,7 +2169,8 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # Kalshi's /series listing, fetched again every production run, so a
     # series Kalshi added since the last run is filed by its real category
     # and tag (the saved copy is used only when the fetch fails):
-    # what the category/tag filter and the run result file a pair by. Read
+    # what the category/tag filter, the run result and per-category k (for a
+    # purchase, an add-on or a Kelly trim) file a pair by. Read
     # first, because its fetch writes the cache file the fee multipliers
     # below are read from
     series_categories = load_series_categories(client)
@@ -2128,12 +2260,13 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
                     # Cross-module: part sales of the exact held time-series pairs and
                     # lone legs grown past their Kelly share (read-only requests), sized
                     # on the start-of-run cash and value, skipping the take-profit
-                    # plans' positions, whose sales go first
+                    # plans' positions, whose sales go first; with per-category k on,
+                    # each held pair is filed by the listing read above to find its k
                     plans = plans + plan_trims(
                         client, held_positions, held_labels, markets_by_ticker,
                         settings=settings, now=moment, cash_cents=cash_cents,
                         positions_value_cents=checked_value_cents,
-                        skip=_plan_tickers(plans))
+                        skip=_plan_tickers(plans), series_categories=series_categories)
             if plans and not args.dry_run:
                 # Recorded before the first sale order, as before the first buy
                 report.submission_started = True
@@ -2334,6 +2467,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # dropped pair costs no book request
     candidate_pairs   = _filter_by_category(candidate_pairs, settings, client,
                                             series_categories=series_categories)
+    # With per-category k on, file each pair by category (add-ons too), on the
+    # same listing: the row of the run's k table its k is read from (off: the
+    # pairs pass unfiled)
+    candidate_pairs   = _with_categories(candidate_pairs, settings, series_categories)
     # Price each pair from its order book, up to what one trade's budget could buy
     candidate_pairs   = enrich_with_orderbook_prices(
         client, candidate_pairs, portfolio_value_cents, settings=settings,
@@ -2341,9 +2478,11 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     )
 
     if not candidate_pairs:
-        # Names the run's entry rule, or says time-series was not searched
+        # Names the run's entry rule, or says time-series was not searched, or
+        # (per-category k on) that the category listing could not be read
         message = (_no_pairs_msg(settings=settings,
-                                 time_series_searched=held_ladders is not None)
+                                 time_series_searched=held_ladders is not None,
+                                 category_listing_read=bool(series_categories))
                    + sale_note)
         logging.info("%s", message)
         report.message = message
@@ -2731,7 +2870,9 @@ def _build_parser() -> argparse.ArgumentParser:
     category_k.add_argument(
         "--category-k", default=None, metavar="JSON",
         help="Turn per-category k on for this run with this table (a k for each Kalshi "
-             "category in each band of mid spread): its JSON text, as "
+             "category in each band of mid spread): each pair is sized, added to and "
+             "trimmed at its own k from it, and the run's k (--interval-discount) is "
+             "kept but unused. Give its JSON text, as "
              "config.k_table_text writes it, in one argument of at most "
              f"{K_TABLE_MAX_BYTES} bytes (quote it in a shell). Text that is not such "
              f"a table is refused. Needs {held}, saved or given (default: the saved live "

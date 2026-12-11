@@ -31,6 +31,16 @@ Purpose:
     saved_live_defaults). TestCategoryFilter covers main._filter_by_category
     and main._pair_labels, the filing rule it shares with the run result.
 
+    On per-category k (a k for each Kalshi category and band of mid spread):
+    TestLiveSettingsReachEverySite runs both modes with a k table too, each
+    pair sized at its own cell's k. TestPerCategoryKInARun covers
+    main._with_categories, which files each pair a run may buy or add to by
+    its earlier market's series in Kalshi's /series listing, and whole runs:
+    with no listing nothing is bought, added to or trimmed; a pair whose
+    series is not listed is neither sized, added to nor trimmed; with the
+    mode off a run is what it would be with no filing step; and a dry run
+    trims a held pair at its cell's k.
+
     On the live-run lock: TestRunLock pins that a production run that sends
     orders holds run_lock's machine-wide lock from before it builds a client
     until main() ends, and stops with EXIT_RUN_IN_PROGRESS when another run
@@ -364,6 +374,56 @@ class TestNoPairsMsg:
                     settings=filtered)
         assert main._no_pairs_msg(settings=on, time_series_searched=False) == (
             main._no_pairs_msg(settings=plain, time_series_searched=False))
+
+    # The clause a production run with per-category k on and no category
+    # listing ends on, and a dev run's, which reads only the saved copy
+    _NO_LISTING_CLAUSE = (
+        "time-series: none bought or added to this run, because per-category k is on and "
+        "Kalshi's category listing could not be read (see the WARNING above)")
+    _NO_LISTING_DEV_CLAUSE = (
+        "time-series: none bought this run, because per-category k is on and a dev run "
+        "reads only the saved copy of Kalshi's category listing, which could not be read "
+        "(a production run or a backtest fetches and saves it; see the WARNING above)")
+
+    def test_with_per_category_k_on_and_no_listing_the_listing_is_named(self):
+        # The filing step (_with_categories) kept no pair, so the message names
+        # the missing listing and its WARNING, never the entry rule
+        on = dataclasses.replace(live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
+                                 category_k=_run_k_table())
+        rule = config.describe_time_series_rule(on.tier_floors, on.spread_band)
+        assert main._no_pairs_msg(settings=on, category_listing_read=False) == (
+            f"No qualifying pairs found ({self._NO_LISTING_CLAUSE}).")
+        assert main._no_pairs_msg(sandbox=True, settings=on, category_listing_read=False) == (
+            f"No qualifying pairs found in sandbox ({self._NO_LISTING_DEV_CLAUSE}).")
+        # With the listing read, the same settings name the entry rule, as by default
+        read = main._no_pairs_msg(settings=on, category_listing_read=True)
+        assert read == main._no_pairs_msg(settings=on)
+        assert read.endswith(f"{rule}).") and "category listing" not in read
+        # A run that did not search for time-series pairs names only that, never the listing
+        for sandbox in (True, False):
+            skipped = main._no_pairs_msg(sandbox=sandbox, settings=on,
+                                         time_series_searched=False)
+            assert main._no_pairs_msg(sandbox=sandbox, settings=on, time_series_searched=False,
+                                      category_listing_read=False) == skipped
+            assert "not searched this run" in skipped and "category listing" not in skipped
+
+    def test_with_per_category_k_off_no_listing_changes_no_message(self):
+        # With the mode off the message never names the listing, read or not,
+        # whatever clauses the settings add: a missing listing then keeps pairs
+        # out only through a set category/tag filter, whose own WARNING says so
+        # and which the message names
+        plain = LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
+                             size_cap=0.2)
+        for settings in (plain, dataclasses.replace(plain, buy_min_days_to_close=7),
+                         dataclasses.replace(plain, exclude_categories=("Economics",))):
+            for searched in (True, False):
+                for sandbox in (True, False):
+                    message = main._no_pairs_msg(sandbox=sandbox, settings=settings,
+                                                 time_series_searched=searched)
+                    assert main._no_pairs_msg(sandbox=sandbox, settings=settings,
+                                              time_series_searched=searched,
+                                              category_listing_read=False) == message
+                    assert "category listing" not in message
 
 
 @pytest.fixture
@@ -1056,11 +1116,15 @@ class TestLiveSettingsFlags:
         seen = _main_with(monkeypatch, ["--mode", "prod", "--no-category-k"])
         assert seen["code"] == EXIT_OK and seen["reference"] == saved
         assert seen["settings"] == dataclasses.replace(saved, category_k=None)
-        # Only its own row is marked, and the k row carries no note
+        # Only its own row is marked, and k is no longer noted unused: with the
+        # table off, every pair is sized and trimmed at the run's k again
         line = describe_live_settings(seen["settings"], seen["reference"])
         assert line.endswith(f"| per-category k off (default: on (table "
                              f"{saved.category_k.digest}, 1 category, k 0.80-0.80))")
         assert line.count("(default:") == 1 and "unused" not in line
+        # ... while the saved defaults, table on, note it
+        assert f"| k {saved.interval_discount:g} (unused: per-category k on) |" in (
+            describe_live_settings(saved))
 
     # Each table text the one strict reader refuses, and the words of its refusal
     _REFUSED_TABLES = [
@@ -4526,6 +4590,55 @@ class TestRunProdLiveV2Replay:
         client.create_order_without_preload_content.assert_not_called()
 
 
+def _run_k_table() -> config.KTable:
+    """
+    The per-category k table the live-shape replays run on with per-category k on.
+
+    12 candidates make a cell's own k. Economics (the TS pair's series EVT,
+    when a test lists it so; its mid spread is 0.30) measured its own k of
+    0.6 in the band of mid spread from 0.2 to 0.4, and Politics (the main
+    pair's MAINEVT; mid spread 0.45) its own 0.5 in the band from 0.4 to 0.6.
+    Every other cell holds too few candidates and reads its band's own k
+    (0.65, 0.7, 0.8, 0.85 and 0.95 from the lowest band up), and the whole
+    table measured 0.7: no k the replays size a listed pair at is a band's,
+    config.py's pinned 0.75 or a run's 0.9.
+
+    Returns:
+        config.KTable: The table.
+    """
+    def own(count: int, k: float) -> config.KCell:
+        """
+        A cell that uses its own k, measured on `count` candidates.
+
+        Args:
+            count (int): How many candidates it measured.
+            k (float): Their k.
+
+        Returns:
+            config.KCell: The cell.
+        """
+        return config.KCell(count=count, measured=k, k=k, source="own")
+
+    bands = (own(100, 0.65), own(100, 0.7), own(100, 0.8), own(100, 0.85), own(100, 0.95))
+
+    def few(band: int) -> config.KCell:
+        """
+        A cell of 5 candidates, too few, so it holds its band's k.
+
+        Args:
+            band (int): The band's index, 0 for the lowest mid spreads.
+
+        Returns:
+            config.KCell: The cell.
+        """
+        return config.KCell(count=5, measured=0.3, k=bands[band].k, source="band")
+
+    return config.KTable(
+        cells=(("Economics", (few(0), own(40, 0.6), few(2), few(3), few(4))),
+               ("Politics", (few(0), few(1), own(40, 0.5), few(3), few(4)))),
+        bands=bands, overall=own(500, 0.7), min_count=12.0, built_from="the replays' table")
+
+
 @pytest.mark.usefixtures("pinned_config_toggles")
 class TestLiveSettingsReachEverySite:
     """The runtime tripwire behind test_strategy.py's
@@ -4543,7 +4656,16 @@ class TestLiveSettingsReachEverySite:
     Its "Skip if closing within" is 3 days, the shortest choice that differs
     from the pinned off. The replay's markets close on fixed dates (_CLOSE,
     2026-12-01, and _CLOSE_LATE), so main's clock is pinned (_MOMENT) well
-    before them, and no run here reads today's date."""
+    before them, and no run here reads today's date.
+
+    A second case, _TABLE_SETTINGS, runs with per-category k on: a k table
+    (_run_k_table), with the eight toggles a table holds fixed at their
+    fixed values, which leaves seven of them equal to config.py's pinned
+    ones, so its check is its own (_assert_the_table_case_departs): every
+    toggle a table leaves free, the table and tier floors differ, and the
+    eight are at their fixed values. There each pair is filed under its
+    listed category and every sizing site reads that category's k, never
+    the run's own k of 0.9."""
 
     # 30 days before the earlier markets close: every "Skip if closing within"
     # choice passes every market of the replay
@@ -4561,6 +4683,22 @@ class TestLiveSettingsReachEverySite:
                              rebalance=True,
                              min_price_move=0.10, rebalance_min_days_to_maturity=7,
                              sell_at=0.85, sell_min_days=3, buy_min_days_to_close=3)
+
+    # Per-category k on: the eight toggles a table holds at their fixed
+    # values (so no category is excluded, nothing is sold by the take-profit
+    # rule and there is no minimum price move), and the toggles it leaves
+    # free moved from config.py's pinned ones as _SETTINGS moves them. The
+    # run's own k of 0.9 is kept but never read: at it the main pair's
+    # Kelly fraction would fall under the cap and the TS pair's under 0.25
+    _TABLE_SETTINGS = LiveSettings(**config.CATEGORY_K_FIXED_TOGGLES, interval_discount=0.9,
+                                   size_cap=0.35, rebalance=True,
+                                   rebalance_min_days_to_maturity=7,
+                                   category_k=_run_k_table())
+    # With _LISTING, the category each pair's earlier market is filed under
+    # by mode: the tick pair's under Sports, the shard pair's and (in dev,
+    # where the held market is not left out) the held pair's under none
+    _TABLE_FILED = {_TICKER_TS_EARLY: "Economics", _TICKER_MAIN_EARLY: "Politics",
+                    _TICKER_TICK_A: "Sports", _TICKER_SHARD_A: None}
 
     # The cached /series listing: the TS pair's series (EVT) and the main
     # pair's (MAINEVT) under categories _SETTINGS keeps, the tick pair's under
@@ -4605,7 +4743,8 @@ class TestLiveSettingsReachEverySite:
             reference (LiveSettings | None): Keyword-only. The defaults the
                 run's toggles depart from; None reads config.py's toggles
                 (live_settings()) before the tripwire, and every toggle must
-                then differ from settings'.
+                then differ from settings' (with a per-category k table, as
+                _assert_the_table_case_departs checks).
             balance_payload (dict | None): Keyword-only. The balance reply;
                 None is _LIVE_BALANCE_PAYLOAD.
 
@@ -4621,9 +4760,13 @@ class TestLiveSettingsReachEverySite:
         balance_payload = _LIVE_BALANCE_PAYLOAD if balance_payload is None else balance_payload
         if reference is None:
             # config.py's toggles, read before the tripwire; every toggle must
-            # differ (per-category k is off on both: neither can hold a table)
+            # differ (per-category k is off on both: neither can hold a table),
+            # or with a table every one it leaves free
             reference = live_settings()
-            _assert_every_toggle_differs(settings, reference)
+            if settings.category_k is None:
+                _assert_every_toggle_differs(settings, reference)
+            else:
+                self._assert_the_table_case_departs(settings, reference)
 
         client = _live_shape_client(
             monkeypatch, balance_payload=balance_payload, include_time_series=True,
@@ -4741,7 +4884,9 @@ class TestLiveSettingsReachEverySite:
         if mode == "prod":
             assert len(captured["plan_sales"]) == 1
             assert captured["plan_sales"][0] is settings
-            assert settings.sell_at is not None
+            # A table holds selling off; the sale step is asked all the same,
+            # since the run trims
+            assert (settings.sell_at is None) is (settings.category_k is not None)
         else:
             assert "plan_sales" not in captured
         # A production run that trims asks the trim planner once when Kalshi's
@@ -4767,21 +4912,69 @@ class TestLiveSettingsReachEverySite:
             assert pairs_to_add == {} and add_on_keywords["settings"] is settings
         else:
             assert captured["plan_add_ons"] == []
-        # The filter ran once, on the run's settings, keeping both pairs and only them
+        # The filter ran once, on the run's settings
         ((pairs, filter_settings, listing_client, kept),) = captured["filter"]
         assert filter_settings is settings
         assert listing_client is (client if mode == "prod" else None)
-        assert {p.market_a.ticker for p in kept} == {_TICKER_TS_EARLY, _TICKER_MAIN_EARLY}
-        assert len(pairs) > len(kept)
-        assert (f"Category/tag filter ({config.describe_trade_filter(settings)}): kept 2 of "
-                f"{len(pairs)} candidate pairs") in caplog.text
-        # ... before enrichment, which was handed exactly the pairs it kept
         (enriched,) = captured["enriched"]
-        assert [id(p) for p in enriched] == [id(p) for p in kept]
+        if settings.category_k is None:
+            # ... keeping both pairs and only them
+            assert {p.market_a.ticker for p in kept} == {_TICKER_TS_EARLY, _TICKER_MAIN_EARLY}
+            assert len(pairs) > len(kept)
+            assert (f"Category/tag filter ({config.describe_trade_filter(settings)}): kept 2 "
+                    f"of {len(pairs)} candidate pairs") in caplog.text
+            # ... before enrichment, which was handed exactly the pairs it kept
+            assert [id(p) for p in enriched] == [id(p) for p in kept]
+            assert "Per-category k" not in caplog.text
+        else:
+            # ... excluding nothing, so it kept every pair and said nothing
+            assert kept == pairs and "Category/tag filter" not in caplog.text
+            # Each was then filed under its earlier market's listed category,
+            # and enrichment handed the filed copies, in the same order
+            assert [dataclasses.replace(p, category=None) for p in enriched] == kept
+            filed = {**self._TABLE_FILED, **({_TICKER_HELD_A: None} if mode == "dev" else {})}
+            assert {p.market_a.ticker: p.category for p in enriched} == filed
+            unlisted = "SHARDEVT, HELDEVT" if mode == "dev" else "SHARDEVT"
+            assert [r.getMessage() for r in caplog.records
+                    if r.getMessage().startswith("Per-category k")] == [
+                f"Per-category k: {unlisted.count(', ') + 1} candidate pair(s) have no "
+                "category, because their series is not in Kalshi's /series listing, so the "
+                f"k table gives them no k and they are not bought or added to (series: "
+                f"{unlisted})"]
         # ... from the fresh cached listing, with no request and no WARNING
         assert series_requests == []
         assert "Series category" not in caplog.text
         return settings, reference, calls, captured
+
+    @staticmethod
+    def _assert_the_table_case_departs(settings: LiveSettings,
+                                       reference: LiveSettings) -> None:
+        """
+        Assert a run with a k table moves every toggle a table leaves free, and holds the rest.
+
+        A per-category k table needs the eight toggles
+        config.CATEGORY_K_FIXED_TOGGLES names at their fixed values, and
+        config.py's pinned toggles hold seven of them there too (tier floors
+        aside), so _assert_every_toggle_differs cannot pass for such a run.
+        This checks that the eight are at their fixed values and that the
+        toggles which differ from the reference are exactly every toggle a
+        table leaves free, the table itself and tier floors.
+
+        Args:
+            settings (LiveSettings): The run's settings, with a table.
+            reference (LiveSettings): config.py's pinned toggles, with none.
+
+        Raises:
+            AssertionError: When a toggle is not where the case needs it.
+        """
+        assert settings.category_k is not None and reference.category_k is None
+        assert _can_hold_a_table(settings)
+        differ = {name for name in config.LIVE_TOGGLE_FIELDS
+                  if getattr(settings, name) != getattr(reference, name)}
+        free = set(config.LIVE_TOGGLE_FIELDS) - set(config.CATEGORY_K_FIXED_TOGGLES)
+        assert free == {"interval_discount", "size_cap", "rebalance",
+                        "rebalance_min_days_to_maturity", "category_k"}
+        assert differ == free | {"tier_floors"}
 
     @staticmethod
     def _arg(call, index, keyword):
@@ -4801,15 +4994,25 @@ class TestLiveSettingsReachEverySite:
                            (("scanner", "max_kelly_fraction"), 1)):
             for call in calls[key]:
                 assert arg(call, index, "settings") is settings, key
-        for call in calls[("strategy", "time_series_profit_prob")]:
-            assert arg(call, 1, "k") == settings.interval_discount
+        if settings.category_k is None:
+            for call in calls[("strategy", "time_series_profit_prob")]:
+                assert arg(call, 1, "k") == settings.interval_discount
+        else:
+            # Each pair's forecast reads its own cell's k, at its mid spread:
+            # the TS pair's Economics 0.6 at 0.30, the main pair's Politics 0.5
+            # at 0.45, never the run's own k
+            forecasts = {(round(arg(call, 0, "spread"), 9), arg(call, 1, "k"))
+                         for call in calls[("strategy", "time_series_profit_prob")]}
+            assert forecasts == {(0.3, 0.6), (0.45, 0.5)}
+            assert settings.interval_discount not in {k for _spread, k in forecasts}
         for key in (("strategy", "pair_size_cap"), ("config", "pair_size_cap")):
             for call in calls[key]:
                 assert arg(call, 1, "size_cap") == settings.size_cap, key
                 # The pair type and the per-trade cap, and nothing else
                 assert len(call[0]) + len(call[1]) == 2, (key, call)
         # Enrichment's affordability bound is the run's: its 0.35 cap, below
-        # the 0.4 (1 - k) every time-series stake stays under
+        # the 1 - k every time-series stake stays under (0.4 at the run's k of
+        # 0.6; with a table, 0.5 at the table's smallest k, Politics' 0.5)
         bounds = {arg(c, 2, "fraction") for c in calls[("scanner", "max_affordable_pairs")]}
         assert bounds == {0.35}
         assert {arg(c, 0, "pair_type") for c in calls[("scanner", "max_kelly_fraction")]} == {
@@ -4881,23 +5084,66 @@ class TestLiveSettingsReachEverySite:
         assert "This PRODUCTION run overrides" not in caplog.text
 
     @pytest.mark.parametrize("mode", ["prod", "dev"])
+    def test_a_run_with_a_k_table_sizes_each_pair_at_its_own_k(self, monkeypatch, caplog,
+                                                               mode):
+        settings, reference, calls, captured = self._run_under_the_tripwire(
+            monkeypatch, caplog, mode, settings=self._TABLE_SETTINGS)
+        self._assert_every_site_read_the_runs_settings(settings, calls)
+
+        results = captured["results"]
+        assert {r.status for r in results} == {"simulated"}
+        by_ticker = {r.spec.pair.market_a.ticker: r.spec for r in results}
+        assert set(by_ticker) == {_TICKER_TS_EARLY, _TICKER_MAIN_EARLY}
+        ts, main_spec = by_ticker[_TICKER_TS_EARLY], by_ticker[_TICKER_MAIN_EARLY]
+        # Each pair is sized at its own cell's k, which its spec records: the
+        # k the rule gives its category at its mid spread
+        assert (ts.pair.category, ts.interval_discount) == ("Economics", 0.6)
+        assert (main_spec.pair.category, main_spec.interval_discount) == ("Politics", 0.5)
+        for spec in (ts, main_spec):
+            assert spec.interval_discount == config.pair_interval_discount(
+                settings, spec.pair.category, spec.pair.mid_spread)
+        assert ts.kelly_p == pytest.approx(1 - 0.6 * 0.30)
+        assert main_spec.kelly_p == pytest.approx(1 - 0.5 * 0.45)
+        # So the TS pair's Kelly fraction sits between 0.25 and the 35% cap,
+        # and the main pair's own is above the cap, which binds it
+        assert 0.25 < ts.kelly_fraction < 0.35
+        assert main_spec.kelly_fraction == settings.size_cap
+        assert "No size fits" not in caplog.text and "No k for" not in caplog.text
+        assert "Pre-execution check raised" not in caplog.text
+        # The echo marks the six toggles that differ from config.py's (the
+        # table, tier floors and the four toggles a table leaves free), and
+        # says the run's own k goes unused
+        echo = f"Live settings: {describe_live_settings(settings, reference)}"
+        assert echo in caplog.text and echo.count("(config:") == 6
+        assert "(unused: per-category k on)" in echo
+        assert "This PRODUCTION run overrides" not in caplog.text
+
+    @pytest.mark.parametrize("table", [False, True], ids=["one k", "a k table"])
+    @pytest.mark.parametrize("mode", ["prod", "dev"])
     def test_the_trim_planner_is_handed_the_runs_settings_cash_and_value(
-        self, monkeypatch, caplog, mode,
+        self, monkeypatch, caplog, mode, table,
     ):
         # Kalshi values the positions at $1.50 (kept: 3 contracts can back $3.00).
-        # Production hands the trim planner its settings, the cash on every shard
-        # and that value; dev holds nothing and never trims
+        # Production hands the trim planner its settings, the cash on every shard,
+        # that value and the run's one read of Kalshi's /series listing (which
+        # files each held pair under a category with per-category k on); dev
+        # holds nothing and never trims
         balance = {**_LIVE_BALANCE_PAYLOAD, "portfolio_value": 150}
         settings, _reference, calls, captured = self._run_under_the_tripwire(
-            monkeypatch, caplog, mode, balance_payload=balance)
+            monkeypatch, caplog, mode, balance_payload=balance,
+            settings=self._TABLE_SETTINGS if table else None)
         self._assert_every_site_read_the_runs_settings(settings, calls)
-        assert (settings.rebalance, settings.min_price_move) == (True, 0.10)
+        assert (settings.rebalance, settings.min_price_move) == (
+            (True, None) if table else (True, 0.10))
         if mode == "dev":
             assert captured["plan_trims"] == []
             return
         [call] = captured["plan_trims"]
         assert call["settings"] is settings
         assert call["cash_cents"] == 1_024_900 and call["positions_value_cents"] == 150
+        assert call["series_categories"] == {
+            "EVT": ("Economics", ("Inflation", "Fed")), "MAINEVT": ("Politics", ("Elections",)),
+            "TICKEVT": ("Sports", ("Soccer",))}
         # No take-profit plan, so no pair is left out of the trim
         assert call["skip"] == frozenset()
         # HELD-A, held alone with no cost listed, is no pair: nothing is trimmed
@@ -4906,12 +5152,15 @@ class TestLiveSettingsReachEverySite:
         assert "Pairs to trim this run: 0 of 0" in caplog.text
         captured["client"].get_fills_without_preload_content.assert_not_called()
 
-    def _saved_and_resolved(self) -> tuple[LiveSettings, LiveSettings]:
+    def _saved_and_resolved(self, saved: LiveSettings) -> tuple[LiveSettings, LiveSettings]:
         """
-        Save _SETTINGS as the live defaults and resolve them as main() does.
+        Save these settings as the live defaults and resolve them as main() does.
 
         Through main._resolve_live_settings, with the scheduler's argv plus
         --dry-run (no toggle flag), before any tripwire is in place.
+
+        Args:
+            saved (LiveSettings): The settings to save: _SETTINGS or _TABLE_SETTINGS.
 
         Returns:
             tuple[LiveSettings, LiveSettings]: (the run's settings, the saved
@@ -4919,21 +5168,27 @@ class TestLiveSettingsReachEverySite:
         """
         cfg = live_settings()
         # Every toggle of the saved defaults differs from config.py's (per-category
-        # k is off on both: neither can hold a table)
-        _assert_every_toggle_differs(self._SETTINGS, cfg)
-        config.save_live_defaults(self._SETTINGS, source="a note")
+        # k is off on both: neither can hold a table), or with a table every
+        # one it leaves free
+        if saved.category_k is None:
+            _assert_every_toggle_differs(saved, cfg)
+        else:
+            self._assert_the_table_case_departs(saved, cfg)
+        config.save_live_defaults(saved, source="a note")
         args = SimpleNamespace(mode="prod", dry_run=True)
         settings, reference = main._resolve_live_settings(args, MagicMock())
-        assert settings == reference == self._SETTINGS
+        assert settings == reference == saved
         assert reference.origin.startswith("live_defaults.json, saved ")
         assert reference.origin.endswith(" from a note")
         return settings, reference
 
+    @pytest.mark.parametrize("table", [False, True], ids=["one k", "a k table"])
     @pytest.mark.parametrize("mode", ["prod", "dev"])
     def test_a_run_from_saved_defaults_reads_them_at_every_site(
-        self, monkeypatch, caplog, mode,
+        self, monkeypatch, caplog, mode, table,
     ):
-        settings, reference = self._saved_and_resolved()
+        settings, reference = self._saved_and_resolved(
+            self._TABLE_SETTINGS if table else self._SETTINGS)
         settings, reference, calls, captured = self._run_under_the_tripwire(
             monkeypatch, caplog, mode, settings=settings, reference=reference)
         self._assert_every_site_read_the_runs_settings(settings, calls)
@@ -4942,6 +5197,11 @@ class TestLiveSettingsReachEverySite:
         assert {r.spec.pair.market_a.ticker for r in results} == {_TICKER_TS_EARLY,
                                                                   _TICKER_MAIN_EARLY}
         assert {r.spec.pair.pair_type for r in results} == {"time_series"}
+        # The saved table reached the sizer: each pair at its own cell's k, or
+        # every pair at the run's one k
+        assert {r.spec.pair.market_a.ticker: r.spec.interval_discount for r in results} == (
+            {_TICKER_TS_EARLY: 0.6, _TICKER_MAIN_EARLY: 0.5} if table
+            else dict.fromkeys((_TICKER_TS_EARLY, _TICKER_MAIN_EARLY), 0.6))
         # The run names the saved file, and its settings carry no mark: no flag moved one
         assert f"Live defaults: {reference.origin}" in caplog.text
         echo = f"Live settings: {describe_live_settings(settings, reference)}"
@@ -4977,6 +5237,461 @@ class TestLiveSettingsReachEverySite:
         assert config.describe_time_series_rule(False, (0.0, 0.5)) in line, line
         assert config.describe_time_series_rule(True, (0.0, 1.0)) not in line, line
         assert ("in sandbox" in line) is (mode == "dev")
+
+
+@pytest.mark.usefixtures("pinned_config_toggles")
+class TestPerCategoryKInARun:
+    """With per-category k on, a live run files each pair it may buy or add
+    to under its earlier market's category in Kalshi's /series listing
+    (main._with_categories, through historical.listed_category) and sizes it
+    at that category's k from the table, and a Kelly trim files each held
+    pair the same way (seller.plan_trims). A pair whose series the listing
+    lacks is neither sized, added to nor trimmed, and one WARNING counts
+    such pairs by series; a run whose listing could not be read buys, adds
+    to and trims nothing, though with Rebalance on it still asks its sale
+    step. With the mode off the listing files nothing: a run trades and
+    logs exactly what it would with the filing step left out, whatever the
+    listing holds.
+
+    The runs use the live-shape client (_live_shape_client) and _run_k_table:
+    the TS pair (series EVT, mid spread 0.30) is sized at Economics' own
+    0.6 when EVT is listed under Economics, the main pair (MAINEVT, 0.45)
+    at Politics' own 0.5. Per-category k holds "Skip if closing within" off,
+    so no run here reads the date."""
+
+    # Kalshi's /series listing for the helper's own pairs, as
+    # load_series_categories gives it (series -> (category, tags)): one
+    # series under Politics, the later markets' KXLATER under Sports, and
+    # one listed with no category
+    _LISTING = {"KXPOL": ("Politics", ("Elections",)), "KXLATER": ("Sports", ()),
+                "KXBLANK": ("", ())}
+    # The live-shape replay's listing with every tradeable pair's series in it
+    _RUN_LISTING = {"EVT": ["Economics", []], "MAINEVT": ["Politics", []],
+                    "TICKEVT": ["Sports", []]}
+    _NO_LISTING = ("Per-category k is on but Kalshi's category listing could not be read: no "
+                   "pair is bought or added to this run")
+    _NO_TRIM_LISTING = ("Not trimming any held pair this run: per-category k is on but "
+                        "Kalshi's category listing could not be read, so no held pair's "
+                        "category, and so no k to trim it at, is known")
+    _TS_TITLE = "ts event | will z happen by ? | outcome"
+
+    @staticmethod
+    def _on(**changes) -> LiveSettings:
+        """
+        config.py's pinned toggles with per-category k on (_run_k_table).
+
+        Args:
+            **changes: Other LiveSettings fields to replace.
+
+        Returns:
+            LiveSettings: The settings, the eight toggles a table holds at their fixed values.
+        """
+        return dataclasses.replace(live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
+                                   category_k=_run_k_table(), **changes)
+
+    @staticmethod
+    def _unlisted(series: str) -> str:
+        """
+        The WARNING that counts the pairs with no category, for the series named.
+
+        Args:
+            series (str): The series, as the line names them ("A, B").
+
+        Returns:
+            str: The line, counting one pair a series.
+        """
+        return (f"Per-category k: {series.count(', ') + 1} candidate pair(s) have no category, "
+                "because their series is not in Kalshi's /series listing, so the k table "
+                f"gives them no k and they are not bought or added to (series: {series})")
+
+    @staticmethod
+    def _pair(event_ticker, title: str = "pair", *, held=None,
+              category: str | None = None) -> scanner_mod.CandidatePair:
+        """
+        A time-series candidate pair whose earlier market is on event_ticker.
+
+        Its later market is on an event of the KXLATER series, listed under
+        another category, so a pair filed by its later market would show.
+
+        Args:
+            event_ticker: The earlier market's event ticker (any value).
+            title (str): The pair's title, and its markets' ticker stem.
+            held (scanner.HeldPair | None): Keyword-only. The held pair it adds to.
+            category (str | None): Keyword-only. A category it already carries.
+
+        Returns:
+            scanner.CandidatePair: The pair, unpriced.
+        """
+        return scanner_mod.CandidatePair(
+            market_a=SimpleNamespace(ticker=f"{title}-A", event_ticker=event_ticker),
+            market_b=SimpleNamespace(ticker=f"{title}-B", event_ticker="KXLATER-26DEC31"),
+            pA=0.30, pB=0.60, nA=0.70, tradeable=True, canonical_title=title,
+            pair_type="time_series", nB=0.40, held=held, category=category)
+
+    def test_with_the_mode_off_the_pairs_come_back_untouched(self, caplog):
+        pairs = [self._pair("KXPOL-26NOV"), self._pair("KXNONE-26", "unlisted")]
+        off = live_settings()
+        assert off.category_k is None
+        with caplog.at_level(logging.DEBUG):
+            for listing in (None, {}, self._LISTING):
+                assert main._with_categories(pairs, off, listing) is pairs
+        assert caplog.records == []
+        assert [p.category for p in pairs] == [None, None]
+
+    def test_each_pair_is_filed_by_its_earlier_markets_series(self, caplog):
+        held = scanner_mod.HeldPair(sides=(("add-on-A", "yes"), ("add-on-B", "no")), count=30.0,
+                                    cost_dollars=18.9, value_dollars=18.0, fees_dollars=0.9)
+        pairs = [self._pair("KXPOL-26NOV", "politics"), self._pair("KXLATER-26JAN", "sports"),
+                 self._pair("KXPOL-26DEC", "add-on", held=held),
+                 self._pair("KXBLANK-26", "blank"),
+                 # A category the listing does not give is never kept
+                 self._pair("KXPOL-26OCT", "refiled", category="Crypto")]
+        with caplog.at_level(logging.DEBUG):
+            filed = main._with_categories(pairs, self._on(), self._LISTING)
+        # By market A's series, though every market B is on KXLATER (Sports);
+        # a series listed with no category reads "Uncategorised"
+        assert [p.category for p in filed] == [
+            "Politics", "Sports", "Politics", "Uncategorised", "Politics"]
+        # Copies, in order, that differ only in their category; an add-on stays one
+        assert [p.category for p in pairs] == [None, None, None, None, "Crypto"]
+        assert [dataclasses.replace(p, category=None) for p in filed] == [
+            dataclasses.replace(p, category=None) for p in pairs]
+        assert not any(copy is pair for copy, pair in zip(filed, pairs, strict=True))
+        assert filed[2].held is held
+        # Every series listed: nothing to say
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("listing", [None, {}], ids=["none", "empty"])
+    def test_with_no_listing_no_pair_is_kept(self, caplog, listing):
+        pairs = [self._pair("KXPOL-26NOV")]
+        with caplog.at_level(logging.DEBUG):
+            assert main._with_categories(pairs, self._on(), listing) == []
+        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+            (logging.WARNING, self._NO_LISTING)]
+
+    def test_the_pairs_whose_series_is_not_listed_are_counted_by_series(self, monkeypatch,
+                                                                        caplog):
+        # main binds the most series a line names by value; 3 here. KXB is
+        # on three unlisted pairs, KXA and the pairs with no event ticker on
+        # two each, five more series on one each: the most frequent first,
+        # a tie in the order first met
+        monkeypatch.setattr(main, "CATEGORY_FILTER_MAX_NAMED_SERIES", 3)
+        events = ["KXA-1", "KXB-1", "KXB-2", "KXA-2", "KXC-1", "KXB-3", "", None, "KXD-1",
+                  "KXE-1", "KXF-1", "KXG-1", "KXPOL-26NOV"]
+        pairs = [self._pair(event, f"p{i}") for i, event in enumerate(events)]
+        with caplog.at_level(logging.DEBUG):
+            filed = main._with_categories(pairs, self._on(), self._LISTING)
+        assert [p.category for p in filed] == [None] * 12 + ["Politics"]
+        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+            (logging.WARNING, "Per-category k: 12 candidate pair(s) have no category, because "
+                              "their series is not in Kalshi's /series listing, so the k table "
+                              "gives them no k and they are not bought or added to (series: "
+                              "KXB, KXA, (no event ticker), and 5 more)")]
+
+    @staticmethod
+    def _prod_dry_run(client, monkeypatch, caplog, settings: LiveSettings) -> tuple[int, dict]:
+        """
+        Run a production dry run on these settings, recording what three steps were handed.
+
+        Args:
+            client: The live-shape client.
+            monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+            caplog (pytest.LogCaptureFixture): Captures the run's log.
+            settings (LiveSettings): The run's toggles.
+
+        Returns:
+            tuple[int, dict]: The exit code, and for "plan_sales", "plan_trims"
+                and "execute_trades" each call's keywords and what it returned.
+        """
+        seen: dict = {"plan_sales": [], "plan_trims": [], "execute_trades": []}
+
+        def recorder(name: str):
+            """A stand-in for main's `name` that records each call and its result."""
+            real = getattr(main, name)
+
+            def spy(*args, **kwargs):
+                """Call main's own step, and record its keywords and result."""
+                result = real(*args, **kwargs)
+                seen[name].append((kwargs, result))
+                return result
+
+            return spy
+
+        for name in seen:
+            monkeypatch.setattr(main, name, recorder(name))
+        monkeypatch.setattr(main, "append_to_prod_log",
+                            lambda *a, **k: pathlib.Path("/fake/trade_log.xlsx"))
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            code = main._run_prod(client, _args(dry_run=True), settings, live_settings())
+        return code, seen
+
+    @staticmethod
+    def _dev_run(client, monkeypatch, caplog, settings: LiveSettings) -> tuple[int, list]:
+        """
+        Run a dev run on these settings.
+
+        Args:
+            client: The live-shape client.
+            monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+            caplog (pytest.LogCaptureFixture): Captures the run's log.
+            settings (LiveSettings): The run's toggles.
+
+        Returns:
+            tuple[int, list]: The exit code and the simulated results.
+        """
+        captured = _capture_dev_simulation(monkeypatch)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            code = main._run_dev(client, SimpleNamespace(sandbox_balance=1000.0,
+                                                         max_horizon_days=None),
+                                 settings, live_settings())
+        return code, captured["results"]
+
+    @staticmethod
+    def _held_ts_client(monkeypatch):
+        """
+        The live-shape client holding HELD-A and 30 of each side of the TS pair.
+
+        Kalshi values the open positions at $22.50, which the 63 contracts
+        held can back, and every held market last traded ten days ago, so the
+        TS pair may be trimmed or added to.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+
+        Returns:
+            MagicMock: The client.
+        """
+        return _live_shape_client(
+            monkeypatch, balance_payload={**_LIVE_BALANCE_PAYLOAD, "portfolio_value": 2_250},
+            include_time_series=True, held_rows=_HELD_TS_PAIR,
+            fill_rows=_trim_fills(_TICKER_TS_EARLY, _TICKER_TS_LATE, _TICKER_HELD_A))
+
+    @staticmethod
+    def _traded(results) -> dict:
+        """Each trade's market A, with the category and k it was sized at."""
+        return {r.spec.pair.market_a.ticker: (r.spec.pair.category, r.spec.interval_discount)
+                for r in results}
+
+    def test_with_no_listing_a_production_run_buys_adds_to_and_trims_nothing(
+            self, monkeypatch, caplog):
+        # The account holds the TS pair, which the run could add to and trim;
+        # Kalshi's listing comes back empty
+        client = self._held_ts_client(monkeypatch)
+        _seed_series_listing({})
+        code, seen = self._prod_dry_run(client, monkeypatch, caplog,
+                                        self._on(rebalance=True))
+        assert code == EXIT_OK
+        messages = _messages(caplog)
+        # Nothing is bought or added to: the time-series finder found the
+        # add-on, and the filing step kept nothing
+        assert seen["execute_trades"] == []
+        assert "Time-series pairs that add to a held pair: 1" in messages
+        assert not [m for m in messages if m.startswith(("Trade computed", "Not adding to held",
+                                                         "No k for", "No size fits"))]
+        # ... nor trimmed: the trim planner was handed the empty listing and
+        # planned nothing, before reading anything for a pair
+        [(trim_keywords, trims)] = seen["plan_trims"]
+        assert trim_keywords["series_categories"] == {} and trims == []
+        assert "Pairs to trim this run: 0 of 0" in messages
+        assert not [m for m in messages if m.startswith("Kelly trim check")]
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+                and ("per-category" in r.getMessage().lower()
+                     or r.getMessage().startswith("Not trimming"))] == [
+            self._NO_TRIM_LISTING, self._NO_LISTING]
+        # The sale step was still asked: per-category k holds selling off, so
+        # it planned nothing, but no listing would have stopped it
+        [(sale_keywords, sales)] = seen["plan_sales"]
+        assert sale_keywords["settings"].sell_at is None and sales == []
+        assert "series_categories" not in sale_keywords
+        # The run's closing line names the missing listing, not the entry rule
+        assert ("No qualifying pairs found ("
+                f"{TestNoPairsMsg._NO_LISTING_CLAUSE}).") in messages
+
+    def test_with_no_listing_a_dev_run_buys_nothing(self, monkeypatch, caplog):
+        client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD,
+                                    include_time_series=True)
+        _seed_series_listing({})
+        code, results = self._dev_run(client, monkeypatch, caplog, self._on())
+        assert code == EXIT_OK and results == []
+        assert [r.getMessage() for r in caplog.records
+                if r.levelno == logging.WARNING
+                and r.getMessage().startswith("Per-category k")] == [self._NO_LISTING]
+        # The run's closing line names the missing saved copy, not the entry rule
+        assert ("No qualifying pairs found in sandbox ("
+                f"{TestNoPairsMsg._NO_LISTING_DEV_CLAUSE}). "
+                "Simulation file will contain headers only.") in _messages(caplog)
+
+    @pytest.mark.parametrize("mode", ["prod", "dev"])
+    def test_with_the_mode_off_and_no_listing_a_run_buys_as_it_always_has(
+            self, monkeypatch, caplog, mode):
+        # The same run with an empty listing and with one naming every series:
+        # the same trades, at the run's own k, filed under no category
+        runs = []
+        for listing in ({}, self._RUN_LISTING):
+            client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD,
+                                        include_time_series=True)
+            _seed_series_listing(listing)
+            if mode == "prod":
+                code, seen = self._prod_dry_run(client, monkeypatch, caplog, live_settings())
+                [(_kwargs, results)] = seen["execute_trades"]
+            else:
+                code, results = self._dev_run(client, monkeypatch, caplog, live_settings())
+            assert code == EXIT_OK
+            # No line of the filing step's, or of a trim's for it
+            assert not [m for m in _messages(caplog) if m.startswith("Per-category k")
+                        or "per-category k is on" in m]
+            # The trades finish in any order, so they are compared by market A
+            runs.append(sorted((r.spec for r in results),
+                               key=lambda spec: spec.pair.market_a.ticker))
+        empty, listed = runs
+        assert empty == listed
+        assert {spec.pair.market_a.ticker: (spec.pair.category, spec.interval_discount)
+                for spec in empty} == {_TICKER_TS_EARLY: (None, 0.75),
+                                       _TICKER_MAIN_EARLY: (None, 0.75)}
+
+    @pytest.mark.parametrize("mode", ["prod", "dev"])
+    def test_with_the_mode_off_a_run_is_what_it_is_with_no_filing_step(
+            self, monkeypatch, caplog, mode):
+        # Three runs on a listing that names every tradeable pair's series:
+        # as it is, with the filing step left out, and with a filing step
+        # that files whatever the mode (the check's own control)
+        def skipped(pairs, settings, series_categories):
+            """No filing step: the pairs as they came."""
+            return pairs
+
+        def files_anyway(pairs, settings, series_categories):
+            """A filing step that files each pair whatever the mode."""
+            return [dataclasses.replace(pair, category=historical.listed_category(
+                pair.market_a.event_ticker, series_categories)) for pair in pairs]
+
+        def run(step) -> tuple[list, list]:
+            """One run with `step` as the filing step (None: main's own); its specs and lines."""
+            with monkeypatch.context() as patch:
+                if step is not None:
+                    patch.setattr(main, "_with_categories", step)
+                client = _live_shape_client(patch, balance_payload=_LIVE_BALANCE_PAYLOAD,
+                                            include_time_series=True)
+                _seed_series_listing(self._RUN_LISTING)
+                if mode == "prod":
+                    code, seen = self._prod_dry_run(client, patch, caplog, live_settings())
+                    [(_kwargs, results)] = seen["execute_trades"]
+                else:
+                    code, results = self._dev_run(client, patch, caplog, live_settings())
+            assert code == EXIT_OK
+            # The trades finish in any order, and so do their lines, so both
+            # are compared sorted; a line of the process's peak memory varies
+            # from run to run
+            return (sorted((r.spec for r in results), key=lambda spec: spec.pair.market_a.ticker),
+                    sorted(m for m in _messages(caplog) if not m.startswith("Peak RSS")))
+
+        specs, lines = run(None)
+        assert {spec.pair.market_a.ticker for spec in specs} == {_TICKER_TS_EARLY,
+                                                                 _TICKER_MAIN_EARLY}
+        assert (specs, lines) == run(skipped)
+        # The control: filing with the mode off would change what is recorded
+        filed_specs, _filed_lines = run(files_anyway)
+        assert {spec.pair.category for spec in filed_specs} == {"Economics", "Politics"}
+        assert filed_specs != specs
+
+    @pytest.mark.parametrize("mode", ["prod", "dev"])
+    def test_a_new_pair_whose_series_is_not_listed_is_not_sized(self, monkeypatch, caplog,
+                                                                mode):
+        # The listing lacks the TS pair's series EVT: the main pair is still
+        # sized at Politics' own k, the TS pair at none
+        client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD,
+                                    include_time_series=True)
+        _seed_series_listing({"MAINEVT": ["Politics", []], "TICKEVT": ["Sports", []]})
+        if mode == "prod":
+            code, seen = self._prod_dry_run(client, monkeypatch, caplog, self._on())
+            [(_kwargs, results)] = seen["execute_trades"]
+        else:
+            code, results = self._dev_run(client, monkeypatch, caplog, self._on())
+        assert code == EXIT_OK
+        assert self._traded(results) == {_TICKER_MAIN_EARLY: ("Politics", 0.5)}
+        messages = _messages(caplog)
+        assert (f"No k for '{self._TS_TITLE}' (category none, mid spread 0.300): not sized"
+                in messages)
+        assert not [m for m in messages if m.startswith("No size fits")]
+        unlisted = "SHARDEVT, HELDEVT, EVT" if mode == "dev" else "SHARDEVT, EVT"
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+                and r.getMessage().startswith("Per-category k")] == [self._unlisted(unlisted)]
+
+    def test_a_held_pair_whose_series_is_not_listed_is_neither_added_to_nor_trimmed(
+            self, monkeypatch, caplog):
+        def run(listing: dict) -> tuple[dict, list]:
+            """A dry run holding the TS pair on this listing: what it traded and logged."""
+            with monkeypatch.context() as patch:
+                client = self._held_ts_client(patch)
+                _seed_series_listing(listing)
+                code, seen = self._prod_dry_run(client, patch, caplog,
+                                                self._on(rebalance=True))
+            assert code == EXIT_OK
+            [(_kwargs, results)] = seen["execute_trades"]
+            [(trim_keywords, trims)] = seen["plan_trims"]
+            assert trim_keywords["series_categories"] == historical._parse_series_categories(
+                listing) and trims == []
+            return self._traded(results), _messages(caplog)
+
+        # EVT unlisted: the add-on is refused for want of a k, and the held
+        # pair is not trimmed
+        traded, messages = run({"MAINEVT": ["Politics", []], "TICKEVT": ["Sports", []]})
+        assert traded == {_TICKER_MAIN_EARLY: ("Politics", 0.5)}
+        assert (f"Not adding to held pair '{self._TS_TITLE}': no k (category none, mid spread "
+                "0.300)") in messages
+        assert ("Not trimming YES TS-EARLY / NO TS-LATE: the series of TS-EARLY is not in "
+                "Kalshi's category listing, so with per-category k on it has no k to be "
+                "trimmed at") in messages
+        assert "Pairs to trim this run: 0 of 1" in messages
+        assert not [m for m in messages if m.startswith("Kelly trim check")]
+        assert self._unlisted("SHARDEVT, EVT") in messages
+        # EVT listed under Economics: the same held pair is added to at
+        # Economics' own k, and looked at for a trim at it (it keeps all 30)
+        traded, messages = run(self._RUN_LISTING)
+        assert traded == {_TICKER_TS_EARLY: ("Economics", 0.6),
+                          _TICKER_MAIN_EARLY: ("Politics", 0.5)}
+        [check] = [m for m in messages if m.startswith("Kelly trim check")]
+        assert check.startswith("Kelly trim check: YES TS-EARLY / NO TS-LATE (time-series), "
+                                "30 each, ")
+        assert (" pays 82.0% at k 0.60 ('Economics' in band 0.2-0.4: the cell's own k), "
+                in check) and check.endswith(" -> keep")
+        assert not [m for m in messages if m.startswith("Not adding to held")]
+
+    def test_a_dry_run_trims_a_held_pair_at_its_cells_k(self, monkeypatch, caplog):
+        # 90 of each side of the TS pair, with no size cap: Kelly's own share
+        # sets the trim, so its count follows the pair's k. The same run with
+        # per-category k off at Economics' 0.6 logs the same check line, less
+        # the k's words, and sells as many; at the run's own k (0.75) it sells 31
+        def run(**changes) -> tuple[str, list, dict]:
+            """A dry run holding 90 of each side; its check line, would-sell lines and trims."""
+            with monkeypatch.context() as patch:
+                exchange = _trim_exchange(patch, held_rows=_HELD_TS_PAIR_90,
+                                          before=_TS90_BEFORE, include_time_series=True)
+                _seed_series_listing({"EVT": ["Economics", []], "MAINEVT": ["Politics", []]})
+                code, seen, _report = _run_selling(exchange, patch, caplog, dry_run=True,
+                                                   rebalance=True, size_cap=1.0, **changes)
+            assert code == EXIT_OK
+            messages = _messages(caplog)
+            [check] = [m for m in messages if m.startswith("Kelly trim check: ")]
+            would = [m for m in messages if m.startswith("[DRY RUN] Would sell")]
+            [trims] = seen["plan_trims"]
+            return check, would, trims
+
+        on_check, on_would, on_trims = run(**config.CATEGORY_K_FIXED_TOGGLES,
+                                           category_k=_run_k_table())
+        assert on_trims["series_categories"] == {"EVT": ("Economics", ()),
+                                                 "MAINEVT": ("Politics", ())}
+        off_check, off_would, off_trims = run(interval_discount=0.6)
+        assert off_trims["settings"].category_k is None
+        named = " at k 0.60 ('Economics' in band 0.2-0.4: the cell's own k)"
+        assert off_check.count("pays 82.0%, ") == 1
+        assert on_check == off_check.replace("pays 82.0%, ", f"pays 82.0%{named}, ")
+        assert on_would == off_would and len(on_would) == 1
+        sold = int(on_check.rsplit("-> sell ", 1)[1])
+        assert 0 < sold != 31
+        run_k_check, _would, _trims = run()
+        assert run_k_check.endswith("-> sell 31")
 
 
 @pytest.mark.usefixtures("pinned_config_toggles")
@@ -6769,13 +7484,13 @@ def _run_selling(exchange: _SellExchange, monkeypatch, caplog, *, dry_run: bool,
                          fee_multipliers=fee_multipliers)
 
     def trims_spy(client_, positions, labels, by_ticker, *, settings, now, cash_cents,
-                  positions_value_cents, skip=frozenset()):
+                  positions_value_cents, series_categories, skip=frozenset()):
         seen["plan_trims"].append({"settings": settings, "now": now, "cash_cents": cash_cents,
                                    "positions_value_cents": positions_value_cents,
-                                   "skip": skip})
+                                   "series_categories": series_categories, "skip": skip})
         return real_trims(client_, positions, labels, by_ticker, settings=settings, now=now,
                           cash_cents=cash_cents, positions_value_cents=positions_value_cents,
-                          skip=skip)
+                          series_categories=series_categories, skip=skip)
 
     def enrich_spy(client_, pairs, value, *, settings, cash_cents):
         seen["enrich"].append((value, cash_cents))

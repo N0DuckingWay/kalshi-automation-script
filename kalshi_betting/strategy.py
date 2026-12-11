@@ -19,7 +19,8 @@ Purpose:
 Dependencies:
     Imports config (fees, budget and size-cap rules, the chance-of-profit
     model, LiveSettings, pair_interval_discount, the rule that gives each
-    pair its k, held_pair_fraction, which sizes a trade that adds to a pair
+    pair its k, pair_k_text, the words a line names that k and its source
+    in, held_pair_fraction, which sizes a trade that adds to a pair
     the account holds, and count_text for the "adds to N held" marker) and
     scanner (CandidatePair, pair_held, pair_mid_spread, the forecast's input,
     pair_log_name, which names a refused pair in its log line, and order-book
@@ -40,7 +41,8 @@ Notes:
     pair's category in the band of its mid spread) and at the run's per-trade
     cap, both from the LiveSettings each call is handed, or config.py's when
     none is. With per-category k on, a pair the table gives no k (one with no
-    category) is not sized.
+    category) is not sized, and a new pair no size fits at its k gets one
+    line naming that k and where it came from (_log_no_size).
     An add-on is a candidate that buys more of a pair the account already holds
     (CandidatePair.held, read through scanner.pair_held). Kelly sizes the whole
     position: the add-on takes only what the held pair's stake (its worth at
@@ -67,6 +69,7 @@ from .config import (
     live_settings,
     max_affordable_pairs,
     pair_interval_discount,
+    pair_k_text,
     pair_size_cap,
     time_series_profit_prob,
 )
@@ -156,9 +159,10 @@ def pair_k(pair: CandidatePair, settings: LiveSettings) -> float | None:
     (CandidatePair.category) and mid spread (scanner.pair_mid_spread): the
     run's k while per-category k is off; with it on, the k the run's table
     gives the pair's category in the band of its mid spread. None only with
-    per-category k on, for a pair with no category or no usable mid spread.
-    compute_trade reads it once per pair, and prices every size it checks,
-    and the spec it returns, at it.
+    per-category k on, for a pair with no category or no usable mid spread
+    (a live run with it on files each pair's category before it is sized:
+    main._with_categories). compute_trade reads it once per pair, and
+    prices every size it checks, and the spec it returns, at it.
 
     Args:
         pair (CandidatePair): Supplies category and mid_spread.
@@ -168,8 +172,9 @@ def pair_k(pair: CandidatePair, settings: LiveSettings) -> float | None:
         float | None: The k, in [0, 1] (the run's k is in (0, 1]); None when
             per-category k is on and the table gives the pair no k.
     """
-    # The one rule for a pair's k, which the sell warnings read too, so the
-    # sizer and the warnings never read a pair's k differently
+    # The one rule for a pair's k, which a live Kelly trim (through
+    # config.held_pair_kelly_prob) and the sell warnings read too, so the
+    # sizer, the trims and the warnings never read a pair's k differently
     return pair_interval_discount(settings, getattr(pair, "category", None),
                                   pair_mid_spread(pair))
 
@@ -601,6 +606,38 @@ def _log_no_add_on(pair: CandidatePair, holds_kelly_share: bool, *,
                     pair.canonical_title)
 
 
+def _log_no_size(pair: CandidatePair, settings: LiveSettings, *, level: int) -> None:
+    """
+    Log, with per-category k on, the k a new pair no size fits was sized at; otherwise nothing.
+
+    compute_trade calls this at each return that sizes a pair to nothing
+    once its k is read (no count Kelly allows, fees that eat the budget,
+    nothing the book can reach, no profit after the exact fees), right
+    before _log_no_add_on, which gives an add-on its own line. With
+    per-category k on, a new pair refused there gets one line naming its k
+    and where that k came from (config.pair_k_text, the words a live Kelly
+    trim's line uses too): enrichment reads every book as deep as the
+    table's smallest k could buy (config.max_kelly_fraction), so a pair
+    whose own k affords nothing passes enrichment and is refused only here.
+    With it off, a new pair Kelly turns away gets no line.
+
+    Args:
+        pair (CandidatePair): The pair compute_trade could not size.
+        settings (LiveSettings): The run's toggles (category_k).
+        level (int): Keyword-only, required. The line's log level:
+            compute_trade's `info` (DEBUG when quiet).
+    """
+    # Cross-module: whether the pair adds to a held one, read by type; an
+    # add-on says why on its own line (_log_no_add_on)
+    if pair_held(pair) is not None:
+        return
+    # Cross-module: the pair's k and its source, read as pair_k reads the k;
+    # None while per-category k is off, when no line is logged
+    text = pair_k_text(settings, getattr(pair, "category", None), pair_mid_spread(pair))
+    if text is not None:
+        logging.log(level, "No size fits '%s' this run at %s", pair.canonical_title, text)
+
+
 def _order_cash_cents(pair: CandidatePair, n: int, price_a: float, price_b: float) -> int:
     """
     Return the most cash, in whole cents, a pair's two orders can take.
@@ -699,7 +736,13 @@ def compute_trade(
     (one with no category) is refused with one INFO line (DEBUG when quiet),
     "No k for '<title>' (category none, mid spread 0.300): not sized"; for
     an add-on that line is its add-on line, "Not adding to held pair
-    '<title>': no k (category none, mid spread 0.300)".
+    '<title>': no k (category none, mid spread 0.300)". With it on, a new
+    pair that has a k but no size fits (no count Kelly allows at that k,
+    fees that eat the budget, nothing the book can reach, no profit after
+    the exact fees) is refused with one INFO line (DEBUG when quiet) naming
+    its k and where that k came from (_log_no_size): "No size fits
+    '<title>' this run at k 0.62 ('Politics' in band 0.2-0.4: the cell's own
+    k)". With it off, such a pair is refused with no line.
 
     An add-on to a held pair (pair.held, read through scanner.pair_held) is
     sized on its whole position: the capped Kelly fraction becomes
@@ -779,6 +822,8 @@ def compute_trade(
         sized = _solve_marginal_size(pair, levels, portfolio_value_cents, settings,
                                      k=k, cash_cents=cash_cents)
         if sized is None:
+            # With per-category k on, a new pair's line names the k no size fits at
+            _log_no_size(pair, settings, level=info)
             # For an add-on, say whether its Kelly share or something else refused it
             _log_no_add_on(pair, _holds_kelly_share(pair, levels, portfolio_value_cents,
                                                     settings, k=k, cash_cents=cash_cents),
@@ -790,6 +835,8 @@ def compute_trade(
         sized = _evaluate_size(pair, levels, 0, portfolio_value_cents, settings,
                                k=k, cash_cents=cash_cents)
         if sized is None:
+            # With per-category k on, a new pair's line names the k no size fits at
+            _log_no_size(pair, settings, level=info)
             # For an add-on, say whether its Kelly share or something else refused it
             _log_no_add_on(pair, _holds_kelly_share(pair, levels, portfolio_value_cents,
                                                     settings, k=k, cash_cents=cash_cents),
@@ -819,6 +866,7 @@ def compute_trade(
             fee_b = fee_leg_exact(n, price_b, multiplier=mult_b)
         if n < 1:
             # Fees ate the entire Kelly budget — no contract count fits
+            _log_no_size(pair, settings, level=info)
             _log_no_add_on(pair, holds_kelly_share=False,
                            portfolio_value_cents=portfolio_value_cents, level=info)
             return None
@@ -855,6 +903,7 @@ def compute_trade(
             fee_b = fee_leg_exact(n, price_b, multiplier=mult_b)
         if n < 1:
             # Nothing the cap can reach
+            _log_no_size(pair, settings, level=info)
             _log_no_add_on(pair, holds_kelly_share=False,
                            portfolio_value_cents=portfolio_value_cents, level=info)
             return None
@@ -866,6 +915,7 @@ def compute_trade(
     # Exact-fee win payoff; ceiling rounding can erase it at small n
     min_payoff = n * (1.0 - price_a - price_b) - fee_a - fee_b
     if min_payoff <= 0:
+        _log_no_size(pair, settings, level=info)
         _log_no_add_on(pair, holds_kelly_share=False,
                        portfolio_value_cents=portfolio_value_cents, level=info)
         return None

@@ -2,7 +2,8 @@
 leg-side tuple, the deadline-gap tier (with the backtest's spread band and
 tier-floors switch), the live toggles (LiveSettings and its helpers), the
 per-category k table (its cells and bands, its JSON and its one loader of
-text) and the k rule that reads a pair's k from it, the saved
+text), the k rule that reads a pair's k from it and the words a log line
+names that k and its source in (pair_k_text), the saved
 live defaults (their file's reader and writer, the seed, and the comparison of
 two sets of defaults), the backtest's weekly entry checkpoint (ScheduledRun),
 the live scheduler's daily run times (DailyRuns), the wait
@@ -3648,27 +3649,34 @@ class TestDescribeLiveSettings:
         line = config.describe_live_settings(_settings(interval_discount=0.751), ref)
         assert "k 0.751 (config: 0.75)" in line
 
-    def test_k_shows_as_it_is_while_per_category_k_is_on(self):
-        # A run given a table still sizes and trims every pair at the run's
-        # single k (strategy, seller), so the k row carries no note: it reads,
-        # and is marked, exactly as with the mode off
+    def test_k_is_noted_unused_while_per_category_k_is_on(self):
+        # A run given a table sizes, adds to and trims every pair at its own k
+        # from the table (pair_interval_discount), so the run's single k, which
+        # the settings keep, is read by no live sizer or trim: the k row says
+        # so after its value and any mark
         table = _varied_table()
         on = _settings(tier_floors=False, interval_discount=0.6, category_k=table)
         line = config.describe_live_settings(on, _settings(tier_floors=False))
-        assert "| k 0.6 (config: 0.75) | per-trade cap" in line
+        assert "| k 0.6 (config: 0.75) (unused: per-category k on) | per-trade cap" in line
         assert line.endswith(f"| per-category k on (table {table.digest}, 2 categories, "
                              "k 0.30-1.00) (config: off)")
         assert line.count("(config:") == 2
-        assert "unused" not in line
-        assert "| k 0.6 | per-trade cap" in config.describe_live_settings(on)
-        # Turning the mode on marks only its own row
+        assert line.count("unused") == 1
+        assert "| k 0.6 (unused: per-category k on) | per-trade cap" in (
+            config.describe_live_settings(on))
+        # Turning the mode on marks only its own row; the k row gains the note
         off = dataclasses.replace(on, category_k=None)
         line = config.describe_live_settings(on, off)
         assert line.count("(config:") == 1
+        assert "| k 0.6 (unused: per-category k on) | per-trade cap" in line
+        # With the mode off the k row carries no note, whatever the reference holds
+        line = config.describe_live_settings(off, on)
+        assert "unused" not in line
         assert "| k 0.6 | per-trade cap" in line
+        # Nothing else differs between the two lines
         assert config.describe_live_settings(on).replace(
-            f"on (table {table.digest}, 2 categories, k 0.30-1.00)", "off") == (
-                config.describe_live_settings(off))
+            f"on (table {table.digest}, 2 categories, k 0.30-1.00)", "off").replace(
+                " (unused: per-category k on)", "") == config.describe_live_settings(off)
 
     def test_a_band_bound_renders_exactly_when_the_short_form_would_not(self):
         # %g keeps six significant digits: 0.3 and 0.3000001 print alike there
@@ -4071,31 +4079,41 @@ class TestRebalanceChangeWarnings:
 
     _HIGHER_K = "k goes from 0.8 to 0.95, which lowers a time-series pair's chance of paying"
 
-    def test_a_higher_single_k_is_named_under_the_same_table(self):
-        # Every live Kelly trim reads the run's own k (seller._trim_one), with
-        # per-category k on or off, so a higher one is named whatever the cells
+    def test_an_identical_table_never_warns_at_any_single_k(self):
+        # With per-category k on, every live Kelly trim reads the k the table
+        # gives the held pair (seller._trim_one, through held_pair_kelly_prob),
+        # and the run's single k is kept but unused: under the same table no
+        # single k, higher or lower, sells more of a held pair
         on = _yes_settings(_varied_table())
-        assert config.rebalance_change_warnings(
-            on, dataclasses.replace(on, interval_discount=0.95)) == self._sentence(self._HIGHER_K)
-        # Beside a lower cap, joined as with the mode off
+        for k in (0.6, 0.8, 0.95, 1.0):
+            assert config.rebalance_change_warnings(
+                on, dataclasses.replace(on, interval_discount=k)) == [], k
+        # Beside a lower cap, only the cap is named
         assert config.rebalance_change_warnings(
             on, dataclasses.replace(on, interval_discount=0.95, size_cap=0.05)) == (
-                self._sentence(f"the per-trade cap goes from 10% to 5% and {self._HIGHER_K}"))
+                self._sentence("the per-trade cap goes from 10% to 5%"))
+        # With neither side holding a table, the same higher k is named
+        off = dataclasses.replace(on, category_k=None)
+        assert config.rebalance_change_warnings(
+            off, dataclasses.replace(off, interval_discount=0.95)) == (
+                self._sentence(self._HIGHER_K))
 
-    def test_a_higher_single_k_is_named_on_turning_per_category_k_on(self):
-        # Every cell at or below the old single k: only the single k rises
+    def test_a_higher_single_k_is_not_named_on_turning_per_category_k_on(self):
+        # Every cell at or below the old single k, and the new single k kept
+        # but unused: no k a held pair is trimmed at rises
         low = _yes_settings(make_k_table(0.5))
         assert config.rebalance_change_warnings(
             dataclasses.replace(low, category_k=None),
-            dataclasses.replace(low, interval_discount=0.95)) == self._sentence(self._HIGHER_K)
+            dataclasses.replace(low, interval_discount=0.95)) == []
 
-    def test_a_higher_single_k_on_turning_per_category_k_off_comes_first(self):
-        # The single k, then the cells below the new one, then the pairs with
-        # no category: each table change after ", and"
+    def test_turning_per_category_k_off_at_a_higher_single_k_names_the_cells_below_it(self):
+        # The old single k was unused, so the change is read cell by cell: the
+        # cells below the new single k, then the pairs with no category, the
+        # second table change after ", and"
         on = _yes_settings(make_k_table(0.9))
         off = dataclasses.replace(on, category_k=None, interval_discount=0.95)
         assert config.rebalance_change_warnings(on, off) == self._sentence(
-            f"{self._HIGHER_K}, and k rises in 10 cells of a category and a band of mid spread "
+            "k rises in 10 cells of a category and a band of mid spread "
             "('Politics' in band 0-0.2 from 0.90 to 0.95, any other category in band 0-0.2 "
             "from 0.90 to 0.95, 'Politics' in band 0.2-0.4 from 0.90 to 0.95 and 7 more), "
             "which lowers a time-series pair's chance of paying in those cells, and pairs "
@@ -6280,7 +6298,7 @@ class TestPerCategoryKToggle:
         assert config.pair_interval_discount(settings, "Politics", 0.7) == 1.0
         assert config.pair_interval_discount(settings, "Economics", 0.25) == 0.6
         assert config.pair_interval_discount(settings, "Sports", 0.95) == 0.65
-        # No category, or no usable mid spread: no k, so nothing is sized
+        # No category, or no usable mid spread: no k, so nothing is sized or trimmed
         assert config.pair_interval_discount(settings, None, 0.25) is None
         assert config.pair_interval_discount(settings, "Politics", 0.0) is None
         assert config.pair_interval_discount(settings, "Politics", None) is None
@@ -6361,6 +6379,95 @@ class TestPerCategoryKToggle:
         off = config.live_toggle_values(named)
         assert off["exclude_categories"] == ["Sports"]
         assert off["exclude_tags"] == ["Basketball", "Soccer"] and off["category_k"] is None
+
+
+class TestPairKText:
+    """config.pair_k_text: the one wording of the k per-category k gives a
+    pair and where that k came from, which the sizer's "No size fits" line
+    (strategy._log_no_size) and a live Kelly trim's check line
+    (seller._trim_one) both print. It names the k the k rule reads
+    (pair_interval_discount) to two decimals, the category as Python writes
+    text (quotes included), the band of the mid spread, and one of four
+    sources; it is None whenever the rule gives no k, and while the mode is
+    off, so a line of a run at its one k names no k and no source."""
+
+    _ON = _yes_settings(_varied_table())
+
+    @pytest.mark.parametrize("category, mid_spread, text", [
+        # Politics' own k-hat in the band of 0.2 to 0.4
+        ("Politics", 0.25, "k 0.30 ('Politics' in band 0.2-0.4: the cell's own k)"),
+        # Its own k-hat of 1.5, held at 1
+        ("Politics", 0.7, "k 1.00 ('Politics' in band 0.6-0.8: the cell's own k)"),
+        # Five candidates in the lowest band, under the 12 a cell needs
+        ("Politics", 0.1, "k 0.50 ('Politics' in band 0-0.2: the band's k, as the cell "
+                          "holds too few candidates)"),
+        ("Sports", 0.45, "k 0.70 ('Sports' in band 0.4-0.6: the band's k, as the cell "
+                         "holds too few candidates)"),
+        # A category the table has no row for reads each band's own k
+        ("Economics", 0.25, "k 0.60 ('Economics' in band 0.2-0.4: the band's k, as the "
+                            "table has no row for this category)"),
+        ("Economics", 0.1, "k 0.50 ('Economics' in band 0-0.2: the band's k, as the table "
+                           "has no row for this category)"),
+        # The top band holds no candidate, so every cell in it without its own
+        # k reads the overall k, a category's row or not
+        ("Politics", 0.95, "k 0.65 ('Politics' in band 0.8-1: the overall k, as the band "
+                           "holds no candidates)"),
+        ("Economics", 0.95, "k 0.65 ('Economics' in band 0.8-1: the overall k, as the band "
+                            "holds no candidates)"),
+        # A mid spread on a band's lower edge is in that band, and one of $1 in the top one
+        ("Politics", 0.2, "k 0.30 ('Politics' in band 0.2-0.4: the cell's own k)"),
+        ("Politics", 0.4, "k 0.90 ('Politics' in band 0.4-0.6: the cell's own k)"),
+        ("Politics", 1.0, "k 0.65 ('Politics' in band 0.8-1: the overall k, as the band "
+                          "holds no candidates)"),
+    ])
+    def test_each_source_is_worded_with_the_k_the_rule_reads(self, category, mid_spread, text):
+        assert config.pair_k_text(self._ON, category, mid_spread) == text
+        # The k it names is the one the pair is sized and trimmed at
+        k = config.pair_interval_discount(self._ON, category, mid_spread)
+        assert text.startswith(f"k {k:.2f} (")
+
+    def test_a_categorys_own_cell_outranks_a_band_with_no_candidates(self):
+        # Politics measured its own k in the top band, which as a whole holds
+        # none (its own cell is what the rule reads there); a category with
+        # no row still reads the overall k in it
+        cells = (("Politics", _VARIED_POLITICS[:4] + (_own(40, 0.3),)),
+                 ("Sports", _VARIED_SPORTS))
+        settings = _yes_settings(_varied_table(cells=cells))
+        assert settings.category_k.bands[4].source == "overall"
+        assert config.pair_k_text(settings, "Politics", 0.95) == (
+            "k 0.30 ('Politics' in band 0.8-1: the cell's own k)")
+        assert config.pair_k_text(settings, "Economics", 0.95) == (
+            "k 0.65 ('Economics' in band 0.8-1: the overall k, as the band holds no "
+            "candidates)")
+
+    def test_the_k_is_rounded_to_two_places_and_the_category_quoted_as_python_writes_it(self):
+        # A name with an apostrophe is written in double quotes, so the line
+        # always shows where the name starts and ends
+        cells = (("Pop Culture's", (_own(40, 0.617),) * config.CATEGORY_K_BAND_COUNT),
+                 ("Politics", (_own(40, 0.0),) * config.CATEGORY_K_BAND_COUNT))
+        settings = _yes_settings(_varied_table(cells=cells))
+        assert config.pair_k_text(settings, "Pop Culture's", 0.25) == (
+            "k 0.62 (\"Pop Culture's\" in band 0.2-0.4: the cell's own k)")
+        # A k of 0 (a sure win) is a k, never no k
+        assert config.pair_k_text(settings, "Politics", 0.25) == (
+            "k 0.00 ('Politics' in band 0.2-0.4: the cell's own k)")
+
+    @pytest.mark.parametrize("category, mid_spread", [
+        # No category: the rule gives no k
+        (None, 0.25),
+        # No usable mid spread, one of 0 or one below 0: no band, so no k
+        ("Politics", None), ("Politics", 0.0), ("Politics", -0.1),
+    ])
+    def test_no_k_is_no_text(self, category, mid_spread):
+        assert config.pair_interval_discount(self._ON, category, mid_spread) is None
+        assert config.pair_k_text(self._ON, category, mid_spread) is None
+
+    def test_with_per_category_k_off_there_is_no_text(self):
+        # The run's one k is no source to name: a run with the mode off names
+        # no k in its lines, whatever the pair's category or mid spread
+        off = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
+        for category, mid_spread in (("Politics", 0.25), ("Economics", 0.95), (None, None)):
+            assert config.pair_k_text(off, category, mid_spread) is None
 
 
 class TestPerCategoryKSavedFile:
@@ -7501,27 +7608,29 @@ class TestLiveSettingsChanges:
         rows = config.live_settings_changes(config.read_saved_live_defaults(), seed)
         assert [row[0] for row in rows if row[3]] == ["rebalance"]
 
-    def test_turning_per_category_k_on_shows_as_its_row_alone(self):
-        # The k row reads the k alone on either side (a run given a table
-        # still sizes and trims at it), so only the per-category k row changes
+    def test_turning_per_category_k_on_shows_as_its_row_and_marks_k_unused(self):
+        # With a table on, each pair is sized, added to and trimmed at its own
+        # k from it, so the side that holds one notes the run's k unused. The
+        # note is no change: the k row changes only when the k does
         table = _varied_table()
         on = _yes_settings(table)
         off = dataclasses.replace(on, category_k=None)
         assert off.interval_discount == on.interval_discount == 0.8
         named = f"on (table {table.digest}, 2 categories, k 0.30-1.00)"
         rows = config.live_settings_changes(off, on)
-        assert rows[2] == ("k", "0.8", "0.8", False)
+        assert rows[2] == ("k", "0.8", "0.8 (unused: per-category k on)", False)
         assert [row for row in rows if row[3]] == [("per-category k", "off", named, True)]
         # ... and back off again
         rows = config.live_settings_changes(on, off)
-        assert rows[2] == ("k", "0.8", "0.8", False)
+        assert rows[2] == ("k", "0.8 (unused: per-category k on)", "0.8", False)
         assert [row for row in rows if row[3]] == [("per-category k", named, "off", True)]
-        # A k changed under the mode is a change to the k row alone
+        # A k changed under the mode is a change to the k row alone, noted on both sides
         rows = config.live_settings_changes(on, dataclasses.replace(on, interval_discount=0.6))
-        assert [row for row in rows if row[3]] == [("k", "0.8", "0.6", True)]
-        # With nothing saved, every row is the proposal's value
+        assert [row for row in rows if row[3]] == [
+            ("k", "0.8 (unused: per-category k on)", "0.6 (unused: per-category k on)", True)]
+        # With nothing saved, every row is the proposal's value, noted
         rows = config.live_settings_changes(None, on)
-        assert rows[2] == ("k", "—", "0.8", True)
+        assert rows[2] == ("k", "—", "0.8 (unused: per-category k on)", True)
         assert rows[-1] == ("per-category k", "—", named, True)
         # The rows are still the "Live settings:" line's words
         assert [f"{label} {new}" for label, _, new, _ in config.live_settings_changes(
@@ -7553,13 +7662,17 @@ class TestLiveSettingText:
                                                       strict=True) if field == name]
                 assert config.live_setting_text(name, getattr(settings, name)) == new, name
 
-    def test_a_k_reads_as_the_table_shows_it_with_per_category_k_on(self):
-        # A menu's choice of k reads as the confirmation table's k row, with
-        # per-category k on as with it off
+    def test_a_k_is_worded_alone_while_the_table_adds_its_note(self):
+        # A menu's choice of k is the value alone: the note the confirmation
+        # table's k row carries with per-category k on belongs to the settings
         on = _yes_settings()
         [k_row] = [row for row in config.live_settings_changes(None, on) if row[0] == "k"]
         assert config.live_setting_text("interval_discount", on.interval_discount) == "0.8"
-        assert k_row[2] == "0.8"
+        assert k_row[2] == "0.8 (unused: per-category k on)"
+        # With it off, the row is the value alone, as the menu words it
+        off = dataclasses.replace(on, category_k=None)
+        [k_row] = [row for row in config.live_settings_changes(None, off) if row[0] == "k"]
+        assert k_row[2] == config.live_setting_text("interval_discount", off.interval_discount)
 
     def test_every_toggle_is_labelled_as_the_line_labels_it(self):
         # live_setting_label names a toggle as the "Live settings:" line does,

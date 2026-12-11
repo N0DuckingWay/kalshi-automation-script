@@ -56,8 +56,9 @@ Notes:
     k per Kalshi category in each band of mid spread (KTable), which a run
     carries as LiveSettings.category_k and the saved file holds as JSON
     (k_table_to_json, k_table_from_json). load_k_table_json is the one strict
-    loader of a table's text, and pair_interval_discount the rule that reads
-    a pair's k from it (the run's single k while it is off).
+    loader of a table's text, pair_interval_discount the rule that reads
+    a pair's k from it (the run's single k while it is off), and pair_k_text
+    the words a log line names that k and its source in.
     A saved file written by an older version, which held add_to_held_pairs,
     trim_to_kelly and trim_min_rise instead, is refused as
     LiveDefaultsOutdated, which carries what it reads as now (its proposal)
@@ -786,7 +787,9 @@ CATEGORY_K_BAND_COUNT = 5
 CATEGORY_K_MIN_COUNT_PERCENTILE = 30
 # What the other toggles are held at while per-category k is on; LiveSettings
 # refuses a table saved or run with any other value. Rebalance, Rebalance
-# until, k and the size cap stay free
+# until and the size cap stay free; the run's k is kept but unused while the
+# mode is on (each pair is sized, added to and trimmed at its own k from the
+# table)
 CATEGORY_K_FIXED_TOGGLES = {
     "tier_floors": False, "spread_band": (0.0, 1.0),
     "exclude_categories": None, "exclude_tags": None, "min_price_move": None,
@@ -3635,7 +3638,10 @@ def category_k_band(mid_spread: float | None) -> int | None:
 
 def _k_band_text(band: int) -> str:
     """
-    Name a band of the per-category k table by its mid spreads, for a refusal's message.
+    Name a band of the per-category k table by its mid spreads, for a message or a log line.
+
+    A refused table's message, a sell warning (rebalance_change_warnings) and
+    the log lines that name a pair's k (pair_k_text) all name a band this way.
 
     Args:
         band (int): The band, 0 to CATEGORY_K_BAND_COUNT - 1.
@@ -3685,7 +3691,7 @@ _K_CELL_SOURCES = ("own", "band", "overall")
 @dataclass(frozen=True)
 class KCell:
     """
-    One cell of the per-category k table: the k its pairs are sized at, and where that k came from.
+    One cell of the per-category k table: the k its pairs are sized and trimmed at, and where it came from.
 
     Checked and normalised on construction: count is a whole number, 0 or
     more; measured is None exactly when count is 0, and otherwise a finite
@@ -3697,7 +3703,7 @@ class KCell:
     Attributes:
         count (int): How many candidates the backtest measured in the cell.
         measured (float | None): Their k-hat before the 0-1 bound; None with no candidates.
-        k (float): The k the cell's pairs are sized at, in [0, 1].
+        k (float): The k the cell's pairs are sized and trimmed at, in [0, 1].
         source (str): "own" (the cell's k-hat), "band" (too few candidates: the
             band's k) or "overall" (a band with none: every candidate's k).
 
@@ -3767,10 +3773,10 @@ class KTable:
         cells (tuple[tuple[str, tuple[KCell, ...]], ...]): Each category the
             backtest saw, sorted by name, with one cell per band, lowest first.
         bands (tuple[KCell, ...]): Each band over every candidate (a series the
-            listing lacks included): the k a pair is sized at in a cell with
-            too few candidates, or in a category the table lacks.
-        overall (KCell): Every candidate: the k a pair is sized at in a band
-            with none.
+            listing lacks included): the k a pair is sized and trimmed at in
+            a cell with too few candidates, or in a category the table lacks.
+        overall (KCell): Every candidate: the k a pair is sized and trimmed
+            at in a band with none.
         min_count (float): The 30th percentile of the non-empty cells' counts
             (CATEGORY_K_MIN_COUNT_PERCENTILE); 0 when no category cell holds
             any.
@@ -3885,7 +3891,7 @@ class KTable:
     @property
     def smallest_k(self) -> float:
         """
-        Return the lowest k any pair could get from the table.
+        Return the lowest k any pair could be sized or trimmed at from the table.
 
         Every category cell and every band's cell (what a category the table
         lacks gets); the overall cell is reached only through a band's cell.
@@ -4232,7 +4238,9 @@ class LiveSettings:
         spread_band (tuple[float, float]): (floor, ceiling) on pB - pA,
             0 <= floor < ceiling <= 1.
         interval_discount (float): k, in (0, 1]; at 0 every time-series pair
-            would price as riskless (p = 1).
+            would price as riskless (p = 1). Kept but unused while
+            per-category k is on (category_k): each pair's k then comes from
+            the table (pair_interval_discount).
         size_cap (float): The per-trade Kelly cap for a time-series pair, on
             the SIZE_CAP_STEP grid; 1.0 is no cap. Any other pair type is
             capped at 0 (pair_size_cap).
@@ -4291,9 +4299,10 @@ class LiveSettings:
             CATEGORY_K_FIXED_TOGGLES must hold their values there (tier
             floors off, band 0-1, nothing excluded, no minimum price
             movement, no selling, "Skip if closing within" off), and any
-            other value is refused, naming each; Rebalance, Rebalance until,
-            k and the size cap stay free. A saved file that leaves it out
-            reads it as off.
+            other value is refused, naming each; Rebalance, Rebalance until
+            and the size cap stay free, and k is kept but unused while it is
+            on (each pair is sized, added to and trimmed at its own k from
+            the table). A saved file that leaves it out reads it as off.
         origin (str): Where these toggles' defaults were read: the saved defaults
             file with when (and from what) it was saved, or LIVE_DEFAULTS_FROM_CONFIG
             for toggles built from this module's constants (the default).
@@ -5784,9 +5793,11 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
         average fill over the deeper read, so its spread and profit checks
         can skip a pair that a read at its own k would keep, never the
         reverse. A pair whose own k cannot afford one contract pair can
-        pass enrichment, and the sizer then skips it with no log line if it
-        is a new pair (strategy.compute_trade logs none for a new pair no
-        size fits). And the sizer's search (strategy._solve_marginal_size)
+        pass enrichment, and the sizer then skips it; for a new pair, one
+        line names its k and where that k came from (strategy.compute_trade,
+        through strategy._log_no_size: "No size fits '<title>' this run at
+        k ..."), a line a run with per-category k off never logs. And the
+        sizer's search (strategy._solve_marginal_size)
         runs over the longer range: on a book whose sizes that pass every
         check do not run unbroken from 1 upward, it can settle on a
         different count than a run whose one k is the pair's own, more
@@ -6034,12 +6045,12 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     string "time_series") has no chance this can read, whatever its quotes.
 
     Both Kelly trims keep a pair whose chance is None: a live Kelly trim
-    (seller._trim_one, which reaches this only with a pair
-    scanner.held_pair_kind reads as time-series) logs one "Not trimming" line
-    and plans no sale, and the backtest's (backtester._kelly_trim, on the
-    time-series trades the backtest holds) sells nothing.
-    held_pair_kelly_prob, which reads it at a pair's own k, hands a None on
-    to its own caller.
+    (seller._trim_one, which reaches this through held_pair_kelly_prob, at
+    the pair's own k, and only with a pair scanner.held_pair_kind reads as
+    time-series) logs one "Not trimming" line and plans no sale, and the
+    backtest's (backtester._kelly_trim, on the time-series trades the
+    backtest holds) sells nothing. held_pair_kelly_prob hands a None from
+    here on to its caller unchanged.
 
     Args:
         pair_type (str): The pair's type.
@@ -6080,17 +6091,20 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
 def pair_interval_discount(settings: LiveSettings, category: str | None,
                            mid_spread: float | None) -> float | None:
     """
-    Return the k one time-series pair is sized at under the run's settings; None when it has none.
+    Return the k one time-series pair is sized and trimmed at under the run's settings; None if none.
 
     The run's k (settings.interval_discount) while per-category k is off.
     With it on, the k the run's table gives the pair's category in the band
     of its mid spread (KTable.lookup): the cell's own k-hat, its band's k, or
     the overall k; None when per-category k is on and the pair has no
     category or no usable mid spread, and the sizer then sizes nothing for
-    it. The sizer (strategy.compute_trade, through strategy.pair_k, for a
-    new pair or an add-on to a held one) reads a pair's k here, as do the
-    sell warnings (rebalance_change_warnings) and held_pair_kelly_prob, so
-    none of them reads it differently.
+    it and a live Kelly trim trims nothing. The sizer (strategy.compute_trade,
+    through strategy.pair_k, for a new pair or an add-on to a held one)
+    reads a pair's k here, as do a live Kelly trim (seller._trim_one,
+    through held_pair_kelly_prob), the sell warnings
+    (rebalance_change_warnings) and the log lines that name a pair's k
+    (pair_k_text, which reads the same cell), so none of them reads it
+    differently.
 
     Args:
         settings (LiveSettings): The run's toggles.
@@ -6109,17 +6123,72 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
     return None if cell is None else cell.k
 
 
+def pair_k_text(settings: LiveSettings, category: str | None,
+                mid_spread: float | None) -> str | None:
+    """
+    Word the k per-category k gives a pair, and where that k came from, for a log line.
+
+    The one wording of a pair's k and its source, so the two lines that name
+    it never word it differently: the sizer's line for a new pair no size
+    fits (strategy._log_no_size) and a live Kelly trim's check line
+    (seller._trim_one). It reads the same cell pair_interval_discount reads
+    (KTable.lookup), so the k it names is the k the pair was sized or
+    trimmed at. That k comes from one of three places:
+      - the cell's own k: the k-hat the backtest measured on that category's
+        candidate pairs in that band of mid spread;
+      - the band's k: every category's candidates in that band together,
+        for a category whose cell holds too few candidates or one the table
+        has no row for;
+      - the overall k: every candidate, for a band that holds none.
+
+    Args:
+        settings (LiveSettings): The run's toggles.
+        category (str | None): The pair's Kalshi category; None when it has none.
+        mid_spread (float | None): The pair's mid spread, in dollars
+            (time_series_mid_spread); None when it has none.
+
+    Returns:
+        str | None: E.g. "k 0.62 ('Politics' in band 0.2-0.4: the cell's own
+            k)", the k to two decimals. None while per-category k is off, so
+            a line of a run at its one k names no k and no source, and
+            when the table gives the pair no k (pair_interval_discount's
+            None).
+    """
+    if settings.category_k is None:
+        return None
+    table = settings.category_k
+    cell = table.lookup(category, mid_spread)
+    band = category_k_band(mid_spread)
+    if cell is None or band is None:
+        return None
+    # Whether the table has a row for the category (lookup otherwise reads the band's cell)
+    named = any(name == category for name, _ in table.cells)
+    if named and cell.source == "own":
+        source = "the cell's own k"
+    elif table.bands[band].source == "overall":
+        # A band with no candidates: its k, which every cell in it without
+        # its own reads, is the overall k
+        source = "the overall k, as the band holds no candidates"
+    elif named:
+        source = "the band's k, as the cell holds too few candidates"
+    else:
+        source = "the band's k, as the table has no row for this category"
+    return f"k {cell.k:.2f} ({category!r} in {_k_band_text(band)}: {source})"
+
+
 def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
                          yes_ask_b: float, no_ask_b: float, *,
                          settings: LiveSettings, category: str | None) -> float | None:
     """
     Return held_pair_win_prob at the pair's own k, read at these four asks' mid spread.
 
-    The pair's k is pair_interval_discount's, at the mid spread of the same
-    four asks held_pair_win_prob reads, so the band the k comes from and the
-    chance it prices always come from one set of quotes. With per-category k
-    off it returns exactly what held_pair_win_prob returns at the run's k,
-    for any input: a pair of another type, or a quote that is not a finite
+    What a live Kelly trim reads (seller._trim_one): the chance a held pair
+    pays, which decides how much of it Kelly lets the run keep. The pair's
+    k is pair_interval_discount's, at the mid spread of the same four asks
+    held_pair_win_prob reads, so the band the k comes from and the chance
+    it prices always come from one set of quotes. With per-category k off
+    it returns exactly what held_pair_win_prob returns at the run's k, for
+    any input: a pair of another type, or a quote that is not a finite
     number, reads as no chance before any mid spread is worked out, as
     there.
 
@@ -6717,7 +6786,9 @@ def _k_table_text(table: KTable | None) -> str:
 # Every live toggle as the "Live settings:" line (describe_live_settings) and
 # the comparison of two sets of defaults (live_settings_changes) name it:
 # (label, field, renderer), each exact where a short form would print two
-# values alike.
+# values alike. Each renderer words the value alone (live_setting_text words
+# the defaults server's menu choices with it); the note the k row carries
+# while per-category k is on (_K_UNUSED) is added by the two callers.
 _LIVE_SETTING_FIELDS = (
     ("tier floors", "tier_floors", lambda v: "on" if v else "off"),
     ("spread band", "spread_band", _band_text),
@@ -6734,6 +6805,12 @@ _LIVE_SETTING_FIELDS = (
      lambda v: "off" if v is None else f"{v} days"),
     ("per-category k", "category_k", _k_table_text),
 )
+
+# What the "Live settings:" line and the comparison of two sets of defaults
+# add after the k row while per-category k is on: every pair is then sized,
+# added to and trimmed at its own k from the table (pair_interval_discount),
+# so the run's own k, which the settings keep, is read by no live sizer or trim
+_K_UNUSED = "(unused: per-category k on)"
 
 
 def trade_filter(settings: LiveSettings) -> Callable[[str, str], bool]:
@@ -6836,7 +6913,9 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
     main._log_live_settings logs it on every live run and main._run_prod hands
     it to the prod trade log's separator row, both against the run's reference
     toggles. A field departs when its RAW value differs, and every renderer is
-    exact where a short form would print two values alike.
+    exact where a short form would print two values alike. While per-category
+    k is on, the k field ends with " (unused: per-category k on)" (_K_UNUSED),
+    after any mark: every pair's k then comes from the table.
 
     Args:
         settings (LiveSettings): The run's toggles.
@@ -6863,6 +6942,9 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
         text = f"{label} {render(value)}"
         if reference is not None and getattr(reference, name) != value:
             text += f" ({mark}: {render(getattr(reference, name))})"
+        if name == "interval_discount" and settings.category_k is not None:
+            # The run's k stays in the settings, but each pair's k comes from the table
+            text += f" {_K_UNUSED}"
         parts.append(text)
     return " | ".join(parts)
 
@@ -6874,7 +6956,9 @@ def live_settings_changes(current: LiveSettings | None,
 
     For a page that asks before new defaults are saved: in the "Live settings:"
     line's order and words (_LIVE_SETTING_FIELDS), and, like that line's marks,
-    a toggle changes when its RAW value differs.
+    a toggle changes when its RAW value differs. As on that line, the k row's
+    value on a side with per-category k on ends with " (unused: per-category
+    k on)" (_K_UNUSED); whether the row changes still reads k alone.
 
     Args:
         current (LiveSettings | None): The saved defaults, or None when none are saved.
@@ -6885,14 +6969,32 @@ def live_settings_changes(current: LiveSettings | None,
             changed), one per toggle. With no current defaults, every current
             value is "—" and every row is changed.
     """
+
+    def words(side: LiveSettings, name: str, render: Callable) -> str:
+        """
+        Word one side's value of one toggle, with the k row's note while per-category k is on.
+
+        Args:
+            side (LiveSettings): That side's settings (current or proposed).
+            name (str): The toggle's field name.
+            render (Callable): The toggle's renderer (_LIVE_SETTING_FIELDS).
+
+        Returns:
+            str: The value's words.
+        """
+        text = render(getattr(side, name))
+        if name == "interval_discount" and side.category_k is not None:
+            # The side's k stays in its settings, but each pair's k comes from the table
+            text += f" {_K_UNUSED}"
+        return text
+
     rows = []
     for label, name, render in _LIVE_SETTING_FIELDS:
-        new = getattr(proposed, name)
         if current is None:
-            rows.append((label, "—", render(new), True))
+            rows.append((label, "—", words(proposed, name, render), True))
         else:
-            old = getattr(current, name)
-            rows.append((label, render(old), render(new), old != new))
+            rows.append((label, words(current, name, render), words(proposed, name, render),
+                         getattr(current, name) != getattr(proposed, name)))
     return rows
 
 
@@ -6902,6 +7004,9 @@ def live_setting_text(field: str, value: object) -> str:
 
     The defaults server's trading page words its menus' choices with it, so a
     choice reads exactly as the table under the menus shows it once chosen.
+    It words the value alone: the note the line and the table add after the
+    k row while per-category k is on (_K_UNUSED) belongs to the settings, not
+    to a value of k.
 
     Args:
         field (str): A LiveSettings toggle's name (one of LIVE_TOGGLE_FIELDS).
@@ -6971,6 +7076,9 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     k: its table as one argument, --category-k= followed by the table's
     compact JSON (k_table_text, at most K_TABLE_MAX_BYTES, which main.py reads
     back through load_k_table_json as an equal table), or --no-category-k.
+    With a table, the run sizes, adds to and trims each pair at its own k
+    from it (pair_interval_discount), and the --interval-discount written
+    beside it is kept but unused.
 
     Args:
         settings (LiveSettings): The settings to spell.
@@ -7114,10 +7222,11 @@ def _k_cell_rises(current: LiveSettings,
     For rebalance_change_warnings when either side has per-category k on. In
     each of the CATEGORY_K_BAND_COUNT bands it takes every category either
     side's table names, plus one category neither names (which a table gives
-    its band's k), and reads on each side the k pair_interval_discount gives
-    a pair there, at the mid spread in the middle of the band, so a side with
-    the mode off reads its single k. A pair with no category is left to the
-    caller.
+    its band's k), and reads on each side the k a held pair there is trimmed
+    at (pair_interval_discount, which a live Kelly trim reads through
+    held_pair_kelly_prob), at the mid spread in the middle of the band, so a
+    side with the mode off reads its single k. A pair with no category is
+    left to the caller.
 
     Args:
         current (LiveSettings): The settings in force.
@@ -7200,18 +7309,21 @@ def rebalance_change_warnings(current: LiveSettings,
     and Rebalance-until rules only hold a trim back, so no change to them is
     named.
 
-    Every live Kelly trim reads the run's own k (settings.interval_discount,
-    in seller._trim_one), so a higher one is named whether per-category k is
-    on or off. With per-category k on either side, the k
-    pair_interval_discount gives a pair is compared too, cell by cell
-    (_k_cell_rises): every category either table names and one neither
-    names, in each band of mid spread. pair_interval_discount gives a pair
-    whose series Kalshi's category listing lacks no k with the mode on and
-    the single k with it off, so turning the mode off is named for those
-    pairs whatever the cells hold: this function cannot see which pairs are
-    held. An identical table at the same single k never warns. The cells and
-    the pairs with no category each hold commas of their own, so each
-    follows the changes before it after ", and ".
+    A live Kelly trim reads the k a held pair is trimmed at
+    (pair_interval_discount, in seller._trim_one through
+    held_pair_kelly_prob): the run's own k while per-category k is off, so
+    a higher one is named only when neither side has a table. With
+    per-category k on either side, the k a held pair is trimmed at is
+    compared cell by cell instead (_k_cell_rises): every category either
+    table names and one neither names, in each band of mid spread, a side
+    with the mode off reading its single k there. A held pair whose series
+    Kalshi's category listing lacks is never trimmed with the mode on and is
+    trimmed at the single k with it off, so turning the mode off is named
+    for those pairs whatever the cells hold: this function cannot see which
+    pairs are held. An identical table never warns, at any single k: with
+    the mode on, the run's own k is kept but unused. The cells and the pairs
+    with no category each hold commas of their own, so each follows the
+    changes before it after ", and ".
 
     main._log_live_settings logs the sentence as a WARNING on a real-money
     run whose flags depart from the saved defaults; the defaults server's
@@ -7235,21 +7347,24 @@ def rebalance_change_warnings(current: LiveSettings,
     if after < before:
         changes.append(f"the per-trade cap goes from {_cap_text(before, 'no cap')} to "
                        f"{_cap_text(after, 'no cap')}")
-    # The run's own k, which every live Kelly trim reads (seller._trim_one),
-    # with per-category k on or off
-    if proposed.interval_discount > current.interval_discount:
-        changes.append(f"k goes from {_exact_number(current.interval_discount)} to "
-                       f"{_exact_number(proposed.interval_discount)}, which lowers a "
-                       "time-series pair's chance of paying")
     table_changes = []
-    if current.category_k is not None or proposed.category_k is not None:
-        # The k pair_interval_discount gives a pair, cell by cell
+    if current.category_k is None and proposed.category_k is None:
+        # The run's own k, which every live Kelly trim reads while neither side
+        # has a table (pair_interval_discount)
+        if proposed.interval_discount > current.interval_discount:
+            changes.append(f"k goes from {_exact_number(current.interval_discount)} to "
+                           f"{_exact_number(proposed.interval_discount)}, which lowers a "
+                           "time-series pair's chance of paying")
+    else:
+        # The k a held pair is trimmed at, cell by cell; a side without a table
+        # reads its single k in every cell
         rises = _k_cell_rises(current, proposed)
         if rises:
             table_changes.append(_k_rises_text(rises))
         # A pair with no category: pair_interval_discount gives it no k on a
-        # side with a table and the run's k on a side without, so only a
-        # move to a side without one is named (any band reads alike)
+        # side with a table (so it is never trimmed there) and the run's k on
+        # a side without, so only a move to a side without one is named (any
+        # band reads alike)
         mid_spread = 0.5 * CATEGORY_K_BAND_WIDTH
         if (pair_interval_discount(current, None, mid_spread) is None
                 and pair_interval_discount(proposed, None, mid_spread) is not None):

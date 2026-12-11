@@ -12,7 +12,9 @@ Purpose:
     the week when each pair first became tradeable. All data is cached to JSON
     (or gzipped JSON-lines) files on disk so re-runs do not re-fetch from the
     API. It also loads Kalshi's series categories and holds series_labels, the
-    one category/tag filing rule the dashboard and the live filter share, and
+    one category/tag filing rule the dashboard and the live filter share,
+    and listed_category, the one rule a live run files a pair by for
+    per-category k (the row of the k table its k is read from). It also
     reads each pair market's event fee multiplier override and settlement
     facts for the backtest (load_event_fee_overrides, load_event_facts).
 
@@ -45,7 +47,9 @@ Dependencies:
     load_series_fee_multipliers() (each series' fee multiplier from the same
     cached listing; carried, not yet used for a fee) by backtest.py,
     backtester.py and main.py, series_labels()
-    by dashboard.py, eda.py, main.py and live_portfolio.py, and
+    by dashboard.py, eda.py, main.py and live_portfolio.py, listed_category()
+    (the category per-category k files a pair by, with no ticker-prefix
+    guess) by main.py and seller.py, and
     load_event_fee_overrides() (each event's fee multiplier override) and
     load_event_facts() (each event's settlement sources and
     mutually_exclusive flag, for the backtest's report only) by
@@ -328,6 +332,47 @@ def series_labels(
     return entry[0] or "Uncategorised", entry[1][0] if entry[1] else "General"
 
 
+def listed_category(event_ticker: str, series_categories: dict | None) -> str | None:
+    """
+    Name the Kalshi category an event's series is listed under; None when the listing lacks it.
+
+    The one rule per-category k files a pair by in live runs: main._with_categories
+    files each pair a run may buy or add to by its earlier market's event
+    ticker, and seller._trim_one files each held pair it may trim the same
+    way (a lone leg by its paid-out partner, the earlier market). The
+    category picks the row of the run's k table each pair's k is read from
+    (config.pair_interval_discount). Unlike series_labels it takes no
+    fallback: a ticker that is not text or is blank, a listing that is
+    missing or empty, and a series the /series listing does not hold all
+    give no category, never a guess from the ticker prefix (infer_category),
+    and a pair with none is not sized or trimmed while per-category k is on.
+    A listed series with no category (Kalshi lists "") reads
+    "Uncategorised", as series_labels files it. One listed under a blank
+    name reads "Uncategorised" too (series_labels keeps that name as it
+    is): a k table holds no row for "" or a blank name, so a pair filed
+    under one would read its band's k rather than the "Uncategorised" row.
+
+    Args:
+        event_ticker (str): The event whose series (series_ticker) is looked up,
+            e.g. "KXRAIN-26OCT01".
+        series_categories (dict | None): load_series_categories' map (series
+            ticker -> (category, tags)), or None.
+
+    Returns:
+        str | None: The listed category ("Uncategorised" for none or a blank
+            one); None when the ticker is not text or is blank, the listing is
+            missing or empty, or it lacks the series.
+    """
+    if not isinstance(event_ticker, str) or not event_ticker.strip() or not series_categories:
+        return None
+    series = series_ticker(event_ticker)
+    entry = series_categories.get(series) if series else None
+    if entry is None:
+        return None
+    category = entry[0]
+    return category if isinstance(category, str) and category.strip() else "Uncategorised"
+
+
 # Disk copy of Kalshi's /series listing: {"fetched_at": ISO, "series":
 # {series_ticker: [category, [tags...]]}, "fees": {series_ticker:
 # [fee_type, multiplier-or-null]}}. See load_series_categories and
@@ -513,11 +558,15 @@ def load_series_categories(
     finer tags ("Basketball", "Congress", "Oil & Gas", ...). The backtest
     dashboard breaks returns down by them, because infer_category's ticker
     prefixes predate the "KX" prefix every current series carries and so file
-    nearly every trade under "Other". Nothing is priced, sized or settled on
-    these labels; they file the dashboard's trades, decide which pairs a
-    live category/tag filter keeps, file each trade of a production run's
-    result (main.py --result-file) and file the bot's purchases on the live
-    dashboard's Live trading tab.
+    nearly every trade under "Other". Nothing is priced or settled on these
+    labels. They file the dashboard's trades, decide which pairs a live
+    category/tag filter keeps, file each trade of a production run's result
+    (main.py --result-file) and file the bot's purchases on the live
+    dashboard's Live trading tab. With per-category k on they also size: each
+    time-series pair's k, for a purchase, an add-on or a Kelly trim, is read
+    from the row of its series' listed category (listed_category), so a
+    pair whose series the listing lacks (one Kalshi added since an old saved
+    copy, or no longer lists) is not bought, added to or trimmed.
 
     Given a client, it fetches the listing on every call, with no age limit,
     so a series Kalshi added since the last fetch is filed by its real
@@ -528,8 +577,9 @@ def load_series_categories(
     21 MB, which took 0.2-0.8 s (measured 2026-11-19), retried like every
     other historical read. It never raises: a failed fetch logs a WARNING
     and returns the cached copy however old, or {} — on which the dashboard files
-    by infer_category, a run's result records no category and a set live
-    category/tag filter keeps nothing. A cached copy that cannot be read is
+    by infer_category, a run's result records no category, a set live
+    category/tag filter keeps nothing, and a live run with per-category k on
+    buys, adds to and trims nothing. A cached copy that cannot be read is
     treated as missing, with a WARNING. A fetched listing is returned even when
     writing its cache fails.
 

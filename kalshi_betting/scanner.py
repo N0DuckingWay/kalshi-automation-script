@@ -1092,11 +1092,16 @@ class CandidatePair:
             without a usable one.
         category (str | None): The Kalshi category of the series of the
             pair's earlier market, as Kalshi's series listing names it; None
-            when nothing has set it (the finder never sets it). With
-            per-category k on, the sizer reads the pair's k from the run's
-            table at it (strategy.pair_k): its category's cell in the band
-            of its mid spread, or that band's k for a category the table does
-            not name; a pair with no category has no k and is not sized. With
+            when nothing has set it, or the listing lacks the series. The
+            finder never sets it: a live run with per-category k on files
+            every pair it may buy or add to right after the category/tag
+            filter (main._with_categories, through historical.listed_category,
+            the one filing rule, which never guesses from the ticker prefix),
+            and a run with it off sets it on no pair. With per-category k on,
+            the sizer reads the pair's k from the run's table at it
+            (strategy.pair_k): its category's cell in the band of its mid
+            spread, or that band's k for a category the table does not name;
+            a pair with no category has no k and is not sized. With
             per-category k off it changes nothing: every pair is sized at the
             run's one k. Enrichment and compute_trade copy it through
             dc_replace, so it reaches spec.pair.
@@ -1129,10 +1134,13 @@ class CandidatePair:
     # type.
     mid_spread: float | None = None
     # The Kalshi category of the earlier market's series, from Kalshi's
-    # series listing; None when nothing has set it. With per-category k on,
-    # the sizer reads the pair's k from the run's table at it (its cell, or
-    # its band's k for a category the table lacks; strategy.pair_k), and a
-    # pair with none is not sized. With per-category k off it changes nothing
+    # series listing, set by a live run's filing while per-category k is on
+    # (main._with_categories, through historical.listed_category); None when
+    # nothing has set it (every pair of a run with the mode off) or the
+    # listing lacks the series. With per-category k on, the sizer reads
+    # the pair's k from the run's table at it (its cell, or its band's k for
+    # a category the table lacks; strategy.pair_k), and a pair with none is
+    # not sized. With per-category k off it changes nothing
     category: str | None = None
 
 
