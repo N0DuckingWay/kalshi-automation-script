@@ -1667,9 +1667,20 @@ class _TrimCase:
         """The portfolio value, in dollars, that plan_trims sizes on for `value_cents` in all."""
         return (value_cents - self.positions_cents) / 100 + self.positions_cents / 100
 
-    def backtest(self, value_cents: int, *, k: float = 0.8, cap: float = 1.0):
-        """backtester._kelly_trim's (decision, sale) for the pair at one portfolio value."""
-        return backtester._kelly_trim([self.trade], _D, self.value(value_cents), k, cap)
+    def backtest(self, value_cents: int, *, k: float = 0.8, cap: float = 1.0,
+                 settings: config.LiveSettings | None = None, category: str | None = None):
+        """backtester._kelly_trim's (decision, sale) for the pair at one portfolio value.
+
+        The trim is handed a single-k run's settings at k and cap
+        (_trim_settings), or `settings` when given (one holding a
+        per-category k table, say), with the trade filed under the Kalshi
+        category `category` (BacktestTrade.kalshi_category; None files none).
+        """
+        trade = self.trade if category is None else dc_replace(self.trade,
+                                                                kalshi_category=category)
+        return backtester._kelly_trim(
+            [trade], _D, self.value(value_cents),
+            _trim_settings(k=k, cap=cap) if settings is None else settings, cap)
 
     def live(self, monkeypatch, value_cents: int, *, k: float = 0.8, cap: float = 1.0,
              min_move: float | None = None, until: int | None = None,
@@ -1820,9 +1831,19 @@ class _LoneTrimCase:
         # so live sizes on the cash plus that $50: the whole amount
         return value_cents / 100
 
-    def backtest(self, value_cents: int, *, k: float = 0.8, cap: float = 1.0):
-        """backtester._kelly_trim's (decision, sale) for the lone leg at one portfolio value."""
-        return backtester._kelly_trim([self.trade], _D, self.value(value_cents), k, cap)
+    def backtest(self, value_cents: int, *, k: float = 0.8, cap: float = 1.0,
+                 settings: config.LiveSettings | None = None, category: str | None = None):
+        """backtester._kelly_trim's (decision, sale) for the lone leg at one portfolio value.
+
+        Handed the same settings as _TrimCase.backtest: a single-k run's at k
+        and cap, or `settings`, the trade filed under `category` (market A's,
+        the paid-out partner's).
+        """
+        trade = self.trade if category is None else dc_replace(self.trade,
+                                                                kalshi_category=category)
+        return backtester._kelly_trim(
+            [trade], _D, self.value(value_cents),
+            _trim_settings(k=k, cap=cap) if settings is None else settings, cap)
 
     def live(self, monkeypatch, value_cents: int, *, k: float = 0.8, cap: float = 1.0,
              min_move: float | None = None) -> list:
@@ -2279,22 +2300,33 @@ class TestTrimParityWithTheBacktest:
         k = config.pair_interval_discount(settings, category, mid_spread)
         assert config.pair_k_text(settings, category, mid_spread) == (
             f"k {k:.2f} ({category!r} in band 0.2-0.4: {source})")
-        decision, sale = case.backtest(value_cents, k=k, cap=1.0)
+        # The backtest files the trade as its simulation files a record: by
+        # market A's event ticker in the same listing (_record_category)
+        listing = _listing(category_a, category_b)
+        assert historical.listed_category(_EV_A, listing) == category
+        # Handed the run's settings with the table in them, the backtest's
+        # trim reads the cell's k, and sells what a single-k trim at that k sells
+        decision, sale = case.backtest(value_cents, settings=settings, category=category)
         assert decision.sell == sells
+        assert case.backtest(value_cents, k=k, cap=1.0) == (decision, sale)
         plans = case.world.trims(monkeypatch, settings,
                                  cash_cents=value_cents - case.positions_cents,
                                  positions_value_cents=case.positions_cents,
-                                 series_categories=_listing(category_a, category_b))
+                                 series_categories=listing)
         assert [plan.count for plan in plans] == [sells]
         (plan,) = plans
         sold, ((sale_value, _fees, _prices),) = sale
         assert sold == [sells]
         assert plan.proceeds_dollars == pytest.approx(sale_value, abs=1e-9)
         # The run's own k, and market B's category's k, sell another count:
-        # the live count is the cell's, filed by market A
+        # the live count is the cell's, filed by market A. Filed by market B,
+        # the table's trim reads market B's category's k
         assert case.backtest(value_cents, k=settings.interval_discount, cap=1.0)[0].sell != sells
         k_b = config.pair_interval_discount(settings, category_b, mid_spread)
-        assert case.backtest(value_cents, k=k_b, cap=1.0)[0].sell != sells
+        by_b = case.backtest(value_cents, settings=settings, category=category_b)[0].sell
+        assert by_b == case.backtest(value_cents, k=k_b, cap=1.0)[0].sell != sells
+        # A trade with no category reads no k from the table: nothing is sold
+        assert case.backtest(value_cents, settings=settings) == (backtester._NO_TRIM, None)
 
 
 # ─── Trims with per-category k on ─────────────────────────────────────────────
@@ -4982,19 +5014,19 @@ class TestIsolation:
     def test_a_trim_is_decided_through_the_shared_rule(self):
         # The rule, the forecast, the wait, the price move and the cap are config's
         # own functions, the ones the backtest trims with. The forecast is read at
-        # the pair's own k through held_pair_kelly_prob, which prices it with the
-        # backtest's held_pair_win_prob; the category it reads that k by is
-        # historical's one filing rule
+        # the pair's own k through held_pair_kelly_prob, as the backtest's trim
+        # reads it; the category it reads that k by is historical's one filing rule
         for name in ("kelly_trim_count", "kelly_trim_bids", "held_pair_kelly_prob",
                      "rebalance_rested", "rebalance_min_days", "trade_day", "pair_price_move",
                      "price_move_reached", "pair_size_cap", "fee_per_pair_approx",
                      "settled_bids", "pair_k_text"):
             assert getattr(seller, name) is getattr(config, name), name
             assert getattr(backtester, name, getattr(config, name)) is getattr(config, name)
-        # The backtest's trim reads its forecast straight from config's
-        # held_pair_win_prob, the very function held_pair_kelly_prob prices with
-        assert backtester.held_pair_win_prob is config.held_pair_win_prob
+        # The backtest's trim reads its forecast from config's
+        # held_pair_kelly_prob too, and files each candidate by the same rule
+        assert backtester.held_pair_kelly_prob is config.held_pair_kelly_prob
         assert seller.listed_category is historical.listed_category
+        assert backtester.listed_category is historical.listed_category
         # held_pair_kelly_prob reads the pair's k through the one rule, then
         # prices the chance with held_pair_win_prob at that k
         kelly_prob = ast.parse(inspect.getsource(config.held_pair_kelly_prob))
@@ -5152,9 +5184,13 @@ class TestIsolation:
         (theirs,) = [sub for node in ast.walk(source)
                      if isinstance(node, ast.FunctionDef) and node.name == "_kelly_trim"
                      for sub in ast.walk(node) if isinstance(sub, ast.Call)
-                     and isinstance(sub.func, ast.Name) and sub.func.id == "held_pair_win_prob"]
+                     and isinstance(sub.func, ast.Name) and sub.func.id == "held_pair_kelly_prob"]
         assert [ast.unparse(arg) for arg in theirs.args][1:5] == [
             ast.unparse(arg) for arg in forecast.args][1:5]
+        # ... at the pair's own k too: the checkpoint's settings and the
+        # category the trade was filed under
+        assert [(kw.arg, ast.unparse(kw.value)) for kw in theirs.keywords] == [
+            ("settings", "settings"), ("category", "first.kalshi_category")]
         # The rule's own arguments, in its order
         (decided,) = _calls_of("_trim_one", "kelly_trim_count")
         assert [ast.unparse(arg) for arg in decided.args] == [

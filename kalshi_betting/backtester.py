@@ -55,7 +55,12 @@ Dependencies:
     pair_size_cap (one definition, shared with live sizing),
     held_pair_fraction (the one definition of an add-on's size, shared with
     live sizing), LiveSettings (one per simulation, handed to the live
-    sizer), _step_cap (the size-cap grid LiveSettings accepts),
+    sizer; a simulation given per-category k tables makes one more from it
+    for each table it reads), pair_interval_discount (the one rule for a
+    pair's k, which the simulation's Kelly gate reads, as live sizing
+    does) and held_pair_kelly_prob (the chance a held pair pays at its own
+    k, which the backtest's Kelly trim reads, as a live trim does),
+    _step_cap (the size-cap grid LiveSettings accepts),
     live_defaults with its LiveDefaultsError / LiveDefaultsMissing refusals,
     describe_time_series_rule, _names_text, _exact_number and _cap_text (the
     reporting-only "Live time-series rule" line, which names the saved live
@@ -82,10 +87,14 @@ Dependencies:
     backtester's binding) and CATEGORY_K_BAND_COUNT (bound by value too,
     but a test never patches backtester's binding alone: config's
     category_k_band and KTable read config's own, so the two must stay
-    equal), from config.py; fetch_all_settled_markets(),
+    equal), and CATEGORY_K_FIXED_TOGGLES (the values per-category k holds
+    every other choice at, which _simulate_at_discount requires of the
+    entries it is handed with per-category k tables), from config.py;
+    fetch_all_settled_markets(),
     fetch_candlesticks(), infer_category() and listed_category() (the one
     rule live runs file a pair's Kalshi category by, which the per-category
-    k table builder files each k-hat observation by) from historical.py, with
+    k table builder files each k-hat observation by and the simulation
+    files each candidate by) from historical.py, with
     load_event_facts() (each event's settlement sources and
     mutually_exclusive flag, read and cached for the report only), plus its
     SettledCorpus (read by TYPE, to take the corpus's provenance) and
@@ -191,7 +200,8 @@ Notes:
     of a held pair once it is worth more than its Kelly share of the
     portfolio value, each contract pair counted at what selling it returns
     (config.kelly_trim_count, with the chance it pays from
-    config.held_pair_win_prob). It sells part of a lone leg the same way: the
+    config.held_pair_kelly_prob, at the pair's own k). It sells part of a
+    lone leg the same way: the
     later market of a time-series pair, still held after the earlier market
     paid out $0, with that market read at its settlement price (_lone_leg,
     config.settled_bids), as a live trim reads it. It checks at every entry
@@ -227,9 +237,12 @@ Notes:
     run_backtest() is a thin
     wrapper over _prepare_entries() (_prepare_candidates() plus one
     _entries_for_band() pass at the default band, which is no band at all)
-    and one _simulate_at_discount() call with k=None, which
-    config.time_series_profit_prob resolves to
-    config.TIME_SERIES_INTERVAL_PROB_DISCOUNT.
+    and one _simulate_at_discount() call with k=None, which the simulation
+    resolves once, to this module's copy of
+    config.TIME_SERIES_INTERVAL_PROB_DISCOUNT (bound by value at import), and
+    hands to its Kelly gate, sizing and trims through its LiveSettings
+    (config.pair_interval_discount). A test that changes k for a k=None
+    run patches backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT, not config's.
 
     _interval_calibration() measures the EMPIRICAL discount from one band's
     k-independent entries — the realised in-between rate divided by the mean
@@ -351,8 +364,12 @@ Notes:
     _DayTables gives any day the table built from exactly the candidates
     whose outcome was known before that day, once
     config.CATEGORY_K_MIN_TABLE_CANDIDATES are, and before that the table
-    built from every candidate. Nothing in the package calls either yet: no
-    run builds a table, no simulation reads one, and none is saved or shown.
+    built from every candidate. _simulate_at_discount reads those tables
+    when it is handed them (its day_tables): its Kelly gate, its sizing
+    and its Kelly trims read each pair's k from the table of the day they
+    act on, each candidate filed by the same rule (_record_category).
+    Nothing in the package builds a _DayTables or hands one to a
+    simulation yet: no run builds a table, and none is saved or shown.
 
     An ENTRY CHECKPOINT is a moment at which the backtest may open a
     simulated trade: the weekly moment config.SCHEDULED_RUN names (Monday
@@ -468,6 +485,7 @@ from .config import (
     CANDLESTICK_FETCH_MAX_WORKERS,
     CANDLESTICK_PERIOD_INTERVAL_MINUTES,
     CATEGORY_K_BAND_COUNT,
+    CATEGORY_K_FIXED_TOGGLES,
     CATEGORY_K_MIN_COUNT_PERCENTILE,
     CATEGORY_K_MIN_TABLE_CANDIDATES,
     CONTRACT_PAYOUT_DOLLARS,
@@ -515,11 +533,12 @@ from .config import (
     fee_leg_exact,
     fee_per_pair_approx,
     held_pair_fraction,
-    held_pair_win_prob,
+    held_pair_kelly_prob,
     kelly_trim_count,
     live_defaults,
     max_kelly_fraction,
     min_price_diff_for_gap,
+    pair_interval_discount,
     pair_price_move,
     pair_size_cap,
     price_move_reached,
@@ -764,17 +783,20 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
 
     ONLY the options that differ from _simulate_at_discount's defaults are
     included, so every default call is made with exactly the keywords it
-    carried before the size cap and the tier-floors-off family existed — the
-    test stand-ins with fixed six-parameter signatures (tests/test_backtester.py's
+    carried before the size cap and the tier-floors-off family existed, plus
+    the series_categories=None its caller names (see below) — the
+    test stand-ins with fixed signatures (tests/test_backtester.py's
     golden_band_sweep and cap_sweep_run simulate_spy, and the fake_simulate of
     TestBandSweepSplitAndPopulationWiring, TestTimeSeriesPopulation and
-    TestBandSweepPhaseOneSubset's tier-on sweep) and the verbatim kwargs
-    assertions in
+    TestBandSweepPhaseOneSubset's tier-on sweep: the six positional
+    parameters plus a keyword-only series_categories they check is None)
+    and the verbatim kwargs assertions in
     TestSweepHelpers::test_ex_top_event_picks_the_largest_summed_profit keep
     working. The other stand-ins accept only the options their runs forward:
     the tier-off sweeps' take tier_floors, while TestCapSweepSeeding's and
-    TestCapSweepEndDate's take only size_cap/quiet[/end_date], so a stray
-    tier_floors raises there too. A cap equal to this module's BUDGET_FRACTION
+    TestCapSweepEndDate's take only size_cap/quiet[/end_date] and the
+    series_categories they check is None, so a stray tier_floors raises
+    there too. A cap equal to this module's BUDGET_FRACTION
     (read at call time) means the same as None and is dropped too, and
     tier_floors is forwarded only when it is exactly False — the one value
     that marks a tier-off simulation — so a tier-on call never carries it.
@@ -788,9 +810,9 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
     call time — the same value unless that binding moved after the run, when
     the cell would silently size at a cap its caps tuple does not name — and
     would change the keywords TestCapSweepSeeding's stand-ins record. So a
-    tier-on CapSweep calls the simulator with exactly the keywords it always
-    did (size_cap, quiet, and end_date when pinned), and a tier-off one adds
-    tier_floors=False. add_to_held is forwarded only when it is exactly True
+    tier-on CapSweep calls the simulator with size_cap, quiet, end_date when
+    pinned and the series_categories=None it names by hand, and a tier-off
+    one adds tier_floors=False. add_to_held is forwarded only when it is exactly True
     (a CapSweep that adds to held pairs), and sell_at and sell_min_days each
     only when it is set (a CapSweep that sells early, with or without a
     minimum of days before maturity), and trim_to_kelly only when it is
@@ -799,7 +821,13 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
     min_move only when it is set (a run that adds to or trims a pair
     only after its price has moved), and rebalance_min_days_to_maturity
     only when it is set (a run that stops adding to and trimming a pair
-    near its maturity), so every other call is unchanged.
+    near its maturity), so a call that sets none of them carries none of them.
+
+    Kalshi's /series listing never goes in here: each caller that forwards
+    these keywords also names series_categories=None by hand beside them (a
+    single-k simulation files no candidate), so the listing is always handed
+    to the simulation by name, never inside an unpacked dict, and every
+    such call carries that one keyword besides the ones built here.
 
     Args:
         size_cap (float | None): The cap the caller simulates under; None or
@@ -1706,7 +1734,8 @@ class BacktestTrade:
         title_a (str): Display title of market A.
         title_b (str): Display title of market B.
         category (str): Human-readable market category inferred from event_ticker prefix
-            (e.g. "Crypto", "Sports", "Politics").
+            (e.g. "Crypto", "Sports", "Politics"); a guess for reports, not
+            Kalshi's own listing (kalshi_category).
         entry_date (date): The Monday the trade was entered. The entry
             prices (entry_pA..entry_nB), the tickers and event_ticker all
             come from that Monday.
@@ -1850,6 +1879,17 @@ class BacktestTrade:
             1.0 (the full fee) unless config.CONFIRMED_FEE_MULTIPLIERS holds
             it. A sale or trim of that leg pays its fee at the same one.
         fee_multiplier_b (float): The same for market B's leg.
+        kalshi_category (str | None): The Kalshi category of market A's
+            series as Kalshi's /series listing names it
+            (historical.listed_category, through _record_category): the row
+            of a per-category k table the trade was sized at and is trimmed
+            at. Not the same as category, which is a label guessed from the
+            event ticker's prefix. None when the simulation was handed no
+            listing (no sweep hands one yet) or the listing lacks the series.
+        interval_discount (float | None): The k the trade was sized at (its
+            TradeSpec's): the run's k, or with per-category k, the cell of
+            that day's table for kalshi_category in the band of the trade's
+            mid spread. None on a trade built without it.
         scheduled_close_a (date | None): Market A's close date as the trade
             read it (close_date_a) when that is its scheduled close and
             differs from its realized close; None otherwise. Report only.
@@ -1946,6 +1986,14 @@ class BacktestTrade:
     # pays later — a sale's, a trim's — reads its own leg's
     fee_multiplier_a: float = 1.0
     fee_multiplier_b: float = 1.0
+    # Kalshi's category for market A's series, from the /series listing: the
+    # per-category k table's row the trade reads its k from. Not `category`
+    # above, which is a label guessed from the event ticker's prefix. None
+    # when the run had no listing or the listing lacks the series
+    kalshi_category: str | None = None
+    # The k the trade was sized at (its spec's): the run's k, or with
+    # per-category k, its cell of that day's table. None when built without it
+    interval_discount: float | None = None
     # Report only, shown in the dashboard's trade rows: each leg's scheduled
     # close where it differs from its realized close, how old each leg's quote
     # was at entry, and the share of the next day's volume the trade took.
@@ -2064,11 +2112,14 @@ class SweepPoint:
     Attributes:
         k (float): The RESOLVED interval discount this point was simulated at
             — never None. When _simulate_at_discount() was called with k=None
-            (the "no override" sentinel, which config.time_series_profit_prob
-            resolves at call time), this is
-            config.TIME_SERIES_INTERVAL_PROB_DISCOUNT, config.py's k, which the
-            backtest defaults to (a live run prices at the saved live
-            defaults' k instead).
+            (the "no override" sentinel, which the simulation resolves once,
+            to this module's copy of config.TIME_SERIES_INTERVAL_PROB_DISCOUNT),
+            this is that value, config.py's k, which the backtest defaults to
+            (a live run prices at the saved live defaults' k instead). On a
+            point simulated with per-category k
+            tables (category_k_digest set) it is the run's own k, which no
+            pair was sized at: each pair read its k from that day's table,
+            so a reader must not show it as the point's k.
         trades (list[BacktestTrade]): One record per purchase, in
             entry-date order; a run that trims to Kelly adds one record per
             part a trim sold, appended when it was sold. Empty if nothing
@@ -2148,7 +2199,8 @@ class SweepPoint:
             trade of this simulation depends on the cap: the larger of
             peak_kelly_fraction and, when a candidate could walk a synthetic
             book, the cap above which the live search range stops moving
-            (round(1 - k, 12), config.max_kelly_fraction).
+            (round(1 - k, 12), config.max_kelly_fraction; with per-category
+            k tables, at the smallest k of any table the run read).
             On a run that trims to Kelly it is also at least the largest
             cap any of that run's trim decisions depended on
             (config.KellyTrim.cap_free_from), which is read off the run's own
@@ -2209,6 +2261,12 @@ class SweepPoint:
             could add or trim and did neither, None when it does neither or
             the point was built by hand. A copy CapSweep shares at another
             cap keeps it. Not in repr and not compared, like moves.
+        category_k_digest (str | None): The digest (config.KTable.digest)
+            of the all-time per-category k table of the tables the point
+            was simulated with (_simulate_at_discount's day_tables), which
+            names the run; None for a single-k run (no sweep simulates
+            with tables yet, so every point a sweep holds has None).
+            Defaults to None.
     """
     k: float
     trades: list[BacktestTrade]
@@ -2231,6 +2289,7 @@ class SweepPoint:
     rebalance_min_days_to_maturity: int | None = None
     rebalance_days_left: tuple[int | None, ...] | None = field(default=None, repr=False,
                                                                compare=False)
+    category_k_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3257,7 +3316,7 @@ class CapSweep:
                 # forwards only the ones that differ from the defaults
                 point = _simulate_at_discount(
                     subset, self.start_date, self.initial_balance, k=k, spread_band=band,
-                    population=population, size_cap=cap,
+                    population=population, size_cap=cap, series_categories=None,
                     **_sim_options(None, True, end_date=end_date,
                                    tier_floors=self.tier_floors,
                                    add_to_held=self.add_to_held,
@@ -6265,7 +6324,7 @@ def _last_bought_first(position: list[BacktestTrade], pairs: int) -> list[int]:
 
 
 def _kelly_trim(position: list[BacktestTrade], day: date, portfolio_value: float,
-                k: float, cap: float, *,
+                settings: LiveSettings, cap: float, *,
                 stale_check: bool = True,
                 volume_cap: bool = True) -> tuple[KellyTrim, tuple | None]:
     """
@@ -6275,31 +6334,46 @@ def _kelly_trim(position: list[BacktestTrade], day: date, portfolio_value: float
     the portfolio value, each contract pair counted at what selling it
     returns now (config.kelly_trim_count, the rule; this function gathers
     what it reads). The chance the pair pays comes from the four fresh quotes
-    as a new trade's would (config.held_pair_win_prob), one pair's sale value
-    from the best bids of the two sides held less the fee on selling them,
-    and the real proceeds of a sale from _position_sale_value, which walks
-    the modeled bid ladder. The latest trade's contracts go first
-    (_last_bought_first).
+    as a new trade's would, at the pair's own k
+    (config.held_pair_kelly_prob, which a live trim reads too), one pair's
+    sale value from the best bids of the two sides held less the fee on
+    selling them, and the real proceeds of a sale from _position_sale_value,
+    which walks the modeled bid ladder. The latest trade's contracts go
+    first (_last_bought_first).
+
+    The pair's own k is the run's k (settings.interval_discount) on a
+    single-k run. With a per-category k table in the settings
+    (settings.category_k, that day's table) it is the table's cell for the
+    trade's Kalshi category (BacktestTrade.kalshi_category, the row its
+    earlier market's series is filed under) in the band of these four
+    quotes' mid spread, through config.pair_interval_discount, the rule live
+    sizing and live trims read. When the table gives the pair no k (no
+    category, or a mid spread in no band) nothing is sold.
 
     A lone leg (_lone_leg: the later market of a time-series pair, its
     earlier market paid out $0) is judged the same way, the paid-out market
     read at its settlement price (_fresh_bids): it adds $0 to one contract
     pair's sale value and nothing to a sale, so what is sold is contracts of
-    the open market alone.
+    the open market alone. Its mid spread is then the later market's
+    midpoint alone (its partner's reads $0), and it reads the k of the row
+    its partner, the earlier market, is filed under, as a live trim does.
 
     Left alone, with nothing sold: a position that is not one exact pair
     (_exact_pair), one with no quotes or without a fresh bid on both sides of
     each market still to pay out, a time-series pair whose chance of paying
-    cannot be read (a crossed quote, or a mid spread not above zero), and one
-    with a paid-out market that is no such lone leg (a trade of another pair
-    type, the earlier market still open, both paid out, or the earlier
-    market's side held paid $1).
+    cannot be read (a crossed quote, or a mid spread not above zero), one
+    the table gives no k, and one with a paid-out market that is no such
+    lone leg (a trade of another pair type, the earlier market still open,
+    both paid out, or the earlier market's side held paid $1).
 
     Args:
         position (list[BacktestTrade]): One position's open trades (_positions).
         day (date): A checkpoint date on its legs' weekly grid.
         portfolio_value (float): The portfolio value at the checkpoint, in dollars.
-        k (float): The simulation's interval discount.
+        settings (LiveSettings): The settings of the checkpoint the trim is
+            decided at (the simulation's settings_on of that day): the run's
+            k, or that day's per-category k table. Only the pair's k is read
+            from them.
         cap (float): The simulation's per-trade size cap.
         stale_check (bool): Keyword-only. False skips the stale-quote check
             (_fresh_bids, _position_sale_value): only for the walk's count of
@@ -6312,7 +6386,15 @@ def _kelly_trim(position: list[BacktestTrade], day: date, portfolio_value: float
         tuple[KellyTrim, tuple | None]: (the decision; its sale as (how many
             contract pairs each trade sells, each trade's sale as
             _position_sale_value gives it), or None when nothing is sold).
+
+    Raises:
+        TypeError: If settings is not a config.LiveSettings (a bare k, say),
+            before anything is read.
     """
+    if not isinstance(settings, LiveSettings):
+        # A bare k (a number in place of the settings) is refused before
+        # anything is read, never half-way through the forecast
+        raise TypeError(f"_kelly_trim takes the day's LiveSettings, got {settings!r}")
     first = position[0]
     bids = _fresh_bids(first, day, stale_check=stale_check) if _exact_pair(position) else None
     if bids is None:
@@ -6320,10 +6402,14 @@ def _kelly_trim(position: list[BacktestTrade], day: date, portfolio_value: float
     # A lone leg: market A has paid out, and the trim sells market B alone
     lone = _lone_leg(first, day)
     yes_bid_a, no_bid_a, yes_bid_b, no_bid_b = bids
-    # config.held_pair_win_prob: the chance a new trade of the pair is sized
-    # with, at these quotes; each ask is 1 minus the other side's bid
-    win_prob = held_pair_win_prob(first.pair_type, 1.0 - no_bid_a, 1.0 - yes_bid_a,
-                                  1.0 - no_bid_b, 1.0 - yes_bid_b, k)
+    # config.held_pair_kelly_prob: the chance a new trade of the pair is
+    # sized with, at these quotes and the pair's own k (the run's, or that
+    # day's table's cell for the trade's Kalshi category in the band of
+    # these quotes' mid spread), as a live trim reads it; each ask is 1
+    # minus the other side's bid. None: no chance to read, or no k
+    win_prob = held_pair_kelly_prob(first.pair_type, 1.0 - no_bid_a, 1.0 - yes_bid_a,
+                                    1.0 - no_bid_b, 1.0 - yes_bid_b,
+                                    settings=settings, category=first.kalshi_category)
     if win_prob is None:
         return _NO_TRIM, None
     # The best bid of the side each leg holds (scanner.leg_sides), and what
@@ -12112,6 +12198,14 @@ def _candidate_pair(c: dict, held: HeldPair | None, markets: dict) -> CandidateP
     enrichment would read off the same book, and the chance of profit up to
     k x 0.005 above it.
 
+    The pair carries the candidate's Kalshi category (its "kalshi_category":
+    the category its earlier market's series is listed under, _record_category;
+    None when the simulation had no listing or the listing lacks the
+    series) as CandidatePair.category, where a live run's filing puts it,
+    so the live sizer reads the pair's k at it (strategy.pair_k): with
+    per-category k, that day's table's cell for the category in the band of
+    the mid spread above; on a single-k run, the run's k whatever it holds.
+
     Args:
         c (dict): A Pass 2 candidate.
         held (HeldPair | None): What an add-on adds to; None for a new pair.
@@ -12139,7 +12233,8 @@ def _candidate_pair(c: dict, held: HeldPair | None, markets: dict) -> CandidateP
     return CandidatePair(
         market_a=built[0], market_b=built[1], pA=c["pA"], pB=c["pB"], nA=c["nA"],
         nB=c["nB"], tradeable=True, canonical_title=str(c["canon"]),
-        pair_type=c["pair_type"], stated_gap_days=stated, held=held, mid_spread=mid)
+        pair_type=c["pair_type"], stated_gap_days=stated, held=held, mid_spread=mid,
+        category=c.get("kalshi_category"))
 
 
 def _books_for(c: dict, d: date, *, volume_cap: bool = True) -> tuple[dict, dict] | None:
@@ -12204,7 +12299,10 @@ def _size_trade(c: dict, d: date, checkpoint_value: float, cash: float,
         d (date): Its checkpoint date.
         checkpoint_value (float): The portfolio value at the checkpoint, in dollars.
         cash (float): The cash left, in dollars.
-        settings (LiveSettings): The simulation's settings.
+        settings (LiveSettings): The checkpoint's settings (the simulation's
+            settings_on of that day): the simulation's own on a single-k
+            run, or with that day's per-category k table, from which the
+            live sizer reads the pair's k.
         held (HeldPair | None): What an add-on adds to; None for a new pair.
         markets (dict): The simulation's market memo (_candidate_pair).
         volume_cap (bool): Keyword-only. False sizes as if the volume cap
@@ -12392,16 +12490,22 @@ def _simulate_at_discount(
     trim_to_kelly: bool = False,
     min_move: float | None = None,
     rebalance_min_days_to_maturity: int | None = None,
+    day_tables: Any = None,
+    series_categories: Mapping | None = None,
+    buy_min_days_to_close: int | None = None,
 ) -> SweepPoint:
     """
     Choose, size and settle trades from prepared entries at one interval
     discount k (the share of the market's implied in-between chance the model
-    believes), and build the equity curve.
+    believes), or with per-category k at each pair's own k from the day's
+    table, and build the equity curve.
 
     Scores each entry's Mondays with the Kelly rule (the formula that sets how
     much to bet) at the top of the book, a time-series pair's chance of paying
-    read from that Monday's mid spread (config.time_series_mid_spread), as
-    live sizing reads it, and a Monday whose quotes are crossed on either
+    read from that Monday's mid spread (config.time_series_mid_spread) at the
+    pair's k (config.pair_interval_discount: the run's k, or with
+    per-category k that Monday's table's cell for it), as live sizing reads
+    it, and a Monday whose quotes are crossed on either
     market (a YES ask below its own YES bid) skipped and counted; so is a
     Monday where a market's quote had not moved or traded within the
     stale-quote limit its quotes carry (_quote_is_fresh), which never counts
@@ -12415,8 +12519,10 @@ def _simulate_at_discount(
     opening portfolio value (cash plus open trades at market, _open_value)
     but never spends more than the cash left, so a trade the cash cannot
     fully buy is shrunk to fit. One config.LiveSettings per simulation, built
-    from the arguments, carries k, the cap, the band and the tier setting
-    to the live code. A pair that cannot be taken is tried again on its next
+    from the arguments, carries to the live code k, the cap, the band, the
+    tier setting and whether the run rebalances (with per-category k, each
+    day's table goes into a copy of it: see day_tables below). A pair that
+    cannot be taken is tried again on its next
     passing Monday. At most one time-series pair is open per ladder (one
     question at several deadlines). The Kelly check runs before the pay-out
     checks, so keep that order: the count of impossible pay-outs covers only
@@ -12436,6 +12542,44 @@ def _simulate_at_discount(
     Kelly check or peak_kelly_fraction (CapSweep relies on this); with a
     walked book it also bounds the live search, which cap_free_from accounts
     for.
+
+    day_tables (None, the default: a single-k run) turns on per-category k
+    (DR-80). It is any object with table_on(day), the config.KTable a day
+    reads (None when that day has none), and all_time, the table built from
+    every candidate (_DayTables has both). Every pair is then bought, added
+    to and trimmed at its own k: the cell of the day's table for its Kalshi
+    category in the band of its mid spread (config.pair_interval_discount,
+    the rule live runs read), never the run's k.
+      * Each day's settings are the simulation's own with that day's table
+        in them (settings_on: one copy of the one LiveSettings below per
+        table, kept for the run), so the run sizes and trims at its own
+        cap and Rebalance choice whatever table a day reads;
+      * each record is filed once by the category its earlier market's
+        series is listed under in series_categories (_record_category).
+        The tables file each k-hat observation by the same rule on the same
+        event ticker (_observation_category), so a candidate and its
+        observation land in one row. The candidate carries it, and so does
+        each trade it makes (BacktestTrade.kalshi_category);
+      * the Kelly gate prices each Monday at that Monday's table: a Monday
+        with no table, or a pair the table gives no k (no category, or a mid
+        spread in no band), does not pass there, and a later Monday still
+        may;
+      * each step of the walk (one per candidate, or one per checkpoint
+        with no candidate) reads its date's settings once (settings_on)
+        and hands that one object to the live sizer (_size_trade) and to
+        every Kelly trim decision (_kelly_trim) it makes; a checkpoint's
+        steps all get the same object while that day's table is the same
+        one. A checkpoint with no table still pays out, frees and sells,
+        but buys, adds to and trims nothing.
+    Per-category k holds every other choice at one value, as a live run's
+    LiveSettings does (config.CATEGORY_K_FIXED_TOGGLES): the entries must
+    have been found with the tier floors off, in the band 0-1 and with
+    "Skip if closing within" off (buy_min_days_to_close None), and the run
+    never sells at a profit level or waits for a price move, so a run given
+    tables under any other rule is refused before any work. Rebalancing
+    (add_to_held, trim_to_kelly and "Rebalance until") and the size cap
+    stay free. With no tables every Monday, checkpoint and trim reads the
+    simulation's own settings, at the run's k.
 
     add_to_held lets the walk add to what it still holds, as live does, each
     add-on a new trade (BacktestTrade.add_on):
@@ -12595,7 +12739,10 @@ def _simulate_at_discount(
         raw_entries (list[dict]): Prepared entries, one record per pair.
         start_date (date): First trading date of the window.
         initial_balance (float): Starting cash in dollars.
-        k (float | None): The interval discount, in (0, 1]; None means config.py's.
+        k (float | None): The interval discount, in (0, 1]; None means config.py's
+            (this module's copy of TIME_SERIES_INTERVAL_PROB_DISCOUNT, read here
+            once). With day_tables it prices and sizes no pair: it is only
+            checked and stamped on the returned point as its k.
         spread_band (tuple[float, float] | None): The band the entries were found under.
         population (str): Which entries these are (e.g. "all", "time_series"); a label.
         tier_floors (bool): Keyword-only. Whether the entries were found with the tier floors.
@@ -12630,6 +12777,20 @@ def _simulate_at_discount(
             or 0 sets no minimum (0 is recorded as None). Set, it adds
             ", until <N> day(s) before maturity" to the label, after the
             minimum price move or, with none, after what it holds back.
+        day_tables (Any): Keyword-only. None (default) for a single-k run;
+            otherwise an object with table_on(day) -> config.KTable | None
+            and all_time, the all-time table, which must not be None
+            (_DayTables has both): the per-category k tables each day reads
+            (see above). Set, the completion line's label names
+            "per-category k (table <all_time's digest>)" in place of the k.
+        series_categories (Mapping | None): Keyword-only. Kalshi's /series
+            listing (historical.load_series_categories' map) each record is
+            filed by (_record_category); None (default) files none. On a
+            single-k run a category is only recorded on the trades.
+        buy_min_days_to_close (int | None): Keyword-only. The "Skip if
+            closing within" days the entries were found under (_find_entry's
+            rule); None (default) is off, the only value a run given
+            day_tables takes. Read only to refuse such a run.
 
     Returns:
         SweepPoint: The trades and daily equity curve, stamped with the resolved
@@ -12641,7 +12802,10 @@ def _simulate_at_discount(
             per position a take-profit sale sold (sales), and, when it could
             add to or trim held pairs, the price move behind each add-on and
             trim it made (moves), its "Rebalance until" minimum and the days
-            left at each add-on and trim it made (rebalance_days_left).
+            left at each add-on and trim it made (rebalance_days_left), and,
+            given per-category k tables, the digest of the all-time one
+            (category_k_digest). Each trade records the k it was sized at
+            and its Kalshi category.
 
     Raises:
         ValueError: For an unknown population, a bad spread band, a bad size
@@ -12653,7 +12817,11 @@ def _simulate_at_discount(
             trim_to_kelly, a k
             outside (0, 1], with sell_at, a bad TAKE_PROFIT_HOLD_DAYS, or,
             with add_to_held or trim_to_kelly, a bad
-            REBALANCE_MIN_DAYS_SINCE_TRADE.
+            REBALANCE_MIN_DAYS_SINCE_TRADE; and with day_tables, entries
+            found under any rules but per-category k's (tier floors on, a
+            band other than 0-1, a "Skip if closing within" minimum, a sell
+            level or a minimum of days to sell, a minimum price move: each
+            one named) or no all-time table.
         TypeError: For a spread band that is not a pair of numbers.
     """
     if population not in _SIMULATION_LABELS:
@@ -12696,6 +12864,66 @@ def _simulate_at_discount(
         tier_floors=tier_floors is not False, spread_band=(band_lo, band_hi),
         interval_discount=effective_k, size_cap=cap,
         exclude_categories=None, exclude_tags=None, rebalance=bool(add_to_held or trim_to_kelly))
+    if day_tables is not None:
+        # Per-category k holds every choice but rebalancing and the cap at
+        # one value (config.CATEGORY_K_FIXED_TOGGLES), so a run given tables
+        # takes entries found under those values alone: anything else is
+        # refused here, before any entry is scored, each rule broken named.
+        # Each rule: (this function's argument, the value per-category k
+        # holds it at, the value this run resolved it to)
+        fixed = CATEGORY_K_FIXED_TOGGLES
+        rules = (("tier_floors", fixed["tier_floors"], tier_floors is not False),
+                 ("spread_band", fixed["spread_band"], (band_lo, band_hi)),
+                 ("buy_min_days_to_close", fixed["buy_min_days_to_close"],
+                  buy_min_days_to_close),
+                 ("sell_at", fixed["sell_at"], sell_level),
+                 ("sell_min_days", fixed["sell_min_days"], min_days),
+                 ("min_move", fixed["min_price_move"], min_move))
+        broken = [f"{name} must be {needed!r}, got {value!r}"
+                  for name, needed, value in rules if value != needed]
+        if day_tables.all_time is None:
+            broken.append("day_tables.all_time must be a table, got None")
+        if broken:
+            raise ValueError("per-category k (day_tables) takes entries found under its own "
+                             "rules only: " + "; ".join(broken))
+
+    # Per-category k: each table a day has read, with the simulation's
+    # settings holding it, by the table's id. The table itself is kept
+    # beside them, so no other object can take its id while the run lasts.
+    # Every table the Kelly gate or the walk reads lands here, which
+    # cap_free_from reads after the walk
+    table_settings: dict[int, tuple[KTable, LiveSettings]] = {}
+
+    def settings_on(day: date) -> LiveSettings | None:
+        """
+        The settings the simulation buys, adds to and trims at on `day`.
+
+        On a single-k run (no day_tables), the simulation's own settings
+        every day. With per-category k, the same settings with that day's
+        table in them (day_tables.table_on), built the first time a table
+        is read and kept for every later day that reads it, so every day
+        keeps this simulation's cap, band, tier setting and Rebalance choice.
+
+        Args:
+            day (date): A Monday the Kelly gate prices, or a checkpoint of the walk.
+
+        Returns:
+            LiveSettings | None: The settings; None when that day has no
+                table (nothing is bought, added to or trimmed on it).
+        """
+        if day_tables is None:
+            return settings
+        # The caller's tables (a _DayTables in the package): the one that day reads
+        table = day_tables.table_on(day)
+        if table is None:
+            return None
+        known = table_settings.get(id(table))
+        if known is None:
+            # The simulation's own settings with the day's table in them,
+            # never settings built elsewhere (LiveSettings checks the table
+            # and the values per-category k holds fixed)
+            known = table_settings[id(table)] = (table, replace(settings, category_k=table))
+        return known[1]
 
     # ── Pass 1b: score the prepared entries and keep the tradeable ones ──
     candidates = []
@@ -12743,13 +12971,17 @@ def _simulate_at_discount(
         canon     = rec["canon"]
         group_key = rec["group_key"]
         entry     = rec["entry"]
+        # Once per record: the Kalshi category its earlier market's series is
+        # listed under (the rule live runs file market A by, and the tables
+        # file this record's k-hat observation by); None with no listing
+        kalshi_category = _record_category(entry, series_categories)
         # Each market's quotes (what _attach_leg_quotes wrote; None for a
         # hand-built record), read here for the stale-quote check and below
         # for the trade's marks
         quotes = rec.get("leg_quotes")
 
-        # The pair's qualifying Mondays with a positive Kelly fraction at this
-        # k, in date order: all of them.
+        # The pair's qualifying Mondays with a positive Kelly fraction at its
+        # k on each, in date order: all of them.
         passing = []
         for monday in _entry_mondays(entry):
             # Unpack this Monday — mA/mB may have been swapped inside _find_entry
@@ -12803,11 +13035,12 @@ def _simulate_at_discount(
             # strategy._kelly_p_at and dashboard._kelly_fraction also call, so
             # the three can never drift (called directly by name here; a test
             # pins the two-link chain run_backtest -> _simulate_at_discount ->
-            # the helper). k is this function's override, and None — what
-            # run_backtest passes — is the sentinel the helper resolves to
-            # config.TIME_SERIES_INTERVAL_PROB_DISCOUNT, config.py's k (live
-            # sizing prices through the same helper at the saved live
-            # defaults' k).
+            # the helper). The k is the pair's own on that Monday, read below
+            # through config.pair_interval_discount, the rule live sizing
+            # reads: the run's k (settings.interval_discount, this function's
+            # k argument or, given None as run_backtest passes, this module's
+            # copy of config.py's k, effective_k above),
+            # or with per-category k that Monday's table's cell for the pair.
             # A quote whose YES ask sits below its own YES bid is a crossed
             # book: live enrichment drops it, and its midpoint could let
             # Kelly pass 1 - k (config.max_kelly_fraction relies on this)
@@ -12821,7 +13054,17 @@ def _simulate_at_discount(
             # zero: the model's zero clamp, which would read a spread at
             # or below zero as riskless, never decides a Monday here
             spread = time_series_mid_spread(pA, nA, pB, nB)
-            p = time_series_profit_prob(spread, k=k)
+            # The pair's k on this Monday: the run's k, or with per-category k
+            # that Monday's table's k for its category and band (the rule live
+            # sizing reads, config.pair_interval_discount)
+            monday_settings = settings_on(entry_date)
+            pair_k = (None if monday_settings is None else
+                      pair_interval_discount(monday_settings, kalshi_category, spread))
+            if pair_k is None:
+                # No table that Monday, or no category or band: not bought
+                # there, and a later Monday may still pass (DR-75)
+                continue
+            p = time_series_profit_prob(spread, k=pair_k)
             q = 1.0 - p
 
             # Kelly formula: f* = p - q/b; non-positive means no positive expected
@@ -12830,7 +13073,7 @@ def _simulate_at_discount(
             if kelly_f > 0:
                 passing.append((monday, kelly_f, profit_ratio_entry))
         if not passing:
-            # No qualifying Monday has positive expected value at this k
+            # No qualifying Monday has positive expected value at its k
             continue
         # Any passing Monday may be the one traded
         peak_kelly = max(peak_kelly, *(kelly_f for _m, kelly_f, _ratio in passing))
@@ -12920,7 +13163,7 @@ def _simulate_at_discount(
             entry_monthly_ratio = profit_ratio_entry * 30.0 / expected_days
 
             # Whether this Monday can walk a synthetic book (both markets
-            # have one there): decides cap_free_from below
+            # have one there): decides cap_free_from after the walk
             if (marks is not None and marks[0].has_book_at(entry_date)
                     and marks[1].has_book_at(entry_date)):
                 walk_types.add(pair_type)
@@ -12956,6 +13199,9 @@ def _simulate_at_discount(
                 "ladder_keys_a": ladders_a, "ladder_keys_b": ladders_b,
                 # How Pass 2 and the equity curve value the trade while open
                 "marks": marks,
+                # The Kalshi category the pair is filed under (_record_category):
+                # the live sizer reads its k by it, and the trade records it
+                "kalshi_category": kalshi_category,
             })
 
     if refused:
@@ -13010,15 +13256,6 @@ def _simulate_at_discount(
             premise_violations,
             " [tier floors off]" if tier_floors is False else "",
         )
-
-    # The cap at and above which no purchase here depends on the cap (a
-    # trim's own dependence on it is added after the walk, trim_floor). A walked
-    # book is also averaged only as deep as config.max_kelly_fraction allows,
-    # which stops moving once the cap reaches the pair type's own ceiling
-    # (its value with no per-trade cap)
-    uncapped = replace(settings, size_cap=1.0)
-    cap_free_from = max([peak_kelly, *(max_kelly_fraction(pair_type, uncapped)
-                                       for pair_type in sorted(walk_types))])
 
     # Chronological order for the cash simulation; within one entry date, take
     # the best ENTRY-TIME expected return first (the sort is stable, so ties
@@ -13327,9 +13564,14 @@ def _simulate_at_discount(
                 if readings is not None and _reached_every_day(sell_level, readings[1]):
                     volume_sales += 1
 
-    def planned_trims(d: date, value: float, open_now: list[BacktestTrade]) -> list:
+    def planned_trims(d: date, value: float, open_now: list[BacktestTrade],
+                      day_settings: LiveSettings) -> list:
         """
         The Kelly trim's decision for every open position at the checkpoint on `d`.
+
+        Each decision (_kelly_trim) reads the pair's k from day_settings,
+        the checkpoint's settings the walk read once for `d`: the run's k,
+        or that day's per-category k table.
 
         A pair is skipped, with no decision asked, when its later market (a
         lone leg's own) closes fewer than until_days days after `d`
@@ -13346,6 +13588,8 @@ def _simulate_at_discount(
             value (float): The portfolio value there, after its pay-outs and
                 take-profit sales, in dollars.
             open_now (list[BacktestTrade]): The trades open there.
+            day_settings (LiveSettings): The checkpoint's settings (settings_on
+                of `d`), never None: a checkpoint with no table plans no trim.
 
         Returns:
             list: (position, its sale) for each position that sells something
@@ -13378,12 +13622,12 @@ def _simulate_at_discount(
             if move is not None and not price_move_reached(move, min_move):
                 held_back += 1
                 continue
-            decision, sale = _kelly_trim(position, d, value, effective_k, cap)
+            decision, sale = _kelly_trim(position, d, value, day_settings, cap)
             # Kept for every position looked at, trimmed or not: at another
             # cap this one might have been
             trim_floor = max(trim_floor, decision.cap_free_from)
             if (sale is None and stale_on is not None and _stale_unpaid_leg(position, d)
-                    and _kelly_trim(position, d, value, effective_k, cap,
+                    and _kelly_trim(position, d, value, day_settings, cap,
                                     stale_check=False)[1] is not None):
                 # Trimmed with the stale-quote check skipped: the check held
                 # it back (counting only; the decision above stands)
@@ -13391,7 +13635,7 @@ def _simulate_at_discount(
             if volume_on is not None and _volume_capped_leg(position, d):
                 # Sells more with the volume cap skipped: the cap cut the trim
                 # or held it back (counting only; the decision above stands)
-                free = _kelly_trim(position, d, value, effective_k, cap,
+                free = _kelly_trim(position, d, value, day_settings, cap,
                                    volume_cap=False)[1]
                 if free is not None and sum(free[0]) > (0 if sale is None else sum(sale[0])):
                     volume_trims += 1
@@ -13466,6 +13710,14 @@ def _simulate_at_discount(
     stream = (_sale_stream(candidates) if selling
               else ((c["entry_date"], c) for c in candidates))
     for d, c in stream:
+        # The settings this step (one candidate, or a checkpoint with none)
+        # buys, adds and trims at, read once and handed to every sizing and
+        # trim decision below: the simulation's own on a single-k run, or
+        # with that day's per-category k table (settings_on, the same object
+        # for every step of a day while its table is the same). None when
+        # the day has no table: it still pays out, frees and sells, but
+        # buys, adds to and trims nothing
+        day_settings = settings_on(d)
         if c is None:
             # A checkpoint with no candidate, visited only to sell or trim.
             # Nothing changes here unless a position sells or is trimmed, so
@@ -13480,23 +13732,23 @@ def _simulate_at_discount(
                 # alone kept from selling (counting only)
                 count_stale_sales(d, _positions(open_now))
             planned = []
-            if trimming and not sells:
+            if trimming and not sells and day_settings is not None:
                 # The portfolio value a trim here is sized on: the cash after
                 # the day's pay-outs plus every open trade at market, as
                 # release() and then the valuation would make it
                 value = ((cash + sum(amount for ed, amount, _t in pending_exits if ed <= d))
                          + sum(_open_value(t, d) for t in open_now))
-                planned = planned_trims(d, value, open_now)
+                planned = planned_trims(d, value, open_now, day_settings)
             if not sells and not planned:
                 continue
             release(d)
             sold_here.clear()
             if sells:
                 sell(d)
-                if trimming:
+                if trimming and day_settings is not None:
                     # Decided after the sales, on what they left
                     value_before_trims = cash + sum(_open_value(t, d) for t in open_trades)
-                    planned = planned_trims(d, value_before_trims, open_trades)
+                    planned = planned_trims(d, value_before_trims, open_trades, day_settings)
             trim(d, planned)
             continue
         release(d)
@@ -13508,16 +13760,22 @@ def _simulate_at_discount(
                 # and every candidate (new pairs and add-ons alike), so a
                 # sale's cash funds this checkpoint's trades
                 sell(d)
-            if trimming:
+            if trimming and day_settings is not None:
                 # Trims come after the sales and before the valuation the
                 # day's purchases are sized on, so their cash funds those too
                 value_before_trims = cash + sum(_open_value(t, d) for t in open_trades)
-                trim(d, planned_trims(d, value_before_trims, open_trades))
+                trim(d, planned_trims(d, value_before_trims, open_trades, day_settings))
             # New checkpoint: value the portfolio as cash plus every open trade
             # at market (_open_value, the one valuation; a trade with no
             # quotes counts at its cost)
             checkpoint_date = d
             checkpoint_value = cash + sum(_open_value(t, d) for t in open_trades)
+
+        if day_settings is None:
+            # No per-category k table this day: having paid out and sold,
+            # it buys and adds nothing, so none of its candidates is sized,
+            # and none is counted on any line (a ladder or a cash refusal)
+            continue
 
         held = None
         # Set instead of held for an add-on to a lone leg: that leg's open records
@@ -13646,7 +13904,7 @@ def _simulate_at_discount(
 
         # Sized by the live code: a share of the portfolio value, never more
         # than the cash left, over a walked synthetic book when there is one
-        spec, refusal = _size_trade(c, d, checkpoint_value, cash, settings, held_pair, markets)
+        spec, refusal = _size_trade(c, d, checkpoint_value, cash, day_settings, held_pair, markets)
         if spec is None:
             if refusal == _NO_CASH:
                 cash_skips += 1
@@ -13753,6 +14011,10 @@ def _simulate_at_discount(
             # the leg reads its own
             fee_multiplier_a=mult_a,
             fee_multiplier_b=mult_b,
+            # The Kalshi category the pair was filed under (its per-category
+            # k table row) and the k the sizer sized it at, the spec's own
+            kalshi_category=c.get("kalshi_category"),
+            interval_discount=spec.interval_discount,
             # Report only, for the dashboard's trade rows (left out of equality)
             scheduled_close_a=report["scheduled_close_a"],
             scheduled_close_b=report["scheduled_close_b"],
@@ -13826,6 +14088,25 @@ def _simulate_at_discount(
         # own place (a part a trim sold was appended when it was sold)
         trades = [sold_copies.get(id(t), t) for t in trades]
 
+    # The cap at and above which no purchase here depends on the cap (a
+    # trim's own dependence on it, trim_floor, is added at the return). A
+    # walked book is also averaged only as deep as config.max_kelly_fraction
+    # allows, which stops moving once the cap reaches the pair type's own
+    # ceiling (its value with no per-trade cap). With per-category k that
+    # ceiling reads the smallest k of the day's table, so the run's is read
+    # at the table with the smallest k of every table the run read
+    if day_tables is None:
+        uncapped = replace(settings, size_cap=1.0)
+    elif table_settings:
+        lowest = min((table for table, _held in table_settings.values()),
+                     key=lambda table: table.smallest_k)
+        uncapped = replace(settings, size_cap=1.0, category_k=lowest)
+    else:
+        # No table was read, so no Monday passed and no book was walked
+        uncapped = None
+    cap_free_from = max([peak_kelly, *(max_kelly_fraction(pair_type, uncapped)
+                                       for pair_type in sorted(walk_types))])
+
     # Named with the RESOLVED discount, the resolved band and the population.
     # A default run emits this line once per swept k, and a band sweep once
     # per (band, k, population) plus its split-half and ex-top runs, so
@@ -13860,8 +14141,12 @@ def _simulate_at_discount(
         held_label, trim_label = "", ", trimming to Kelly" + move_label
     else:
         held_label = trim_label = ""
-    run_label = "k={}, band {}{}, {}{}{}{}{}".format(
-        _exact_label(effective_k, ".3f"),
+    # A run given per-category k tables names its all-time table in place of
+    # the k, which sized none of its pairs
+    k_label = ("k=" + _exact_label(effective_k, ".3f") if day_tables is None
+               else f"per-category k (table {day_tables.all_time.digest})")
+    run_label = "{}, band {}{}, {}{}{}{}{}".format(
+        k_label,
         _band_label((band_lo, band_hi)),
         " with the tier floors off" if tier_floors is False else "",
         population,
@@ -14090,6 +14375,8 @@ def _simulate_at_discount(
         rebalance_min_days_to_maturity=until_days,
         rebalance_days_left=(tuple(rebalance_days_left) if (trimming or add_to_held)
                              else None),
+        # The run given per-category k tables is named by its all-time table
+        category_k_digest=None if day_tables is None else day_tables.all_time.digest,
     )
 
 
@@ -14268,7 +14555,11 @@ def _record_event_ticker(entry: dict) -> str:
     _find_entry ordered the pair, and the one BacktestTrade.event_ticker
     records for a traded pair, so a report files an observation under the
     same series its trade would be filed under. _interval_calibration reads
-    every observation's event ticker here.
+    every observation's event ticker here, and _record_category reads every
+    candidate's here too: the per-category k tables file an observation by
+    its event ticker (_observation_category) and the simulation files the
+    candidate by the same one, so a candidate and its observation always
+    land in one row of a table.
 
     Args:
         entry (dict): One prepared record's "entry" (_find_entry's result),
@@ -14283,6 +14574,34 @@ def _record_event_ticker(entry: dict) -> str:
     """
     raw_event = entry["mA"].get("event_ticker")
     return raw_event if isinstance(raw_event, str) else ""
+
+
+def _record_category(entry: dict, series_categories: Mapping | None) -> str | None:
+    """
+    Name the Kalshi category a prepared record's pair is filed under; None when it has none.
+
+    historical.listed_category of the record's event ticker
+    (_record_event_ticker: market A's, the earlier market's), the category
+    Kalshi's /series listing gives its series. It is the rule live runs file
+    a pair by (main._with_categories, seller._trim_one), and the tables file
+    this record's k-hat observation by the same rule on the same event
+    ticker (_observation_category), so the candidate reads its k from the
+    row its own observation counts in. _simulate_at_discount calls it once
+    per record.
+
+    Args:
+        entry (dict): One prepared record's "entry" (_find_entry's result),
+            whose "mA" is the earlier market's record.
+        series_categories (Mapping | None): Kalshi's /series listing
+            (historical.load_series_categories' map), or None.
+
+    Returns:
+        str | None: The listed category ("Uncategorised" for a series listed
+            with a blank one); None when the listing is missing or empty,
+            lacks the series, or the event ticker is blank.
+    """
+    # The one filing rule, shared with live runs; never a guess from the ticker
+    return listed_category(_record_event_ticker(entry), series_categories)
 
 
 def _settled_utc_date(value: object) -> date | None:
@@ -14651,6 +14970,9 @@ def _observation_category(observation: CalibrationObservation,
     seller._trim_one), so a backtest candidate counts in the row of the
     table that a live pair of the same series reads its k from. It is the
     one way an observation is filed: _category_k_table files each one here.
+    The simulation files each candidate by the same rule on the same event
+    ticker (_record_category), so a candidate and its observation land in
+    one row.
 
     Args:
         observation (CalibrationObservation): The observation.
@@ -14704,7 +15026,8 @@ def _can_name_a_row(category: str) -> bool:
     name with a space after it, say). _category_k_table leaves such a
     category out of the rows rather than let KTable refuse the whole table;
     KTable.lookup gives a pair filed under that exact name its band's cell,
-    as it does a live pair of any category the table lacks.
+    as it does any pair of a category the table lacks, in the backtest
+    (_simulate_at_discount's tables) and in live runs alike.
 
     Args:
         category (str): A category, as _observation_category filed one.
@@ -14783,7 +15106,8 @@ def _category_k_table(
     around it, two spaces in a row, or not printable) forms no row: its
     observations count toward their band's and the overall k, and a pair
     filed under it reads its band's k (KTable.lookup finds no row of that
-    name). One WARNING names such categories once the table is built.
+    name), in the backtest and in live runs alike. One WARNING names such
+    categories once the table is built.
 
     Args:
         observations (Iterable[CalibrationObservation]): The k-hat
@@ -14911,7 +15235,11 @@ class _DayTables:
     walk-forward table never counts an outcome known on its day or after
     it, while the all-time table, read before 100 are known, counts every
     outcome, later ones included. Defined for every day, so no day a caller
-    asks for is missing. It hands out tables only.
+    asks for is missing. It hands out tables only: a simulation given it
+    (_simulate_at_discount's day_tables) reads table_on and all_time alone,
+    and builds each day's settings from its own (its Kelly gate, its sizing
+    and its Kelly trims read each pair's k from the day's table), so a test
+    can hand a simulation any object with those two.
 
     first_walk_forward_day is the first day that reads a walk-forward table
     (the day after the 100th known_on in that order), or None when fewer
@@ -14924,7 +15252,7 @@ class _DayTables:
     (_category_k_table's warned), so together they log at most one WARNING
     about categories left out of the rows and one about a table too large
     to keep, however many tables are built. Nothing in the package makes
-    one yet.
+    one, or hands one to a simulation, yet.
     """
 
     def __init__(self, observations: Iterable[CalibrationObservation],
@@ -15190,7 +15518,7 @@ def run_backtest(
         return [], _build_equity_curve([], start_date, initial_balance)
 
     # The k-dependent half, at the config discount: k=None is the "no override"
-    # sentinel config.time_series_profit_prob resolves to
+    # sentinel the simulation resolves to this module's copy of
     # TIME_SERIES_INTERVAL_PROB_DISCOUNT, config.py's k, the one this backtest
     # defaults to
     point = _simulate_at_discount(raw_entries, start_date, initial_balance, k=None)
@@ -15334,7 +15662,8 @@ def _half_split(
     Kelly-trim setting, minimum price move before an add-on or a trim and
     "Rebalance until" days, forwarded through _sim_options — which
     forwards NOTHING on a default call, so the eager tier-on band sweep calls
-    _simulate_at_discount with exactly the keywords it always did.
+    _simulate_at_discount with only the k, band and population named here
+    and series_categories=None (a single-k simulation files no candidate).
 
     Args:
         halves (tuple[list[dict], list[dict]]): The scenario's entries as
@@ -15393,17 +15722,20 @@ def _half_split(
             half whose 0.0 return is not a measurement.
     """
     first, second = halves
-    # Only the options that differ from the defaults, so a default call is
-    # byte-for-byte the call it always was
+    # Only the options that differ from the defaults, so a default call
+    # carries no option keyword; series_categories=None is named by hand
+    # (a single-k simulation files no candidate)
     options = _sim_options(size_cap, quiet, end_date=end_date, tier_floors=tier_floors,
                            add_to_held=add_to_held, sell_at=sell_at,
                            sell_min_days=sell_min_days, trim_to_kelly=trim_to_kelly,
                            min_move=min_move,
                            rebalance_min_days_to_maturity=rebalance_min_days_to_maturity)
     h1 = _simulate_at_discount(first, start_date, initial_balance, k=k,
-                               spread_band=band, population=f"{population}/H1", **options)
+                               spread_band=band, population=f"{population}/H1",
+                               series_categories=None, **options)
     h2 = _simulate_at_discount(second, start_date, initial_balance, k=k,
-                               spread_band=band, population=f"{population}/H2", **options)
+                               spread_band=band, population=f"{population}/H2",
+                               series_categories=None, **options)
     return HalfSplit(
         h1_return=_total_return(h1, initial_balance),
         h2_return=_total_return(h2, initial_balance),
@@ -15477,6 +15809,7 @@ def _ex_top_event(
                    for monday in _entry_mondays(rec["entry"]))]
     without = _simulate_at_discount(rest, start_date, initial_balance, k=point.k,
                                     spread_band=band, population=f"{population}/ex-top",
+                                    series_categories=None,
                                     **_sim_options(point.size_cap, quiet,
                                                    end_date=end_date,
                                                    tier_floors=tier_floors,
@@ -15719,10 +16052,11 @@ def _band_sweep_cell(
         if not subset:
             continue
         # tier_floors through _sim_options: forwarded only when False, so a
-        # tier-on cell calls the simulator with exactly its old keywords
+        # tier-on cell calls the simulator with no option keyword beside
+        # series_categories=None (a single-k simulation files no candidate)
         pop_point = _simulate_at_discount(
             subset, start_date, initial_balance, k=point_k,
-            spread_band=band, population=label,
+            spread_band=band, population=label, series_categories=None,
             **_sim_options(None, False, tier_floors=tier_floors),
         )
         if label in _CHECKED_POPULATIONS:
@@ -15915,8 +16249,8 @@ def _sweep_from_candidates(
         initial_balance (float): Simulated starting cash balance in dollars;
             every scenario, half and re-simulation starts from it.
         interval_discount (float | None): The primary k, in (0, 1]. None means
-            no override, which config.time_series_profit_prob resolves to
-            TIME_SERIES_INTERVAL_PROB_DISCOUNT.
+            no override, which _simulate_at_discount resolves to this
+            module's copy of TIME_SERIES_INTERVAL_PROB_DISCOUNT.
         sweep (bool): When True, every band is simulated at every k of
             config.INTERVAL_DISCOUNT_SWEEP unioned with the primary k; when
             False, at the primary k alone.
@@ -16626,7 +16960,8 @@ def run_backtest_sweep(
     The primary point is simulated at the primary band with the caller's
     interval_discount passed through verbatim, sentinel included, so with no
     override (and the default band) it prices exactly as run_backtest() does
-    (k=None is resolved inside config.time_series_profit_prob at call time).
+    (k=None is resolved inside _simulate_at_discount, to this module's copy
+    of TIME_SERIES_INTERVAL_PROB_DISCOUNT).
     Its resolved k is then read back off the point and unioned into the sweep
     grid, so the primary is always an EXACT grid member — an
     --interval-discount 0.62 run gets a grid entry at exactly 0.62 rather than

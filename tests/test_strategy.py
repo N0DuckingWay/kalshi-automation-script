@@ -2429,9 +2429,12 @@ def _backtest_add_on_problems(source: str) -> list[str]:
     at its share. The add-on then reaches the live sizer as a HeldPair whose
     stake is that same stake (_held_pair(c, stake, ...)), and every
     candidate is sized once, after that check, by
-    _size_trade(c, d, checkpoint_value, cash, settings, held_pair, markets):
-    the live code budgets it at its share of the value, never more than the
-    cash. The trade records the fraction the sizer sized at, and the cash it
+    _size_trade(c, d, checkpoint_value, cash, day_settings, held_pair, markets),
+    at the checkpoint's settings, read once for its date
+    (day_settings = settings_on(d): the simulation's own, or with that
+    day's per-category k table): the live code budgets it at its share of
+    the value, never more than the cash. The trade records the fraction
+    the sizer sized at, and the cash it
     spent, the spec's own. The stake counts the fees, as the live stake
     (HeldPair.stake_dollars) does: the pair's record keeps each trade with
     what it paid (its contracts plus fees, `invested`), and the stake adds,
@@ -2459,10 +2462,17 @@ def _backtest_add_on_problems(source: str) -> list[str]:
     if _bound_from(func, share) != ["fraction"]:
         problems.append("held_pair_fraction's result is not the fraction")
     if sizing.keywords or [ast.unparse(a) for a in sizing.args] != [
-            "c", "d", "checkpoint_value", "cash", "settings", "held_pair", "markets"]:
+            "c", "d", "checkpoint_value", "cash", "day_settings", "held_pair", "markets"]:
         problems.append(f"the trade is sized as {ast.unparse(sizing)}")
     if sizing.lineno <= share.lineno:
         problems.append("the trade is sized before held_pair_fraction")
+    # The settings it is sized at are the checkpoint's, read once for its date
+    read_once = [n for n in ast.walk(func) if isinstance(n, ast.Assign)
+                 and [ast.unparse(t) for t in n.targets] == ["day_settings"]]
+    if ([ast.unparse(n.value) for n in read_once] != ["settings_on(d)"]
+            or read_once[0].lineno >= sizing.lineno):
+        problems.append("the trade is not sized at day_settings = settings_on(d), read "
+                        "once before it")
     # The add-on reaches the sizer as a HeldPair whose stake is the stake
     helds = _calls_to(func, "_held_pair")
     if not helds or any(len(h.args) < 2 or ast.unparse(h.args[1]) != "stake"
@@ -3194,6 +3204,27 @@ class TestTimeSeriesKellyParity:
         # reimplement the formula — so it is pinned as a two-link chain.
         assert _function_calls(backtester, "_simulate_at_discount", "time_series_profit_prob")
         assert _function_calls(backtester, "run_backtest", "_simulate_at_discount")
+        # ... at the pair's own k on that Monday: the rule live sizing reads
+        # (config.pair_interval_discount), at that Monday's settings and the
+        # Kalshi category the record was filed under once, by the filing rule
+        func = _def_named(inspect.getsource(backtester), "_simulate_at_discount")
+        [priced] = _calls_to(func, "time_series_profit_prob")
+        assert [ast.unparse(arg) for arg in priced.args] == ["spread"]
+        assert [(kw.arg, ast.unparse(kw.value)) for kw in priced.keywords] == [("k", "pair_k")]
+        assert backtester.pair_interval_discount is config.pair_interval_discount
+
+        def bound(name: str) -> list[str]:
+            """What every assignment of `name` in the simulation assigns."""
+            return [ast.unparse(node.value) for node in ast.walk(func)
+                    if isinstance(node, ast.Assign)
+                    and [ast.unparse(target) for target in node.targets] == [name]]
+
+        assert bound("pair_k") == [
+            "None if monday_settings is None else pair_interval_discount(monday_settings, "
+            "kalshi_category, spread)"]
+        assert bound("monday_settings") == ["settings_on(entry_date)"]
+        assert bound("kalshi_category") == ["_record_category(entry, series_categories)"]
+        assert _function_calls(backtester, "_record_category", "listed_category")
 
     def test_ast_both_finders_group_through_the_shared_key_helper(self):
         # DR-01: the live scanner and the backtester must derive the
@@ -5278,7 +5309,7 @@ class TestTimeSeriesKellyParity:
         # Trimming to Kelly: the walk decides every trim through _kelly_trim
         # (called in one place, its planned_trims), which takes the chance
         # the pair pays, the count to sell and the pair's cap from the
-        # functions live code can import (config.held_pair_win_prob,
+        # functions live code can import (config.held_pair_kelly_prob,
         # kelly_trim_count, pair_size_cap), and the walk records a part sale
         # through _split_trade and _sold_copy
         trim_callers = {func.name for func in ast.walk(tree)
@@ -5286,14 +5317,16 @@ class TestTimeSeriesKellyParity:
                         and any(isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
                                 and sub.func.id == "_kelly_trim" for sub in ast.walk(func))}
         assert trim_callers == {"_simulate_at_discount", "planned_trims"}
-        # ... handed the checkpoint's own date and value and the run's own k
-        # and cap, and decided before the valuation the day's purchases are
-        # sized on (the one checkpoint_value assignment)
+        # ... handed the checkpoint's own date and value, its settings (read
+        # once for that date, day_settings = settings_on(d): the run's k, or
+        # that day's per-category k table) and the run's own cap, and decided
+        # before the valuation the day's purchases are sized on (the one
+        # checkpoint_value assignment)
         walk = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                     and node.name == "_simulate_at_discount")
         [decided, counted, capped] = _calls_to(walk, "_kelly_trim")
         assert [ast.unparse(arg) for arg in decided.args] == [
-            "position", "d", "value", "effective_k", "cap"] and not decided.keywords
+            "position", "d", "value", "day_settings", "cap"] and not decided.keywords
         # The second call only counts the trims the stale-quote check held
         # back, and the third those the volume cap cut or held back: the same
         # arguments with that one check skipped, read for nothing but the count
@@ -5303,9 +5336,19 @@ class TestTimeSeriesKellyParity:
             assert [ast.unparse(kw) for kw in call.keywords] == [skipped]
         plans = _calls_to(walk, "planned_trims")
         assert sorted(ast.unparse(call) for call in plans) == [
-            "planned_trims(d, value, open_now)",
-            "planned_trims(d, value_before_trims, open_trades)",
-            "planned_trims(d, value_before_trims, open_trades)"]
+            "planned_trims(d, value, open_now, day_settings)",
+            "planned_trims(d, value_before_trims, open_trades, day_settings)",
+            "planned_trims(d, value_before_trims, open_trades, day_settings)"]
+        # The settings planned_trims hands every decision are its own
+        # day_settings, the walk's one read of that checkpoint's settings
+        planner = next(node for node in ast.walk(walk) if isinstance(node, ast.FunctionDef)
+                       and node.name == "planned_trims")
+        assert [arg.arg for arg in planner.args.args] == [
+            "d", "value", "open_now", "day_settings"]
+        assert [ast.unparse(node.value) for node in ast.walk(walk)
+                if isinstance(node, ast.Assign)
+                and [ast.unparse(target) for target in node.targets] == ["day_settings"]] == [
+            "settings_on(d)"]
         valued = [node.lineno for node in ast.walk(walk) if isinstance(node, ast.Assign)
                   and ast.unparse(node.targets[0]) == "checkpoint_value"
                   and ast.unparse(node.value) != "cash"]
@@ -5315,9 +5358,13 @@ class TestTimeSeriesKellyParity:
         # with candidates, both before the valuation
         assert len(valued) == 1 and len(sells) == 2 and len(trims) == 2
         assert sells[0] < trims[0] < sells[1] < trims[1] < valued[0]
-        for shared in ("held_pair_win_prob", "kelly_trim_count", "pair_size_cap", "_fresh_bids",
-                       "_exact_pair", "_last_bought_first", "fee_per_pair_approx", "_lone_leg"):
+        for shared in ("held_pair_kelly_prob", "kelly_trim_count", "pair_size_cap",
+                       "_fresh_bids", "_exact_pair", "_last_bought_first", "fee_per_pair_approx",
+                       "_lone_leg"):
             assert _function_calls(backtester, "_kelly_trim", shared), shared
+        # ... the chance priced by config.held_pair_win_prob at the pair's k
+        assert backtester.held_pair_kelly_prob is config.held_pair_kelly_prob
+        assert _function_calls(config, "held_pair_kelly_prob", "held_pair_win_prob")
         # A lone leg (its earlier market paid out $0) is trimmed by the same
         # rule: _fresh_bids reads the paid-out market at its settlement price
         # (config.settled_bids, which the live trim reads too) once _lone_leg
@@ -5331,10 +5378,14 @@ class TestTimeSeriesKellyParity:
         # crossed book, so the order is pinned as written
         trim_rule = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                          and node.name == "_kelly_trim")
-        [forecast] = _calls_to(trim_rule, "held_pair_win_prob")
+        [forecast] = _calls_to(trim_rule, "held_pair_kelly_prob")
         assert [ast.unparse(arg) for arg in forecast.args] == [
             "first.pair_type", "1.0 - no_bid_a", "1.0 - yes_bid_a", "1.0 - no_bid_b",
-            "1.0 - yes_bid_b", "k"] and not forecast.keywords
+            "1.0 - yes_bid_b"]
+        # ... at the pair's own k: the checkpoint's settings, and the Kalshi
+        # category the trade was filed under (its per-category k table row)
+        assert [(kw.arg, ast.unparse(kw.value)) for kw in forecast.keywords] == [
+            ("settings", "settings"), ("category", "first.kalshi_category")]
         unpacked = [node for node in ast.walk(trim_rule) if isinstance(node, ast.Assign)
                     and ast.unparse(node.value) == "bids"]
         assert [ast.unparse(node.targets[0]) for node in unpacked] == [
@@ -5881,6 +5932,19 @@ class TestTimeSeriesKellyParity:
             "exclude_categories": "None", "exclude_tags": "None",
             "rebalance": "bool(add_to_held or trim_to_kelly)"}
         assert _bound_from(func, built) == ["settings"]
+        # Every other settings object it makes is a copy of that one: with a
+        # day's per-category k table in it (settings_on), and with no cap
+        # for cap_free_from (at the table with the smallest k on a run given
+        # tables). None is ever built with category_k=None (the option off),
+        # or from settings built anywhere else
+        copies = sorted(ast.unparse(call) for call in _calls_to(func, "replace")
+                        if call.args and "settings" in ast.unparse(call.args[0]))
+        assert copies == ["replace(settings, category_k=table)",
+                          "replace(settings, size_cap=1.0)",
+                          "replace(settings, size_cap=1.0, category_k=lowest)"]
+        assert [_bound_from(func, call) for call in _calls_to(func, "replace")
+                if call.args and ast.unparse(call.args[0]) == "settings"
+                and "size_cap=1.0" in ast.unparse(call)] == [["uncapped"], ["uncapped"]]
         # The cap a simulation shares from reads the live bound on the search
         assert _function_calls(backtester, "_simulate_at_discount", "max_kelly_fraction")
         # Both of CapSweep's sharing branches (the eager seed and a simulated
@@ -5950,6 +6014,7 @@ class TestTimeSeriesKellyParity:
             "                          markets):\n"
             "    for c in candidates:\n"
             "        d = c['entry_date']\n"
+            "        day_settings = settings_on(d)\n"
             "        checkpoint_value = cash\n"
             "        checkpoint_value = cash + sum(_open_value(t, d) for t in open_trades)\n"
             "        held = open_pairs.get(c['key'])\n"
@@ -5963,7 +6028,7 @@ class TestTimeSeriesKellyParity:
             "            if fraction <= 0:\n"
             "                continue\n"
             "            held_pair = _held_pair(c, stake, [t for t, _p in held['trades']], None)\n"
-            "        spec, refusal = _size_trade(c, d, checkpoint_value, cash, settings,\n"
+            "        spec, refusal = _size_trade(c, d, checkpoint_value, cash, day_settings,\n"
             "                                    held_pair, markets)\n"
             "        invested = spec.total_cost_with_fees\n"
             "        trade = BacktestTrade(n=spec.x, kelly_fraction=spec.kelly_fraction)\n"
@@ -5972,8 +6037,9 @@ class TestTimeSeriesKellyParity:
         assert _backtest_add_on_problems(shape) == []
         share_line = ("            fraction = held_pair_fraction(fraction, stake, "
                       "checkpoint_value)\n")
-        sizing = ("        spec, refusal = _size_trade(c, d, checkpoint_value, cash, settings,\n"
+        sizing = ("        spec, refusal = _size_trade(c, d, checkpoint_value, cash, day_settings,\n"
                   "                                    held_pair, markets)\n")
+        day_line = "        day_settings = settings_on(d)\n"
         stake_line = ("                stake += paid + (_open_value(held_trade, d) - "
                       "held_trade.total_cost)\n")
         record_line = "        held['trades'].append((trade, invested))\n"
@@ -6008,6 +6074,13 @@ class TestTimeSeriesKellyParity:
                 "kelly_fraction=spec.kelly_fraction", "kelly_fraction=c['kelly_f_capped']"),
             "the cash spent without the fees": shape.replace(
                 "invested = spec.total_cost_with_fees", "invested = spec.total_cost"),
+            "sized at the simulation's own settings": shape.replace(
+                "cash, day_settings,\n", "cash, settings,\n"),
+            "the day's settings read from another day": shape.replace(
+                day_line, "        day_settings = settings_on(c['exit_date'])\n"),
+            "the day's settings never read": shape.replace(day_line, ""),
+            "the day's settings read after the sizing": shape.replace(day_line, "").replace(
+                "        invested = ", day_line + "        invested = "),
         }
         for name, mutant in mutants.items():
             assert mutant != shape, name

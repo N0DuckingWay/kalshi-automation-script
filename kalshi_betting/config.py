@@ -6074,9 +6074,9 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     time-series pairs only, so any other pair type (anything but the exact
     string "time_series") has no chance this can read, whatever its quotes.
 
-    Both Kelly trims keep a pair whose chance is None: a live Kelly trim
-    (seller._trim_one, which reaches this through held_pair_kelly_prob, at
-    the pair's own k, and only with a pair scanner.held_pair_kind reads as
+    Both Kelly trims reach this through held_pair_kelly_prob, at the pair's
+    own k, and both keep a pair whose chance is None: a live Kelly trim
+    (seller._trim_one, only with a pair scanner.held_pair_kind reads as
     time-series) logs one "Not trimming" line and plans no sale, and the
     backtest's (backtester._kelly_trim, on the time-series trades the
     backtest holds) sells nothing. held_pair_kelly_prob hands a None from
@@ -6128,16 +6128,24 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
     of its mid spread (KTable.lookup): the cell's own k-hat, its band's k, or
     the overall k; None when per-category k is on and the pair has no
     category or no usable mid spread, and the sizer then sizes nothing for
-    it and a live Kelly trim trims nothing. The sizer (strategy.compute_trade,
+    it and a Kelly trim trims nothing. The sizer (strategy.compute_trade,
     through strategy.pair_k, for a new pair or an add-on to a held one)
     reads a pair's k here, as do a live Kelly trim (seller._trim_one,
-    through held_pair_kelly_prob), the sell warnings
-    (rebalance_change_warnings) and the log lines that name a pair's k
-    (pair_k_text, which reads the same cell), so none of them reads it
-    differently.
+    through held_pair_kelly_prob) and the sell warnings
+    (rebalance_change_warnings), so none of them reads it differently. The
+    backtest reads it in three places: its simulation's Kelly gate
+    (backtester._simulate_at_discount) calls it at each candidate Monday,
+    and its sizing (the live sizer, through backtester._size_trade) and
+    its Kelly trims (backtester._kelly_trim, through held_pair_kelly_prob)
+    read it, each with that day's settings: the simulation's own on a
+    single-k run, or a copy of them holding that day's per-category k
+    table. The log lines that name a pair's k (pair_k_text) do not call
+    it: they read the same cell themselves, through KTable.lookup, and a
+    test holds the k they name equal to this one's.
 
     Args:
-        settings (LiveSettings): The run's toggles.
+        settings (LiveSettings): The run's toggles (in the backtest, that
+            day's: the simulation's own, or a copy holding that day's table).
         category (str | None): The pair's Kalshi category; None when it has
             none (its series is not in Kalshi's category listing).
         mid_spread (float | None): The pair's mid spread, in dollars
@@ -6212,8 +6220,10 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     """
     Return held_pair_win_prob at the pair's own k, read at these four asks' mid spread.
 
-    What a live Kelly trim reads (seller._trim_one): the chance a held pair
-    pays, which decides how much of it Kelly lets the run keep. The pair's
+    What both Kelly trims read, a live run's (seller._trim_one) and the
+    backtest's (backtester._kelly_trim, with that day's settings): the
+    chance a held pair pays, which decides how much of it Kelly lets the run
+    keep. The pair's
     k is pair_interval_discount's, at the mid spread of the same four asks
     held_pair_win_prob reads, so the band the k comes from and the chance
     it prices always come from one set of quotes. With per-category k off
@@ -6228,7 +6238,8 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
         no_ask_a (float): Market A's best NO ask (1 minus its best YES bid).
         yes_ask_b (float): Market B's (the later deadline's) best YES ask.
         no_ask_b (float): Market B's best NO ask.
-        settings (LiveSettings): The run's toggles.
+        settings (LiveSettings): The run's toggles (in the backtest, that
+            day's: the simulation's own, or a copy holding that day's table).
         category (str | None): The pair's Kalshi category; None when it has none.
 
     Returns:

@@ -1097,7 +1097,10 @@ class CandidatePair:
             every pair it may buy or add to right after the category/tag
             filter (main._with_categories, through historical.listed_category,
             the one filing rule, which never guesses from the ticker prefix),
-            and a run with it off sets it on no pair. With per-category k on,
+            and a run with it off sets it on no pair. The backtest sets it on
+            each pair it sizes (backtester._candidate_pair, from the category
+            the simulation filed the candidate under by the same rule; None
+            when the simulation had no listing). With per-category k on,
             the sizer reads the pair's k from the run's table at it
             (strategy.pair_k): its category's cell in the band of its mid
             spread, or that band's k for a category the table does not name;
@@ -1135,8 +1138,9 @@ class CandidatePair:
     mid_spread: float | None = None
     # The Kalshi category of the earlier market's series, from Kalshi's
     # series listing, set by a live run's filing while per-category k is on
-    # (main._with_categories, through historical.listed_category); None when
-    # nothing has set it (every pair of a run with the mode off) or the
+    # (main._with_categories, through historical.listed_category) and by
+    # the backtest's _candidate_pair (filed by the same rule); None when
+    # nothing has set it (every live pair of a run with the mode off) or the
     # listing lacks the series. With per-category k on, the sizer reads
     # the pair's k from the run's table at it (its cell, or its band's k for
     # a category the table lacks; strategy.pair_k), and a pair with none is
