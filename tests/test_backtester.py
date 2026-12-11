@@ -7584,11 +7584,14 @@ class TestCalibrationObservationsAreCarried:
 class TestCalibrationObservationDates:
     """Each k-hat observation's two dates: known_on, the UTC date by which
     both of its markets had settled, and entry_on, its first qualifying
-    Monday. Nothing reads them yet: they are carried for the backtest's
-    per-category k tables, where a day's table will count only observations
-    known before that day (so known_on must never come early), and a
-    forecast will be scored with the table of the Monday that priced it.
-    Carrying them changes no k-hat figure."""
+    Monday. The backtest's per-category k tables read known_on:
+    _table_observations keeps the observations with a mid-spread band and a
+    known_on, and _DayTables counts, for each day, only those known before
+    it, so known_on must never come early (TestDayTables checks the
+    counting). Only _table_order reads entry_on yet, as one sort key of the
+    fixed order a table adds its observations up in: it is carried so a
+    forecast can be scored with the table of the Monday that priced the
+    candidate. Carrying them changes no figure of the calibration report."""
 
     # Monday 2026-03-02, whose 09:00 Pacific checkpoint is 17:00 UTC
     _MONDAY = date(2026, 3, 2)
@@ -7631,7 +7634,8 @@ class TestCalibrationObservationDates:
                        settled_b="2026-02-14T12:00:00Z"),
             other])
         assert [o.known_on for o in unreadable.observations] == [None, date(2026, 2, 21)]
-        # It counts in every k-hat figure as if both times could be read
+        # It counts in every k-hat figure of the calibration report as if both
+        # times could be read (though in no per-category k table: TestDayTables)
         assert unreadable.pooled == readable.pooled
         assert unreadable.buckets == readable.buckets
         assert unreadable.pooled.n == 2
@@ -7754,7 +7758,8 @@ class TestCalibrationObservationDates:
                                       if isinstance(node, ast.Constant)}
 
     def test_the_report_is_unchanged_but_for_the_two_dates(self, monkeypatch):
-        # Carrying the dates changes no k-hat figure, bucket, count or order.
+        # Carrying the dates changes no figure of the calibration report: no
+        # k-hat, bucket, count or order.
         # The figures are literals, the report these two fixtures gave with
         # no dates carried, never re-derived from the code under test:
         # TestCalibrationObservationsAreCarried's mixed population (two gap
@@ -7796,6 +7801,541 @@ class TestCalibrationObservationDates:
               historical.infer_category("KXSTARSHIP-14"))])
         assert [(o.known_on, o.entry_on) for o in golden.observations] == [
             (date(2026, 2, 14), date(2026, 1, 5)), (date(2026, 3, 20), date(2026, 1, 12))]
+
+
+# Kalshi's /series listing for the per-category k table tests, in the shape
+# historical.load_series_categories gives: series ticker -> (listed category,
+# tags). KXNOPE, used below, is a series it lacks
+_K_LISTING = {"KXPOL": ("Politics", ()), "KXSPO": ("Sports", ()),
+              "KXECO": ("Economics", ())}
+
+
+def _k_obs(implied: float, between: bool, ticker: str = "KXPOL-1", *,
+           known_on: date | None = date(2026, 2, 2), entry_on: date = date(2025, 12, 1),
+           gap_days: int | None = 7) -> backtester.CalibrationObservation:
+    """
+    Build one k-hat observation for the per-category k table tests.
+
+    Args:
+        implied (float): The mid spread at its first qualifying Monday, in
+            dollars (its band: 0.1 is band 0, 0.3 band 1, 0.5 band 2).
+        between (bool): Whether the event happened between the deadlines.
+        ticker (str): Market A's event ticker, which files it (_K_LISTING).
+        known_on (date | None): The UTC date both markets had settled by.
+        entry_on (date): Its first qualifying Monday.
+        gap_days (int | None): The deadline gap, in days.
+
+    Returns:
+        backtester.CalibrationObservation: The observation.
+    """
+    return backtester.CalibrationObservation(gap_days, implied, between, ticker, "Other",
+                                             known_on, entry_on)
+
+
+def _k_run(count: int, *, start: date = date(2026, 1, 1),
+           seed: int = 0) -> list[backtester.CalibrationObservation]:
+    """
+    Build count k-hat observations, the i-th settling on day start + i.
+
+    Spread over the listing's three series and one it lacks (KXNOPE), over
+    the four lower bands, about a third of them in between.
+
+    Args:
+        count (int): How many to build.
+        start (date): The first one's known_on.
+        seed (int): The random seed that picks each one's band, series and
+            outcome.
+
+    Returns:
+        list[backtester.CalibrationObservation]: The observations, in
+            known_on order.
+    """
+    rng = random.Random(seed)
+    return [_k_obs(rng.choice((0.1, 0.3, 0.5, 0.7)), rng.random() < 0.35,
+                   f"{rng.choice(('KXPOL', 'KXSPO', 'KXECO', 'KXNOPE'))}-{i}",
+                   known_on=start + timedelta(days=i))
+            for i in range(count)]
+
+
+def _cell(cell: config.KCell) -> tuple:
+    """
+    Give a table cell as a plain tuple, which pytest.approx can be compared with.
+
+    Args:
+        cell (config.KCell): The cell.
+
+    Returns:
+        tuple: (count, measured, k, source).
+    """
+    return (cell.count, cell.measured, cell.k, cell.source)
+
+
+def _warnings(caplog) -> list[str]:
+    """
+    List the WARNING messages the per-category k tables logged.
+
+    Args:
+        caplog: pytest's log capture.
+
+    Returns:
+        list[str]: Each WARNING's message that starts "Per-category k".
+    """
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and r.getMessage().startswith("Per-category k")]
+
+
+class TestCategoryKTable:
+    """backtester._category_k_table: the per-category k table (DR-80) built
+    from k-hat observations. Each candidate is filed by
+    historical.listed_category, the rule live runs file a pair by; every
+    k-hat comes from _calibration_bucket; a cell with fewer candidates than
+    the 30th percentile of the category cells' counts reads its band's k,
+    and a band with none reads the overall k."""
+
+    @staticmethod
+    def _hand_worked() -> list[backtester.CalibrationObservation]:
+        """
+        Build the observations of the hand-worked table (test_the_hand_worked_table).
+
+        Returns:
+            list[backtester.CalibrationObservation]: 15 observations.
+        """
+        return [
+            # Politics, band 0 (mid spread 0.1): 1 of 2 in between
+            _k_obs(0.1, True, "KXPOL-1"), _k_obs(0.1, False, "KXPOL-2"),
+            # Politics, band 1 (mid spread 0.3): 0 of 1
+            _k_obs(0.3, False, "KXPOL-3"),
+            # Sports, band 0: 0 of 2
+            _k_obs(0.1, False, "KXSPO-1"), _k_obs(0.1, False, "KXSPO-2"),
+            # Sports, band 1: 1 of 1
+            _k_obs(0.3, True, "KXSPO-3"),
+            # Economics, band 0: 1 of 2
+            _k_obs(0.1, True, "KXECO-1"), _k_obs(0.1, False, "KXECO-2"),
+            # A series the listing lacks, band 1: 0 of 7
+            *[_k_obs(0.3, False, f"KXNOPE-{i}") for i in range(7)],
+        ]
+
+    def test_the_hand_worked_table(self):
+        table = backtester._category_k_table(self._hand_worked(), _K_LISTING,
+                                             built_from="hand-worked")
+        # The series the listing lacks forms no row
+        assert [name for name, _ in table.cells] == ["Economics", "Politics", "Sports"]
+        rows = dict(table.cells)
+        # The category cells holding any: Politics 2 and 1, Sports 2 and 1,
+        # Economics 2. Sorted 1, 1, 2, 2, 2: the 30th percentile sits at
+        # position 0.3 x (5 - 1) = 1.2, so 1 + 0.2 x (2 - 1) = 1.2
+        assert table.min_count == pytest.approx(1.2)
+        # Every candidate, the unlisted ones included: 15, 3 in between, mid
+        # spreads summing to 0.6 + 2.7 = 3.3; k-hat = (3 / 15) / (3.3 / 15)
+        # = 0.909...
+        assert table.overall.count == 15
+        assert table.overall.measured == pytest.approx(3 / 3.3)
+        assert table.overall.k == table.overall.measured
+        # Band 0: 6, 2 in between, mid spreads summing to 0.6: k-hat 3.33,
+        # held at 1. Band 1: 9 (7 of them unlisted), 1 in between, summing to
+        # 2.7: k-hat 0.370...
+        assert [c.count for c in table.bands] == [6, 9, 0, 0, 0]
+        assert table.bands[0].measured == pytest.approx(2 / 0.6)
+        assert table.bands[0].k == 1.0
+        assert table.bands[1].measured == pytest.approx(1 / 2.7)
+        assert table.bands[1].k == table.bands[1].measured
+        # A band with no candidate reads the overall k
+        for band in (2, 3, 4):
+            assert _cell(table.bands[band]) == (0, None, table.overall.k, "overall")
+        # Politics, band 0: 2 >= 1.2, its own k-hat (1 / 2) / 0.1 = 5, held at 1
+        assert _cell(rows["Politics"][0]) == (2, pytest.approx(5.0), 1.0, "own")
+        # Sports, band 0: 2, k-hat 0, kept as its own k of 0
+        assert _cell(rows["Sports"][0]) == (2, 0.0, 0.0, "own")
+        # Economics, band 0: as Politics
+        assert _cell(rows["Economics"][0]) == (2, pytest.approx(5.0), 1.0, "own")
+        # Politics and Sports in band 1: 1 < 1.2, so each reads band 1's k,
+        # though they measured 0 and 1 / 0.3 = 3.33
+        assert _cell(rows["Politics"][1]) == (1, 0.0, table.bands[1].k, "band")
+        assert _cell(rows["Sports"][1]) == (1, pytest.approx(1 / 0.3), table.bands[1].k,
+                                            "band")
+        # A cell with no candidate reads its band's k (the overall k in bands 2-4)
+        assert _cell(rows["Economics"][1]) == (0, None, table.bands[1].k, "band")
+        for name in rows:
+            for band in (2, 3, 4):
+                assert _cell(rows[name][band]) == (0, None, table.overall.k, "band")
+        # A category the table lacks reads its band's cell, and in a band with
+        # no candidate that cell is at the overall k
+        assert table.lookup("Weather", 0.3) == table.bands[1]
+        assert table.lookup("Weather", 0.5) == table.bands[2]
+        assert table.lookup("Weather", 0.5).k == table.overall.k
+        assert table.built_from == "hand-worked"
+
+    def test_a_cell_at_the_30th_percentile_uses_its_own_k_hat(self):
+        def cell(implied, count, ticker):
+            """count observations of one series in one band, the first in between."""
+            return [_k_obs(implied, i == 0, f"{ticker}-{i}") for i in range(count)]
+
+        obs = [*cell(0.1, 4, "KXPOL"), *cell(0.3, 3, "KXPOL"), *cell(0.5, 2, "KXPOL"),
+               *cell(0.1, 4, "KXSPO"), *cell(0.3, 3, "KXSPO"), *cell(0.1, 4, "KXECO"),
+               # A series the listing lacks: in band 2's count, in no cell's
+               *[_k_obs(0.5, False, f"KXNOPE-{i}") for i in range(3)]]
+        table = backtester._category_k_table(obs, _K_LISTING, built_from="test")
+        rows = dict(table.cells)
+        # Counts 2, 3, 3, 4, 4, 4: position 0.3 x (6 - 1) = 1.5, between two
+        # 3s, so the 30th percentile is exactly 3
+        assert table.min_count == 3.0
+        # A cell of exactly 3 uses its own k-hat: (1 / 3) / 0.3 = 1.11, held at 1
+        assert rows["Politics"][1].source == "own"
+        assert rows["Politics"][1].measured == pytest.approx(1 / 0.9)
+        assert rows["Politics"][1].k == 1.0
+        assert rows["Sports"][1].source == "own"
+        # ... and one of 2, below it, reads its band's k: it measured
+        # (1 / 2) / 0.5 = 1, and band 2 (its 2 and the 3 unlisted, 1 in
+        # between) measured (1 / 5) / 0.5 = 0.4
+        assert table.bands[2].count == 5
+        assert table.bands[2].k == pytest.approx(0.4)
+        assert _cell(rows["Politics"][2]) == (2, pytest.approx(1.0), table.bands[2].k, "band")
+
+    def test_a_spread_a_float_below_an_edge_counts_in_the_band_above(self):
+        # 0.6 - 0.4 is 0.19999999999999998 in floats: a spread of cent prices
+        # right on the edge of bands 0 and 1. The table bands it as a live
+        # lookup does (config.category_k_band moves it up), in band 1
+        edge = 0.6 - 0.4
+        assert edge < 0.2
+        obs = [_k_obs(edge, True, "KXPOL-1"), _k_obs(0.1, False, "KXPOL-2")]
+        table = backtester._category_k_table(obs, _K_LISTING, built_from="test")
+        assert [c.count for c in table.bands] == [1, 1, 0, 0, 0]
+        politics = dict(table.cells)["Politics"]
+        assert [c.count for c in politics] == [1, 1, 0, 0, 0]
+        # ... so it counts in the cell a live pair at that spread reads its k from
+        assert table.lookup("Politics", edge) == politics[1]
+        assert politics[1].measured == pytest.approx(1 / edge)
+
+    def test_candidates_are_filed_by_the_rule_live_runs_file_pairs_by(self):
+        listing = {**_K_LISTING, "KXBLANK": ("", ())}
+        obs = [_k_obs(0.1, True, "KXPOL-1"), _k_obs(0.1, False, "KXBLANK-1"),
+               _k_obs(0.1, False, "KXNOPE-1"), _k_obs(0.1, True, "")]
+        filed = [backtester._observation_category(o, listing) for o in obs]
+        # historical.listed_category, the rule a live run files a pair by: a
+        # series listed with a blank category is "Uncategorised", and one the
+        # listing lacks (or a blank ticker) has none
+        assert filed == [historical.listed_category(o.event_ticker, listing) for o in obs]
+        assert filed == ["Politics", "Uncategorised", None, None]
+        table = backtester._category_k_table(obs, listing, built_from="test")
+        assert [name for name, _ in table.cells] == ["Politics", "Uncategorised"]
+        # The two with no category count toward their band's and the overall k only
+        assert table.bands[0].count == table.overall.count == 4
+        assert sum(row[0].count for _, row in table.cells) == 2
+        # A live pair of a series reads the row its backtest candidates counted in
+        assert table.lookup(historical.listed_category("KXPOL-26", listing), 0.1) == \
+            dict(table.cells)["Politics"][0]
+        assert table.lookup(historical.listed_category("KXNOPE-26", listing), 0.1) is None
+
+    @pytest.mark.parametrize("name", ["Politics ", " Politics", "Sports  Betting",
+                                      "Pol\titics"])
+    def test_a_listed_name_no_row_can_hold_reads_its_band(self, caplog, name):
+        listing = {**_K_LISTING, "KXODD": (name, ())}
+        obs = [_k_obs(0.1, True, "KXPOL-1"), _k_obs(0.1, False, "KXPOL-2"),
+               _k_obs(0.1, False, "KXODD-1"), _k_obs(0.3, True, "KXODD-2")]
+        with caplog.at_level(logging.DEBUG):
+            table = backtester._category_k_table(obs, listing, built_from="test")
+        # No row of that name, nor of the name with its spaces cut, and no
+        # exception: the table is built
+        assert [n for n, _ in table.cells] == ["Politics"]
+        # Its candidates count toward their band's and the overall k ...
+        assert [c.count for c in table.bands] == [3, 1, 0, 0, 0]
+        assert table.overall.count == 4
+        # ... but in no category cell: the 30th percentile behind min_count is
+        # taken over the Politics row's one cell holding any (2) alone, never
+        # over that name's two cells (1 each, which would make it 1)
+        assert table.min_count == 2.0
+        # ... and a pair filed under that name reads its band's k, as in live runs
+        assert table.lookup(name, 0.1) == table.bands[0]
+        assert table.lookup(name, 0.3) == table.bands[1]
+        [warning] = _warnings(caplog)
+        assert f"{name!r} (2 candidates)" in warning
+        assert "formed no row of the table built from test" in warning
+
+    def test_a_blank_category_forms_no_row(self, caplog, monkeypatch):
+        # Through listed_category a series listed with a blank category files
+        # as "Uncategorised" (the test above); the builder still leaves a
+        # blank name out of the rows, should the filing ever give one
+        monkeypatch.setattr(backtester, "_observation_category",
+                            lambda o, listing: "  " if "ODD" in o.event_ticker else "Politics")
+        obs = [_k_obs(0.1, True, "KXPOL-1"), _k_obs(0.1, False, "KXODD-1")]
+        with caplog.at_level(logging.WARNING):
+            table = backtester._category_k_table(obs, _K_LISTING, built_from="test")
+        assert [n for n, _ in table.cells] == ["Politics"]
+        assert table.bands[0].count == 2
+        [warning] = _warnings(caplog)
+        assert "'  ' (1 candidate)" in warning
+
+    def test_a_table_too_large_to_keep_is_not_built(self, caplog, monkeypatch):
+        obs = self._hand_worked()
+        size = len(config.k_table_text(
+            backtester._category_k_table(obs, _K_LISTING, built_from="test")))
+        # At the limit the table is kept (KTable reads config's limit when built)
+        monkeypatch.setattr(config, "K_TABLE_MAX_BYTES", size)
+        assert backtester._category_k_table(obs, _K_LISTING, built_from="test") is not None
+        # One byte over it there is no table, one WARNING naming its size and
+        # the limit, and no exception
+        monkeypatch.setattr(config, "K_TABLE_MAX_BYTES", size - 1)
+        with caplog.at_level(logging.WARNING):
+            assert backtester._category_k_table(obs, _K_LISTING, built_from="test") is None
+        [warning] = _warnings(caplog)
+        assert f"{size} bytes" in warning
+        assert f"over the {size - 1}-byte limit" in warning
+
+    def test_any_other_refusal_is_raised(self):
+        # Only the size refusal is caught: a built_from that is not one
+        # printable line is the caller's mistake, never a table too large
+        with pytest.raises(ValueError, match="built_from"):
+            backtester._category_k_table(self._hand_worked(), _K_LISTING,
+                                         built_from="two\nlines")
+
+    @pytest.mark.parametrize("listing", [None, {}])
+    def test_no_listing_gives_no_table(self, caplog, listing):
+        # Filed by guesses, a table would not match what live runs look up;
+        # neither the builder nor _DayTables logs anything for it
+        with caplog.at_level(logging.DEBUG):
+            assert backtester._category_k_table(self._hand_worked(), listing,
+                                                built_from="test") is None
+            days = backtester._DayTables(_k_run(120), listing, built_from="test")
+            assert days.all_time is None
+            assert days.table_on(date(2026, 3, 1)) is None
+            assert days.table_on(date(2027, 1, 1)) is None
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_no_observation_kept_gives_no_table(self):
+        assert backtester._category_k_table([], _K_LISTING, built_from="test") is None
+        # A mid spread of 0 has no band, and one with no known_on is on no day
+        none_kept = [_k_obs(0.0, True), _k_obs(1e-7, True), _k_obs(float("nan"), True),
+                     _k_obs(0.3, True, known_on=None)]
+        assert backtester._table_observations(none_kept) == []
+        assert backtester._category_k_table(none_kept, _K_LISTING, built_from="test") is None
+
+    def test_every_k_hat_is_the_one_k_hat_definition(self):
+        rng = random.Random(11)
+        obs = [_k_obs(rng.uniform(0.01, 0.99), rng.random() < 0.4,
+                      f"{rng.choice(('KXPOL', 'KXSPO', 'KXECO', 'KXNOPE'))}-{i}",
+                      known_on=date(2026, 1, 1) + timedelta(days=rng.randrange(60)))
+               for i in range(300)]
+        table = backtester._category_k_table(obs, _K_LISTING, built_from="test")
+        kept = backtester._table_observations(obs)
+        canonical = sorted(kept, key=backtester._table_order)
+
+        def khat(group):
+            """_calibration_bucket's k-hat of a group, reduced in the order given."""
+            return backtester._calibration_bucket("test", 0.0, group).empirical_k
+
+        # Exactly _calibration_bucket's k-hat over the same observations in the
+        # one order: the whole table, each band and each cell
+        assert table.overall.count == len(kept)
+        assert table.overall.measured == khat(canonical)
+        for band in range(config.CATEGORY_K_BAND_COUNT):
+            group = [o for o in canonical if config.category_k_band(o.implied) == band]
+            assert table.bands[band].measured == (khat(group) if group else None)
+            for name, row in table.cells:
+                cell = [o for o in group
+                        if historical.listed_category(o.event_ticker, _K_LISTING) == name]
+                assert row[band].count == len(cell)
+                assert row[band].measured == (khat(cell) if cell else None)
+        # ... and to float rounding in any other order
+        rng.shuffle(kept)
+        assert table.overall.measured == pytest.approx(khat(kept), rel=1e-12)
+
+    def test_the_same_observations_in_any_order_give_the_same_table(self):
+        rng = random.Random(5)
+        # Mid spreads whose sums change in their last digits with the order
+        # they are added in, and outcomes known on few days, so many tie
+        obs = [_k_obs(rng.uniform(0.01, 0.99), rng.random() < 0.4,
+                      f"{rng.choice(('KXPOL', 'KXSPO', 'KXECO', 'KXNOPE'))}-{i % 40}",
+                      known_on=date(2026, 1, 1) + timedelta(days=rng.randrange(5)),
+                      gap_days=rng.choice((None, 3, 10)))
+               for i in range(400)]
+        first = backtester._category_k_table(obs, _K_LISTING, built_from="test")
+        for seed in range(5):
+            shuffled = list(obs)
+            random.Random(seed).shuffle(shuffled)
+            again = backtester._category_k_table(shuffled, _K_LISTING, built_from="test")
+            # The same table, bit for bit
+            assert config.k_table_text(again) == config.k_table_text(first)
+            assert again.digest == first.digest
+
+
+class TestDayTables:
+    """backtester._DayTables: the per-category k table each day reads. A
+    day counts the candidates known before it (known_on < day); from 100
+    (CATEGORY_K_MIN_TABLE_CANDIDATES) on it reads the table built from
+    exactly those, and before that the all-time table, built from every
+    candidate."""
+
+    _START = date(2026, 1, 1)
+
+    def _day(self, offset: int) -> date:
+        """
+        Name the day offset days after _START.
+
+        Args:
+            offset (int): Days after _START (negative for before it).
+
+        Returns:
+            date: The day.
+        """
+        return self._START + timedelta(days=offset)
+
+    def test_the_start_is_100_candidates(self):
+        # The tests below count to it
+        assert backtester.CATEGORY_K_MIN_TABLE_CANDIDATES == \
+            config.CATEGORY_K_MIN_TABLE_CANDIDATES == 100
+
+    def test_99_known_reads_the_all_time_table_every_day(self):
+        days = backtester._DayTables(_k_run(99, start=self._START), _K_LISTING,
+                                     built_from="test")
+        assert days.candidate_count == 99
+        assert days.all_time.overall.count == 99
+        assert days.first_walk_forward_day is None
+        for offset in (-1, 0, 98, 99, 100, 1_000):
+            assert days.table_on(self._day(offset)) is days.all_time
+            assert not days.walk_forward_on(self._day(offset))
+
+    def test_from_the_day_after_the_100th_known_on_a_day_reads_those_known_before_it(self):
+        obs = _k_run(130, start=self._START)
+        days = backtester._DayTables(obs, _K_LISTING, built_from="test")
+        # The 100th settled on day 99, so day 100 is the first with 100 known before it
+        assert days.first_walk_forward_day == self._day(100)
+        assert days.table_on(self._day(99)) is days.all_time
+        table = days.table_on(self._day(100))
+        assert table is not days.all_time
+        assert table.built_from == ("test; walk-forward: the 100 candidates settled by "
+                                    f"{self._day(99).isoformat()}")
+        # Built from exactly those 100
+        expected = backtester._category_k_table(obs[:100], _K_LISTING,
+                                                built_from=table.built_from)
+        assert config.k_table_text(table) == config.k_table_text(expected)
+        # Each later day: every candidate known before it
+        for offset, count in ((101, 101), (115, 115), (129, 129), (130, 130), (400, 130)):
+            assert days.table_on(self._day(offset)).overall.count == count
+
+    def test_ties_on_the_100th_known_on_all_count_from_the_day_after(self):
+        # 97 settle one a day (days 0-96); the 98th to the 101st on day 97
+        obs = [*_k_run(97, start=self._START),
+               *[_k_obs(0.3, i == 0, f"KXSPO-T{i}", known_on=self._day(97)) for i in range(4)],
+               _k_obs(0.5, True, "KXECO-L", known_on=self._day(120))]
+        days = backtester._DayTables(obs, _K_LISTING, built_from="test")
+        assert days.first_walk_forward_day == self._day(98)
+        # On day 97 only the 97 settled before it count
+        assert days.table_on(self._day(97)) is days.all_time
+        # From day 98, all four that settled on day 97
+        assert days.table_on(self._day(98)).overall.count == 101
+        assert days.table_on(self._day(121)).overall.count == 102
+
+    def test_an_observation_with_no_band_or_no_known_on_counts_toward_nothing(self):
+        obs = _k_run(99, start=self._START)
+        unused = [_k_obs(0.0, True, "KXPOL-X1", known_on=self._day(0)),
+                  _k_obs(1e-7, True, "KXSPO-X2", known_on=self._day(1)),
+                  _k_obs(0.3, True, "KXECO-X3", known_on=None)]
+        days = backtester._DayTables([*unused, *obs], _K_LISTING, built_from="test")
+        # Not toward the 100 ...
+        assert days.candidate_count == 99
+        assert days.first_walk_forward_day is None
+        # ... nor toward any table, the all-time one included
+        assert config.k_table_text(days.all_time) == config.k_table_text(
+            backtester._category_k_table(obs, _K_LISTING, built_from="test"))
+        assert backtester._table_observations([*unused, *obs]) == obs
+
+    def test_walk_forward_on_agrees_with_table_on(self):
+        days = backtester._DayTables(_k_run(110, start=self._START), _K_LISTING,
+                                     built_from="test")
+        first = days.first_walk_forward_day
+        for offset in range(-3, 4):
+            day = first + timedelta(days=offset)
+            assert days.walk_forward_on(day) == (offset >= 0)
+            assert days.walk_forward_on(day) == (days.table_on(day) is not days.all_time)
+
+    def test_no_outcome_known_on_the_day_or_after_changes_its_table(self):
+        before = _k_run(120, start=self._START)
+        day = self._day(120)
+        later = [_k_obs(0.1, True, "KXPOL-L1", known_on=day),
+                 _k_obs(0.3, True, "KXSPO-L2", known_on=day + timedelta(days=1)),
+                 _k_obs(0.5, False, "KXECO-L3", known_on=day + timedelta(days=30))]
+        flipped = [dc_replace(o, in_between=not o.in_between) for o in later]
+        tables = [backtester._DayTables(obs, _K_LISTING, built_from="test")
+                  for obs in (before, before + later, flipped + before)]
+        texts = {config.k_table_text(t.table_on(day)) for t in tables}
+        assert len(texts) == 1
+        # ... while the all-time tables, which count every outcome, differ
+        assert len({config.k_table_text(t.all_time) for t in tables}) == 3
+
+    def test_on_the_day_after_the_last_known_on_it_is_the_all_time_table(self):
+        obs = _k_run(150, start=self._START)
+        days = backtester._DayTables(obs, _K_LISTING, built_from="test")
+        last = max(o.known_on for o in obs)
+        table = days.table_on(last + timedelta(days=1))
+        assert table is not days.all_time
+        everything = days.all_time
+        assert (table.cells, table.bands, table.overall, table.min_count) == (
+            everything.cells, everything.bands, everything.overall, everything.min_count)
+        assert table.built_from != everything.built_from
+
+    def test_the_same_observations_in_any_order_give_the_same_tables(self):
+        obs = [*_k_run(130, start=self._START),
+               *_k_run(30, start=self._day(100), seed=1)]
+        shuffled = list(obs)
+        random.Random(3).shuffle(shuffled)
+        first = backtester._DayTables(obs, _K_LISTING, built_from="test")
+        again = backtester._DayTables(shuffled, _K_LISTING, built_from="test")
+        for offset in (50, 100, 101, 110, 129, 131, 200):
+            assert config.k_table_text(first.table_on(self._day(offset))) == \
+                config.k_table_text(again.table_on(self._day(offset)))
+
+    def test_each_count_s_table_is_built_once(self, monkeypatch):
+        built = []
+        real = backtester._category_k_table
+
+        def spy(observations, series_categories, **kwargs):
+            """Record each build's built_from line, then build."""
+            built.append(kwargs["built_from"])
+            return real(observations, series_categories, **kwargs)
+
+        # Patched before _DayTables is made: it binds its builder then
+        monkeypatch.setattr(backtester, "_category_k_table", spy)
+        # 100 settle on days 0-99, then one on day 110
+        obs = [*_k_run(100, start=self._START),
+               _k_obs(0.3, True, "KXPOL-G", known_on=self._day(110))]
+        days = backtester._DayTables(obs, _K_LISTING, built_from="test")
+        assert built == ["test"]
+        # Days 100-110 all count 100: one table, built once, named by the
+        # count and the last day it counted, never the day asked
+        hundred = days.table_on(self._day(100))
+        for offset in (105, 110, 100):
+            assert days.table_on(self._day(offset)) is hundred
+        assert days.table_on(self._day(50)) is days.all_time
+        # From day 111, 101
+        assert days.table_on(self._day(111)) is days.table_on(self._day(500))
+        assert built == [
+            "test",
+            f"test; walk-forward: the 100 candidates settled by {self._day(99).isoformat()}",
+            f"test; walk-forward: the 101 candidates settled by {self._day(110).isoformat()}"]
+
+    def test_a_run_logs_each_kind_of_warning_once(self, caplog, monkeypatch):
+        listing = {**_K_LISTING, "KXODD": ("Politics ", ())}
+        obs = [*_k_run(120, start=self._START),
+               *[_k_obs(0.1, True, f"KXODD-{i}", known_on=self._day(i)) for i in range(5)]]
+        with caplog.at_level(logging.DEBUG):
+            days = backtester._DayTables(obs, listing, built_from="test")
+            for offset in range(95, 140):
+                assert days.table_on(self._day(offset)) is not None
+        [warning] = _warnings(caplog)
+        assert "'Politics '" in warning
+        # Each later build's note goes to the DEBUG log
+        assert sum(r.levelno == logging.DEBUG and "formed no row" in r.getMessage()
+                   for r in caplog.records) >= 2
+
+        caplog.clear()
+        # A limit no table fits under: no table on any day, one WARNING
+        monkeypatch.setattr(config, "K_TABLE_MAX_BYTES", 100)
+        with caplog.at_level(logging.DEBUG):
+            days = backtester._DayTables(obs, listing, built_from="test")
+            for offset in range(95, 140):
+                assert days.table_on(self._day(offset)) is None
+        [warning] = _warnings(caplog)
+        assert "over the 100-byte limit" in warning
 
 
 class TestLogIntervalCalibration:

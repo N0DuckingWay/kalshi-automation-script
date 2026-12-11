@@ -6065,6 +6065,22 @@ class TestKTable:
         with pytest.raises(ValueError, match=re.escape(words)):
             _varied_table(**changes)
 
+    def test_a_table_too_large_to_keep_is_its_own_refusal(self):
+        # The size is checked last, with its own refusal (a ValueError), so a
+        # builder can tell a table too large to keep from one built wrong: the
+        # backtest's builder (backtester._category_k_table) builds no table on
+        # this one and stops on any other
+        assert issubclass(config.KTableTooLarge, ValueError)
+        with pytest.raises(config.KTableTooLarge,
+                           match=re.escape(f"over the {config.K_TABLE_MAX_BYTES}-byte limit")):
+            _varied_table(built_from="x" * config.K_TABLE_MAX_BYTES)
+        for changes in ({"built_from": "two\nlines"}, {"min_count": -1.0},
+                        {"cells": (("Politics ", _VARIED_POLITICS),)},
+                        {"bands": _VARIED_BANDS[:4]}):
+            with pytest.raises(ValueError) as refused:
+                _varied_table(**changes)
+            assert not isinstance(refused.value, config.KTableTooLarge), changes
+
     def test_a_table_of_no_category_reads_its_bands(self):
         # A backtest whose candidates' series were all missing from the listing
         table = _varied_table(cells=(), min_count=0.0)

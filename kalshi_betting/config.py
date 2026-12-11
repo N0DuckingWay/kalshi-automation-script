@@ -53,7 +53,8 @@ Notes:
     a time-series pair, still held after the earlier one paid out $0) and may
     add to them.
     Per-category k (DR-80) lives here too: a table the backtest measures, one
-    k per Kalshi category in each band of mid spread (KTable), which a run
+    k per Kalshi category in each band of mid spread (KTable, which refuses a
+    table too large to keep with its own KTableTooLarge), which a run
     carries as LiveSettings.category_k and the saved file holds as JSON
     (k_table_to_json, k_table_from_json). load_k_table_json is the one strict
     loader of a table's text, pair_interval_discount the rule that reads
@@ -785,6 +786,16 @@ CATEGORY_K_BAND_COUNT = 5
 # percentile of the candidate counts of the cells that hold any; a cell with
 # fewer uses its band's k (every category together)
 CATEGORY_K_MIN_COUNT_PERCENTILE = 30
+# How many candidate pairs must have settled (both markets settled, at times
+# the backtest can read, with a mid-spread band) before the backtest's
+# per-category k tables walk forward.
+# From the first day with this many settled before it, a day's table
+# (backtester._DayTables) is built from exactly the candidates settled before
+# that day; a day before that reads the all-time table, built from every such
+# candidate, since a table from one or two settlements could read k = 0
+# everywhere. When fewer than this many settle before a backtest's last
+# Monday, no Monday of it reads a walk-forward table
+CATEGORY_K_MIN_TABLE_CANDIDATES = 100
 # What the other toggles are held at while per-category k is on; LiveSettings
 # refuses a table saved or run with any other value. Rebalance, Rebalance
 # until and the size cap stay free; the run's k is kept but unused while the
@@ -3743,6 +3754,19 @@ class KCell:
                              f"got k {self.k!r} with measured {self.measured!r}")
 
 
+class KTableTooLarge(ValueError):
+    """
+    KTable's refusal of a table whose compact JSON (k_table_text) is over K_TABLE_MAX_BYTES.
+
+    KTable checks the size last, once every other rule holds, and raises this
+    for that rule alone, so code that builds a table from measurements can
+    tell a table too large to keep from one built wrong: the backtest's table
+    builder (backtester._category_k_table) builds no table and logs why on
+    this refusal, and stops on any other. It is a ValueError, so every caller
+    that stops on a bad table stops on this one too.
+    """
+
+
 @dataclass(frozen=True, repr=False)
 class KTable:
     """
@@ -3783,7 +3807,9 @@ class KTable:
         built_from (str): What the backtest measured it on, one printable line.
 
     Raises:
-        ValueError: If any part breaks a rule above, naming the first one.
+        KTableTooLarge: If every other rule holds but the table's compact JSON
+            is over K_TABLE_MAX_BYTES (a ValueError).
+        ValueError: If any other part breaks a rule above, naming the first one.
     """
     cells: tuple[tuple[str, tuple[KCell, ...]], ...]
     bands: tuple[KCell, ...]
@@ -3796,7 +3822,9 @@ class KTable:
         Check every part of the table and normalise it in place (the object is frozen).
 
         Raises:
-            ValueError: If any part breaks a rule of the class's description.
+            KTableTooLarge: If every other rule holds but the table's compact
+                JSON is over K_TABLE_MAX_BYTES (a ValueError).
+            ValueError: If any other part breaks a rule of the class's description.
         """
         overall = self.overall
         if not isinstance(overall, KCell) or overall.source != "own" or overall.count < 1:
@@ -3849,10 +3877,12 @@ class KTable:
         object.__setattr__(self, "cells", tuple(sorted(rows, key=lambda row: row[0])))
         object.__setattr__(self, "bands", bands)
         object.__setattr__(self, "min_count", min_count)
+        # The size last, once every other rule holds, and with its own
+        # refusal, so a table too large to keep is told apart from one built wrong
         size = len(k_table_text(self))
         if size > K_TABLE_MAX_BYTES:
-            raise ValueError(f"the table's JSON is {size} bytes, over the "
-                             f"{K_TABLE_MAX_BYTES}-byte limit (K_TABLE_MAX_BYTES)")
+            raise KTableTooLarge(f"the table's JSON is {size} bytes, over the "
+                                 f"{K_TABLE_MAX_BYTES}-byte limit (K_TABLE_MAX_BYTES)")
 
     def __repr__(self) -> str:
         """

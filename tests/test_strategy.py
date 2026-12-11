@@ -2103,6 +2103,260 @@ def _pair_k_problems(source: str) -> list[str]:
     return problems
 
 
+# The names through which historical loads Kalshi's /series listing (its loader,
+# its cache file and the readers of that file): the backtester names none of
+# them, since the listing is handed in
+_SERIES_LISTING_LOADERS = ("load_series_categories", "_SERIES_CATEGORIES_CACHE",
+                           "_parse_series_categories", "_fetch_series_listing",
+                           "_save_series_listing", "_read_series_cache_quietly")
+
+
+def _series_listing_problems(source: str) -> list[str]:
+    """
+    Check that backtester.py hands Kalshi's /series listing on and never loads or reads it itself.
+
+    Per-category k files each k-hat observation by historical.listed_category,
+    the rule live runs file a pair's category by, so the listing reaches the
+    backtester under the name series_categories. The rules:
+    - Every use of that name hands the whole listing on, as one argument of
+      a call, to a parameter of that same name: of a function or class
+      defined in backtester.py (a class through its __init__), of such a
+      function bound by functools.partial (by keyword), or of
+      historical.listed_category, the one historical function it may reach.
+      The only other use allowed is a test of it being missing or empty:
+      not series_categories, series_categories is None or is not None.
+    - Every function that takes the listing hands it on at least once, so
+      none takes it only to file by something else.
+    - What a call hands to a parameter of that name is that name, or None
+      (no listing), never a listing made up on the spot; and no call to a
+      function that takes it unpacks *args or **kwargs where it would go.
+    - Nothing else carries the name: no import, function, class, attribute
+      or string of that name (a string could reach the listing through
+      getattr, or through the partial a hand-off makes), and nothing reads
+      an attribute named keywords, where a functools.partial keeps what it
+      was handed by keyword.
+    - Nothing in the module hides a function or class that takes the
+      listing, or listed_category (a nested def, a parameter, an import or
+      an assignment of the same name), so a call by name reaches the
+      definition this check reads.
+    - No name through which historical loads the listing appears
+      (_SERIES_LISTING_LOADERS).
+    - At least one call hands it to listed_category.
+    So the listing is never bound to another name or to an attribute,
+    subscripted, iterated or read with .get(); the only object that holds it
+    is a functools.partial a hand-off makes, which the module only calls
+    (the check refuses its keywords attribute and any string naming the
+    listing, though it cannot follow every indirect read, such as one
+    through vars()).
+
+    Args:
+        source (str): Source text of backtester.py (its own, or a changed copy).
+
+    Returns:
+        list[str]: One short sentence per use that breaks a rule; empty when
+            every use keeps them.
+    """
+    listing = "series_categories"
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    own = {node.name: node for node in tree.body
+           if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+    filing_import = [alias for node in tree.body
+                     if isinstance(node, ast.ImportFrom) and node.module == "historical"
+                     for alias in node.names if alias.name == "listed_category"]
+    from_historical = {alias.asname or alias.name for node in tree.body
+                       if isinstance(node, ast.ImportFrom) and node.module == "historical"
+                       for alias in node.names}
+    filing_parameters = list(inspect.signature(historical.listed_category).parameters)
+
+    def parameters(node: ast.AST) -> tuple[list[str], set[str]]:
+        """A function's positional parameters (a class's __init__'s, after
+        self), and every parameter a keyword can name."""
+        if isinstance(node, ast.ClassDef):
+            node = next((n for n in node.body
+                         if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
+            if node is None:
+                return [], set()
+            positional = [a.arg for a in node.args.posonlyargs + node.args.args][1:]
+        else:
+            positional = [a.arg for a in node.args.posonlyargs + node.args.args]
+        return positional, set(positional) | {a.arg for a in node.args.kwonlyargs}
+
+    # The module's functions and classes that take the listing, and the filing
+    # rule: a call to one by name must reach the definition read here
+    takers = {name for name, node in own.items() if listing in parameters(node)[1]}
+    hidden = takers | {"listed_category"}
+
+    def handoff_problem(call: ast.Call, position: int | None, keyword: str | None) -> str | None:
+        """Why handing the listing to this call (at this position, or by this
+        keyword) breaks a rule; None when it keeps them."""
+        callee = ast.unparse(call.func)
+        if callee in own:
+            positional, named = parameters(own[callee])
+            if position is not None:
+                bound = positional[position] if position < len(positional) else None
+            else:
+                bound = keyword if keyword in named else None
+            return None if bound == listing else f"hands the listing to {callee} as {bound}"
+        if callee in from_historical:
+            if callee != "listed_category":
+                return f"hands the listing to historical's {callee}"
+            if position is not None:
+                bound = filing_parameters[position] if position < len(filing_parameters) else None
+            else:
+                bound = keyword
+            return None if bound == listing else f"hands the listing to listed_category as {bound}"
+        if callee == "functools.partial":
+            target = ast.unparse(call.args[0]) if call.args else None
+            if keyword == listing and target in own and listing in parameters(own[target])[1]:
+                return None
+            return f"binds the listing into functools.partial({target}) as {keyword}"
+        return f"hands the listing to {callee}"
+
+    def listing_position(call: ast.Call) -> int | None:
+        """Where among a call's positional arguments its callee's listing
+        parameter is bound; None when the callee takes no listing there."""
+        callee = ast.unparse(call.func)
+        if callee in takers:
+            positional = parameters(own[callee])[0]
+        elif callee == "listed_category":
+            positional = filing_parameters
+        elif (callee == "functools.partial" and call.args
+              and ast.unparse(call.args[0]) in takers):
+            # The partial's first argument is the function; the rest bind its
+            # positional parameters in order
+            positional = [None, *parameters(own[ast.unparse(call.args[0])])[0]]
+        else:
+            return None
+        return positional.index(listing) if listing in positional else None
+
+    def is_the_listing(value: ast.AST) -> bool:
+        """Whether a value handed as the listing is the listing itself, or
+        None (no listing)."""
+        return ((isinstance(value, ast.Name) and value.id == listing)
+                or (isinstance(value, ast.Constant) and value.value is None))
+
+    def hands_on(use: ast.Name) -> bool:
+        """Whether a use of the name is an argument of a call."""
+        parent = parents[use]
+        return ((isinstance(parent, ast.Call) and any(arg is use for arg in parent.args))
+                or (isinstance(parent, ast.keyword) and isinstance(parents.get(parent), ast.Call)))
+
+    problems = []
+    filed = 0
+    for node in ast.walk(tree):
+        where = f"line {getattr(node, 'lineno', '?')}"
+        # Nothing else carries the name, and nothing loads the listing
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == listing:
+                problems.append(f"{where}: defines {listing}")
+            elif node.name in hidden and parents[node] is not tree:
+                problems.append(f"{where}: a nested {node.name} hides the module's own")
+            continue
+        if isinstance(node, ast.alias):
+            names = {node.name, node.asname}
+            if listing in names:
+                problems.append(f"{where}: imports a name {listing}")
+            elif names & set(_SERIES_LISTING_LOADERS):
+                problems.append(f"{where}: imports historical's {node.name}, a listing loader")
+            elif (node.asname or node.name) in hidden and not any(
+                    node is alias for alias in filing_import if alias.asname is None):
+                problems.append(f"{where}: an import hides {node.asname or node.name}")
+            continue
+        if isinstance(node, ast.arg):
+            if node.arg in hidden:
+                problems.append(f"{where}: a parameter hides {node.arg}")
+            continue
+        if isinstance(node, ast.Attribute):
+            if listing in node.attr or node.attr in _SERIES_LISTING_LOADERS:
+                problems.append(f"{where}: an attribute named {node.attr}")
+            elif node.attr == "keywords":
+                problems.append(f"{where}: reads .keywords, where a functools.partial "
+                                f"keeps the listing")
+            continue
+        if isinstance(node, ast.Constant):
+            if node.value == listing or node.value in _SERIES_LISTING_LOADERS:
+                problems.append(f"{where}: a string naming {node.value}")
+            continue
+        if isinstance(node, ast.Call):
+            callee = ast.unparse(node.func)
+            # What a call hands where the listing goes is the listing, or None
+            for keyword in node.keywords:
+                if keyword.arg == listing and not is_the_listing(keyword.value):
+                    problems.append(f"{where}: hands {ast.unparse(keyword.value)} to {callee} "
+                                    f"as the listing")
+            position = listing_position(node)
+            reaches = position is not None or callee in takers or (
+                callee == "functools.partial" and node.args
+                and ast.unparse(node.args[0]) in takers)
+            if not reaches:
+                continue
+            unpacked = position is not None and any(
+                isinstance(arg, ast.Starred) for arg in node.args[:position + 1])
+            if unpacked:
+                problems.append(f"{where}: unpacks *args where {callee} takes the listing")
+            elif position is not None and position < len(node.args):
+                if not is_the_listing(node.args[position]):
+                    problems.append(f"{where}: hands {ast.unparse(node.args[position])} to "
+                                    f"{callee} as the listing")
+            elif (not any(k.arg == listing for k in node.keywords)
+                  and any(k.arg is None for k in node.keywords)):
+                problems.append(f"{where}: unpacks **kwargs where {callee} takes the listing")
+            continue
+        if not isinstance(node, ast.Name):
+            continue
+        if node.id in _SERIES_LISTING_LOADERS:
+            problems.append(f"{where}: names historical's {node.id}, a listing loader")
+            continue
+        if node.id in hidden and not isinstance(node.ctx, ast.Load):
+            problems.append(f"{where}: assigns to {node.id}")
+            continue
+        if node.id != listing:
+            continue
+        if not isinstance(node.ctx, ast.Load):
+            problems.append(f"{where}: binds the name {listing}")
+            continue
+        parent = parents[node]
+        # A test of it being missing or empty
+        if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
+            continue
+        if (isinstance(parent, ast.Compare) and parent.left is node
+                and all(isinstance(op, (ast.Is, ast.IsNot)) for op in parent.ops)
+                and all(isinstance(c, ast.Constant) and c.value is None
+                        for c in parent.comparators)):
+            continue
+        # The whole listing handed on as one argument of a call
+        if isinstance(parent, ast.Call) and any(arg is node for arg in parent.args):
+            call = parent
+            position = next(i for i, arg in enumerate(parent.args) if arg is node)
+            keyword = None
+        elif isinstance(parent, ast.keyword) and isinstance(parents.get(parent), ast.Call):
+            call, position, keyword = parents[parent], None, parent.arg
+        else:
+            problems.append(f"{where}: reads the listing ({ast.unparse(parent)})")
+            continue
+        problem = handoff_problem(call, position, keyword)
+        if problem:
+            problems.append(f"{where}: {problem}")
+        elif ast.unparse(call.func) == "listed_category":
+            filed += 1
+    # Every function that takes the listing hands it on at least once
+    for function in ast.walk(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        arguments = function.args
+        if listing not in {a.arg for a in [*arguments.posonlyargs, *arguments.args,
+                                           *arguments.kwonlyargs]}:
+            continue
+        if not any(isinstance(n, ast.Name) and n.id == listing and isinstance(n.ctx, ast.Load)
+                   and hands_on(n) for n in ast.walk(function)):
+            problems.append(f"line {function.lineno}: {getattr(function, 'name', 'a lambda')} "
+                            "takes the listing but never hands it on")
+    if not filed:
+        problems.append("nothing hands the listing to listed_category")
+    return problems
+
+
 def _live_held_pair_problems(source: str) -> list[str]:
     """
     Check how main._run_prod finds, values and checks the held pairs it may add to.
@@ -3307,8 +3561,9 @@ class TestTimeSeriesKellyParity:
         assert grouping.lineno < extract.lineno
         assert [ast.unparse(arg) for arg in extract.args] == ["ts_groups"]
         # ... and nothing in the backtester names the same-title search, its
-        # close gate, its sport and competition check or the /series listing
-        # that check filed series by
+        # close gate, its sport and competition check, the series_labels
+        # filing that check read the /series listing through, or the
+        # listing's loader
         named = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Name):
@@ -3327,12 +3582,105 @@ class TestTimeSeriesKellyParity:
         for gone in ("_group_by_exact_title", "_st_group_key", "closes_apart",
                      "close_gap_bound_text", "labels_differ", "competitions_differ",
                      "load_event_competitions", "series_labels",
-                     "load_series_categories", "series_categories"):
+                     "load_series_categories"):
             assert gone not in named, gone
+        # Kalshi's /series listing (series_categories) is in the backtester
+        # for one reason: per-category k files each k-hat observation by
+        # historical.listed_category, the rule live runs file a pair's
+        # category by, so a backtest candidate counts in the table row a
+        # live pair of its series reads. The backtester never loads it (no
+        # name historical loads it through appears here: it is handed in)
+        # and never reads it itself: every use hands the whole listing on,
+        # under the same name, to a function of this module or to
+        # listed_category, the one historical function it reaches, or tests
+        # it for being missing or empty; every function that takes it hands
+        # it on, and no call hands a listing made up on the spot
+        # (_series_listing_problems)
+        assert "series_categories" in named
+        assert _series_listing_problems(inspect.getsource(backtester)) == []
+        assert backtester.listed_category is historical.listed_category
         # historical defines no competition download either
         for gone in ("load_event_competitions", "_fetch_event_competition",
                      "_EVENT_COMPETITIONS_CACHE"):
             assert not hasattr(historical, gone), gone
+
+    def test_ast_the_listing_check_catches_its_mutants(self):
+        # Every loader name the check refuses is one historical defines, so a
+        # rename there fails here instead of leaving the check refusing a
+        # name nothing uses
+        for name in _SERIES_LISTING_LOADERS:
+            assert hasattr(historical, name), name
+        # The listing check above, run on changed copies of backtester.py:
+        # each change loads or reads the listing in the backtester, files a
+        # candidate by something other than listed_category, hands on a
+        # listing made up on the spot, or hands the listing on under a name,
+        # or past a definition, the check would then not follow
+        source = inspect.getsource(backtester)
+        filing = "    return listed_category(observation.event_ticker, series_categories)\n"
+        signature = ("def _observation_category(observation: CalibrationObservation,\n"
+                     "                          series_categories: Mapping | None) -> str | None:\n")
+        empty = "    if not series_categories:\n        return None\n"
+        bound = ("        self._build = functools.partial(_category_k_table, "
+                 "series_categories=series_categories,\n")
+        filed_here = "        category = _observation_category(o, series_categories)\n"
+        built = "        self._all_time = self._build(self._kept, built_from=built_from)\n"
+        for text in (filing, signature, empty, bound, filed_here, built):
+            assert source.count(text) == 1, text
+        guess = "    return infer_category(observation.event_ticker)\n"
+        made_up = '{"KXA": ("Politics", ())}'
+        mutants = {
+            "read with .get": source.replace(
+                filing, "    return series_categories.get(observation.event_ticker)\n"),
+            "subscripted": source.replace(
+                empty, empty.replace("not series_categories", 'not series_categories["KXA"]')),
+            "iterated": source.replace(
+                empty, empty + "    listed = [name for name in series_categories]\n"),
+            "measured with len": source.replace(
+                empty, empty.replace("not series_categories", "not len(series_categories)")),
+            "handed to another historical function": source.replace(
+                empty, empty.replace("not series_categories",
+                                     "not infer_category(series_categories)")),
+            "kept on the object": source.replace(
+                bound, "        self._listing = series_categories\n" + bound),
+            "bound into partial under another name": source.replace(
+                bound, bound.replace("series_categories=series_categories",
+                                     "listing=series_categories")),
+            "handed on under another name": source.replace(
+                signature, signature.replace("series_categories:", "listing:")).replace(
+                filing, filing.replace("series_categories)", "listing)")),
+            "filed by a guess from the ticker": source.replace(filing, guess),
+            # The shape the simulation's own filing gives the module: a second
+            # function hands the listing to listed_category, so the guess
+            # above is caught by the function that takes the listing and
+            # never hands it on, not by the count of filing calls
+            "filed by a guess beside a second filing": source.replace(filing, guess) + (
+                "\n\ndef _record_category(entry, series_categories):\n"
+                "    return listed_category(_record_event_ticker(entry), series_categories)\n"),
+            "filed by a guess where the table files": source.replace(
+                filed_here, "        category = infer_category(o.event_ticker)\n"),
+            "a nested function hides the filing": source.replace(
+                empty, empty + "    def _observation_category(o, listing):\n"
+                               "        return listing.get(series_ticker(o.event_ticker))\n"),
+            "a made-up listing bound into the partial": source.replace(
+                bound, bound.replace("series_categories=series_categories",
+                                     f"series_categories={made_up}")),
+            "a made-up listing handed to the filing": source.replace(
+                filing, filing.replace("series_categories)", f"{made_up})")),
+            "a made-up listing handed to the builder": source.replace(
+                filed_here, filed_here.replace("series_categories)", f"{made_up})")),
+            "a string reaching it": source.replace(
+                bound, '        peek = getattr(self, "series_categories", None)\n' + bound),
+            "read through the partial's keywords": source.replace(
+                built, built + "        peek = list(self._build.keywords.values())\n"),
+            "imported under its name": source + "\nfrom .historical import series_categories\n",
+            "a function of its name": source + "\n\ndef series_categories():\n    return {}\n",
+            "a class of its name": source + "\n\nclass series_categories:\n    pass\n",
+            "historical's cache read": source + (
+                "\nfrom .historical import _SERIES_CATEGORIES_CACHE\n"),
+        }
+        for name, mutant in mutants.items():
+            assert mutant != source, name
+            assert _series_listing_problems(mutant), name
 
     def test_ast_backtest_band_reaches_find_entry_through_config(self):
         # The backtest band's halves each have ONE home in config: the band is

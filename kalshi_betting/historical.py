@@ -14,9 +14,11 @@ Purpose:
     API. It also loads Kalshi's series categories and holds series_labels, the
     one category/tag filing rule the dashboard and the live filter share,
     and listed_category, the one rule a live run files a pair by for
-    per-category k (the row of the k table its k is read from). It also
-    reads each pair market's event fee multiplier override and settlement
-    facts for the backtest (load_event_fee_overrides, load_event_facts).
+    per-category k (the row of the k table its k is read from), which the
+    backtest's per-category k table builder files each k-hat observation
+    by. It also reads each pair market's event fee multiplier override and
+    settlement facts for the backtest (load_event_fee_overrides,
+    load_event_facts).
 
 Dependencies:
     Imports build_client from auth.py; api_call_with_retry and fetch_json_page
@@ -49,7 +51,7 @@ Dependencies:
     backtester.py and main.py, series_labels()
     by dashboard.py, eda.py, main.py and live_portfolio.py, listed_category()
     (the category per-category k files a pair by, with no ticker-prefix
-    guess) by main.py and seller.py, and
+    guess) by main.py, seller.py and backtester.py, and
     load_event_fee_overrides() (each event's fee multiplier override) and
     load_event_facts() (each event's settlement sources and
     mutually_exclusive flag, for the backtest's report only) by
@@ -341,7 +343,11 @@ def listed_category(event_ticker: str, series_categories: dict | None) -> str | 
     ticker, and seller._trim_one files each held pair it may trim the same
     way (a lone leg by its paid-out partner, the earlier market). The
     category picks the row of the run's k table each pair's k is read from
-    (config.pair_interval_discount). Unlike series_labels it takes no
+    (config.pair_interval_discount). The backtest's per-category k table
+    builder files each k-hat observation by it too
+    (backtester._observation_category, by the earlier market's event
+    ticker), so a backtest candidate counts in the row a live pair of the
+    same series reads. Unlike series_labels it takes no
     fallback: a ticker that is not text or is blank, a listing that is
     missing or empty, and a series the /series listing does not hold all
     give no category, never a guess from the ticker prefix (infer_category),

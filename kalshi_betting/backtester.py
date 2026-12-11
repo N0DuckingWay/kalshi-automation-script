@@ -72,8 +72,20 @@ Dependencies:
     moments are the entry checkpoints; tests patch backtester.SCHEDULED_RUN, never
     config.*), SETTLED_PREFILTER_CACHE_TAG (the prefilter's version name),
     SHORT_DEADLINE_GAP_DAYS, TIME_SERIES_INTERVAL_PROB_DISCOUNT and
-    TIME_SERIES_SAME_EVENT_LADDERS from config.py; fetch_all_settled_markets(),
-    fetch_candlesticks(), and infer_category() from historical.py, with
+    TIME_SERIES_SAME_EVENT_LADDERS, KTable (the per-category k table, which
+    types BacktestSweep.live_category_k and which _category_k_table builds),
+    and for the per-category k tables (_category_k_table, _DayTables)
+    KTableTooLarge (KTable's one refusal the builder catches), KCell,
+    category_k_band, check_filter_name (the rule a table row's name
+    follows), CATEGORY_K_MIN_COUNT_PERCENTILE and
+    CATEGORY_K_MIN_TABLE_CANDIDATES (bound by value: tests patch
+    backtester's binding) and CATEGORY_K_BAND_COUNT (bound by value too,
+    but a test never patches backtester's binding alone: config's
+    category_k_band and KTable read config's own, so the two must stay
+    equal), from config.py; fetch_all_settled_markets(),
+    fetch_candlesticks(), infer_category() and listed_category() (the one
+    rule live runs file a pair's Kalshi category by, which the per-category
+    k table builder files each k-hat observation by) from historical.py, with
     load_event_facts() (each event's settlement sources and
     mutually_exclusive flag, read and cached for the report only), plus its
     SettledCorpus (read by TYPE, to take the corpus's provenance) and
@@ -82,7 +94,8 @@ Dependencies:
     imports only from here). Also
     depends on pandas (external) for the equity-curve DataFrame and numpy
     (external, a declared dependency pandas already pulls in) for counting
-    the grouping-key hashes behind the groupable subset. Sizes every trade
+    the grouping-key hashes behind the groupable subset and for the
+    per-category k tables' 30th percentile. Sizes every trade
     with the live bot's own code: scanner._enrich_pair walks a synthetic
     order book (depth_model.book, from the DepthModel the caller hands in)
     and strategy.compute_trade picks the count, through scanner's
@@ -330,6 +343,17 @@ Notes:
     reads it, ending its curves on the day its eager twin's ended. No page
     reads those cells yet.
 
+    _category_k_table() builds a per-category k table (config.KTable: one k
+    per Kalshi category in each band of mid spread, DR-80) from the k-hat
+    observations _interval_calibration() measures: every k-hat through
+    _calibration_bucket, and each observation filed by
+    historical.listed_category, the rule live runs file a pair by.
+    _DayTables gives any day the table built from exactly the candidates
+    whose outcome was known before that day, once
+    config.CATEGORY_K_MIN_TABLE_CANDIDATES are, and before that the table
+    built from every candidate. Nothing in the package calls either yet: no
+    run builds a table, no simulation reads one, and none is saved or shown.
+
     An ENTRY CHECKPOINT is a moment at which the backtest may open a
     simulated trade: the weekly moment config.SCHEDULED_RUN names (Monday
     09:00 America/Los_Angeles) on each run weekday. The live scheduler runs
@@ -443,6 +467,9 @@ from .config import (
     CANDLE_NO_ASK_CEILING,
     CANDLESTICK_FETCH_MAX_WORKERS,
     CANDLESTICK_PERIOD_INTERVAL_MINUTES,
+    CATEGORY_K_BAND_COUNT,
+    CATEGORY_K_MIN_COUNT_PERCENTILE,
+    CATEGORY_K_MIN_TABLE_CANDIDATES,
     CONTRACT_PAYOUT_DOLLARS,
     FORECAST_SCORE_PROB_FLOOR,
     INTEGRITY_MAX_EXAMPLES,
@@ -465,8 +492,10 @@ from .config import (
     TAKE_PROFIT_MIN_DAYS,
     TIME_SERIES_INTERVAL_PROB_DISCOUNT,
     TIME_SERIES_SAME_EVENT_LADDERS,
+    KCell,
     KellyTrim,
     KTable,
+    KTableTooLarge,
     LiveDefaultsError,
     LiveDefaultsMissing,
     LiveSettings,
@@ -476,6 +505,8 @@ from .config import (
     _names_text,
     _rebalance_until_text,
     _step_cap,
+    category_k_band,
+    check_filter_name,
     closes_far_enough,
     confirmed_fee_multiplier,
     days_left_reached,
@@ -511,6 +542,7 @@ from .historical import (
     fetch_all_settled_markets,
     fetch_candlesticks,
     infer_category,
+    listed_category,
     load_event_facts,
     load_event_fee_overrides,
     load_series_fee_multipliers,
@@ -2252,20 +2284,27 @@ class CalibrationObservation:
             the later of its two markets' settlement dates, each read in UTC
             (_settled_utc_date of the market's "settlement_ts"). None when
             either market's settlement time is missing or cannot be read;
-            such an observation still counts in every k-hat figure. Nothing
-            reads it yet: it is carried for the backtest's per-category k
-            tables, where a day's table will count only the observations
-            known before that day, and one with no known_on will enter no
-            table. The UTC date errs late, never early: a market that settled
-            on a Sunday evening Pacific time settled early on Monday in UTC,
-            so its known_on is that Monday, and that Monday's table will not
-            count it, though it settled before the Monday's 09:00 Pacific
+            such an observation still counts in every k-hat figure of the
+            calibration report (its pooled row and gap bands, and the
+            dashboard's breakdowns), though in no per-category k table. The
+            backtest's per-category k tables read it: _table_observations
+            keeps only the observations with a mid-spread band and a
+            known_on, and _DayTables counts, for each day, those known
+            before it (known_on < day), building a walk-forward table from
+            exactly those once CATEGORY_K_MIN_TABLE_CANDIDATES are. So one
+            with no known_on enters no table, the all-time one included.
+            The UTC date errs late, never early: a market that settled on a
+            Sunday evening Pacific time settled early on Monday in UTC, so
+            its known_on is that Monday, and that Monday's count leaves it
+            out, though it settled before the Monday's 09:00 Pacific
             checkpoint.
         entry_on (date): The candidate's first qualifying Monday (the
             entry's "entry_date", as _find_entry found it), where `implied`
-            was measured. Nothing reads it yet: it is carried so that a
-            per-category k forecast can be scored with the table of the
-            Monday that would have priced the candidate.
+            was measured. Only _table_order reads it yet, as one sort key of
+            the fixed order a per-category k table adds its observations up
+            in; it is carried so that a per-category k forecast can be
+            scored with the table of the Monday that would have priced the
+            candidate.
 
     All seven fields are REQUIRED, with no default. For event_ticker and
     category that is the reason DR-71 made OutcomeLabelCoverage's phrasing
@@ -2282,15 +2321,17 @@ class CalibrationObservation:
     event_ticker: str
     category: str
     # The UTC date by which both markets had settled (the later of the two
-    # settlement_ts dates): a day's per-category k table will count only
-    # observations known before that day. None when either date cannot be
-    # read, and then it will enter no table. The date is read in UTC, which
-    # runs 7 or 8 hours ahead of Pacific time, so it errs late, never early:
-    # a market that settled on a Sunday evening Pacific time, early Monday in
-    # UTC, has known_on that Monday, and a table for that Monday (counting
-    # only known_on before the day) will not count it, though it settled
-    # before the Monday's 09:00 Pacific checkpoint. Required, like
-    # event_ticker (DR-71's reason)
+    # settlement_ts dates): _DayTables counts, for each day, only the
+    # observations known before it (known_on < day), and builds a day's
+    # walk-forward per-category k table from exactly those. None when either
+    # date cannot be read, and then _table_observations leaves it out of
+    # every table, the all-time one included. The date is read in UTC,
+    # which runs 7 or 8 hours ahead of Pacific time, so it errs late, never
+    # early: a market that settled on a Sunday evening Pacific time, early
+    # Monday in UTC, has known_on that Monday, and that Monday's count
+    # (only known_on before the day) leaves it out, though it settled before
+    # the Monday's 09:00 Pacific checkpoint. Required, like event_ticker
+    # (DR-71's reason)
     known_on: date | None
     # The candidate's first qualifying Monday, where implied was measured:
     # the Monday whose table would have priced it, which a forecast
@@ -14067,9 +14108,11 @@ def _calibration_bucket(
     ratio — the empirical interval discount k_hat, i.e. how much of the mass
     the market priced actually materialized. The one
     definition of that arithmetic: _interval_calibration builds every row of
-    its report here, and dashboard._khat_band, which regroups
+    its report here, dashboard._khat_band, which regroups
     IntervalCalibration.observations by category, tag and spread band,
-    reduces each group here too (through dashboard._khat_stat). Reducing the
+    reduces each group here too (through dashboard._khat_stat), and
+    _category_k_table reduces each cell, each band and the whole of a
+    per-category k table here. Reducing the
     carried tuple itself reproduces the pooled row exactly — the same
     observations in the same order through the same arithmetic — while a
     group, or a reordered or reassembled copy of the whole, agrees with it
@@ -14562,6 +14605,445 @@ def _log_interval_calibration(calibration: IntervalCalibration | None) -> None:
             "the denominator.",
             calibration.excluded_premise_violations,
         )
+
+
+# ─── Per-category k tables (DR-80) ────────────────────────────────────────────
+
+
+def _table_observations(
+    observations: Iterable[CalibrationObservation],
+) -> list[CalibrationObservation]:
+    """
+    Keep the k-hat observations a per-category k table counts: those with a band and a known_on.
+
+    An observation's band is config.category_k_band of its mid spread at its
+    first qualifying Monday (CalibrationObservation.implied); a mid spread
+    of PRICE_EPSILON or less has none, so it belongs in no cell. Its
+    known_on is the UTC date by which both of its markets had settled; one
+    with none (a settlement time that cannot be read) cannot be placed
+    before or after any day, so it enters no table, the all-time one
+    included. _category_k_table counts only this list, and _DayTables counts
+    it to decide when the walk-forward tables start
+    (CATEGORY_K_MIN_TABLE_CANDIDATES), so the two always count the same
+    candidates.
+
+    Args:
+        observations (Iterable[CalibrationObservation]): The k-hat
+            observations (_interval_calibration's), in any order.
+
+    Returns:
+        list[CalibrationObservation]: Those with a band and a known_on, in
+            the order given.
+    """
+    # The band rule live runs read a pair's cell by: no band, no cell
+    return [o for o in observations
+            if category_k_band(o.implied) is not None and o.known_on is not None]
+
+
+def _observation_category(observation: CalibrationObservation,
+                          series_categories: Mapping | None) -> str | None:
+    """
+    Name the Kalshi category a k-hat observation is filed under; None when it has none.
+
+    historical.listed_category of the observation's event ticker (market A's,
+    the earlier market's): the category Kalshi's /series listing gives its
+    series. It is the rule live runs file a pair by (main._with_categories,
+    seller._trim_one), so a backtest candidate counts in the row of the
+    table that a live pair of the same series reads its k from. It is the
+    one way an observation is filed: _category_k_table files each one here.
+
+    Args:
+        observation (CalibrationObservation): The observation.
+        series_categories (Mapping | None): Kalshi's /series listing
+            (historical.load_series_categories' map), or None.
+
+    Returns:
+        str | None: The listed category ("Uncategorised" for a series listed
+            with a blank one); None when the listing is missing or empty,
+            lacks the series, or the event ticker is blank.
+    """
+    # The one filing rule, shared with live runs; never a guess from the ticker
+    return listed_category(observation.event_ticker, series_categories)
+
+
+def _table_order(observation: CalibrationObservation) -> tuple:
+    """
+    Give the sort key that puts k-hat observations in the one order a per-category k table reduces them in.
+
+    The key holds every field of the observation, so two observations that
+    tie on it are equal in every field, and the same observations in any
+    order sort into one list. A sum of floats can differ in its last digits
+    with the order it adds in, so reducing each group of a table in this
+    order gives the same observations the same table, bit for bit, whatever
+    order they came in. It reads only observations _table_observations
+    keeps, whose known_on is a date.
+
+    Args:
+        observation (CalibrationObservation): One kept observation.
+
+    Returns:
+        tuple: (known_on, entry_on, event_ticker, implied, in_between,
+            gap_days, category), with -1 for a gap_days of None (no pair's
+            deadline gap is negative).
+    """
+    o = observation
+    return (o.known_on, o.entry_on, o.event_ticker, o.implied, o.in_between,
+            -1 if o.gap_days is None else o.gap_days, o.category)
+
+
+def _can_name_a_row(category: str) -> bool:
+    """
+    Say whether a per-category k table can hold this listed category as the name of a row.
+
+    The rule config.KTable checks each row's name by: text that is not
+    blank and that config.check_filter_name (the rule excluded categories'
+    names follow) takes, which is one printable line with no spaces around
+    it and never two spaces in a row. Kalshi's /series listing is kept as
+    Kalshi sends it, and historical.listed_category reads only a blank
+    category as "Uncategorised", so a listed category can break the rule (a
+    name with a space after it, say). _category_k_table leaves such a
+    category out of the rows rather than let KTable refuse the whole table;
+    KTable.lookup gives a pair filed under that exact name its band's cell,
+    as it does a live pair of any category the table lacks.
+
+    Args:
+        category (str): A category, as _observation_category filed one.
+
+    Returns:
+        bool: True when a row can be named so.
+    """
+    if not category.strip():
+        # KTable refuses a blank name before check_filter_name, which takes ""
+        return False
+    try:
+        # The rule excluded categories' names follow, which KTable checks
+        # each row's name by
+        check_filter_name(category, "a category's name")
+    except ValueError:
+        # check_filter_name's refusal of this one name, the only error it raises
+        return False
+    return True
+
+
+def _k_table_warning(warned: set[str] | None, kind: str, message: str, *args: object) -> None:
+    """
+    Log one of _category_k_table's WARNINGs, at DEBUG instead once its kind has been logged for the same tables.
+
+    _DayTables builds many tables from one set of observations and hands
+    each build one set of the kinds logged, so one _DayTables logs each kind
+    of WARNING once however many tables it builds; the repeats go to the
+    DEBUG log.
+
+    Args:
+        warned (set[str] | None): The kinds already logged at WARNING for
+            these tables; a kind logged at WARNING here is added. None logs
+            at WARNING every time.
+        kind (str): "names" (categories left out of the rows) or "size" (a
+            table too large to keep).
+        message (str): The log line's format string.
+        *args (object): Its arguments.
+    """
+    if warned is not None and kind in warned:
+        logging.debug(message, *args)
+        return
+    logging.warning(message, *args)
+    if warned is not None:
+        warned.add(kind)
+
+
+def _category_k_table(
+    observations: Iterable[CalibrationObservation],
+    series_categories: Mapping | None,
+    *,
+    built_from: str,
+    warned: set[str] | None = None,
+) -> KTable | None:
+    """
+    Build the per-category k table from these observations.
+
+    Only the observations _table_observations keeps are counted: those with
+    a band (config.category_k_band of the mid spread at their first
+    qualifying Monday) and a known_on date. _DayTables counts that same
+    list, so this table's overall count is the count its start at
+    CATEGORY_K_MIN_TABLE_CANDIDATES reads. Each is filed by
+    _observation_category, which is historical.listed_category of its event
+    ticker (the rule live runs file pairs by); one whose series the listing
+    lacks counts toward its band's and the overall k only. Each cell's,
+    band's and the overall k-hat come from _calibration_bucket, the one
+    k-hat definition, bounded to 0-1: a k-hat above 1 gives a k of 1, and a
+    k-hat of 0 gives a k of 0. A cell whose count is strictly below the
+    30th percentile (CATEGORY_K_MIN_COUNT_PERCENTILE, numpy.percentile,
+    linear) of the counts of the category cells that hold any observation
+    takes its band's k; a band with no observation takes the overall k.
+
+    Each group is reduced in one order (_table_order), so the same
+    observations in any order give the same table, bit for bit.
+
+    A listed category that cannot name a row (_can_name_a_row: blank, spaces
+    around it, two spaces in a row, or not printable) forms no row: its
+    observations count toward their band's and the overall k, and a pair
+    filed under it reads its band's k (KTable.lookup finds no row of that
+    name). One WARNING names such categories once the table is built.
+
+    Args:
+        observations (Iterable[CalibrationObservation]): The k-hat
+            observations (_interval_calibration's), in any order.
+        series_categories (Mapping | None): Kalshi's /series listing
+            (historical.load_series_categories' map); None or empty when it
+            could not be read.
+        built_from (str): One printable line naming what the table was
+            measured on (KTable.built_from).
+        warned (set[str] | None): The kinds of WARNING already logged for
+            the tables this build is one of (_k_table_warning): a kind in it
+            is logged at DEBUG instead. A _DayTables hands every build it
+            makes the same set. None (the default) logs every WARNING.
+
+    Returns:
+        KTable | None: The table. None when series_categories is None or
+            empty (Kalshi's listing could not be read: a table filed by
+            guesses would not match what live runs look up; nothing is
+            logged here), when no observation is kept, and when the table's
+            compact JSON would be over config.K_TABLE_MAX_BYTES (KTable's
+            config.KTableTooLarge; one WARNING names its size and the
+            limit).
+
+    Raises:
+        ValueError: If built_from is not one printable line (KTable's
+            refusal), when a table is built.
+    """
+    if not series_categories:
+        return None
+    # One order for every group, whatever order the observations came in
+    kept = sorted(_table_observations(observations), key=_table_order)
+    if not kept:
+        return None
+    by_band: list[list[CalibrationObservation]] = [[] for _ in range(CATEGORY_K_BAND_COUNT)]
+    by_category: dict[str, list[list[CalibrationObservation]]] = {}
+    left_out: Counter[str] = Counter()
+    for o in kept:
+        # Every kept observation has a band (_table_observations)
+        band = category_k_band(o.implied)
+        by_band[band].append(o)
+        # The rule live runs file a pair by: a series the listing lacks has
+        # no category, and counts toward its band's and the overall k only
+        category = _observation_category(o, series_categories)
+        if category is None:
+            continue
+        if not _can_name_a_row(category):
+            left_out[category] += 1
+            continue
+        by_category.setdefault(
+            category, [[] for _ in range(CATEGORY_K_BAND_COUNT)])[band].append(o)
+
+    # Every k-hat through the one definition, read as the cell's measured
+    # k-hat; a cell that uses its own k-hat holds it at 1 at most
+    overall_khat = _calibration_bucket("all", 0.0, kept).empirical_k
+    overall = KCell(count=len(kept), measured=overall_khat, k=min(1.0, overall_khat),
+                    source="own")
+    bands: list[KCell] = []
+    for band, group in enumerate(by_band):
+        if group:
+            khat = _calibration_bucket(f"band {band}", 0.0, group).empirical_k
+            bands.append(KCell(count=len(group), measured=khat, k=min(1.0, khat),
+                               source="own"))
+        else:
+            # A band with no observation reads the overall k
+            bands.append(KCell(count=0, measured=None, k=overall.k, source="overall"))
+    # The fewest observations a category cell needs to use its own k-hat:
+    # the 30th percentile of the counts of the category cells holding any
+    counts = [len(group) for row in by_category.values() for group in row if group]
+    min_count = (float(np.percentile(counts, CATEGORY_K_MIN_COUNT_PERCENTILE, method="linear"))
+                 if counts else 0.0)
+    rows = []
+    for name in sorted(by_category):
+        row = []
+        for band, group in enumerate(by_category[name]):
+            khat = (_calibration_bucket(f"{name} band {band}", 0.0, group).empirical_k
+                    if group else None)
+            if group and len(group) >= min_count:
+                row.append(KCell(count=len(group), measured=khat, k=min(1.0, khat),
+                                 source="own"))
+            else:
+                # Too few observations, or none: the band's k
+                row.append(KCell(count=len(group), measured=khat, k=bands[band].k,
+                                 source="band"))
+        rows.append((name, tuple(row)))
+
+    try:
+        # KTable checks every rule a table must keep and measures its JSON
+        table = KTable(cells=tuple(rows), bands=tuple(bands), overall=overall,
+                       min_count=min_count, built_from=built_from)
+    except KTableTooLarge as exc:
+        # The table is built and its size refusal caught, rather than its
+        # JSON measured first, so the size is measured by KTable's own rule.
+        # Only that refusal is caught: every other rule KTable checks holds
+        # here by construction (each row's name passed _can_name_a_row,
+        # KTable's own rule), so any other refusal (a built_from that is not
+        # one printable line, say) is a plain ValueError and is raised,
+        # never taken for a table too large to keep
+        _k_table_warning(warned, "size", "Per-category k: no table built from %s: %s",
+                         built_from, exc)
+        return None
+    if left_out:
+        _k_table_warning(
+            warned, "names",
+            "Per-category k: %d Kalshi categor%s formed no row of the table built from %s, "
+            "since a row's name must be one printable line, not blank, with no spaces around "
+            "it and never two spaces in a row: %s. Their candidates count toward their band's "
+            "and the overall k, and a pair filed under one reads its band's k",
+            len(left_out), "y" if len(left_out) == 1 else "ies", built_from,
+            ", ".join(f"{name!r} ({count} candidate{'' if count == 1 else 's'})"
+                      for name, count in sorted(left_out.items())))
+    return table
+
+
+class _DayTables:
+    """
+    The per-category k table each day reads: once 100 candidates have settled, the one built from those settled before it.
+
+    Holds _table_observations' list sorted by known_on (a stable sort), and
+    the all-time table built from that whole list. table_on(day) counts
+    those with known_on < day (bisect). Below CATEGORY_K_MIN_TABLE_CANDIDATES
+    (100) it returns the all-time table (None when there is none); from
+    there on, the table built from exactly those observations, once per
+    distinct count: a walk-forward table is built the first time a day asks
+    for its count, and every day with that count gets that one table. So a
+    walk-forward table never counts an outcome known on its day or after
+    it, while the all-time table, read before 100 are known, counts every
+    outcome, later ones included. Defined for every day, so no day a caller
+    asks for is missing. It hands out tables only.
+
+    first_walk_forward_day is the first day that reads a walk-forward table
+    (the day after the 100th known_on in that order), or None when fewer
+    than 100 are known (or when the 100th's known_on is the last date
+    Python can hold, which has no day after it); walk_forward_on(day) says
+    whether a day reads one.
+
+    Every table here files its observations through the one listing handed
+    in, and all of them share one record of the WARNINGs logged
+    (_category_k_table's warned), so together they log at most one WARNING
+    about categories left out of the rows and one about a table too large
+    to keep, however many tables are built. Nothing in the package makes
+    one yet.
+    """
+
+    def __init__(self, observations: Iterable[CalibrationObservation],
+                 series_categories: Mapping | None, *, built_from: str) -> None:
+        """
+        Keep the observations the tables count, in the order their outcomes became known, and build the all-time table.
+
+        Args:
+            observations (Iterable[CalibrationObservation]): The k-hat
+                observations (_interval_calibration's), in any order.
+            series_categories (Mapping | None): Kalshi's /series listing;
+                None or empty when it could not be read, and then no day
+                gets a table.
+            built_from (str): One printable line naming what the backtest
+                measured: the all-time table's KTable.built_from, which each
+                walk-forward table's extends with the count it was built
+                from and the last known_on it counted.
+
+        Raises:
+            ValueError: If built_from is not one printable line (KTable's
+                refusal), when the all-time table is built.
+        """
+        # A stable sort by the day each outcome became known, so the
+        # observations known before any day are the list's first ones
+        self._kept = sorted(_table_observations(observations), key=lambda o: o.known_on)
+        self._known_on = [o.known_on for o in self._kept]
+        self._built_from = built_from
+        # Every table files through the one listing, handed on whole, and
+        # each kind of WARNING is logged once for all of them
+        self._build = functools.partial(_category_k_table, series_categories=series_categories,
+                                        warned=set())
+        self._all_time = self._build(self._kept, built_from=built_from)
+        # Each walk-forward table built so far, by the count it was built from
+        self._walk_forward: dict[int, KTable | None] = {}
+
+    @property
+    def all_time(self) -> KTable | None:
+        """
+        The table built from every kept observation, which each day reads before the walk-forward tables start.
+
+        Returns:
+            KTable | None: The table; None when there is none (no listing,
+                no kept observation, or one too large to keep).
+        """
+        return self._all_time
+
+    @property
+    def candidate_count(self) -> int:
+        """
+        How many observations the tables count: those with a band and a known_on (_table_observations).
+
+        Returns:
+            int: The count; the all-time table's overall count when there is
+                one.
+        """
+        return len(self._kept)
+
+    @property
+    def first_walk_forward_day(self) -> date | None:
+        """
+        The first day that reads a walk-forward table: the day after the 100th known_on.
+
+        Returns:
+            date | None: The day; None when fewer than
+                CATEGORY_K_MIN_TABLE_CANDIDATES observations are kept, or
+                when the 100th's known_on is the last date Python can hold
+                (9999-12-31, which no real settlement falls on), which has
+                no day after it.
+        """
+        if len(self._kept) < CATEGORY_K_MIN_TABLE_CANDIDATES:
+            return None
+        last_needed = self._known_on[CATEGORY_K_MIN_TABLE_CANDIDATES - 1]
+        return None if last_needed == date.max else last_needed + timedelta(days=1)
+
+    def walk_forward_on(self, day: date) -> bool:
+        """
+        Say whether a day reads a walk-forward table rather than the all-time one.
+
+        Args:
+            day (date): The day.
+
+        Returns:
+            bool: True from first_walk_forward_day on; False before it, and
+                on every day when it is None.
+        """
+        first = self.first_walk_forward_day
+        return first is not None and day >= first
+
+    def table_on(self, day: date) -> KTable | None:
+        """
+        Return the per-category k table a day reads.
+
+        Counts the kept observations known before the day (known_on < day).
+        Below CATEGORY_K_MIN_TABLE_CANDIDATES that is the all-time table;
+        from there on, the table built from exactly those observations,
+        built the first time a day asks for that count and kept for every
+        later day with the same count.
+
+        Args:
+            day (date): Any day.
+
+        Returns:
+            KTable | None: The table; None when there is none (no listing,
+                no kept observation, or one too large to keep).
+        """
+        # How many outcomes were known before the day (the list is in
+        # known_on order, and an outcome known on the day itself is not)
+        count = bisect.bisect_left(self._known_on, day)
+        if count < CATEGORY_K_MIN_TABLE_CANDIDATES:
+            return self._all_time
+        if count not in self._walk_forward:
+            # Named by its count and the last day it counted, never by the
+            # day asked, so every day with this count reads one table
+            last = self._known_on[count - 1]
+            self._walk_forward[count] = self._build(
+                self._kept[:count],
+                built_from=(f"{self._built_from}; walk-forward: the {count:,} candidates "
+                            f"settled by {last.isoformat()}"))
+        return self._walk_forward[count]
 
 
 def run_backtest(

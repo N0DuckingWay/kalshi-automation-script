@@ -190,7 +190,7 @@ python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics
 # each time-series pair is sized, added to and trimmed at the k a table gives its Kalshi
 # category in the band of its mid spread, and the run's k (--interval-discount) is kept but
 # unused. Give the table's JSON text in one argument, as config.k_table_text writes it, at
-# most 32,768 bytes (config.K_TABLE_MAX_BYTES), quoted for the shell; nothing in the project
+# most 32,768 bytes (config.K_TABLE_MAX_BYTES), quoted for the shell; no command in the project
 # builds a table yet. A table needs the eight toggles config.CATEGORY_K_FIXED_TOGGLES holds
 # fixed (tier floors off, spread band 0-1, no category or tag excluded, no minimum price
 # movement, no sell level or minimum of days, "Skip if closing within" off), saved or
