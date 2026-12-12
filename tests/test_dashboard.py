@@ -19770,7 +19770,8 @@ class TestParkedChunks:
     hidden single-k figures and section notes it shows at "Yes" and the
     page script that draws "Yes"), and every
     case's for the glossary term "Skip if closing within" in the page's
-    Terms section and for the forecast's scores, each previous one in the
+    Terms section, for the forecast's scores and for the glossary term
+    "Per-category k" (with "k" and "k̂ − k" reworded), each previous one in the
     fixture's "amended" notes), and
     the parking folder is gone however the build ends but a kill (or a
     Ctrl-C during that folder's own deletion). A files folder that cannot

@@ -10,7 +10,9 @@ Purpose:
     section's id, the heading clears the sticky filter bar, the tier-floor
     figures and the Rebalance wait match config's, the Rebalance, Min. price
     movement and "Rebalance until" entries sit after Size cap on the backtest
-    page alone, and the module imports only the standard library.
+    page alone, the Per-category k entry sits just before Spread band on the
+    backtest page alone and names what it holds, and the module imports only
+    the standard library.
 """
 
 import ast
@@ -72,6 +74,29 @@ class TestTerms:
             assert pages[name] == (glossary.PAGE_BACKTEST,), name
         data = {t for t, _, _ in glossary.terms_for(glossary.PAGE_DATA)}
         assert not data & set(rebalancing)
+
+    def test_per_category_k_comes_first_of_the_bar_s_terms_on_the_backtest_page(self):
+        # The bar puts its Per-category k menu first, before Spread band; the
+        # Data page has no bar, so it does not list the term
+        names = [entry[0] for entry in glossary.TERMS]
+        assert names[names.index("Spread band") - 1] == "Per-category k"
+        pages = {entry[0]: entry[3] for entry in glossary.TERMS}
+        assert pages["Per-category k"] == (glossary.PAGE_BACKTEST,)
+        data = {t for t, _, _ in glossary.terms_for(glossary.PAGE_DATA)}
+        assert "Per-category k" not in data
+        # Its words name every value "Yes" holds, as config holds them, and
+        # the two settings left free
+        text = {t: m for t, m, _, _ in glossary.TERMS}["Per-category k"]
+        assert config.CATEGORY_K_FIXED_TOGGLES == {
+            "tier_floors": False, "spread_band": (0.0, 1.0), "exclude_categories": None,
+            "exclude_tags": None, "min_price_move": None, "sell_at": None,
+            "sell_min_days": None, "buy_min_days_to_close": None}
+        for words in ("spread band 0-1", "tier floors off", "nothing excluded", "no selling",
+                      "any price movement", "Skip if closing within off",
+                      "but Rebalance and Rebalance until", "the size cap still caps"):
+            assert words in text, words
+        bands = [config.k_band_label(b) for b in range(config.CATEGORY_K_BAND_COUNT)]
+        assert f"({bands[0]}, {bands[1]}, up to {bands[-1]})" in text
 
     def test_rebalance_until_says_what_it_holds_back_and_names_no_day_count(self):
         # Its words are the select's own rule: it holds back trims and add-ons

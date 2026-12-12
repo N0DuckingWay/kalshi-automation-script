@@ -364,10 +364,12 @@ python3 -m kalshi_betting.backtest --no-close-sweep
 # size cap (or, when the run read none, at its own: 100%, which is no cap), and scores the
 # table's forecast against the run's single k. One INFO line gives the results, kept in the
 # saved run as BacktestSweep.category_k. The backtest page's Per-category k Table section shows
-# the table, its counts and its forecast scores (none of the four runs' results yet), and when
-# the four runs exist the build that writes the page also writes the table beside it as
-# k_table.json (config.K_TABLE_FILENAME), which no live run reads. Skipping it saves the four simulations
-# and, when no other family already found the entries under those rules, one more entry pass;
+# the table, its counts and its forecast scores, its filter bar's Per-category k menu shows the
+# four runs' results at Yes (on a page that can show every value they held), and when the four
+# runs exist the build that writes the page also writes the table beside it as k_table.json
+# (config.K_TABLE_FILENAME), which the Trading tab offers and no live run reads. Skipping it
+# saves the four simulations and, when no other family already found the entries under those
+# rules, one more entry pass;
 # the page then has no such section, and the run removes an earlier run's k_table.json (a
 # --dashboard-only rebuild never removes it). Backtest only — a live run
 # sizes from the per-category table saved with its live defaults, if they hold one (main.py
@@ -466,9 +468,10 @@ python3 -m kalshi_betting.scheduler
 # Data, eda_dashboard.html (what backtest_cache/ holds, rebuilt at the end of each
 # backtest), and Run, the latest run's page, shown once a run starts. The Trading tab opens
 # on the live defaults in force (an outdated file's values in their new form; with none
-# saved, the seed values); its dropdowns, the backtest bar's twelve settings, propose other
-# values (none for per-category k: the page keeps the saved table, off with none saved),
-# and the Backtest tab's filter bar and the Trading tab follow each other. The
+# saved, the seed values); its dropdowns, the backtest bar's thirteen settings, propose other
+# values (Per-category k: No, Yes for the saved table, or with none saved the backtest's
+# latest k_table.json, and Yes (new table) for a newer backtest's), and the Backtest tab's
+# filter bar and the Trading tab follow each other. The
 # launcher takes only --seed, --no-browser and -h/--help, spelled in full (anything else
 # exits 2 before anything starts), runs from its own folder (so from any directory), checks
 # that its Python (KALSHI_PYTHON, else python3) can import the live bot and the live
