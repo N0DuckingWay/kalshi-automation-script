@@ -186,6 +186,8 @@ from .config import (
     PRICE_MOVE_STEP_CENTS,
     PROJECT_ROOT,
     REBALANCE_MATURITY_DAYS,
+    REBALANCE_WAIT_DAYS_CHOICES,
+    REBALANCE_WAIT_DAYS_DEFAULT,
     SALE_KIND_KELLY_TRIM,
     SALE_READ_BACK_RECHECK_SECONDS,
     SELL_AT_STEP,
@@ -1397,6 +1399,7 @@ _LIVE_FLAGS = (
     ("no_min_price_move", "--no-min-price-move"),
     ("rebalance_min_days_to_maturity", "--rebalance-min-days-to-maturity"),
     ("no_rebalance_min_days_to_maturity", "--no-rebalance-min-days-to-maturity"),
+    ("rebalance_wait_days", "--rebalance-wait-days"),
     ("sell_at", "--sell-at"),
     ("no_sell", "--no-sell"),
     ("sell_min_days", "--sell-min-days"),
@@ -1431,7 +1434,9 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     price move and the days to maturity, since none of them is allowed without
     its switch. --buy-min-days-to-close N sets the run's "Skip if closing
     within" days and --no-buy-min-days-to-close turns it off; it needs no
-    switch. A saved file an older version wrote (holding add_to_held_pairs,
+    switch. --rebalance-wait-days N sets the run's "Wait after a trade" days
+    (one of config.REBALANCE_WAIT_DAYS_CHOICES); it has no off and needs no
+    switch either. A saved file an older version wrote (holding add_to_held_pairs,
     trim_to_kelly, trim_min_rise, categories, tags or same_title_size_cap) is
     refused too, with the remedy: save it again through the defaults server,
     whose pages offer its settings in their new form when they have one. Runs
@@ -1525,6 +1530,10 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
         overrides["rebalance_min_days_to_maturity"] = None
     if getattr(args, "rebalance_min_days_to_maturity", None) is not None:
         overrides["rebalance_min_days_to_maturity"] = args.rebalance_min_days_to_maturity
+    # "Wait after a trade": it has no off, so it needs no switch and --no-rebalance
+    # leaves it as saved
+    if getattr(args, "rebalance_wait_days", None) is not None:
+        overrides["rebalance_wait_days"] = args.rebalance_wait_days
     # --no-sell clears the level and the minimum of days; --sell-at and
     # --sell-min-days then set one each (LiveSettings refuses a minimum with no level)
     if getattr(args, "no_sell", None):
@@ -2557,8 +2566,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--rebalance", action=argparse.BooleanOptionalAction, default=None,
         help="Rebalance the held pairs this run: before buying, sell part of each "
              "exact held time-series pair, or lone leg whose partner has paid out, that "
-             "has outgrown its Kelly size, once "
-             "config.REBALANCE_MIN_DAYS_SINCE_TRADE calendar days have passed since "
+             "has outgrown its Kelly size, once the wait after a trade "
+             "(--rebalance-wait-days) has passed since "
              "its last trade, and let this run add to a pair the account "
              "already holds (exactly the same two markets, the same side on each, or a "
              "lone leg beside a market not held) "
@@ -2601,6 +2610,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-rebalance-min-days-to-maturity", action="store_true", default=None,
         help="Rebalance held positions this run however soon their later market "
              "closes, whatever the saved live defaults say",
+    )
+    # The wait after a trade; LiveSettings holds it to config.REBALANCE_WAIT_DAYS_CHOICES
+    wait_choices = [str(d) for d in REBALANCE_WAIT_DAYS_CHOICES]
+    live.add_argument(
+        "--rebalance-wait-days", type=int, default=None, metavar="N",
+        help="Calendar days, on the bot's own clock, that must pass after the last "
+             "trade on a held position (by the bot or by hand) before a Kelly trim may "
+             "sell part of it or an add-on may buy more of it: "
+             f"{', '.join(wait_choices[:-1])} or {wait_choices[-1]}. It has no off, "
+             "and with rebalancing off it changes nothing (default: the saved live "
+             "defaults; a saved file that leaves it out reads "
+             f"{REBALANCE_WAIT_DAYS_DEFAULT})",
     )
     sell_level = live.add_mutually_exclusive_group()
     sell_level.add_argument(

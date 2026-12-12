@@ -3344,6 +3344,7 @@ class TestTimeSeriesKellyParity:
             "REBALANCE",
             "MIN_PRICE_MOVE",
             "REBALANCE_MIN_DAYS_TO_MATURITY",
+            "REBALANCE_MIN_DAYS_SINCE_TRADE",
             "SELL_AT",
             "SELL_MIN_DAYS",
             "BUY_MIN_DAYS_TO_CLOSE",
