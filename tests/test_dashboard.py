@@ -7052,7 +7052,10 @@ class TestFilterSummary:
                          "T.only_more", "T.menu_cat_none",
                          "T.menu_cat_every", "T.menu_cat_n", "T.menu_tag_none",
                          "T.menu_tag_all", "T.menu_tag_n", "T.cal_title", "T.cal_title_none",
-                         "T.cal_bin", "D.text.khat_bar"):
+                         "T.cal_bin", "D.text.khat_bar", "D.text.catk_scenario",
+                         "T.catk_single_label", "T.catk_single_none",
+                         "T.catk_single_fallback", "T.catk_rebalance", "D.text.catk_notes",
+                         "T.sync_catk_earlier", "T.sync_catk_yes"):
             assert template in js
         # Nor the tier-floors-off views' words, nor the Sell and Min. days
         # selects': Python's scenario, note, sell-level, minimum-days and k-hat
@@ -7078,7 +7081,13 @@ class TestFilterSummary:
                        "not among this page", "not shown on this page",
                        "not listed on this page", "not shown together with",
                        "changes only the settings chosen", "could not show the Trading",
-                       "stays excluded"):
+                       "stays excluded",
+                       # Nor Per-category k's: its scenario phrase, the
+                       # single-k figures' label and notes, the sections'
+                       # notes and the menu's grey note
+                       "(each pair at the k", "Single k for every pair",
+                       "no single-k figures", "earlier backtest", "At Per-category k Yes",
+                       "is not offered"):
             assert phrase not in js, phrase
 
 
@@ -8812,6 +8821,9 @@ class TestTradingSync:
         fields may also be present (pages with those views send them); the
         caller checks their values. The "Rebalance until" days go only beside
         the Rebalance fields, and as 0 (no limit) whenever Rebalance is off.
+        Per-category k (category_k) goes as off: none of these scenarios is
+        one of its runs, and the Trading tab's proposal, when one is known,
+        has it off too.
 
         Args:
             data (dict): The page's base block.
@@ -8839,7 +8851,8 @@ class TestTradingSync:
         assert query.get("exclude_category", []) == list(excluded)
         assert query.get("exclude_tag", []) == list(excluded_tags)
         assert "category" not in query and "tag" not in query
-        known = {"tier_floors", "spread_min", "spread_max", "k", "size_cap",
+        assert query["category_k"] == "off"
+        known = {"category_k", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
                  "source", "exclude_category", "exclude_tag", "rebalance",
                  "min_price_move", "rebalance_min_days_to_maturity", "sell_at",
                  "sell_min_days", "buy_min_days_to_close"}
@@ -15489,23 +15502,612 @@ class TestRebalanceSelect:
             assert not [t for t in titles if old in t], old
 
 
-class TestCategoryKBarMenu:
-    """The bar's first menu, Per-category k, as this page renders it: shut, offering "No"
-    alone, and named nowhere in the page script, so it takes no part in what the page shows
-    or tells the Trading tab."""
+def _ck_offering(own: str = "off") -> BacktestSweep:
+    """
+    A sweep whose page offers Per-category k "Yes": the four runs (at 20%, a
+    cap of the bar's), the tier-floors-off family (band 0-1 binds), the
+    Rebalance family with its "Rebalance until" choices (1 and 7 days, the
+    runs' own) and "Skip if closing within" off, either as the run's own
+    choice ("off") or as another choice the close family worked out with the
+    tier floors off beside the run's own 7 days ("close": _cl_views_sweep,
+    every family).
+    """
+    if own == "off":
+        return dataclasses.replace(_ck_sweep(_kc_sweep_until(_kc_sweep_tiers())),
+                                   buy_min_days_to_close=False)
+    return _ck_sweep(_cl_views_sweep())
 
-    def test_it_comes_first_shut_with_no_alone(self, monkeypatch, tmp_path):
+
+def _ck_bar(page: str) -> str:
+    """The page's filter bar, up to its summary line."""
+    return page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
+
+
+def _ck_menu(page: str) -> tuple[str, str]:
+    """The Per-category k select's options and the grey note after it ("" for none)."""
+    bar = _ck_bar(page)
+    found = re.search(r'<select id="flt-catk" disabled autocomplete="off" title="([^"]*)">'
+                      r'(.*?)</select></label>(&nbsp;<span id="flt-catk-note"[^>]*>([^<]*)'
+                      r'</span>)?', bar)
+    assert html.unescape(found.group(1)) == dashboard._CATK_TITLE
+    return found.group(2), html.unescape(found.group(4) or "")
+
+
+# The ids the page script reaches at Per-category k "Yes": the single-k
+# figures beside the performance cards and one note per section the menu
+# cannot move
+_CK_IDS = ("catk-single", "catk-single-label",
+           *(f"catk-single-{key}" for key in dashboard._CATK_SINGLE_FIGURES),
+           "catk-single-note", "catk-cards-note", "catk-kd-note", "catk-khat-note",
+           "catk-scn-note")
+
+
+@pytest.mark.usefixtures("_cl_stopped_clock")
+class TestCategoryKBarMenu:
+    """The bar's first menu, Per-category k, as Python renders it: "No" (selected) and,
+    only on a page that can show every value per-category k's runs held fixed, "Yes";
+    elsewhere a grey note naming the first thing the page lacks. The base block says
+    which ("catk_offer", "catk_why") and where the runs' band sits ("catk_band"), and its
+    text carries every word the page script writes for the menu. Every page with the bar
+    carries the hidden single-k figures and section notes the script shows at "Yes";
+    a section built without the bar carries none of them."""
+
+    _NO = '<option value="off" selected>No</option>'
+    _YES = '<option value="yes">Yes</option>'
+
+    def test_it_comes_first_offering_no_with_a_note_on_a_page_without_the_runs(
+            self, monkeypatch, tmp_path):
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
-        bar = page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
+        bar = _ck_bar(page)
         assert re.findall(r"<label>([^<:]+): <select", bar)[:2] == ["Per-category k",
                                                                     "Spread band"]
         assert bar.index('id="flt-catk"') < bar.index('id="flt-band"')
-        options = re.search(r'<select id="flt-catk" disabled autocomplete="off">(.*?)</select>',
-                            bar).group(1)
-        assert options == '<option value="off" selected>No</option>'
-        assert dashboard._CATK_OPTION_NO == "No"
-        # The script never names it, so it never turns it on or reads it
-        assert page.count("flt-catk") == 1
+        assert bar.count('id="flt-catk"') == 1
+        options, note = _ck_menu(page)
+        assert options == self._NO
+        assert note == "(Yes is not offered: this backtest did not run per-category k)"
+        assert note == dashboard._CATK_NOT_OFFERED.format(why=dashboard._CATK_WHY["not_run"])
+        assert (dashboard._CATK_OPTION_NO, dashboard._CATK_OPTION_YES) == ("No", "Yes")
+        data = TestFilterPage._data(page)
+        assert (data["catk_offer"], data["catk_why"], data["catk_band"]) == (False, "not_run", 0)
+
+    @pytest.mark.parametrize("own", ["off", "close"])
+    def test_yes_is_offered_where_the_page_can_show_the_runs(self, monkeypatch, tmp_path, own):
+        page = _cl_page(monkeypatch, tmp_path, _ck_offering(own))
+        options, note = _ck_menu(page)
+        assert options == self._NO + self._YES
+        assert note == "" and "flt-catk-note" not in page
+        data = TestFilterPage._data(page)
+        assert (data["catk_offer"], data["catk_why"]) == (True, None)
+        # The runs' band (0-1) and cap (20%) among the bar's, by exact value
+        assert data["bands"][data["catk_band"]]["value"] == [0.0, 1.0]
+        assert data["caps"][data["catk_cap"]]["value"] == 0.2
+        assert list(data["grid_catk"]) == list(_CK_KEYS)
+        # Off among the closing choices, with the tier floors off, where it is
+        # not the run's own
+        if own == "close":
+            assert data["close_own"] == 7 and data["grid_close_off"][data["close"].index(0)]
+        else:
+            assert "close" not in data
+        # The three keys follow the runs' own, before the Sell view's
+        keys = list(data)
+        at = keys.index("catk_offer")
+        assert keys[at - 3:at + 3] == [*_CK_BASE_KEYS, "catk_offer", "catk_why", "catk_band"]
+        assert keys[at + 3] == "sell_blocks"
+
+    # Each page lacks one thing the runs held fixed; the note names the first
+    @pytest.mark.parametrize(("case", "why"), [
+        ("no_cap_sweep", "cap"), ("no_band_sweep", "band"), ("one_band_no_tiers", "tiers"),
+        ("no_close_sweep_own_7", "close"), ("close_without_off", "close"),
+        ("no_rebalance", "rebalance"), ("no_maturity", "maturity"),
+        ("other_until_days", "until"), ("not_run", "not_run")])
+    def test_yes_is_not_offered_and_the_note_says_why(self, monkeypatch, tmp_path, case, why):
+        base = _kc_sweep()
+        b1 = base.scenarios[2]
+        sweeps = {
+            # --no-cap-sweep: the bar offers the run's own 20% cap alone, the
+            # runs used 5%
+            "no_cap_sweep": lambda: _ck_sweep(dataclasses.replace(
+                _kc_sweep_until(_kc_sweep_tiers()), cap_sweep=None,
+                buy_min_days_to_close=False), size_cap=0.05),
+            # --no-band-sweep: the run's own band alone (0.3-0.6), or 0-1
+            # alone with no tier-floors-off family
+            "no_band_sweep": lambda: _ck_sweep(dataclasses.replace(
+                base, primary=b1, points=[b1], scenarios=[], cap_sweep=None,
+                calibrations_by_band={})),
+            "one_band_no_tiers": lambda: _ck_sweep(dataclasses.replace(
+                base, scenarios=[], cap_sweep=None)),
+            # --no-close-sweep with the run's own choice 7 days
+            "no_close_sweep_own_7": lambda: dataclasses.replace(
+                _ck_offering(), buy_min_days_to_close=7),
+            # A close family that worked out 3 and 14 days, not off
+            "close_without_off": lambda: _ck_sweep(_kc_sweep_close(
+                _kc_sweep_until(_kc_sweep_tiers()), days=(3, 14))),
+            "no_rebalance": lambda: dataclasses.replace(
+                _ck_sweep(_kc_sweep_tiers()), buy_min_days_to_close=False),
+            # The Rebalance family without its "Rebalance until" choices
+            "no_maturity": lambda: dataclasses.replace(
+                _ck_sweep(_kc_sweep_move(_kc_sweep_tiers())), buy_min_days_to_close=False),
+            # "Rebalance until" 3 days, which no run used
+            "other_until_days": lambda: dataclasses.replace(_ck_sweep(_kc_sweep_until(
+                _kc_sweep_tiers(), maturity_days=(1, 3), scripted=False)),
+                buy_min_days_to_close=False),
+            "not_run": lambda: dataclasses.replace(
+                _ck_sweep(_kc_sweep_until(_kc_sweep_tiers()), runs=False),
+                buy_min_days_to_close=False),
+        }
+        page = _cl_page(monkeypatch, tmp_path, sweeps[case]())
+        options, note = _ck_menu(page)
+        assert options == self._NO
+        assert note == f"(Yes is not offered: {dashboard._CATK_WHY[why]})"
+        data = TestFilterPage._data(page)
+        assert (data["catk_offer"], data["catk_why"]) == (False, why)
+        if why != "not_run":
+            assert list(data["grid_catk"]) == list(_CK_KEYS)
+        if case == "no_cap_sweep":
+            assert [cap["value"] for cap in data["caps"]] == [0.2] and data["catk_cap"] is None
+        if case == "no_band_sweep":
+            assert [band["value"] for band in data["bands"]] == [[0.3, 0.6]]
+            assert data["catk_band"] is None
+        if case == "other_until_days":
+            assert [entry["value"] for entry in data["maturity"]] == [1, 3]
+
+    def test_equal_caps_without_a_cap_sweep_put_the_runs_cap_on_the_menu(
+            self, monkeypatch, tmp_path):
+        # --no-cap-sweep, the runs at the run's own 20%: the cap is the bar's
+        # only one, so the cap is no reason (this fixture's Rebalance family,
+        # simulated at three caps, does not fit a one-cap grid)
+        sweep = _ck_sweep(dataclasses.replace(_kc_sweep_until(_kc_sweep_tiers()),
+                                              cap_sweep=None, buy_min_days_to_close=False))
+        data = TestFilterPage._data(_cl_page(monkeypatch, tmp_path, sweep))
+        assert [cap["value"] for cap in data["caps"]] == [0.2] and data["catk_cap"] == 0
+        assert data["catk_why"] == "rebalance"
+        # With every family shown, such a page offers "Yes"
+        source = _CkSource(category_k=sweep.category_k, maturity_days=(1, 7))
+        assert dashboard._catk_why(source, {"no": 1, "maturity": 2, "1": 2, "7": 3}, 0, 0,
+                                   **_CK_VIEWS) is None
+
+    def test_the_reasons_come_in_order(self):
+        ids = {"no": 1, "maturity": 2, "1": 2, "7": 3}
+        results = _ck_results()
+        source = _CkSource(category_k=results, maturity_days=(1, 7))
+        why = dashboard._catk_why
+        assert why(source, ids, 1, 0, **_CK_VIEWS) is None
+        assert why(_CkSource(category_k=None), None, None, None, **{
+            **_CK_VIEWS, "off_view": False}) == "not_run"
+        assert why(source, None, None, None, **_CK_VIEWS) == "unavailable"
+        assert why(source, ids, None, None, **_CK_VIEWS) == "cap"
+        assert why(source, ids, 1, None, **_CK_VIEWS) == "band"
+        assert why(source, ids, 1, 0, **{**_CK_VIEWS, "off_view": False,
+                                         "rebalance_view": False}) == "tiers"
+        assert why(source, ids, 1, 0, **{**_CK_VIEWS, "own_close": 7,
+                                         "rebalance_view": False}) == "close"
+        # Not recorded reads as not off
+        assert why(source, ids, 1, 0, **{**_CK_VIEWS, "own_close": None}) == "close"
+        assert why(source, ids, 1, 0, **{**_CK_VIEWS, "own_close": 0}) is None
+        assert why(source, ids, 1, 0, **{**_CK_VIEWS, "rebalance_view": False,
+                                         "maturity_view": False}) == "rebalance"
+        assert why(source, ids, 1, 0, **{**_CK_VIEWS, "maturity_view": False}) == "maturity"
+        assert why(_CkSource(category_k=results, maturity_days=(1, 3)), ids, 1, 0,
+                   **_CK_VIEWS) == "until"
+        assert why(source, {"maturity": 2, "1": 2, "7": 3}, 1, 0, **_CK_VIEWS) == "until"
+        # The run's own 7 days with the close family attached: off must be one
+        # of its choices with a tier-floors-off grid
+        closing = _CkSource(category_k=results, maturity_days=(1, 7), close_own=7,
+                            close_days=(0, 3, 14))
+        views = {**_CK_VIEWS, "own_close": False}
+        assert why(closing, ids, 1, 0, **{**views, "close_off": [[[1]], None, None]}) is None
+        assert why(closing, ids, 1, 0, **{**views, "close_off": [None, [[1]], [[1]]]}) == "close"
+        assert why(closing, ids, 1, 0, **{**views, "close_off": None}) == "close"
+        assert why(dataclasses.replace(closing, close_own=0), ids, 1, 0,
+                   **{**views, "close_off": None}) is None
+
+    def test_the_words_the_script_reads(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _ck_offering("close"))
+        text = TestFilterPage._data(page)["text"]
+        assert text["catk_why"] == dashboard._CATK_WHY
+        assert text["catk_not_offered"] == "(Yes is not offered: {why})"
+        assert text["catk_scenario"] == ("{where}, per-category k (each pair at the k of its "
+                                         "own category and mid-spread band), {cap}")
+        assert text["catk_rebalance"] == {
+            "no": "Rebalance no", "maturity": "Rebalance yes until maturity",
+            "1": "Rebalance yes until 1 day before maturity",
+            "7": "Rebalance yes until 7 days before maturity"}
+        assert text["catk_single_label"] == "Single k for every pair ({k}, {cap}, {rebalance}):"
+        assert text["catk_single_fallback"] == (
+            "This page has no single-k figures for {rebalance}, so these are at Rebalance no.")
+        assert text["catk_single_none"] == "This page has no single-k figures under these rules."
+        assert text["catk_notes"] == {
+            "cards": ("At Per-category k Yes, these two cards compare k̂ with the one k the "
+                      "bar holds, not with the per-category k tables."),
+            "kd": ("At Per-category k Yes, this section still shows the primary spread band "
+                   "with the tier floors on, every pair sized at the bar's k and size cap."),
+            "khat": ("At Per-category k Yes, this breakdown shows spread band 0-1 with the "
+                     "tier floors off, at this run's own Skip if closing within (7 days)."),
+            "explorer": ("At Per-category k Yes, this section still sizes every pair at one "
+                         "k: it shows the spread band, k, size cap and tier floors its own "
+                         "menus pick, at this run's own Skip if closing within (7 days), "
+                         "with no rebalancing.")}
+        # The red note's words for the menu
+        assert text["sync_fields"]["catk"] == "Per-category k"
+        assert list(text["sync_fields"])[0] == "catk"
+        assert text["sync_catk_yes"] == "Yes"
+        assert text["sync_catk_earlier"].format(field="Per-category k", value="Yes") == (
+            "Per-category k Yes (the live defaults use an earlier backtest's table; pick Yes "
+            "to propose this page's)")
+        # The run's own choice off, named so
+        page = _cl_page(monkeypatch, tmp_path / "off", _ck_offering())
+        notes = TestFilterPage._data(page)["text"]["catk_notes"]
+        assert notes["khat"].endswith("at this run's own Skip if closing within (off).")
+        assert "Skip if closing within (off), with no rebalancing." in notes["explorer"]
+
+    def test_the_hidden_figures_and_notes_on_every_page_with_the_bar(
+            self, monkeypatch, tmp_path):
+        # The filter page's fixture, whose explorer shows its scenarios, and a
+        # page offering "Yes", whose explorer shows none (its notice alone)
+        for name, sweep in (("plain", None), ("offering", _ck_offering("close"))):
+            page = _cl_page(monkeypatch, tmp_path / name, sweep or _flt_sweep(),
+                            _FLT_SERIES if sweep is None else _FLT_SERIES_TIERS)
+            explorer = page.count('id="scn-banner"')
+            assert explorer == (name == "plain")
+            for element in _CK_IDS:
+                assert page.count(f'id="{element}"') == (
+                    explorer if element == "catk-scn-note" else 1), (name, element)
+            shown = [n for n in _CK_IDS if f'id="{n}"' in page]
+            # The single-k block (its note inside it) and each section's note
+            for element in ("catk-single", *(n for n in shown if n.endswith("-note")
+                                             and n != "catk-single-note")):
+                tag = re.search(rf'<[a-z]+ id="{element}"[^>]*>', page).group(0)
+                assert "display:none" in tag.replace(" ", ""), (name, element)
+            # Each note is empty until the script fills it; each figure a dash
+            for note in (n for n in shown if n.endswith("-note")):
+                assert re.search(rf'id="{note}"[^>]*></(p|div)>', page), (name, note)
+            for key in dashboard._CATK_SINGLE_FIGURES:
+                assert (f'{dashboard._PERFORMANCE_LABELS[key]} <b id="catk-single-{key}">—</b>'
+                        in page)
+            # In each section's place: the single-k figures after the
+            # performance cards, the cards' note after the k-hat cards'
+            # caption, and the others above their sections' figures
+            assert (page.index('id="kpi-trades"') < page.index('id="catk-single"')
+                    < page.index('id="kpi-khat"') < page.index('id="catk-cards-note"')
+                    < page.index('id="perf-cum"'))
+            assert page.index('id="catk-kd-note"') < page.index('id="kpi-kd_k"')
+            assert page.index('id="catk-khat-note"') < page.index('id="khat-group"')
+            if explorer:
+                assert page.index('id="catk-scn-note"') < page.index('id="scn-banner"')
+        # A section built without the bar carries none of them (the golden
+        # sections are built so)
+        equity = make_equity([1000.0, 1010.0, 1005.0])
+        assert "catk-" not in dashboard._section_performance(
+            equity, [make_trade()], date(2026, 1, 5), 1000.0,
+            extra_kpis=[("khat", "Empirical k̂", "0.700", "#212121")])
+        sweep = _flt_sweep()
+        assert "catk-" not in dashboard._section_interval_discount(sweep)
+        assert 'id="catk-kd-note"' in dashboard._section_interval_discount(sweep, catk=True)
+        assert "catk-" not in dashboard._section_scenario_explorer(sweep)
+        _, _, base, _ = _flt_payload(sweep, series=_FLT_SERIES_TIERS)
+        assert "catk-" not in dashboard._section_khat(base, 0.75)
+        assert 'id="catk-khat-note"' in dashboard._section_khat(base, 0.75, catk=True)
+        assert "catk-" not in dashboard._section_khat(None, 0.75, catk=True)
+
+
+@pytest.mark.usefixtures("_cl_stopped_clock")
+class TestCategoryKScript:
+    """The bar's Per-category k menu as the page script runs it. "Yes" draws
+    per-category k's runs, Rebalance and Rebalance until picking among them,
+    and shuts every other select and both menus on the values those runs
+    held (the k select on its own value); the single-k figures beside the
+    performance cards, and the note of each section that cannot follow the
+    choice, show only then. "No" opens every menu again on those values.
+    Framed in the live dashboard, the bar tells the Trading tab the runs'
+    table and every value the runs held, as the defaults server reads them
+    back, and shows a proposal's table: this page's at "Yes", any other
+    named in the red note."""
+
+    _NOTES = {"catk-cards-note": "cards", "catk-kd-note": "kd", "catk-khat-note": "khat",
+              "catk-scn-note": "explorer"}
+
+    @staticmethod
+    def _src(data: dict, key: str) -> str:
+        """The chunk file the script loads for per-category k's run `key`."""
+        return f'{data["sidecar_dir"]}/chunk-{data["grid_catk"][key]}.js'
+
+    @staticmethod
+    def _until(data: dict, days: int) -> str:
+        """The "Rebalance until" select's value for a limit of `days` days."""
+        return str([m["value"] for m in data["maturity"]].index(days) + 1)
+
+    @staticmethod
+    def _sends(query: str, current=None, table=None) -> config.LiveSettings:
+        """The live settings the defaults server reads from a query the bar
+        told, the saved defaults `current` (None: none saved) and the
+        backtest's table file holding `table` (None: no file)."""
+        tables = defaults_server._TableFile(table=table, refusal=None)
+        settings, _ = defaults_server._proposal(defaults_server._params(query), current,
+                                                table_file=tables)
+        return settings
+
+    @pytest.mark.parametrize("own", ["off", "close"])
+    def test_yes_draws_each_run_and_holds_every_other_menu(self, monkeypatch, tmp_path, own):
+        # Own "Skip if closing within" off, or 7 days with off among the
+        # others: either way Rebalance and Rebalance until stay open at Yes
+        page = _cl_page(monkeypatch, tmp_path, _ck_offering(own))
+        data = TestFilterPage._data(page)
+        text, b, c = data["text"], data["catk_band"], data["catk_cap"]
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["snap", "start"],
+            ["set", "flt-catk", "yes"], ["fire", "flt-catk"], ["wait"], ["settle"],
+            ["snap", "yes"],
+            ["set", "flt-rebalance", "yes"], ["fire", "flt-rebalance"], ["settle"],
+            ["snap", "rebalance"],
+            ["set", "flt-until", self._until(data, 7)], ["fire", "flt-until"], ["settle"],
+            ["snap", "until"],
+            ["set", "flt-catk", "off"], ["fire", "flt-catk"], ["wait"], ["settle"],
+            ["snap", "no"]], strict=True)
+        start = snaps["start"]["selects"]
+        assert (start["flt-catk"]["value"], start["flt-catk"]["disabled"]) == ("off", False)
+        k = start["flt-k"]["value"]
+        scenario = text["catk_scenario"].format(where=data["bands_off"][b]["where"],
+                                                cap=data["caps"][c]["text"])
+        for name, key in (("yes", "no"), ("rebalance", "maturity"), ("until", "7")):
+            snap = snaps[name]
+            sel = snap["selects"]
+            # The run Rebalance and Rebalance until pick, drawn from its chunk
+            assert self._src(data, key) in snap["files"], name
+            assert (sel["flt-catk"]["value"], sel["flt-catk"]["disabled"]) == ("yes", False)
+            held = {"flt-band": str(b), "flt-tier": "off", "flt-k": k, "flt-cap": str(c),
+                    "flt-close": "0", "flt-sell": "none", "flt-move": "0"}
+            for element, value in held.items():
+                assert (sel[element]["value"], sel[element]["disabled"]) == (value, True), (
+                    name, element)
+            assert sel["flt-days"]["disabled"] and not sel["flt-rebalance"]["disabled"]
+            assert sel["flt-until"]["disabled"] is (name == "yes")
+            for menu in ("flt-cat", "flt-tag"):
+                assert snap["menus"][menu]["disabled"] and snap["menus"][menu]["ticked"] == []
+            # The summary line in Python's words, its own simulation
+            summary = snap["text"]["flt-summary"]
+            assert summary.startswith(f"Showing every trade of the run at {scenario}")
+            assert text["other_run"] in summary and text["other_scenario"] not in summary
+            if name != "yes":
+                assert f"{scenario}{text['rebalance']}" in summary
+            # Each section that cannot follow the choice says so
+            for element, section in self._NOTES.items():
+                if f'id="{element}"' in page:
+                    assert snap["display"][element] == "", (name, element)
+                    assert snap["text"][element] == text["catk_notes"][section]
+            # The single-k figures under the same rules: at the Rebalance
+            # choice shown where the page holds it (its own Skip off), else
+            # at Rebalance no, said so
+            shown = key if own == "off" else "no"
+            assert snap["display"]["catk-single"] == ""
+            assert snap["text"]["catk-single-label"] == text["catk_single_label"].format(
+                k=data["ks"][int(k)]["label"], cap=data["caps"][c]["label"],
+                rebalance=text["catk_rebalance"][shown])
+            assert snap["text"].get("catk-single-note", "") == (
+                "" if shown == key else text["catk_single_fallback"].format(
+                    rebalance=text["catk_rebalance"][key]))
+            for figure in dashboard._CATK_SINGLE_FIGURES:
+                assert snap["text"][f"catk-single-{figure}"] != "—", (name, figure)
+        # Those figures are the single-k scenario's own: "No" draws exactly
+        # it (the run's own Skip off: at Rebalance yes until 7 days; else the
+        # Skip-off choice's run, which neither rebalances nor sells)
+        for figure in dashboard._CATK_SINGLE_FIGURES:
+            assert (snaps["no"]["text"][f"kpi-{figure}"]
+                    == snaps["until"]["text"][f"catk-single-{figure}"]), figure
+        # "No": every menu opens again on the values Yes held
+        no = snaps["no"]["selects"]
+        assert (no["flt-catk"]["value"], no["flt-catk"]["disabled"]) == ("off", False)
+        for element, value in (("flt-band", str(b)), ("flt-tier", "off"), ("flt-k", k),
+                               ("flt-cap", str(c)), ("flt-close", "0")):
+            assert no[element]["value"] == value, element
+        for element in ("flt-band", "flt-tier", "flt-k", "flt-cap"):
+            assert not no[element]["disabled"], element
+        assert no["flt-close"]["disabled"] is (own == "off")
+        assert not snaps["no"]["menus"]["flt-cat"]["disabled"]
+        assert "per-category k" not in snaps["no"]["text"]["flt-summary"]
+        for element in ("catk-single", *(n for n in self._NOTES if f'id="{n}"' in page)):
+            assert snaps["no"]["display"][element] == "none", element
+
+    def test_a_page_that_does_not_offer_yes_keeps_the_menu_shut(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
+        assert TestFilterPage._data(page)["catk_offer"] is False
+        snaps = _run_script(tmp_path, page, [["wait"], ["snap", "ready"]], strict=True)
+        ready = snaps["ready"]["selects"]
+        assert ready["flt-catk"] == {"value": "off", "disabled": True,
+                                     "options": [["off", "No"]]}
+        assert not ready["flt-band"]["disabled"]
+        assert snaps["ready"]["display"].get("catk-single") is None
+
+    def test_yes_tells_the_table_and_every_value_its_runs_held(self, monkeypatch, tmp_path):
+        sweep = _ck_offering("close")
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        table = sweep.category_k.table
+        assert table.digest == data["catk_digest"]
+        # The Trading tab at No, with a band, an exclusion and Skip 7 days
+        proposal = _proposed(tier_floors=True, spread_band=(0.3, 0.6),
+                             interval_discount=data["ks"][0]["value"],
+                             size_cap=data["caps"][0]["value"], buy_min_days_to_close=7,
+                             exclude_categories=("Climate",), rebalance=False)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "applied"],
+            ["set", "flt-catk", "yes"], ["fire", "flt-catk"], ["settle"], ["snap", "yes"],
+            ["set", "flt-rebalance", "yes"], ["fire", "flt-rebalance"], ["settle"],
+            ["snap", "rebalance"],
+            ["set", "flt-until", self._until(data, 7)], ["fire", "flt-until"], ["settle"],
+            ["snap", "until"],
+            ["set", "flt-catk", "off"], ["fire", "flt-catk"], ["settle"], ["snap", "no"]],
+            strict=True, framed=True)
+        assert _told(snaps["applied"]) == []
+        held = {"tier_floors": "off", "spread_min": "0", "spread_max": "1",
+                "buy_min_days_to_close": "off", "min_price_move": "off", "sell_at": "off",
+                "sell_min_days": "off"}
+        for name, rebalance, until in (("yes", "off", "0"), ("rebalance", "on", "0"),
+                                       ("until", "on", "7")):
+            told = _told(snaps[name])
+            assert len(told) == 1, name
+            query = TestTradingSync._query(told[0])
+            # The table, every value the runs held, the Rebalance choices
+            # shown, and k and the cap as the Trading tab has them
+            assert query == {"category_k": table.digest, **held,
+                             "k": repr(data["ks"][0]["value"]),
+                             "size_cap": repr(data["caps"][0]["value"]),
+                             "rebalance": rebalance,
+                             "rebalance_min_days_to_maturity": until,
+                             "source": data["sync"]["source"]}, name
+            assert list(query)[0] == "category_k"
+            settings = self._sends(told[0], table=table)
+            assert settings.category_k == table
+            assert (settings.spread_band, settings.tier_floors, settings.exclude_categories,
+                    settings.buy_min_days_to_close) == ((0.0, 1.0), False, None, None)
+            assert (settings.interval_discount, settings.size_cap) == (
+                data["ks"][0]["value"], data["caps"][0]["value"])
+            assert settings.rebalance is (rebalance == "on")
+            assert _note(snaps[name]) == "", name
+        # No: per-category k off, every other value as the Trading tab now
+        # has it (the runs' values), and the cap select back on its cap
+        told = _told(snaps["no"])
+        assert len(told) == 1
+        query = TestTradingSync._query(told[0])
+        assert query["category_k"] == "off"
+        assert {name: query[name] for name in held} == held
+        settings = self._sends(told[0])
+        assert settings.category_k is None and settings.spread_band == (0.0, 1.0)
+        assert settings.rebalance and settings.rebalance_min_days_to_maturity == 7
+        assert snaps["no"]["selects"]["flt-cap"]["value"] == "0"
+        # Skip off is not this run's own choice, so the bar there cannot show
+        # the Trading tab's rebalancing, and says so; nothing else is named
+        note = _note(snaps["no"])
+        assert "Rebalance yes" in note and "Per-category k" not in note
+        assert "Size cap" not in note and "Spread band" not in note
+
+    def test_yes_before_any_proposal_tells_the_k_and_cap_the_bar_shows(
+            self, monkeypatch, tmp_path):
+        # No proposal known yet: the table and the runs' values go, with k
+        # and the cap as the bar shows them (its k, the runs' cap)
+        sweep = _ck_offering()
+        saved = _proposed(interval_discount=0.7, size_cap=0.15, spread_band=(0.2, 0.8))
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["set", "flt-catk", "yes"], ["fire", "flt-catk"], ["settle"],
+            ["snap", "yes"]], strict=True, framed=True)
+        told = _told(snaps["yes"])
+        assert len(told) == 1
+        query = TestTradingSync._query(told[0])
+        k = data["ks"][int(snaps["yes"]["selects"]["flt-k"]["value"])]["value"]
+        cap = data["caps"][data["catk_cap"]]["value"]
+        assert (query["k"], query["size_cap"]) == (repr(k), repr(cap))
+        settings = self._sends(told[0], current=saved, table=sweep.category_k.table)
+        assert settings.category_k == sweep.category_k.table
+        assert (settings.interval_discount, settings.size_cap) == (k, cap)
+        assert settings.spread_band == (0.0, 1.0)
+
+    def test_a_run_that_cannot_be_loaded_puts_every_menu_back(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _ck_offering())
+        data = TestFilterPage._data(page)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["snap", "ready"], ["set", "flt-catk", "yes"], ["fire", "flt-catk"],
+            ["settle"], ["snap", "failed"]], strict=True,
+            files_missing=(self._src(data, "no"),))
+        ready, failed = snaps["ready"]["selects"], snaps["failed"]["selects"]
+        # Back on No, every select on the value and state it had, the menus open
+        for element in ("flt-catk", "flt-band", "flt-tier", "flt-k", "flt-cap", "flt-close",
+                        "flt-sell", "flt-move", "flt-rebalance"):
+            assert failed[element] == ready[element], element
+        assert not snaps["failed"]["menus"]["flt-cat"]["disabled"]
+        assert snaps["failed"]["text"]["flt-summary"].startswith("The filter could not load")
+        assert snaps["failed"]["display"].get("catk-single") in (None, "none")
+
+    def test_a_proposal_of_this_pages_table_opens_at_yes(self, monkeypatch, tmp_path):
+        sweep = _ck_offering()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        # A k and a cap this page does not offer: neither is named, since
+        # live runs at Yes read no k and the cap shown is the runs'
+        proposal = _proposed(**config.CATEGORY_K_FIXED_TOGGLES,
+                             category_k=sweep.category_k.table, interval_discount=0.85,
+                             size_cap=0.15, rebalance=True,
+                             rebalance_min_days_to_maturity=7)
+        query = defaults_server._settings_query(proposal)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["snap", "ready"], *_apply(query), ["snap", "applied"],
+            *_apply(query), ["snap", "again"]], strict=True, framed=True)
+        sel = snaps["applied"]["selects"]
+        assert {name: sel[name]["value"] for name in (
+            "flt-catk", "flt-band", "flt-tier", "flt-cap", "flt-close", "flt-rebalance",
+            "flt-until", "flt-k")} == {
+            "flt-catk": "yes", "flt-band": str(data["catk_band"]), "flt-tier": "off",
+            "flt-cap": str(data["catk_cap"]), "flt-close": "0", "flt-rebalance": "yes",
+            "flt-until": self._until(data, 7),
+            "flt-k": snaps["ready"]["selects"]["flt-k"]["value"]}
+        assert self._src(data, "7") in snaps["applied"]["files"]
+        assert _note(snaps["applied"]) == ""
+        assert _told(snaps["applied"]) == []
+        # The same proposal again draws nothing
+        assert snaps["again"]["reacts"] == [] and _note(snaps["again"]) == ""
+
+    def test_another_table_is_named_and_kept_until_a_held_menu_moves(
+            self, monkeypatch, tmp_path):
+        sweep = _ck_offering()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        text = data["text"]
+        earlier = dataclasses.replace(sweep.category_k.table,
+                                      built_from="an earlier backtest's candidates")
+        assert earlier.digest != data["catk_digest"]
+        saved = _proposed(**config.CATEGORY_K_FIXED_TOGGLES, category_k=earlier,
+                          interval_discount=data["ks"][0]["value"],
+                          size_cap=data["caps"][0]["value"])
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(saved)), ["snap", "applied"],
+            ["set", "flt-rebalance", "yes"], ["fire", "flt-rebalance"], ["settle"],
+            ["snap", "rebalance"],
+            ["set", "flt-band", "1"], ["fire", "flt-band"], ["settle"], ["snap", "band"]],
+            strict=True, framed=True)
+        named = text["sync_catk_earlier"].format(field="Per-category k", value="Yes")
+        assert _note(snaps["applied"]) == text["sync_not_here"].format(items=named)
+        assert snaps["applied"]["selects"]["flt-catk"]["value"] == "off"
+        # A Rebalance pick keeps the Trading tab's table: the server reads
+        # it back from the saved defaults
+        query = TestTradingSync._query(_told(snaps["rebalance"])[0])
+        assert query["category_k"] == earlier.digest
+        settings = self._sends(_told(snaps["rebalance"])[0], current=saved)
+        assert settings.category_k == earlier and settings.rebalance
+        # A band pick breaks a value the table holds: per-category k goes off
+        query = TestTradingSync._query(_told(snaps["band"])[0])
+        assert query["category_k"] == "off"
+        assert (query["spread_min"], query["spread_max"]) == ("0.3", "0.6")
+        assert self._sends(_told(snaps["band"])[0], current=saved).category_k is None
+
+    def test_a_page_that_does_not_offer_yes_names_any_table(self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
+        text = TestFilterPage._data(page)["text"]
+        proposal = _proposed(**config.CATEGORY_K_FIXED_TOGGLES, category_k=make_k_table())
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "applied"]],
+            strict=True, framed=True)
+        # Named first (the Tier floors, k and cap this page lacks after it)
+        head = text["sync_not_here"].split("{items}")[0]
+        assert _note(snaps["applied"]).startswith(
+            f"{head}Per-category k Yes (not shown on this page); ")
+        assert snaps["applied"]["selects"]["flt-catk"] == {
+            "value": "off", "disabled": True, "options": [["off", "No"]]}
+
+
+@dataclasses.dataclass
+class _CkSource:
+    """The fields of a _GridSource that dashboard._catk_why reads."""
+
+    category_k: object = None
+    maturity_days: tuple = ()
+    close_own: int | None = None
+    close_days: tuple = ()
+
+
+# Every view "Yes" needs, with the run's own "Skip if closing within" off
+_CK_VIEWS = {"off_view": True, "close_off": None, "own_close": False, "rebalance_view": True,
+             "maturity_view": True}
 
 
 class TestMoveSelect:
@@ -19163,7 +19765,10 @@ class TestParkedChunks:
     builds (the digests were captured from the commit before parking, by
     running that module as a script, the recipe in its docstring; the page
     digests of the cases with the filter bar were since amended by hand for
-    the bar's "Skip if closing within" and "Per-category k" menus, and every
+    the bar's "Skip if closing within" menu and twice for its "Per-category
+    k" menu (first "No" alone, then the menu with its grey note, the
+    hidden single-k figures and section notes it shows at "Yes" and the
+    page script that draws "Yes"), and every
     case's for the glossary term "Skip if closing within" in the page's
     Terms section and for the forecast's scores, each previous one in the
     fixture's "amended" notes), and
@@ -26850,13 +27455,15 @@ class TestCategoryKChunks:
     """Per-category k's four runs on the page: each run's trade list packed as
     a chunk once the walk has returned, priced trade by trade at each trade's
     own k, and the base block naming each run's chunk, the runs' cap among
-    the bar's and the all-time table's digest. No select reads them, so the
-    page shows none of the runs: only the Exclude menus list a category or
-    tag only they traded (at 0 trades), and the shared row table ("rows")
-    gains their best and worst rows, which name each trade's k, at its end.
-    A run that cannot be packed costs the four runs alone. Without the runs
-    the page packs nothing of the option and differs from a page without it
-    only by the Per-category k Table section (TestCategoryKSection)."""
+    the bar's and the all-time table's digest, which the bar's Per-category
+    k menu reads at "Yes" where the page offers it (TestCategoryKBarMenu).
+    The Exclude menus list a category or tag only they traded (at 0
+    trades), and the shared row table ("rows") gains their best and worst
+    rows, which name each trade's k, at its end. A run that cannot be
+    packed costs the four runs alone, and the menu then says so. Without
+    the runs the page packs nothing of the option and differs from a page
+    without it only by the Per-category k Table section
+    (TestCategoryKSection)."""
 
     def test_the_runs_are_packed_after_the_walk_and_named_by_run(self, monkeypatch, tmp_path):
         sweep = _ck_sweep()
@@ -27045,8 +27652,14 @@ class TestCategoryKChunks:
         assert data["rows"] == mine["rows"][:walked]
         assert not any("<br>sized at" in head for head in data["rows"])
         assert all("<br>sized at" in head for head in mine["rows"][walked:])
+        # The menu offers "Yes" on neither page (no tier-floors-off family),
+        # and names why: the first reason on this one is the runs it lacks
+        assert (data["catk_offer"], mine["catk_offer"]) == (False, False)
+        assert (data["catk_why"], mine["catk_why"]) == ("unavailable", "tiers")
+        assert "(Yes is not offered: this page could not hold its runs; the log says why)" in (
+            html.unescape(page))
         for block in (data, mine):
-            for key in (*_CK_BASE_KEYS, "rows", "sidecar_dir"):
+            for key in (*_CK_BASE_KEYS, "catk_why", "rows", "sidecar_dir"):
                 block.pop(key, None)
         assert data == mine
         assert "Climate (0)" in [
@@ -27070,6 +27683,8 @@ class TestCategoryKChunks:
         assert unrun.count(section) == 1 and dashboard._CATEGORY_K_TITLE not in plain
         for page in (plain, unrun):
             assert not set(_CK_BASE_KEYS) & set(TestFilterPage._data(page))
+            # Neither offers "Yes", for the same reason
+            assert TestFilterPage._data(page)["catk_why"] == "not_run"
         # The same chunks, the same files and the same base block but for the
         # build's own folder name
         assert TestFilterPage._chunks(unrun) == TestFilterPage._chunks(plain)
@@ -27293,9 +27908,10 @@ class TestCategoryKSection:
     it borrows its band's or the overall k or sits at k = 0 or 1, then the
     table's counts, and, when the option was run, the walk-forward tables'
     first day, the forecast scores beside the single k's, the candidates
-    they leave out and the runs' cap; when it was not run, why. Every figure
-    is the results' own. A sweep with no results gives no section at all, so
-    a page built without the option is unchanged."""
+    they leave out, the runs' cap and whether the bar's Per-category k menu
+    shows the runs; when it was not run, why. Every figure is the results'
+    own. A sweep with no results gives no section at all, so a page built
+    without the option is unchanged."""
 
     _BANDS = ["0-0.2", "0.2-0.4", "0.4-0.6", "0.6-0.8", "0.8-1"]
 
@@ -27397,6 +28013,24 @@ class TestCategoryKSection:
                                       runs={"no": _ck_results().runs["no"]})
         plain = _catk_plain(self._section(results))
         assert "ran per-category k once (Rebalance no), each with a 5% cap per trade" in plain
+
+    @pytest.mark.usefixtures("_cl_stopped_clock")
+    def test_the_runs_line_names_the_menu_where_the_page_offers_yes(
+            self, monkeypatch, tmp_path):
+        said = ("each with a 20% cap per trade (saved live defaults); the filter bar's "
+                "Per-category k menu shows their results at Yes.")
+        plain = _catk_plain(self._section(_ck_results()))
+        assert said not in plain and "this page does not show their results." in plain
+        section = dashboard._section_category_k(
+            dataclasses.replace(_kc_sweep(), category_k=_ck_results()), catk_offer=True)
+        assert said in _catk_plain(section)
+        # A page that offers "Yes" carries the section so; one that does not
+        # (TestCategoryKSection's other pages) says the page does not show them
+        sweep = _ck_offering()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        assert TestFilterPage._data(page)["catk_offer"] is True
+        assert dashboard._section_category_k(sweep, catk_offer=True) in page
+        assert said in _catk_plain(page)
 
     def test_the_walk_forward_count_is_the_one_the_run_applied(self, monkeypatch):
         # backtester's own binding, which the run's builder reads
@@ -27606,15 +28240,19 @@ class TestLiveRuleWithATable:
     """_live_rule_html when the saved live defaults hold a per-category k table:
     a live run sizes each pair from that table, which no single-k scenario of
     the filter bar does, so the line names the table
-    (backtester._live_sizing_note), never a k or Size cap of the bar, says the
-    page shows the rule's other settings but not its sizing where it shows
-    the rule, and points at the Per-category k Table section only on a page
-    that has it. The page's three captions that say what live sizing reads
+    (backtester._live_sizing_note), never a k or Size cap of the bar; on a
+    page whose bar offers Per-category k "Yes" it says that choice shows the
+    sizing, and on any other it says the page shows the rule's other
+    settings but not its sizing where it shows the rule; and it points at
+    the Per-category k Table section only on a page that has it. The page's
+    three captions that say what live sizing reads
     (under the k-hat cards, in the Interval Discount section and in the k-hat
     breakdown) name the saved table too, never the saved k."""
 
     _CLAUSE = ("; every scenario this page shows sizes each pair at one k, so it shows this "
                "rule's other settings but not its sizing")
+    _YES_CLAUSE = ("; the filter bar's Per-category k Yes shows this sizing as this run "
+                   "simulated it, each pair at its own k from the tables this run built")
 
     @staticmethod
     def _header() -> "TestLiveRuleHeader":
@@ -27686,6 +28324,39 @@ class TestLiveRuleWithATable:
         assert header._text(hidden, bar).endswith(
             "its k is unused; the Per-category k Table section below shows the table this "
             f"run built, {results.table.digest}, not the saved one")
+
+    def test_a_page_that_offers_yes_points_at_it(self):
+        header = self._header()
+        bar = {**header._bar(ks=(0.75, 0.8), caps=(0.2, 0.1)), "catk_offer": True}
+        results = _ck_results()
+        sweep = dataclasses.replace(header._sweep(live_sizing=(0.8, 0.1)),
+                                    live_category_k=results.table, category_k=results)
+        text = header._text(sweep, bar)
+        assert text.endswith(f"its k is unused, and the live defaults cap each trade at 10%, "
+                             f"where this run's primary capped it at 20%{self._YES_CLAUSE}; "
+                             "the Per-category k Table section below shows the table this "
+                             "run built, which is the saved one")
+        assert "every scenario" not in text
+        assert "choose k" not in text and "Size cap" not in text
+        # Without the section, the pointer at the menu alone
+        assert header._text(dataclasses.replace(sweep, category_k=None), bar).endswith(
+            f"at 20%{self._YES_CLAUSE}")
+        # Even where the line does not show the rule
+        hidden = dataclasses.replace(
+            header._sweep(live_spread_band=(0.3, 0.6), calibrations_by_band={(0.0, 1.0): None},
+                          live_sizing=(0.75, 0.2)),
+            live_category_k=make_k_table(0.7))
+        assert header._text(hidden, bar).endswith(f"its k is unused{self._YES_CLAUSE}")
+        # A bar that does not offer it, or none at all, keeps the one-k clause
+        for other in ({**bar, "catk_offer": False}, header._bar(ks=(0.75, 0.8), caps=(0.2, 0.1))):
+            assert header._text(sweep, other).endswith(
+                f"at 20%{self._CLAUSE}; the Per-category k Table section below shows the "
+                "table this run built, which is the saved one")
+        assert dashboard._live_table_clause(sweep, (0, False)) == (
+            f"{self._CLAUSE}; the Per-category k Table section below shows the table this "
+            "run built, which is the saved one")
+        assert dashboard._live_table_clause(sweep, None, offered=True).startswith(
+            self._YES_CLAUSE)
 
     def test_what_live_sizing_reads(self):
         header = self._header()

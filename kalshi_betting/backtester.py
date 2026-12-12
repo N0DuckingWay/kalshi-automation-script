@@ -389,8 +389,9 @@ Notes:
     holds the all-time table and its counts alone). Its runs are kept there
     alone. The backtest page's Per-category k Table section
     (dashboard._section_category_k) shows the table, its counts, its
-    forecast scores and the runs' cap; the page packs the four runs' trade
-    lists as chunks but shows none of their results yet. When the four runs
+    forecast scores and the runs' cap, and the page's filter bar shows the
+    four runs' results at its Per-category k "Yes", on a page that can show
+    every setting they held fixed (dashboard._catk_why). When the four runs
     exist, the page also writes the all-time table beside itself
     (config.K_TABLE_FILENAME, dashboard._write_k_table); nothing here
     writes it, and no live run reads it. The defaults server's Trading tab

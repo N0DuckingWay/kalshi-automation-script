@@ -41,9 +41,10 @@ Purpose:
     last of them: the backtest page's share of the dictionary of scores in
     glossary.py (the Data page renders its own share of the same text).
 
-    A sticky filter bar at the top of the page — Per-category k (which on
-    this page offers "No" alone, shut: every scenario at the one k the k
-    select chooses), Spread band, Tier floors, k, Size cap, Skip if closing
+    A sticky filter bar at the top of the page — Per-category k ("No":
+    every scenario at the one k the k select chooses; "Yes", on a page that
+    can show it: the run's per-category k runs, below), Spread band, Tier
+    floors, k, Size cap, Skip if closing
     within, Rebalance, Min. price movement, Rebalance until, Sell, Min. days
     to maturity, Exclude categories, Exclude tags — re-scopes every
     trade-derived section (performance, decomposition, calibration,
@@ -210,16 +211,30 @@ Purpose:
     bar's caps ("catk_cap", null when the bar offers none equal to it) and
     the digest of the all-time table ("catk_digest"), the one each run's
     points name (SweepPoint.category_k_digest), though each Monday sized
-    its pairs from that day's table. No select of the bar reads them, so
-    the page shows none of the four runs; the bar's Exclude menus list a
-    category or tag only those runs traded (at 0 trades), as they do one
-    only a Rebalance or Sell run traded, and so does the names file written
+    its pairs from that day's table. The bar's Per-category k menu shows
+    them at "Yes", which a page offers only when it can show every setting
+    the runs held fixed: spread band 0-1 with the tier floors off, "Skip if
+    closing within" off (the run's own choice, or another choice the page
+    shows with the tier floors off), the runs' size cap, and the Rebalance
+    and "Rebalance until" choices that pick each run (_catk_why: the base
+    block's "catk_offer", "catk_why" and "catk_band"); elsewhere a grey
+    note beside the menu names the first setting the page lacks. At "Yes"
+    the page script holds those menus and k at their values, leaves
+    Rebalance and Rebalance until free, draws the headline figures from
+    "grid_catk", shows beside them the run at one k under the same rules
+    (_catk_single_html), and shows a one-line note, hidden at "No", in each
+    section that cannot follow the choice (_catk_note_html), all in the
+    base block's words (_catk_text). The bar's Exclude menus list a category or
+    tag only those runs traded (at 0 trades), as they do one only a
+    Rebalance or Sell run traded, and so does the names file written
     beside the page (BACKTEST_FILTER_NAMES_FILENAME), which the Trading
-    tab's Exclude menus read. A run trade that records no k from 0 to 1, or
-    a run that cannot be packed, costs the four runs alone: none of them is
-    packed, one WARNING says why, and the rest of the page, its bar
-    included, is kept (after a trade with no k the menus leave out what
-    only the runs traded; after a failed packing they still list it, at 0).
+    tab's Exclude menus read: at "Yes" nothing is excluded, and at "No"
+    excluding such a name changes no figure. A run trade that records no k
+    from 0 to 1, or a run that cannot be packed, costs the four runs alone:
+    none of them is packed, one WARNING says why, and the rest of the page,
+    its bar included, is kept (after a trade with no k the menus leave out
+    what only the runs traded; after a failed packing they still list it,
+    at 0).
 
     Whenever the sweep holds per-category k's results, the four runs or
     not, the Per-category k Table section, after the k-hat breakdown
@@ -242,8 +257,10 @@ Purpose:
     (config.read_k_table_file), and only a save there puts it in the live
     defaults, as the section's last line says. When the saved live
     defaults size from a per-category k table, the header's live-rule line
-    names that table and never a k of the bar, and points at the section
-    when the page has it (_live_table_clause), and the three captions that
+    names that table and never a k of the bar, says the bar's Per-category
+    k "Yes" shows that sizing as the run simulated it where the page offers
+    it, and points at the section when the page has it
+    (_live_table_clause), and the three captions that
     say what live sizing reads (under the k-hat cards, in the Interval
     Discount section and in the k-hat breakdown) name that table, never
     the saved k (_live_k_read).
@@ -821,6 +838,7 @@ from .config import (
     BUY_MIN_DAYS_TO_CLOSE_CHOICES,
     CALENDAR_DAYS_PER_YEAR,
     CATEGORY_K_BAND_COUNT,
+    CATEGORY_K_FIXED_TOGGLES,
     CATEGORY_K_MIN_COUNT_PERCENTILE,
     CONTRACT_PAYOUT_DOLLARS,
     DASHBOARD_BUILD_STALE_SECONDS,
@@ -1737,6 +1755,17 @@ def _fig_html(fig: go.Figure, height: int = 400, div_id: str | None = None) -> s
 
 # ─── Section 1: Portfolio Performance ────────────────────────────────────────
 
+# The Portfolio Performance cards' labels, by key (_performance_kpis); the
+# single-k figures shown beside the cards at Per-category k "Yes"
+# (_catk_single_html) take theirs from here too
+_PERFORMANCE_LABELS = {
+    "total_return": "Total Return", "sharpe": "Sharpe Ratio", "sortino": "Sortino Ratio",
+    "max_drawdown": "Max Drawdown", "win_rate": "Win Rate", "avg_return": "Avg Return/Trade",
+    "median_return": "Median Return/Trade", "median_monthly": "Median Monthly Return",
+    "trades": "Total Trades",
+}
+
+
 def _performance_kpis(
     equity_df: pd.DataFrame,
     trades: list[BacktestTrade],
@@ -1790,17 +1819,18 @@ def _performance_kpis(
     dd_str = f" ({dd_when})" if dd_when else ""
     med_month_str = "—" if med_month is None else f"{med_month:+.1%}"
 
-    return [
-        ("total_return", "Total Return", f"{total_return:+.1%}", "#2196F3"),
-        ("sharpe", "Sharpe Ratio", f"{sharpe:.2f}", _KPI_DEFAULT_COLOR),
-        ("sortino", "Sortino Ratio", f"{sortino:.2f}", _KPI_DEFAULT_COLOR),
-        ("max_drawdown", "Max Drawdown", f"{max_dd:.1%}{dd_str}", "#F44336"),
-        ("win_rate", "Win Rate", f"{win_rate:.1%}", "#4CAF50"),
-        ("avg_return", "Avg Return/Trade", f"{avg_ret:.1%}", _KPI_DEFAULT_COLOR),
-        ("median_return", "Median Return/Trade", f"{med_ret:.1%}", _KPI_DEFAULT_COLOR),
-        ("median_monthly", "Median Monthly Return", med_month_str, _KPI_DEFAULT_COLOR),
-        ("trades", "Total Trades", str(len(trades)), _KPI_DEFAULT_COLOR),
+    cards = [
+        ("total_return", f"{total_return:+.1%}", "#2196F3"),
+        ("sharpe", f"{sharpe:.2f}", _KPI_DEFAULT_COLOR),
+        ("sortino", f"{sortino:.2f}", _KPI_DEFAULT_COLOR),
+        ("max_drawdown", f"{max_dd:.1%}{dd_str}", "#F44336"),
+        ("win_rate", f"{win_rate:.1%}", "#4CAF50"),
+        ("avg_return", f"{avg_ret:.1%}", _KPI_DEFAULT_COLOR),
+        ("median_return", f"{med_ret:.1%}", _KPI_DEFAULT_COLOR),
+        ("median_monthly", med_month_str, _KPI_DEFAULT_COLOR),
+        ("trades", str(len(trades)), _KPI_DEFAULT_COLOR),
     ]
+    return [(key, _PERFORMANCE_LABELS[key], value, color) for key, value, color in cards]
 
 
 def _performance_series(
@@ -1838,6 +1868,55 @@ def _performance_series(
     return total, type_lines, drawdown
 
 
+def _catk_note_html(element_id: str) -> str:
+    """
+    Render a section's one-line note for the filter bar's Per-category k "Yes", empty and hidden.
+
+    At "Yes" the bar shows per-category k's runs, each pair at its own k,
+    which some sections cannot follow: the k-hat cards, the Interval
+    Discount section, the k-hat breakdown and the Scenario Explorer each
+    carry one such note, which the page script fills from the base block's
+    text ("catk_notes", keyed by the section) and shows only at "Yes".
+
+    Args:
+        element_id (str): The note's id ("catk-cards-note", "catk-kd-note",
+            "catk-khat-note" or "catk-scn-note").
+
+    Returns:
+        str: An empty <p> with that id, hidden.
+    """
+    return (f'<p id="{element_id}" style="font-family:sans-serif;font-size:13px;'
+            'color:#616161;display:none;"></p>')
+
+
+def _catk_single_html() -> str:
+    """
+    Render the single-k figures shown beside the performance cards at Per-category k "Yes", hidden.
+
+    At "Yes" the cards show one of per-category k's runs (each pair sized at
+    its own k). This compact line shows the run under the same rules at one
+    k for every pair (spread band 0-1, the tier floors off, Skip if closing
+    within off, no selling, any price movement) at the bar's k and the
+    runs' size cap, so the two can be compared. It is rendered hidden, each
+    figure a dash: the page script fills its label (the text's
+    "catk_single_label"), its five figures (one per key of
+    _CATK_SINGLE_FIGURES, id "catk-single-<key>", from that run's whole-run
+    view as the cards' are) and its note (id "catk-single-note": the text's
+    "catk_single_fallback" or "catk_single_none", or nothing), and shows it
+    only at "Yes".
+
+    Returns:
+        str: The hidden block, id "catk-single", its label "catk-single-label".
+    """
+    figures = "".join(
+        f'<span style="margin-right:16px;">{html.escape(_PERFORMANCE_LABELS[key])} '
+        f'<b id="catk-single-{key}">—</b></span>' for key in _CATK_SINGLE_FIGURES)
+    return ('<div id="catk-single" style="display:none; font-family:sans-serif; '
+            'font-size:13px; color:#616161; margin:0 0 12px;">'
+            '<span id="catk-single-label" style="margin-right:12px;"></span>'
+            f'{figures}<div id="catk-single-note" style="margin-top:4px;"></div></div>')
+
+
 def _section_performance(
     equity_df: pd.DataFrame,
     trades: list[BacktestTrade],
@@ -1848,6 +1927,7 @@ def _section_performance(
     kpi_notes: dict[str, tuple[str, str]] | None = None,
     risk_free: RiskFreeRates | None = None,
     live_table: bool = False,
+    catk: bool = False,
 ) -> str:
     """
     Build the "Portfolio Performance" HTML section.
@@ -1883,6 +1963,12 @@ def _section_performance(
             hold a per-category k table: the extra cards' caption then says
             live sizing reads each pair's k from that table, never the
             saved k (_live_k_read). False (default) names the saved k.
+        catk (bool): Keyword-only. True on a page with the filter bar, whose
+            Per-category k menu the page script reads: the hidden single-k
+            figures follow the performance cards (_catk_single_html) and,
+            with extra_kpis, a hidden note follows the k-hat cards' caption
+            (_catk_note_html's "catk-cards-note"), each shown by the script
+            only at "Yes". False (default) adds neither.
 
     Returns:
         str: Self-contained HTML section string including KPI cards and two Plotly charts.
@@ -1891,6 +1977,10 @@ def _section_performance(
     kpis = "".join(_kpi(label, value, color, key=key) for key, label, value, color
                    in _performance_kpis(equity_df, trades, initial_balance,
                                         risk_free=risk_free))
+    if catk:
+        # Beside the cards: the single-k run under per-category k's rules,
+        # for comparison at "Yes"
+        kpis += _catk_single_html()
     if extra_kpis is not None:
         # Keyed too: the filter script rewrites the k-hat cards for the band,
         # category or tag and k on screen (renderKhatCards)
@@ -1901,6 +1991,9 @@ def _section_performance(
                         for key, label, value, color in extra_kpis)
         kpis += (_khat_cards_caption(_LIVE_TABLE_K_READ) if live_table
                  else _KHAT_CARDS_CAPTION)
+        if catk:
+            # At "Yes" the cards still compare k-hat with one k: said here
+            kpis += _catk_note_html("catk-cards-note")
     total, type_lines, drawdown = _performance_series(equity_df, trades, initial_balance)
 
     fig = go.Figure()
@@ -3129,6 +3222,7 @@ def _section_interval_discount(
     bar: bool = True,
     kd_failed: bool = False,
     risk_free: RiskFreeRates | None = None,
+    catk: bool = False,
 ) -> str:
     """
     Build the "Interval Discount (k) Calibration" HTML section.
@@ -3205,6 +3299,11 @@ def _section_interval_discount(
         risk_free (RiskFreeRates | None): Keyword-only. The rates the static
             form's Sharpe column subtracts (_kd_from_points); a kd from the
             walk already carries them. None (default) subtracts nothing.
+        catk (bool): Keyword-only. True on a page with the filter bar: a
+            hidden note above the cards ("catk-kd-note", _catk_note_html),
+            which the page script fills and shows only at the bar's
+            Per-category k "Yes", says this section still shows one k for
+            every pair. False (default) adds none.
 
     Returns:
         str: Self-contained HTML section string.
@@ -3360,6 +3459,8 @@ def _section_interval_discount(
         # Above the cards, so the caveat is read before the number it qualifies.
         + coverage_html
         + notice
+        # What this section shows at Per-category k "Yes", where the bar has one
+        + (_catk_note_html("catk-kd-note") if catk else "")
         + kpis
         + cal_table
         + _fig_html(fig, height=450, div_id="kd-equity")
@@ -3966,7 +4067,7 @@ def _khat_customdata(stat: dict | None) -> list[str]:
 
 
 def _section_khat(payload: dict | None, k_used: float | None, *,
-                  live_table: bool = False) -> str:
+                  live_table: bool = False, catk: bool = False) -> str:
     """
     Build the "Empirical k̂ by Category, Tag and Spread Band" section.
 
@@ -4011,6 +4112,11 @@ def _section_khat(payload: dict | None, k_used: float | None, *,
             hold a per-category k table: the intro then says live sizing
             reads each pair's k from that table, never the saved k
             (_live_k_read). False (default) names the saved k.
+        catk (bool): Keyword-only. True on a page with the filter bar: with
+            the payload, a hidden note under the intro ("catk-khat-note",
+            _catk_note_html), which the page script fills and shows only at
+            the bar's Per-category k "Yes", says what this breakdown shows
+            there. False (default) adds none.
 
     Returns:
         str: Self-contained HTML section string.
@@ -4119,7 +4225,10 @@ def _section_khat(payload: dict | None, k_used: float | None, *,
     empty_style = notice_style + ("display:none;" if has else "")
     body_style = "" if has else ' style="display:none"'
     return (
-        title + intro + group_by
+        title + intro
+        # What this breakdown shows at Per-category k "Yes"
+        + (_catk_note_html("catk-khat-note") if catk else "")
+        + group_by
         + f'<p id="khat-empty" style="{empty_style}">{html.escape(notice)}</p>'
         + f'<div id="khat-body"{body_style}>{body}</div>'
     )
@@ -4372,7 +4481,7 @@ def _category_k_scores_html(results: CategoryKResults) -> str:
         + f"<p style='{_CATEGORY_K_NOTE}'>{html.escape(left)}</p>")
 
 
-def _section_category_k(sweep: BacktestSweep | None) -> str:
+def _section_category_k(sweep: BacktestSweep | None, *, catk_offer: bool = False) -> str:
     """
     Build the "Per-category k Table" section: the per-category k table the run built, and how its forecast scored.
 
@@ -4407,9 +4516,10 @@ def _section_category_k(sweep: BacktestSweep | None) -> str:
         (100) had settled, and how many Mondays before it read the
         all-time table (first_walk_forward_day, all_time_mondays); the two
         forecasts' scores and the candidates they leave out
-        (_category_k_scores_html); and the per-trade cap the runs used and
-        where it came from (size_cap, cap_source). The page does not show
-        the runs' results;
+        (_category_k_scores_html); the per-trade cap the runs used and
+        where it came from (size_cap, cap_source); and where the page
+        shows the runs' results: the filter bar's Per-category k menu at
+        "Yes" where the page offers it (catk_offer), else nowhere;
       - when it was not run (runs None): how many candidates settled before
         the run's last Monday (settled_before_last_monday, last_monday),
         that the walk-forward tables need
@@ -4434,6 +4544,10 @@ def _section_category_k(sweep: BacktestSweep | None) -> str:
 
     Args:
         sweep (BacktestSweep | None): The run's sweep payload, or None.
+        catk_offer (bool): Keyword-only. Whether the page's filter bar offers
+            Per-category k "Yes" (its base block's "catk_offer"), which
+            shows the runs' results: the runs' line then says so. False
+            (default) says the page does not show them.
 
     Returns:
         str: The section's HTML; "" when there is no sweep or it holds no
@@ -4564,7 +4678,9 @@ def _section_category_k(sweep: BacktestSweep | None) -> str:
         ways = "once" if len(results.runs) == 1 else f"{len(results.runs)} ways"
         runs = (f"This backtest ran per-category k {ways} "
                 f"({_category_k_runs_text(tuple(results.runs))}), each with {cap} "
-                f"({results.cap_source}); this page does not show their results.")
+                f"({results.cap_source}); "
+                + ("the filter bar's Per-category k menu shows their results at Yes."
+                   if catk_offer else "this page does not show their results."))
         outcome = (f"<p style='{_CATEGORY_K_NOTE}'>{html.escape(walk)}</p>"
                    + _category_k_scores_html(results)
                    + f"<p style='{_CATEGORY_K_NOTE}'>{html.escape(runs)}</p>")
@@ -5908,22 +6024,25 @@ def _live_sizing_bar_clause(sweep: BacktestSweep, bar: dict | None,
     return f"; this page's filter bar does not offer {' or '.join(missing)}"
 
 
-def _live_table_clause(sweep: BacktestSweep, shown: tuple[int | None, bool] | None) -> str:
+def _live_table_clause(sweep: BacktestSweep, shown: tuple[int | None, bool] | None, *,
+                       offered: bool = False) -> str:
     """
     Say what this page shows of saved live defaults that size from a per-category k table.
 
     Added to the live-rule line after backtester._live_sizing_note's table
     note, in place of _live_sizing_bar_clause. With a table saved, a live
     run sizes, adds to and trims each pair at its own k from that table and
-    never at the saved k, while every scenario this page shows (the run's
-    primary, and each one the filter bar picks) sizes each pair at one k:
-    no k of the bar shows that sizing, so the clause names none. Where the
-    line says the page shows the rule, the clause says the page shows the
-    rule's other settings there but not its sizing, so the "Skip if
-    closing within" and rebalancing clauses after it read as the bar's
+    never at the saved k, so no k of the bar shows that sizing and the
+    clause names none. On a page whose filter bar offers Per-category k
+    "Yes" (offered), the clause says that choice shows this sizing as this
+    run simulated it: each pair at its own k from the tables this run
+    built. On any other page every scenario sizes each pair at one k:
+    where the line says the page shows the rule, the clause says the page
+    shows the rule's other settings there but not its sizing, so the "Skip
+    if closing within" and rebalancing clauses after it read as the bar's
     choices at its one k. When the page carries the Per-category k Table
     section (the sweep holds per-category k's results, _section_category_k),
-    the clause points there and says, by digest, whether the table this
+    the clause then points there and says, by digest, whether the table this
     run built is the saved one.
 
     Args:
@@ -5932,20 +6051,30 @@ def _live_table_clause(sweep: BacktestSweep, shown: tuple[int | None, bool] | No
         shown (tuple[int | None, bool] | None): As _live_sizing_bar_clause
             takes it: None when this page does not show the live rule at
             all, which the line has already said.
+        offered (bool): Keyword-only. Whether the page's filter bar offers
+            Per-category k "Yes" (its base block's "catk_offer"). False
+            (default) for a page without the bar too.
 
     Returns:
-        str: "; every scenario this page shows sizes each pair at one k, so
-            it shows this rule's other settings but not its sizing" where
-            the line shows the rule, then, on a page with the section, ";
-            the Per-category k Table section below shows the table this run
+        str: On a page that offers "Yes", "; the filter bar's Per-category
+            k Yes shows this sizing as this run simulated it, each pair at
+            its own k from the tables this run built"; otherwise, where the
+            line shows the rule, "; every scenario this page shows sizes
+            each pair at one k, so it shows this rule's other settings but
+            not its sizing". Then, on a page with the section, "; the
+            Per-category k Table section below shows the table this run
             built, which is the saved one" (or "..., <digest>, not the
-            saved one"); "" when neither applies.
+            saved one"); "" when none of these applies.
 
     Raises:
         Nothing. It only reads the sweep.
     """
-    clause = ("" if shown is None else "; every scenario this page shows sizes each pair at "
-              "one k, so it shows this rule's other settings but not its sizing")
+    if offered:
+        clause = ("; the filter bar's Per-category k Yes shows this sizing as this run "
+                  "simulated it, each pair at its own k from the tables this run built")
+    else:
+        clause = ("" if shown is None else "; every scenario this page shows sizes each pair "
+                  "at one k, so it shows this rule's other settings but not its sizing")
     results = sweep.category_k
     if results is not None:
         digest = results.table.digest
@@ -6239,14 +6368,16 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
     (backtester._live_sizing_note) and, where the page shows the rule, how
     its filter bar shows it at that sizing (_live_sizing_bar_clause). When
     the saved defaults hold a per-category k table, a live run sizes each
-    pair at its own k from that table and never at the saved k, and no
-    scenario of this page sizes that way (each sizes every pair at one k):
-    the note names the table by its digest and says its k is unused, and
-    in place of the bar clause _live_table_clause says, where the page
-    shows the rule, that it shows the rule's other settings but not its
-    sizing (so the "Skip if closing within" and rebalancing clauses after
-    it name the bar's choices at its one k), and, on a page with the
-    Per-category k Table section, points there. When the saved defaults
+    pair at its own k from that table and never at the saved k, which no
+    single-k scenario of this page does: the note names the table by its
+    digest and says its k is unused, and in place of the bar clause
+    _live_table_clause says, on a page whose bar offers Per-category k
+    "Yes" ("catk_offer"), that that choice shows this sizing as the run
+    simulated it, and on any other page, where it shows the rule, that it
+    shows the rule's other settings but not its sizing (so the "Skip if
+    closing within" and rebalancing clauses after it name the bar's
+    choices at its one k), and, on a page with the Per-category k Table
+    section, points there. When the saved defaults
     rebalance held pairs or sell, which no primary does,
     it says so too, in that order (backtester._live_rebalance_note and
     _live_sell_note) and, where the page shows the rule, how the filter bar
@@ -6340,11 +6471,14 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
             shown = (index, view.tier_floors)
     # The saved defaults' own sizing when it is not this run's, and where the bar shows it
     note = _live_sizing_note(sweep)
+    # Whether the bar's Per-category k "Yes" shows a saved table's sizing
+    offered = bar is not None and bar.get("catk_offer") is True
     if sweep.live_category_k is not None:
         # Sized from the saved per-category k table (the note names it, and
         # says the saved k is unused): no single-k cell of the bar sizes that
-        # way, so the bar's k and Size cap are never named
-        sizing = f"{note}{_live_table_clause(sweep, shown)}"
+        # way, so the bar's k and Size cap are never named; the bar's
+        # Per-category k "Yes" does, where the page offers it
+        sizing = f"{note}{_live_table_clause(sweep, shown, offered=offered)}"
     else:
         sizing = f"{note}{_live_sizing_bar_clause(sweep, bar, shown)}" if note else ""
     # Rebalancing and selling, which no primary does: each said whenever the
@@ -6855,6 +6989,7 @@ def _section_scenario_explorer(
     unavailable: bool = False,
     own_cap_only: bool = False,
     risk_free: RiskFreeRates | None = None,
+    catk: bool = False,
 ) -> str:
     """
     Build the "Scenario Explorer" HTML section.
@@ -7021,6 +7156,12 @@ def _section_scenario_explorer(
             fallback build's Sharpe and Sortino subtract
             (_explorer_from_sweep); the walk's data already carries them.
             None (default) subtracts nothing.
+        catk (bool): Keyword-only. True on a page with the filter bar: a
+            section that shows its scenarios gains a hidden note above its
+            banner ("catk-scn-note", _catk_note_html), which the page script
+            fills and shows only at the bar's Per-category k "Yes", saying
+            this section still sizes every pair at one k. False (default)
+            adds none.
 
     Returns:
         str: Self-contained HTML section string.
@@ -7240,6 +7381,8 @@ def _section_scenario_explorer(
         title
         # The lost cap axis is said on the page, not only in the log (DR-66)
         + (_EXPLORER_OWN_CAP_HTML if own_cap_only else "")
+        # What this section shows at Per-category k "Yes"
+        + (_catk_note_html("catk-scn-note") if catk else "")
         + f'<div id="scn-banner">{data.banner}</div>'
         + metric_select
         + _fig_html(hfig, height=450, div_id="scn-heatmap")
@@ -7392,10 +7535,11 @@ def _trade_row_head(t: BacktestTrade, color: str, *, own_k: bool = False) -> str
     if t.next_day_volume_share is not None:
         details += f"<br>{t.next_day_volume_share * 100:.1f}% of the next day's volume"
     if own_k:
-        # Per-category k's runs size each trade at a k of its own, which no
-        # select of the bar names: the row says which one, in the k select's
-        # words (two decimals, or the exact k when two decimals would read
-        # another, so 0.996 never reads as 1.00, nor 0.004 as 0.00)
+        # Per-category k's runs (the bar's Per-category k "Yes") size each
+        # trade at a k of its own, which the k select, held at one k, never
+        # names: the row says which one, in the k select's words (two
+        # decimals, or the exact k when two decimals would read another, so
+        # 0.996 never reads as 1.00, nor 0.004 as 0.00)
         details += f"<br>sized at {_k_label(_sized_k(t))}"
     if t.sold:
         # A trade sold before it paid out: each leg's sale, or its payout when
@@ -8063,10 +8207,44 @@ _TIER_SELECT_TITLE = (
     "band's floor; off — the band's floor alone (the spread must still be positive); "
     f"live trading follows {_LIVE_TIER_FLOORS_READ}.")
 
-# The filter bar's "Per-category k" option on this page: "No", every scenario
-# sized at the one k the k select chooses. The menu offers nothing else here,
-# so it is rendered shut and the page script never reads it
+# The filter bar's "Per-category k" options. "No": every scenario sized at the
+# one k the k select chooses. "Yes": the backtest's per-category k runs, each
+# pair sized, added to and trimmed at the k measured for its own Kalshi
+# category and mid-spread band. "Yes" is offered only on a page that can show
+# every value those runs held fixed (_catk_why); the menu is rendered shut,
+# and the page script opens it
 _CATK_OPTION_NO = "No"
+_CATK_OPTION_YES = "Yes"
+# The spread band the runs used (config.CATEGORY_K_FIXED_TOGGLES), as the
+# page's tier-floors-off band options name it: "0-1"
+_CATK_BAND = _band_label(CATEGORY_K_FIXED_TOGGLES["spread_band"])
+# The menu's hover text: what "Yes" shows and which menus it holds still
+_CATK_TITLE = (
+    "Yes shows the backtest's per-category k runs: each pair is sized, added to and trimmed "
+    "at the k measured for its own Kalshi category and mid-spread band, read each week from "
+    f"a table built only from candidates settled before then. Those runs used spread band "
+    f"{_CATK_BAND} with the tier floors off, Skip if closing within off, no selling, any "
+    "price movement, nothing excluded and one size cap, so Yes holds those menus at those "
+    "values and the k select where it stands; Rebalance and Rebalance until pick among the "
+    "runs. No sizes every pair at the one k the k select chooses. From the live dashboard, "
+    "the Trading tab follows the choice: Yes proposes this backtest's table.")
+# Why a page does not offer "Yes", by _catk_why's key: the grey note beside the
+# menu (_CATK_NOT_OFFERED) names the first that applies
+_CATK_WHY = {
+    "not_run": "this backtest did not run per-category k",
+    "unavailable": "this page could not hold its runs; the log says why",
+    "cap": "the size cap its runs used is not on the Size cap menu",
+    "band": f"the Spread band menu has no {_CATK_BAND} band",
+    "tiers": "the Tier floors menu cannot show off",
+    "close": "the Skip if closing within menu cannot show off",
+    "rebalance": "the Rebalance menu cannot show yes",
+    "maturity": "the Rebalance until menu has no choices",
+    "until": "the Rebalance until menu's choices are not its runs'",
+}
+_CATK_NOT_OFFERED = "(Yes is not offered: {why})"
+# The four headline figures' companions at "Yes": the single-k run under the
+# same rules, by the Portfolio Performance cards' keys (_performance_kpis)
+_CATK_SINGLE_FIGURES = ("total_return", "sharpe", "max_drawdown", "win_rate", "trades")
 
 # The filter bar's "Rebalance" options: the run as simulated (no), or the same
 # scenario re-simulated so that, at every weekly run, a held pair is brought
@@ -8924,7 +9102,9 @@ _SYNC_BLOCKED_TEXT = {
 # band as its two ends ("sync_band_value", each end as the shortest number
 # that reads back as it: 0, not the query's 0.0) or "sync_band_none" for 0 to
 # 1; k and Min. days to maturity as the query spells them, which are the
-# table's words too. A choice on the bar changes on the Trading tab only the
+# table's words too; a per-category k table as "Yes" ("sync_catk_yes"), and
+# one an earlier backtest built, which this page cannot show, worded by
+# "sync_catk_earlier". A choice on the bar changes on the Trading tab only the
 # settings the reader chose, so it keeps these. "sync_unshown" goes first
 # when the proposal could not be drawn (a chunk file that cannot be
 # loaded): the bar still shows the scenario before it, and the reader's
@@ -8941,8 +9121,10 @@ _SYNC_APPLY_TEXT = {
     "sync_no_view": "{field} {value} (not shown on this page)",
     "sync_unlisted": "{field}: {value} (not listed on this page)",
     "sync_not_with": "{field} {value} (not shown together with Rebalance yes)",
-    "sync_fields": {"band": "Spread band", "tier": "Tier floors", "k": "k",
-                    "cap": "Size cap", "rebalance": "Rebalance",
+    "sync_catk_earlier": ("{field} {value} (the live defaults use an earlier backtest's "
+                          "table; pick Yes to propose this page's)"),
+    "sync_fields": {"catk": "Per-category k", "band": "Spread band", "tier": "Tier floors",
+                    "k": "k", "cap": "Size cap", "rebalance": "Rebalance",
                     "move": "Min. price movement", "until": "Rebalance until",
                     "sell": "Sell", "days": "Min. days to maturity",
                     "category": _MENU_CAT_LABEL, "tag": _MENU_TAG_LABEL},
@@ -8955,6 +9137,7 @@ _SYNC_APPLY_TEXT = {
     "sync_until_many": "{n} days before maturity",
     "sync_sell_value": "{n}% of potential profit",
     "sync_on": _REBALANCE_OPTION_YES,
+    "sync_catk_yes": _CATK_OPTION_YES,
     "sync_off": "off",
     "sync_any": "any",
 }
@@ -15502,6 +15685,176 @@ def _mix_base(axis: pd.DatetimeIndex, initial_balance: float,
     }
 
 
+def _catk_own_close_off(source: _GridSource, close_off: list | None, own_close) -> bool:
+    """
+    Whether the filter bar can show "Skip if closing within" off with the tier floors off.
+
+    Per-category k's runs bought with that rule off (config.CATEGORY_K_FIXED_TOGGLES),
+    so the bar's "Yes" sets it off. The bar shows off when off is the run's
+    own choice, or when the run worked out off as another choice and the
+    page has that choice's tier-floors-off grid.
+
+    Args:
+        source (_GridSource): The grid walked: its close_own (the run's own
+            choice when the close family is attached, 0 for off) and
+            close_days.
+        close_off (list | None): The other choices' tier-floors-off grids
+            (chunks.close_off_grids(): one per choice of close_days, None for
+            a choice with no view), or None when the page has none.
+        own_close: The run's own choice as the sweep recorded it
+            (BacktestSweep.buy_min_days_to_close: whole days when on, False
+            when off, None when not recorded), read when the close family is
+            not attached.
+
+    Returns:
+        bool: True when off can be shown that way; False otherwise, a
+            choice not recorded included.
+    """
+    own = source.close_own if source.close_own is not None else own_close
+    # The run's own choice as the bar's select names it: "0" for off
+    if _close_own_option(own)[0] == "0":
+        return True
+    if close_off is None or 0 not in source.close_days:
+        return False
+    return close_off[source.close_days.index(0)] is not None
+
+
+def _catk_why(source: _GridSource, ids: dict | None, cap_index: int | None,
+              band_index: int | None, *, off_view: bool, close_off: list | None,
+              own_close, rebalance_view: bool, maturity_view: bool) -> str | None:
+    """
+    Decide whether the filter bar's Per-category k menu offers "Yes", and if not, why.
+
+    "Yes" shows per-category k's runs, which held the spread band, the tier
+    floors, "Skip if closing within", selling, the minimum price movement,
+    the exclusions and the size cap at fixed values
+    (config.CATEGORY_K_FIXED_TOGGLES and the runs' cap) and differ only by
+    their Rebalance choice. The bar sets those values at "Yes", so it is
+    offered only on a page that can show every one of them and can pick
+    every run with its Rebalance and Rebalance until menus. "No selling",
+    "any" price movement and nothing excluded can be shown on every page.
+
+    Args:
+        source (_GridSource): The grid walked: its category_k (the run's
+            per-category k results, None without the four runs),
+            maturity_days and close choices.
+        ids (dict | None): The four runs' chunk ids by run key
+            (_ChunkVisitor.pack_category_k); None when none was packed.
+        cap_index (int | None): The runs' size cap's index among the bar's
+            caps; None when the bar offers no such cap.
+        band_index (int | None): The index of the runs' spread band among
+            the bar's bands; None when the bar offers no such band.
+        off_view (bool): Keyword-only. Whether the page has the tier-floors-off view.
+        close_off (list | None): Keyword-only. The other "Skip if closing
+            within" choices' tier-floors-off grids, or None (_catk_own_close_off).
+        own_close: Keyword-only. The run's own "Skip if closing within"
+            choice as the sweep recorded it (_catk_own_close_off).
+        rebalance_view (bool): Keyword-only. Whether the page shows the
+            Rebalance choices.
+        maturity_view (bool): Keyword-only. Whether the page shows the
+            "Rebalance until" choices.
+
+    Returns:
+        str | None: None when "Yes" is offered; else the first reason that
+            applies, a key of _CATK_WHY: "not_run" (no four runs), "unavailable"
+            (they could not be packed), "cap", "band", "tiers", "close",
+            "rebalance", "maturity", then "until" (Rebalance no, until
+            maturity or one of the menu's "Rebalance until" choices has no run).
+    """
+    if source.category_k is None:
+        return "not_run"
+    if ids is None:
+        return "unavailable"
+    if cap_index is None:
+        return "cap"
+    if band_index is None:
+        return "band"
+    if not off_view:
+        return "tiers"
+    if not _catk_own_close_off(source, close_off, own_close):
+        return "close"
+    if not rebalance_view:
+        return "rebalance"
+    if not maturity_view:
+        return "maturity"
+    # Every choice the two menus can pick names a run: Rebalance no, until
+    # maturity and each "Rebalance until" choice, keyed as the runs are
+    if not {"no", "maturity", *(str(days) for days in source.maturity_days)} <= set(ids):
+        return "until"
+    return None
+
+
+def _catk_text(source: _GridSource, own_close) -> dict:
+    """
+    The words the page script needs for the filter bar's Per-category k menu.
+
+    _filter_payload merges them into the base block's "text" on a page
+    whose grid carries per-category k's runs (source.category_k), whether
+    or not they could be packed and whether or not the page offers "Yes",
+    so a page whose runs could not be packed differs from one whose runs
+    were only by what the runs themselves add; a page without the runs
+    gains none of them (its menu offers "No" alone, and its grey note is
+    rendered by Python).
+
+    Args:
+        source (_GridSource): The grid walked: its maturity_days and, when
+            the run has per-category k's results, their runs' keys.
+        own_close: The run's own "Skip if closing within" choice as the sweep
+            recorded it, read when the close family is not attached (its
+            close_own is then None).
+
+    Returns:
+        dict: "catk_why" (_CATK_WHY: each reason "Yes" is not offered, by
+            key) and "catk_not_offered" (the grey note's template, {why}),
+            "catk_scenario" (the summary line's scenario phrase at "Yes":
+            {where} the band's tier-floors-off phrase, {cap} the runs' cap's
+            words), "catk_rebalance" (run key -> the run's Rebalance
+            choice in words: "Rebalance no", "Rebalance yes until 7 days
+            before maturity"; every key a run or a "Rebalance until" choice
+            can have), "catk_single_label" (the single-k figures' label:
+            {k}, {cap} and {rebalance} the k's, the cap's and the
+            Rebalance choice's words), "catk_single_fallback" (their note
+            when the page has no single-k figures at the picked Rebalance
+            choice, {rebalance} that choice, so they are at Rebalance no's),
+            "catk_single_none" (their note when the page has none at all)
+            and "catk_notes" (the section notes at "Yes", by section:
+            "cards", "kd", "khat" and "explorer", the last two naming the
+            run's own "Skip if closing within" choice).
+    """
+    own = source.close_own if source.close_own is not None else own_close
+    # The run's own choice in the select's words ("7 days", "off" or "not recorded")
+    own_words = _close_own_option(own)[1]
+    runs = getattr(source.category_k, "runs", None) or {}
+    days = {str(d) for d in (*_config.REBALANCE_MATURITY_DAYS, *source.maturity_days) if d}
+    days |= {key for key in runs if key not in ("no", "maturity")}
+    keys = ("no", "maturity", *sorted(days, key=int))
+    return {
+        "catk_why": dict(_CATK_WHY),
+        "catk_not_offered": _CATK_NOT_OFFERED,
+        "catk_scenario": ("{where}, per-category k (each pair at the k of its own category "
+                          "and mid-spread band), {cap}"),
+        # The runs' own words for their Rebalance choice (_category_k_runs_text)
+        "catk_rebalance": {key: _category_k_runs_text((key,)) for key in keys},
+        "catk_single_label": "Single k for every pair ({k}, {cap}, {rebalance}):",
+        "catk_single_fallback": ("This page has no single-k figures for {rebalance}, so "
+                                 "these are at Rebalance no."),
+        "catk_single_none": "This page has no single-k figures under these rules.",
+        "catk_notes": {
+            "cards": ("At Per-category k Yes, these two cards compare k̂ with the one k the "
+                      "bar holds, not with the per-category k tables."),
+            "kd": ("At Per-category k Yes, this section still shows the primary spread band "
+                   "with the tier floors on, every pair sized at the bar's k and size cap."),
+            "khat": (f"At Per-category k Yes, this breakdown shows spread band {_CATK_BAND} "
+                     f"with the tier floors off, at this run's own {_CLOSE_LABEL} "
+                     f"({own_words})."),
+            "explorer": ("At Per-category k Yes, this section still sizes every pair at one "
+                         "k: it shows the spread band, k, size cap and tier floors its own "
+                         f"menus pick, at this run's own {_CLOSE_LABEL} ({own_words}), with "
+                         "no rebalancing."),
+        },
+    }
+
+
 def _filter_payload(
     source: _GridSource,
     chunks: _ChunkVisitor,
@@ -15524,6 +15877,7 @@ def _filter_payload(
     maturity_state: str = "not simulated",
     close_state: str | None = None,
     category_k: dict | None = None,
+    own_close=None,
 ) -> dict:
     """
     Build the base data block the page's filter bar and script read on load.
@@ -15551,8 +15905,10 @@ def _filter_payload(
     page's script needs for them (_close_text). When the chunk visitor
     packed per-category k's four runs (category_k not None), which run is
     in which chunk, where the runs' size cap sits among the bar's caps and
-    the digest of the all-time table, which each run's points name; no
-    select of the bar reads these, so the page shows none of the four runs.
+    the digest of the all-time table, which each run's points name; the
+    bar's Per-category k menu shows the runs at "Yes" where the page offers
+    it ("catk_offer", _catk_why: a page that can show every value the runs
+    held fixed).
     The lists themselves are the chunks, each packed on its own: the script
     inflates one only when a reader chooses that scenario, and only the
     first (the page's own run) is in the page, the others being files
@@ -15639,6 +15995,13 @@ def _filter_payload(
             (_ChunkVisitor.pack_category_k); None (default) when the visitor
             packed none of them, and the block then has no key for them at
             all.
+        own_close: Keyword-only. The run's own "Skip if closing within"
+            choice as the sweep recorded it (BacktestSweep.buy_min_days_to_close:
+            whole days when on, False when off), read where the close family
+            is not attached (source.close_own None): it decides whether the
+            bar can show the choice off for Per-category k "Yes" and names
+            the choice in the sections' notes at "Yes" (_catk_text). None
+            (default): not recorded.
 
     Returns:
         dict: "dates" (the shared axis, ISO dates), "bands" ([{label,
@@ -15675,8 +16038,10 @@ def _filter_payload(
             _NO_EXPLORER twin without the explorer) — _SYNC_BLOCKED_TEXT and
             _SYNC_APPLY_TEXT, the notes on what the Trading tab cannot
             follow or the bar cannot show, with "sync_too_long" worded from
-            the sync target's limits (_sync_too_long_text) — _KHAT_TEXT and
-            _CALIBRATION_TEXT), "styles" (the trade-type
+            the sync target's limits (_sync_too_long_text) — _KHAT_TEXT,
+            _CALIBRATION_TEXT and, when the grid carries per-category k's
+            runs, _catk_text's words for the Per-category k menu), "styles"
+            (the trade-type
             lines' and the k-hat bars' drawing, the k-hat chart's height
             formula and reference line, the KPI cards' default colour and a
             known k-hat's card colour), "khat" (_khat_band per band, in band
@@ -15739,8 +16104,8 @@ def _filter_payload(
             None, per-category k's four runs (each pair sized, added to and
             trimmed at the k of its own Kalshi category and mid-spread band;
             their chunks price each trade's Kelly point at its own k and
-            carry each trade's k, "trade_k"), which no select of the bar
-            reads: "grid_catk" (each run's key in
+            carry each trade's k, "trade_k"), which the bar's
+            Per-category k menu shows at "Yes": "grid_catk" (each run's key in
             backtester.CategoryKResults.runs — "no" for Rebalance no,
             "maturity", "1" and "7" for Rebalance until maturity, 1 day and 7
             days before it — -> its chunk id; two runs that traded equal
@@ -15749,7 +16114,13 @@ def _filter_payload(
             matched, by exact value; null when the bar offers no such cap)
             and "catk_digest" (the 16-hexadecimal-digit digest of the
             all-time per-category k table, config.KTable.digest, the one
-            every run's points name); and the Sell view's:
+            every run's points name); "catk_offer" (whether the bar's
+            Per-category k menu offers "Yes": every value the runs held
+            fixed can be shown here, _catk_why), "catk_why" (null when it
+            does, else the first reason it does not, a key of the text's
+            "catk_why") and "catk_band" (the index in "bands" of the runs'
+            spread band, 0-1, matched by exact value; null when the bar
+            offers no such band); and the Sell view's:
             "sell_blocks" (null without the view, else [Tier floors 0 on / 1
             off][band] -> the number i of the packed block "dash-sell-<i>"
             holding that band's chunk ids ([k][cap] -> one id per sell level
@@ -15795,6 +16166,20 @@ def _filter_payload(
     # the bar's select offers them when one has a view
     grid_close = chunks.close_grids() if close_state is not None else []
     close_view = any(grid is not None for grid in grid_close)
+    # ... and their tier-floors-off twins, which Per-category k "Yes" reads
+    # too: it needs the choice off with the tier floors off
+    close_off = chunks.close_off_grids() if (close_state is not None and off_view) else None
+    # Per-category k's runs' spread band and size cap among the bar's, each
+    # matched by exact value, as the live defaults' are, and whether the
+    # bar's Per-category k menu offers "Yes" (None) or why not
+    catk_band = next((i for i, band in enumerate(source.bands)
+                      if band == CATEGORY_K_FIXED_TOGGLES["spread_band"]), None)
+    catk_cap = (None if source.category_k is None else
+                next((i for i, cap in enumerate(source.caps)
+                      if cap == source.category_k.size_cap), None))
+    catk_why = _catk_why(source, category_k, catk_cap, catk_band, off_view=off_view,
+                         close_off=close_off, own_close=own_close,
+                         rebalance_view=rebalance_view, maturity_view=maturity_view)
     # Per band, its k-hat population broken down like its trades
     # (_khat_band) — each group with its k-hat − k, Brier score and log loss
     # at every k of the bar, for the performance section's cards
@@ -15855,6 +16240,9 @@ def _filter_payload(
                  "sync_too_long": _sync_too_long_text(sync or _sync_limits()),
                  **_KHAT_TEXT,
                  **_CALIBRATION_TEXT,
+                 # The Per-category k menu's words, on a page whose grid
+                 # carries the runs (packed or not)
+                 **({} if source.category_k is None else _catk_text(source, own_close)),
                  "unfiltered": " " + _bar_reach(kd is not None, explorer,
                                                 explorer_caps=explorer_caps,
                                                 explorer_tiers=explorer_tiers)
@@ -15944,7 +16332,7 @@ def _filter_payload(
             "close": list(source.close_days),
             "close_own": source.close_own,
             "grid_close": grid_close,
-            "grid_close_off": chunks.close_off_grids() if off_view else None,
+            "grid_close_off": close_off,
             "close_state": "shown" if close_view else close_state,
             "close_text": _close_text(list(source.close_days)),
         }),
@@ -15953,10 +16341,15 @@ def _filter_payload(
         # none equal to it) and the all-time table's digest
         **({} if category_k is None else {
             "grid_catk": dict(category_k),
-            "catk_cap": next((i for i, cap in enumerate(source.caps)
-                              if cap == source.category_k.size_cap), None),
+            "catk_cap": catk_cap,
             "catk_digest": source.category_k.table.digest,
         }),
+        # Whether the bar's Per-category k menu offers "Yes", the first
+        # reason it does not (a key of the text's "catk_why") and the index
+        # of the runs' spread band among the bar's
+        "catk_offer": catk_why is None,
+        "catk_why": catk_why,
+        "catk_band": catk_band,
         # The Sell view: which packed block holds each band's chunk ids
         # (null without the view), the levels' and minimums' names, and why a
         # page has none
@@ -16282,12 +16675,14 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
     """
     Render the sticky filter bar: eleven <select>s, two check-box menus, its notes and a summary line.
 
-    First, Per-category k, which on this page offers "No" alone
-    (_CATK_OPTION_NO: every scenario sized at the one k the k select
-    chooses). It is there so the bar names its controls in the Trading
-    tab's order and words; it is rendered shut, the script never opens or
-    reads it, and it takes no part in what the page shows or tells the
-    Trading tab. Then
+    First, Per-category k, in the Trading tab's place and words: "No"
+    (_CATK_OPTION_NO, value "off", selected: every scenario sized at the
+    one k the k select chooses) and, on a page whose payload offers it
+    ("catk_offer", _catk_why), "Yes" (_CATK_OPTION_YES, value "yes":
+    per-category k's runs, each pair at its own k), its title saying what
+    "Yes" shows and holds (_CATK_TITLE). A page that does not offer "Yes"
+    puts a grey note beside it (flt-catk-note) naming the first reason
+    ("catk_why": _CATK_WHY's words in _CATK_NOT_OFFERED). Then
     Spread band, Tier floors, k, Size cap, Skip if closing within,
     Rebalance, Min. price movement, Rebalance until, Sell and Min. days to
     maturity choose the scenario —
@@ -16577,6 +16972,16 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
         button=_MENU_TAG_NONE, title=_MENU_TAG_TITLE)
     scenario = _scenario_phrase(payload["bands"][pb]["where"], payload["ks"][pk]["text"],
                                 payload["caps"][pc]["text"])
+    # Per-category k: "No" (selected), and "Yes" where the payload offers it;
+    # else a grey note naming the first reason it does not
+    catk_offer = payload.get("catk_offer") is True
+    catk_opts = (f'<option value="off" selected>{html.escape(_CATK_OPTION_NO)}</option>'
+                 + (f'<option value="yes">{html.escape(_CATK_OPTION_YES)}</option>'
+                    if catk_offer else ""))
+    catk_why = _CATK_WHY.get(payload.get("catk_why"), _CATK_WHY["not_run"])
+    catk_note = ("" if catk_offer else
+                 '&nbsp;<span id="flt-catk-note" style="color:#9E9E9E; font-size:13px;">'
+                 f"{html.escape(_CATK_NOT_OFFERED.format(why=catk_why))}</span>")
     summary = html.escape(_filter_summary_text(
         payload["text"], scenario, True, None, count(_ALL_VIEW), count(_ALL_VIEW)))
     return (
@@ -16585,10 +16990,10 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
         ' font-size:14px;">'
         # The two check-box menus' styling
         f'{_MENU_STYLE}'
-        # Per-category k: "No" alone on this page, shut, never read by the script
-        f'<label>Per-category k: <select id="flt-catk" disabled autocomplete="off">'
-        f'<option value="off" selected>{html.escape(_CATK_OPTION_NO)}</option></select>'
-        '</label>&nbsp;&nbsp;'
+        # Per-category k: "No", and "Yes" where this page can show its runs
+        f'<label>Per-category k: <select id="flt-catk" disabled autocomplete="off" '
+        f'title="{html.escape(_CATK_TITLE)}">{catk_opts}</select></label>'
+        f'{catk_note}&nbsp;&nbsp;'
         f'<label>Spread band: <select id="flt-band" disabled autocomplete="off">'
         f'{options(payload["bands"], pb)}</select></label>&nbsp;&nbsp;'
         f'<label>Tier floors: <select id="flt-tier" disabled autocomplete="off" '
@@ -16834,7 +17239,23 @@ def _pack_text(raw: str) -> str:
 # knows no proposal that names them), and once told the shut selects show
 # the values the bar knows (keepShut). Like Rebalance it reaches neither
 # the k-hat figures, the interval-discount section nor the scenario
-# explorer. Only the page's first
+# explorer. The Per-category k select (flt-catk, SHOWN[12]) opens only on a
+# page that offers "Yes" (D.catk_offer, with D.grid_catk). At "Yes" the
+# sections show per-category k's runs, each pair at the k of its own
+# category and mid-spread band: Rebalance and "Rebalance until" pick among
+# the four runs (catkKey), and every other select and both menus are shut on
+# the values those runs held (holdCatk, setHeld), k on its own value, unused;
+# "Skip if closing within" then reads the run's own choice everywhere
+# (closeAt). Beside the performance cards the single k's figures under the
+# same rules are shown for comparison (renderCatk, compareChunk), and each
+# section that cannot follow the choice says what it shows
+# (D.text.catk_notes). "No" opens every select again on those values, the
+# size cap alone going back to the Trading tab's. Framed, "Yes" tells the
+# Trading tab this page's table (D.catk_digest) with every value its runs
+# held (catkPairs); a held select picked at "No" tells per-category k off;
+# and a proposal naming this page's table opens the bar at "Yes", while one
+# naming another table is named in the red note and kept by every choice
+# that leaves the held values as they are (breaksHeld). Only the page's first
 # chunk (the run's own scenario) is a block in the page; a chunk at or past
 # D.inline_chunks, every other scenario's and the Sell select's, is a file in
 # D.sidecar_dir, loaded through a <script src> element whose one call to
@@ -16992,6 +17413,12 @@ _FILTER_JS = r"""
   // (a value naming D.close[i]); open only on a page whose base block shows
   // some other choice (closeShown)
   var closeSel = document.getElementById('flt-close');
+  // "Per-category k": the scenarios the other selects pick, every pair at
+  // the one k the k select chooses ("off", No), or per-category k's runs,
+  // each pair at the k of its own category and mid-spread band ("yes",
+  // D.grid_catk). Open only on a page that offers Yes (D.catk_offer); a page
+  // built without the menu has none, and reads as No throughout
+  var catkSel = document.getElementById('flt-catk');
   if (!dataEl || !bandSel || !tierSel || !kSel || !capSel || !closeSel || !rebalanceSel
       || !moveSel || !untilSel || !sellSel || !daysSel || !catMenu || !tagMenu || !catAll
       || !tagAll) {
@@ -17002,8 +17429,13 @@ _FILTER_JS = r"""
   // choice the reader makes and takes the Trading tab's proposal from. A page
   // opened on its own is its own parent, and tells and takes nothing
   var FRAMED = !!window.parent && window.parent !== window;
-  var SELECTS = [bandSel, tierSel, kSel, capSel, closeSel, rebalanceSel, moveSel, untilSel,
-                 sellSel, daysSel];
+  var SELECTS = (catkSel ? [catkSel] : []).concat([bandSel, tierSel, kSel, capSel, closeSel,
+                                                   rebalanceSel, moveSel, untilSel, sellSel,
+                                                   daysSel]);
+  // The selects Per-category k "Yes" shuts on the values its runs held
+  // (holdCatk): every one but Rebalance and "Rebalance until", which pick
+  // among the runs, and Per-category k itself
+  var HELD = [bandSel, tierSel, kSel, capSel, closeSel, moveSel, sellSel, daysSel];
   // The selects whose results exist for the run's own "Skip if closing
   // within" choice only: shut, keeping their values, at any other (refreshClose)
   var GREYED = [rebalanceSel, moveSel, untilSel, sellSel, daysSel];
@@ -17021,8 +17453,9 @@ _FILTER_JS = r"""
   // ("none", or a level's index), the Min. days to maturity choice (an index
   // into D.sell_days), the Min. price movement choice ("0" for any, or a
   // minimum's place in D.moves plus one), the "Rebalance until" choice
-  // ("0" for maturity, or a choice's place in D.maturity plus one) and the
-  // "Skip if closing within" choice (its days, as the select's value).
+  // ("0" for maturity, or a choice's place in D.maturity plus one), the
+  // "Skip if closing within" choice (its days, as the select's value) and
+  // the Per-category k choice ("off" / "yes").
   // SELL: every Sell block ("dash-sell-<i>")
   // inflated or inflating, by i — one band's chunk ids under one Tier floors
   // setting at every sell level and minimum of days, inflated the first time
@@ -17048,8 +17481,8 @@ _FILTER_JS = r"""
   // each field's values (parseQuery) — the last one the tab page sent
   // (applyQuery), or the last query the bar told it (refreshSync), which the
   // Trading tab then shows — or null before either. PICKED: the settings the
-  // reader has chosen on the bar since then, by name ("tier", "band", "k",
-  // "cap", "close", "rebalance", "move", "until", "sell", "days", and
+  // reader has chosen on the bar since then, by name ("catk", "tier", "band",
+  // "k", "cap", "close", "rebalance", "move", "until", "sell", "days", and
   // "names" for the two menus); PENDING: those of a choice not drawn yet, added to PICKED
   // once it is and dropped when it is put back. A choice tells each setting
   // the reader picked as the bar shows it and every other one as the Trading
@@ -17065,16 +17498,20 @@ _FILTER_JS = r"""
   // page then takes that choice, or sends the Trading tab's proposal back
   // with its number
   var TOLD = 0;
-  var SETTINGS = ['tier', 'band', 'k', 'cap', 'close', 'rebalance', 'move', 'until', 'sell',
-                  'days', 'names'];
+  var SETTINGS = ['catk', 'tier', 'band', 'k', 'cap', 'close', 'rebalance', 'move', 'until',
+                  'sell', 'days', 'names'];
   // The trading page's single-valued fields in its query's order, each with
-  // the setting a reader picks it by. "Skip if closing within"
+  // the setting a reader picks it by. Per-category k (category_k, setting
+  // "catk") goes first: "off", or a per-category k table's digest (at Yes,
+  // that of the table this page's runs read, D.catk_digest). "Skip if
+  // closing within"
   // (buy_min_days_to_close, setting "close") goes as the bar shows it only
   // from a page that shows its other choices (barValues), and only once the
   // reader picked it or a proposal could not be drawn (syncPairs,
   // applyFailed); otherwise it goes as the Trading tab has it, or is left
   // out when the bar knows no proposal that names it
-  var SYNC_FIELDS = [['tier_floors', 'tier'], ['spread_min', 'band'], ['spread_max', 'band'],
+  var SYNC_FIELDS = [['category_k', 'catk'], ['tier_floors', 'tier'],
+                     ['spread_min', 'band'], ['spread_max', 'band'],
                      ['k', 'k'], ['size_cap', 'cap'], ['rebalance', 'rebalance'],
                      ['min_price_move', 'move'], ['rebalance_min_days_to_maturity', 'until'],
                      ['sell_at', 'sell'], ['sell_min_days', 'days'],
@@ -17178,10 +17615,28 @@ _FILTER_JS = r"""
   function closeKnown() {
     return !!(D && D.close && typeof D.close_own === 'number' && D.close_text);
   }
+  // The Per-category k choice c reads "yes" only on a page whose base block
+  // offers it (D.catk_offer, with its runs' chunk ids, D.grid_catk); the
+  // select stays shut on No on any other
+  function catkAt(c) { return !!(D && D.catk_offer && D.grid_catk && c === 'yes'); }
+  function catkVal() { return catkSel ? catkSel.value : 'off'; }
+  function catkOn() { return catkAt(catkVal()); }
+  // The key of per-category k's run for a Rebalance choice r and a
+  // "Rebalance until" choice u (D.grid_catk's keys, D.text.catk_rebalance's
+  // too): "no", "maturity", or the days of the until choice
+  function catkKey(r, u) {
+    if (!rebalanceOn(r)) { return 'no'; }
+    var ui = untilAt(r, u);
+    return ui > 0 ? String(D.maturity[ui - 1].value) : 'maturity';
+  }
   // The "Skip if closing within" choice x (a select value: whole days) as its
   // place in D.close, or null for the run's own choice, for anything else,
-  // and on a page that shows no other choice
-  function closeAt(x) {
+  // on a page that shows no other choice, and at Per-category k choice c
+  // "Yes": there the select shows off, the rule the runs bought under, and
+  // every other select reads as at the run's own choice (Rebalance and
+  // "Rebalance until" open, the runs' own chunks drawn)
+  function closeAt(x, c) {
+    if (catkAt(c)) { return null; }
     if (!closeShown() || typeof x !== 'string' || !/^[0-9]+$/.test(x)) { return null; }
     var i = D.close.indexOf(parseInt(x, 10));
     return i >= 0 ? i : null;
@@ -17195,11 +17650,14 @@ _FILTER_JS = r"""
   }
   // The chunk id of a scenario: band b, k, cap c, Tier floors choice t, Sell
   // choice s, Min. days choice d, Rebalance choice r, Min. price movement
-  // choice m, "Rebalance until" choice u and "Skip if closing within" choice
-  // x. At a choice x other than the run's own the id is that choice's own, in
-  // its grid under t (closeGridAt), and r, m, u, s and d are not read: its
-  // runs neither rebalance nor sell, and a missing grid or cell is null —
-  // never another choice's chunk, nor the main grid's. Three results: an id; null for
+  // choice m, "Rebalance until" choice u, "Skip if closing within" choice x
+  // and Per-category k choice catk. At catk "Yes" the id is the run of
+  // per-category k that r and u pick (D.grid_catk, catkKey), the other
+  // choices not read: its runs held them. At a choice x other than the
+  // run's own the id is that choice's own, in its grid under t
+  // (closeGridAt), and r, m, u, s and d are not read: its runs neither
+  // rebalance nor sell, and a missing grid or cell is null — never another
+  // choice's chunk, nor the main grid's. Three results: an id; null for
   // a scenario the run never simulated (a whole grid missing included, and
   // any sell level of a run that rebalances, which the page never builds);
   // or undefined while a sell level's band block is not yet inflated
@@ -17212,8 +17670,12 @@ _FILTER_JS = r"""
   // minimum's in the scenario's cell of moveGridAt's grid (null when the
   // page holds no such grid), or the rebalancing cell's own where that cell
   // is null.
-  function chunkAt(b, k, c, t, s, d, r, m, u, x) {
-    var xi = closeAt(x);
+  function chunkAt(b, k, c, t, s, d, r, m, u, x, catk) {
+    if (catkAt(catk)) {
+      var run = D.grid_catk[catkKey(r, u)];
+      return typeof run === 'number' ? run : null;
+    }
+    var xi = closeAt(x, catk);
     if (xi !== null) {
       var cg = closeGridAt(t, xi);
       var own = cg && cg[b] && cg[b][k] ? cg[b][k][c] : null;
@@ -17259,11 +17721,31 @@ _FILTER_JS = r"""
   function cellChunk() {
     return chunkAt(bandIndex(), kIndex(), capIndex(), tierSel.value, sellSel.value,
                    daysSel.value, rebalanceSel.value, moveSel.value, untilSel.value,
-                   closeSel.value);
+                   closeSel.value, catkVal());
   }
   // The select names a "Skip if closing within" choice other than the run's
   // own, whose runs neither rebalance nor sell
-  function closeOther() { return closeAt(closeSel.value) !== null; }
+  function closeOther() { return closeAt(closeSel.value, catkVal()) !== null; }
+  // At Per-category k "Yes", the scenario its figures are compared with:
+  // the same rules (spread band 0-1, no tier floors, "Skip if closing
+  // within" off, no sell level, any price movement, the runs' size cap) with
+  // every pair at the bar's one k. Off is the run's own "Skip if closing
+  // within" choice, or another: then only its Rebalance no run exists. So
+  // the run at the Rebalance and "Rebalance until" choices shown where the
+  // page holds it, else at Rebalance no (fallback true while those choices
+  // name a rebalancing run); id null where the page holds neither. key: the
+  // run's key as catkKey writes it
+  function compareChunk() {
+    var b = D.catk_band, k = SHOWN[1], c = D.catk_cap, r = SHOWN[6], u = SHOWN[10];
+    var ownOff = closeAt('0', 'off') === null;
+    if (rebalanceOn(r) && ownOff) {
+      var mine = chunkAt(b, k, c, 'off', 'none', '0', r, '0', u, '0', 'off');
+      if (typeof mine === 'number') { return {id: mine, key: catkKey(r, u), fallback: false}; }
+    }
+    var no = chunkAt(b, k, c, 'off', 'none', '0', 'no', '0', '0', '0', 'off');
+    return {id: typeof no === 'number' ? no : null, key: 'no',
+            fallback: typeof no === 'number' && rebalanceOn(r)};
+  }
   // The page as rendered: the primary scenario with the tier floors on and
   // Rebalance no
   function primaryChunk() { var p = D.primary; return D.grid[p[0]][p[1]][p[2]]; }
@@ -17294,9 +17776,9 @@ _FILTER_JS = r"""
   // then go as the Trading tab has them, never as the shut selects read.
   // Each number as the base block holds it.
   function barValues(band, k, cap) {
-    var out = {tier_floors: offAt(SHOWN[5]) ? 'off' : 'on', spread_min: band[0],
-               spread_max: band[1], k: k, size_cap: cap};
-    var xi = closeAt(SHOWN[11]);
+    var out = {category_k: 'off', tier_floors: offAt(SHOWN[5]) ? 'off' : 'on',
+               spread_min: band[0], spread_max: band[1], k: k, size_cap: cap};
+    var xi = closeAt(SHOWN[11], SHOWN[12]);
     if (closeShown()) {
       var days = xi === null ? D.close_own : D.close[xi];
       if (typeof days === 'number') { out.buy_min_days_to_close = days === 0 ? 'off' : days; }
@@ -17364,6 +17846,7 @@ _FILTER_JS = r"""
     if (!D || !D.sync || !SHOWN) { return null; }
     var band = D.bands[SHOWN[0]].value, k = D.ks[SHOWN[1]].value, cap = D.caps[SHOWN[2]].value;
     if (!band || !(k > 0) || !(cap > 0)) { return null; }
+    if (catkAt(SHOWN[12])) { return catkPairs(); }
     var bar = barValues(band, k, cap);
     // The fields of a view the page lacks, while picked
     var unseen = {min_price_move: !D.grid_move && rebalanceOn(SHOWN[6])};
@@ -17384,27 +17867,82 @@ _FILTER_JS = r"""
       }
     }
     if (out.sell_at === 'off' && out.sell_min_days !== undefined) { out.sell_min_days = 'off'; }
+    function categoryAt(i) { return D.categories[i]; }
+    function tagAt(i) { return subName(i, true); }
+    var names = [];
+    if (TRADING === null || PICKED.names) {
+      var sent = syncLists(SHOWN[3], SHOWN[4]);
+      sent.cats.forEach(function(ci) { names.push(['exclude_category', D.categories[ci]]); });
+      unlistedIn('exclude_category', D.categories.length, categoryAt).forEach(function(name) {
+        names.push(['exclude_category', name]);
+      });
+      sent.tags.forEach(function(si) { names.push(['exclude_tag', subName(si, true)]); });
+      unlistedIn('exclude_tag', D.subcats.length, tagAt).forEach(function(name) {
+        names.push(['exclude_tag', name]);
+      });
+    } else {
+      ['exclude_category', 'exclude_tag'].forEach(function(field) {
+        (TRADING[field] || []).forEach(function(name) { names.push([field, name]); });
+      });
+    }
+    // The Trading tab's table kept (category_k not picked) while what goes
+    // with it moves a value its runs held: per-category k goes as off, as
+    // the bar shows it, since the server refuses a table beside such a value
+    if (out.category_k !== 'off' && breaksHeld(out, names.length)) { out.category_k = 'off'; }
     var q = [];
     SYNC_FIELDS.forEach(function(f) {
       if (out[f[0]] !== undefined) { q.push([f[0], out[f[0]]]); }
     });
-    function categoryAt(i) { return D.categories[i]; }
-    function tagAt(i) { return subName(i, true); }
-    if (TRADING === null || PICKED.names) {
-      var sent = syncLists(SHOWN[3], SHOWN[4]);
-      sent.cats.forEach(function(ci) { q.push(['exclude_category', D.categories[ci]]); });
-      unlistedIn('exclude_category', D.categories.length, categoryAt).forEach(function(name) {
-        q.push(['exclude_category', name]);
-      });
-      sent.tags.forEach(function(si) { q.push(['exclude_tag', subName(si, true)]); });
-      unlistedIn('exclude_tag', D.subcats.length, tagAt).forEach(function(name) {
-        q.push(['exclude_tag', name]);
-      });
-    } else {
-      ['exclude_category', 'exclude_tag'].forEach(function(field) {
-        (TRADING[field] || []).forEach(function(name) { q.push([field, name]); });
-      });
+    q = q.concat(names);
+    if (typeof D.sync.source === 'string' && D.sync.source !== '') {
+      q.push(['source', D.sync.source]);
     }
+    return q;
+  }
+  // Whether these fields (by the query's names, a field left out counting
+  // as kept) and a count of excluded names break a value per-category k's
+  // runs held (config.CATEGORY_K_FIXED_TOGGLES, as the trading page spells
+  // them): no tier floors, spread band 0 to 1, "Skip if closing within",
+  // the minimum price movement, the sell level and its minimum of days all
+  // off, and nothing excluded
+  function breaksHeld(out, excluded) {
+    function is(name, values) {
+      var v = out[name];
+      return v === undefined || values.indexOf(String(v)) >= 0;
+    }
+    function at(name, x) {
+      return out[name] === undefined || queryNumber(String(out[name])) === x;
+    }
+    return excluded > 0 || !is('tier_floors', ['off']) || !at('spread_min', 0)
+      || !at('spread_max', 1) || !is('buy_min_days_to_close', ['off', '0'])
+      || !is('min_price_move', ['off']) || !is('sell_at', ['off'])
+      || !is('sell_min_days', ['off']);
+  }
+  // The query's [field, value] pairs at Per-category k "Yes", whatever the
+  // reader picked: category_k as the digest of the table this page's runs
+  // read (D.catk_digest); every value those runs held, as they held it —
+  // no tier floors, spread band 0 to 1, "Skip if closing within" off,
+  // no minimum price movement, no sell level and no minimum of days, and no
+  // category or tag excluded; the Rebalance choice and its "Rebalance until"
+  // days as the bar shows them; and k and the size cap as the Trading tab
+  // has them (TRADING): live runs at Yes read no k, and the cap the runs
+  // used is this page's, not the Trading tab's. Before the Trading tab's
+  // proposal is known, k and the size cap go as the bar shows them (its k
+  // and the runs' cap), as they do at No: the trading page needs both
+  function catkPairs() {
+    var band = D.bands[D.catk_band].value, theirs = TRADING || {};
+    var ui = untilAt(SHOWN[6], SHOWN[10]);
+    var out = {category_k: D.catk_digest, tier_floors: 'off', spread_min: band[0],
+               spread_max: band[1], buy_min_days_to_close: 'off', min_price_move: 'off',
+               sell_at: 'off', sell_min_days: 'off',
+               rebalance: rebalanceOn(SHOWN[6]) ? 'on' : 'off',
+               rebalance_min_days_to_maturity: ui > 0 ? D.maturity[ui - 1].value : 0};
+    out.k = theirs.k ? theirs.k[0] : D.ks[parseInt(SHOWN[1], 10)].value;
+    out.size_cap = theirs.size_cap ? theirs.size_cap[0] : D.caps[D.catk_cap].value;
+    var q = [];
+    SYNC_FIELDS.forEach(function(f) {
+      if (out[f[0]] !== undefined) { q.push([f[0], out[f[0]]]); }
+    });
     if (typeof D.sync.source === 'string' && D.sync.source !== '') {
       q.push(['source', D.sync.source]);
     }
@@ -17565,7 +18103,7 @@ _FILTER_JS = r"""
       TRADING = parseQuery(told);
       PICKED = {};
       UNSHOWN = false;
-      if (closeAt(SHOWN[11]) !== null) { keepShut(); }
+      if (closeAt(SHOWN[11], SHOWN[12]) !== null) { keepShut(); }
     }
     setText('flt-sync-note', why === null ? proposalNote(wanted(TRADING).missing) : why);
     settled(told);
@@ -17635,11 +18173,12 @@ _FILTER_JS = r"""
   }
   // The run's own scenario: its cell, with the tiers on — or off at a band
   // the tiers do not reach (D.tier_binds false), whose off view IS that run —
-  // Rebalance no, no sell level and the run's own "Skip if closing within"
-  // choice (a run that rebalances or sells, or applies another choice, is
-  // never the run as rendered)
+  // Rebalance no, no sell level, the run's own "Skip if closing within"
+  // choice and Per-category k No (a run that rebalances or sells, applies
+  // another choice, or sizes each pair at its own k, is never the run as
+  // rendered)
   function isPrimary() {
-    return isPrimaryCell() && !closeOther() && !rebalanceOn(rebalanceSel.value)
+    return isPrimaryCell() && !catkOn() && !closeOther() && !rebalanceOn(rebalanceSel.value)
       && sellAt(sellSel.value) === null && (!tiersOff() || !D.tier_binds[bandIndex()]);
   }
   function list() { return C ? C.list : null; }
@@ -18263,9 +18802,17 @@ _FILTER_JS = r"""
   // that level's phrase and the phrase of the Min. days choice d. At a "Skip
   // if closing within" choice x other than the run's own (left out: the
   // run's own), whose runs neither rebalance nor sell, it is closed by that
-  // choice's phrase instead (D.close_text.phrases)
-  function scenarioAt(b, k, c, t, s, d, r, m, u, x) {
-    var xi = closeAt(x);
+  // choice's phrase instead (D.close_text.phrases). At Per-category k choice
+  // catk "Yes" it is Python's per-category k phrase (D.text.catk_scenario:
+  // the band, no k, the cap), closed by the rebalancing phrases alone: its
+  // runs sell nothing and wait for no price movement
+  function scenarioAt(b, k, c, t, s, d, r, m, u, x, catk) {
+    if (catkAt(catk)) {
+      var ri = untilAt(r, u);
+      return fill(D.text.catk_scenario, {where: bandsAt(t)[b].where, cap: D.caps[c].text})
+        + (rebalanceOn(r) ? D.text.rebalance + (ri > 0 ? D.maturity[ri - 1].phrase : '') : '');
+    }
+    var xi = closeAt(x, catk);
     if (xi !== null) { r = 'no'; s = 'none'; }
     var level = sellAt(s), mi = moveAt(r, m), ui = untilAt(r, u);
     return fill(D.text.scenario, {where: bandsAt(t)[b].where, k: D.ks[k].text,
@@ -18279,7 +18826,7 @@ _FILTER_JS = r"""
   function scenario() {
     return scenarioAt(bandIndex(), kIndex(), capIndex(), tierSel.value, sellSel.value,
                       daysSel.value, rebalanceSel.value, moveSel.value, untilSel.value,
-                      closeSel.value);
+                      closeSel.value, catkVal());
   }
   // The summary line: the templates _filter_summary_text fills for the view
   // Python rendered, filled here for every other one. With any tick it
@@ -18297,8 +18844,11 @@ _FILTER_JS = r"""
     } else if (noTicks(excluded, tags)) {
       text = fill(T.all, {scenario: scenario(), count: trades(v.n)});
       // Any other scenario closes on Python's other_scenario note — and the
-      // primary cell with the tiers off at a binding band on other_run
-      if (!isPrimary()) { text += isPrimaryCell() ? T.other_run : T.other_scenario; }
+      // primary cell with the tiers off at a binding band, and per-category
+      // k's runs (no one k), on other_run
+      if (!isPrimary()) {
+        text += isPrimaryCell() || catkOn() ? T.other_run : T.other_scenario;
+      }
     } else if (!atomsOf(excluded, tags).length) {
       // Nothing left: every category left out, or every tag of those kept
       // ticked
@@ -18791,7 +19341,7 @@ _FILTER_JS = r"""
   function markCloseOptions() {
     if (!closeShown()) { return; }
     for (var i = 0; i < closeSel.options.length; i++) {
-      var at = closeAt(closeSel.options[i].value);
+      var at = closeAt(closeSel.options[i].value, 'off');
       if (at !== null) { closeSel.options[i].disabled = !closeGridAt(tierSel.value, at); }
     }
   }
@@ -18815,6 +19365,7 @@ _FILTER_JS = r"""
     // both return at once on a page that lacks their elements or data
     renderKhatCards();
     renderKd();
+    renderCatk();
     // The Scenario Explorer's selects follow the scenario ON SCREEN (SHOWN),
     // named by its option labels (Python's _band_option, _k_option and
     // _cap_option name both grids — the band always by its tier-on label,
@@ -18827,6 +19378,51 @@ _FILTER_JS = r"""
       window.dashScenarioSelect(D.bands[SHOWN[0]].label, D.ks[SHOWN[1]].label,
                                 D.caps[SHOWN[2]].label, SHOWN[5]);
     }
+  }
+
+  // At Per-category k "Yes" (SHOWN[12]): each section that cannot follow it
+  // shows its one-line note (D.text.catk_notes, by the note's section), and
+  // the single-k figures beside the performance cards show the run
+  // compareChunk names — its label, its whole-run figures as the cards show
+  // theirs (each "catk-single-<key>" from v.kpi's key), and a note when that
+  // run is at Rebalance no in place of the choices shown, or when the page
+  // holds none. At No all of it is hidden. CATK numbers each fill, so
+  // figures arriving after a later one are dropped; a chunk that cannot be
+  // loaded leaves its figures a dash, with the reason as the note
+  var CATK = 0, DASH = '\u2014';
+  var CATK_NOTES = [['catk-cards-note', 'cards'], ['catk-kd-note', 'kd'],
+                    ['catk-khat-note', 'khat'], ['catk-scn-note', 'explorer']];
+  function renderCatk() {
+    var on = catkAt(SHOWN[12]), seq = ++CATK;
+    CATK_NOTES.forEach(function(entry) {
+      var el = byId(entry[0]);
+      if (!el) { return; }
+      if (on) { el.textContent = D.text.catk_notes[entry[1]]; }
+      el.style.display = on ? '' : 'none';
+    });
+    var box = byId('catk-single');
+    if (!box) { return; }
+    box.style.display = on ? '' : 'none';
+    if (!on) { return; }
+    var T = D.text, cmp = compareChunk();
+    // A dash in each figure until the run's chunk is in (every key a view's
+    // figures have, as the empty view lists them)
+    Object.keys(D.empty.kpi).forEach(function(key) { setText('catk-single-' + key, DASH); });
+    setText('catk-single-label', fill(T.catk_single_label, {
+      k: D.ks[SHOWN[1]].label, cap: D.caps[SHOWN[2]].label,
+      rebalance: T.catk_rebalance[cmp.key]}));
+    setText('catk-single-note', cmp.id === null ? T.catk_single_none
+      : (cmp.fallback ? fill(T.catk_single_fallback,
+                             {rebalance: T.catk_rebalance[catkKey(SHOWN[6], SHOWN[10])]})
+                      : ''));
+    if (cmp.id === null) { return; }
+    load(cmp.id).then(function(chunk) {
+      if (seq !== CATK) { return; }
+      var v = viewFor(chunk, [], []);
+      Object.keys(v.kpi).forEach(function(key) { setText('catk-single-' + key, v.kpi[key]); });
+    }, function(err) {
+      if (seq === CATK) { setText('catk-single-note', String(err)); }
+    });
   }
 
   // A block is gzip-compressed JSON in base64 (_pack_text), inflated by the
@@ -18948,8 +19544,9 @@ _FILTER_JS = r"""
   // Sell is set to no level and shut, and it opens again when Rebalance goes
   // back to no. A page without the Sell view keeps Sell shut. The Min. days,
   // Min. price movement and "Rebalance until" selects are opened or shut to
-  // match, and then all five as the "Skip if closing within" choice says
-  // (refreshClose).
+  // match, then all five as the "Skip if closing within" choice says
+  // (refreshClose), and then every select as the Per-category k choice says
+  // (holdCatk).
   function refreshSell() {
     if (D && D.sell_blocks) {
       var shut = rebalanceOn(rebalanceSel.value);
@@ -18960,6 +19557,50 @@ _FILTER_JS = r"""
     refreshMove();
     refreshUntil();
     refreshClose();
+    holdCatk();
+  }
+  // At Per-category k "Yes" the selects its runs held (HELD) are shut on the
+  // values those runs used, and both menus too, nothing ticked; Rebalance
+  // and "Rebalance until" stay open (refreshClose and refreshUntil opened
+  // them as at the run's own "Skip if closing within" choice), since they
+  // pick among the runs. At No the band, k and size cap selects open again,
+  // the Tier floors and "Skip if closing within" ones as the page's views
+  // say (as the page opened them when it loaded) and both menus too; the
+  // others are left as the steps before this one set them. Nothing changes
+  // on a page that does not offer Yes
+  function holdCatk() {
+    if (!D || !catkSel || !catkAt('yes')) { return; }
+    if (catkOn()) {
+      HELD.forEach(function(s) { s.disabled = true; });
+      menusDisabled(true);
+      return;
+    }
+    bandSel.disabled = false;
+    kSel.disabled = false;
+    capSel.disabled = false;
+    tierSel.disabled = !D.grid_off;
+    closeSel.disabled = !closeShown();
+    menusDisabled(false);
+  }
+  // Per-category k "Yes" picked: every select its runs held is set to the
+  // value they used — spread band 0-1 (D.catk_band) with the tier floors
+  // off, "Skip if closing within" off (its select's "0"), no sell level, any
+  // price movement, the runs' size cap (D.catk_cap) — and both menus to
+  // nothing ticked. The k select keeps its value (the single-k figures read
+  // it) and the Min. days select keeps its own (it counts only with a sell
+  // level)
+  function setHeld() {
+    bandSel.value = String(D.catk_band);
+    tierSel.value = 'off';
+    relabelBands();
+    closeSel.value = '0';
+    markCloseOptions();
+    capSel.value = String(D.catk_cap);
+    sellSel.value = 'none';
+    moveSel.value = '0';
+    setTicks([], []);
+    refreshMenus();
+    PICK = pickKey();
   }
   // At a "Skip if closing within" choice other than the run's own, the
   // Rebalance, Min. price movement, "Rebalance until", Sell and Min. days
@@ -18994,7 +19635,7 @@ _FILTER_JS = r"""
     refreshMenus();
     SHOWN = [bandIndex(), kIndex(), capIndex(), excluded, tags, tierSel.value,
              rebalanceSel.value, sellSel.value, daysSel.value, moveSel.value, untilSel.value,
-             closeSel.value];
+             closeSel.value, catkVal()];
     render(v, excluded, tags);
     refreshSell();
     return true;
@@ -19012,9 +19653,12 @@ _FILTER_JS = r"""
   // while a rebalancing scenario is shown, the Min. price movement and
   // "Rebalance until" selects shut again when one is not, the Min. days
   // select shut again when Sell names none, and all five shut again at a
-  // "Skip if closing within" choice other than the run's own
+  // "Skip if closing within" choice other than the run's own. The Per-category
+  // k choice goes back too, and at "Yes" every select but Rebalance and
+  // "Rebalance until" is shut again on the values its runs held (holdCatk)
   function putBack(err) {
     var tried = scenario(), ticks = selectionName(excludedCats(), tagTicks());
+    if (catkSel) { catkSel.value = SHOWN[12]; }
     bandSel.value = String(SHOWN[0]);
     tierSel.value = SHOWN[5];
     closeSel.value = SHOWN[11];
@@ -19032,7 +19676,7 @@ _FILTER_JS = r"""
     PICK = pickKey();
     refreshSell();
     var still = scenarioAt(SHOWN[0], SHOWN[1], SHOWN[2], SHOWN[5], SHOWN[7], SHOWN[8],
-                           SHOWN[6], SHOWN[9], SHOWN[10], SHOWN[11]);
+                           SHOWN[6], SHOWN[9], SHOWN[10], SHOWN[11], SHOWN[12]);
     // A mix that could not be shown: the ticks tried and the scenario they
     // were tried at, then what is ticked again now — and at which scenario,
     // when the selects went back to another one too
@@ -19176,17 +19820,20 @@ _FILTER_JS = r"""
       // Nothing ticked: no category left out (SHOWN[3]) and no tag (SHOWN[4])
       SHOWN = D.primary.concat([[], [], tierSel.value, rebalanceSel.value, sellSel.value,
                                 daysSel.value, moveSel.value, untilSel.value,
-                                closeSel.value]);
+                                closeSel.value, catkVal()]);
     }
     // A run with no tier-off (or Rebalance, or Sell) view keeps that select
     // disabled, and a page that shows no other "Skip if closing within"
     // choice keeps that one shut; the Min. days select opens only while Sell
     // names a level, the Min. price movement and "Rebalance until" selects
     // only while Rebalance is yes, and Sell is shut while a rebalancing
-    // scenario is chosen (refreshSell, just below, shuts what this loop opened)
+    // scenario is chosen (refreshSell, just below, shuts what this loop
+    // opened); the Per-category k select opens only on a page that offers
+    // "Yes" (a reload that keeps "Yes" is held again by refreshSell)
     SELECTS.forEach(function(s) {
       s.disabled = (s === tierSel && !D.grid_off) || (s === rebalanceSel && !D.grid_rebalance)
-        || (s === sellSel && !D.sell_blocks) || (s === closeSel && !closeShown());
+        || (s === sellSel && !D.sell_blocks) || (s === closeSel && !closeShown())
+        || (s === catkSel && !catkAt('yes'));
     });
     menusDisabled(false);
     markCloseOptions();
@@ -19203,15 +19850,37 @@ _FILTER_JS = r"""
     settings.forEach(function(s) { PENDING[s] = true; });
     choose(true);
   }
+  // Per-category k: "Yes" sets every select its runs held to the value
+  // they used (setHeld), and the scenario drawn is the run Rebalance and
+  // "Rebalance until" pick; "No" leaves those selects on those values and
+  // opens them (holdCatk), the size cap going back to the Trading tab's
+  // (TRADING) where this page offers it — Yes moved it only to read the
+  // runs, and never told it — and staying where it is with no proposal
+  // known or a cap off this page's choices (the red note names that one)
+  if (catkSel) {
+    catkSel.addEventListener('change', function() {
+      if (!D || !catkAt('yes')) { return; }
+      if (catkOn()) {
+        setHeld();
+      } else if (TRADING !== null && TRADING.size_cap) {
+        var ci = placeOf(D.caps, queryNumber(TRADING.size_cap[0]));
+        if (ci >= 0) { capSel.value = String(ci); }
+      }
+      refreshSell();
+      readerChose(['catk']);
+    });
+  }
+  // The band, k and size cap selects (each shut at Per-category k "Yes")
   [[bandSel, 'band'], [kSel, 'k'], [capSel, 'cap']].forEach(function(entry) {
     entry[0].addEventListener('change', function() {
-      if (!D) { return; }
+      if (!D || catkOn()) { return; }
       readerChose([entry[1]]);
     });
   });
   tierSel.addEventListener('change', function() {
-    // Nothing to switch to without a tier-off view (the select stays shut)
-    if (!D || !D.grid_off) { return; }
+    // Nothing to switch to without a tier-off view, nor at Per-category k
+    // "Yes" (the select stays shut)
+    if (!D || !D.grid_off || catkOn()) { return; }
     relabelBands();
     markCloseOptions();
     readerChose(['tier']);
@@ -19221,8 +19890,8 @@ _FILTER_JS = r"""
     // stays shut). At another choice the Rebalance and Sell selects shut,
     // keeping their values, and open again at the run's own (refreshClose);
     // only the choice itself counts as picked, so those go to the Trading
-    // tab as it has them
-    if (!closeShown()) { return; }
+    // tab as it has them. Shut at Per-category k "Yes" too
+    if (!closeShown() || catkOn()) { return; }
     refreshSell();
     readerChose(['close']);
   });
@@ -19254,7 +19923,7 @@ _FILTER_JS = r"""
     // level; with no they go as the Trading tab has them, which Sell now
     // shows (the red note names a level it cannot)
     var yes = rebalanceOn(rebalanceSel.value);
-    if (!yes) { sellBack(); }
+    if (!yes && !catkOn()) { sellBack(); }
     refreshSell();
     readerChose(yes ? ['rebalance', 'move', 'until', 'sell', 'days']
                     : ['rebalance', 'move', 'until']);
@@ -19262,7 +19931,9 @@ _FILTER_JS = r"""
   moveSel.addEventListener('change', function() {
     // The minimum counts only while Rebalance is yes, on a page that carries
     // the minimums (the select is shut otherwise)
-    if (!D || !D.grid_move || !rebalanceOn(rebalanceSel.value) || closeOther()) { return; }
+    if (!D || !D.grid_move || !rebalanceOn(rebalanceSel.value) || closeOther() || catkOn()) {
+      return;
+    }
     readerChose(['move']);
   });
   untilSel.addEventListener('change', function() {
@@ -19275,7 +19946,7 @@ _FILTER_JS = r"""
   });
   sellSel.addEventListener('change', function() {
     // Nothing to switch to without the Sell view (the select stays shut)
-    if (!D || !D.sell_blocks || closeOther()) { return; }
+    if (!D || !D.sell_blocks || closeOther() || catkOn()) { return; }
     // The Min. days select opens with a level and shuts when Sell names none.
     // It counts as picked only when the level opens it (the bar shows the
     // minimum the level opens it on); from one level to another it goes as
@@ -19287,7 +19958,9 @@ _FILTER_JS = r"""
   });
   daysSel.addEventListener('change', function() {
     // The days count only while Sell names a level (the select is shut otherwise)
-    if (!D || !D.sell_blocks || sellAt(sellSel.value) === null || closeOther()) { return; }
+    if (!D || !D.sell_blocks || sellAt(sellSel.value) === null || closeOther() || catkOn()) {
+      return;
+    }
     readerChose(['days']);
   });
   // A box of a menu was ticked or unticked (the event names the box). The
@@ -19304,7 +19977,7 @@ _FILTER_JS = r"""
   // ticks as they were. The menu stays open, so several boxes can be ticked
   // in a row.
   function onTick(menu, ev) {
-    if (!D) { return; }
+    if (!D || catkOn()) { return; }
     var id = (ev && ev.target && ev.target.id) || '';
     var excluded = excludedCats(), tags = tagTicks();
     if (menu === catMenu) {
@@ -19473,17 +20146,90 @@ _FILTER_JS = r"""
   // (D.close_text.not_with) — which the shut selects still show, kept for
   // the run's own choice. "Skip if closing within" is read only on a page
   // that knows the run's own choice beside the others (closeKnown); on any
-  // other the Trading tab's value is kept and not named
+  // other the Trading tab's value is kept and not named. Per-category k
+  // (category_k) comes first: at Yes the selects its runs held show the
+  // values they used and only k, Rebalance and "Rebalance until" are read
+  // from the proposal; a table the bar cannot show is named
   function wanted(q) {
     var T = D.text, F = T.sync_fields, missing = [];
     function one(name) { var v = q[name]; return v && v.length ? v[0] : null; }
     function miss(template, field, value) {
       missing.push(fill(template, {field: F[field], value: value}));
     }
+    // Rebalance with its minimum price movement and "Rebalance until" days,
+    // each shown only on a page with its view; with Rebalance no both are
+    // shut and keep their values. At another "Skip if closing within" choice
+    // each one shown is named too (notWith), and kept on its shut select
+    function rebalancing(notWith) {
+      var rebalance = one('rebalance'), move = one('min_price_move');
+      var until = one('rebalance_min_days_to_maturity');
+      var moving = move !== null && move !== 'off', limited = until !== null && until !== '0';
+      if (rebalance === 'off') {
+        w.r = 'no';
+      } else if (rebalance === 'on' && !D.grid_rebalance) {
+        miss(T.sync_no_view, 'rebalance', T.sync_on);
+        if (moving) { miss(T.sync_no_view, 'move', fill(T.sync_cents, {n: hundredths(move)})); }
+        if (limited) { miss(T.sync_no_view, 'until', untilText(until)); }
+      } else if (rebalance === 'on') {
+        w.r = 'yes';
+        if (notWith !== null) { miss(notWith, 'rebalance', T.sync_on); }
+        if (!moving) { w.m = '0'; }
+        else {
+          var mi = D.grid_move ? placeOf(D.moves, queryNumber(move)) : -1;
+          if (mi >= 0) {
+            w.m = String(mi + 1);
+            if (notWith !== null) {
+              miss(notWith, 'move', fill(T.sync_cents, {n: hundredths(move)}));
+            }
+          } else {
+            miss(D.grid_move ? T.sync_off_grid : T.sync_no_view, 'move',
+                 fill(T.sync_cents, {n: hundredths(move)}));
+          }
+        }
+        if (!limited) { w.u = '0'; }
+        else {
+          var ui = D.grid_maturity ? placeOf(D.maturity, queryNumber(until)) : -1;
+          if (ui >= 0) {
+            w.u = String(ui + 1);
+            if (notWith !== null) { miss(notWith, 'until', untilText(until)); }
+          } else {
+            miss(D.grid_maturity ? T.sync_off_grid : T.sync_no_view, 'until',
+                 untilText(until));
+          }
+        }
+      }
+    }
     var w = {b: bandIndex(), k: kIndex(), c: capIndex(), t: tierSel.value,
              r: rebalanceSel.value, m: moveSel.value, u: untilSel.value,
-             s: sellSel.value, d: daysSel.value, x: closeSel.value, ex: [], tags: [],
-             missing: missing};
+             s: sellSel.value, d: daysSel.value, x: closeSel.value, catk: catkVal(),
+             ex: [], tags: [], missing: missing};
+    // Per-category k: off is No; the digest of the table this page's runs
+    // read is Yes, on a page that offers it; any other table (an earlier
+    // backtest's), or any table on a page that does not offer Yes, is named
+    // and the bar shows No. Left out, the select keeps its choice
+    var catk = one('category_k');
+    if (catk !== null) {
+      w.catk = catk !== 'off' && catk === D.catk_digest && catkAt('yes') ? 'yes' : 'off';
+      if (catk !== 'off' && w.catk !== 'yes') {
+        miss(catkAt('yes') ? T.sync_catk_earlier : T.sync_no_view, 'catk', T.sync_catk_yes);
+      }
+    }
+    if (catkAt(w.catk)) {
+      // At Yes every select its runs held shows the value they used
+      // (setHeld's), k the proposal's where this page offers it and
+      // otherwise the one shown (live runs at Yes read no k, so neither is
+      // named), and the Rebalance and "Rebalance until" choices as below
+      w.b = D.catk_band;
+      w.t = 'off';
+      w.c = D.catk_cap;
+      w.x = '0';
+      w.s = 'none';
+      var kq = one('k'), kAt = kq === null ? -1 : placeOf(D.ks, queryNumber(kq));
+      if (kAt >= 0) { w.k = kAt; }
+      rebalancing(null);
+      w.m = '0';
+      return w;
+    }
     var low = one('spread_min'), high = one('spread_max');
     if (low !== null && high !== null) {
       var b = placeOf(D.bands, queryNumber(low), queryNumber(high));
@@ -19525,52 +20271,12 @@ _FILTER_JS = r"""
       }
       // At another choice, what the bar would show at the run's own is
       // named, with the run's own choice, where the bar shows it
-      if (closeAt(w.x) !== null) {
+      if (closeAt(w.x, w.catk) !== null) {
         var own = CT.values[String(D.close_own)];
         notWith = fill(CT.not_with, {own: own === undefined ? String(D.close_own) : own});
       }
     }
-    // Rebalance with its minimum price movement and "Rebalance until" days,
-    // each shown only on a page with its view; with Rebalance no both are
-    // shut and keep their values. At another "Skip if closing within" choice
-    // each one shown is named too (notWith), and kept on its shut select
-    var rebalance = one('rebalance'), move = one('min_price_move');
-    var until = one('rebalance_min_days_to_maturity');
-    var moving = move !== null && move !== 'off', limited = until !== null && until !== '0';
-    if (rebalance === 'off') {
-      w.r = 'no';
-    } else if (rebalance === 'on' && !D.grid_rebalance) {
-      miss(T.sync_no_view, 'rebalance', T.sync_on);
-      if (moving) { miss(T.sync_no_view, 'move', fill(T.sync_cents, {n: hundredths(move)})); }
-      if (limited) { miss(T.sync_no_view, 'until', untilText(until)); }
-    } else if (rebalance === 'on') {
-      w.r = 'yes';
-      if (notWith !== null) { miss(notWith, 'rebalance', T.sync_on); }
-      if (!moving) { w.m = '0'; }
-      else {
-        var mi = D.grid_move ? placeOf(D.moves, queryNumber(move)) : -1;
-        if (mi >= 0) {
-          w.m = String(mi + 1);
-          if (notWith !== null) {
-            miss(notWith, 'move', fill(T.sync_cents, {n: hundredths(move)}));
-          }
-        } else {
-          miss(D.grid_move ? T.sync_off_grid : T.sync_no_view, 'move',
-               fill(T.sync_cents, {n: hundredths(move)}));
-        }
-      }
-      if (!limited) { w.u = '0'; }
-      else {
-        var ui = D.grid_maturity ? placeOf(D.maturity, queryNumber(until)) : -1;
-        if (ui >= 0) {
-          w.u = String(ui + 1);
-          if (notWith !== null) { miss(notWith, 'until', untilText(until)); }
-        } else {
-          miss(D.grid_maturity ? T.sync_off_grid : T.sync_no_view, 'until',
-               untilText(until));
-        }
-      }
-    }
+    rebalancing(notWith);
     // Sell with its minimum of days, shown only on a page with the Sell view
     // and only with Rebalance no; with no sell level the days are shut. At
     // another "Skip if closing within" choice a level and a minimum of days
@@ -19637,9 +20343,14 @@ _FILTER_JS = r"""
   // within" choice x counts as its place in D.close ('' for the run's own);
   // at another choice the Rebalance and Sell selects count as they read
   // although that scenario reads none of them, so a proposal that differs
-  // only there is still set on them, for the run's own choice
-  function stateKey(b, k, c, ex, tags, t, r, s, d, m, u, x) {
-    var level = sellAt(s), lists = syncLists(ex, tags), xi = closeAt(x);
+  // only there is still set on them, for the run's own choice. At
+  // Per-category k choice catk "Yes" only k (which the single-k figures
+  // read), Rebalance and "Rebalance until" count: every other select is held
+  function stateKey(b, k, c, ex, tags, t, r, s, d, m, u, x, catk) {
+    if (catkAt(catk)) {
+      return ['catk', k, rebalanceOn(r) ? 'yes' : 'no', untilAt(r, u)].join('|');
+    }
+    var level = sellAt(s), lists = syncLists(ex, tags), xi = closeAt(x, catk);
     return [b, k, c, lists.cats.join(','), lists.tags.join(','), lists.split ? 'split' : '',
             offAt(t) ? 'off' : 'on', rebalanceOn(r) ? 'yes' : 'no', moveAt(r, m),
             untilAt(r, u), level === null ? '' : level, level === null ? '' : d,
@@ -19650,7 +20361,7 @@ _FILTER_JS = r"""
   function barKey() {
     return stateKey(bandIndex(), kIndex(), capIndex(), excludedCats(), tagTicks(),
                     tierSel.value, rebalanceSel.value, sellSel.value, daysSel.value,
-                    moveSel.value, untilSel.value, closeSel.value);
+                    moveSel.value, untilSel.value, closeSel.value, catkVal());
   }
   // Show the Trading tab's proposal on the bar: every setting the bar can
   // show is chosen, every category and tag it excludes ticked with its
@@ -19680,10 +20391,11 @@ _FILTER_JS = r"""
     PENDING = {};
     UNSHOWN = false;
     setText('flt-sync-note', proposalNote(w.missing));
-    if (stateKey(w.b, w.k, w.c, w.ex, w.tags, w.t, w.r, w.s, w.d, w.m, w.u, w.x)
+    if (stateKey(w.b, w.k, w.c, w.ex, w.tags, w.t, w.r, w.s, w.d, w.m, w.u, w.x, w.catk)
         === barKey()) {
       return;
     }
+    if (catkSel) { catkSel.value = w.catk; }
     bandSel.value = String(w.b);
     tierSel.value = w.t;
     relabelBands();
@@ -19785,8 +20497,12 @@ def generate_dashboard(
     (category_k, simulated during the run), their trade lists are packed
     once the walk has returned, each priced at each trade's own k
     (_ChunkVisitor.pack_category_k), and the base block names their chunks
-    (_filter_payload's "grid_catk", "catk_cap" and "catk_digest"); no select
-    reads them. When the sweep carries the Sell family and the walked
+    (_filter_payload's "grid_catk", "catk_cap" and "catk_digest"); the
+    bar's Per-category k menu shows them at "Yes" on a page that offers it
+    ("catk_offer", _catk_why), and the sections the menu cannot move carry
+    a hidden note the script shows there (_catk_note_html, and the single-k
+    figures beside the performance cards, _catk_single_html). When the
+    sweep carries the Sell family and the walked
     grid fits it (_GridSource.sell), the Sell select is built after the walk
     and after those runs (_build_sell_grid: every sell level and minimum of
     days of every cell the bar shows with Rebalance no, in up to
@@ -20226,7 +20942,10 @@ def generate_dashboard(
                              else None),
                 # Per-category k's four runs' chunk ids: None (no run of
                 # them packed) ships no key for them at all
-                category_k=catk_ids)
+                category_k=catk_ids,
+                # The run's own "Skip if closing within" choice as it recorded
+                # it: "Yes" needs it off where the page shows no other choice
+                own_close=getattr(sweep, "buy_min_days_to_close", None))
             # The run's own "Skip if closing within" choice as it recorded it,
             # for a bar that shows no other choice (no family, or none read)
             filter_bar = _filter_bar_html(
@@ -20365,24 +21084,32 @@ def generate_dashboard(
     # Each section is built as it is written, so only one is alive at a time
     sections = (
         # The two k-hat cards ride along (None without a sweep: no cards)
+        # (and, with the bar, the hidden single-k figures and note the
+        # script shows at Per-category k "Yes")
         lambda: _section_performance(equity_df, trades, start_date, initial_balance,
                                      extra_kpis=khat_cards, kpi_notes=khat_notes,
-                                     risk_free=risk_free, live_table=live_table),
+                                     risk_free=risk_free, live_table=live_table,
+                                     catk=filter_data is not None),
         lambda: _section_decomposition(trades, series_categories),
         lambda: _section_calibration(trades),
         # Takes the sweep whole (calibration + every point + the primary k),
         # and the walk's data for the bar's k and size cap: static — with a
         # notice — when the bar could not be built or that data could not be
         lambda: _section_interval_discount(sweep, kd, bar=filter_data is not None,
-                                           kd_failed=kd_failed, risk_free=risk_free),
+                                           kd_failed=kd_failed, risk_free=risk_free,
+                                           catk=filter_data is not None),
         # The same k-hat, broken down by category, tag and spread band — read
         # off the filter's base block, so it follows the filter bar like the
         # trade sections do (None when the filter could not be built)
-        lambda: _section_khat(filter_data, k_used, live_table=live_table),
+        lambda: _section_khat(filter_data, k_used, live_table=live_table,
+                              catk=filter_data is not None),
         # The per-category k table the run built, and how its forecast
         # scored; nothing at all when the sweep holds no per-category k
-        # results. Static: the filter bar does not move it
-        lambda: _section_category_k(sweep),
+        # results. Static: the filter bar does not move it, though its
+        # Per-category k menu shows the runs where this page offers "Yes"
+        lambda: _section_category_k(
+            sweep,
+            catk_offer=filter_data is not None and filter_data.get("catk_offer") is True),
         # Also takes the sweep whole — it reads .scenarios and
         # .calibrations_by_band, neither of which _section_interval_discount
         # renders, and passing pieces could let the two sections (and the
@@ -20393,7 +21120,7 @@ def generate_dashboard(
         lambda: _section_scenario_explorer(
             sweep, explorer_data, unavailable=explorer_failed,
             own_cap_only=explorer_rebuilt and sweep.cap_sweep is not None,
-            risk_free=risk_free),
+            risk_free=risk_free, catk=filter_data is not None),
         lambda: _section_diagnostics(trades),
         # k must be the discount these trades were sized at, or the Kelly
         # scatter plots the config model against override-sized trades

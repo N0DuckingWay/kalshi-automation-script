@@ -306,10 +306,13 @@ Notes:
     forecast scored against the run's single k. Unlike the lazy families,
     the four runs are simulated during the run, and one log line says what
     they found. The backtest page's Per-category k Table section shows the
-    table, its counts, its forecast scores and the runs' cap; the page packs
-    the four runs' trade lists as chunks but shows none of their results
-    yet. When the four runs exist, the page also writes the table beside
-    itself (config.K_TABLE_FILENAME, the table's compact JSON); a full run
+    table, its counts, its forecast scores and the runs' cap, and its filter
+    bar's Per-category k menu shows the four runs' results at "Yes" on a
+    page that can show every setting they held fixed (spread band 0-1, the
+    tier floors off, "Skip if closing within" off, their size cap, and the
+    Rebalance and "Rebalance until" choices that pick them). When the four
+    runs exist, the page also writes the table beside itself
+    (config.K_TABLE_FILENAME, the table's compact JSON); a full run
     without them removes an earlier run's file, and --dashboard-only never
     removes it. --no-category-k-sweep skips the table and the four runs.
     Nothing here reaches live trading: a live run sizes from the table
