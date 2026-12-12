@@ -69,8 +69,8 @@ and a file from other simulator code (exit 2, unless
 --accept-changed-simulator); its --no-*-sweep flags drop their family as a run
 given them builds it; the fingerprint counts code, never comments,
 docstrings or config the simulator does not read; and, on the backtester's
-selling golden fixture with every lazy family on, the rebuilt page and its
-sidecar files are byte for byte the run's.
+selling golden fixture with every lazy family and per-category k's four runs
+on, the rebuilt page and its sidecar files are byte for byte the run's.
 
 And the Data page: after the backtest page, a run and a --dashboard-only
 rebuild each build it (eda.build_eda_page) from the run's sweep and listing,
@@ -86,11 +86,14 @@ write into the repo root nor leak a handler onto the root logger for the rest
 of the session.
 """
 import ast
+import base64
 import dataclasses
 import gzip
+import io
 import json
 import logging
 import pickle
+import re
 import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -2778,6 +2781,19 @@ class TestSimulatorFingerprint:
                         name, node.lineno)
 
 
+# A /series listing for the selling golden fixture's series (each event
+# ticker's part before its first hyphen), so per-category k files every
+# candidate under a Kalshi category, as a run that read Kalshi's listing does
+_GOLDEN_LISTING = {
+    "EVA": ("Politics", ("Elections",)), "EVB": ("Politics", ("Elections",)),
+    "KXSTARSHIP": ("Science and Technology", ("Space",)),
+    "SERA": ("Sports", ("Soccer",)), "SERB": ("Sports", ("Soccer",)),
+    "RAINA": ("Climate and Weather", ("Rain",)), "RAINB": ("Climate and Weather", ("Rain",)),
+    "SNOWA": ("Climate and Weather", ("Snow",)), "SNOWB": ("Climate and Weather", ("Snow",)),
+    "HAILA": ("Climate and Weather", ()), "HAILB": ("Climate and Weather", ()),
+}
+
+
 @pytest.fixture(scope="class")
 def saved_golden_run(tmp_path_factory):
     """The backtester's selling golden fixture through run_backtest_sweep with every
@@ -2785,6 +2801,13 @@ def saved_golden_run(tmp_path_factory):
     minimum-days options, three minimum price movements), saved by the full run's own
     save and loaded back by the rebuild's own load, then paged twice: once from the
     run's inputs as a full run pages them, once from the loaded copy.
+
+    Per-category k is on too, with a listing for every series (_GOLDEN_LISTING),
+    handed to the run and saved with its inputs as a full run does. The fixture
+    has far fewer than 100 candidates, so backtester's own binding of
+    CATEGORY_K_MIN_TABLE_CANDIDATES is 1 here (config's stays 100): the
+    walk-forward tables start after the first settlement, and the sweep
+    carries the option's four runs and its all-time table.
 
     The patches stay on until the class is done, so a test can run the fixture again
     with other flags. Each page is written in a folder of its own, with its Sell
@@ -2804,6 +2827,8 @@ def saved_golden_run(tmp_path_factory):
         mp.setattr(backtester, "TAKE_PROFIT_LEVELS", (0.05, 0.25, 0.5, 1.0))
         mp.setattr(backtester, "TAKE_PROFIT_MIN_DAYS", (1, 14, 30))
         mp.setattr(backtester, "MIN_PRICE_MOVES", (0.05, 0.1, 0.3))
+        # Per-category k's four runs on the fixture's few candidates
+        mp.setattr(backtester, "CATEGORY_K_MIN_TABLE_CANDIDATES", 1)
         # One clock for every run of the class, so their curves end on one day
         mp.setattr(backtester, "datetime", type(
             "Clock", (_tb.TestCapSweepEndDate._Clock,),
@@ -2821,7 +2846,8 @@ def saved_golden_run(tmp_path_factory):
         def run(**flags):
             options = {"band_sweep": True, "tier_off_sweep": True, "cap_sweep": True,
                        "sell_sweep": True, "rebalance_sweep": True, "move_sweep": True,
-                       "maturity_sweep": True, "close_sweep": True}
+                       "maturity_sweep": True, "close_sweep": True,
+                       "category_k_sweep": True}
             options.update(flags)
             # As backtest.py sets them: the minimum price movements and the
             # "Rebalance until" choices go with their family
@@ -2829,12 +2855,12 @@ def saved_golden_run(tmp_path_factory):
                 options[part] = options[part] and options["rebalance_sweep"]
             return backtester.run_backtest_sweep(
                 MagicMock(), MagicMock(), golden._START, 10_000.0, same_event_ladders=True,
-                interval_discount=0.5, **options)
+                interval_discount=0.5, series_categories=_GOLDEN_LISTING, **options)
 
         def inputs_of(sweep):
             return backtest._dashboard_inputs(
                 sweep, golden._START, backtest.StartingBalance(10_000.0, "set by --balance"),
-                {}, date(2026, 9, 26))
+                dict(_GOLDEN_LISTING), date(2026, 9, 26))
 
         def page(inputs, label):
             folder = tmp_path_factory.mktemp(label)
@@ -2861,6 +2887,13 @@ def _page_and_sidecars(page) -> tuple[bytes, dict]:
     files = {str(f.relative_to(folder)): f.read_bytes()
              for f in (folder / config.DASHBOARD_FILES_DIRNAME).rglob("*.js")}
     return html.read_bytes(), files
+
+
+def _page_data(html: bytes) -> dict:
+    """A page's base block (its "dash-data" script, gzipped and base64-encoded), decoded."""
+    body = re.search(rb'id="dash-data" data-encoding="gzip\+base64">([^<]*)</script>',
+                     html).group(1)
+    return json.loads(gzip.decompress(base64.b64decode(body, validate=True)))
 
 
 @pytest.mark.usefixtures("saved_golden_run")
@@ -2891,18 +2924,31 @@ class TestRebuildFromTheSavedSweep:
             for cap, by_pop in mine.items():
                 assert ([dataclasses.astuple(t) for t in by_pop["all"].trades]
                         == [dataclasses.astuple(t) for t in theirs[cap]["all"].trades])
+        # Per-category k's four runs and its table, read back whole
+        assert list(swept.category_k.runs) == list(loaded.category_k.runs) == [
+            "no", "maturity", "1", "7"]
+        assert loaded.category_k.table == swept.category_k.table
+        for key, run in swept.category_k.runs.items():
+            assert run.trades and ([dataclasses.astuple(t) for t in run.trades]
+                                   == [dataclasses.astuple(t)
+                                       for t in loaded.category_k.runs[key].trades])
 
     def test_the_rebuilt_page_is_byte_identical(self, saved_golden_run):
         live = _page_and_sidecars(saved_golden_run.live_page)
         rebuilt = _page_and_sidecars(saved_golden_run.loaded_page)
-        # Not vacuous: the Sell select wrote its chunk files
+        # Not vacuous: the Sell select wrote its chunk files, and the page
+        # names per-category k's four runs' chunks
         assert live[1]
+        data = _page_data(live[0])
+        assert list(data["grid_catk"]) == ["no", "maturity", "1", "7"]
+        assert data["catk_digest"] == saved_golden_run.swept.category_k.table.digest
         assert rebuilt == live
 
     @pytest.mark.parametrize("off", [
         ("cap_sweep", "move_sweep", "maturity_sweep"),
         ("sell_sweep", "rebalance_sweep"),
         ("close_sweep",),
+        ("category_k_sweep",),
     ])
     def test_the_skip_flags_build_the_page_a_run_with_them_builds(self, saved_golden_run, off):
         flags = dict.fromkeys(off, False)
@@ -2919,23 +2965,48 @@ class TestRebuildFromTheSavedSweep:
         rebuilt = _page_and_sidecars(saved_golden_run.page({**loaded, "sweep": sweep},
                                                            "rebuilt-with-flags"))
         assert rebuilt == expected
+        # Not vacuous: each flag changes the page; without per-category k the
+        # base block names none of its four runs, nor its table
+        assert expected != _page_and_sidecars(saved_golden_run.live_page)
+        if "category_k_sweep" in off:
+            assert not {"grid_catk", "catk_cap", "catk_digest"} & set(_page_data(expected[0]))
 
     def test_the_file_holds_only_the_backtests_data(self, saved_golden_run):
         # No client, credential or other live object is pickled: every class
-        # the file names is the backtest's own, or plain data
-        named: set[str] = set()
+        # the file names is the backtest's own, or plain data — from config.py
+        # only the per-category k table's two data classes, by name
+        def names_in(handle) -> set[tuple[str, str]]:
+            named: set[tuple[str, str]] = set()
 
-        class Recording(pickle.Unpickler):
-            def find_class(self, module, name):
-                named.add(module)
-                return super().find_class(module, name)
+            class Recording(pickle.Unpickler):
+                def find_class(self, module, name):
+                    named.add((module, name))
+                    return super().find_class(module, name)
+
+            Recording(handle).load()
+            return named
+
+        allowed_modules = ("kalshi_betting.backtester", "kalshi_betting.depth_model",
+                           "kalshi_betting.historical", "builtins", "datetime", "numpy",
+                           "pandas", "copyreg", "collections", "_codecs")
+        allowed_names = {("kalshi_betting.config", "KTable"), ("kalshi_betting.config", "KCell")}
+
+        def allowed(module: str, name: str) -> bool:
+            return ((module, name) in allowed_names
+                    or any(module == prefix or module.startswith(prefix + ".")
+                           for prefix in allowed_modules))
 
         with gzip.open(saved_golden_run.path, "rb") as handle:
             handle.readline()
-            Recording(handle).load()
-        allowed = ("kalshi_betting.backtester", "kalshi_betting.depth_model",
-                   "kalshi_betting.historical", "builtins", "datetime", "numpy", "pandas",
-                   "copyreg", "collections", "_codecs")
-        assert "kalshi_betting.backtester" in named
-        assert all(any(module == prefix or module.startswith(prefix + ".") for prefix in allowed)
-                   for module in named), sorted(named)
+            named = names_in(handle)
+        assert "kalshi_betting.backtester" in {module for module, _name in named}
+        # Not vacuous: the saved sweep holds per-category k's table
+        assert allowed_names <= named
+        assert all(allowed(module, name) for module, name in named), sorted(named)
+        # ... and nothing else of config.py: the live defaults' own class
+        # (LiveSettings, which can hold such a table) is refused, as is a
+        # table's class name under any other module of the bot
+        seed = names_in(io.BytesIO(pickle.dumps(config.LIVE_DEFAULTS_SEED)))
+        assert ("kalshi_betting.config", "LiveSettings") in seed
+        assert not allowed("kalshi_betting.config", "LiveSettings")
+        assert not allowed("kalshi_betting.trader", "KTable")

@@ -39,6 +39,12 @@ TestCloseRightFile, TestCloseCategories, TestCloseFailures) is built from a
 real backtester.CloseSweep over entry records the backtester's own helpers
 quote, every curve ending on a fixed day: each choice's chunk is decoded
 against the main grid of a run whose own choice it is.
+
+Per-category k's four runs (TestCategoryKChunks, TestOwnKPricing) come from a
+real backtester.CategoryKResults with real SweepPoints, every trade recording
+the k it was sized at: each run's chunk, packed after the walk, is decoded
+against that run's trades priced at their own k, and a page whose sweep
+carries no runs is checked against the page without the option.
 """
 import ast
 import base64
@@ -112,7 +118,7 @@ from kalshi_betting.treasury import (
 # here would be collected twice
 from . import dashboard_chunks_golden, dashboard_golden
 from . import test_backtester as _tb
-from .conftest import save_config_live_defaults
+from .conftest import make_k_table, save_config_live_defaults
 
 _XSS_TITLE = "<script>alert(1)</script>Will BTC exceed $80k by December 2026 or later?"
 
@@ -5098,12 +5104,13 @@ def _flat_ids(value) -> set[int]:
 
 def _grid_chunk_ids(data: dict) -> set[int]:
     """Every chunk id the base block's scenario grids name, the other "Skip
-    if closing within" choices' included — the Sell select's ids are in its
-    own blocks, not here."""
+    if closing within" choices' and per-category k's four runs' ("grid_catk",
+    run -> id) included — the Sell select's ids are in its own blocks, not
+    here."""
     return set().union(*(_flat_ids(data.get(key)) for key in (
         "grid", "grid_off", "grid_rebalance", "grid_rebalance_off",
         "grid_move", "grid_move_off", "grid_maturity", "grid_maturity_off",
-        "grid_close", "grid_close_off")))
+        "grid_close", "grid_close_off")), _flat_ids(list((data.get("grid_catk") or {}).values())))
 
 
 def _chunk_src(page: str, chunk_id: int) -> str:
@@ -26626,3 +26633,448 @@ class TestTermsLinkAndSection:
         # sticky filter bar
         assert "Favourite\u2013longshot gap" not in tail
         assert "scroll-margin-top" in page[page.index(section):][:400]
+
+
+# ── Per-category k's four runs ───────────────────────────────────────────────
+# A run with per-category k on (backtester.CategoryKResults) carries four runs,
+# each pair sized at the k of its own Kalshi category and mid-spread band: each
+# trade records the k it was sized at (BacktestTrade.interval_discount). Here
+# "no" trades the _kc trades at three ks of their own; "maturity" and "1" trade
+# EQUAL lists (one chunk) holding a trade on KXRAIN-1 (Climate · Rain under
+# _FLT_SERIES_TIERS), a category and tag no other scenario trades; "7" trades
+# two of the _kc trades at two other ks.
+_CK_KEYS = ("no", "maturity", "1", "7")
+
+
+def _ck_trades(n: int, ks: tuple, *, count: int = 3, rain: bool = False) -> list:
+    """`count` of the _kc trades of n contracts, each sized at its k in `ks`,
+    plus, with `rain`, one trade on KXRAIN-1 sized at k 0.40."""
+    trades = [dataclasses.replace(t, interval_discount=k)
+              for t, k in zip(_kc_trades(n, count), ks, strict=True)]
+    if rain:
+        trades.append(dataclasses.replace(
+            _ftrade("KXRAIN-1", "time_series", date(2026, 1, 13), date(2026, 1, 15), 6.0),
+            interval_discount=0.4))
+    return trades
+
+
+def _ck_results(*, size_cap: float = 0.2, runs: bool = True, lists: dict | None = None
+                ) -> backtester.CategoryKResults:
+    """
+    Per-category k's results as a run with the option on saves them.
+
+    The all-time table is conftest's (every cell at k 0.60, Climate and
+    Sports named); each run is a real SweepPoint at `size_cap`, stamped with
+    the table's digest as a run sized from it is. Without `runs` the option
+    was not run (fewer than 100 candidates settled before the last Monday):
+    runs and both score sums are None. `lists` replaces the runs' trade lists
+    (run key -> trades). The counts are made up but add up.
+    """
+    table = make_k_table(0.6, categories=("Climate", "Sports"),
+                         built_from="backtest candidates, tier floors off, spread band 0-1")
+    if not runs:
+        return backtester.CategoryKResults(
+            table=table, runs=None, first_walk_forward_day=None,
+            last_monday=date(2026, 1, 19), all_time_mondays=3, candidates=40,
+            table_candidates=38, no_category=2, settled_before_last_monday=30,
+            cells_at_zero=0, cells_at_one=0, size_cap=size_cap,
+            cap_source="saved live defaults", single_k=0.75)
+    lists = lists or {
+        "no": _ck_trades(5, (0.55, 0.62, 0.7)),
+        "maturity": _ck_trades(4, (0.5, 0.6, 0.65), rain=True),
+        "1": _ck_trades(4, (0.5, 0.6, 0.65), rain=True),
+        "7": _ck_trades(3, (0.45, 0.58), count=2),
+    }
+    points = {key: SweepPoint(
+        k=0.75, trades=trades, equity_df=backtester._build_equity_curve(
+            trades, _FLT_START, 1000.0),
+        spread_band=_KC_B0, size_cap=size_cap, tier_floors=False,
+        category_k_digest=table.digest) for key, trades in lists.items()}
+    return backtester.CategoryKResults(
+        table=table, runs=points, first_walk_forward_day=date(2026, 1, 13),
+        last_monday=date(2026, 1, 19), all_time_mondays=2, candidates=160,
+        table_candidates=150, no_category=4, settled_before_last_monday=120,
+        cells_at_zero=0, cells_at_one=0, size_cap=size_cap,
+        cap_source="saved live defaults", single_k=0.75, table_score_sums=(12.5, 40.0),
+        single_k_score_sums=(13.0, 42.0), scored=100, left_no_band=10, left_all_time=46,
+        left_no_category=4, left_no_table=0)
+
+
+def _ck_sweep(base: BacktestSweep | None = None, **results) -> BacktestSweep:
+    """A sweep (_kc_sweep() unless `base`) carrying _ck_results(**results)."""
+    return dataclasses.replace(base or _kc_sweep(), category_k=_ck_results(**results))
+
+
+def _ck_page(monkeypatch, tmp_path, sweep) -> _Page:
+    """A whole page of a sweep, its trades filed by _FLT_SERIES_TIERS (KXRAIN
+    under Climate · Rain)."""
+    return TestFilterPage()._page(monkeypatch, tmp_path, sweep, _FLT_SERIES_TIERS)
+
+
+def _ck_payload(sweep: BacktestSweep) -> tuple:
+    """(the grid walked, the base block, {chunk id: chunk}) as generate_dashboard
+    builds them, per-category k's runs packed after the walk, with no page."""
+    trades, curve = sweep.primary.trades, sweep.primary.equity_df
+    source = dashboard._grid_source(sweep, trades, curve, 0.75)
+    walked, chunker, kd = dashboard._build_filter_grid(
+        source, trades, curve, 0.75, _FLT_START, 1000.0, _FLT_SERIES_TIERS)
+    assert not chunker.failed
+    ids = chunker.pack_category_k(walked.category_k, chunker.axis[-1])
+    base = dashboard._filter_payload(walked, chunker, _FLT_START, 1000.0, _FLT_SERIES_TIERS,
+                                     kd=kd.payload(), category_k=ids)
+    chunks = {cid: _packed_blocks(str(element))[f"dash-chunk-{cid}"]
+              for cid, element in enumerate(chunker.chunks)}
+    return walked, base, chunks
+
+
+_CK_BASE_KEYS = ("grid_catk", "catk_cap", "catk_digest")
+
+
+class TestCategoryKChunks:
+    """Per-category k's four runs on the page: each run's trade list packed as
+    a chunk once the walk has returned, priced trade by trade at each trade's
+    own k, and the base block naming each run's chunk, the runs' cap among
+    the bar's and the all-time table's digest. No select reads them, so the
+    page shows none of the runs: only the Exclude menus list a category or
+    tag only they traded (at 0 trades), and the shared row table ("rows")
+    gains their best and worst rows, which name each trade's k, at its end.
+    A run that cannot be packed costs the four runs alone."""
+
+    def test_the_runs_are_packed_after_the_walk_and_named_by_run(self, monkeypatch, tmp_path):
+        sweep = _ck_sweep()
+        page = _ck_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        # The walk's chunks are _KC_GRID's 0-4; the runs' come after them, in
+        # the runs' order, the two equal lists sharing one
+        assert data["grid"] == _KC_GRID
+        assert data["grid_catk"] == {"no": 5, "maturity": 6, "1": 6, "7": 7}
+        assert data["catk_cap"] == 1 and data["caps"][1]["value"] == 0.2
+        assert data["catk_digest"] == sweep.category_k.table.digest
+        assert re.fullmatch(r"[0-9a-f]{16}", data["catk_digest"])
+        # The three keys close the "Skip if closing within" ones' place
+        keys = list(data)
+        assert keys[keys.index("grid_catk"):keys.index("grid_catk") + 3] == list(_CK_BASE_KEYS)
+        assert keys.index("maturity_state") < keys.index("grid_catk") < keys.index("sell_blocks")
+        # Each is a file beside the page, as every chunk past the page's own
+        assert {f"{data['sidecar_dir']}/chunk-{cid}.js" for cid in (5, 6, 7)} <= set(page.files)
+        # The bar is kept, and its Exclude menus list the category and the
+        # category · tag only a run traded, at 0 trades
+        assert 'id="flt-bar"' in page
+        menus = _page_elements(page)["menus"]
+        assert "Climate (0)" in [row["text"] for row in menus["flt-cat"]["rows"]]
+        assert "Climate · Rain (0)" in [row["text"] for row in menus["flt-tag"]["rows"]]
+        plain = _ck_page(monkeypatch, tmp_path / "plain", _kc_sweep())
+        menus = _page_elements(plain)["menus"]
+        assert not any(row["text"].startswith("Climate")
+                       for row in menus["flt-cat"]["rows"] + menus["flt-tag"]["rows"])
+
+    def test_each_run_s_chunk_holds_its_trades_priced_at_their_own_k(
+            self, monkeypatch, tmp_path):
+        sweep = _ck_sweep()
+        page = _ck_page(monkeypatch, tmp_path, sweep)
+        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
+        for key in _CK_KEYS:
+            trades = sweep.category_k.runs[key].trades
+            listed = chunks[data["grid_catk"][key]]["list"]
+            assert listed["views"]["all"]["n"] == len(trades)
+            assert listed["kt"] == [html.escape(t.title_a[:40]) for t in trades]
+            # Each trade's own k, and its Kelly point priced there
+            assert listed["trade_k"] == [t.interval_discount for t in trades]
+            kx, ky = dashboard._kelly_points(trades, None, own_k=True)
+            assert listed["kx"] == pytest.approx(kx) and listed["ky"] == pytest.approx(ky)
+            assert listed["kx"] != pytest.approx(dashboard._kelly_points(trades, 0.75)[0])
+        # Only the runs' chunks carry per-trade k
+        assert {cid for cid, chunk in chunks.items() if "trade_k" in chunk["list"]} == {5, 6, 7}
+        # Their best and worst rows name each trade's k; no other chunk's do
+        heads = data["rows"]
+        named = {i for i, head in enumerate(heads) if "<br>sized at k = " in head}
+        runs = {cid: chunk for cid, chunk in chunks.items() if cid in (5, 6, 7)}
+        others = {cid: chunk for cid, chunk in chunks.items() if cid not in runs}
+        assert named and named <= _referenced_heads(runs)
+        assert not named & _referenced_heads(others)
+        assert any("<br>sized at k = 0.40" in heads[i] for i in named)
+
+    def test_the_runs_survive_a_tier_floors_off_fallback(self, monkeypatch, tmp_path, caplog):
+        # The tier-floors-off size-cap sweep's second cell raises: the off
+        # cells are walked again from the family's own points, on a grid the
+        # walk's off_fallback rebuilt
+        sweep = _ck_sweep(_kc_sweep_tiers_capped(raise_on=(_KC_B0, 0.6)))
+        with caplog.at_level(logging.WARNING):
+            page = _ck_page(monkeypatch, tmp_path, sweep)
+        assert _OFF_WARNING in caplog.text
+        data = TestFilterPage._data(page)
+        assert list(data["grid_catk"]) == list(_CK_KEYS)
+        assert data["catk_cap"] == 1 and data["catk_digest"] == sweep.category_k.table.digest
+        chunks = TestFilterPage._chunks(page)
+        for key in _CK_KEYS:
+            assert chunks[data["grid_catk"][key]]["list"]["trade_k"] == [
+                t.interval_discount for t in sweep.category_k.runs[key].trades]
+        assert "Climate (0)" in [
+            row["text"] for row in _page_elements(page)["menus"]["flt-cat"]["rows"]]
+
+    @pytest.mark.parametrize(("size_cap", "index"), [(0.2, 0), (1.0, None)])
+    def test_the_runs_survive_the_cap_axis_fallback(self, monkeypatch, tmp_path, caplog,
+                                                    size_cap, index):
+        # The size-cap sweep's last cell raises: the whole grid is walked again
+        # from the eager points, whose one cap is the run's own (20%)
+        sweep = _ck_sweep(_kc_sweep(raise_on=(_KC_B1, 0.75)), size_cap=size_cap)
+        with caplog.at_level(logging.WARNING):
+            page = _ck_page(monkeypatch, tmp_path, sweep)
+        assert _ON_WARNING in caplog.text
+        data = TestFilterPage._data(page)
+        assert [cap["value"] for cap in data["caps"]] == [0.2]
+        assert list(data["grid_catk"]) == list(_CK_KEYS)
+        assert data["catk_cap"] == index
+        chunks = TestFilterPage._chunks(page)
+        assert all("trade_k" in chunks[cid]["list"] for cid in data["grid_catk"].values())
+        assert "Climate (0)" in [
+            row["text"] for row in _page_elements(page)["menus"]["flt-cat"]["rows"]]
+
+    @staticmethod
+    def _cap_sweep_unreadable(sweep: BacktestSweep) -> BacktestSweep:
+        """The size-cap sweep raises while its grid is read (its events)."""
+        def unreadable():
+            raise RuntimeError("the size-cap sweep's entries cannot be read")
+        sweep.cap_sweep.entry_events = unreadable
+        return sweep
+
+    @staticmethod
+    def _cap_sweep_without_the_primary(sweep: BacktestSweep) -> BacktestSweep:
+        """The size-cap sweep's own cap (30%) is not among its caps."""
+        sweep.cap_sweep.primary_cap = 0.3
+        return sweep
+
+    # The eager grids _grid_source builds itself, before any walk: the
+    # size-cap sweep cannot be read, does not hold the run's own scenario, or
+    # was never run. Each offers the run's own cap (20%) alone
+    @pytest.mark.parametrize(("shape", "warning"), [
+        ("_cap_sweep_unreadable", _ON_WARNING),
+        ("_cap_sweep_without_the_primary",
+         "The size-cap sweep does not hold this run's primary scenario"),
+        (None, None)])
+    def test_the_runs_survive_every_eager_grid(self, monkeypatch, tmp_path, caplog, shape,
+                                               warning):
+        sweep = _ck_sweep(dataclasses.replace(_kc_sweep(), cap_sweep=None) if shape is None
+                          else getattr(self, shape)(_kc_sweep()))
+        with caplog.at_level(logging.WARNING):
+            page = _ck_page(monkeypatch, tmp_path, sweep)
+        if warning is not None:
+            assert warning in caplog.text
+        assert "the dashboard is written without the bar" not in caplog.text
+        data = TestFilterPage._data(page)
+        assert [cap["value"] for cap in data["caps"]] == [0.2]
+        assert list(data["grid_catk"]) == list(_CK_KEYS)
+        assert data["catk_cap"] == 0
+        chunks = TestFilterPage._chunks(page)
+        for key in _CK_KEYS:
+            assert chunks[data["grid_catk"][key]]["list"]["trade_k"] == [
+                t.interval_discount for t in sweep.category_k.runs[key].trades]
+        menus = _page_elements(page)["menus"]
+        assert "Climate (0)" in [row["text"] for row in menus["flt-cat"]["rows"]]
+        assert "Climate · Rain (0)" in [row["text"] for row in menus["flt-tag"]["rows"]]
+
+    def test_a_run_with_no_recorded_band_carries_none_of_them(
+            self, monkeypatch, tmp_path, caplog):
+        base = _kc_sweep()
+        sweep = _ck_sweep(dataclasses.replace(
+            base, primary=dataclasses.replace(base.primary, spread_band=None)))
+        with caplog.at_level(logging.WARNING):
+            page = _ck_page(monkeypatch, tmp_path, sweep)
+        # Said once, by the page's own grid
+        assert [r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("Per-category k")] == [
+            "Per-category k's four runs cannot be placed on a run whose primary records no "
+            "spread band; the page carries none of them"]
+        data = TestFilterPage._data(page)
+        assert not set(_CK_BASE_KEYS) & set(data)
+        assert not any("trade_k" in chunk["list"]
+                       for chunk in TestFilterPage._chunks(page).values())
+
+    def test_a_run_that_cannot_be_packed_costs_the_four_runs_alone(
+            self, monkeypatch, tmp_path, caplog):
+        ok = _ck_page(monkeypatch, tmp_path / "ok", _ck_sweep())
+        # The third list priced at its own k (run "7"; "1" shares "maturity"'s
+        # chunk) cannot be built, after two runs' chunks were packed
+        real, calls = dashboard._list_payload, []
+
+        def third_fails(*args, own_k=False, **kwargs):
+            if own_k:
+                calls.append(1)
+                if len(calls) == 3:
+                    raise RuntimeError("the run's list cannot be built")
+            return real(*args, own_k=own_k, **kwargs)
+
+        monkeypatch.setattr(dashboard, "_list_payload", third_fails)
+        with caplog.at_level(logging.WARNING):
+            page = _ck_page(monkeypatch, tmp_path / "failed", _ck_sweep())
+        assert len(calls) == 3
+        warned = [r for r in caplog.records if r.getMessage().startswith("Per-category k")]
+        assert [r.getMessage() for r in warned] == [
+            "Per-category k's four runs could not be packed; the page carries none of them"]
+        assert warned[0].exc_info is not None
+        assert "the dashboard is written without the bar" not in caplog.text
+        # The bar is kept with every chunk the walk packed and nothing of the
+        # runs: no key, no chunk, no row head; the menus still list the
+        # category and tag only the runs traded, at 0
+        assert 'id="flt-bar"' in page
+        data, mine = TestFilterPage._data(page), TestFilterPage._data(ok)
+        assert not set(_CK_BASE_KEYS) & set(data)
+        chunks, theirs = TestFilterPage._chunks(page), TestFilterPage._chunks(ok)
+        assert sorted(chunks) == [0, 1, 2, 3, 4]
+        assert chunks == {cid: theirs[cid] for cid in chunks}
+        assert sum("/chunk-" in src for src in page.files) == 4
+        walked = len(data["rows"])
+        assert data["rows"] == mine["rows"][:walked]
+        assert not any("<br>sized at" in head for head in data["rows"])
+        assert all("<br>sized at" in head for head in mine["rows"][walked:])
+        for block in (data, mine):
+            for key in (*_CK_BASE_KEYS, "rows", "sidecar_dir"):
+                block.pop(key, None)
+        assert data == mine
+        assert "Climate (0)" in [
+            row["text"] for row in _page_elements(page)["menus"]["flt-cat"]["rows"]]
+
+    @pytest.mark.parametrize(("size_cap", "index"),
+                             [(0.05, 0), (0.2, 1), (1.0, 2), (0.1, None), (0.2000001, None)])
+    def test_the_runs_cap_is_found_among_the_bar_s_by_exact_value(self, size_cap, index):
+        _, base, _ = _ck_payload(_ck_sweep(size_cap=size_cap))
+        assert [cap["value"] for cap in base["caps"]] == [0.05, 0.2, 1.0]
+        assert base["catk_cap"] == index
+
+    def test_without_the_runs_the_page_is_the_page_without_the_option(
+            self, monkeypatch, tmp_path):
+        plain = _ck_page(monkeypatch, tmp_path / "plain", _kc_sweep())
+        unrun = _ck_page(monkeypatch, tmp_path / "unrun", _ck_sweep(runs=False))
+        for page in (plain, unrun):
+            assert not set(_CK_BASE_KEYS) & set(TestFilterPage._data(page))
+        # The same chunks, the same files and the same base block but for the
+        # build's own folder name
+        assert TestFilterPage._chunks(unrun) == TestFilterPage._chunks(plain)
+        assert sorted(src.rsplit("/", 1)[1] for src in unrun.files) == sorted(
+            src.rsplit("/", 1)[1] for src in plain.files)
+        blocks = {name: _packed_blocks(page) for name, page in (("p", plain), ("u", unrun))}
+        folders = {name: b["dash-data"].pop("sidecar_dir") for name, b in blocks.items()}
+        assert blocks["u"] == blocks["p"]
+        # ... and the same page around its packed blocks
+        packed = re.compile(r'(data-encoding="gzip\+base64">)[^<]*(</script>)')
+        assert (packed.sub(r"\1\2", unrun).replace(folders["u"], "")
+                == packed.sub(r"\1\2", plain).replace(folders["p"], ""))
+        # ... and _filter_payload ships none of the keys unless handed the ids
+        _, _, base, _ = _flt_payload(_ck_sweep(), series=_FLT_SERIES_TIERS)
+        assert not set(_CK_BASE_KEYS) & set(base)
+
+    def test_a_run_trade_with_no_k_costs_the_four_runs_alone(
+            self, monkeypatch, tmp_path, caplog):
+        good = _ck_results()
+        lists = {key: list(point.trades) for key, point in good.runs.items()}
+        lists["7"][1] = dataclasses.replace(lists["7"][1], interval_discount=None)
+        with caplog.at_level(logging.WARNING):
+            page = _ck_page(monkeypatch, tmp_path / "bad", _ck_sweep(lists=lists))
+        warned = [r.getMessage() for r in caplog.records
+                  if r.getMessage().startswith("Per-category k's run")]
+        assert warned == [
+            "Per-category k's run Rebalance until 7 days before maturity holds a trade that "
+            f"records no k from 0 to 1 it was sized at (the trade on "
+            f"{lists['7'][1].ticker_a} and {lists['7'][1].ticker_b}, entered "
+            f"{lists['7'][1].entry_date}: None); the page carries none of the four runs"]
+        # The bar is kept, with no key, no chunk and no menu line of the runs
+        data = TestFilterPage._data(page)
+        assert 'id="flt-bar"' in page and not set(_CK_BASE_KEYS) & set(data)
+        plain = _ck_page(monkeypatch, tmp_path / "plain", _kc_sweep())
+        assert TestFilterPage._chunks(page) == TestFilterPage._chunks(plain)
+        assert not any(row["text"].startswith("Climate")
+                       for row in _page_elements(page)["menus"]["flt-cat"]["rows"])
+
+    @pytest.mark.parametrize("bad", [float("nan"), 1.5, -0.1, True, "0.6"])
+    def test_any_k_outside_0_to_1_is_no_k(self, bad, caplog):
+        lists = {key: list(point.trades) for key, point in _ck_results().runs.items()}
+        lists["no"][0] = dataclasses.replace(lists["no"][0], interval_discount=bad)
+        with caplog.at_level(logging.WARNING):
+            _, base, _ = _ck_payload(_ck_sweep(lists=lists))
+        assert not set(_CK_BASE_KEYS) & set(base)
+        assert "Per-category k's run Rebalance no holds a trade" in caplog.text
+
+    def test_the_sell_grid_s_chunks_follow_the_runs(self, monkeypatch, tmp_path):
+        page = _sl_page(monkeypatch, tmp_path, _ck_sweep(_kc_sweep_sell()))
+        data = TestFilterPage._data(page)
+        assert data["grid_catk"] == {"no": 5, "maturity": 6, "1": 6, "7": 7}
+        # The Sell select's new chunks are numbered from 8, each id where the
+        # page without the runs has it, three on
+        for li in range(2):
+            for di, n in enumerate(config.TAKE_PROFIT_MIN_DAYS):
+                expected = [[[None if cid is None else cid + 3 if cid >= 5 else cid
+                              for cid in row] for row in band] for band in _sl_expected(li, n)]
+                assert _sl_page_view(page, li, di)[0] == expected, (li, n)
+        # Every file beside the page decodes, the runs' with their own k
+        files = _sidecar_files(page, page.root)
+        folder = data["sidecar_dir"]
+        for cid in (5, 6, 7):
+            assert "trade_k" in files[f"{folder}/chunk-{cid}.js"]["list"]
+        assert f"{folder}/chunk-8.js" in files
+
+
+class TestOwnKPricing:
+    """_kelly_points with each trade's own k (per-category k's runs), and a
+    best / worst row naming it; every single-k list reads as it always did."""
+
+    def test_each_trade_is_priced_at_its_own_k(self):
+        trades = _ck_trades(5, (0.55, 0.62, 0.7))
+        kx, ky = dashboard._kelly_points(trades, None, own_k=True)
+        for i, t in enumerate(trades):
+            one_x, one_y = dashboard._kelly_points([t], t.interval_discount)
+            assert (kx[i], ky[i]) == (one_x[0], one_y[0])
+        # The k handed in is not read
+        assert dashboard._kelly_points(trades, 0.3, own_k=True) == (kx, ky)
+        # Without own_k one k prices every trade, None config's own
+        assert dashboard._kelly_points(trades, None) == dashboard._kelly_points(
+            trades, config.TIME_SERIES_INTERVAL_PROB_DISCOUNT)
+        assert dashboard._kelly_points(trades, None)[0] != pytest.approx(kx)
+
+    @pytest.mark.parametrize("bad", [None, float("nan"), float("inf"), 1.01, -0.01, False])
+    def test_a_trade_without_a_k_is_refused_by_name(self, bad):
+        trades = _ck_trades(5, (0.55, 0.62, 0.7))
+        trades[1] = dataclasses.replace(trades[1], interval_discount=bad)
+        with pytest.raises(ValueError, match=re.escape(
+                f"the trade on {trades[1].ticker_a} and {trades[1].ticker_b}, entered "
+                f"{trades[1].entry_date} records no k from 0 to 1")):
+            dashboard._kelly_points(trades, 0.75, own_k=True)
+        # One k for every trade reads none of them
+        assert dashboard._kelly_points(trades, 0.75) == dashboard._kelly_points(
+            [dataclasses.replace(t, interval_discount=None) for t in trades], 0.75)
+
+    def test_the_ends_of_the_range_are_ks(self):
+        trades = _ck_trades(5, (0.0, 1, 0.5))
+        kx, _ = dashboard._kelly_points(trades, None, own_k=True)
+        assert kx[0] == dashboard._kelly_points(trades[:1], 0.0)[0][0]
+        assert kx[1] == dashboard._kelly_points(trades[1:2], 1.0)[0][0]
+
+    # As the k select words a k (_k_label): two decimals, or the exact k
+    # where two decimals would read another, so 0.996 never reads as 1.00 nor
+    # 0.004 as 0.00, the two ends of the range
+    @pytest.mark.parametrize(("k", "text"), [
+        (0.62, "k = 0.62"), (0.4, "k = 0.40"), (0.625, "k = 0.625"), (0.996, "k = 0.996"),
+        (0.004, "k = 0.004"), (0.0, "k = 0.00"), (1.0, "k = 1.00")])
+    def test_the_row_names_the_k_in_its_details_cell(self, k, text):
+        t = _ck_trades(5, (k,), count=1)[0]
+        plain = dashboard._trade_row_head(t, "#fff")
+        head = dashboard._trade_row_head(t, "#fff", own_k=True)
+        line = f"<br>sized at {text}"
+        # One line more, at the end of the details cell: every cell keeps its place
+        assert head.count(line) == 1
+        assert head.replace(line, "") == plain
+        assert head.count("<td") == plain.count("<td")
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", head, re.S)
+        assert cells[4].endswith(line)
+        assert "sized at" not in plain
+
+    def test_a_list_priced_at_its_own_k_never_shares_a_single_k_chunk(self):
+        trades = _ck_trades(5, (0.55, 0.62, 0.7))
+        curve = backtester._build_equity_curve(trades, _FLT_START, 1000.0)
+        source = dashboard._grid_source(None, trades, curve, None)
+        chunker = dashboard._ChunkVisitor(source, trades, curve, None, _FLT_START, 1000.0,
+                                          _FLT_SERIES_TIERS)
+        single = chunker._chunk(0, 0, None, trades, curve, False)
+        own = chunker._chunk(0, 0, None, trades, curve, False, phase="catk_no", own_k=True)
+        again = chunker._chunk(0, 0, None, list(trades), curve, False, phase="catk_7",
+                               own_k=True)
+        assert (single, own, again) == (0, 1, 1)

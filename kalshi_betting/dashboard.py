@@ -189,6 +189,34 @@ Purpose:
     out no other choice (or none the page could read) offers the run's own
     alone, shut, with a grey note saying why.
 
+    Per-category k (BacktestSweep.category_k, a backtester.CategoryKResults)
+    sizes, adds to and trims each time-series pair at the k measured on its
+    own Kalshi category's candidates in the band of its mid spread, read
+    from that day's table. When the run simulated its four runs (Rebalance
+    no, and Rebalance yes until maturity, until 1 day and until 7 days
+    before it, all four at one size cap, CategoryKResults.size_cap, which
+    the bar may not offer), each run's trade list is
+    packed as a chunk once the walk has returned (_with_category_k,
+    _ChunkVisitor.pack_category_k), parked like every other chunk and
+    priced trade by trade: its Kelly scatter at each trade's own k, the k
+    each trade records it was sized at, which the chunk also carries
+    ("trade_k") and its best and worst rows name (their heads join the end
+    of the shared row table, "rows"). The base block then carries which
+    run is in which chunk ("grid_catk"), where the runs' cap sits among the
+    bar's caps ("catk_cap", null when the bar offers none equal to it) and
+    the digest of the all-time table ("catk_digest"), the one each run's
+    points name (SweepPoint.category_k_digest), though each Monday sized
+    its pairs from that day's table. No select of the bar reads them, so
+    the page shows none of the four runs; the bar's Exclude menus list a
+    category or tag only those runs traded (at 0 trades), as they do one
+    only a Rebalance or Sell run traded, and so does the names file written
+    beside the page (BACKTEST_FILTER_NAMES_FILENAME), which the Trading
+    tab's Exclude menus read. A run trade that records no k from 0 to 1, or
+    a run that cannot be packed, costs the four runs alone: none of them is
+    packed, one WARNING says why, and the rest of the page, its bar
+    included, is kept (after a trade with no k the menus leave out what
+    only the runs traded; after a failed packing they still list it, at 0).
+
     The bar's Sell choice is "no selling" (the page as rendered) or one of the
     sell family's levels (backtester.SellSweep; config.TAKE_PROFIT_LEVELS,
     every 1% from 80% to 100%), and the "Min. days to maturity" select
@@ -349,7 +377,9 @@ Dependencies:
     a backtester.SameMove for a minimum price movement that repeats another
     run, and whose maturity_grid a backtester.SameMaturity for a "Rebalance
     until" choice that does) and close_sweep (a backtester.CloseSweep, whose
-    sweep() builds one choice's lazy CapSweep) by their attributes, with
+    sweep() builds one choice's lazy CapSweep) and category_k (a
+    backtester.CategoryKResults: its runs, size_cap and the digest of its
+    table) by their attributes, with
     _close_choice_label() to word a "Skip if closing within" choice as the
     run's log lines do; imports backtester itself to
     read, and in a worker process install, its SCHEDULED_RUN and
@@ -384,7 +414,9 @@ Dependencies:
     and MAX_DEADLINE_GAP_DAYS (so the filter bar and the scenario explorer's
     tier-off banner name the tier floors and their deadline-gap bounds from
     config, never as literals), describe_time_series_rule(), fee_per_pair_approx(),
-    time_series_mid_spread() and time_series_profit_prob() from config.py —
+    _rebalance_until_text() (the live "Live settings:" line's words for a
+    "Rebalance until" setting, which name per-category k's runs in a log
+    line), time_series_mid_spread() and time_series_profit_prob() from config.py —
     the last two are the single definitions of the time-series forecast's
     input (the mid spread, which scanner.py and backtester.py work out too
     and strategy.py reads off the pair through scanner.pair_mid_spread) and
@@ -6653,7 +6685,7 @@ def _trade_row(t: BacktestTrade, color: str) -> str:
 _TRADE_CELL = "<td style='padding:4px 8px;vertical-align:top;'>"
 
 
-def _trade_row_head(t: BacktestTrade, color: str) -> str:
+def _trade_row_head(t: BacktestTrade, color: str, *, own_k: bool = False) -> str:
     """
     Render the first half of a best/worst-trade row, up to the size cells.
 
@@ -6668,11 +6700,20 @@ def _trade_row_head(t: BacktestTrade, color: str) -> str:
     average it sold at, so a trade that walked a book can show a different
     head at a different size; the filter payload stores each distinct head
     once, in a table shared by every chunk (_ChunkVisitor), so scenarios
-    whose heads read alike share it.
+    whose heads read alike share it. With own_k (a row of per-category k's
+    runs, whose trades were each sized at a k of their own) the details
+    cell also names the k the trade was sized at, the cells keeping their
+    places.
 
     Args:
         t (BacktestTrade): Trade to display.
         color (str): CSS background color for the row.
+        own_k (bool): Keyword-only. Name the k the trade records it was
+            sized at (_sized_k) on a line of its own at the end of the
+            details cell, as the k select words a k (_k_label: "sized at
+            k = 0.62", exact where two decimals would read another k); the
+            caller has checked that it records one. False (default) leaves
+            the row as every single-k scenario's.
 
     Returns:
         str: An HTML fragment opening a <tr>: six cells, every
@@ -6707,6 +6748,12 @@ def _trade_row_head(t: BacktestTrade, color: str) -> str:
     )
     if t.next_day_volume_share is not None:
         details += f"<br>{t.next_day_volume_share * 100:.1f}% of the next day's volume"
+    if own_k:
+        # Per-category k's runs size each trade at a k of its own, which no
+        # select of the bar names: the row says which one, in the k select's
+        # words (two decimals, or the exact k when two decimals would read
+        # another, so 0.996 never reads as 1.00, nor 0.004 as 0.00)
+        details += f"<br>sized at {_k_label(_sized_k(t))}"
     if t.sold:
         # A trade sold before it paid out: each leg's sale, or its payout when
         # its market paid out before the sale, beside how its market settled
@@ -6888,20 +6935,110 @@ def _quotes_at_fills(t: BacktestTrade) -> tuple[float, float, float, float]:
     return paid_a, t.entry_nA, t.entry_pB, paid_b
 
 
-def _kelly_points(trades: list[BacktestTrade],
-                  k: float | None) -> tuple[list[float], list[float]]:
+def _sized_k(t: BacktestTrade) -> float | None:
+    """
+    The k a trade records it was sized at, when that k can price its forecast.
+
+    The interval discount k scales the market's chance that the event
+    happens between the two deadlines (the mid spread) into the bot's own
+    forecast: the chance of profit is 1 − k × mid spread. A trade records
+    the k it was sized at (BacktestTrade.interval_discount): the run's k,
+    or with per-category k the cell of that day's table for its category
+    and mid-spread band. Read wherever a trade list is priced at each
+    trade's own k (_kelly_points' own_k, per-category k's chunks).
+
+    Args:
+        t (BacktestTrade): A trade.
+
+    Returns:
+        float | None: Its k, a number from 0 to 1; None when it records none,
+            or one that is not a finite number from 0 to 1.
+    """
+    k = getattr(t, "interval_discount", None)
+    if (isinstance(k, bool) or not isinstance(k, (int, float)) or not math.isfinite(k)
+            or not 0.0 <= k <= 1.0):
+        return None
+    return float(k)
+
+
+def _trade_named(t: BacktestTrade) -> str:
+    """
+    Name a trade in a log line or an error: its two markets and the day it was entered.
+
+    Args:
+        t (BacktestTrade): A trade.
+
+    Returns:
+        str: e.g. "KXRAIN-1-A and KXRAIN-1-B, entered 2026-01-12".
+    """
+    return f"{t.ticker_a} and {t.ticker_b}, entered {t.entry_date}"
+
+
+def _category_k_run_label(key: str) -> str:
+    """
+    Name one of per-category k's four runs in a log line, by its key.
+
+    Args:
+        key (str): The run's key in backtester.CategoryKResults.runs: "no",
+            "maturity", or the whole days before maturity rebalancing stops
+            ("1", "7").
+
+    Returns:
+        str: "Rebalance no", "Rebalance until maturity", or e.g. "Rebalance
+            until 7 days before maturity", in the live "Live settings:"
+            line's words (config._rebalance_until_text).
+    """
+    if key == "no":
+        return "Rebalance no"
+    # The live line's words for a "Rebalance until" setting (None: maturity)
+    days = None if key == "maturity" else int(key)
+    return f"Rebalance until {_config._rebalance_until_text(days)}"
+
+
+def _category_k_unpriced(runs: dict) -> tuple[str, BacktestTrade] | None:
+    """
+    Find the first trade of per-category k's runs that records no k it was sized at.
+
+    Each run's chunk prices every trade at its own k (_kelly_points' own_k),
+    so one trade without a k from 0 to 1 (_sized_k) keeps all four runs off
+    the page: _with_category_k then adds none of their events to the bar's
+    lists, and _ChunkVisitor.pack_category_k packs none of them and says so.
+
+    Args:
+        runs (dict): backtester.CategoryKResults.runs: run key -> SweepPoint.
+
+    Returns:
+        tuple[str, BacktestTrade] | None: (the run's key, the trade), the
+            runs read in their order and each run's trades in theirs; None
+            when every trade records a k.
+    """
+    for key, point in runs.items():
+        for trade in point.trades:
+            if _sized_k(trade) is None:
+                return key, trade
+    return None
+
+
+def _kelly_points(trades: list[BacktestTrade], k: float | None, *,
+                  own_k: bool = False) -> tuple[list[float], list[float]]:
     """
     Compute the Kelly-vs-actual scatter's two coordinates, one pair per trade.
 
     The Kelly fraction prices a trade's legs at what it paid and a
     time-series trade's forecast at its entry quotes' mid spread, as the
     live sizer prices the legs at the fills and the forecast at the book's
-    tops.
+    tops. Its forecast reads one k for every trade (k), or with own_k each
+    trade's own: per-category k's runs size each pair at the k of its own
+    category and mid-spread band, so no one k prices their trades.
 
     Args:
         trades (list[BacktestTrade]): Completed trades; may be empty.
         k (float | None): The interval discount the trades were SIZED at,
             handed to _kelly_fraction (None resolves to the config constant).
+            Not read with own_k.
+        own_k (bool): Keyword-only. Price each trade's forecast at the k it
+            records it was sized at (_sized_k, BacktestTrade.interval_discount)
+            rather than at k. False (default) prices every trade at k.
 
     Returns:
         tuple[list[float], list[float]]: (uncapped Kelly fraction at the
@@ -6910,13 +7047,27 @@ def _kelly_points(trades: list[BacktestTrade],
             cost over BacktestTrade.balance_at_entry, the portfolio value at
             the entry checkpoint with open trades at market, 0.0 when that
             value is not positive), each in trade order.
+
+    Raises:
+        ValueError: With own_k, for a trade that records no k from 0 to 1
+            (none, or not a finite number in that range), naming the trade:
+            a point priced at another k would plot a Kelly the trade was never
+            sized at.
     """
+    if own_k:
+        for t in trades:
+            if _sized_k(t) is None:
+                raise ValueError(f"the trade on {_trade_named(t)} records no k from 0 to 1 "
+                                 "that it was sized at "
+                                 f"({getattr(t, 'interval_discount', None)!r})")
     # The four quotes with the legs at the prices paid (_quotes_at_fills),
     # the forecast at the entry quotes' mid spread (_entry_mid_spread), and
     # the run's interval discount, so an --interval-discount run plots the
-    # Kelly its trades were actually sized at rather than the config one
+    # Kelly its trades were actually sized at rather than the config one —
+    # or, with own_k, each trade's own k, the one it was sized at
     kelly_fracs = [
-        _kelly_fraction(*_quotes_at_fills(t), t.pair_type, k=k,
+        _kelly_fraction(*_quotes_at_fills(t), t.pair_type,
+                        k=_sized_k(t) if own_k else k,
                         spread=_entry_mid_spread(t),
                         multiplier_a=getattr(t, "fee_multiplier_a", 1.0),
                         multiplier_b=getattr(t, "fee_multiplier_b", 1.0))
@@ -8427,8 +8578,9 @@ class _GridSource:
         calibrations (dict): Band -> that band's IntervalCalibration (or
             None). The primary band's falls back to sweep.calibration.
         events (frozenset): (event ticker, fallback category) of every trade
-            any cell can show, so the bar can list every category and tag
-            before a cell is simulated.
+            any cell can show, and of every trade of per-category k's four
+            runs when they will be packed (_with_category_k), so the bar can
+            list every category and tag before a cell is simulated.
         checks (bool): Whether the band sweep ran (cells then carry the
             "time_series", "ladder" and "cross" populations too).
         cap_sweep: The backtester.CapSweep the cells come from, or None —
@@ -8552,6 +8704,18 @@ class _GridSource:
             tier-on one for every attached choice and, when the grid has the
             tier-floors-off view, the tier-off one too (read at the binding
             bands only). Empty without an attached choice.
+        category_k: What the run found for per-category k (a
+            backtester.CategoryKResults: each time-series pair sized, added to
+            and trimmed at the k measured on its own Kalshi category's
+            candidates in the band of its mid spread), when the sweep holds
+            the option's four runs (its runs not None) and the grid records a
+            band (_with_category_k); None otherwise. The runs are not cells:
+            the walk never reads them. Once it has returned, the chunk visitor
+            packs each run's trade list as a chunk of its own
+            (_ChunkVisitor.pack_category_k), and their trades' events are in
+            events already (unless a run trade records no k, when none of
+            the runs is packed), so the bar lists a category or tag only
+            they traded.
     """
     bands: tuple
     ks: tuple
@@ -8584,6 +8748,7 @@ class _GridSource:
     close_own: int | None = None
     close_attached: tuple[int, ...] = ()
     close_sweeps: dict = field(default_factory=dict)
+    category_k: object | None = None
 
 
 def _primary_calibration(sweep: BacktestSweep | None) -> IntervalCalibration | None:
@@ -9183,6 +9348,58 @@ def _with_close(source: "_GridSource", sweep: BacktestSweep | None, *,
         source.off_fallback(), **fields))
 
 
+def _with_category_k(source: "_GridSource", sweep: BacktestSweep | None) -> "_GridSource":
+    """
+    Attach per-category k's four runs to a grid, when the sweep holds them.
+
+    Per-category k sizes, adds to and trims each time-series pair at the k
+    measured on its own Kalshi category's candidates in the band of its mid
+    spread. A run that has it (BacktestSweep.category_k, a
+    backtester.CategoryKResults) holds four runs once enough candidates had
+    settled: Rebalance no, and Rebalance yes until maturity, until 1 day and
+    until 7 days before it, each simulated during the run (eager SweepPoints,
+    so nothing here simulates). The walk never reads them: the chunk visitor
+    packs each run's trade list once the walk has returned
+    (_ChunkVisitor.pack_category_k). Their trades' events join the grid's
+    events here, before the walk, so the bar lists a category or tag only
+    those runs traded, and every one of their trades has a place in the
+    bar's menus when its chunk is built. The grid's off_fallback is
+    re-wrapped to keep them, as _with_close keeps its choices, so the grid
+    the walk returns after a tier-floors-off fallback still carries them.
+
+    A run trade that records no k from 0 to 1 it was sized at keeps the runs'
+    events out (_category_k_unpriced), since the visitor will pack none of
+    the four runs; the results are still attached, so the visitor can say
+    which trade it was, once.
+
+    Args:
+        source (_GridSource): The grid, every other family already attached.
+        sweep (BacktestSweep | None): The run's sweep, or None.
+
+    Returns:
+        _GridSource: The source itself when the sweep holds no results, the
+            results hold no runs (the option was not run) or the grid records
+            no band; else a copy carrying category_k and, when every run
+            trade records its k, the runs' events.
+    """
+    results = getattr(sweep, "category_k", None) if sweep is not None else None
+    runs = getattr(results, "runs", None) if results is not None else None
+    if not runs or source.bands == (None,):
+        return source
+    # Every trade of the four runs, filed as the walk files a cell's trades,
+    # unless the runs will not be packed
+    events = (source.events if _category_k_unpriced(runs) is not None
+              else source.events | _trade_events(runs.values()))
+    fields = {"category_k": results, "events": events}
+    attached = dataclasses.replace(source, **fields)
+    if source.off_fallback is None:
+        return attached
+    # The walk swaps in off_fallback() when a tier-floors-off cell fails: it
+    # keeps the runs (and the events, so the bar's lists never move)
+    return dataclasses.replace(attached, off_fallback=lambda: dataclasses.replace(
+        source.off_fallback(), **fields))
+
+
 def _trade_events(points) -> frozenset:
     """
     The (event ticker, fallback category) of every trade some points hold.
@@ -9351,8 +9568,14 @@ def _grid_source(
     at the run's own. The size-cap grid's fallback (the eager grid the walk
     falls back to) is built with close_skip naming the choices the size-cap
     grid could not attach, so it neither tries them again nor warns about
-    them a second time. The grid without a recorded band carries none of
-    them, with a WARNING when the run carried them.
+    them a second time. Every banded shape, the walk's fallbacks and the
+    scenario explorer's own rebuild included, carries per-category k's four
+    runs last when the sweep holds them (_with_category_k: their trades'
+    events and the results, which the chunk visitor packs after the walk;
+    the explorer's visitor never reads them). The grid without a recorded
+    band carries none of them, with a WARNING when the run carried a
+    size-cap sweep, the Rebalance family, other "Skip if closing within"
+    choices or per-category k's four runs.
 
     The k axis is the sweep's own: its primary entry is sweep.primary.k,
     never k_used, which names the one k only without a sweep. An
@@ -9379,8 +9602,9 @@ def _grid_source(
 
     Returns:
         _GridSource: The grid (with its tier-floors-off family, its
-            Rebalance family, its other "Skip if closing within" choices and
-            its Sell family, when the page can show them).
+            Rebalance family, its other "Skip if closing within" choices, its
+            Sell family and per-category k's four runs, when the page can
+            show them or, for the four runs, pack them).
     """
     def close(source: _GridSource, skip: frozenset = close_skip) -> _GridSource:
         """
@@ -9407,6 +9631,11 @@ def _grid_source(
             logging.warning('The other "Skip if closing within" choices cannot be placed on a '
                             "run whose primary records no spread band; the page has no "
                             "results for them")
+        # Only the page's own call says so (the scenario explorer's rebuild
+        # passes use_cap_sweep False), as for the size-cap sweep above
+        if use_cap_sweep and getattr(getattr(sweep, "category_k", None), "runs", None):
+            logging.warning("Per-category k's four runs cannot be placed on a run whose "
+                            "primary records no spread band; the page carries none of them")
         return _unbanded_source(sweep, trades, equity_df, k_used)
     capped = sweep.cap_sweep
     if use_cap_sweep and capped is not None:
@@ -9439,7 +9668,9 @@ def _grid_source(
                         with_close=with_close,
                         close_skip=close_skip | frozenset(refused))), sweep), sweep))
                 refused.update(set(grid.close_days) - set(grid.close_attached))
-                return _with_sell(grid, sweep)
+                # Then the Sell family and, last, per-category k's four runs
+                # (_with_category_k), as on every banded shape below
+                return _with_category_k(_with_sell(grid, sweep), sweep)
         except Exception:
             # The cap axis alone is lost, as when a cell cannot be simulated
             # in the walk: the eager points still give the bar every band and k
@@ -9447,23 +9678,26 @@ def _grid_source(
                             "the run's own cap only", exc_info=True)
             if getattr(sweep, "rebalance_sweep", None) is not None:
                 _warn_rebalance_lost_with_the_cap_sweep()
-            return _with_sell(close(_with_tier_off(_eager_source(sweep), sweep),
-                                    close_skip | frozenset(refused)), sweep)
+            return _with_category_k(_with_sell(close(
+                _with_tier_off(_eager_source(sweep), sweep),
+                close_skip | frozenset(refused)), sweep), sweep)
         logging.warning(
             "The size-cap sweep does not hold this run's primary scenario (band %s, "
             "k %s, cap %s); the dashboard offers the run's own cap only",
             primary.spread_band, primary.k, capped.primary_cap)
         if getattr(sweep, "rebalance_sweep", None) is not None:
             _warn_rebalance_lost_with_the_cap_sweep()
-        return _with_sell(close(_with_tier_off(_eager_source(sweep), sweep)), sweep)
+        return _with_category_k(_with_sell(close(_with_tier_off(_eager_source(sweep), sweep)),
+                                           sweep), sweep)
     source = _with_tier_off(_eager_source(sweep), sweep)
     # The walk's cap-axis fallback (use_cap_sweep False) never carries the
     # Rebalance view: that family's caps are the size-cap grid's, and the walk
     # logs both the lost cap axis and the lost view. The other "Skip if closing
     # within" choices and the Sell family fit the eager grid's one cap, so
-    # every shape keeps them
-    return _with_sell(close(_with_rebalance(source, sweep) if use_cap_sweep else source),
-                      sweep)
+    # every shape keeps them, and per-category k's four runs, all simulated
+    # at one cap of their own, are kept by every shape
+    return _with_category_k(_with_sell(
+        close(_with_rebalance(source, sweep) if use_cap_sweep else source), sweep), sweep)
 
 
 def _filter_labels(
@@ -9474,8 +9708,9 @@ def _filter_labels(
     """
     Every Kalshi category and category · tag the filter bar offers.
 
-    The union of every trade any cell can show (source.events, and a
-    tier-floors-off cell's, source.off_events), the page's own trades, and
+    The union of every trade any cell can show (source.events, which also
+    holds per-category k's four runs' trades when they will be packed, and
+    a tier-floors-off cell's, source.off_events), the page's own trades, and
     every band's k-hat observations, tier-off ones included (the k-hat
     breakdown shows a category even where no trade was made), each filed by
     _series_labels — the rule the sections file trades by. One list serves
@@ -10138,8 +10373,9 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     grid carries (source.close_attached), one at a time, ascending, for the
     visitors with a `close` method (_walk_close_cells: its tier-on cells,
     then its binding bands' tier-off cells). These are the last cells to
-    pack a chunk, and each choice is packed after the one before it, so
-    dropping what one choice packed cuts into nothing else: a cell that
+    pack a chunk (per-category k's runs and the Sell grid are packed only
+    once the walk has returned), and each choice is packed after the one
+    before it, so dropping what one choice packed cuts into nothing else: a cell that
     raises costs that choice alone — ONE WARNING (with the traceback)
     naming it, the grid returned without it, and `reset_close(grid,
     choice)` on each visitor that defines it — while every earlier choice
@@ -10273,8 +10509,9 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             if reset_maturity is not None:
                 reset_maturity(source)
     # Last, the other "Skip if closing within" choices, one at a time and
-    # ascending: the last cells to pack a chunk, each choice after the one
-    # before it, so dropping one choice's chunks cuts into nothing else
+    # ascending: the last cells to pack a chunk (whatever is packed once the
+    # walk has returned comes after them), each choice after the one before
+    # it, so dropping one choice's chunks cuts into nothing else
     for days in source.close_attached:
         # A visitor that has failed keeps nothing more, so no cell is
         # simulated for it
@@ -11203,11 +11440,12 @@ class _ChunkVisitor:
     that minimum for a run at "maturity", or the id this cell stored for an
     earlier choice. maturity_grid() and maturity_off_grid() read those grids
     for the page, a cell null where every choice at every minimum shows the
-    movement view's chunk. Only the other "Skip if closing within" choices
-    are packed after these cells, and the walk reaches them only after its
-    "Rebalance until" reset point, so reset_maturity() drops what these
-    cells packed and leaves everything else, the Rebalance and movement
-    grids included, as it was.
+    movement view's chunk. Within the walk, only the other "Skip if closing
+    within" choices are packed after these cells (per-category k's runs and
+    the Sell grid are packed once it has returned, after every reset), and
+    the walk reaches them only after its "Rebalance until" reset point, so
+    reset_maturity() drops what these cells packed and leaves everything
+    else, the Rebalance and movement grids included, as it was.
 
     Each cell of another "Skip if closing within" choice (one the run worked
     out besides its own: off, 3, 7 or 14 days) that the walk hands to
@@ -11221,17 +11459,30 @@ class _ChunkVisitor:
     else, every earlier choice included, as it was. close_grids() and
     close_off_grids() read the grids for the page.
 
+    Per-category k's four runs (source.category_k: each time-series pair
+    sized, added to and trimmed at the k of its own Kalshi category and
+    mid-spread band) are not cells: once the walk has returned, so after
+    every reset, generate_dashboard hands them to pack_category_k, which
+    packs each run's list the same way but priced trade by trade at each
+    trade's own k (_chunk's own_k), so such a chunk is never shared with a
+    single-k list's. The Sell grid's chunks (_build_sell_grid) come after
+    them.
+
     A failure while building a chunk is caught here: one WARNING, and the
     visitor marks itself failed and drops what it built — the page is then
     written without the bar, as when the filter's data cannot be built. A
-    chunk that cannot be parked (a full disk) is not caught: its
-    _ChunkParkError passes every handler here, and the build stops.
+    failure while packing per-category k's runs costs those runs alone:
+    pack_category_k drops what it packed and says so, and the visitor
+    keeps everything else. A chunk that cannot be parked (a full disk) is
+    not caught: its _ChunkParkError passes every handler here, and the
+    build stops.
 
     Every cut the walk makes (reset, reset_off, reset_rebalance, reset_move,
-    reset_maturity, reset_close, a failure) shortens the list of chunks
-    alone, placeholders included; the files of parked chunks it drops stay
-    in the parking folder, where nothing moves them, and go with it, and an
-    id handed out again parks the new chunk over the dropped one's file.
+    reset_maturity, reset_close, a failure), and pack_category_k's when its
+    runs cannot be packed, shortens the list of chunks alone, placeholders
+    included; the files of parked chunks it drops stay in the parking
+    folder, where nothing moves them, and go with it, and an id handed out
+    again parks the new chunk over the dropped one's file.
 
     Attributes:
         axis (pd.DatetimeIndex): The page's date axis — the page's own curve.
@@ -11452,9 +11703,10 @@ class _ChunkVisitor:
                 "move<i>_off") or at one "Rebalance until" choice and minimum
                 ("maturity<days>_<place>", or with "_off"), or a cell of
                 another "Skip if closing within" choice ("close<days>", or
-                "close<days>_off" with the tier floors off); each is a
-                separate memo from the others' cell of the same band and k.
-                "on" (default).
+                "close<days>_off" with the tier floors off), or one of
+                per-category k's runs ("catk_<run key>", at band and k
+                index 0, pack_category_k); each is a separate memo from the
+                others' cell of the same band and k. "on" (default).
 
         Returns:
             str: _list_key(k, listed).
@@ -12007,7 +12259,9 @@ class _ChunkVisitor:
         Every chunk and row head packed since the choice's first chunk is
         dropped (with its dedup key). The walk reads the choices one after
         another and drops a choice right after reading it, before the next
-        is read, and nothing is packed after the choices, so what follows
+        is read, and nothing the walk packs comes after the choices (what is
+        packed once it has returned, per-category k's runs and the Sell
+        grid, is packed after every reset), so what follows
         that mark is that choice's chunks alone: every earlier choice's
         chunks and every other chunk, grid and label are kept.
 
@@ -12084,8 +12338,85 @@ class _ChunkVisitor:
                         for bi, binds in enumerate(self.source.tier_binds)])
         return out
 
+    def pack_category_k(self, results, axis_end: pd.Timestamp | None) -> dict | None:
+        """
+        Pack per-category k's four runs, each trade list a chunk of its own.
+
+        Per-category k sizes, adds to and trims each time-series pair at the
+        k measured on its own Kalshi category's candidates in the band of its
+        mid spread, so no one k prices a run's trades: each run's chunk is
+        priced at each trade's own k (_chunk's own_k), carries each trade's k
+        ("trade_k") and names it on its best and worst rows. The runs are not
+        cells of the grid, and the walk never reads them: generate_dashboard
+        calls this once the walk has returned, so no reset of the walk can
+        drop what it packs, and before the Sell grid takes its chunk ids.
+        Each run's curve is cut to the page's last day first, as the walk
+        cuts every cell's. Two runs that traded equal lists share one chunk.
+
+        Every trade of the four runs is checked before anything is packed
+        (_category_k_unpriced): a trade that records no k from 0 to 1 it was
+        sized at (_sized_k) packs none of them, with one WARNING naming the
+        run and the trade, and the rest of the page, its bar included, is
+        kept (_with_category_k left the runs' events out of its lists). A
+        run that cannot be packed costs the four runs alone, as a Rebalance
+        or "Skip if closing within" choice that cannot be simulated costs its
+        own view (a walked cell's chunk that cannot be built costs the bar):
+        one WARNING (with the traceback), every chunk and row head the
+        runs packed dropped (_drop_since; the files of chunks already parked
+        stay unmoved in the parking folder), and everything else kept. The
+        bar's menus still list a category or tag only the runs traded (at 0
+        trades), as they keep one only a dropped choice traded.
+
+        Args:
+            results: The walked grid's category_k (a
+                backtester.CategoryKResults whose runs are not None), or None.
+            axis_end (pd.Timestamp | None): The page's last day, where each
+                run's curve is cut; None cuts nothing.
+
+        Returns:
+            dict | None: Each run's key in results.runs ("no", "maturity",
+                "1", "7") -> its chunk id, in the runs' order; None when the
+                visitor has failed, there are no runs, a trade records no k,
+                or a run could not be packed.
+
+        Raises:
+            _ChunkParkError: If a chunk cannot be parked (as for any chunk).
+        """
+        runs = getattr(results, "runs", None) if results is not None else None
+        if self.failed or not runs:
+            return None
+        # Where the chunks and the shared row heads stand before the runs:
+        # what the runs pack is dropped back to here if one cannot be packed
+        mark = (len(self.chunks), len(self.heads.items))
+        try:
+            unpriced = _category_k_unpriced(runs)
+            if unpriced is not None:
+                key, trade = unpriced
+                logging.warning(
+                    "Per-category k's run %s holds a trade that records no k from 0 to 1 "
+                    "it was sized at (the trade on %s: %r); the page carries none of the "
+                    "four runs", _category_k_run_label(key), _trade_named(trade),
+                    getattr(trade, "interval_discount", None))
+                return None
+            ids = {}
+            for key, point in runs.items():
+                # The run's curve ends on the page's last day, as every
+                # cell's does (_cut_to_axis takes cap -> population -> point)
+                cut = _cut_to_axis({None: {_ALL_VIEW: point}}, axis_end)[None][_ALL_VIEW]
+                ids[key] = self._chunk(0, 0, None, cut.trades, cut.equity_df, False,
+                                       phase=f"catk_{key}", own_k=True)
+            return ids
+        except Exception:
+            # The four runs alone are lost; every other chunk, grid and label
+            # is kept. A _ChunkParkError is no Exception: it stops the build
+            logging.warning("Per-category k's four runs could not be packed; the page "
+                            "carries none of them", exc_info=True)
+            self._drop_since(mark)
+            return None
+
     def _chunk(self, bi: int, ki: int, k: float | None, listed: list,
-               curve: pd.DataFrame, primary: bool, *, phase: str = "on") -> int:
+               curve: pd.DataFrame, primary: bool, *, phase: str = "on",
+               own_k: bool = False) -> int:
         """
         The id of the chunk holding one list priced at k, packing it if new.
 
@@ -12097,28 +12428,40 @@ class _ChunkVisitor:
             bi (int): Band index.
             ki (int): k index.
             k (float | None): The k the list's Kelly scatter is priced at.
+                Not read with own_k.
             listed (list): The trade list.
             curve (pd.DataFrame): Its equity curve.
             primary (bool): Whether this is the primary scenario (its views'
                 counts are kept for the bar's options).
             phase (str): Keyword-only. Which kind of cell it is (_key's
                 memo). "on" (default).
+            own_k (bool): Keyword-only. The list is one of per-category k's
+                runs (pack_category_k), each trade priced at its own k
+                (_list_payload's own_k). Its key is set apart from every
+                single-k list's, so it never shares a chunk with one, even
+                when the trades are equal. False (default).
 
         Returns:
             int: The chunk id — an existing one when an equal list at an
-                equal k was packed before.
+                equal k (or, with own_k, an equal list priced at its own k)
+                was packed before.
 
         Raises:
             _ChunkParkError: If the chunk cannot be parked (it passes every
                 handler of Exception on the walk's way out).
         """
         key = self._key(bi, ki, k, listed, phase=phase)
+        if own_k:
+            # Priced trade by trade, not at one k: never one single-k list's
+            # chunk (whose keys are bare hex digests)
+            key = f"own k {key}"
         if key not in self.seen:
             strings = _StringTable()
             lst = _list_payload(listed, curve, self.axis, self.start_date,
                                 self.initial_balance, self.series_categories, k,
                                 self.cat_index, self.sub_index, strings, heads=self.heads,
-                                risk_free=self.risk_free, mix_gaps=self.mix_gaps)
+                                risk_free=self.risk_free, mix_gaps=self.mix_gaps,
+                                own_k=own_k)
             cid = len(self.chunks)
             element_id = f"dash-chunk-{cid}"
             element = _packed_json_script(element_id, {"list": lst, "strings": strings.items})
@@ -14030,6 +14373,7 @@ def _list_payload(
     heads: _StringTable,
     risk_free: RiskFreeRates | None = None,
     mix_gaps: list | None = None,
+    own_k: bool = False,
 ) -> dict:
     """
     Compute one distinct trade list's per-trade arrays and every view of it.
@@ -14079,10 +14423,18 @@ def _list_payload(
         mix_gaps (list | None): Keyword-only. When given, one item is
             appended to it if this list's tags cannot be mixed, so the caller
             can say so once for the whole page. None (default) keeps no count.
+        own_k (bool): Keyword-only. The list is one of per-category k's runs,
+            each trade sized at a k of its own: the Kelly scatter prices each
+            trade at that k (_kelly_points' own_k, k unread), the list
+            carries each trade's k ("trade_k") and its best and worst rows
+            name it (_trade_row_head's own_k). False (default) prices every
+            trade at k and adds neither.
 
     Returns:
         dict: Per-trade arrays "ret" (return in percent), "slip", "hold",
             "kx", "ky" and "kt" (Kelly scatter x, y and escaped hover text),
+            with own_k "trade_k" (each trade's own k, the one its Kelly point
+            is priced at, a number from 0 to 1),
             the arrays a mix is worked out from (_mix_trade_arrays: "pf",
             "pr", "st", "en", "ex", "mo", "pb", "cp", "ca"), and "views":
             view key ("all", "c<category index>", "s<category · tag index>")
@@ -14092,8 +14444,13 @@ def _list_payload(
             same curve: each is left out where the script works exactly
             its values out from "m", _curve_series_from_m, and kept where
             a rounding tie would make it differ).
+
+    Raises:
+        ValueError: With own_k, for a trade that records no k from 0 to 1
+            (_kelly_points).
     """
-    kelly_x, kelly_y = _kelly_points(trades, k)
+    # At k, or with own_k at each trade's own k (a trade without one refused)
+    kelly_x, kelly_y = _kelly_points(trades, k, own_k=own_k)
     position = {id(t): i for i, t in enumerate(trades)}
     rows: dict[tuple[int, str], list[int]] = {}
 
@@ -14112,7 +14469,7 @@ def _list_payload(
         key = (position[id(trade)], which)
         if key not in rows:
             color = _BEST_ROW_COLOR if which == "best" else _WORST_ROW_COLOR
-            rows[key] = [heads.add(_trade_row_head(trade, color)),
+            rows[key] = [heads.add(_trade_row_head(trade, color, own_k=own_k)),
                          strings.add(_trade_row_tail(trade))]
         return rows[key]
 
@@ -14172,6 +14529,9 @@ def _list_payload(
         "kx": kelly_x, "ky": kelly_y,
         # Hover text renders an HTML subset: escaped like _section_risk's
         "kt": [html.escape(t.title_a[:40]) for t in trades],
+        # Each trade's own k, only in a list of per-category k's runs (no one
+        # k prices its scatter); every other list's payload is unchanged
+        **({"trade_k": [_sized_k(t) for t in trades]} if own_k else {}),
         **mix,
         "views": views,
     }
@@ -14448,6 +14808,7 @@ def _filter_payload(
     move_state: str = "not simulated",
     maturity_state: str = "not simulated",
     close_state: str | None = None,
+    category_k: dict | None = None,
 ) -> dict:
     """
     Build the base data block the page's filter bar and script read on load.
@@ -14472,11 +14833,16 @@ def _filter_payload(
     carried other "Skip if closing within" choices (close_state not None),
     each choice's grids too (chunks.close_grids(), close_off_grids()), which
     the bar's "Skip if closing within" select draws, and the words the
-    page's script needs for them (_close_text). The lists themselves
-    are the chunks, each packed on its own: the script inflates one only
-    when a reader chooses that scenario, and only the first (the page's own
-    run) is in the page, the others being files beside it (inline_chunks,
-    sidecar_dir), so the page's load cost does not grow with the grid.
+    page's script needs for them (_close_text). When the chunk visitor
+    packed per-category k's four runs (category_k not None), which run is
+    in which chunk, where the runs' size cap sits among the bar's caps and
+    the digest of the all-time table, which each run's points name; no
+    select of the bar reads these, so the page shows none of the four runs.
+    The lists themselves are the chunks, each packed on its own: the script
+    inflates one only when a reader chooses that scenario, and only the
+    first (the page's own run) is in the page, the others being files
+    beside it (inline_chunks, sidecar_dir), so the page's load cost does not
+    grow with the grid.
 
     Args:
         source (_GridSource): The grid actually walked (_walk_grid's return).
@@ -14553,6 +14919,11 @@ def _filter_payload(
             key for them at all; else what the block says when no
             choice has a view, "unavailable" (the page could not use or read
             them; the log says why). Ignored when one has a view: "shown".
+        category_k (dict | None): Keyword-only. Each of per-category k's
+            four runs' key in source.category_k.runs -> its chunk id
+            (_ChunkVisitor.pack_category_k); None (default) when the visitor
+            packed none of them, and the block then has no key for them at
+            all.
 
     Returns:
         dict: "dates" (the shared axis, ISO dates), "bands" ([{label,
@@ -14649,7 +15020,21 @@ def _filter_payload(
             choice has a view, else close_state) and "close_text"
             (_close_text: the setting's name, each choice's words and
             summary phrase, the grey note at any choice but the run's own
-            and the red note's two templates); and the Sell view's:
+            and the red note's two templates); only when category_k is not
+            None, per-category k's four runs (each pair sized, added to and
+            trimmed at the k of its own Kalshi category and mid-spread band;
+            their chunks price each trade's Kelly point at its own k and
+            carry each trade's k, "trade_k"), which no select of the bar
+            reads: "grid_catk" (each run's key in
+            backtester.CategoryKResults.runs — "no" for Rebalance no,
+            "maturity", "1" and "7" for Rebalance until maturity, 1 day and 7
+            days before it — -> its chunk id; two runs that traded equal
+            lists share one), "catk_cap" (the index in "caps" of the size cap
+            the runs were simulated at, matched as the live defaults' cap is
+            matched, by exact value; null when the bar offers no such cap)
+            and "catk_digest" (the 16-hexadecimal-digit digest of the
+            all-time per-category k table, config.KTable.digest, the one
+            every run's points name); and the Sell view's:
             "sell_blocks" (null without the view, else [Tier floors 0 on / 1
             off][band] -> the number i of the packed block "dash-sell-<i>"
             holding that band's chunk ids ([k][cap] -> one id per sell level
@@ -14847,6 +15232,15 @@ def _filter_payload(
             "grid_close_off": chunks.close_off_grids() if off_view else None,
             "close_state": "shown" if close_view else close_state,
             "close_text": _close_text(list(source.close_days)),
+        }),
+        # Per-category k's four runs, only when the visitor packed them: each
+        # run's chunk, the runs' cap among the bar's (null when the bar offers
+        # none equal to it) and the all-time table's digest
+        **({} if category_k is None else {
+            "grid_catk": dict(category_k),
+            "catk_cap": next((i for i, cap in enumerate(source.caps)
+                              if cap == source.category_k.size_cap), None),
+            "catk_digest": source.category_k.table.digest,
         }),
         # The Sell view: which packed block holds each band's chunk ids
         # (null without the view), the levels' and minimums' names, and why a
@@ -18661,10 +19055,15 @@ def generate_dashboard(
     carried a size-cap sweep (_EXPLORER_OWN_CAP_HTML), and the bar's summary
     sentence when the bar offers more caps (_bar_reach) — and a notice in
     the section's place only if even that fails — the page is
-    always written). When the sweep carries the Sell family and the walked
+    always written). When the sweep holds per-category k's four runs
+    (category_k, simulated during the run), their trade lists are packed
+    once the walk has returned, each priced at each trade's own k
+    (_ChunkVisitor.pack_category_k), and the base block names their chunks
+    (_filter_payload's "grid_catk", "catk_cap" and "catk_digest"); no select
+    reads them. When the sweep carries the Sell family and the walked
     grid fits it (_GridSource.sell), the Sell select is built after the walk
-    (_build_sell_grid: every sell level and minimum of days of every cell
-    the bar shows with Rebalance no, in up to
+    and after those runs (_build_sell_grid: every sell level and minimum of
+    days of every cell the bar shows with Rebalance no, in up to
     sell_workers spawned worker processes, each new trade list written as a
     chunk file in the build's folder beside the page,
     DASHBOARD_FILES_DIRNAME / <build id> in the page's folder, and each
@@ -18747,7 +19146,8 @@ def generate_dashboard(
             lazy tier-floors-off size-cap sweep (tier_off_cap_sweep), at
             every other cap — and the other "Skip if closing within" choices
             (close_sweep), whose cells the walk simulates at every cap the
-            grid offers — via _grid_source).
+            grid offers, and per-category k's four runs (category_k), packed
+            after the walk — via _grid_source).
             Passed whole rather than unpacked — it already carries the
             calibration, every swept point, the primary k, the band x k x
             population scenarios and the run's outcome-label census, and
@@ -18963,6 +19363,9 @@ def generate_dashboard(
                 # Its visitor failed (and said so): the sweep's own points
                 explorer_data, explorer_failed = _explorer_fallback(sweep, risk_free=risk_free)
                 explorer_rebuilt = not explorer_failed
+        # Each of per-category k's four runs -> its chunk id; None when the
+        # page carries none of them
+        catk_ids: dict | None = None
         # A chunk that failed to build has already said so and dropped them all
         if not chunker.failed:
             pb, pk, pc = source.primary
@@ -18972,6 +19375,14 @@ def generate_dashboard(
             if chunker.grid[pb][pk][pc] != 0:
                 # The page holds only its first chunk, which must be its own run's
                 raise ValueError("the primary scenario is not the page's first chunk")
+            # Per-category k's four runs (the walked grid's, which every
+            # fallback of the walk keeps), packed now that the walk has
+            # returned and before the Sell grid takes its chunk ids: each
+            # curve cut to the page's last day, as the walk cut every cell's.
+            # A run that cannot be packed, or a trade with no k, costs the
+            # four runs alone (None), never the bar
+            catk_ids = chunker.pack_category_k(
+                source.category_k, chunker.axis[-1] if len(chunker.axis) else None)
             # Every run with a sweep has a primary band for the section to
             # follow — a hand-built one that records none has one "not
             # recorded" band, which is its primary (_unbanded_source). No
@@ -19073,7 +19484,10 @@ def generate_dashboard(
                 # ... and whether the run carried other "Skip if closing
                 # within" choices: None ships no key for them at all
                 close_state=("unavailable" if getattr(sweep, "close_sweep", None) is not None
-                             else None))
+                             else None),
+                # Per-category k's four runs' chunk ids: None (no run of
+                # them packed) ships no key for them at all
+                category_k=catk_ids)
             # The run's own "Skip if closing within" choice as it recorded it,
             # for a bar that shows no other choice (no family, or none read)
             filter_bar = _filter_bar_html(

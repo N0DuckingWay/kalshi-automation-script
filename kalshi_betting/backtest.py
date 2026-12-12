@@ -1702,11 +1702,12 @@ def main() -> None:
     bar, Interval Discount section and scenario explorer); the lazily
     simulated sell family (result.sell_sweep) and Rebalance family
     (result.rebalance_sweep, with its minimum price movements and its
-    "Rebalance until" choices) are read the same way. The lazily simulated
-    other "Skip if closing within" choices (result.close_sweep) and
-    per-category k's results (result.category_k, its table, four runs and
+    "Rebalance until" choices) are read the same way, and so are the lazily
+    simulated other "Skip if closing within" choices (result.close_sweep).
+    Per-category k's results (result.category_k, its table, four runs and
     forecast scores, simulated during the run from the /series listing read
-    here once) are saved with the rest, and no page reads them yet.
+    here once) are saved with the rest; the dashboard packs the four runs'
+    trade lists beside its other chunks but no page shows them yet.
     """
     parser = _build_parser()
     args = parser.parse_args()
@@ -2080,8 +2081,9 @@ def main() -> None:
     # and scenario explorer). The sell and Rebalance families
     # (result.sell_sweep and result.rebalance_sweep) are lazy the same way,
     # and so are the other "Skip if closing within" choices
-    # (result.close_sweep), which no page reads yet; nor does any page read
-    # per-category k's results (result.category_k).
+    # (result.close_sweep). Per-category k's results (result.category_k)
+    # were simulated during the run: the page packs the four runs' trade
+    # lists as chunks but shows none of them yet.
     trades, equity_df = result.primary.trades, result.primary.equity_df
 
     if not trades:
@@ -2119,9 +2121,10 @@ def main() -> None:
     # sell and Rebalance families (sell_sweep and rebalance_sweep, None under
     # --no-sell-sweep and --no-rebalance-sweep) and the header's run-settings
     # line (it also carries close_sweep, the other "Skip if closing within"
-    # choices, None under --no-close-sweep, and category_k, per-category k's
-    # results, None under --no-category-k-sweep, neither of which the page
-    # reads yet);
+    # choices, None under --no-close-sweep, whose cells the same walk reads,
+    # and category_k, per-category k's results, None under
+    # --no-category-k-sweep, whose four runs' trade lists the page packs as
+    # chunks without showing them yet);
     # interval_discount is the resolved k these trades were sized at, which
     # the Risk section's Kelly scatter must price on
     #
