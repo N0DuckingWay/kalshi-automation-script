@@ -224,7 +224,9 @@ Purpose:
     "grid_catk", shows beside them the run at one k under the same rules
     (_catk_single_html), and shows a one-line note, hidden at "No", in each
     section that cannot follow the choice (_catk_note_html), all in the
-    base block's words (_catk_text). The bar's Exclude menus list a category or
+    base block's words (_catk_text); its red note names a Trading-tab size
+    cap other than the runs', which live runs at "Yes" still cap each trade
+    at. The bar's Exclude menus list a category or
     tag only those runs traded (at 0 trades), as they do one only a
     Rebalance or Sell run traded, and so does the names file written
     beside the page (BACKTEST_FILTER_NAMES_FILENAME), which the Trading
@@ -258,8 +260,9 @@ Purpose:
     defaults, as the section's last line says. When the saved live
     defaults size from a per-category k table, the header's live-rule line
     names that table and never a k of the bar, says the bar's Per-category
-    k "Yes" shows that sizing as the run simulated it where the page offers
-    it, and points at the section when the page has it
+    k "Yes" shows per-category k as this run simulated it, with its four
+    runs' size cap, where the page offers it, and points at the section
+    when the page has it
     (_live_table_clause), and the three captions that
     say what live sizing reads (under the k-hat cards, in the Interval
     Discount section and in the k-hat breakdown) name that table, never
@@ -4673,8 +4676,7 @@ def _section_category_k(sweep: BacktestSweep | None, *, catk_offer: bool = False
                 "runs read a table built only from candidates settled before it. "
                 f"{before} (the one above), which knows outcomes that came later.")
         # The runs' cap in percent, every digit that tells it apart kept
-        cap = ("no per-trade cap" if results.size_cap >= 1.0
-               else f"a {_cap_percent(results.size_cap)}% cap per trade")
+        cap = _catk_runs_cap_text(results.size_cap)
         ways = "once" if len(results.runs) == 1 else f"{len(results.runs)} ways"
         runs = (f"This backtest ran per-category k {ways} "
                 f"({_category_k_runs_text(tuple(results.runs))}), each with {cap} "
@@ -6024,6 +6026,26 @@ def _live_sizing_bar_clause(sweep: BacktestSweep, bar: dict | None,
     return f"; this page's filter bar does not offer {' or '.join(missing)}"
 
 
+def _catk_runs_cap_text(size_cap: float) -> str:
+    """
+    Name the size cap per-category k's four runs used, as the page's prose says it.
+
+    The Per-category k Table section's runs paragraph and the live-rule
+    line's clause (_live_table_clause) both name it so, every digit that
+    tells the cap apart kept (_cap_percent).
+
+    Args:
+        size_cap (float): The runs' cap (CategoryKResults.size_cap), in
+            (0, 1]; 1.0 means no cap.
+
+    Returns:
+        str: "a 10% cap per trade", or "no per-trade cap" at 1.0 or more.
+    """
+    if size_cap >= 1.0:
+        return "no per-trade cap"
+    return f"a {_cap_percent(size_cap)}% cap per trade"
+
+
 def _live_table_clause(sweep: BacktestSweep, shown: tuple[int | None, bool] | None, *,
                        offered: bool = False) -> str:
     """
@@ -6034,10 +6056,14 @@ def _live_table_clause(sweep: BacktestSweep, shown: tuple[int | None, bool] | No
     run sizes, adds to and trims each pair at its own k from that table and
     never at the saved k, so no k of the bar shows that sizing and the
     clause names none. On a page whose filter bar offers Per-category k
-    "Yes" (offered), the clause says that choice shows this sizing as this
-    run simulated it: each pair at its own k from the tables this run
-    built. On any other page every scenario sizes each pair at one k:
-    where the line says the page shows the rule, the clause says the page
+    "Yes" (offered), the clause says that choice shows per-category k as
+    this run simulated it: each pair at its own k from the tables this run
+    built, with its four runs' size cap (_catk_runs_cap_text). That is the
+    saved sizing only when the saved table is this run's (the section
+    clause after it says which) and the saved cap is the runs', which the
+    reader can compare with the cap the clause names. On any other page
+    every scenario sizes each pair at one k: where the line says the page
+    shows the rule, the clause says the page
     shows the rule's other settings there but not its sizing, so the "Skip
     if closing within" and rebalancing clauses after it read as the bar's
     choices at its one k. When the page carries the Per-category k Table
@@ -6057,8 +6083,10 @@ def _live_table_clause(sweep: BacktestSweep, shown: tuple[int | None, bool] | No
 
     Returns:
         str: On a page that offers "Yes", "; the filter bar's Per-category
-            k Yes shows this sizing as this run simulated it, each pair at
-            its own k from the tables this run built"; otherwise, where the
+            k Yes shows per-category k as this run simulated it, each pair
+            at its own k from the tables this run built, with a 10% cap per
+            trade" (the runs' cap; "with no per-trade cap" for 100%);
+            otherwise, where the
             line shows the rule, "; every scenario this page shows sizes
             each pair at one k, so it shows this rule's other settings but
             not its sizing". Then, on a page with the section, "; the
@@ -6069,13 +6097,16 @@ def _live_table_clause(sweep: BacktestSweep, shown: tuple[int | None, bool] | No
     Raises:
         Nothing. It only reads the sweep.
     """
+    results = sweep.category_k
     if offered:
-        clause = ("; the filter bar's Per-category k Yes shows this sizing as this run "
+        clause = ("; the filter bar's Per-category k Yes shows per-category k as this run "
                   "simulated it, each pair at its own k from the tables this run built")
+        # The cap its four runs used, which a page offering "Yes" always has
+        if results is not None:
+            clause += f", with {_catk_runs_cap_text(results.size_cap)}"
     else:
         clause = ("" if shown is None else "; every scenario this page shows sizes each pair "
                   "at one k, so it shows this rule's other settings but not its sizing")
-    results = sweep.category_k
     if results is not None:
         digest = results.table.digest
         same = (sweep.live_category_k is not None
@@ -6372,8 +6403,9 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
     single-k scenario of this page does: the note names the table by its
     digest and says its k is unused, and in place of the bar clause
     _live_table_clause says, on a page whose bar offers Per-category k
-    "Yes" ("catk_offer"), that that choice shows this sizing as the run
-    simulated it, and on any other page, where it shows the rule, that it
+    "Yes" ("catk_offer"), that that choice shows per-category k as this
+    run simulated it, with its four runs' size cap, and on any other page,
+    where it shows the rule, that it
     shows the rule's other settings but not its sizing (so the "Skip if
     closing within" and rebalancing clauses after it name the bar's
     choices at its one k), and, on a page with the Per-category k Table
@@ -9104,8 +9136,12 @@ _SYNC_BLOCKED_TEXT = {
 # 1; k and Min. days to maturity as the query spells them, which are the
 # table's words too; a per-category k table as "Yes" ("sync_catk_yes"), and
 # one an earlier backtest built, which this page cannot show, worded by
-# "sync_catk_earlier". A choice on the bar changes on the Trading tab only the
-# settings the reader chose, so it keeps these. "sync_unshown" goes first
+# "sync_catk_earlier". At Per-category k "Yes" the bar's size cap shows the
+# cap its four runs used, so a Trading-tab cap other than theirs, which
+# live runs at Yes still cap each trade at and a save keeps, is named by
+# "sync_catk_cap" ({runs}: the runs' cap, in the same words as {value}). A
+# choice on the bar changes on the Trading tab only the settings the
+# reader chose, so it keeps these. "sync_unshown" goes first
 # when the proposal could not be drawn (a chunk file that cannot be
 # loaded): the bar still shows the scenario before it, and the reader's
 # next choice proposes the settings the bar shows
@@ -9123,6 +9159,8 @@ _SYNC_APPLY_TEXT = {
     "sync_not_with": "{field} {value} (not shown together with Rebalance yes)",
     "sync_catk_earlier": ("{field} {value} (the live defaults use an earlier backtest's "
                           "table; pick Yes to propose this page's)"),
+    "sync_catk_cap": ("{field} {value} (live runs at Yes still cap each trade at it; this "
+                      "page's per-category k figures are at {runs})"),
     "sync_fields": {"catk": "Per-category k", "band": "Spread band", "tier": "Tier floors",
                     "k": "k", "cap": "Size cap", "rebalance": "Rebalance",
                     "move": "Min. price movement", "until": "Rebalance until",
@@ -19387,9 +19425,14 @@ _FILTER_JS = r"""
   // theirs (each "catk-single-<key>" from v.kpi's key), and a note when that
   // run is at Rebalance no in place of the choices shown, or when the page
   // holds none. At No all of it is hidden. CATK numbers each fill, so
-  // figures arriving after a later one are dropped; a chunk that cannot be
-  // loaded leaves its figures a dash, with the reason as the note
-  var CATK = 0, DASH = '\u2014';
+  // figures arriving after a later one are not shown (they are still kept
+  // in CATK_KPI); a chunk that cannot be loaded leaves its figures a dash,
+  // with the reason as the note, and is tried again on the next redraw.
+  // CATK_KPI keeps each run's figures by chunk id once worked out (load
+  // drops a chunk once read unless it is the primary's or the one being
+  // drawn), so a redraw that compares with the same run shows them without
+  // loading its chunk again
+  var CATK = 0, DASH = '\u2014', CATK_KPI = {};
   var CATK_NOTES = [['catk-cards-note', 'cards'], ['catk-kd-note', 'kd'],
                     ['catk-khat-note', 'khat'], ['catk-scn-note', 'explorer']];
   function renderCatk() {
@@ -19416,10 +19459,15 @@ _FILTER_JS = r"""
                              {rebalance: T.catk_rebalance[catkKey(SHOWN[6], SHOWN[10])]})
                       : ''));
     if (cmp.id === null) { return; }
+    function showKpi(kpi) {
+      Object.keys(kpi).forEach(function(key) { setText('catk-single-' + key, kpi[key]); });
+    }
+    if (CATK_KPI.hasOwnProperty(cmp.id)) { showKpi(CATK_KPI[cmp.id]); return; }
     load(cmp.id).then(function(chunk) {
-      if (seq !== CATK) { return; }
-      var v = viewFor(chunk, [], []);
-      Object.keys(v.kpi).forEach(function(key) { setText('catk-single-' + key, v.kpi[key]); });
+      // The whole run, nothing excluded: its figures depend on the chunk alone
+      var kpi = viewFor(chunk, [], []).kpi;
+      CATK_KPI[cmp.id] = kpi;
+      if (seq === CATK) { showKpi(kpi); }
     }, function(err) {
       if (seq === CATK) { setText('catk-single-note', String(err)); }
     });
@@ -20149,7 +20197,8 @@ _FILTER_JS = r"""
   // other the Trading tab's value is kept and not named. Per-category k
   // (category_k) comes first: at Yes the selects its runs held show the
   // values they used and only k, Rebalance and "Rebalance until" are read
-  // from the proposal; a table the bar cannot show is named
+  // from the proposal; a table the bar cannot show is named, and at Yes a
+  // size cap other than the runs' (T.sync_catk_cap)
   function wanted(q) {
     var T = D.text, F = T.sync_fields, missing = [];
     function one(name) { var v = q[name]; return v && v.length ? v[0] : null; }
@@ -20217,11 +20266,20 @@ _FILTER_JS = r"""
     if (catkAt(w.catk)) {
       // At Yes every select its runs held shows the value they used
       // (setHeld's), k the proposal's where this page offers it and
-      // otherwise the one shown (live runs at Yes read no k, so neither is
+      // otherwise the one shown (live runs at Yes read no k, so no k is
       // named), and the Rebalance and "Rebalance until" choices as below
       w.b = D.catk_band;
       w.t = 'off';
       w.c = D.catk_cap;
+      // The size cap still caps each live trade at Yes, and a save keeps
+      // the Trading tab's: one other than the runs' is named, since the
+      // figures shown are at the runs' cap
+      var cq = one('size_cap');
+      if (cq !== null && placeOf(D.caps, queryNumber(cq)) !== D.catk_cap) {
+        missing.push(fill(T.sync_catk_cap, {
+          field: F.cap, value: capText(cq),
+          runs: capText(String(D.caps[D.catk_cap].value))}));
+      }
       w.x = '0';
       w.s = 'none';
       var kq = one('k'), kAt = kq === null ? -1 : placeOf(D.ks, queryNumber(kq));

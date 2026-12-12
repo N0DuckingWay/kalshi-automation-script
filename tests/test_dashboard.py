@@ -7055,7 +7055,7 @@ class TestFilterSummary:
                          "T.cal_bin", "D.text.khat_bar", "D.text.catk_scenario",
                          "T.catk_single_label", "T.catk_single_none",
                          "T.catk_single_fallback", "T.catk_rebalance", "D.text.catk_notes",
-                         "T.sync_catk_earlier", "T.sync_catk_yes"):
+                         "T.sync_catk_earlier", "T.sync_catk_yes", "T.sync_catk_cap"):
             assert template in js
         # Nor the tier-floors-off views' words, nor the Sell and Min. days
         # selects': Python's scenario, note, sell-level, minimum-days and k-hat
@@ -15735,6 +15735,9 @@ class TestCategoryKBarMenu:
         assert text["sync_catk_earlier"].format(field="Per-category k", value="Yes") == (
             "Per-category k Yes (the live defaults use an earlier backtest's table; pick Yes "
             "to propose this page's)")
+        assert text["sync_catk_cap"].format(field="Size cap", value="5%", runs="20%") == (
+            "Size cap 5% (live runs at Yes still cap each trade at it; this page's "
+            "per-category k figures are at 20%)")
         # The run's own choice off, named so
         page = _cl_page(monkeypatch, tmp_path / "off", _ck_offering())
         notes = TestFilterPage._data(page)["text"]["catk_notes"]
@@ -15802,7 +15805,9 @@ class TestCategoryKScript:
     Framed in the live dashboard, the bar tells the Trading tab the runs'
     table and every value the runs held, as the defaults server reads them
     back, and shows a proposal's table: this page's at "Yes", any other
-    named in the red note."""
+    named in the red note, as is, at "Yes", a Trading-tab size cap other
+    than the runs'. The single-k figures load their run once, however often
+    Rebalance or "Rebalance until" redraws them."""
 
     _NOTES = {"catk-cards-note": "cards", "catk-kd-note": "kd", "catk-khat-note": "khat",
               "catk-scn-note": "explorer"}
@@ -15963,7 +15968,14 @@ class TestCategoryKScript:
             assert (settings.interval_discount, settings.size_cap) == (
                 data["ks"][0]["value"], data["caps"][0]["value"])
             assert settings.rebalance is (rebalance == "on")
-            assert _note(snaps[name]) == "", name
+            # The Trading tab's cap (5%) is not the runs' (20%): the red
+            # note names it
+            assert (data["caps"][0]["value"], data["caps"][data["catk_cap"]]["value"]) == (
+                0.05, 0.2)
+            named = data["text"]["sync_catk_cap"].format(
+                field="Size cap", value="5%", runs="20%")
+            assert _note(snaps[name]) == data["text"]["sync_not_here"].format(
+                items=named), name
         # No: per-category k off, every other value as the Trading tab now
         # has it (the runs' values), and the cap select back on its cap
         told = _told(snaps["no"])
@@ -16003,6 +16015,30 @@ class TestCategoryKScript:
         assert (settings.interval_discount, settings.size_cap) == (k, cap)
         assert settings.spread_band == (0.0, 1.0)
 
+    def test_the_single_k_figures_load_their_run_once(self, monkeypatch, tmp_path):
+        # On a page whose own Skip is not off the single-k figures stay at
+        # one run (Rebalance no) while Rebalance and "Rebalance until" change
+        # at Yes: that run's file is loaded once and its figures kept
+        sweep = _ck_offering("close")
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["snap", "ready"], ["set", "flt-catk", "yes"], ["fire", "flt-catk"],
+            ["settle"], ["snap", "yes"],
+            ["set", "flt-rebalance", "yes"], ["fire", "flt-rebalance"], ["settle"],
+            ["set", "flt-until", self._until(data, 7)], ["fire", "flt-until"], ["settle"],
+            ["snap", "until"]], strict=True)
+        runs = {self._src(data, key) for key in ("no", "maturity", "1", "7")}
+        single = [f for f in snaps["yes"]["files"]
+                  if f not in snaps["ready"]["files"] and f not in runs]
+        assert len(single) == 1
+        assert snaps["until"]["files"].count(single[0]) == 1
+        assert self._src(data, "7") in snaps["until"]["files"]
+        for figure in dashboard._CATK_SINGLE_FIGURES:
+            assert snaps["until"]["text"][f"catk-single-{figure}"] != "\u2014", figure
+            assert (snaps["until"]["text"][f"catk-single-{figure}"]
+                    == snaps["yes"]["text"][f"catk-single-{figure}"]), figure
+
     def test_a_run_that_cannot_be_loaded_puts_every_menu_back(self, monkeypatch, tmp_path):
         page = _cl_page(monkeypatch, tmp_path, _ck_offering())
         data = TestFilterPage._data(page)
@@ -16023,8 +16059,10 @@ class TestCategoryKScript:
         sweep = _ck_offering()
         page = _cl_page(monkeypatch, tmp_path, sweep)
         data = TestFilterPage._data(page)
-        # A k and a cap this page does not offer: neither is named, since
-        # live runs at Yes read no k and the cap shown is the runs'
+        # A k and a cap this page does not offer: the k is not named, since
+        # live runs at Yes read no k, but the cap is, since live runs at Yes
+        # still cap each trade at it and a save keeps it, while the figures
+        # shown are at the runs' cap
         proposal = _proposed(**config.CATEGORY_K_FIXED_TOGGLES,
                              category_k=sweep.category_k.table, interval_discount=0.85,
                              size_cap=0.15, rebalance=True,
@@ -16042,10 +16080,38 @@ class TestCategoryKScript:
             "flt-until": self._until(data, 7),
             "flt-k": snaps["ready"]["selects"]["flt-k"]["value"]}
         assert self._src(data, "7") in snaps["applied"]["files"]
-        assert _note(snaps["applied"]) == ""
+        text = data["text"]
+        assert data["caps"][data["catk_cap"]]["value"] == 0.2
+        named = text["sync_catk_cap"].format(field="Size cap", value="15%", runs="20%")
+        assert _note(snaps["applied"]) == text["sync_not_here"].format(items=named)
         assert _told(snaps["applied"]) == []
-        # The same proposal again draws nothing
-        assert snaps["again"]["reacts"] == [] and _note(snaps["again"]) == ""
+        # The same proposal again draws nothing and names the same cap
+        assert snaps["again"]["reacts"] == []
+        assert _note(snaps["again"]) == _note(snaps["applied"])
+
+    def test_at_yes_a_cap_equal_to_the_runs_is_not_named_and_no_cap_is(
+            self, monkeypatch, tmp_path):
+        sweep = _ck_offering()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        # The Trading tab's cap is the runs' and its k is off the grid: the
+        # red note stays empty (no k is named at Yes)
+        proposal = _proposed(**config.CATEGORY_K_FIXED_TOGGLES,
+                             category_k=sweep.category_k.table, interval_discount=0.85,
+                             size_cap=data["caps"][data["catk_cap"]]["value"])
+        query = defaults_server._settings_query(proposal)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(query), ["snap", "applied"]], strict=True, framed=True)
+        assert snaps["applied"]["selects"]["flt-catk"]["value"] == "yes"
+        assert snaps["applied"]["selects"]["flt-cap"]["value"] == str(data["catk_cap"])
+        assert _note(snaps["applied"]) == ""
+        # A Trading tab with no cap is named in the Trading tab's words
+        nocap = defaults_server._settings_query(dataclasses.replace(proposal, size_cap=1.0))
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(nocap), ["snap", "applied"]], strict=True, framed=True)
+        named = data["text"]["sync_catk_cap"].format(
+            field="Size cap", value=config.live_setting_text("size_cap", 1.0), runs="20%")
+        assert _note(snaps["applied"]) == data["text"]["sync_not_here"].format(items=named)
 
     def test_another_table_is_named_and_kept_until_a_held_menu_moves(
             self, monkeypatch, tmp_path):
@@ -19765,10 +19831,12 @@ class TestParkedChunks:
     builds (the digests were captured from the commit before parking, by
     running that module as a script, the recipe in its docstring; the page
     digests of the cases with the filter bar were since amended by hand for
-    the bar's "Skip if closing within" menu and twice for its "Per-category
-    k" menu (first "No" alone, then the menu with its grey note, the
-    hidden single-k figures and section notes it shows at "Yes" and the
-    page script that draws "Yes"), and every
+    the bar's "Skip if closing within" menu and three times for its
+    "Per-category k" menu (first "No" alone, then the menu with its grey
+    note, the hidden single-k figures and section notes it shows at "Yes"
+    and the page script that draws "Yes", then the red note naming a
+    Trading-tab size cap other than the runs' at "Yes" and the single-k
+    figures kept by run), and every
     case's for the glossary term "Skip if closing within" in the page's
     Terms section, for the forecast's scores and for the glossary term
     "Per-category k" (with "k" and "k̂ − k" reworded), each previous one in the
@@ -28252,8 +28320,10 @@ class TestLiveRuleWithATable:
 
     _CLAUSE = ("; every scenario this page shows sizes each pair at one k, so it shows this "
                "rule's other settings but not its sizing")
-    _YES_CLAUSE = ("; the filter bar's Per-category k Yes shows this sizing as this run "
+    _YES_CLAUSE = ("; the filter bar's Per-category k Yes shows per-category k as this run "
                    "simulated it, each pair at its own k from the tables this run built")
+    # With the four runs' results (_ck_results' cap, 20%): their cap named
+    _YES_RUNS = f"{_YES_CLAUSE}, with a 20% cap per trade"
 
     @staticmethod
     def _header() -> "TestLiveRuleHeader":
@@ -28334,7 +28404,7 @@ class TestLiveRuleWithATable:
                                     live_category_k=results.table, category_k=results)
         text = header._text(sweep, bar)
         assert text.endswith(f"its k is unused, and the live defaults cap each trade at 10%, "
-                             f"where this run's primary capped it at 20%{self._YES_CLAUSE}; "
+                             f"where this run's primary capped it at 20%{self._YES_RUNS}; "
                              "the Per-category k Table section below shows the table this "
                              "run built, which is the saved one")
         assert "every scenario" not in text
@@ -28357,7 +28427,11 @@ class TestLiveRuleWithATable:
             f"{self._CLAUSE}; the Per-category k Table section below shows the table this "
             "run built, which is the saved one")
         assert dashboard._live_table_clause(sweep, None, offered=True).startswith(
-            self._YES_CLAUSE)
+            self._YES_RUNS)
+        # Runs with no cap: named so
+        nocap = dataclasses.replace(sweep, category_k=_ck_results(size_cap=1.0))
+        assert dashboard._live_table_clause(nocap, None, offered=True).startswith(
+            f"{self._YES_CLAUSE}, with no per-trade cap; ")
 
     def test_what_live_sizing_reads(self):
         header = self._header()

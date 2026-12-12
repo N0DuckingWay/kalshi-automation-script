@@ -269,10 +269,14 @@ TERMS_ANCHOR = "terms"
 _LINK_STYLE = "font-size:13px; font-family:sans-serif;"
 # scroll-margin-top keeps a jump to #terms below the page's sticky filter bar
 # (dashboard.py's #flt-bar, position:sticky; top:0): the bar's thirteen
-# controls (eleven selects and two check-box menus) wrap onto two to four rows
-# of about 35px, with a summary line under them, so it can stand about 130px
-# to 190px tall. 220px clears that; a page with no
-# sticky bar just scrolls the heading a little below the top
+# controls (eleven selects and two check-box menus) wrap onto rows of about
+# 35px, with a summary paragraph under them. On a test page in a browser,
+# with the red note empty, the bar stands about 175px tall in a window
+# 1280px wide and about 210px at 1024px, and 220px clears both; at 800px it
+# stands 254px to 278px, mostly its summary wrapping onto more lines, so in
+# a window that narrow the heading lands partly under the bar. A grey or red
+# note on the bar adds lines at any width. A page with no sticky bar just
+# scrolls the heading a little below the top
 _SCROLL_MARGIN = "scroll-margin-top:220px;"
 _HEAD_STYLE = ("margin:40px 0 0 0; padding:0 0 8px 0; border-bottom:2px solid #E0E0E0; "
                "font-size:22px; font-weight:700; color:#212121; font-family:sans-serif; "
