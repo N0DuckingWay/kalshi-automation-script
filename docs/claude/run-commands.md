@@ -191,15 +191,17 @@ python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics
 # category in the band of its mid spread, and the run's k (--interval-discount) is kept but
 # unused. Give the table's JSON text in one argument, as config.k_table_text writes it, at
 # most 32,768 bytes (config.K_TABLE_MAX_BYTES), quoted for the shell; a backtest builds a table
-# but keeps it in its saved results, so no command writes one out yet. A table needs the eight toggles config.CATEGORY_K_FIXED_TOGGLES holds
-# fixed (tier floors off, spread band 0-1, no category or tag excluded, no minimum price
-# movement, no sell level or minimum of days, "Skip if closing within" off), saved or
-# given, or the run exits 2 naming each one that differs; so does a table the strict reader
-# (config.load_k_table_json) refuses, and so do both flags together. --no-category-k turns
-# per-category k off this run whatever is saved. With it on, the run files each pair under
-# the Kalshi category its earlier market's series is listed under (main._with_categories);
-# with no category listing it buys, adds to and trims nothing, and its "No qualifying pairs
-# found" line names the missing listing. The "Live settings:" line names the table
+# from its own candidates but keeps it in its saved results only (BacktestSweep.category_k; see
+# --no-category-k-sweep below), so no command writes one out yet. A table needs the eight
+# toggles config.CATEGORY_K_FIXED_TOGGLES holds fixed (tier floors off, spread band 0-1, no
+# category or tag excluded, no minimum price movement, no sell level or minimum of days,
+# "Skip if closing within" off), saved or given, or the run exits 2 naming each one that
+# differs; so does a table the strict reader (config.load_k_table_json) refuses,
+# and so do both flags together. --no-category-k turns per-category k off this run
+# whatever is saved. With it on, the run files each pair under the Kalshi category its
+# earlier market's series is listed under (main._with_categories); with no category
+# listing it buys, adds to and trims nothing, and its "No qualifying pairs found"
+# line names the missing listing. The "Live settings:" line names the table
 # (`per-category k on (table <digest>, N categories, k <lowest>-<highest>)`, then
 # `(default: off)` while the saved defaults hold no table) and reads the k field
 # `k 0.8 (unused: per-category k on)`. The scheduler passes no flag, so scheduled runs
@@ -348,6 +350,24 @@ python3 -m kalshi_betting.backtest --no-maturity-sweep
 # run applies its own saved buy_min_days_to_close (main.py --buy-min-days-to-close for one run)
 python3 -m kalshi_betting.backtest --no-close-sweep
 
+# Backtest without the per-category k option (ON by default in the CLI; DR-80,
+# known-gotchas/per-category-k.md). By default the run builds a per-category k table
+# (a k for each Kalshi category in each band of mid spread) from its own candidates, found
+# with the tier floors off, spread band 0-1 and "Skip if closing within" off and each
+# filed under its Kalshi category by the /series listing the run reads once; and, once
+# config.CATEGORY_K_MIN_TABLE_CANDIDATES (100) of them have settled before its last Monday,
+# it simulates four runs during the run (Rebalance no, and Rebalance yes until maturity,
+# 1 day and 7 days before it), each Monday at the table built from the candidates settled
+# before it (the table of every candidate until 100 have settled), at the saved live defaults'
+# size cap (or, when the run read none, at its own: 100%, which is no cap), and scores the
+# table's forecast against the run's single k. One INFO line gives the results, kept in the
+# saved run as BacktestSweep.category_k; no page shows them, and nothing writes the table out
+# for a live run. Skipping it saves the four simulations and, when no other family already
+# found the entries under those rules, one more entry pass. Backtest only — a live run
+# sizes from the per-category table saved with its live defaults, if they hold one (main.py
+# --category-k for one run)
+python3 -m kalshi_betting.backtest --no-category-k-sweep
+
 # Backtest without the dashboard's "Sell" family (ON by default in the CLI, and lazy like the
 # cap sweep: the run simulates nothing — the dashboard step then reads every sell level and
 # minimum of days to maturity of every scenario the filter bar shows that does not rebalance
@@ -372,14 +392,16 @@ python3 -m kalshi_betting.backtest --sell-workers 4
 # dashboard step. --sell-workers applies. The flags that shape a run (--start-date, --balance,
 # --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep) are refused with it (exit 2). A missing file exits 2, a damaged one 1
-# (a file saved in an earlier format, before the one Rebalance family or before the live category filter became a list of categories to exclude, counts as damaged: run the
-# backtest again)
+# (a file saved in an earlier format, before the one Rebalance family, before the live category filter became a list of categories to exclude or before per-category k's
+# results were saved, counts as damaged: run the backtest again)
 python3 -m kalshi_betting.backtest --dashboard-only
 
 # The same, quickly, to check a small dashboard change: each of --no-sell-sweep,
 # --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-close-sweep and --no-cap-sweep
 # drops that family (or that part of it) from the saved run, giving the page a run with that flag
-# would have built (the Sell select alone took 1.4 to 4.6 h on the last 365-day runs)
+# would have built (the Sell select alone took 1.4 to 4.6 h on the last 365-day runs);
+# --no-category-k-sweep likewise drops per-category k's results (BacktestSweep.category_k),
+# which the run simulated already, so no size-cap flag narrows them
 python3 -m kalshi_betting.backtest --dashboard-only --no-sell-sweep --no-rebalance-sweep
 
 # A rebuild is refused (exit 2) when the simulator's code (backtester, strategy, scanner,
