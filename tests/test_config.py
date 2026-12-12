@@ -3186,7 +3186,8 @@ class TestRebalanceRested:
             "rebalance_min_days": {"isinstance", "bool", "numbers", "operator", "TypeError",
                                     "ValueError", "REBALANCE_MIN_DAYS_SINCE_TRADE_MAX"},
             "trade_day": {"isinstance", "datetime", "ScheduledRun", "TypeError"},
-            "rebalance_rested": {"type", "date", "TypeError", "rebalance_min_days"},
+            "rebalance_rested": {"type", "date", "TypeError", "rested_days_reached"},
+            "rested_days_reached": {"rebalance_min_days"},
         }
         # Attributes allowed: trade_day reads only its schedule's zone, and
         # rebalance_min_days only operator.index (which refuses a numpy duration)
@@ -3208,7 +3209,7 @@ class TestRebalanceRested:
                         read = {sub.attr for sub in inside if isinstance(sub, ast.Attribute)
                                 and isinstance(sub.value, ast.Name) and sub.value.id == name}
                         assert read == expected, (function, name)
-        assert found == 3
+        assert found == 4
 
 
 _PACIFIC = ZoneInfo("America/Los_Angeles")
@@ -4630,7 +4631,7 @@ class TestSavedLiveDefaults:
         assert '"exclude_categories": ["Sports"],' in text and '"exclude_tags": ["Basketball"],\n' in text
         # "Skip if closing within" off is written as null, last
         assert text.endswith('"buy_min_days_to_close": null\n  }\n}\n')
-        # No same-title cap is written: the file holds the twelve toggles' names only
+        # No same-title cap is written: the file holds the thirteen toggles' names only
         assert "same_title_size_cap" not in text
 
     def test_the_written_text_is_pinned(self, monkeypatch):
@@ -4810,7 +4811,7 @@ class TestSavedLiveDefaults:
                             sell_min_days=3),
     ])
     def test_the_writer_never_writes_a_retired_key(self, settings):
-        # Only the twelve toggles' names reach the file, so a save always
+        # Only the thirteen toggles' names reach the file, so a save always
         # writes a file every live run reads
         config.save_live_defaults(settings, source="")
         record = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))

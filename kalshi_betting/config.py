@@ -502,8 +502,10 @@ TAKE_PROFIT_MIN_DAYS = (1, 2, 3, 4, 5, 6, 7, 14, 21)
 TAKE_PROFIT_HOLD_DAYS = 3
 
 # The most checks TAKE_PROFIT_HOLD_DAYS may ask for: one week, so every check of
-# a backtest sale falls after the previous entry checkpoint and the position
-# held each of its trades at every check (trades are bought only at checkpoints).
+# a backtest sale falls after the previous entry checkpoint. Each check values
+# the position held at the sale, as live selling values the position held now:
+# an add-on a daily-rebalancing backtest bought between two Mondays is valued at
+# the checks before it too.
 TAKE_PROFIT_HOLD_DAYS_MAX = 7
 
 # The price moves the backtest dashboard's "Min. price movement" select offers
@@ -1034,12 +1036,16 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v9: BacktestSweep gained close_sweep, the
-# lazy family holding the other "Skip if closing within" choices' entries
-# and results (backtester.CloseSweep); v8 files, from before, are refused.
-# (v8 added buy_min_days_to_close, the run's own value, and
-# live_buy_min_days_to_close, the saved live defaults' value.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v9"
+# refused rather than misread. v10: the backtest rebalances held pairs
+# every day, so the entries and quotes it saves hold daily checkpoints
+# (backtester.LegQuotes gained checkpoint_days), SweepPoint and CapSweep
+# gained the wait after a trade (rebalance_wait_days), SweepPoint the waits
+# each rebalance came after (rebalance_waits) and daily_rebalance,
+# RebalanceSweep the other waits (wait_days) and BacktestSweep
+# live_rebalance_wait_days, the saved live defaults' wait; v9 files, from
+# before, are refused. (v9 added close_sweep, the other "Skip if closing
+# within" choices, backtester.CloseSweep.)
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v10"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -5645,7 +5651,31 @@ def rebalance_rested(last_trade: date, day: date, min_days: int) -> bool:
     if type(last_trade) is not date or type(day) is not date:
         raise TypeError("rebalance_rested reads two calendar dates (trade_day of each "
                         f"time), got {last_trade!r} and {day!r}")
-    return (day - last_trade).days >= rebalance_min_days(min_days)
+    return rested_days_reached((day - last_trade).days, min_days)
+
+
+def rested_days_reached(days_since: int, min_days: int) -> bool:
+    """
+    Return whether a held pair that last traded `days_since` days ago has waited long enough for a rebalance.
+
+    The comparison inside rebalance_rested, on its own so the backtest can
+    ask it of a day count a run recorded (SweepPoint.rebalance_waits, read by
+    backtester.RebalanceSweep.wait_grid to tell which longer waits give the
+    same run) with the very rule a walk asks.
+
+    Args:
+        days_since (int): Whole calendar days from the pair's last trade to
+            the day of the trim or add-on.
+        min_days (int): The wait (REBALANCE_MIN_DAYS_SINCE_TRADE, or a
+            choice of REBALANCE_WAIT_DAYS_CHOICES); 0 for no wait.
+
+    Returns:
+        bool: True when days_since is at least min_days.
+
+    Raises:
+        ValueError: `min_days` is not one rebalance_min_days accepts.
+    """
+    return days_since >= rebalance_min_days(min_days)
 
 
 def _exact_number(value: float) -> str:

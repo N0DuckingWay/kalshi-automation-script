@@ -454,6 +454,7 @@ from .config import (
     PRICE_EPSILON,
     REBALANCE_MATURITY_DAYS,
     REBALANCE_MIN_DAYS_SINCE_TRADE,
+    REBALANCE_WAIT_DAYS_CHOICES,
     SCHEDULED_RUN,
     SETTLED_PREFILTER_CACHE_TAG,
     SHORT_DEADLINE_GAP_DAYS,
@@ -493,6 +494,7 @@ from .config import (
     price_move_reached,
     rebalance_min_days,
     rebalance_rested,
+    rested_days_reached,
     settled_bids,
     take_profit_reached,
     time_series_mid_spread,
@@ -501,6 +503,7 @@ from .config import (
     time_series_spread_too_wide,
     unconfirmed_fee_multipliers_text,
 )
+from .config import _rebalance_wait_text as _wait_days_text
 from .depth_model import DepthModel, bid_ladder, can_start_at, volume_24h
 from .depth_model import book as _synthetic_book
 from .historical import (
@@ -568,9 +571,11 @@ _STALE_QUOTE_DAYS = 7
 
 # The most days the sell rule may span (TAKE_PROFIT_HOLD_DAYS): one week. A
 # sale at an entry checkpoint then looks back at most six days, all after the
-# previous checkpoint, so every trade the position holds at the sale was
-# already held at each daily check (trades are bought only at checkpoints);
-# the rule values those trades at every check.
+# previous checkpoint. The rule values every trade the position holds at the
+# sale at every check: on a weekly walk each was already held then (trades are
+# bought only at checkpoints); on a daily-rebalancing walk an add-on bought
+# between two Mondays is valued at the checks before it too, as live selling
+# values the position held now.
 _HOLD_DAYS_MAX = TAKE_PROFIT_HOLD_DAYS_MAX
 
 # date.toordinal() of 1970-01-01, so a UTC midnight's Unix time is
@@ -725,7 +730,8 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
                  sell_min_days: int | None = None,
                  trim_to_kelly: bool = False,
                  min_move: float | None = None,
-                 rebalance_min_days_to_maturity: int | None = None) -> dict:
+                 rebalance_min_days_to_maturity: int | None = None,
+                 rebalance_wait_days: int | None = None) -> dict:
     """
     Build the keyword arguments a sweep helper forwards to _simulate_at_discount.
 
@@ -766,7 +772,9 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
     min_move only when it is set (a run that adds to or trims a pair
     only after its price has moved), and rebalance_min_days_to_maturity
     only when it is set (a run that stops adding to and trimming a pair
-    near its maturity), so every other call is unchanged.
+    near its maturity), and rebalance_wait_days only when it is set (a run
+    that waits other than this module's REBALANCE_MIN_DAYS_SINCE_TRADE after
+    a trade), so every other call is unchanged.
 
     Args:
         size_cap (float | None): The cap the caller simulates under; None or
@@ -805,13 +813,19 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
             simulation to add to it or trim it ("Rebalance until", see
             _simulate_at_discount); forwarded only when it is not None.
             Default None, not forwarded.
+        rebalance_wait_days (int | None): Keyword-only. The whole days a
+            held pair must go without a trade for the simulation to add to
+            it or trim it (the wait after a trade, see
+            _simulate_at_discount); forwarded only when it is not None.
+            Default None, not forwarded.
 
     Returns:
         dict: {} on a default call; otherwise "size_cap", "quiet",
             "end_date", "tier_floors" (always False when present),
             "add_to_held" (always True when present), "sell_at",
             "sell_min_days", "trim_to_kelly" (always True when present),
-            "min_move" and/or "rebalance_min_days_to_maturity".
+            "min_move", "rebalance_min_days_to_maturity" and/or
+            "rebalance_wait_days".
     """
     out: dict = {}
     if size_cap is not None and size_cap != BUDGET_FRACTION:
@@ -835,6 +849,8 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
         out["min_move"] = min_move
     if rebalance_min_days_to_maturity is not None:
         out["rebalance_min_days_to_maturity"] = rebalance_min_days_to_maturity
+    if rebalance_wait_days is not None:
+        out["rebalance_wait_days"] = rebalance_wait_days
     return out
 
 # ─── Data structures ──────────────────────────────────────────────────────────
@@ -898,7 +914,11 @@ class LegQuotes:
       * day-end, one per UTC day: the equity curve reads these
         (_open_value_path);
       * checkpoint, one per weekly entry checkpoint: Pass 2 sizes on these
-        (_leg_mark).
+        (_leg_mark). Quotes built for a run that rebalances held pairs hold
+        one checkpoint every day instead (checkpoint_days 1, _leg_quotes'
+        daily), each at the run's time of day (SCHEDULED_RUN) on that date,
+        so a rebalancing walk can trade on any day. A Monday's samples are
+        the same either way: each sample is read on its own moment.
     Each sample is the latest usable ask (_usable_ask) at or before that
     moment, kept with no age limit; from settlement on it is the payout (1.0
     or 0.0), and before the first usable ask it is NaN, read as the price
@@ -940,7 +960,8 @@ class LegQuotes:
         yes_days (np.ndarray): Day-end YES asks, one per day from first_day.
         no_days (np.ndarray): Day-end NO asks, the same days.
         first_checkpoint (date): The first entry checkpoint date on or after
-            first_day; every later one is a whole number of weeks after it.
+            first_day; every later one is a whole number of weeks after it
+            (with checkpoint_days 1: first_day itself, and every later day).
         yes_checkpoints (np.ndarray): YES asks at each checkpoint.
         no_checkpoints (np.ndarray): NO asks at each checkpoint.
         paid_yes (float): What a YES contract pays: 1.0 or 0.0, NaN when the
@@ -983,6 +1004,8 @@ class LegQuotes:
             volume a buy or a sale at the checkpoint may take
             (config.BACKTEST_MAX_VOLUME_SHARE or the run's override); None
             (every hand-built quote, and a run with the cap off) caps nothing.
+        checkpoint_days (int): Days between two checkpoints: 7 (weekly, the
+            default) or 1 (daily, for a run that rebalances held pairs).
         fingerprint (str): A hex digest of everything above; two LegQuotes
             that compare equal share it.
     """
@@ -993,7 +1016,7 @@ class LegQuotes:
                  "yes_bid_daily", "no_bid_daily", "paid_daily",
                  "volume_checkpoints", "volume_daily", "depth", "moved_checkpoints",
                  "stale_max_age", "volume_ahead_checkpoints", "volume_share",
-                 "fingerprint")
+                 "checkpoint_days", "fingerprint")
 
     def __init__(self, ticker: str, first_day: date, yes_days: np.ndarray, no_days: np.ndarray,
                  first_checkpoint: date, yes_checkpoints: np.ndarray,
@@ -1010,7 +1033,7 @@ class LegQuotes:
                  moved_checkpoints: np.ndarray | None = None,
                  stale_max_age: float | None = None,
                  volume_ahead_checkpoints: np.ndarray | None = None,
-                 volume_share: float | None = None) -> None:
+                 volume_share: float | None = None, checkpoint_days: int = 7) -> None:
         """
         Store one market's samples, made read-only, and their fingerprint.
 
@@ -1057,7 +1080,18 @@ class LegQuotes:
                 in the window after each checkpoint (NaN: unreadable). None
                 (a hand-built quote) reads as unreadable everywhere.
             volume_share (float | None): The volume cap's share; None for no cap.
+            checkpoint_days (int): Days between two checkpoints: 7 (the
+                default, weekly) or 1 (daily).
+
+        Raises:
+            ValueError: For checkpoint_days other than 1 or 7 (a bool too).
         """
+        # Only the two grids the backtest builds: weekly, or daily for a run
+        # that rebalances (type() is int, so True and 7.0 are refused)
+        if type(checkpoint_days) is not int or checkpoint_days not in (1, 7):
+            raise ValueError(f"checkpoint_days must be 1 (daily) or 7 (weekly), "
+                             f"got {checkpoint_days!r}")
+        self.checkpoint_days = checkpoint_days
         self.ticker = ticker
         self.first_day = first_day
         self.first_checkpoint = first_checkpoint
@@ -1158,6 +1192,11 @@ class LegQuotes:
         digest.update(canonical.tobytes())
         self.volume_share = None if volume_share is None else float(volume_share)
         digest.update(repr(self.volume_share).encode("utf-8"))
+        if checkpoint_days != 7:
+            # A daily grid; weekly quotes hash as they did before daily ones
+            # existed, so their fingerprints (and the page chunks named from
+            # them) do not change
+            digest.update(f"checkpoint_days={checkpoint_days}".encode())
         self.fingerprint = digest.hexdigest()
 
     def __reduce__(self) -> tuple:
@@ -1179,7 +1218,8 @@ class LegQuotes:
                             self.yes_bid_daily, self.no_bid_daily, self.paid_daily,
                             self.volume_checkpoints, self.volume_daily, self.depth,
                             self.moved_checkpoints, self.stale_max_age,
-                            self.volume_ahead_checkpoints, self.volume_share))
+                            self.volume_ahead_checkpoints, self.volume_share,
+                            self.checkpoint_days))
 
     def __copy__(self) -> "LegQuotes":
         """Return this object: it is read-only, and trades share one per market."""
@@ -1235,6 +1275,7 @@ class LegQuotes:
                 and np.array_equal(self.volume_ahead_checkpoints,
                                    other.volume_ahead_checkpoints, equal_nan=True)
                 and self.volume_share == other.volume_share
+                and self.checkpoint_days == other.checkpoint_days
                 and model(self) == model(other))
 
     def __hash__(self) -> int:
@@ -1278,7 +1319,8 @@ class LegQuotes:
         One contract's value at the entry checkpoint on `day`.
 
         Args:
-            day (date): A checkpoint date on this market's weekly grid.
+            day (date): A checkpoint date on this market's grid (weekly, or
+                any day of a daily grid).
             side (str): The side the leg holds, "yes" or "no".
             entry_price (float): The price the leg paid, returned when the
                 side has had no usable ask yet.
@@ -1289,40 +1331,55 @@ class LegQuotes:
 
         Raises:
             ValueError: For a day before first_checkpoint or not a whole
-                number of weeks after it — a schedule other than the one the
-                samples were taken on — or for an unknown side.
+                number of checkpoint steps after it — a schedule other than
+                the one the samples were taken on — or for an unknown side.
         """
         _days, checkpoints, final = self._side(side)
-        offset = (day - self.first_checkpoint).days
-        if offset < 0 or offset % 7:
-            raise ValueError(
-                f"{day} is not an entry checkpoint of {self.ticker}'s quotes "
-                f"(weekly from {self.first_checkpoint})")
-        index = offset // 7
+        index = self._checkpoint_index(day)
         value = checkpoints[index] if index < len(checkpoints) else final
         # NaN (no usable ask yet, and no payout) values the leg at entry
         return entry_price if value != value else float(value)
 
-    def _checkpoint_index(self, day: date) -> int:
+    def _grid_index(self, day: date) -> int | None:
         """
-        The index of the checkpoint on `day` in the weekly checkpoint arrays.
+        The index of the checkpoint on `day` in the checkpoint arrays, or None when `day` is not one.
 
         Args:
-            day (date): A checkpoint date on this market's weekly grid.
+            day (date): Any date.
 
         Returns:
-            int: Weeks since first_checkpoint (may be past the arrays' end).
+            int | None: Checkpoint steps (weeks, or days on a daily grid)
+                since first_checkpoint, which may be past the arrays' end;
+                None for a day before first_checkpoint or between two
+                checkpoints.
+        """
+        offset = (day - self.first_checkpoint).days
+        if offset < 0 or offset % self.checkpoint_days:
+            return None
+        return offset // self.checkpoint_days
+
+    def _checkpoint_index(self, day: date) -> int:
+        """
+        The index of the checkpoint on `day` in the checkpoint arrays.
+
+        Args:
+            day (date): A checkpoint date on this market's grid.
+
+        Returns:
+            int: Checkpoint steps since first_checkpoint (may be past the
+                arrays' end).
 
         Raises:
             ValueError: For a day before first_checkpoint or not a whole
-                number of weeks after it.
+                number of checkpoint steps after it.
         """
-        offset = (day - self.first_checkpoint).days
-        if offset < 0 or offset % 7:
+        index = self._grid_index(day)
+        if index is None:
             raise ValueError(
                 f"{day} is not an entry checkpoint of {self.ticker}'s quotes "
-                f"(weekly from {self.first_checkpoint})")
-        return offset // 7
+                f"({'daily' if self.checkpoint_days == 1 else 'weekly'} from "
+                f"{self.first_checkpoint})")
+        return index
 
     @staticmethod
     def _days_back(days_back: Any) -> int:
@@ -1351,7 +1408,7 @@ class LegQuotes:
         The index, in the daily bid arrays, of the check `back` days before the checkpoint on `day`.
 
         Args:
-            day (date): A checkpoint date on this market's weekly grid.
+            day (date): A checkpoint date on this market's grid.
             back (int): A checked number of days back (_days_back), 1 or more.
 
         Returns:
@@ -1359,7 +1416,7 @@ class LegQuotes:
                 first_day; may be past the arrays' end).
 
         Raises:
-            ValueError: For a day off the weekly checkpoint grid.
+            ValueError: For a day off the checkpoint grid.
         """
         self._checkpoint_index(day)
         return (day - self.first_day).days - back
@@ -1369,7 +1426,7 @@ class LegQuotes:
         Whether the market had paid out, with a known payout, by the checkpoint on `day` (or a check before it).
 
         Args:
-            day (date): A checkpoint date on this market's weekly grid.
+            day (date): A checkpoint date on this market's grid.
             days_back (int): 0 (the default) for the checkpoint itself; 1 to
                 _HOLD_DAYS_MAX - 1 for the daily check that many days before
                 it.
@@ -1380,7 +1437,7 @@ class LegQuotes:
                 a check before first_day, False.
 
         Raises:
-            ValueError: For a day off the weekly checkpoint grid, or a bad
+            ValueError: For a day off the checkpoint grid, or a bad
                 days_back.
         """
         back = self._days_back(days_back)
@@ -1399,7 +1456,7 @@ class LegQuotes:
         What selling one contract of `side` would fetch at the checkpoint on `day` (or a check before it).
 
         Args:
-            day (date): A checkpoint date on this market's weekly grid.
+            day (date): A checkpoint date on this market's grid.
             side (str): The side held, "yes" or "no".
             days_back (int): 0 (the default) for the checkpoint itself; 1 to
                 _HOLD_DAYS_MAX - 1 for the daily check that many days before
@@ -1413,7 +1470,7 @@ class LegQuotes:
                 before first_day, or past the arrays' end).
 
         Raises:
-            ValueError: For a day off the weekly checkpoint grid, an unknown
+            ValueError: For a day off the checkpoint grid, an unknown
                 side or a bad days_back.
         """
         if side == "yes":
@@ -1450,14 +1507,14 @@ class LegQuotes:
         back = self._days_back(days_back)
         if self.depth is None:
             return None
-        offset = (day - self.first_checkpoint).days
-        if offset < 0 or offset % 7:
+        checkpoint = self._grid_index(day)
+        if checkpoint is None:
             return None
         if back:
             # The daily check `back` days before the checkpoint
             index, volumes = (day - self.first_day).days - back, self.volume_daily
         else:
-            index, volumes = offset // 7, self.volume_checkpoints
+            index, volumes = checkpoint, self.volume_checkpoints
         if not 0 <= index < len(volumes):
             return None
         volume = float(volumes[index])
@@ -1517,10 +1574,10 @@ class LegQuotes:
         """
         if self.volume_share is None:
             return None
-        offset = (day - self.first_checkpoint).days
-        if offset < 0 or offset % 7 or offset // 7 >= len(self.volume_ahead_checkpoints):
+        index = self._grid_index(day)
+        if index is None or index >= len(self.volume_ahead_checkpoints):
             return None
-        volume = float(self.volume_ahead_checkpoints[offset // 7])
+        volume = float(self.volume_ahead_checkpoints[index])
         if volume != volume:
             return None
         return math.floor(round(self.volume_share * volume, 6))
@@ -1539,10 +1596,10 @@ class LegQuotes:
             float | None: The volume ahead; None when it is unreadable (NaN)
                 or the day is not one of these quotes' checkpoints.
         """
-        offset = (day - self.first_checkpoint).days
-        if offset < 0 or offset % 7 or offset // 7 >= len(self.volume_ahead_checkpoints):
+        index = self._grid_index(day)
+        if index is None or index >= len(self.volume_ahead_checkpoints):
             return None
-        volume = float(self.volume_ahead_checkpoints[offset // 7])
+        volume = float(self.volume_ahead_checkpoints[index])
         return None if volume != volume else volume
 
     def quote_age_at(self, day: date) -> float | None:
@@ -1561,10 +1618,10 @@ class LegQuotes:
             float | None: The age in hours; None when the candle carries no
                 moved time or the day is not one of these quotes' checkpoints.
         """
-        offset = (day - self.first_checkpoint).days
-        if offset < 0 or offset % 7 or offset // 7 >= len(self.moved_checkpoints):
+        index = self._grid_index(day)
+        if index is None or index >= len(self.moved_checkpoints):
             return None
-        moved = int(self.moved_checkpoints[offset // 7])
+        moved = int(self.moved_checkpoints[index])
         if moved < 0:
             return None
         return (_checkpoint_epoch(SCHEDULED_RUN, day) - moved) / 3600.0
@@ -2176,6 +2233,26 @@ class SweepPoint:
             could add or trim and did neither, None when it does neither or
             the point was built by hand. A copy CapSweep shares at another
             cap keeps it. Not in repr and not compared, like moves.
+        rebalance_wait_days (int | None): The wait after a trade the
+            simulation was asked for (_simulate_at_discount's
+            rebalance_wait_days: 1, 2, 3 or 7 whole days a held pair had to
+            go without a trade before it was added to or trimmed), or None
+            when it was asked for none (it then used this module's
+            REBALANCE_MIN_DAYS_SINCE_TRADE, or did not rebalance). Like
+            rebalance_min_days_to_maturity, _half_split and _ex_top_event
+            re-simulate the point at this setting. Defaults to None.
+        rebalance_waits (tuple[int, ...] | None): The whole days since the
+            last trade on the held pair (_last_trade_day; for a lone leg,
+            _lone_leg_move's day) at every trim and every add-on the run
+            made, in the order of moves: the very number the wait after a
+            trade tested before it. () when it could add or trim and did
+            neither, None when it does neither or the point was built by
+            hand. RebalanceSweep.wait_grid reads it to tell which longer
+            waits give this same run. Not in repr and not compared, like
+            moves.
+        daily_rebalance (bool): Whether the walk rebalanced held pairs every
+            day (a rebalancing run on quotes with a checkpoint every day)
+            rather than every Monday. Defaults to False.
     """
     k: float
     trades: list[BacktestTrade]
@@ -2198,6 +2275,9 @@ class SweepPoint:
     rebalance_min_days_to_maturity: int | None = None
     rebalance_days_left: tuple[int | None, ...] | None = field(default=None, repr=False,
                                                                compare=False)
+    rebalance_wait_days: int | None = None
+    rebalance_waits: tuple[int, ...] | None = field(default=None, repr=False, compare=False)
+    daily_rebalance: bool = False
 
 
 @dataclass(frozen=True)
@@ -2613,6 +2693,13 @@ class _Candidates:
             like the start date and the horizon, unless the pass names
             another of the menu's choices (its private _close_days, for
             _sweep_from_candidates' close_sweep).
+        daily_rebalance (bool): Whether this run rebalances held pairs every
+            day (it builds the Rebalance family): every entry pass then also
+            lists each pair's qualifying days between Mondays (_find_entry's
+            daily), and the run's quotes hold a checkpoint every day
+            (_attach_leg_quotes' daily). False (the default) on every other
+            run and on a hand-built instance. _sweep_from_candidates sets it
+            before its first entry pass.
     """
     all_pairs: list
     candles_by_ticker: dict
@@ -2631,6 +2718,7 @@ class _Candidates:
     max_volume_share: float | None = None
     extra_data_report: ExtraDataReport | None = None
     buy_min_days_to_close: int | None = None
+    daily_rebalance: bool = False
 
 
 def _fee_multiplier_of(market: dict, fee_multipliers: dict | None) -> float:
@@ -2793,8 +2881,8 @@ class CapSweep:
     pair's total price has moved min_move dollars, up or down, since
     the last trade on it (_simulate_at_discount's min_move), in every
     simulation it runs; and each of its simulations waits
-    REBALANCE_MIN_DAYS_SINCE_TRADE days after a trade before an add-on or a
-    trim. With rebalance_min_days_to_maturity ("Rebalance until") as well,
+    rebalance_wait_days (or, with none, REBALANCE_MIN_DAYS_SINCE_TRADE) days
+    after a trade before an add-on or a trim. With rebalance_min_days_to_maturity ("Rebalance until") as well,
     no simulation adds to or trims a held position whose later market
     closes within that many days. These tests read prices and dates (of the
     pair's trades, and of its markets' closes), never the cap: a pair the
@@ -2966,6 +3054,12 @@ class CapSweep:
             1 or 7). Needs add_to_held or trim_to_kelly; a 0 given in
             ("maturity") is stored as None. Forwarded only when set. Default
             None (no minimum).
+        rebalance_wait_days (int | None): The wait after a trade: the whole
+            days a held pair must go without a trade for any simulation it
+            runs, and its checks, to add to it or trim it
+            (_simulate_at_discount's rebalance_wait_days: 1, 2, 3 or 7).
+            Needs add_to_held or trim_to_kelly. Forwarded only when set.
+            Default None (this module's REBALANCE_MIN_DAYS_SINCE_TRADE).
         end_dates (dict): (band, k, population) -> the day that population's
             curves end on, for a cell with no eager point (the eager map is
             empty for a sweep whose setting no eager run shares: one that
@@ -3016,6 +3110,9 @@ class CapSweep:
     # "Rebalance until": the fewest days to maturity an add-on or a trim needs
     # (None: any); only with add_to_held or trim_to_kelly
     rebalance_min_days_to_maturity: int | None = None
+    # The wait after a trade before an add-on or a trim (None: this module's
+    # REBALANCE_MIN_DAYS_SINCE_TRADE); only with add_to_held or trim_to_kelly
+    rebalance_wait_days: int | None = None
 
     def _own_setting(self) -> str | None:
         """
@@ -3055,6 +3152,9 @@ class CapSweep:
                 a number from the finest price step to 1, if
                 rebalance_min_days_to_maturity is not one of
                 config.REBALANCE_MATURITY_DAYS or is 1 or 7 without
+                add_to_held (exactly True) or trim_to_kelly, if
+                rebalance_wait_days is not one of
+                config.REBALANCE_WAIT_DAYS_CHOICES or is set without
                 add_to_held (exactly True) or trim_to_kelly, or if
                 trim_to_kelly is set with checks (see the class docstring).
         """
@@ -3073,6 +3173,11 @@ class CapSweep:
         self.rebalance_min_days_to_maturity = _resolve_rebalance_until(
             self.rebalance_min_days_to_maturity,
             self.add_to_held is True or self.trim_to_kelly)
+        if self.rebalance_wait_days is not None:
+            # The wait after a trade, checked the same way; None (this
+            # module's constant) is read by each simulation when it runs
+            _resolve_rebalance_wait(self.rebalance_wait_days,
+                                    self.add_to_held is True or self.trim_to_kelly)
         if self.sell_at is not None:
             # Checked as the simulation checks it, before any cell is read
             _resolve_sell_at(self.sell_at)
@@ -3108,7 +3213,7 @@ class CapSweep:
         no eager point, to end_dates' day for this cell) and run at this
         sweep's Tier floors, add-on, sell and Kelly-trim settings (tier_floors,
         add_to_held, sell_at, sell_min_days, trim_to_kelly, min_move,
-        rebalance_min_days_to_maturity),
+        rebalance_min_days_to_maturity, rebalance_wait_days),
         with the split-half and top-event checks — at those settings too —
         when the band sweep ran and the population carries them.
 
@@ -3186,7 +3291,8 @@ class CapSweep:
                                    trim_to_kelly=self.trim_to_kelly,
                                    min_move=self.min_move,
                                    rebalance_min_days_to_maturity=(
-                                       self.rebalance_min_days_to_maturity)))
+                                       self.rebalance_min_days_to_maturity),
+                                   rebalance_wait_days=self.rebalance_wait_days))
                 self.simulated += 1
                 if self.checks and population in _CHECKED_POPULATIONS:
                     point.halves = _half_split(
@@ -3197,7 +3303,8 @@ class CapSweep:
                         sell_at=self.sell_at, sell_min_days=self.sell_min_days,
                         trim_to_kelly=self.trim_to_kelly,
                         min_move=self.min_move,
-                        rebalance_min_days_to_maturity=self.rebalance_min_days_to_maturity)
+                        rebalance_min_days_to_maturity=self.rebalance_min_days_to_maturity,
+                        rebalance_wait_days=self.rebalance_wait_days)
                     point.ex_top_event = _ex_top_event(
                         point, subset, self.start_date, self.initial_balance, band,
                         population=population, tier_floors=self.tier_floors, quiet=True,
@@ -3352,6 +3459,33 @@ class SameMaturity:
     """
     min_move: float | None
     min_days: int | None
+
+
+@dataclass(frozen=True)
+class SameWait:
+    """
+    A wait-after-a-trade cell that is exactly a run RebalanceSweep.wait_grid already yielded, at the same size cap.
+
+    wait_grid yields one of these, instead of a point, for a (wait,
+    "Rebalance until" choice, minimum price movement, cap) that walks
+    exactly as an earlier run of the same cell and cap at a wait, a choice
+    and a minimum no stricter: every add-on and every trim that run made
+    came at least this wait after the last trade on its pair, after a move
+    this minimum lets through and with at least this choice's days left, so
+    the two runs make the same trades (wait_grid says why). A reader reuses
+    whatever it made of that run; nothing is simulated or kept for this one.
+
+    Attributes:
+        wait_days (int): The wait after a trade the run was simulated at,
+            one of RebalanceSweep.wait_days.
+        min_days (int | None): Its "Rebalance until" choice; None for
+            "maturity" (no days limit).
+        min_move (float | None): Its minimum price movement; None for no
+            minimum.
+    """
+    wait_days: int
+    min_days: int | None
+    min_move: float | None
 
 
 @dataclass(frozen=True)
@@ -3725,6 +3859,26 @@ class RebalanceSweep:
     choice and a minimum no stricter made is that run, yielded as a
     SameMaturity.
 
+    With wait_days (the waits of config.REBALANCE_WAIT_DAYS_CHOICES other
+    than this module's REBALANCE_MIN_DAYS_SINCE_TRADE, on a run that asked
+    for them), the family also covers the dashboard's "Wait after a trade"
+    choice: the same scenarios with a held pair added to or trimmed only
+    once that many whole days have passed since the last trade on it
+    (_simulate_at_discount's rebalance_wait_days), at every "Rebalance
+    until" choice and minimum price movement too. Every other run of the
+    family waits this module's REBALANCE_MIN_DAYS_SINCE_TRADE (base_wait).
+    sweep(rebalance_wait_days=...) is the CapSweep at one wait, and
+    wait_grid() reads one (band, k) cell at every wait, choice and minimum
+    while simulating only the runs that differ: a cell that holds back none
+    of the add-ons and trims an earlier run at a wait, a choice and a
+    minimum no stricter made is that run, yielded as a SameWait.
+
+    A run_backtest_sweep run that builds this family gives its entries the
+    qualifying days between Mondays and its quotes a checkpoint every day
+    (_Candidates.daily_rebalance), so every simulation of the family
+    rebalances held pairs every day (_simulate_at_discount's daily walk):
+    the wait after a trade decides something on every day, as it does live.
+
     Retention: its entry maps are the very objects BacktestSweep's size-cap
     and sell families hold, so beside either of them it keeps nothing more
     alive; on a run with neither it is what keeps those entries.
@@ -3757,6 +3911,11 @@ class RebalanceSweep:
             (_resolve_rebalance_until). Empty (default) on a family built
             without them: sweep() then takes no days limit and
             maturity_grid() yields nothing.
+        wait_days (tuple[int, ...]): The waits after a trade the family
+            covers besides base_wait: whole days, ascending, distinct, each
+            a choice of config.REBALANCE_WAIT_DAYS_CHOICES. Empty (default)
+            on a family built without them: sweep() then takes no wait and
+            wait_grid() yields nothing.
     """
     caps: tuple[float, ...]
     primary_cap: float
@@ -3774,6 +3933,25 @@ class RebalanceSweep:
     min_moves: tuple[float, ...] = ()
     # The "Rebalance until" choices besides "maturity" (empty: none simulated)
     maturity_days: tuple[int, ...] = ()
+    # The waits after a trade besides base_wait (empty: none simulated)
+    wait_days: tuple[int, ...] = ()
+
+    @property
+    def base_wait(self) -> int:
+        """
+        The wait after a trade every run of the family but wait_grid's waits for.
+
+        This module's REBALANCE_MIN_DAYS_SINCE_TRADE, read when called, the
+        value each of those runs reads when it is simulated (no wait is
+        handed to them), so a page labels them with the wait they used.
+
+        Returns:
+            int: Whole days (_resolve_rebalance_min_days).
+
+        Raises:
+            ValueError: For a bad REBALANCE_MIN_DAYS_SINCE_TRADE.
+        """
+        return _resolve_rebalance_min_days()
 
     def __post_init__(self) -> None:
         """
@@ -3789,8 +3967,9 @@ class RebalanceSweep:
                 the finest price step to 1 (_checked_min_move), a value of
                 maturity_days is not a choice of
                 config.REBALANCE_MATURITY_DAYS that holds a rebalance back
-                (an int, never "maturity"), or either one's values are not
-                strictly ascending.
+                (an int, never "maturity"), a value of wait_days is not a
+                choice of config.REBALANCE_WAIT_DAYS_CHOICES (an int), or
+                any of the three's values are not strictly ascending.
         """
         checked = [_checked_min_move(move, "each of RebalanceSweep's min_moves")
                    for move in self.min_moves]
@@ -3813,12 +3992,22 @@ class RebalanceSweep:
         if list(self.maturity_days) != sorted(set(self.maturity_days)):
             raise ValueError("RebalanceSweep's maturity_days must be in ascending order, each "
                              f"named once, got {self.maturity_days!r}")
+        for days in self.wait_days:
+            # The check a simulation makes (a bool, 7.0 or "7" refused)
+            try:
+                _resolve_rebalance_wait(days, True)
+            except ValueError as e:
+                raise ValueError(f"each of RebalanceSweep's wait_days: {e}") from None
+        if list(self.wait_days) != sorted(set(self.wait_days)):
+            raise ValueError("RebalanceSweep's wait_days must be in ascending order, each "
+                             f"named once, got {self.wait_days!r}")
 
     def sweep(self, *, tier_floors: bool = True, min_move: float | None = None,
               rebalance_min_days_to_maturity: int | None = None,
+              rebalance_wait_days: int | None = None,
               caps: Iterable[float] | None = None) -> CapSweep:
         """
-        The lazy size-cap sweep that rebalances under one Tier floors, price-movement and "Rebalance until" setting.
+        The lazy size-cap sweep that rebalances under one Tier floors, price-movement, "Rebalance until" and wait setting.
 
         Args:
             tier_floors (bool): Keyword-only. True (default) for the tier-on
@@ -3833,6 +4022,10 @@ class RebalanceSweep:
                 while its later market (a lone leg's own) closes at least
                 that many days after the checkpoint. None (default) is
                 "maturity": no days limit.
+            rebalance_wait_days (int | None): Keyword-only. One of
+                self.wait_days: add to or trim a held pair only once that
+                many whole days have passed since the last trade on it. None
+                (default) is base_wait.
             caps (Iterable[float] | None): Keyword-only. The caps to simulate,
                 each one of self.caps; None (default) means every one. A cap
                 left out is not simulated, and the caps that cannot change a
@@ -3842,14 +4035,15 @@ class RebalanceSweep:
             CapSweep: Over that setting's bands and entries, every k and the
                 caps chosen, the "all" population only, adding to and
                 trimming held pairs (add_to_held and trim_to_kelly both on,
-                after that price movement and within that days limit when
-                given); nothing is simulated until one of its cells is read.
+                after that price movement, within that days limit and after
+                that wait when given); nothing is simulated until one of its
+                cells is read.
 
         Raises:
             ValueError: For tier_floors False on a family with no
                 tier-floors-off bands, a minimum not in self.min_moves, a
-                days limit not in self.maturity_days, or a cap not in
-                self.caps.
+                days limit not in self.maturity_days, a wait not in
+                self.wait_days, or a cap not in self.caps.
         """
         if not tier_floors and not self.off_bands:
             raise ValueError("this run has no tier-floors-off family to rebalance in")
@@ -3862,6 +4056,11 @@ class RebalanceSweep:
                 or rebalance_min_days_to_maturity not in self.maturity_days):
             raise ValueError(f"rebalance until {rebalance_min_days_to_maturity!r} day(s) is "
                              f"not one of {self.maturity_days}")
+        if rebalance_wait_days is not None and (
+                type(rebalance_wait_days) is not int
+                or rebalance_wait_days not in self.wait_days):
+            raise ValueError(f"a wait of {rebalance_wait_days!r} day(s) after a trade is not "
+                             f"one of {self.wait_days}")
         chosen = self.caps if caps is None else tuple(sorted(set(caps)))
         if any(cap not in self.caps for cap in chosen):
             raise ValueError(f"size caps {chosen!r} are not all among {self.caps}")
@@ -3876,7 +4075,8 @@ class RebalanceSweep:
             eager={}, tier_floors=tier_floors, add_to_held=True,
             end_dates=self.end_dates if tier_floors else self.off_end_dates,
             trim_to_kelly=True, min_move=min_move,
-            rebalance_min_days_to_maturity=rebalance_min_days_to_maturity)
+            rebalance_min_days_to_maturity=rebalance_min_days_to_maturity,
+            rebalance_wait_days=rebalance_wait_days)
 
     def move_grid(self, band: tuple[float, float], k: float, *, tier_floors: bool = True,
                   caps: Iterable[float] | None = None,
@@ -4258,6 +4458,184 @@ class RebalanceSweep:
                 yield min_days, min_move, cells_at(min_days, min_move, row)
             above = row
 
+    def wait_grid(
+            self, band: tuple[float, float], k: float, *, tier_floors: bool = True,
+            caps: Iterable[float] | None = None, stats: dict | None = None,
+    ) -> Iterator[tuple[int, int | None, float | None, dict[float, SweepPoint | SameWait]]]:
+        """
+        Every wait after a trade of one (band, k) cell, at every "Rebalance until" choice and minimum price movement, simulating only the runs that differ.
+
+        The grid has one layer per wait (self.wait_days, ascending); in each,
+        one row per "Rebalance until" choice ("maturity" first, then each of
+        self.maturity_days, ascending) and, in each row, one cell per
+        minimum price movement (no minimum first, then each of
+        self.min_moves, ascending). All the grid keeps of a run is which run
+        it is and, for each add-on and each trim the run made, how far the
+        price had moved before it (SweepPoint.moves), how many days its
+        position's later market had left (SweepPoint.rebalance_days_left)
+        and how many days had passed since the last trade on its pair
+        (SweepPoint.rebalance_waits). Every (wait, choice, minimum, cap) is
+        then one of two things:
+          * SameWait(w0, d0, m0) — exactly a run the grid already yielded
+            for that cap. It tries three: the run of the cell behind (the
+            same choice and minimum at the wait before), the run of the cell
+            above (the choice before, at this wait and minimum) and the run
+            of the cell to the left (the minimum before, at this wait and
+            choice). The cell is that run when every add-on and every trim
+            the run made came at least this wait after the last trade on its
+            pair (config.rested_days_reached, config.rebalance_rested's
+            rule), after a move this minimum lets through
+            (config.price_move_reached) and with at least this choice's days
+            left (config.days_left_reached): the three tests the walk itself
+            asks before a trim and before an add-on. A run that made neither
+            always qualifies; a day the run could not count (None) never
+            does. Nothing is simulated;
+          * a point — simulated at this wait, choice and minimum, the caps
+            that cannot change the run sharing one simulation (CapSweep).
+            Later cells of that cap can name it.
+        A cell that equals a SameWait's run names that run itself, so every
+        name is a point already yielded for the same cap. The family's runs
+        at base_wait (the Rebalance, movement and "Rebalance until" views)
+        are never named: they are read by move_grid and maturity_grid, and
+        base_wait is longer than every wait here on the shipped choices, so
+        none of them could stand for one.
+
+        Why a SameWait is exact. It is maturity_grid's reasoning with a third
+        test. The run named was made at a wait, a choice and a minimum no
+        stricter than this cell's. Follow it and a run at this cell side by
+        side, one checkpoint at a time (every day, on a daily walk). While
+        they have made the same trades they hold the same positions, each
+        last traded on the same day, so each position's days since its last
+        trade, price move and days left read the same in both. A position
+        the named run holds back, this cell holds back too: each test only
+        gets harder as the wait, the minimum and the days limit grow. A trim
+        or add-on the named run made passes all three of this cell's tests
+        (its figures are in the record) and, everything else being equal,
+        is the same; one it looked at and did not make is not made here
+        either, whether it is looked at here or held back; and a held-back
+        check changes nothing. So both make the same trades at every
+        checkpoint, to the end. Trying only the three nearest runs misses
+        none: a run no stricter than this cell that it equals is no stricter
+        than one of the three cells either, and the reasoning above makes
+        that cell the same run.
+
+        The tests read prices, trade dates and close dates, never the size
+        cap, so the sharing across caps inside each CapSweep is as it is
+        without them. Only one cell's points are alive at a time: between
+        yields the generator keeps, per cap, the name and records of each run
+        of the layer before and of this layer so far, never a point.
+
+        Args:
+            band (tuple[float, float]): One of the setting's bands.
+            k (float): One of self.ks.
+            tier_floors (bool): Keyword-only. The Tier floors setting.
+            caps (Iterable[float] | None): Keyword-only. The caps to cover,
+                each one of self.caps; None (default) means every one.
+            stats (dict | None): Keyword-only. When given, its "simulated"
+                and "reused" counts are raised by the cap points this call
+                simulated and shared across caps (CapSweep's counters) and
+                its "same" count by the cells yielded as SameWait, for a
+                report's log line.
+
+        Yields:
+            tuple[int, int | None, float | None, dict[float, SweepPoint |
+                SameWait]]: (wait, choice, minimum, cap -> the "all" point
+                rebalancing only that long after a trade, with at least that
+                many days left (None: "maturity") and after that move (None:
+                none), or a SameWait naming the run it equals), for every
+                wait of self.wait_days, ascending, every choice ("maturity"
+                and then self.maturity_days) and every minimum (None and
+                then self.min_moves). Nothing on a family without waits.
+
+        Raises:
+            ValueError: On the first step: as sweep(); for a k the family
+                does not hold. From CapSweep, for a cell with no end day, at
+                the first simulation the cell needs.
+            KeyError: On the first step, for a band the setting does not hold.
+        """
+        # Checked as sweep() checks them, here so a bad cell is refused at
+        # once; its caps are the ones asked for, ascending
+        setting = self.sweep(tier_floors=tier_floors, caps=caps)
+        chosen = setting.caps
+        if band not in setting.entries_by_band:
+            raise KeyError(band)
+        if k not in setting.ks:
+            raise ValueError(f"k {k!r} is not one of {setting.ks}")
+        if stats is not None:
+            for key in ("simulated", "reused", "same"):
+                stats.setdefault(key, 0)
+        if not self.wait_days:
+            return
+        untils = (None, *self.maturity_days)
+        minimums = (None, *self.min_moves)
+
+        def covers(run: tuple, wait_days: int, min_days: int | None,
+                   min_move: float | None) -> bool:
+            """Whether every add-on and trim `run` made is still made at this wait, choice and minimum."""
+            _name, moves, days_left, waits = run
+            # The walk's own three tests: what the run made is still let
+            # through, and what it held back stays held back
+            return (all(rested_days_reached(days, wait_days) for days in waits)
+                    and all(price_move_reached(move, min_move) for move in moves)
+                    and all(days_left_reached(left, min_days) for left in days_left))
+
+        def read(wait_days: int, min_days: int | None, min_move: float | None,
+                 wanted) -> dict:
+            """One sweep's cell at one wait, choice and minimum over the caps wanted, counted into stats."""
+            swept = self.sweep(tier_floors=tier_floors, min_move=min_move,
+                               rebalance_min_days_to_maturity=min_days,
+                               rebalance_wait_days=wait_days, caps=wanted)
+            cell = swept.cell(band, k)
+            if stats is not None:
+                stats["simulated"] += swept.simulated
+                stats["reused"] += swept.reused
+            return cell
+
+        def cells_at(wait_days: int, ui: int, mi: int, layer: dict,
+                     behind: dict | None) -> dict:
+            """Every cap of one (wait, choice, minimum): a SameWait, or a simulated point; each cap's run joins `layer`."""
+            min_days, min_move = untils[ui], minimums[mi]
+            out: dict[float, SweepPoint | SameWait] = {}
+            needed = []
+            for cap in chosen:
+                # The cell behind (the wait before), above (the choice
+                # before) and to the left (the minimum before), where there is one
+                nearest = []
+                if behind is not None:
+                    nearest.append(behind[cap][ui, mi])
+                if ui:
+                    nearest.append(layer[cap][ui - 1, mi])
+                if mi:
+                    nearest.append(layer[cap][ui, mi - 1])
+                run = next((run for run in nearest
+                            if covers(run, wait_days, min_days, min_move)), None)
+                if run is None:
+                    needed.append(cap)
+                else:
+                    out[cap] = run[0]
+                    layer[cap][ui, mi] = run
+            if needed:
+                cell = read(wait_days, min_days, min_move, needed)
+                for cap in needed:
+                    point = cell[cap]["all"]
+                    out[cap] = point
+                    layer[cap][ui, mi] = (SameWait(wait_days, min_days, min_move), point.moves,
+                                          point.rebalance_days_left, point.rebalance_waits)
+            if stats is not None:
+                stats["same"] += sum(isinstance(v, SameWait) for v in out.values())
+            return {cap: out[cap] for cap in chosen}
+
+        behind: dict | None = None
+        for wait_days in self.wait_days:
+            # Per cap, this layer's runs by (choice index, minimum index)
+            layer: dict[float, dict[tuple[int, int], tuple]] = {cap: {} for cap in chosen}
+            for ui, min_days in enumerate(untils):
+                for mi, min_move in enumerate(minimums):
+                    # Built inside the call, so between yields this frame holds no point
+                    yield wait_days, min_days, min_move, cells_at(wait_days, ui, mi, layer,
+                                                                  behind)
+            behind = layer
+
     def entry_events(self) -> set[tuple[str, str]]:
         """
         Every (event ticker, fallback category) a rebalancing run's trades could carry.
@@ -4618,6 +4996,9 @@ class BacktestSweep:
             until" setting: the fewest days a held position's later market
             may be from its close for a rebalance (1 or 7); None for
             "maturity", no days limit (or not recorded).
+        live_rebalance_wait_days (int | None): Their wait after a trade:
+            the whole days a held pair must go without a trade before a
+            rebalance (1, 2, 3 or 7); None when not recorded.
         live_sell_at (float | None): The saved live defaults' sell level, a
             share of potential profit; None if they never sell (or not recorded).
             Reporting only: this run's own points never sell.
@@ -4712,10 +5093,12 @@ class BacktestSweep:
     live_interval_discount: float | None = None
     live_size_cap: float | None = None
     # The saved live defaults' rebalance, min_price_move,
-    # rebalance_min_days_to_maturity, sell_at and sell_min_days
+    # rebalance_min_days_to_maturity, rebalance_wait_days, sell_at and
+    # sell_min_days
     live_rebalance: bool | None = None
     live_min_price_move: float | None = None
     live_rebalance_min_days_to_maturity: int | None = None
+    live_rebalance_wait_days: int | None = None
     live_sell_at: float | None = None
     live_sell_min_days: int | None = None
     # The saved live defaults' "Skip if closing within" days (None: off or not recorded)
@@ -4881,7 +5264,7 @@ def _open_value(trade: BacktestTrade, day: date) -> float:
     Args:
         trade (BacktestTrade): An open trade (it entered on or before `day`
             and pays out after it).
-        day (date): A checkpoint date on the trade's legs' weekly grid.
+        day (date): A checkpoint date on the trade's legs' grid.
 
     Returns:
         float: The trade's value in dollars.
@@ -4908,7 +5291,7 @@ def _leg_mark(trade: BacktestTrade, index: int, day: date) -> float:
     Args:
         trade (BacktestTrade): An open trade.
         index (int): 0 for its market A leg, 1 for its market B leg.
-        day (date): A checkpoint date on the legs' weekly grid.
+        day (date): A checkpoint date on the legs' grid.
 
     Returns:
         float: The leg's value per contract, in dollars.
@@ -4962,7 +5345,7 @@ def _open_leg_stake(trade: BacktestTrade, ticker: str, day: date) -> float:
     Args:
         trade (BacktestTrade): An open trade with a leg on `ticker`.
         ticker (str): The leg's market.
-        day (date): A checkpoint date on the leg's weekly grid.
+        day (date): A checkpoint date on the leg's grid.
 
     Returns:
         float: The leg's stake in dollars.
@@ -5211,6 +5594,30 @@ def _resolve_maturity_days() -> tuple[int, ...]:
         raise ValueError(f"REBALANCE_MATURITY_DAYS names a value twice: "
                          f"{REBALANCE_MATURITY_DAYS!r}")
     return tuple(sorted(held_back))
+
+
+def _resolve_wait_days() -> tuple[int, ...]:
+    """
+    Name the waits after a trade the Rebalance family covers besides its own, ascending.
+
+    Every wait a live run can be set to (config.REBALANCE_WAIT_DAYS_CHOICES:
+    1, 2, 3 or 7 days) less the one the family's plain runs already use
+    (this module's REBALANCE_MIN_DAYS_SINCE_TRADE, read when called through
+    _resolve_rebalance_min_days, so patch backtester's, never config's).
+    run_backtest_sweep calls it before its fetch when the waits are on, and
+    _sweep_from_candidates calls it again to build the RebalanceSweep's
+    wait_days.
+
+    Returns:
+        tuple[int, ...]: The waits in whole days, ascending, e.g. (1, 2, 3)
+            when the module's wait is 7.
+
+    Raises:
+        ValueError: If REBALANCE_MIN_DAYS_SINCE_TRADE is not a whole number
+            from 0 to config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX.
+    """
+    base = _resolve_rebalance_min_days()
+    return tuple(sorted(days for days in REBALANCE_WAIT_DAYS_CHOICES if days != base))
 
 
 def _moves_span(moves: Sequence[float]) -> str:
@@ -5645,10 +6052,11 @@ def _quote_is_fresh(quotes: LegQuotes, day: date) -> bool:
     limit = quotes.stale_max_age
     if limit is None:
         return True
-    offset = (day - quotes.first_checkpoint).days
-    if offset < 0 or offset % 7 or offset // 7 >= len(quotes.moved_checkpoints):
+    # The checkpoint's place on the quotes' grid, weekly or daily (None: not one)
+    index = quotes._grid_index(day)
+    if index is None or index >= len(quotes.moved_checkpoints):
         return False
-    moved = int(quotes.moved_checkpoints[offset // 7])
+    moved = int(quotes.moved_checkpoints[index])
     if moved < 0:
         return False
     return _checkpoint_epoch(SCHEDULED_RUN, day) - moved <= limit
@@ -5665,7 +6073,7 @@ def _stale_unpaid_leg(position: list[BacktestTrade], day: date) -> bool:
 
     Args:
         position (list[BacktestTrade]): One position's open trades.
-        day (date): A checkpoint date on the legs' weekly grid.
+        day (date): A checkpoint date on the legs' grid.
 
     Returns:
         bool: True when a leg not yet paid out reads stale (_quote_is_fresh).
@@ -5683,7 +6091,7 @@ def _volume_capped_leg(position: list[BacktestTrade], day: date) -> bool:
 
     Args:
         position (list[BacktestTrade]): One position's open trades.
-        day (date): A checkpoint date on the legs' weekly grid.
+        day (date): A checkpoint date on the legs' grid.
 
     Returns:
         bool: True when a market's contracts (totalled over the position's
@@ -5737,7 +6145,7 @@ def _position_sale_value(position: list[BacktestTrade], day: date,
 
     Args:
         position (list[BacktestTrade]): One position's open trades (_positions).
-        day (date): A checkpoint date on the legs' weekly grid.
+        day (date): A checkpoint date on the legs' grid.
         days_back (int): 0 (the default) for the checkpoint; 1 to
             _HOLD_DAYS_MAX - 1 for a daily check before it.
         sold (list[int] | None): Keyword-only. How many contract pairs of
@@ -5881,7 +6289,7 @@ def _hold_readings(position: list[BacktestTrade], day: date, hold_days: int, *,
 
     Args:
         position (list[BacktestTrade]): One position's open trades (_positions).
-        day (date): A checkpoint date on the legs' weekly grid.
+        day (date): A checkpoint date on the legs' grid.
         hold_days (int): How many checks, the checkpoint's included (_resolve_hold_days).
         level (float | None): Keyword-only. When given, stop at the first
             check below this share of potential profit and return None: the
@@ -5950,7 +6358,7 @@ def _position_sells(sell_at: float, position: list[BacktestTrade], day: date,
     Args:
         sell_at (float): The share of potential profit that sells it.
         position (list[BacktestTrade]): One position's open trades.
-        day (date): A checkpoint date on its legs' weekly grid.
+        day (date): A checkpoint date on its legs' grid.
         hold_days (int): How many days in a row it must stay at that share
             (_resolve_hold_days).
         min_days (int | None): The fewest days it must have left before its
@@ -6031,7 +6439,7 @@ def _lone_leg(trade: BacktestTrade, day: date) -> bool | None:
 
     Args:
         trade (BacktestTrade): An open trade.
-        day (date): A checkpoint date on its legs' weekly grid.
+        day (date): A checkpoint date on its legs' grid.
 
     Returns:
         bool | None: None when neither market has paid out by then (a pair,
@@ -6090,7 +6498,7 @@ def _fresh_bids(trade: BacktestTrade, day: date, *,
 
     Args:
         trade (BacktestTrade): An open trade.
-        day (date): A checkpoint date on its legs' weekly grid.
+        day (date): A checkpoint date on its legs' grid.
         stale_check (bool): Keyword-only. False skips the stale-quote check
             (only for the walk's count of trims it held back).
 
@@ -6210,7 +6618,7 @@ def _kelly_trim(position: list[BacktestTrade], day: date, portfolio_value: float
 
     Args:
         position (list[BacktestTrade]): One position's open trades (_positions).
-        day (date): A checkpoint date on its legs' weekly grid.
+        day (date): A checkpoint date on its legs' grid.
         portfolio_value (float): The portfolio value at the checkpoint, in dollars.
         k (float): The simulation's interval discount.
         cap (float): The simulation's per-trade size cap.
@@ -6294,7 +6702,7 @@ def _pair_price(trade: BacktestTrade, day: date) -> float:
 
     Args:
         trade (BacktestTrade): An open trade of the pair.
-        day (date): A checkpoint date on its legs' weekly grid.
+        day (date): A checkpoint date on its legs' grid.
 
     Returns:
         float: The two legs' values per contract, added, in dollars.
@@ -6653,6 +7061,69 @@ def _until_label(min_days: int) -> str:
     return f", until {_rebalance_until_text(min_days)}"
 
 
+def _resolve_rebalance_wait(wait_days: Any, rebalances: Any) -> int:
+    """
+    Check the wait after a trade an add-on to, or a Kelly trim of, a held pair needs.
+
+    The rule (_simulate_at_discount's rebalance_wait_days, CapSweep's) is the
+    live setting's (LiveSettings.rebalance_wait_days), checked the same way:
+    one of config.REBALANCE_WAIT_DAYS_CHOICES, as a real int. None means
+    this module's REBALANCE_MIN_DAYS_SINCE_TRADE (_resolve_rebalance_min_days,
+    read when called), the wait every rebalancing run had before the choice
+    existed. A wait means nothing on a run that neither adds to nor trims
+    held pairs, so one given there is refused, as "Rebalance until" is.
+
+    Args:
+        wait_days (Any): One of config.REBALANCE_WAIT_DAYS_CHOICES, or None
+            for this module's REBALANCE_MIN_DAYS_SINCE_TRADE.
+        rebalances (Any): Whether the run adds to or trims held pairs
+            (add_to_held or trim_to_kelly); any true value means it does.
+
+    Returns:
+        int: The whole days a held pair must go without a trade before a
+            rebalance; 0 on a run that does not rebalance and names none.
+
+    Raises:
+        ValueError: For a value that is not an int of
+            config.REBALANCE_WAIT_DAYS_CHOICES (a bool, a float such as 7.0,
+            a string, a numpy integer, any other number), for a wait on a run
+            that neither adds to nor trims held pairs, or, with None on a
+            rebalancing run, for a bad REBALANCE_MIN_DAYS_SINCE_TRADE.
+    """
+    if wait_days is None:
+        # Read only on a run that rebalances, so a run that never does never reads it
+        return _resolve_rebalance_min_days() if rebalances else 0
+    # type() is int refuses a bool, a float such as 7.0 and a numpy integer
+    if type(wait_days) is not int or wait_days not in REBALANCE_WAIT_DAYS_CHOICES:
+        raise ValueError(
+            "rebalance_wait_days must be "
+            f"{', '.join(str(d) for d in REBALANCE_WAIT_DAYS_CHOICES[:-1])} or "
+            f"{REBALANCE_WAIT_DAYS_CHOICES[-1]}, got {wait_days!r}")
+    if not rebalances:
+        raise ValueError("rebalance_wait_days needs add_to_held or trim_to_kelly: a run that "
+                         "neither adds to nor trims held pairs has nothing to wait for")
+    return wait_days
+
+
+def _wait_label(wait_days: int) -> str:
+    """
+    Name a run's wait after a trade in its completion line's label.
+
+    Only a run whose wait differs from this module's
+    REBALANCE_MIN_DAYS_SINCE_TRADE carries it, so every run at that wait
+    keeps its label, in the words of the live "Live settings:" line
+    (config._rebalance_wait_text).
+
+    Args:
+        wait_days (int): A resolved wait (_resolve_rebalance_wait).
+
+    Returns:
+        str: ", waiting 1 day after a trade"; ", waiting 3 days after a
+            trade" for 3.
+    """
+    return f", waiting {_wait_days_text(wait_days)} after a trade"
+
+
 def _split_trade(trade: BacktestTrade, pairs: int) -> BacktestTrade:
     """
     Take `pairs` contract pairs out of an open trade, as a trade record of their own.
@@ -6724,16 +7195,20 @@ def _sale_checkpoints(first: date, last: date) -> list[date]:
     return out
 
 
-def _sale_stream(candidates: list[dict]):
+def _sale_stream(candidates: list[dict], daily: bool = False):
     """
     The candidates as (date, candidate), with (date, None) at every other checkpoint a position may be sold on.
 
     The checkpoints run from the first candidate's date to the last pay-out
     date of any candidate (_sale_checkpoints), so a position can be sold on a
-    Monday nothing is bought and after the last purchase.
+    Monday nothing is bought and after the last purchase. With daily (a walk
+    that rebalances held pairs every day) every day of that span is a
+    checkpoint, so a pair can be trimmed on any day.
 
     Args:
         candidates (list[dict]): Pass 2's candidates, in date order.
+        daily (bool): True for a checkpoint every day; False (the default)
+            for the run weekdays alone.
 
     Yields:
         tuple[date, dict | None]: In date order; a candidate date is never
@@ -6741,8 +7216,9 @@ def _sale_stream(candidates: list[dict]):
     """
     if not candidates:
         return
-    grid = _sale_checkpoints(candidates[0]["entry_date"],
-                             max(c["exit_date"] for c in candidates))
+    first, last = candidates[0]["entry_date"], max(c["exit_date"] for c in candidates)
+    grid = ([first + timedelta(days=offset) for offset in range((last - first).days + 1)]
+            if daily else _sale_checkpoints(first, last))
     at = 0
     for c in candidates:
         day = c["entry_date"]
@@ -8165,6 +8641,29 @@ def _monday_timestamps(start_date: date, end_date: date) -> list[int]:
     return ts_list
 
 
+def _daily_timestamps(start_date: date, end_date: date) -> list[int]:
+    """
+    Generate the Unix timestamp of the run's moment on every day in the given date range.
+
+    The daily checkpoints of a run that rebalances held pairs: one per day,
+    each _checkpoint_datetime of that date (the run's time of day there, so
+    the Mondays among them are _monday_timestamps' own moments).
+
+    Args:
+        start_date (date): First date (inclusive).
+        end_date (date): Last date (inclusive).
+
+    Returns:
+        list[int]: One timestamp per day in range; [] if none.
+
+    Raises:
+        zoneinfo.ZoneInfoNotFoundError, ValueError, OSError: Unresolvable zone.
+        OverflowError: A checkpoint outside datetime's range.
+    """
+    return [int(_checkpoint_datetime(start_date + timedelta(days=offset)).timestamp())
+            for offset in range((end_date - start_date).days + 1)]
+
+
 def _checkpoint_utc_times(start_date: date, end_date: date) -> list[str]:
     """
     List the distinct UTC times of day the entry checkpoints in a date range fall at.
@@ -8356,7 +8855,8 @@ def _volume_ahead(ordered: list[dict], checkpoint_timestamps: list[int],
 def _leg_quotes(market: dict, candles: list[dict], start_date: date,
                 depth_model: DepthModel | None = None, *,
                 stale_max_age: float | None = None,
-                volume_share: float | None = None) -> tuple[LegQuotes | None, int]:
+                volume_share: float | None = None,
+                daily: bool = False) -> tuple[LegQuotes | None, int]:
     """
     Sample one market's candles into the prices that value an open leg in it (a LegQuotes).
 
@@ -8366,7 +8866,11 @@ def _leg_quotes(market: dict, candles: list[dict], start_date: date,
     settlement time), each side's latest usable ask (_usable_ask) on a candle
     ending at or before the next UTC midnight. Checkpoint samples run over
     the same days, one at each entry checkpoint (_monday_timestamps), each
-    side's latest usable ask on a candle ending at or before it. Both use
+    side's latest usable ask on a candle ending at or before it. With daily,
+    for a run that rebalances held pairs, there is a checkpoint on every one
+    of those days instead, at the run's time of day on that date
+    (_daily_timestamps); every sample is read on its own moment, so a
+    Monday's samples are the same either way. Both use
     _candles_at_or_before, the one candle lookup _find_entry uses, over the
     candles whose ask on that side is usable — so a side keeps its last
     usable ask through an empty book or an unreadable candle, and a side
@@ -8411,6 +8915,9 @@ def _leg_quotes(market: dict, candles: list[dict], start_date: date,
             carried on the quotes beside the volume traded in the window
             after each checkpoint (BACKTEST_VOLUME_SHARE_WINDOW_SECONDS, read
             when called); None (the default) caps nothing.
+        daily (bool): Keyword-only. True puts a checkpoint on every day
+            (LegQuotes.checkpoint_days 1), for a run that rebalances held
+            pairs; False (the default) one a week.
 
     Returns:
         tuple[LegQuotes | None, int]: The market's quotes, None when it has no
@@ -8450,11 +8957,15 @@ def _leg_quotes(market: dict, candles: list[dict], start_date: date,
     # Day ends as Unix times: the UTC midnight after each day
     day_ends = [(first_day.toordinal() + 1 + i - _EPOCH_ORDINAL) * _DAY_SECONDS
                 for i in range((last_day - first_day).days + 1)]
-    # The entry checkpoints over the same days, and the first one's date
+    # The entry checkpoints over the same days, and the first one's date:
+    # every day with daily (a rebalancing run), else every run weekday
     first_checkpoint = first_day
-    while first_checkpoint.weekday() != SCHEDULED_RUN.weekday:
-        first_checkpoint += timedelta(days=1)
-    checkpoints = _monday_timestamps(first_day, last_day)
+    if daily:
+        checkpoints = _daily_timestamps(first_day, last_day)
+    else:
+        while first_checkpoint.weekday() != SCHEDULED_RUN.weekday:
+            first_checkpoint += timedelta(days=1)
+        checkpoints = _monday_timestamps(first_day, last_day)
     stale_limit = _STALE_QUOTE_DAYS * _DAY_SECONDS
     # Each side's candles with a usable ask, in the candles' own order, as
     # small {"ts", "ask"} dicts, so a lookup lands on the latest usable ask
@@ -8578,7 +9089,8 @@ def _leg_quotes(market: dict, candles: list[dict], start_date: date,
                        yes_bids, no_bids, paid, yes_daily, no_daily, paid_daily,
                        volumes, volumes_daily, depth_model,
                        np.array(moved, dtype=np.int64), stale_max_age,
-                       np.array(ahead, dtype=float), volume_share)
+                       np.array(ahead, dtype=float), volume_share,
+                       checkpoint_days=1 if daily else 7)
     return quotes, stale_days
 
 
@@ -8586,7 +9098,8 @@ def _attach_leg_quotes(records: Iterable[dict], candles_by_ticker: dict,
                        start_date: date, depth_model: DepthModel | None = None, *,
                        stale_max_age: float | None = None,
                        volume_share: float | None = None,
-                       report_tickers: Collection[str] | None = None) -> None:
+                       report_tickers: Collection[str] | None = None,
+                       daily: bool = False) -> None:
     """
     Give each entry record the prices that value its trades at market: the one writer of "leg_quotes".
 
@@ -8626,6 +9139,10 @@ def _attach_leg_quotes(records: Iterable[dict], candles_by_ticker: dict,
             names its run's own records' markets, so the lines read as a run
             without the other "Skip if closing within" choices would write
             them.
+        daily (bool): Keyword-only. True builds every quote with a
+            checkpoint on every day (_leg_quotes' daily), for a run whose
+            Rebalance family rebalances held pairs daily; False (the
+            default) one a week.
     """
     by_ticker: dict[str, LegQuotes | None] = {}
     by_pair: dict[tuple[str, str], dict] = {}
@@ -8641,7 +9158,8 @@ def _attach_leg_quotes(records: Iterable[dict], candles_by_ticker: dict,
                     quotes, stale_days = _leg_quotes(m, candles_by_ticker.get(ticker) or [],
                                                      start_date, depth_model,
                                                      stale_max_age=stale_max_age,
-                                                     volume_share=volume_share)
+                                                     volume_share=volume_share,
+                                                     daily=daily)
                     by_ticker[ticker] = quotes
                     if stale_days and (report_tickers is None or ticker in report_tickers):
                         stale_legs += 1
@@ -8738,6 +9256,7 @@ def _find_entry(
     *,
     tier_floors: bool = True,
     min_days_to_close: int | None = None,
+    daily: bool = False,
     _skips: _CloseRuleTally | None = None,
     _closes: dict | None = None,
 ) -> dict | None:
@@ -8761,6 +9280,16 @@ def _find_entry(
     Each leg's candles are read in one pass (_candles_at_or_before) up to
     just past the window's last Monday, so a malformed candle in that
     stretch can raise (KeyError, TypeError).
+
+    With daily (a run whose Rebalance family rebalances held pairs every
+    day), it also tests every other day of the window at the run's time of
+    day on that date (_daily_timestamps), with every test above, and lists
+    each other day that passes under "rebalance_days". Those days are only
+    for adding to a pair already held (_simulate_at_discount's add_to_held);
+    a new pair is still bought on a Monday alone, so the Mondays, the entry
+    itself and "later" are exactly what they are without daily, and a pair
+    with no qualifying Monday still returns None, whatever its other days.
+    "Skip if closing within" is counted for the run log on Mondays only.
 
     It takes time-series pairs only, and its direction rules mirror the live
     time-series finder exactly:
@@ -8917,6 +9446,9 @@ def _find_entry(
             same dict, so each market's close is worked out once per pass.
             None (the default) works out both legs' closes in this call.
             Never changes the result.
+        daily (bool): Keyword-only. True also tests every day between the
+            Mondays and lists the days that pass under "rebalance_days" (see
+            above); False (the default) tests the Mondays alone.
 
     The fee check charges each leg at its own market's fee multiplier
     (_charged_fee_multiplier: what _prepare_candidates wrote on the market
@@ -8938,6 +9470,10 @@ def _find_entry(
             prices and mA/mB (the same market dicts on every Monday, not
             copies) and the same gap_days. () when the pair qualified on one
             Monday only. Read them through _entry_mondays().
+            With daily, "rebalance_days" holds one dict per qualifying day
+            that is not a Monday, shaped as the Mondays are and earliest
+            first, () when there is none; without daily the key is absent.
+            Read them through _rebalance_days().
             Returns None if no qualifying Monday was found in the scan window
             (min_days_to_close may have removed every one), or if either
             leg's close_time is missing or unparseable (no scan window can be
@@ -9103,10 +9639,16 @@ def _find_entry(
                           for m, close in zip((mA, mB), buy_closes, strict=True))
                     if _skips is not None and buy_closes else ())
     removed = removed_on_wording = 0
-    # Every qualifying Monday, earliest first (see Returns)
+    # Every qualifying Monday, earliest first (see Returns), and with daily
+    # every other qualifying day, kept apart: those may only add to a pair
+    # already held
     mondays: list[dict] = []
-    # The Mondays to test (SCHEDULED_RUN's weekday), each at its checkpoint
-    checkpoints = _monday_timestamps(scan_start, scan_end)
+    other_days: list[dict] = []
+    # The Mondays to test (SCHEDULED_RUN's weekday), each at its checkpoint;
+    # with daily, every day of the window, of which these are the Mondays
+    run_days = _monday_timestamps(scan_start, scan_end)
+    checkpoints = _daily_timestamps(scan_start, scan_end) if daily else run_days
+    run_days = frozenset(run_days)
     # candles_a is market A's hourly price history and candles_b market B's
     # (see Args). If the swap above put the two markets the other way round
     # so that A is the earlier contract, it swapped these lists too. For each
@@ -9212,7 +9754,7 @@ def _find_entry(
         # `continue`, never `return None`, which would drop the earlier
         # qualifying Mondays already kept
         if not closes_far_enough(buy_closes, moment, min_days_to_close):
-            if _skips is not None:
+            if _skips is not None and ts in run_days:
                 removed += 1
                 # On a wording date when every leg that failed was judged on
                 # its wording (each leg asked the same test on its own)
@@ -9222,7 +9764,9 @@ def _find_entry(
                     removed_on_wording += 1
             continue
 
-        mondays.append({
+        # A Monday, or (with daily) another day, which may only add to a
+        # pair already held
+        (mondays if ts in run_days else other_days).append({
             "entry_date": entry_date,
             "pA": pA, "pB": pB, "nA": nA, "nB": nB,
             # The pair's legs: the same market dicts on every Monday
@@ -9249,7 +9793,30 @@ def _find_entry(
     # split date read only this one); the rest go under "later"
     entry = mondays[0]
     entry["later"] = tuple(mondays[1:])
+    if daily:
+        # The other days a held pair may be added to on (never bought on)
+        entry["rebalance_days"] = tuple(other_days)
     return entry
+
+
+def _rebalance_days(entry: dict) -> tuple[dict, ...]:
+    """
+    The qualifying days of one _find_entry() result that are not Mondays, earliest first.
+
+    _find_entry lists them only when asked for daily checks (a run whose
+    Rebalance family rebalances held pairs every day). They are for adding
+    to a pair already held: _simulate_at_discount's Pass 1b reads them, and
+    only on a rebalancing walk over daily quotes. An entry without the key
+    (found without daily, or built by hand) has none.
+
+    Args:
+        entry (dict): A _find_entry() result — a record's "entry".
+
+    Returns:
+        tuple[dict, ...]: entry["rebalance_days"], or () without it. Each
+            item carries the same keys as a Monday of _entry_mondays().
+    """
+    return tuple(entry.get("rebalance_days", ()))
 
 
 def _entry_mondays(entry: dict) -> tuple[dict, ...]:
@@ -11207,7 +11774,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
     """
     Name the BacktestSweep keywords that record the saved live defaults.
 
-    Both production BacktestSweep constructions spread this, so the thirteen
+    Both production BacktestSweep constructions spread this, so the fourteen
     fields (one per live toggle, and where the defaults were read) are
     recorded together from one read or not at all.
 
@@ -11215,7 +11782,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
         live (LiveSettings | None): _live_settings_for_report()'s result.
 
     Returns:
-        dict: The thirteen live_* keywords from live; {} when live is None.
+        dict: The fourteen live_* keywords from live; {} when live is None.
     """
     if live is None:
         return {}
@@ -11225,6 +11792,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
             "live_size_cap": live.size_cap,
             "live_rebalance": live.rebalance, "live_min_price_move": live.min_price_move,
             "live_rebalance_min_days_to_maturity": live.rebalance_min_days_to_maturity,
+            "live_rebalance_wait_days": live.rebalance_wait_days,
             "live_sell_at": live.sell_at, "live_sell_min_days": live.sell_min_days,
             "live_buy_min_days_to_close": live.buy_min_days_to_close}
 
@@ -11292,29 +11860,39 @@ def _live_rebalance_note(sweep: BacktestSweep) -> str:
     when the saved live defaults rebalance, the live-rule line ends with
     this clause, saying the primary differs from live there. A live run
     holds back its add-ons and its Kelly trims alike until the saved minimum
-    price movement is reached, and while the position's later market is
-    nearer its close than the saved "Rebalance until" days, so the clause
-    names the minimum and the days limit for both.
-    _live_rule_line and dashboard._live_rule_html add it to the line.
+    price movement is reached, while the position's later market is
+    nearer its close than the saved "Rebalance until" days, and until the
+    saved wait after a trade has passed, so the clause names the minimum,
+    the days limit and the wait for both. The wait is named only when it is
+    not this module's REBALANCE_MIN_DAYS_SINCE_TRADE (7 days), the wait of
+    the Rebalance view's plain runs, which a saved file without one also
+    reads as. _live_rule_line and dashboard._live_rule_html add it to the line.
 
     Args:
         sweep (BacktestSweep): The run's sweep.
 
     Returns:
         str: "; the live defaults rebalance held pairs (only after a 10c
-            price move, until 7 days before maturity), which this run's
-            primary does not" (the parenthesis only with a minimum price
-            movement or a days limit, naming each one set), or "" when
+            price move, until 7 days before maturity, waiting 2 days after
+            a trade), which this run's primary does not" (the parenthesis
+            only with a minimum price movement, a days limit or a recorded
+            wait other than the module's, naming each one), or "" when
             live_rebalance is not True (off, or not recorded).
     """
     if sweep.live_rebalance is not True:
         return ""
     move = sweep.live_min_price_move
     days = sweep.live_rebalance_min_days_to_maturity
+    wait = getattr(sweep, "live_rebalance_wait_days", None)
+    if wait == _resolve_rebalance_min_days():
+        # The backtest's own wait: the Rebalance view's plain runs wait as long
+        wait = None
     # _move_label reads " only after a 10c price move"; _until_label, in the
-    # live "Live settings:" line's words, ", until 7 days before maturity"
+    # live "Live settings:" line's words, ", until 7 days before maturity";
+    # _wait_label ", waiting 2 days after a trade"
     parts = ([] if move is None else [_move_label(move).strip()]) + (
-        [] if days is None else [_until_label(days).removeprefix(", ")])
+        [] if days is None else [_until_label(days).removeprefix(", ")]) + (
+        [] if wait is None else [_wait_label(wait).removeprefix(", ")])
     after = f" ({', '.join(parts)})" if parts else ""
     return (f"; the live defaults rebalance held pairs{after}, which this run's primary "
             "does not")
@@ -11632,6 +12210,10 @@ def _entries_for_band(
     extraction and the candle fetch used, and a second copy passed here could
     disagree with them (for the ladder flag, that is the DR-73c inversion —
     a ladder admitted on stated deadlines and then entered on close_time).
+    Whether to list each pair's qualifying days between Mondays as well
+    (_find_entry's daily) is read from candidates too (daily_rebalance: on
+    for a run that rebalances held pairs every day), so every pass of a run
+    lists them or none does.
     The run's "Skip if closing within" minimum is read from candidates too
     (buy_min_days_to_close, resolved once per run), so every pass of a run
     applies the one value the run resolved, unless _close_days names another
@@ -11745,6 +12327,9 @@ def _entries_for_band(
             _skips=_skips,
             # This pass's closes for the rule, each market's worked out once
             _closes=closes,
+            # On a run that rebalances held pairs every day, also the days
+            # between Mondays a held pair may be added to on
+            daily=candidates.daily_rebalance,
         )
         if entry is None:
             continue
@@ -12304,6 +12889,7 @@ def _simulate_at_discount(
     trim_to_kelly: bool = False,
     min_move: float | None = None,
     rebalance_min_days_to_maturity: int | None = None,
+    rebalance_wait_days: int | None = None,
 ) -> SweepPoint:
     """
     Choose, size and settle trades from prepared entries at one interval
@@ -12361,16 +12947,18 @@ def _simulate_at_discount(
     Kelly trim is: first, with rebalance_min_days_to_maturity set, while
     what it adds to is too near maturity (see trim_to_kelly below; for a
     lone leg, its own market's close date alone, not the new market's);
-    then until REBALANCE_MIN_DAYS_SINCE_TRADE
-    calendar days have passed since the last trade on what it adds to (the
+    then until the wait after a trade (rebalance_wait_days, or this module's
+    REBALANCE_MIN_DAYS_SINCE_TRADE) in
+    calendar days has passed since the last trade on what it adds to (the
     pair's latest purchase, add-on or trim; for a lone leg, the latest
     purchase or trim among the trades holding that market), and, with
     min_move set, until the price has moved that far, up or down,
     since then (the pair's total price, _held_pair_move; a lone leg's own
     market's price, _lone_leg_move), each hold-back counted on a line of its
     own. An add-on with no quotes to read a move from is held back by any
-    minimum. Checkpoints are a week apart, so the shipped 7 days hold no
-    add-on back here. It is then sized by config.held_pair_fraction on what
+    minimum. On a weekly walk checkpoints are a week apart, so a wait of 7
+    days or fewer holds no add-on back there; a daily walk (see below)
+    checks every day. It is then sized by config.held_pair_fraction on what
     is held (open trades at market plus their fees; a lone leg alone,
     _open_leg_stake), so it never stakes more than a new pair would, and is
     skipped when that is already a full share. Neither gate reads the cap,
@@ -12461,12 +13049,16 @@ def _simulate_at_discount(
         (_split_trade, _sold_copy), and the trade it came from keeps the
         rest. A position sold whole is freed as a take-profit sale frees it.
         Either way its markets are not bought or added to at that checkpoint;
-      * a pair is looked at only once REBALANCE_MIN_DAYS_SINCE_TRADE
-        calendar days (this module's binding) have passed since its last
-        trade: its latest purchase, add-on or trim (_last_trade_day,
-        config.rebalance_rested). Checkpoints are a week apart, so a wait
-        of 7 days or fewer holds no trim back here. An add-on waits the
-        same way (see add_to_held above); buying a new pair never waits;
+      * a pair is looked at only once the wait after a trade
+        (rebalance_wait_days, or this module's
+        REBALANCE_MIN_DAYS_SINCE_TRADE) in calendar days has passed since
+        its last trade: its latest purchase, add-on or trim
+        (_last_trade_day, config.rebalance_rested). On a weekly walk
+        checkpoints are a week apart, so a wait of 7 days or fewer holds no
+        trim back there. An add-on waits the same way (see add_to_held
+        above); buying a new pair never waits. The days since the last
+        trade behind every trim and add-on made are recorded on the
+        returned point's rebalance_waits;
       * rebalance_min_days_to_maturity ("Rebalance until": None, the
         default, or 0 sets no minimum; 1 or 7, config.REBALANCE_MATURITY_DAYS)
         holds back, before the wait, every exact pair whose later market
@@ -12502,6 +13094,26 @@ def _simulate_at_discount(
     trim made is recorded on the returned point's moves, as how far the
     pair's price had moved since the last trade on it (negative for a
     fall), beside every add-on's move.
+
+    A rebalancing walk (add_to_held or trim_to_kelly) is daily when its
+    entries' quotes hold a checkpoint every day (LegQuotes.checkpoint_days
+    1, what run_backtest_sweep builds for a run with the Rebalance family),
+    else weekly as above; quotes of both grids are refused. A daily walk
+    visits every day from the first candidate's to the last pay-out
+    (_sale_stream's daily), at the run's time of day on each date:
+      * every day, after the day's pay-outs, held pairs are checked for a
+        Kelly trim and the portfolio is valued, as at a Monday;
+      * new pairs are still bought on Mondays alone, and take-profit sales
+        (sell_at) still made on Mondays alone;
+      * the qualifying days between Mondays (_rebalance_days: every entry
+        test passed that day, the Kelly gate here at that day's quotes)
+        are candidates that may only add to a pair or a lone leg already
+        held, with every gate an add-on has on a Monday; a pair with no
+        qualifying Monday has no record, so it is never added on;
+      * the stale-quote and crossed-quote counts in the log still count
+        Mondays alone.
+    A weekly walk, and every walk that rebalances nothing, is unchanged.
+    The returned point's daily_rebalance says which it was.
 
     Args:
         raw_entries (list[dict]): Prepared entries, one record per pair.
@@ -12542,6 +13154,14 @@ def _simulate_at_discount(
             or 0 sets no minimum (0 is recorded as None). Set, it adds
             ", until <N> day(s) before maturity" to the label, after the
             minimum price move or, with none, after what it holds back.
+        rebalance_wait_days (int | None): Keyword-only. The wait after a
+            trade: the whole days a held pair must go without a trade before
+            the walk adds to it or trims it (see above), one of
+            config.REBALANCE_WAIT_DAYS_CHOICES, set only with add_to_held or
+            trim_to_kelly; None uses this module's
+            REBALANCE_MIN_DAYS_SINCE_TRADE. A wait other than that adds
+            ", waiting <N> day(s) after a trade" to the label, after
+            "Rebalance until".
 
     Returns:
         SweepPoint: The trades and daily equity curve, stamped with the resolved
@@ -12553,7 +13173,10 @@ def _simulate_at_discount(
             per position a take-profit sale sold (sales), and, when it could
             add to or trim held pairs, the price move behind each add-on and
             trim it made (moves), its "Rebalance until" minimum and the days
-            left at each add-on and trim it made (rebalance_days_left).
+            left at each add-on and trim it made (rebalance_days_left), the
+            wait it was asked for and the days since the last trade at each
+            add-on and trim it made (rebalance_waits), and whether it
+            rebalanced every day (daily_rebalance).
 
     Raises:
         ValueError: For an unknown population, a bad spread band, a bad size
@@ -12562,10 +13185,13 @@ def _simulate_at_discount(
             add_to_held or trim_to_kelly or not a number in (0, 1], a
             rebalance_min_days_to_maturity not an int of
             config.REBALANCE_MATURITY_DAYS, or 1 or 7 without add_to_held or
-            trim_to_kelly, a k
+            trim_to_kelly, a rebalance_wait_days not an int of
+            config.REBALANCE_WAIT_DAYS_CHOICES or set without add_to_held or
+            trim_to_kelly, entries whose quotes mix a daily and a weekly
+            grid, a k
             outside (0, 1], with sell_at, a bad TAKE_PROFIT_HOLD_DAYS, or,
-            with add_to_held or trim_to_kelly, a bad
-            REBALANCE_MIN_DAYS_SINCE_TRADE.
+            with add_to_held or trim_to_kelly and no rebalance_wait_days, a
+            bad REBALANCE_MIN_DAYS_SINCE_TRADE.
         TypeError: For a spread band that is not a pair of numbers.
     """
     if population not in _SIMULATION_LABELS:
@@ -12597,9 +13223,20 @@ def _simulate_at_discount(
     # needs (None: any, 0 included), refused on a run that does neither
     until_days = _resolve_rebalance_until(rebalance_min_days_to_maturity,
                                           add_to_held or trim_to_kelly)
-    # Days a pair must go without a trade before an add-on or a trim (read
+    # Days a pair must go without a trade before an add-on or a trim: the
+    # run's choice, or this module's REBALANCE_MIN_DAYS_SINCE_TRADE (read
     # only on a run that does either)
-    wait_days = _resolve_rebalance_min_days() if (add_to_held or trim_to_kelly) else 0
+    wait_days = _resolve_rebalance_wait(rebalance_wait_days, add_to_held or trim_to_kelly)
+    # A rebalancing walk visits every day when its quotes hold a checkpoint
+    # every day (what a run with the Rebalance family builds); a new pair is
+    # still bought, and a take-profit sale still made, on a Monday alone.
+    # Quotes of both grids in one walk are a caller's mistake, refused here
+    grids = {q.checkpoint_days for rec in raw_entries if rec.get("leg_quotes")
+             for q in rec["leg_quotes"].values()}
+    if len(grids) > 1:
+        raise ValueError("the entries' quotes mix a daily and a weekly checkpoint grid; "
+                         "one walk reads one grid")
+    daily_walk = bool(add_to_held or trim_to_kelly) and grids == {1}
     # The live code's settings for this simulation: its k and cap, the band
     # and tier setting the entries were found under, and whether it
     # rebalances held pairs (adds to them or trims them, as a live run with
@@ -12661,9 +13298,14 @@ def _simulate_at_discount(
         quotes = rec.get("leg_quotes")
 
         # The pair's qualifying Mondays with a positive Kelly fraction at this
-        # k, in date order: all of them.
+        # k, in date order: all of them. On a daily walk, its other qualifying
+        # days too (_rebalance_days), each marked: a day between Mondays may
+        # only add to a pair already held
         passing = []
-        for monday in _entry_mondays(entry):
+        days = [(monday, False) for monday in _entry_mondays(entry)]
+        if daily_walk:
+            days += [(day, True) for day in _rebalance_days(entry)]
+        for monday, add_on_only in days:
             # Unpack this Monday — mA/mB may have been swapped inside _find_entry
             # so that market A is the earlier contract
             mA = monday["mA"]
@@ -12680,8 +13322,10 @@ def _simulate_at_discount(
                 quotes_a, quotes_b = quotes[mA["ticker"]], quotes[mB["ticker"]]
                 if not (_quote_is_fresh(quotes_a, entry_date)
                         and _quote_is_fresh(quotes_b, entry_date)):
-                    stale_mondays += 1
-                    stale_limit = quotes_a.stale_max_age
+                    if not add_on_only:
+                        # Counted on Mondays alone, as the log line says
+                        stale_mondays += 1
+                        stale_limit = quotes_a.stale_max_age
                     continue
 
             # The two legs' top-of-the-book quotes — (pA, nB): YES on A, NO on
@@ -12724,7 +13368,9 @@ def _simulate_at_discount(
             # book: live enrichment drops it, and its midpoint could let
             # Kelly pass 1 - k (config.max_kelly_fraction relies on this)
             if pA + nA < 1.0 - PRICE_EPSILON or pB + nB < 1.0 - PRICE_EPSILON:
-                crossed_mondays += 1
+                if not add_on_only:
+                    # Counted on Mondays alone, as the log line says
+                    crossed_mondays += 1
                 continue
             # The market's in-between chance at the midpoints, the input
             # live sizing reads (config.time_series_mid_spread, DR-78). On
@@ -12740,12 +13386,13 @@ def _simulate_at_discount(
             # value once the fee is counted on the losing side too (DR-62)
             kelly_f = (p - q / kelly_b_entry) if kelly_b_entry > 0 else -1.0
             if kelly_f > 0:
-                passing.append((monday, kelly_f, profit_ratio_entry))
+                passing.append((monday, kelly_f, profit_ratio_entry, add_on_only))
         if not passing:
             # No qualifying Monday has positive expected value at this k
             continue
-        # Any passing Monday may be the one traded
-        peak_kelly = max(peak_kelly, *(kelly_f for _m, kelly_f, _ratio in passing))
+        # Any passing Monday may be the one traded (and any other passing day
+        # the one added on)
+        peak_kelly = max(peak_kelly, *(kelly_f for _m, kelly_f, _ratio, _only in passing))
         # config.pair_size_cap: the one definition live sizing caps through
         size_cap_for_pair = pair_size_cap(pair_type, cap)
 
@@ -12819,7 +13466,8 @@ def _simulate_at_discount(
         marks = None if quotes is None else (quotes[mA["ticker"]], quotes[mB["ticker"]])
 
         # One candidate per passing Monday, priced and ranked on that Monday
-        for monday, kelly_f, profit_ratio_entry in passing:
+        # (and on a daily walk, per other passing day)
+        for monday, kelly_f, profit_ratio_entry, add_on_only in passing:
             entry_date = monday["entry_date"]
             holding_days = max(1, (exit_date - entry_date).days)
 
@@ -12868,6 +13516,9 @@ def _simulate_at_discount(
                 "ladder_keys_a": ladders_a, "ladder_keys_b": ladders_b,
                 # How Pass 2 and the equity curve value the trade while open
                 "marks": marks,
+                # A day between Mondays (a daily walk only): it may add to a
+                # pair already held, never buy one
+                "add_on_only": add_on_only,
             })
 
     if refused:
@@ -13022,6 +13673,10 @@ def _simulate_at_discount(
     # (SweepPoint.rebalance_days_left; None where a close date is unknown)
     trims_near_maturity = 0
     rebalance_days_left: list[int | None] = []
+    # The wait after a trade: the whole days since the last trade on the
+    # pair behind each trim and each add-on made, beside moves
+    # (SweepPoint.rebalance_waits)
+    rebalance_waits: list[int] = []
     # Times an exact pair was skipped for trading too recently (once per pair
     # per checkpoint)
     pairs_waiting = 0
@@ -13277,9 +13932,11 @@ def _simulate_at_discount(
             if _exact_pair(position) and not days_left_reached(left, until_days):
                 trims_near_maturity += 1
                 continue
-            # Skip a pair that traded too recently (config.rebalance_rested)
-            if _exact_pair(position) and not rebalance_rested(
-                    _last_trade_day(position, last_trim), d, wait_days):
+            # Skip a pair that traded too recently (config.rebalance_rested),
+            # keeping the day of its last trade, so a trim records the very
+            # wait its gate tested
+            last_day = _last_trade_day(position, last_trim) if _exact_pair(position) else None
+            if last_day is not None and not rebalance_rested(last_day, d, wait_days):
                 pairs_waiting += 1
                 continue
             # How far the pair's price has moved since the last trade on it
@@ -13315,6 +13972,9 @@ def _simulate_at_discount(
                 moves.append(0.0 if move is None else move)
                 # ... and the days left its "Rebalance until" gate tested
                 rebalance_days_left.append(left)
+                # ... and the days since its last trade, which its wait tested
+                # (_kelly_trim trims an exact pair alone, so last_day is set)
+                rebalance_waits.append((d - last_day).days)
         return planned
 
     def trim(d: date, planned: list) -> None:
@@ -13375,19 +14035,22 @@ def _simulate_at_discount(
     # Without selling or trimming, the candidates alone; with either, every
     # other checkpoint too, up to the last pay-out (_sale_stream), so a
     # position can be sold or trimmed on a Monday nothing is bought
-    stream = (_sale_stream(candidates) if selling
+    # On a daily walk the stream has every day, and a take-profit sale is
+    # still made on a run weekday (a Monday) alone
+    stream = (_sale_stream(candidates, daily=daily_walk) if selling
               else ((c["entry_date"], c) for c in candidates))
     for d, c in stream:
+        sale_day = not daily_walk or d.weekday() == SCHEDULED_RUN.weekday
         if c is None:
             # A checkpoint with no candidate, visited only to sell or trim.
             # Nothing changes here unless a position sells or is trimmed, so
             # a run in which none is makes exactly the moves of one that
             # cannot (_sale_reach)
             open_now = [t for t in open_trades if t.exit_date > d]
-            sells = sell_level is not None and any(
+            sells = sell_level is not None and sale_day and any(
                 _position_sells(sell_level, position, d, hold_days, min_days)
                 for position in _positions(open_now))
-            if sell_level is not None and not sells:
+            if sell_level is not None and sale_day and not sells:
                 # sell() is not called here: count what the stale-quote check
                 # alone kept from selling (counting only)
                 count_stale_sales(d, _positions(open_now))
@@ -13415,7 +14078,7 @@ def _simulate_at_discount(
 
         if d != checkpoint_date:
             sold_here.clear()
-            if sell_level is not None:
+            if sell_level is not None and sale_day:
                 # Sales come after the day's pay-outs and before its valuation
                 # and every candidate (new pairs and add-ons alike), so a
                 # sale's cash funds this checkpoint's trades
@@ -13451,6 +14114,10 @@ def _simulate_at_discount(
             # to that lone leg (live, scanner.held_pairs finds it alone)
             lone_legs = _lone_leg_records(open_legs, active_tickers, mA, mB, d,
                                           c["pair_type"])
+        if c.get("add_on_only") and held is None and lone_legs is None:
+            # A day between Mondays (a daily walk): it may add to a pair (or a
+            # lone leg) already held, never buy a new pair
+            continue
 
         # Skip if either ticker is still committed to a trade that hasn't
         # settled; an add-on's own trade holds its tickers, and the conflict
@@ -13707,6 +14374,9 @@ def _simulate_at_discount(
                 moves.append(0.0 if add_move is None else add_move)
                 # ... and the days left its "Rebalance until" gate tested
                 rebalance_days_left.append(add_left)
+                # ... and the days since the last trade on what it added to,
+                # which its wait tested
+                rebalance_waits.append((d - last_day).days)
             # Add this trade, with what it paid (its contracts plus fees), and
             # its ladder holds to its pair's record (a new record for a new
             # pair, an add-on to a lone leg included)
@@ -13763,7 +14433,10 @@ def _simulate_at_discount(
     # waits for it, and "Rebalance until" (", until 7 days before maturity",
     # _until_label) follows that. The lazy size-cap runs are quiet (DEBUG).
     move_label = (("" if min_move is None else _move_label(min_move))
-                  + ("" if until_days is None else _until_label(until_days)))
+                  + ("" if until_days is None else _until_label(until_days))
+                  + ("" if rebalance_wait_days is None
+                     or rebalance_wait_days == _resolve_rebalance_min_days()
+                     else _wait_label(rebalance_wait_days)))
     if add_to_held and trimming:
         held_label, trim_label = ", rebalancing" + move_label, ""
     elif add_to_held:
@@ -13864,9 +14537,9 @@ def _simulate_at_discount(
             run_label, add_on_ladder_skips,
         )
     # Adds "Rebalance until", the wait after a trade, and the minimum price
-    # move held back (each silent at zero). Real trades fall on weekly
-    # checkpoints, so at a wait of a week or less the wait's counts only
-    # hand-built entries
+    # move held back (each silent at zero). On a weekly walk real trades fall
+    # on weekly checkpoints, so at a wait of a week or less the wait's count
+    # there only counts hand-built entries; a daily walk counts real ones
     if adds_near_maturity:
         logging.log(
             logging.DEBUG if quiet else logging.INFO,
@@ -13921,9 +14594,10 @@ def _simulate_at_discount(
             "within %d day(s) (%s): %d",
             until_days, run_label, trims_near_maturity,
         )
-    # Pairs skipped for trading too recently (silent at zero). Real entries
-    # and trims fall on weekly checkpoints, so at a wait of a week or less
-    # only a hand-built entry dated between checkpoints is counted
+    # Pairs skipped for trading too recently (silent at zero). On a weekly
+    # walk real entries and trims fall on weekly checkpoints, so at a wait of
+    # a week or less only a hand-built entry dated between checkpoints is
+    # counted there; a daily walk checks, and counts, every day
     if pairs_waiting:
         logging.log(
             logging.DEBUG if quiet else logging.INFO,
@@ -13937,9 +14611,9 @@ def _simulate_at_discount(
     if held_back:
         logging.log(
             logging.DEBUG if quiet else logging.INFO,
-            "Held pairs not checked for a trim, a pair counted each week its price "
+            "Held pairs not checked for a trim, a pair counted each %s its price "
             "had not moved %sc either way since its last trade (%s): %d",
-            _cap_percent(min_move), run_label, held_back,
+            "day" if daily_walk else "week", _cap_percent(min_move), run_label, held_back,
         )
     # How trades were sized: at the top of the book (no depth model, or no
     # volume data for a leg that Monday), walked books' refusals by reason,
@@ -14002,6 +14676,9 @@ def _simulate_at_discount(
         rebalance_min_days_to_maturity=until_days,
         rebalance_days_left=(tuple(rebalance_days_left) if (trimming or add_to_held)
                              else None),
+        rebalance_wait_days=rebalance_wait_days,
+        rebalance_waits=tuple(rebalance_waits) if (trimming or add_to_held) else None,
+        daily_rebalance=daily_walk,
     )
 
 
@@ -14669,8 +15346,9 @@ def _split_halves(entries: list[dict], split_date: date) -> tuple[list[dict], li
     Split entries at a band sweep's one split date, keeping their order.
 
     Each pair goes to the half its first qualifying Monday falls in. A
-    first-half (H1) pair keeps only its Mondays before the split, so the H1
-    simulation cannot enter it on a Monday from the second period, and it is
+    first-half (H1) pair keeps only its Mondays before the split (and its
+    qualifying days between Mondays, _rebalance_days, likewise), so the H1
+    simulation cannot enter or add to it on a day from the second period, and it is
     not copied into the second half (H2), so each pair is simulated in one
     half only. So each half's candidates are a subset of the full run's and
     its peak Kelly fraction is never higher, which lets CapSweep reuse the
@@ -14699,13 +15377,21 @@ def _split_halves(entries: list[dict], split_date: date) -> tuple[list[dict], li
             # Every Monday of this pair is on or after the split
             second_half.append(rec)
             continue
-        # Keep only this H1 pair's Mondays before the split
+        # Keep only this H1 pair's Mondays before the split, and its other
+        # qualifying days (found only for a daily-rebalancing run) likewise
         later = entry.get("later", ())
         kept = tuple(m for m in later if m["entry_date"] < split_date)
+        between = _rebalance_days(entry)
+        kept_between = tuple(d for d in between if d["entry_date"] < split_date)
+        if len(kept) == len(later) and len(kept_between) == len(between):
+            first_half.append(rec)
+            continue
         # A new record and entry dict — never entry["later"] = kept, which
         # would truncate the entry everywhere it is shared
-        first_half.append(rec if len(kept) == len(later)
-                          else {**rec, "entry": {**entry, "later": kept}})
+        cut = {**entry, "later": kept}
+        if "rebalance_days" in entry:
+            cut["rebalance_days"] = kept_between
+        first_half.append({**rec, "entry": cut})
     return first_half, second_half
 
 
@@ -14727,14 +15413,16 @@ def _half_split(
     trim_to_kelly: bool = False,
     min_move: float | None = None,
     rebalance_min_days_to_maturity: int | None = None,
+    rebalance_wait_days: int | None = None,
 ) -> HalfSplit:
     """
     Simulate each half of one scenario's entries alone and keep three numbers each.
 
     Both halves are simulated at the scenario's own size cap, tier-floor
     setting, add-on setting, sell level, minimum of days before maturity,
-    Kelly-trim setting, minimum price move before an add-on or a trim and
-    "Rebalance until" days, forwarded through _sim_options — which
+    Kelly-trim setting, minimum price move before an add-on or a trim,
+    "Rebalance until" days and wait after a trade, forwarded through
+    _sim_options — which
     forwards NOTHING on a default call, so the eager tier-on band sweep calls
     _simulate_at_discount with exactly the keywords it always did.
 
@@ -14784,6 +15472,10 @@ def _half_split(
             days a held position's later market must be from its close for
             both halves to add to it or trim it, as the scenario did;
             forwarded only when set. Default None.
+        rebalance_wait_days (int | None): Keyword-only. The whole days a
+            held pair must go without a trade for both halves to add to it
+            or trim it, as the scenario did; forwarded only when set.
+            Default None.
 
     Returns:
         HalfSplit: Each half's total return, trade count and entry count. An
@@ -14801,7 +15493,8 @@ def _half_split(
                            add_to_held=add_to_held, sell_at=sell_at,
                            sell_min_days=sell_min_days, trim_to_kelly=trim_to_kelly,
                            min_move=min_move,
-                           rebalance_min_days_to_maturity=rebalance_min_days_to_maturity)
+                           rebalance_min_days_to_maturity=rebalance_min_days_to_maturity,
+                           rebalance_wait_days=rebalance_wait_days)
     h1 = _simulate_at_discount(first, start_date, initial_balance, k=k,
                                spread_band=band, population=f"{population}/H1", **options)
     h2 = _simulate_at_discount(second, start_date, initial_balance, k=k,
@@ -14844,8 +15537,9 @@ def _ex_top_event(
     level and minimum of days before maturity (point.sell_at,
     point.sell_min_days), and trims to Kelly when the point did
     (point.trim_to_kelly), after the point's minimum price move
-    (point.min_move) and until its "Rebalance until" days
-    (point.rebalance_min_days_to_maturity).
+    (point.min_move), until its "Rebalance until" days
+    (point.rebalance_min_days_to_maturity) and after its wait after a trade
+    (point.rebalance_wait_days).
 
     Args:
         point (SweepPoint): The scenario's "all" or "time_series" point.
@@ -14888,7 +15582,9 @@ def _ex_top_event(
                                                    trim_to_kelly=point.trim_to_kelly,
                                                    min_move=point.min_move,
                                                    rebalance_min_days_to_maturity=(
-                                                       point.rebalance_min_days_to_maturity)))
+                                                       point.rebalance_min_days_to_maturity),
+                                                   rebalance_wait_days=(
+                                                       point.rebalance_wait_days)))
     return top, _total_return(without, initial_balance)
 
 
@@ -15155,6 +15851,7 @@ def _sweep_from_candidates(
     move_sweep: bool = False,
     maturity_sweep: bool = False,
     close_sweep: bool = False,
+    wait_sweep: bool = False,
 ) -> BacktestSweep:
     """
     Run every entry pass and every simulation of one backtest over one fetch.
@@ -15280,7 +15977,16 @@ def _sweep_from_candidates(
     RebalanceSweep.move_grid. With maturity_sweep it carries the "Rebalance
     until" choices besides "maturity" (RebalanceSweep.maturity_days, from
     _resolve_maturity_days), simulated only when a report reads
-    RebalanceSweep.maturity_grid.
+    RebalanceSweep.maturity_grid. With wait_sweep it carries the waits after
+    a trade besides the module's own (RebalanceSweep.wait_days, from
+    _resolve_wait_days), simulated only when a report reads
+    RebalanceSweep.wait_grid. A run with the family rebalances held pairs
+    every day, as a live run checks them at every scheduled run: it sets
+    candidates.daily_rebalance before its first entry pass, so every pass
+    also lists each pair's qualifying days between Mondays and every quote
+    holds a checkpoint each day. A simulation that does not rebalance reads
+    those quotes on Mondays alone, where they hold what weekly quotes hold,
+    so its figures are those of a run without the family.
 
     With close_sweep, Phase 1 also finds the entries of every "Skip if
     closing within" choice of the menu besides the run's own
@@ -15376,6 +16082,11 @@ def _sweep_from_candidates(
             BacktestSweep.close_sweep. False (default) finds none and returns
             None: the run's passes and log lines are exactly those of a run
             without it.
+        wait_sweep (bool): Keyword-only. When True (rebalance_sweep
+            required), the Rebalance family also carries the waits after a
+            trade of config.REBALANCE_WAIT_DAYS_CHOICES besides this module's
+            REBALANCE_MIN_DAYS_SINCE_TRADE (RebalanceSweep.wait_days). False
+            (default) leaves them empty.
 
     Returns:
         BacktestSweep: primary, points (the primary band's k sweep),
@@ -15385,7 +16096,7 @@ def _sweep_from_candidates(
             (carried from candidates), config_same_event_ladders (the
             configured switch, read beside same_event_ladders's
             resolution), tier_off_scenarios, tier_off_calibrations_by_band,
-            cap_sweep, tier_off_cap_sweep, the thirteen
+            cap_sweep, tier_off_cap_sweep, the fourteen
             live_* fields, entry_checkpoint, sell_sweep, depth_model,
             rebalance_sweep, the run's settings (scheduled_close,
             stale_quote_max_age, max_volume_share, buy_min_days_to_close,
@@ -15396,12 +16107,14 @@ def _sweep_from_candidates(
             family is a band-sweep family: its split date, rescans and cells
             are the band sweep's), checked first; if move_sweep is set
             without rebalance_sweep (the minimum price movements are part of
-            the Rebalance family), checked next, and so is maturity_sweep
-            without rebalance_sweep; from
+            the Rebalance family), checked next, and so are maturity_sweep
+            and wait_sweep without rebalance_sweep; from
             config.time_series_spread_band for an invalid band; with
             move_sweep, from _resolve_min_moves for a bad
             MIN_PRICE_MOVES; with maturity_sweep, from
-            _resolve_maturity_days for a bad REBALANCE_MATURITY_DAYS; or,
+            _resolve_maturity_days for a bad REBALANCE_MATURITY_DAYS; with
+            wait_sweep, from _resolve_wait_days for a bad
+            REBALANCE_MIN_DAYS_SINCE_TRADE; or,
             with close_sweep, from _resolve_close_choices for a bad
             BUY_MIN_DAYS_TO_CLOSE_CHOICES.
         AttributeError: If candidates has already fed a sweep (its
@@ -15417,10 +16130,20 @@ def _sweep_from_candidates(
     if maturity_sweep and not rebalance_sweep:
         raise ValueError("maturity_sweep needs rebalance_sweep: the \"Rebalance until\" "
                          "choices are part of the Rebalance family")
+    if wait_sweep and not rebalance_sweep:
+        raise ValueError("wait_sweep needs rebalance_sweep: the waits after a trade "
+                         "are part of the Rebalance family")
+    # The other waits after a trade, checked before any pass runs (empty
+    # without wait_sweep)
+    other_waits = _resolve_wait_days() if wait_sweep else ()
     # The other "Skip if closing within" choices, checked before any pass
     # runs (0 is off; empty without close_sweep)
     close_days = (_resolve_close_choices(candidates.buy_min_days_to_close)
                   if close_sweep else ())
+    # A run with the Rebalance family checks held pairs every day, so every
+    # entry pass below also lists the days between Mondays and every quote
+    # gets a daily checkpoint; every other run keeps the weekly ones
+    candidates.daily_rebalance = bool(rebalance_sweep)
     start_date = candidates.start_date
     primary_band = time_series_spread_band(spread_band)
     # The saved live defaults: run_backtest_sweep's read, or our own for a
@@ -15618,7 +16341,8 @@ def _sweep_from_candidates(
         stale_max_age=candidates.stale_quote_max_age,
         volume_share=candidates.max_volume_share,
         report_tickers={rec["entry"][leg]["ticker"] for rec in own_records
-                        for leg in ("mA", "mB")})
+                        for leg in ("mA", "mB")},
+        daily=candidates.daily_rebalance)
     # Nothing below reads a candle or the pair list. Releasing both here keeps
     # the peak at a single-band run's entry-pass peak and, like the
     # single-band path (whose pair list dies with _prepare_entries' locals),
@@ -15894,8 +16618,8 @@ def _sweep_from_candidates(
         # sold down to their Kelly size, the two together — over the same grid
         # as the sell family, tier floors on and off, and, when asked for, with
         # each minimum price movement an add-on or a trim can be made to wait
-        # for and each "Rebalance until" choice that holds one back near
-        # maturity; nothing simulated here
+        # for, each "Rebalance until" choice that holds one back near
+        # maturity and each other wait after a trade; nothing simulated here
         rebalance_caps = caps if cap_sweep else (primary.size_cap,)
         rebalanced = RebalanceSweep(
             caps=rebalance_caps, primary_cap=primary.size_cap, bands=tuple(bands),
@@ -15904,9 +16628,10 @@ def _sweep_from_candidates(
             entries_by_band=entries_by_band, off_entries_by_band=tier_off_entries,
             end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates,
             min_moves=_resolve_min_moves() if move_sweep else (),
-            maturity_days=_resolve_maturity_days() if maturity_sweep else ())
+            maturity_days=_resolve_maturity_days() if maturity_sweep else (),
+            wait_days=other_waits)
         logging.info("Rebalancing: %d size cap(s) x %d band(s) (%d with the tier floors off) "
-                     "x %d k, each simulated when the dashboard reads it",
+                     "x %d k, checked every day, each simulated when the dashboard reads it",
                      len(rebalance_caps), len(bands), len(tier_off_bands), len(grid))
 
     closed = None
@@ -15992,6 +16717,7 @@ def run_backtest_sweep(
     rebalance_sweep: bool = False,
     move_sweep: bool = False,
     maturity_sweep: bool = False,
+    wait_sweep: bool = False,
     fee_multipliers: dict | None = None,
     scheduled_close: bool | None = None,
     stale_quote_max_age: Any = None,
@@ -16070,15 +16796,17 @@ def run_backtest_sweep(
 
     With rebalance_sweep, the result also carries the dashboard's
     "Rebalance" family (BacktestSweep.rebalance_sweep): every scenario of the
-    same grid with held pairs rebalanced at each weekly checkpoint — topped
-    up to their Kelly size when they have room and sold down to it when
-    they have grown past it (_simulate_at_discount's add_to_held and
-    trim_to_kelly, always together) — tier floors on and off, simulated only
-    when the dashboard reads it. With move_sweep as well, it also covers
-    every minimum price movement of config.MIN_PRICE_MOVES
-    (RebalanceSweep.min_moves); with maturity_sweep, every "Rebalance until"
-    choice of config.REBALANCE_MATURITY_DAYS besides "maturity"
-    (RebalanceSweep.maturity_days). The run logs a setting line for the family
+    same grid with held pairs rebalanced every day — topped up to their
+    Kelly size when they have room and sold down to it when they have grown
+    past it (_simulate_at_discount's add_to_held and trim_to_kelly, always
+    together), new pairs still bought on Mondays alone — tier floors on and
+    off, simulated only when the dashboard reads it. With move_sweep as
+    well, it also covers every minimum price movement of
+    config.MIN_PRICE_MOVES (RebalanceSweep.min_moves); with maturity_sweep,
+    every "Rebalance until" choice of config.REBALANCE_MATURITY_DAYS besides
+    "maturity" (RebalanceSweep.maturity_days); with wait_sweep, every wait
+    after a trade of config.REBALANCE_WAIT_DAYS_CHOICES besides the module's
+    own (RebalanceSweep.wait_days). The run logs a setting line for the family
     (naming the wait after a trade, REBALANCE_MIN_DAYS_SINCE_TRADE), one
     saying whether the minimum price movements are on, and, from
     _sweep_from_candidates, one summary line.
@@ -16184,6 +16912,14 @@ def run_backtest_sweep(
             maturity_days empty. Validated at the TOP of this function, with
             move_sweep. Backtest-only: a live run holds its rebalancing back
             near maturity by its own saved rebalance_min_days_to_maturity.
+        wait_sweep (bool): Keyword-only. When True (rebalance_sweep
+            required), BacktestSweep.rebalance_sweep also carries every wait
+            after a trade of config.REBALANCE_WAIT_DAYS_CHOICES besides this
+            module's REBALANCE_MIN_DAYS_SINCE_TRADE
+            (RebalanceSweep.wait_days). The flag adds no simulation to the
+            run itself. False (default) leaves wait_days empty. Validated at
+            the TOP of this function, with move_sweep. Backtest-only: a live
+            run waits by its own saved rebalance_wait_days.
         depth_model (DepthModel | None): Keyword-only. The depth model every
             trade's synthetic order book is built from
             (depth_model.load_depth_model()); None (default) fills every trade
@@ -16247,8 +16983,8 @@ def run_backtest_sweep(
 
     Raises:
         ValueError: Before any fetch or log line, if tier_off_sweep is set
-            without band_sweep, if move_sweep or maturity_sweep is set
-            without rebalance_sweep, if interval_discount is not a number in
+            without band_sweep, if move_sweep, maturity_sweep or wait_sweep
+            is set without rebalance_sweep, if interval_discount is not a number in
             (0, 1], if this module's REBALANCE_MIN_DAYS_SINCE_TRADE
             is not a whole number from 0 to
             config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX (checked on every
@@ -16320,9 +17056,15 @@ def run_backtest_sweep(
     if maturity_sweep and not rebalance_sweep:
         raise ValueError("maturity_sweep needs rebalance_sweep: the \"Rebalance until\" "
                          "choices are part of the Rebalance family")
+    # ... and its other waits after a trade
+    if wait_sweep and not rebalance_sweep:
+        raise ValueError("wait_sweep needs rebalance_sweep: the waits after a trade "
+                         "are part of the Rebalance family")
     # ... and for the wait after a trade before an add-on or a trim, on every
     # run, since the dashboard names it on every page
     wait_days = _resolve_rebalance_min_days()
+    # ... and, when the family carries them, for the other waits
+    other_waits = _resolve_wait_days() if wait_sweep else ()
     # ... and, when the sell family rides the result, for the sell rule's day
     # count, the sell levels and the minimum-days options, which the
     # dashboard otherwise reads only after the run
@@ -16427,9 +17169,9 @@ def run_backtest_sweep(
     # And for the Rebalance family, the same way, naming its wait after a trade
     logging.info(
         "Rebalancing (backtest): %s",
-        f"on — a held pair is added to or trimmed {_rebalance_wait_text(wait_days)} "
-        "(config.REBALANCE_MIN_DAYS_SINCE_TRADE); the dashboard's Rebalance select is "
-        "simulated when the dashboard is built"
+        f"on — a held pair is checked every day and added to or trimmed "
+        f"{_rebalance_wait_text(wait_days)} (config.REBALANCE_MIN_DAYS_SINCE_TRADE); the "
+        "dashboard's Rebalance select is simulated when the dashboard is built"
         if rebalance_sweep else "off — the dashboard's Rebalance select stays disabled",
     )
     # ... and, on a run with that family, whether it also carries the minimum
@@ -16442,6 +17184,16 @@ def run_backtest_sweep(
             "config.MIN_PRICE_MOVES) is simulated when the dashboard is built"
             if move_sweep else
             "off — the dashboard's Min. price movement select stays disabled",
+        )
+        # ... and whether it also carries the other waits after a trade
+        logging.info(
+            "Rebalancing (backtest): waits after a trade %s",
+            "on — the dashboard's Wait after a trade select ("
+            + ", ".join(_wait_days_text(days) for days in other_waits)
+            + " besides the run's own, config.REBALANCE_WAIT_DAYS_CHOICES) is simulated "
+            "when the dashboard is built"
+            if wait_sweep else
+            "off — the dashboard's Wait after a trade select offers the run's own wait alone",
         )
     # And the depth model this run builds every trade's synthetic book from
     # (load_depth_model's own line says it was loaded)
@@ -16584,7 +17336,7 @@ def run_backtest_sweep(
             sell_sweep=sell_sweep, live=live,
             depth_model=depth_model, rebalance_sweep=rebalance_sweep,
             move_sweep=move_sweep, maturity_sweep=maturity_sweep,
-            close_sweep=close_sweep,
+            close_sweep=close_sweep, wait_sweep=wait_sweep,
         )
     # On every path, "none recorded" included, so the report never omits it
     logging.info("%s", _live_rule_line(result))

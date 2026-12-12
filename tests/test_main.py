@@ -369,7 +369,7 @@ class TestNoPairsMsg:
 @pytest.fixture
 def pinned_config_toggles(monkeypatch, _isolate_live_defaults):
     """
-    Pin the twelve live toggles and save them as this test's live defaults.
+    Pin the thirteen live toggles and save them as this test's live defaults.
 
     Through conftest's apply_pre_toggle_defaults, the one definition of their
     values, then save_config_live_defaults into the test's own path (requested
@@ -9848,11 +9848,14 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         # From a backtest page that simulated rebalancing, a choice on its filter
         # bar passes the dashboard's Trading tab the Rebalance choice and the Min.
         # price movement together, as the two live settings, so a scenario with
-        # Rebalance no, saved there, turns a saved live rebalance off
+        # Rebalance no, saved there, turns a saved live rebalance off; the wait
+        # after a trade has no off, so Rebalance no leaves the tab's own wait
         section = self._readme_section("### The Trading tab")
         bullet = " ".join(section.split("- **A choice on the Backtest tab's bar**", 1)[1]
                           .split("- **A change on the Trading tab**", 1)[0].split())
-        assert "rebalance and Min. price movement, Sell level" in bullet
+        assert "rebalance, Min. price movement and Wait after a trade, Sell level" in bullet
+        assert "sent as `rebalance_wait_days`" in bullet
+        assert "with Rebalance no it is not sent" in bullet
         assert "the Rebalance choice with the Min. price movement shown" in bullet
         assert "sent as `rebalance` and `min_price_move`" in bullet
 
@@ -12450,7 +12453,7 @@ class TestResultFile:
 
 def _other_toggles(target: LiveSettings) -> LiveSettings:
     """
-    Build live defaults that differ from target in every one of the twelve toggles.
+    Build live defaults that differ from target in every one of the thirteen toggles.
 
     All but two cases: a target that rebalances with no minimum price move, or
     with no days to maturity, meets defaults that do not rebalance, and so hold
