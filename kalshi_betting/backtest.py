@@ -314,7 +314,10 @@ Notes:
     removes it. --no-category-k-sweep skips the table and the four runs.
     Nothing here reaches live trading: a live run sizes from the table
     saved with its live defaults, if they hold one (main.py --category-k
-    for one run), and never reads that file.
+    for one run), and never reads that file. The defaults server's Trading
+    tab offers that file's table on its Per-category k menu
+    (config.read_k_table_file), and only a save there puts it in the live
+    defaults.
 
     Every full run saves what it hands generate_dashboard, right after the
     sweep and before the page is built, in config.BACKTEST_SWEEP_FILENAME in
@@ -1671,7 +1674,8 @@ def _build_parser() -> argparse.ArgumentParser:
              "its forecast against the run's single k. The backtest page's Per-category k "
              "Table section shows that table and those scores, and once the four runs "
              f"exist the table is written beside the page ({K_TABLE_FILENAME}, "
-             "config.K_TABLE_FILENAME). Skipping it leaves that section out; a full run "
+             "config.K_TABLE_FILENAME), which the defaults server's Trading tab offers on "
+             "its Per-category k menu. Skipping it leaves that section out; a full run "
              "then removes an earlier run's table file, and with --dashboard-only that "
              "file is left as it was. Backtest only — a live run sizes from the "
              "per-category table saved with its live defaults, if they hold one (main.py "

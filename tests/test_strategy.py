@@ -3822,11 +3822,16 @@ class TestTimeSeriesKellyParity:
     # The readers of the SAVED live defaults, each called directly once, and
     # only in these functions: main._resolve_live_settings lays the flags over
     # them for a run; scheduler._check_live_defaults warns at daemon start;
-    # defaults_server._current_defaults is the confirmation page's one read
+    # defaults_server._current_defaults is the confirmation page's one read.
+    # With them, the reader of the backtest's per-category k table file
+    # (k_table.json), whose table a save can copy into the saved defaults:
+    # defaults_server._backtest_table, the Trading tab's one read of it, is
+    # its only caller, so no live run reads that file
     _DEFAULTS_READERS = {
         "live_defaults": frozenset({("main", "_resolve_live_settings")}),
         "read_saved_live_defaults": frozenset({("scheduler", "_check_live_defaults"),
                                                ("defaults_server", "_current_defaults")}),
+        "read_k_table_file": frozenset({("defaults_server", "_backtest_table")}),
     }
 
     # The writer of the saved live defaults and the functions that may call it,
@@ -4455,7 +4460,7 @@ class TestTimeSeriesKellyParity:
         assert defaults_calls == expected, (
             f"_DEFAULTS_READERS / _DEFAULTS_WRITERS: expected {expected}, found "
             f"{defaults_calls}")
-        # Both readers and the writer are in use (a table emptied by an edit fails here)
+        # Each reader and the writer is in use (a table emptied by an edit fails here)
         assert {name for name, _, _ in defaults_calls} == set(tracked)
         # Every exemption is used, so an exemption the module no longer needs fails here
         assert all(exempt_uses.values()), exempt_uses

@@ -4,12 +4,12 @@ Author: Zachary Hoffman
 Last edited by: Zachary Hoffman
 
 Purpose:
-    Suite-wide pytest fixtures and three helpers. Fifteen autouse guards
+    Suite-wide pytest fixtures and three helpers. Sixteen autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
     _isolate_live_defaults_for_the_session, _isolate_live_defaults,
-    _isolate_live_runs, _isolate_live_dashboard,
+    _isolate_k_table_file, _isolate_live_runs, _isolate_live_dashboard,
     _offline_market_details_for_the_session, _isolate_market_details,
     _stale_quote_check_off_for_the_session,
     _volume_cap_off_for_the_session,
@@ -34,7 +34,11 @@ Purpose:
     (config.LIVE_DEFAULTS_FILE) away from the repo's live_defaults.json — at
     an empty session directory for the whole run, so class-scoped fixtures
     never see the real file, and at each test's own tmp_path, so a test that
-    saves defaults never leaks them into the next; and one points the
+    saves defaults never leaks them into the next; one points the backtest's
+    per-category k table file the defaults server reads
+    (config.K_TABLE_FILE, k_table.json) at each test's own tmp_path, so no
+    test reads the table a real backtest wrote into the checkout, or leaves
+    one for the next test; and one points the
     live-run lock (config.LIVE_RUN_LOCK_FILE) at each test's own tmp_path and
     shortens its waits, so no test takes or waits on the machine's real lock
     in the home folder, and points the defaults server's run folders
@@ -87,6 +91,7 @@ Dependencies:
     _V2_NO_MAPPING_DISPROVEN, _V2_UNCHECKED_NO_LEGS and
     _V2_UNCHECKED_BASELINES), config (the toggle
     constants, the order-write rate and burst, LIVE_DEFAULTS_FILE,
+    K_TABLE_FILE and K_TABLE_FILENAME (the backtest's table file),
     live_settings and save_live_defaults, KCell and KTable (the per-category
     k table make_k_table builds), the live-run lock's
     LIVE_RUN_LOCK_FILE, LIVE_RUN_LOCK_WAIT_SECONDS and
@@ -536,6 +541,26 @@ def _isolate_live_defaults(tmp_path, monkeypatch):
         monkeypatch (pytest.MonkeyPatch): Restores the session path afterwards.
     """
     monkeypatch.setattr(config, "LIVE_DEFAULTS_FILE", tmp_path / "live_defaults.json")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_k_table_file(tmp_path, monkeypatch):
+    """
+    Point the backtest's per-category k table file at this test's tmp_path.
+
+    config.read_k_table_file, the defaults server's one read of the file,
+    looks at config.K_TABLE_FILE when it is called, so no test reads the
+    k_table.json a real backtest wrote into the checkout (the table the
+    Trading tab offers), and a test that writes one there never leaves it
+    for the next. The file is the one a test's own backtest page would write
+    when its page sits in tmp_path, and the one the defaults server's tests
+    find when they point config.PROJECT_ROOT at tmp_path.
+
+    Args:
+        tmp_path (Path): pytest's per-test temporary directory.
+        monkeypatch (pytest.MonkeyPatch): Restores the real path afterwards.
+    """
+    monkeypatch.setattr(config, "K_TABLE_FILE", tmp_path / config.K_TABLE_FILENAME)
 
 
 @pytest.fixture(autouse=True)

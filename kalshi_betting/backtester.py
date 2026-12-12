@@ -393,7 +393,10 @@ Notes:
     lists as chunks but shows none of their results yet. When the four runs
     exist, the page also writes the all-time table beside itself
     (config.K_TABLE_FILENAME, dashboard._write_k_table); nothing here
-    writes it, and no live run reads it.
+    writes it, and no live run reads it. The defaults server's Trading tab
+    offers that file's table on its Per-category k menu
+    (config.read_k_table_file), and only a save there puts it in the live
+    defaults.
 
     An ENTRY CHECKPOINT is a moment at which the backtest may open a
     simulated trade: the weekly moment config.SCHEDULED_RUN names (Monday

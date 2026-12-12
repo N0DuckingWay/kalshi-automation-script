@@ -41,10 +41,11 @@ Purpose:
     last of them: the backtest page's share of the dictionary of scores in
     glossary.py (the Data page renders its own share of the same text).
 
-    A sticky filter bar at the top of the page — Spread band, Tier floors, k,
-    Size cap, Skip if closing within, Rebalance, Min. price movement,
-    Rebalance until, Sell, Min. days to maturity, Exclude categories,
-    Exclude tags — re-scopes every
+    A sticky filter bar at the top of the page — Per-category k (which on
+    this page offers "No" alone, shut: every scenario at the one k the k
+    select chooses), Spread band, Tier floors, k, Size cap, Skip if closing
+    within, Rebalance, Min. price movement, Rebalance until, Sell, Min. days
+    to maturity, Exclude categories, Exclude tags — re-scopes every
     trade-derived section (performance, decomposition, calibration,
     diagnostics, risk, the benchmark's strategy row) to the run at another
     spread band, with the deadline-gap tier floors on (the run as simulated)
@@ -236,7 +237,10 @@ Purpose:
     it cannot be written). Without them nothing is written, and an earlier
     run's file is removed only when the caller asks (generate_dashboard's
     remove_stale_k_table: backtest.py's full run does, its --dashboard-only
-    rebuild never does). No live run reads that file. When the saved live
+    rebuild never does). No live run reads that file: the defaults server's
+    Trading tab offers the table it holds on its Per-category k menu
+    (config.read_k_table_file), and only a save there puts it in the live
+    defaults, as the section's last line says. When the saved live
     defaults size from a per-category k table, the header's live-rule line
     names that table and never a k of the bar, and points at the section
     when the page has it (_live_table_clause), and the three captions that
@@ -446,7 +450,7 @@ Dependencies:
     k_table_text (the per-category k table file written beside the page:
     its name, the longest text config.load_k_table_json reads back, the
     table and its one compact text), CATEGORY_K_BAND_COUNT,
-    CATEGORY_K_MIN_COUNT_PERCENTILE, KCell and _k_band_text() (the Per-category
+    CATEGORY_K_MIN_COUNT_PERCENTILE, KCell and k_band_label() (the Per-category
     k Table section's band columns and their labels, its fewest-candidates
     rule and its cells),
     LIVE_DEFAULTS_SOURCE_PATTERN (the note shapes that server accepts, which
@@ -4131,6 +4135,12 @@ _CATEGORY_K_TITLE = "Per-category k Table"
 # it: the saved live defaults, which a main.py flag overrides for one run
 _LIVE_CATEGORY_K_READ = ("the per-category k setting saved with the live defaults (main.py "
                          "--category-k / --no-category-k overrides it for one run)")
+# How the table of a page with the four runs reaches live trading, as the
+# section's last line adds: through the table file written beside the page
+# (config.K_TABLE_FILENAME), which the Trading tab offers, and a save there
+_CATEGORY_K_OFFERED = (f"The Trading tab offers the table written beside this page "
+                       f"({K_TABLE_FILENAME}) on its Per-category k menu; only a save there "
+                       "puts it in the live defaults.")
 
 # The short marks under a cell's k: the cell borrows its band's k or the
 # overall k, or its k is one of the two ends (0: every pair reads as sure to
@@ -4152,9 +4162,10 @@ def _category_k_band_label(band: int) -> str:
     Name one mid-spread band of the per-category k table, for a column of its table.
 
     The bands are config.CATEGORY_K_BAND_WIDTH ($0.20) wide from 0, so the
-    columns read "0-0.2", "0.2-0.4", ... "0.8-1": config._k_band_text's
-    label, the one messages and log lines name a band by, without its
-    "band " (the column group's header says it).
+    columns read "0-0.2", "0.2-0.4", ... "0.8-1": config.k_band_label, the
+    label messages and log lines name a band by after "band " (the column
+    group's header says that), and the defaults server's confirmation page
+    heads its own band columns with.
 
     Args:
         band (int): The band, 0 to config.CATEGORY_K_BAND_COUNT - 1.
@@ -4162,9 +4173,9 @@ def _category_k_band_label(band: int) -> str:
     Returns:
         str: E.g. "0.2-0.4" for band 1.
     """
-    # config's one label for a band ("band 0.2-0.4"), so the page's columns
-    # and the live log lines name each band alike
-    return _config._k_band_text(band).removeprefix("band ")
+    # config's one label for a band ("0.2-0.4"), so the page's columns, the
+    # Trading tab's confirmation page and the live log lines name each band alike
+    return _config.k_band_label(band)
 
 
 def _category_k_value_text(k: float) -> str:
@@ -4405,6 +4416,12 @@ def _section_category_k(sweep: BacktestSweep | None) -> str:
         backtester.CATEGORY_K_MIN_TABLE_CANDIDATES of them, and that the
         table is not offered for live trading.
 
+    Its last line says that live runs read the per-category k setting saved
+    with the live defaults, never this page, and, when the option was run,
+    that the Trading tab offers the table written beside the page
+    (config.K_TABLE_FILENAME, _write_k_table) on its Per-category k menu,
+    and that only a save there puts it in the live defaults.
+
     The 100 is read from backtester's own binding, the value this code's
     builder (backtester._category_k_results) applies. CategoryKResults does
     not record it, so a page rebuilt with --dashboard-only names the value
@@ -4562,8 +4579,11 @@ def _section_category_k(sweep: BacktestSweep | None) -> str:
         "(the marks say which). This is the all-time table, built from every candidate of "
         "the run whose mid-spread band and settlement day the backtest can read; the filter "
         "bar does not move it.</p>")
+    # With the four runs the table is written beside the page, where the
+    # Trading tab finds it (_write_k_table); without them it is not offered
+    offered = "" if results.runs is None else f" {html.escape(_CATEGORY_K_OFFERED)}"
     footer = (f"<p style='{_CATEGORY_K_NOTE}'>Recommendation only: live runs read "
-              f"{html.escape(_LIVE_CATEGORY_K_READ)}, never this page.</p>")
+              f"{html.escape(_LIVE_CATEGORY_K_READ)}, never this page.{offered}</p>")
     return (_SECTION_STYLE.format(title=_CATEGORY_K_TITLE) + intro + kpis + grid
             + f"<p style='{_CATEGORY_K_NOTE}'>{legend}</p>"
             + f"<p style='{_CATEGORY_K_NOTE}'>{facts}</p>" + outcome + footer)
@@ -8042,6 +8062,11 @@ _TIER_SELECT_TITLE = (
     f"for {SHORT_DEADLINE_GAP_DAYS + 1}–{MAX_DEADLINE_GAP_DAYS} days, and at least the "
     "band's floor; off — the band's floor alone (the spread must still be positive); "
     f"live trading follows {_LIVE_TIER_FLOORS_READ}.")
+
+# The filter bar's "Per-category k" option on this page: "No", every scenario
+# sized at the one k the k select chooses. The menu offers nothing else here,
+# so it is rendered shut and the page script never reads it
+_CATK_OPTION_NO = "No"
 
 # The filter bar's "Rebalance" options: the run as simulated (no), or the same
 # scenario re-simulated so that, at every weekly run, a held pair is brought
@@ -14538,6 +14563,12 @@ def _write_k_table(out_path: Path, table: KTable | None) -> None:
     cases the earlier run's file is removed too where it can be, so no file
     beside the page holds a table other than the one the page shows.
 
+    No live run reads the file. The defaults server's Trading tab reads the
+    one in PROJECT_ROOT (config.read_k_table_file) and offers its table on
+    its Per-category k menu as the backtest's latest; only a save there puts
+    it in the live defaults. So the WARNINGs say what the Trading tab is
+    left offering: no table this page shows, or an earlier run's table.
+
     Args:
         out_path (Path): The published page; the file is written in its folder.
         table (KTable | None): The table the page's section shows, or None to
@@ -14562,11 +14593,12 @@ def _write_k_table(out_path: Path, table: KTable | None) -> None:
     except (OSError, ValueError, TypeError):
         if table is None:
             logging.warning("Could not remove the earlier run's %s beside the dashboard: it "
-                            "holds a per-category k table this page does not show",
-                            path.name, exc_info=True)
+                            "holds a per-category k table this page does not show, which "
+                            "the Trading tab may still offer", path.name, exc_info=True)
         else:
             logging.warning("Could not write %s beside the dashboard: it does not hold the "
-                            "per-category k table %s this page shows", path.name, table.digest,
+                            "per-category k table %s this page shows, so the Trading tab "
+                            "cannot offer that table", path.name, table.digest,
                             exc_info=True)
         # An earlier run's table must not stand beside a page that shows another
         with contextlib.suppress(OSError):
@@ -16248,8 +16280,14 @@ def _menu_html(menu_id: str, all_label: str, rows: list[str], *, button: str,
 
 def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> str:
     """
-    Render the sticky filter bar: ten <select>s, two check-box menus, its notes and a summary line.
+    Render the sticky filter bar: eleven <select>s, two check-box menus, its notes and a summary line.
 
+    First, Per-category k, which on this page offers "No" alone
+    (_CATK_OPTION_NO: every scenario sized at the one k the k select
+    chooses). It is there so the bar names its controls in the Trading
+    tab's order and words; it is rendered shut, the script never opens or
+    reads it, and it takes no part in what the page shows or tells the
+    Trading tab. Then
     Spread band, Tier floors, k, Size cap, Skip if closing within,
     Rebalance, Min. price movement, Rebalance until, Sell and Min. days to
     maturity choose the scenario —
@@ -16547,6 +16585,10 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
         ' font-size:14px;">'
         # The two check-box menus' styling
         f'{_MENU_STYLE}'
+        # Per-category k: "No" alone on this page, shut, never read by the script
+        f'<label>Per-category k: <select id="flt-catk" disabled autocomplete="off">'
+        f'<option value="off" selected>{html.escape(_CATK_OPTION_NO)}</option></select>'
+        '</label>&nbsp;&nbsp;'
         f'<label>Spread band: <select id="flt-band" disabled autocomplete="off">'
         f'{options(payload["bands"], pb)}</select></label>&nbsp;&nbsp;'
         f'<label>Tier floors: <select id="flt-tier" disabled autocomplete="off" '

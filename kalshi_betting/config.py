@@ -58,7 +58,8 @@ Notes:
     carries as LiveSettings.category_k and the saved file holds as JSON
     (k_table_to_json, k_table_from_json). load_k_table_json is the one strict
     loader of a table's text (k_table_text, the text the backtest page also
-    writes beside itself as K_TABLE_FILENAME), pair_interval_discount the
+    writes beside itself as K_TABLE_FILENAME, which read_k_table_file reads
+    back for the defaults server's Trading tab), pair_interval_discount the
     rule that reads a pair's k from it (the run's single k while it is off),
     and pair_k_text the words a log line names that k and its source in.
     A saved file written by an older version, which held add_to_held_pairs,
@@ -823,6 +824,12 @@ K_TABLE_FORMAT = "k-table-v1"
 # whose compact JSON (k_table_text) is longer, so every table there is can be
 # read back through load_k_table_json
 K_TABLE_MAX_BYTES = 32_768
+# How many lower-case hex digits name a table (KTable.digest, the start of the
+# SHA-256 of its compact JSON): 16 digits, 64 bits, enough that two different
+# tables never share a name in practice. The Trading tab's links name a table
+# by exactly this many digits (defaults_server's category_k field), so a value
+# of any other length is refused as no digest at all
+K_TABLE_DIGEST_HEX_DIGITS = 16
 
 # ── Saved live defaults ───────────────────────────────────────────────────────
 
@@ -1270,9 +1277,17 @@ BACKTEST_FILTER_NAMES_MAX_BYTES = 1_048_576
 # back and whose SHA-256 gives the table's digest (KTable.digest). A full
 # backtest run that did not run them removes an earlier run's file; a
 # --dashboard-only rebuild never removes it, so it can leave an earlier run's
-# file beside a page that shows another table or none. No live run reads it:
-# a live run sizes only from the table saved with its live defaults
+# file beside a page that shows another table or none. The defaults server's
+# Trading tab offers the table it holds on its Per-category k menu, and reads
+# it again (read_k_table_file) whenever a proposal names that table by its
+# digest; only a save there copies the table into the live defaults. No live
+# run reads it: a live run sizes only from the table saved with its live
+# defaults, or, for one run, from the table its --category-k flag gives
 K_TABLE_FILENAME = "k_table.json"
+# Where read_k_table_file looks for that file: PROJECT_ROOT, where the backtest
+# page is written. Read at call time through this module's global, so tests
+# can point it elsewhere (tests/conftest.py points it at each test's tmp_path)
+K_TABLE_FILE = PROJECT_ROOT / K_TABLE_FILENAME
 
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no
@@ -3669,6 +3684,25 @@ def category_k_band(mid_spread: float | None) -> int | None:
                int((mid_spread + PRICE_EPSILON) // CATEGORY_K_BAND_WIDTH))
 
 
+def k_band_label(band: int) -> str:
+    """
+    Write a band of the per-category k table as its lowest and highest mid spread, in dollars.
+
+    The one place the bands' edges are written out: _k_band_text puts "band "
+    before it for messages and log lines, and the two pages that show a whole
+    table head their band columns with it (the backtest page's Per-category k
+    Table section, dashboard._category_k_band_label, and the defaults
+    server's confirmation page), so every place names a band alike.
+
+    Args:
+        band (int): The band, 0 to CATEGORY_K_BAND_COUNT - 1.
+
+    Returns:
+        str: E.g. "0.2-0.4" for band 1, "0-0.2" for band 0 and "0.8-1" for band 4.
+    """
+    return f"{band * CATEGORY_K_BAND_WIDTH:g}-{(band + 1) * CATEGORY_K_BAND_WIDTH:g}"
+
+
 def _k_band_text(band: int) -> str:
     """
     Name a band of the per-category k table by its mid spreads, for a message or a log line.
@@ -3682,7 +3716,7 @@ def _k_band_text(band: int) -> str:
     Returns:
         str: E.g. "band 0.2-0.4" for band 1.
     """
-    return f"band {band * CATEGORY_K_BAND_WIDTH:g}-{(band + 1) * CATEGORY_K_BAND_WIDTH:g}"
+    return f"band {k_band_label(band)}"
 
 
 def _table_number(value, name: str, *, at_most: float | None = None) -> float:
@@ -3968,15 +4002,17 @@ class KTable:
     @property
     def digest(self) -> str:
         """
-        Return the first 16 hex digits of the SHA-256 of the table's compact JSON (k_table_text).
+        Return the start of the SHA-256 of the table's compact JSON (k_table_text), in hex.
 
-        Equal tables give the same digest, and any change to a count, a k, a
-        name or the line it was built from gives another.
+        It is the first K_TABLE_DIGEST_HEX_DIGITS (16) hex digits. Equal
+        tables give the same digest, and any change to a count, a k, a name
+        or the line it was built from gives another.
 
         Returns:
-            str: 16 lowercase hex digits.
+            str: K_TABLE_DIGEST_HEX_DIGITS (16) lowercase hex digits.
         """
-        return hashlib.sha256(k_table_text(self).encode("ascii")).hexdigest()[:16]
+        return hashlib.sha256(
+            k_table_text(self).encode("ascii")).hexdigest()[:K_TABLE_DIGEST_HEX_DIGITS]
 
     def _reachable_cells(self) -> list[KCell]:
         """
@@ -4266,6 +4302,77 @@ def load_k_table_json(text: str) -> KTable:
     except RecursionError as exc:
         raise ValueError("the k table's text is nested too deeply to read") from exc
     return k_table_from_json(obj)
+
+
+def read_k_table_file() -> KTable | None:
+    """
+    Read the backtest's latest per-category k table (K_TABLE_FILE), or None when there is none.
+
+    The backtest page writes the table it shows beside itself
+    (dashboard._write_k_table, K_TABLE_FILENAME in PROJECT_ROOT). Its one
+    reader is the defaults server's Trading tab, which offers that table on
+    its Per-category k menu and reads it again whenever a proposal names a
+    table by its digest that the saved live defaults do not hold. No live
+    run reads it.
+
+    Read as strictly as the saved live defaults (read_saved_live_defaults):
+    the file is opened without waiting, so a FIFO (named pipe) at the path is
+    refused at once instead of holding the server, which answers one request
+    at a time; only a regular file is read (a link to one is followed, a link
+    to nothing is refused); at most K_TABLE_MAX_BYTES + 1 bytes are read, so
+    a longer file is refused unread past that; and the text goes through
+    load_k_table_json, which refuses a key given twice, NaN, Infinity and
+    anything KTable refuses.
+
+    Returns:
+        KTable | None: The table; None when nothing is at the path (the
+            backtest has written no table there yet, or removed it).
+
+    Raises:
+        ValueError: Something is at the path but cannot be used: a
+            directory, FIFO or other file that is not a regular one, a link
+            to a file that does not exist, a file that cannot be read, one
+            over K_TABLE_MAX_BYTES, one that is not UTF-8, or one
+            load_k_table_json refuses. The message starts with the file's
+            path.
+    """
+    path = K_TABLE_FILE
+    try:
+        # O_NONBLOCK: a FIFO at the path opens at once instead of waiting for a
+        # writer, and is refused below; a regular file reads as usual
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError as exc:
+        # A link whose target does not exist is something at the path, so it
+        # is refused rather than read as "no table yet"
+        if os.path.islink(path):
+            raise ValueError(
+                f"{path}: cannot be read (a link to a file that does not exist)") from exc
+        return None
+    except OSError as exc:
+        raise ValueError(f"{path}: cannot be read ({exc})") from exc
+    try:
+        # A directory, FIFO or device at the path is not a table file
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: cannot be read (not a regular file)")
+        with os.fdopen(fd, "rb") as handle:
+            # The file object now owns the descriptor and closes it
+            fd = None
+            data = handle.read(K_TABLE_MAX_BYTES + 1)
+    except OSError as exc:
+        raise ValueError(f"{path}: cannot be read ({exc})") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+    # Checked on the bytes, before decoding: a file cut off in the middle of a
+    # character must be refused for its length, not for its spelling
+    if len(data) > K_TABLE_MAX_BYTES:
+        raise ValueError(f"{path}: the k table's text is over the {K_TABLE_MAX_BYTES}-byte "
+                         "limit (K_TABLE_MAX_BYTES)")
+    try:
+        # A UnicodeDecodeError is a ValueError too
+        return load_k_table_json(data.decode("utf-8"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -7375,7 +7482,9 @@ def rebalance_change_warnings(current: LiveSettings,
     legs the current settings would keep. A held pair of any other type is
     never trimmed (scanner.held_pair_kind gives it no kind). The price-move
     and Rebalance-until rules only hold a trim back, so no change to them is
-    named.
+    named, not even a minimum price move that turning per-category k on
+    lifts (the defaults server's confirmation page says that in a red line
+    of its own, defaults_server._category_k_warnings).
 
     A live Kelly trim reads the k a held pair is trimmed at
     (pair_interval_discount, in seller._trim_one through

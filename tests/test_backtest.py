@@ -1154,7 +1154,8 @@ class TestCategoryKSweepArgument:
         # the page (named from config, never typed), and what skipping it does
         assert ("The backtest page's Per-category k Table section shows that table and "
                 "those scores, and once the four runs exist the table is written beside the "
-                f"page ({config.K_TABLE_FILENAME}, config.K_TABLE_FILENAME). Skipping it "
+                f"page ({config.K_TABLE_FILENAME}, config.K_TABLE_FILENAME), which the "
+                "defaults server's Trading tab offers on its Per-category k menu. Skipping it "
                 "leaves that section out; a full run then removes an earlier run's table "
                 "file, and with --dashboard-only that file is left as it was.") in text
         assert text.endswith("a live run sizes from the per-category table saved with its "

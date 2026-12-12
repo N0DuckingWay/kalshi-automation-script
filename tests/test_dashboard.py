@@ -15327,8 +15327,8 @@ class TestRebalanceSelect:
     def test_the_select_follows_the_size_cap_and_is_rendered_shut(self, monkeypatch, tmp_path):
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
         ids = re.findall(r'<select id="(flt-[a-z]+)"', page)
-        assert ids == ["flt-band", "flt-tier", "flt-k", "flt-cap", "flt-close", "flt-rebalance",
-                       "flt-move", "flt-until", "flt-sell", "flt-days"]
+        assert ids == ["flt-catk", "flt-band", "flt-tier", "flt-k", "flt-cap", "flt-close",
+                       "flt-rebalance", "flt-move", "flt-until", "flt-sell", "flt-days"]
         # ... and before the Exclude categories and Exclude tags menus
         bar = page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
         assert (bar.index('id="flt-cap"') < bar.index('id="flt-rebalance"')
@@ -15487,6 +15487,25 @@ class TestRebalanceSelect:
         for old in ("Add to held pairs", "Trim to Kelly", "Min. price rise",
                     "Save as live defaults", "Trade using defaults"):
             assert not [t for t in titles if old in t], old
+
+
+class TestCategoryKBarMenu:
+    """The bar's first menu, Per-category k, as this page renders it: shut, offering "No"
+    alone, and named nowhere in the page script, so it takes no part in what the page shows
+    or tells the Trading tab."""
+
+    def test_it_comes_first_shut_with_no_alone(self, monkeypatch, tmp_path):
+        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
+        bar = page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
+        assert re.findall(r"<label>([^<:]+): <select", bar)[:2] == ["Per-category k",
+                                                                    "Spread band"]
+        assert bar.index('id="flt-catk"') < bar.index('id="flt-band"')
+        options = re.search(r'<select id="flt-catk" disabled autocomplete="off">(.*?)</select>',
+                            bar).group(1)
+        assert options == '<option value="off" selected>No</option>'
+        assert dashboard._CATK_OPTION_NO == "No"
+        # The script never names it, so it never turns it on or reads it
+        assert page.count("flt-catk") == 1
 
 
 class TestMoveSelect:
@@ -19144,9 +19163,10 @@ class TestParkedChunks:
     builds (the digests were captured from the commit before parking, by
     running that module as a script, the recipe in its docstring; the page
     digests of the cases with the filter bar were since amended by hand for
-    the bar's "Skip if closing within" menu, and every case's for the
-    glossary term of that name in the page's Terms section, each previous
-    one in the fixture's "amended" notes), and
+    the bar's "Skip if closing within" and "Per-category k" menus, and every
+    case's for the glossary term "Skip if closing within" in the page's
+    Terms section and for the forecast's scores, each previous one in the
+    fixture's "amended" notes), and
     the parking folder is gone however the build ends but a kill (or a
     Ctrl-C during that folder's own deletion). A files folder that cannot
     take the parking folder stops the build with the mkdir's own error."""
@@ -27293,9 +27313,10 @@ class TestCategoryKSection:
         for band, label in enumerate(labels):
             low, high = (float(x) for x in label.split("-"))
             assert config.category_k_band((low + high) / 2) == band
-        # config's own label for a band, without its "band ", so it is built
-        # from config's width, never typed
+        # config's own label for a band (k_band_label, which messages and log
+        # lines put "band " before), so it is built from config's width, never typed
         for band in range(config.CATEGORY_K_BAND_COUNT):
+            assert config.k_band_label(band) == labels[band]
             assert config._k_band_text(band) == f"band {labels[band]}"
         monkeypatch.setattr(config, "CATEGORY_K_BAND_WIDTH", 0.25)
         assert dashboard._category_k_band_label(3) == "0.75-1"
@@ -27364,7 +27385,9 @@ class TestCategoryKSection:
         assert plain.rstrip().endswith(
             "Recommendation only: live runs read the per-category k setting saved with the "
             "live defaults (main.py --category-k / --no-category-k overrides it for one run), "
-            "never this page.")
+            f"never this page. The Trading tab offers the table written beside this page "
+            f"({config.K_TABLE_FILENAME}) on its Per-category k menu; only a save there puts "
+            "it in the live defaults.")
 
     def test_the_runs_cap_and_its_source_are_the_results(self):
         results = dataclasses.replace(_ck_results(size_cap=1.0), cap_source="the run's own")
@@ -27520,6 +27543,9 @@ class TestCategoryKSection:
         # ... and nothing of the runs or the scores
         assert "catk-scores" not in section and "ran per-category k" not in plain
         assert "From " not in plain
+        # No file is written beside the page, so its last line offers none
+        assert plain.rstrip().endswith("never this page.")
+        assert "Trading tab" not in plain
         none = dataclasses.replace(results, last_monday=None)
         assert "this run's window holds no Monday checkpoint, so no Monday could read one" in (
             _catk_plain(self._section(none)))
@@ -28020,7 +28046,8 @@ class TestKTableFile:
                     if r.levelno == logging.WARNING and config.K_TABLE_FILENAME in r.getMessage()]
         assert warnings == [f"Could not write {config.K_TABLE_FILENAME} beside the dashboard: it "
                             "does not hold the per-category k table "
-                            f"{sweep.category_k.table.digest} this page shows"]
+                            f"{sweep.category_k.table.digest} this page shows, so the Trading "
+                            "tab cannot offer that table"]
 
     def test_a_folder_that_is_not_there_never_raises(self, tmp_path, caplog):
         # Called directly with a page in a folder that does not exist: one

@@ -6246,6 +6246,145 @@ class TestLoadKTableJson:
             config.load_k_table_json(config.k_table_text(_varied_table()))
 
 
+class TestReadKTableFile:
+    """read_k_table_file: the backtest's table file (config.K_TABLE_FILE), which the Trading
+    tab offers, read as strictly as the saved live defaults. A missing file is no table; any
+    other file that cannot be used is a ValueError naming it. Each test reads its own path
+    (conftest's _isolate_k_table_file)."""
+
+    def test_the_path_is_this_test_s_own_whatever_the_root(self, tmp_path, monkeypatch):
+        # conftest's per-test redirect, never the checkout's own file
+        assert config.K_TABLE_FILE == tmp_path / config.K_TABLE_FILENAME
+        # A table file where the checkout's root would hold one is not seen:
+        # the reader follows its own path, not PROJECT_ROOT, which the
+        # defaults server's own tests point at their tmp_path
+        root = tmp_path / "checkout"
+        root.mkdir()
+        (root / config.K_TABLE_FILENAME).write_text(config.k_table_text(_varied_table()),
+                                                    encoding="utf-8")
+        monkeypatch.setattr(config, "PROJECT_ROOT", root)
+        assert config.read_k_table_file() is None
+        # ... nor is the checkout's own: its root is where config.py's package sits
+        checkout = pathlib.Path(config.__file__).resolve().parent.parent
+        assert config.K_TABLE_FILE.parent != checkout and tmp_path != checkout
+
+    def test_a_missing_file_reads_none(self):
+        assert not config.K_TABLE_FILE.exists()
+        assert config.read_k_table_file() is None
+
+    def test_the_backtest_page_s_text_reads_back_as_its_table(self):
+        table = _varied_table()
+        # As dashboard._write_k_table writes it: the compact text, no newline
+        config.K_TABLE_FILE.write_text(config.k_table_text(table), encoding="utf-8",
+                                       newline="")
+        assert config.read_k_table_file() == table
+        assert config.read_k_table_file().digest == table.digest
+
+    def test_a_file_exactly_at_the_size_limit_is_read(self):
+        text = config.k_table_text(_varied_table())
+        config.K_TABLE_FILE.write_bytes(
+            text.encode("ascii") + b" " * (config.K_TABLE_MAX_BYTES - len(text)))
+        assert config.read_k_table_file() == _varied_table()
+
+    def test_a_longer_file_is_refused_for_its_length(self):
+        # One byte past the limit, cut in the middle of a character too: the
+        # length is what is refused
+        path = config.K_TABLE_FILE
+        text = config.k_table_text(_varied_table()).encode("ascii")
+        path.write_bytes(text + b" " * (config.K_TABLE_MAX_BYTES - len(text)) + "é".encode())
+        with pytest.raises(ValueError) as err:
+            config.read_k_table_file()
+        assert str(err.value) == (f"{path}: the k table's text is over the "
+                                  f"{config.K_TABLE_MAX_BYTES}-byte limit (K_TABLE_MAX_BYTES)")
+
+    @pytest.mark.parametrize("label, data, words", [
+        ("damaged JSON", b"{", "Expecting property name"),
+        ("NaN", lambda: _table_text().replace('"k":0.3', '"k":NaN', 1).encode("ascii"),
+         "NaN is not a number a k table may hold"),
+        ("a key given twice", lambda: _table_text().replace(
+            '"format":', '"format":"k-table-v1","format":', 1).encode("ascii"),
+         "the key 'format' is given twice"),
+        ("another format", lambda: _table_text(
+            lambda o: o.update(format="k-table-v2")).encode("ascii"),
+         "the k table's \"format\" must be 'k-table-v1', got 'k-table-v2'"),
+        ("bytes that are not UTF-8", b"\xff\xfe{}", "can't decode byte 0xff"),
+        ("an empty file", b"", "Expecting value"),
+    ], ids=["damaged", "nan", "duplicate-key", "another-format", "not-utf-8", "empty"])
+    def test_a_file_that_cannot_be_used_is_refused_naming_it(self, label, data, words):
+        path = config.K_TABLE_FILE
+        path.write_bytes(data() if callable(data) else data)
+        with pytest.raises(ValueError, match=re.escape(words)) as err:
+            config.read_k_table_file()
+        assert str(err.value).startswith(f"{path}: "), label
+
+    def test_a_directory_at_the_path_is_refused(self):
+        path = config.K_TABLE_FILE
+        path.mkdir()
+        with pytest.raises(ValueError) as err:
+            config.read_k_table_file()
+        assert str(err.value) == f"{path}: cannot be read (not a regular file)"
+
+    @pytest.mark.skipif(not hasattr(os, "symlink"), reason="no symbolic links on this platform")
+    def test_a_link_is_read_through_and_a_link_to_nothing_is_refused(self):
+        path = config.K_TABLE_FILE
+        target = path.with_name("moved-away.json")
+        os.symlink(target, path)
+        # A link whose target is gone is something at the path: refused, never
+        # read as "no table yet"
+        with pytest.raises(ValueError) as err:
+            config.read_k_table_file()
+        assert str(err.value) == f"{path}: cannot be read (a link to a file that does not exist)"
+        # The same link, once its target exists, reads as the table there
+        target.write_text(config.k_table_text(_varied_table()), encoding="utf-8")
+        assert config.read_k_table_file() == _varied_table()
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes on this platform")
+    def test_a_fifo_at_the_path_is_refused_without_waiting(self):
+        # Opening a FIFO for reading normally waits for a writer; the reader
+        # must refuse it at once instead of holding the defaults server
+        path = config.K_TABLE_FILE
+        os.mkfifo(path)
+        outcome = []
+
+        def read():
+            """Read the table file, keeping the refusal's message."""
+            try:
+                outcome.append(config.read_k_table_file())
+            except ValueError as exc:
+                outcome.append(str(exc))
+
+        worker = threading.Thread(target=read, daemon=True)
+        worker.start()
+        worker.join(10)
+        if worker.is_alive():
+            # Open the FIFO for writing so the blocked read returns, then fail
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            worker.join(10)
+            pytest.fail("reading a FIFO at the path waited for a writer")
+        assert outcome == [f"{path}: cannot be read (not a regular file)"]
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads an unreadable file")
+    def test_an_unreadable_file_is_refused(self):
+        path = config.K_TABLE_FILE
+        path.write_text(config.k_table_text(_varied_table()), encoding="utf-8")
+        path.chmod(0o000)
+        try:
+            with pytest.raises(ValueError) as err:
+                config.read_k_table_file()
+            assert str(err.value).startswith(f"{path}: cannot be read (")
+        finally:
+            path.chmod(0o644)
+
+    def test_the_file_is_read_again_on_every_call(self):
+        # No copy is kept: a new backtest's table is read at the next call
+        config.K_TABLE_FILE.write_text(config.k_table_text(make_k_table()), encoding="utf-8")
+        assert config.read_k_table_file() == make_k_table()
+        config.K_TABLE_FILE.write_text(config.k_table_text(make_k_table(0.7)), encoding="utf-8")
+        assert config.read_k_table_file() == make_k_table(0.7)
+        config.K_TABLE_FILE.unlink()
+        assert config.read_k_table_file() is None
+
+
 class TestPerCategoryKToggle:
     """LiveSettings.category_k, the per-category k toggle: a table or None,
     with the toggles it holds fixed refused at any other value; live_settings()
