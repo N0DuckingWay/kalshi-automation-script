@@ -616,6 +616,24 @@ class TestDefaultsServerTradingPage:
             assert _settings(size_cap=cap).size_cap == cap
 
 
+class TestKTableFileName:
+    """The file the backtest page writes its per-category k table to, beside itself."""
+
+    def test_the_name_and_its_gitignore_line(self):
+        assert config.K_TABLE_FILENAME == "k_table.json"
+        # Ignored by git, as every file a backtest build writes beside its
+        # page, listed after the names file
+        ignored = (pathlib.Path(config.PROJECT_ROOT) / ".gitignore").read_text(
+            encoding="utf-8").splitlines()
+        assert f"/{config.K_TABLE_FILENAME}" in ignored
+        assert (ignored.index(f"/{config.K_TABLE_FILENAME}")
+                > ignored.index(f"/{config.BACKTEST_FILTER_NAMES_FILENAME}"))
+        # ... and so are the temporary files each of the two is written to
+        # before it is renamed into place (".<name>.<process id>.tmp")
+        for name in (config.K_TABLE_FILENAME, config.BACKTEST_FILTER_NAMES_FILENAME):
+            assert f"/.{name}.*.tmp" in ignored
+
+
 class TestMinPriceDiffForGap:
     def test_short_tier_from_zero_gap(self):
         # Same-day deadlines are the tightest correlation — short tier applies

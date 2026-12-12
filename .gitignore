@@ -41,6 +41,14 @@ eda_dashboard.html
 # (config.BACKTEST_FILTER_NAMES_FILENAME), which the defaults server's trading
 # page reads for its Exclude menus: kept beside the page, specific to one build
 /backtest_filter_names.json
+# The per-category k table the backtest page's Per-category k Table section
+# shows (config.K_TABLE_FILENAME), written beside the page when the backtest
+# ran that option's four runs: specific to one build
+/k_table.json
+# The temporary files those two are written to before each is renamed into
+# place (one per process); a build stopped part way can leave one behind
+/.backtest_filter_names.json.*.tmp
+/.k_table.json.*.tmp
 # What a full backtest run saves for the dashboard (config.BACKTEST_SWEEP_FILENAME):
 # `python3 -m kalshi_betting.backtest --dashboard-only` rebuilds the page from it.
 # Large, specific to one run, and a pickle (loading one runs code), so never shared

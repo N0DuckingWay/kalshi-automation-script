@@ -25,8 +25,11 @@ Purpose:
     dashboard.generate_dashboard() to produce the interactive HTML report and
     the folder of chunk files beside it (config.DASHBOARD_FILES_DIRNAME, which
     must be kept with it): every scenario's chunk but the run's own, and, when
-    the sell family is on, the Sell select's. With --dashboard-only it runs no
-    backtest: it rebuilds the
+    the sell family is on, the Sell select's. Beside the page it also writes
+    the names the filter bar's Exclude menus list
+    (config.BACKTEST_FILTER_NAMES_FILENAME) and, when the run ran per-category
+    k's four runs, the table the page shows (config.K_TABLE_FILENAME).
+    With --dashboard-only it runs no backtest: it rebuilds the
     page from the inputs the last full run saved, and then the Data page from
     the saved sweep and listing too, unless --no-eda. A full run likewise
     rebuilds the Data page (eda.build_eda_page, the live dashboard's Data tab)
@@ -71,6 +74,8 @@ Dependencies:
     "Skip if closing within" flags' check, help text and pre-fetch echo),
     CATEGORY_K_MIN_TABLE_CANDIDATES (the candidates per-category k's
     walk-forward tables need, named in --no-category-k-sweep's help text),
+    K_TABLE_FILENAME (the per-category k table file the page writes beside
+    itself, named in the same help text),
     TIME_SERIES_INTERVAL_PROB_DISCOUNT and TIME_SERIES_SAME_EVENT_LADDERS
     (the pre-fetch echo and the flag's help text), the deadline-gap tier constants
     MIN_PRICE_DIFF_SHORT_GAP, MIN_PRICE_DIFF_LONG_GAP, SHORT_DEADLINE_GAP_DAYS,
@@ -280,9 +285,12 @@ Notes:
     config.BUY_MIN_DAYS_TO_CLOSE_CHOICES besides the run's own, the pairs
     that choice would buy (found during the run, after the run's own, in a
     few more entry passes) and every scenario of the grid at it, simulated
-    only when a report reads it. No page reads them yet. --no-close-sweep
-    skips them. A live run applies its own saved "Skip if closing within"
-    choice (main.py --buy-min-days-to-close for one run).
+    only when a report reads it. The backtest page's "Skip if closing
+    within" select shows them: the page's one grid walk simulates each of
+    them as the page is built. --no-close-sweep skips them (that select
+    then offers the run's own choice alone). A live run applies its own
+    saved "Skip if closing within" choice (main.py --buy-min-days-to-close
+    for one run).
 
     The per-category k option is ON by default too (category_k_sweep=True).
     Per-category k sizes, adds to and trims each time-series pair at the k
@@ -297,10 +305,16 @@ Notes:
     Rebalance yes until maturity, 1 day and 7 days before maturity) and its
     forecast scored against the run's single k. Unlike the lazy families,
     the four runs are simulated during the run, and one log line says what
-    they found. No page shows them yet. --no-category-k-sweep skips the
-    table and the four runs. Nothing here reaches live trading: a live run
-    sizes from the table saved with its live defaults, if they hold one
-    (main.py --category-k for one run).
+    they found. The backtest page's Per-category k Table section shows the
+    table, its counts, its forecast scores and the runs' cap; the page packs
+    the four runs' trade lists as chunks but shows none of their results
+    yet. When the four runs exist, the page also writes the table beside
+    itself (config.K_TABLE_FILENAME, the table's compact JSON); a full run
+    without them removes an earlier run's file, and --dashboard-only never
+    removes it. --no-category-k-sweep skips the table and the four runs.
+    Nothing here reaches live trading: a live run sizes from the table
+    saved with its live defaults, if they hold one (main.py --category-k
+    for one run), and never reads that file.
 
     Every full run saves what it hands generate_dashboard, right after the
     sweep and before the page is built, in config.BACKTEST_SWEEP_FILENAME in
@@ -385,6 +399,7 @@ from .config import (
     CATEGORY_K_MIN_TABLE_CANDIDATES,
     DASHBOARD_SELL_MAX_WORKERS,
     EDA_MAX_WORKERS,
+    K_TABLE_FILENAME,
     MAX_DEADLINE_GAP_DAYS,
     MIN_BALANCE_CENTS,
     MIN_PRICE_DIFF_LONG_GAP,
@@ -939,28 +954,42 @@ def _dashboard_inputs(sweep: BacktestSweep, start_date: date, start: StartingBal
     }
 
 
-def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, sell_workers: int) -> Path:
+def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
+                     remove_stale_k_table: bool = False) -> Path:
     """
     Write the dashboard from a run's inputs: the one call a full run and a rebuild share.
+
+    It writes the page and its folder of chunk files, and beside them the
+    names its filter bar's Exclude menus list
+    (config.BACKTEST_FILTER_NAMES_FILENAME) and, when the sweep holds
+    per-category k's four runs, the table its Per-category k Table section
+    shows (config.K_TABLE_FILENAME).
 
     Args:
         inputs (Mapping[str, Any]): _dashboard_inputs' result, or a saved copy of it.
         risk_free: treasury.load_risk_free_rates' bill yields.
         sell_workers (int): The most worker processes the Sell select is built in.
+        remove_stale_k_table (bool): Keyword-only. Whether an earlier run's
+            per-category k table file is removed when this sweep holds no
+            four runs to write in its place: True for a full run, False for
+            a --dashboard-only rebuild. False (default) never removes it.
 
     Returns:
         Path: The page written.
     """
     sweep = inputs["sweep"]
     # balance_source: the header says where the starting balance came from;
-    # period_end: the window's last day, the run's own even on a later rebuild
+    # period_end: the window's last day, the run's own even on a later rebuild;
+    # remove_stale_k_table: whether this path may remove an earlier run's
+    # per-category k table file (a full run may, a rebuild may not)
     return generate_dashboard(sweep.primary.trades, sweep.primary.equity_df,
                               inputs["start_date"], inputs["initial_balance"],
                               sweep=sweep, interval_discount=inputs["interval_discount"],
                               series_categories=inputs["series_categories"],
                               risk_free=risk_free, sell_workers=sell_workers,
                               balance_source=inputs["balance_source"],
-                              period_end=inputs["period_end"])
+                              period_end=inputs["period_end"],
+                              remove_stale_k_table=remove_stale_k_table)
 
 
 def _build_data_page(inputs: Mapping[str, Any], *, sell_workers: int) -> None:
@@ -1000,17 +1029,29 @@ def _build_data_page(inputs: Mapping[str, Any], *, sell_workers: int) -> None:
 
 
 def _build_pages(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
-                 data_page: bool) -> None:
+                 data_page: bool, remove_stale_k_table: bool = False) -> None:
     """
     Write the backtest page and then, unless told not to, the Data page: what a full run and a rebuild both end on.
+
+    The backtest page is written with the files beside it (_build_dashboard),
+    the per-category k table file among them when the sweep holds that
+    option's four runs.
 
     Args:
         inputs (Mapping[str, Any]): _dashboard_inputs' result, or a saved copy of it.
         risk_free: treasury.load_risk_free_rates' bill yields.
         sell_workers (int): The most worker processes the Sell select is built in.
         data_page (bool): False (--no-eda) skips the Data page.
+        remove_stale_k_table (bool): Keyword-only. Whether an earlier run's
+            per-category k table file (config.K_TABLE_FILENAME) is removed
+            when this sweep holds no four runs to write in its place: main()
+            passes True for a full run, _rebuild_dashboard False. False
+            (default) never removes it.
     """
-    _build_dashboard(inputs, risk_free=risk_free, sell_workers=sell_workers)
+    # The page and the files beside it; only a full run may remove an
+    # earlier run's per-category k table file
+    _build_dashboard(inputs, risk_free=risk_free, sell_workers=sell_workers,
+                     remove_stale_k_table=remove_stale_k_table)
     if data_page:
         # After the backtest page, so a Data page that fails costs nothing above
         _build_data_page(inputs, sell_workers=sell_workers)
@@ -1304,6 +1345,11 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     --no-eda (_build_pages, as a full run ends).
     Each --no-*-sweep flag drops its lazy family, or for
     --no-category-k-sweep per-category k's results, first (_without_families).
+    When the saved results hold per-category k's four runs (and
+    --no-category-k-sweep is not given), the page writes their table beside
+    itself again (config.K_TABLE_FILENAME); a rebuild never removes that
+    file, so with --no-category-k-sweep the page shows no table and the file
+    is left as it was.
 
     The lazy families simulate their cells while the page is built, with the
     code as it is then, so after a change to the simulator (the modules of
@@ -1385,9 +1431,12 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
         logging.info("Dashboard rebuilt without: %s", "; ".join(dropped))
     # The T-bill yields, read again: never raises (see the full run's read)
     risk_free = load_risk_free_rates()
-    # The backtest page, then the Data page (unless --no-eda), as a full run ends
+    # The backtest page, then the Data page (unless --no-eda), as a full run
+    # ends. A rebuild rewrites the per-category k table file from the saved
+    # sweep's results when they hold the four runs, and never removes it
     _build_pages({**inputs, "sweep": sweep}, risk_free=risk_free,
-                 sell_workers=_sell_workers(args.sell_workers), data_page=not args.no_eda)
+                 sell_workers=_sell_workers(args.sell_workers), data_page=not args.no_eda,
+                 remove_stale_k_table=False)
     _log_how_to_open()
 
 
@@ -1603,8 +1652,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip the other \"Skip if closing within\" choices (every one of "
              "config.BUY_MIN_DAYS_TO_CLOSE_CHOICES but this run's own): which pairs each "
              "would buy is found during the run, in a few more entry passes, and each "
-             "scenario at it is simulated only when a report reads it. No page shows them "
-             "yet. Backtest only — a live run applies its own saved buy_min_days_to_close "
+             "scenario at it is simulated only when a report reads it. The backtest "
+             "page's \"Skip if closing within\" select shows them; skipping them leaves "
+             "that select on this run's own choice alone. Backtest only — a live run "
+             "applies its own saved buy_min_days_to_close "
              "(main.py --buy-min-days-to-close for one run)",
     )
     parser.add_argument(
@@ -1617,9 +1668,14 @@ def _build_parser() -> argparse.ArgumentParser:
              "CATEGORY_K_MIN_TABLE_CANDIDATES) have settled before its last Monday, "
              "simulates Rebalance no and Rebalance yes until maturity and until each other "
              "choice of config.REBALANCE_MATURITY_DAYS with it, during the run, and scores "
-             "its forecast against the run's single k. No page shows them yet. Backtest "
-             "only — a live run sizes from the per-category table saved with its live "
-             "defaults, if they hold one (main.py --category-k for one run)",
+             "its forecast against the run's single k. The backtest page's Per-category k "
+             "Table section shows that table and those scores, and once the four runs "
+             f"exist the table is written beside the page ({K_TABLE_FILENAME}, "
+             "config.K_TABLE_FILENAME). Skipping it leaves that section out; a full run "
+             "then removes an earlier run's table file, and with --dashboard-only that "
+             "file is left as it was. Backtest only — a live run sizes from the "
+             "per-category table saved with its live defaults, if they hold one (main.py "
+             "--category-k for one run)",
     )
     parser.add_argument(
         "--sell-workers", type=int, default=None, metavar="N",
@@ -1681,8 +1737,10 @@ def main() -> None:
     fetch), runs the full backtest simulation via run_backtest_sweep(), saves
     what the dashboard is handed (_save_dashboard_inputs, for a later
     --dashboard-only), and generates
-    an interactive HTML dashboard via generate_dashboard(), then the Data
-    page (eda.build_eda_page) unless --no-eda. Logs a summary
+    an interactive HTML dashboard via generate_dashboard() (with the files
+    it writes beside the page, an earlier run's per-category k table file
+    removed when this run holds no four runs whose table replaces it), then
+    the Data page (eda.build_eda_page) unless --no-eda. Logs a summary
     table of key metrics to
     kalshi_backtest.log on completion (this module installs only a
     RotatingFileHandler, no console handler, so nothing reaches stdout).
@@ -1706,8 +1764,11 @@ def main() -> None:
     simulated other "Skip if closing within" choices (result.close_sweep).
     Per-category k's results (result.category_k, its table, four runs and
     forecast scores, simulated during the run from the /series listing read
-    here once) are saved with the rest; the dashboard packs the four runs'
-    trade lists beside its other chunks but no page shows them yet.
+    here once) are saved with the rest; the dashboard's Per-category k Table
+    section shows the table, its counts, its forecast scores and the runs'
+    cap, the page packs the four runs' trade lists beside its other chunks
+    without showing their results yet, and, when the four runs exist, the
+    table is written beside the page (config.K_TABLE_FILENAME).
     """
     parser = _build_parser()
     args = parser.parse_args()
@@ -2082,8 +2143,9 @@ def main() -> None:
     # (result.sell_sweep and result.rebalance_sweep) are lazy the same way,
     # and so are the other "Skip if closing within" choices
     # (result.close_sweep). Per-category k's results (result.category_k)
-    # were simulated during the run: the page packs the four runs' trade
-    # lists as chunks but shows none of them yet.
+    # were simulated during the run: the page's Per-category k Table section
+    # shows the table and its forecast scores, and the page packs the four
+    # runs' trade lists as chunks without showing their results yet.
     trades, equity_df = result.primary.trades, result.primary.equity_df
 
     if not trades:
@@ -2123,8 +2185,10 @@ def main() -> None:
     # line (it also carries close_sweep, the other "Skip if closing within"
     # choices, None under --no-close-sweep, whose cells the same walk reads,
     # and category_k, per-category k's results, None under
-    # --no-category-k-sweep, whose four runs' trade lists the page packs as
-    # chunks without showing them yet);
+    # --no-category-k-sweep, whose table the page's Per-category k Table
+    # section shows and, when the four runs exist, writes beside the page,
+    # and whose four runs' trade lists the page packs as chunks without
+    # showing their results yet);
     # interval_discount is the resolved k these trades were sized at, which
     # the Risk section's Kelly scatter must price on
     #
@@ -2137,9 +2201,11 @@ def main() -> None:
     # unresponsive single-address host can cost about 4 minutes first
     risk_free = load_risk_free_rates()
     # The one call a rebuild from the saved inputs makes too: the backtest
-    # page, then the Data page with this run's sweep and listing (--no-eda skips it)
+    # page, then the Data page with this run's sweep and listing (--no-eda
+    # skips it). A full run removes an earlier run's per-category k table
+    # file when it holds no four runs whose table it writes in its place
     _build_pages(inputs, risk_free=risk_free, sell_workers=sell_workers,
-                 data_page=not args.no_eda)
+                 data_page=not args.no_eda, remove_stale_k_table=True)
     _log_how_to_open()
 
 

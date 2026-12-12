@@ -6,11 +6,11 @@ Last edited by: Zachary Hoffman
 Purpose:
     Generates an interactive HTML performance dashboard from the results of a
     backtest run: one page, plus the folder of chunk files beside it that the
-    page's filter bar loads other scenarios from. Assembles nine sections —
-    portfolio performance (equity curve, Sharpe, drawdown, and the
-    selection's empirical k-hat and k-hat − k), returns decomposition (by
-    month, category,
-    entry price), calibration analysis (the time-series entry mid spread —
+    page's filter bar loads other scenarios from. Assembles nine sections
+    (ten when the run built a per-category k table) — portfolio
+    performance (equity curve, Sharpe, drawdown, and the selection's
+    empirical k-hat and k-hat − k), returns decomposition (by month,
+    category, entry price), calibration analysis (the time-series entry mid spread —
     the later market's midpoint minus the earlier one's, a midpoint being
     halfway between a market's YES ask and its YES bid — against the rate
     settled A = NO, B = YES: Brier score, reliability diagram),
@@ -18,7 +18,10 @@ Purpose:
     equity curve and per-k table at the filter bar's k and size cap, at the
     primary spread band),
     empirical k-hat broken down by Kalshi category, tag and spread band (a bar
-    chart and a table with a "Group by" <select> of their own), a
+    chart and a table with a "Group by" <select> of their own), the
+    per-category k table when the run built one (one k per Kalshi category
+    and mid-spread band, and how its forecast scored against the run's
+    single k: _section_category_k), a
     scenario explorer (a fragility banner, a spread-band x k heatmap with a
     eleven-metric <select> — Sharpe, k-hat − k and the forecast's Brier score
     and log loss among them — and a
@@ -217,6 +220,30 @@ Purpose:
     included, is kept (after a trade with no k the menus leave out what
     only the runs traded; after a failed packing they still list it, at 0).
 
+    Whenever the sweep holds per-category k's results, the four runs or
+    not, the Per-category k Table section, after the k-hat breakdown
+    (_section_category_k), shows the all-time table (one row per Kalshi
+    category, a column per mid-spread band, each cell's k and candidate
+    count, and a mark where the cell borrows its band's or the overall k,
+    or sits at k = 0 or 1) with its counts; with the runs, also from which
+    day each Monday read a walk-forward table, the table's forecast scores
+    beside the run's single k's and the runs' cap; without them, why the
+    option was not run, and that the table is not offered for live
+    trading. The bar does not move it, and a page whose sweep holds no
+    results has no trace of it. With the four runs, the table the section
+    shows is also written beside the published page as its compact text
+    (config.K_TABLE_FILENAME, _write_k_table; one WARNING and no file when
+    it cannot be written). Without them nothing is written, and an earlier
+    run's file is removed only when the caller asks (generate_dashboard's
+    remove_stale_k_table: backtest.py's full run does, its --dashboard-only
+    rebuild never does). No live run reads that file. When the saved live
+    defaults size from a per-category k table, the header's live-rule line
+    names that table and never a k of the bar, and points at the section
+    when the page has it (_live_table_clause), and the three captions that
+    say what live sizing reads (under the k-hat cards, in the Interval
+    Discount section and in the k-hat breakdown) name that table, never
+    the saved k (_live_k_read).
+
     The bar's Sell choice is "no selling" (the page as rendered) or one of the
     sell family's levels (backtester.SellSweep; config.TAKE_PROFIT_LEVELS,
     every 1% from 80% to 100%), and the "Min. days to maturity" select
@@ -379,7 +406,15 @@ Dependencies:
     until" choice that does) and close_sweep (a backtester.CloseSweep, whose
     sweep() builds one choice's lazy CapSweep) and category_k (a
     backtester.CategoryKResults: its runs, size_cap and the digest of its
-    table) by their attributes, with
+    table for the runs' chunks; for the Per-category k Table section also
+    the table itself, the candidate counts (candidates, table_candidates,
+    no_category, settled_before_last_monday), cells_at_zero and
+    cells_at_one, first_walk_forward_day, last_monday and
+    all_time_mondays, the two forecasts' scores (table_scores,
+    single_k_scores, scored, single_k), the counts they leave out
+    (left_no_band, left_all_time, left_no_category, left_no_table) and
+    cap_source) and live_category_k (the table the saved live defaults
+    hold, for the live-rule line and the captions) by their attributes, with
     _close_choice_label() to word a "Skip if closing within" choice as the
     run's log lines do; imports backtester itself to
     read, and in a worker process install, its SCHEDULED_RUN and
@@ -387,7 +422,9 @@ Dependencies:
     CONFIRMED_FEE_MULTIPLIERS beside them; TAKE_PROFIT_HOLD_DAYS also names
     the Sell select's rule, _sell_select_title), to read its
     REBALANCE_MIN_DAYS_SINCE_TRADE (named in the Rebalance select's hover
-    text, _rebalance_select_title), and to word a minimum price movement and
+    text, _rebalance_select_title) and CATEGORY_K_MIN_TABLE_CANDIDATES (the
+    settled count the Per-category k Table section says the walk-forward
+    tables wait for), and to word a minimum price movement and
     a "Rebalance until" choice as a run's label does (_move_label,
     _until_label) — and
     BACKTEST_OUTCOME_LABEL_WARN_FRACTION, PROJECT_ROOT, DASHBOARD_FILENAME (the
@@ -405,7 +442,13 @@ Dependencies:
     one proposal), BACKTEST_FILTER_NAMES_FILENAME,
     BACKTEST_FILTER_NAMES_FORMAT and BACKTEST_FILTER_NAMES_MAX_BYTES (the
     names file written beside the page, and the most the defaults server
-    reads of it),
+    reads of it), K_TABLE_FILENAME, K_TABLE_MAX_BYTES, KTable and
+    k_table_text (the per-category k table file written beside the page:
+    its name, the longest text config.load_k_table_json reads back, the
+    table and its one compact text), CATEGORY_K_BAND_COUNT,
+    CATEGORY_K_MIN_COUNT_PERCENTILE, KCell and _k_band_text() (the Per-category
+    k Table section's band columns and their labels, its fewest-candidates
+    rule and its cells),
     LIVE_DEFAULTS_SOURCE_PATTERN (the note shapes that server accepts, which
     the bar's source note is checked against),
     CALENDAR_DAYS_PER_YEAR, TRADING_DAYS_PER_YEAR,
@@ -416,7 +459,7 @@ Dependencies:
     config, never as literals), describe_time_series_rule(), fee_per_pair_approx(),
     _rebalance_until_text() (the live "Live settings:" line's words for a
     "Rebalance until" setting, which name per-category k's runs in a log
-    line), time_series_mid_spread() and time_series_profit_prob() from config.py —
+    line and in the Per-category k Table section), time_series_mid_spread() and time_series_profit_prob() from config.py —
     the last two are the single definitions of the time-series forecast's
     input (the mid spread, which scanner.py and backtester.py work out too
     and strategy.py reads off the pair through scanner.pair_mid_spread) and
@@ -459,8 +502,10 @@ Notes:
     A flat curve's ratios read 0.0 (_varies). The header names the rate, or
     its absence, on every page (_risk_free_html).
 
-    Every section but the scenario explorer is rendered at the run's primary
-    scenario — its primary k (the CLI's --interval-discount, or
+    Every section but the scenario explorer and the per-category k table
+    (the backtest's own candidates under that option's rules, which the bar
+    never moves) is rendered at the run's primary scenario — its primary k
+    (the CLI's --interval-discount, or
     config.TIME_SERIES_INTERVAL_PROB_DISCOUNT when it was not passed), its
     primary spread band (--spread-min/--spread-max, or
     config.BACKTEST_DEFAULT_SPREAD_BAND when neither was passed) and its own
@@ -736,6 +781,7 @@ from .backtester import (
     _LIVE_RULE_PRIMARY,
     BacktestSweep,
     BacktestTrade,
+    CategoryKResults,
     CorpusProvenance,
     IntervalCalibration,
     OutcomeLabelCoverage,
@@ -770,6 +816,8 @@ from .config import (
     BACKTEST_OUTCOME_LABEL_WARN_FRACTION,
     BUY_MIN_DAYS_TO_CLOSE_CHOICES,
     CALENDAR_DAYS_PER_YEAR,
+    CATEGORY_K_BAND_COUNT,
+    CATEGORY_K_MIN_COUNT_PERCENTILE,
     CONTRACT_PAYOUT_DOLLARS,
     DASHBOARD_BUILD_STALE_SECONDS,
     DASHBOARD_FILENAME,
@@ -779,6 +827,8 @@ from .config import (
     DEFAULTS_SERVER_MAX_FILTER_NAMES,
     DEFAULTS_SERVER_MAX_REQUEST_BYTES,
     FLAT_RETURN_TOLERANCE,
+    K_TABLE_FILENAME,
+    K_TABLE_MAX_BYTES,
     KHAT_CONFIDENCE_LEVEL,
     LIVE_DASHBOARD_ORIGINS,
     LIVE_DASHBOARD_PLOTLY_SRI,
@@ -795,9 +845,12 @@ from .config import (
     TAG_SCOPE_SEPARATOR,
     TRADING_DAYS_PER_YEAR,
     TRADING_QUERY_MAX_BYTES,
+    KCell,
+    KTable,
     describe_time_series_rule,
     fee_per_pair_approx,
     filter_name_refusal,
+    k_table_text,
     live_setting_text,
     split_tag,
     time_series_mid_spread,
@@ -1475,7 +1528,8 @@ def _kelly_fraction(pA: float, nA: float, pB: float, nB: float, pair_type: str,
             which that helper resolves at call time to
             config.TIME_SERIES_INTERVAL_PROB_DISCOUNT (config.py's k, which
             the backtest defaults to; live sizing reads the saved live
-            defaults' k).
+            defaults' k, or each pair's k from the per-category k table
+            they hold instead).
         spread (float | None): Keyword-only. The mid spread to forecast at;
             None (default) reads it from the four quotes given. A caller
             whose four hold fills in place of quotes hands in the entry
@@ -1789,6 +1843,7 @@ def _section_performance(
     extra_kpis: list[tuple[str, str, str, str]] | None = None,
     kpi_notes: dict[str, tuple[str, str]] | None = None,
     risk_free: RiskFreeRates | None = None,
+    live_table: bool = False,
 ) -> str:
     """
     Build the "Portfolio Performance" HTML section.
@@ -1820,6 +1875,10 @@ def _section_performance(
         risk_free (RiskFreeRates | None): Keyword-only. The rates the Sharpe
             and Sortino cards subtract (_performance_kpis). None (default)
             subtracts nothing.
+        live_table (bool): Keyword-only. True when the saved live defaults
+            hold a per-category k table: the extra cards' caption then says
+            live sizing reads each pair's k from that table, never the
+            saved k (_live_k_read). False (default) names the saved k.
 
     Returns:
         str: Self-contained HTML section string including KPI cards and two Plotly charts.
@@ -1836,7 +1895,8 @@ def _section_performance(
                              note=notes[key][0] if key in notes else None,
                              note_title=notes[key][1] if key in notes else "")
                         for key, label, value, color in extra_kpis)
-        kpis += _KHAT_CARDS_CAPTION
+        kpis += (_khat_cards_caption(_LIVE_TABLE_K_READ) if live_table
+                 else _KHAT_CARDS_CAPTION)
     total, type_lines, drawdown = _performance_series(equity_df, trades, initial_balance)
 
     fig = go.Figure()
@@ -2640,34 +2700,79 @@ _KD_GAP_CAPTION = (
 # name it: the saved live defaults, which a main.py flag overrides for one run
 _LIVE_K_READ = ("the saved live defaults' k (main.py --interval-discount overrides it for "
                 "one run)")
+# ... and what it reads instead when the saved live defaults hold a
+# per-category k table: each pair's k from that table, never their k
+_LIVE_TABLE_K_READ = ("each pair's k from the per-category k table saved with the live "
+                      "defaults, never their k (main.py --category-k / --no-category-k "
+                      "overrides the table for one run)")
 _LIVE_TIER_FLOORS_READ = ("the saved live defaults' tier floors (main.py --tier-floors / "
                           "--no-tier-floors overrides them for one run)")
 
+
+def _live_k_read(sweep: BacktestSweep | None) -> str:
+    """
+    Say what live sizing reads for k, as the page's "Recommendation only" captions name it.
+
+    A live run sizes each pair at the saved live defaults' k, unless they
+    hold a per-category k table (the run's sweep records it as
+    live_category_k): then it reads each pair's k from that table and
+    never the saved k. The captions under the k-hat cards, in the Interval
+    Discount section and in the k-hat breakdown all end on this.
+
+    Args:
+        sweep (BacktestSweep | None): The run's sweep, or None (no saved
+            table is known, so the saved k is named).
+
+    Returns:
+        str: _LIVE_TABLE_K_READ when the saved defaults hold a table, else
+            _LIVE_K_READ.
+    """
+    if sweep is not None and sweep.live_category_k is not None:
+        return _LIVE_TABLE_K_READ
+    return _LIVE_K_READ
+
+
+def _khat_cards_caption(live_read: str) -> str:
+    """
+    Write the k-hat and forecast-score cards' caption, ending on what live sizing reads.
+
+    Args:
+        live_read (str): What live sizing reads for k (_live_k_read):
+            _LIVE_K_READ, or _LIVE_TABLE_K_READ when the saved live defaults
+            hold a per-category k table.
+
+    Returns:
+        str: The caption's <p>, under the Portfolio Performance cards.
+    """
+    return (
+        "<p style='font-family:sans-serif;font-size:13px;color:#616161;'>"
+        "Empirical k&#770; = realised in-between rate ÷ mean market-implied gap at the midpoints "
+        "(a market's midpoint is halfway between its YES ask and its YES bid), "
+        "over every time-series candidate entry at the spread band shown, for what the filter "
+        "bar shows (the categories and tags it does not exclude, pooled) — "
+        "measured before the Kelly gate, so it depends on neither k nor the "
+        "size cap. k&#770; − k is that figure minus the k shown: positive means the in-between "
+        "outcome landed more often than the sizer assumed, i.e. it sized too big. The Empirical "
+        "k&#770; section below breaks the same figure down by category, tag and spread band. "
+        f"The small line under Empirical k&#770; is its {KHAT_CONFIDENCE_LEVEL * 100:g}% "
+        "confidence interval, counting each event once (— when there is no k&#770;, fewer than "
+        "two events, or none settled in between). "
+        "The Brier score and the log loss score the forecast itself, candidate by candidate, "
+        "over the same entries: each candidate's forecast chance of settling in between "
+        "(k × its mid spread, at the k shown) against whether it did. The Brier score is the "
+        "mean squared miss and the log loss punishes a confident miss far more; lower is "
+        "better for both. k&#770; − k can be zero while the forecast is wrong pair by pair, "
+        "too high on some and too low on others; these two scores show that. They differ "
+        "from the Calibration Analysis section's Brier score and log loss, which score the "
+        "mid spread itself (no k) on the trades made. "
+        f"Recommendation only: live sizing reads {live_read}.</p>")
+
+
 # The k-hat and forecast-score cards' caption, under the Portfolio Performance
 # cards (_section_performance's extra_kpis): what the four figures are, and
-# that they follow the filter bar.
-_KHAT_CARDS_CAPTION = (
-    "<p style='font-family:sans-serif;font-size:13px;color:#616161;'>"
-    "Empirical k&#770; = realised in-between rate ÷ mean market-implied gap at the midpoints "
-    "(a market's midpoint is halfway between its YES ask and its YES bid), "
-    "over every time-series candidate entry at the spread band shown, for what the filter "
-    "bar shows (the categories and tags it does not exclude, pooled) — "
-    "measured before the Kelly gate, so it depends on neither k nor the "
-    "size cap. k&#770; − k is that figure minus the k shown: positive means the in-between "
-    "outcome landed more often than the sizer assumed, i.e. it sized too big. The Empirical "
-    "k&#770; section below breaks the same figure down by category, tag and spread band. "
-    f"The small line under Empirical k&#770; is its {KHAT_CONFIDENCE_LEVEL * 100:g}% "
-    "confidence interval, counting each event once (— when there is no k&#770;, fewer than "
-    "two events, or none settled in between). "
-    "The Brier score and the log loss score the forecast itself, candidate by candidate, "
-    "over the same entries: each candidate's forecast chance of settling in between "
-    "(k × its mid spread, at the k shown) against whether it did. The Brier score is the "
-    "mean squared miss and the log loss punishes a confident miss far more; lower is "
-    "better for both. k&#770; − k can be zero while the forecast is wrong pair by pair, "
-    "too high on some and too low on others; these two scores show that. They differ "
-    "from the Calibration Analysis section's Brier score and log loss, which score the "
-    "mid spread itself (no k) on the trades made. "
-    f"Recommendation only: live sizing reads {_LIVE_K_READ}.</p>")
+# that they follow the filter bar. A page whose saved live defaults hold a
+# per-category k table ends it on that table instead (_khat_cards_caption).
+_KHAT_CARDS_CAPTION = _khat_cards_caption(_LIVE_K_READ)
 
 
 def _khat_delta_value(khat: float | None, k: float | None) -> float | None:
@@ -3210,7 +3315,7 @@ def _section_interval_discount(
     cal_table += (
         "<p style='font-family:sans-serif;font-size:13px;color:#616161;'>"
         "Recommendation only — the backtester never writes config.py or the saved "
-        f"live defaults, and live sizing reads {_LIVE_K_READ}.</p>"
+        f"live defaults, and live sizing reads {_live_k_read(sweep)}.</p>"
     )
 
     # ── The equity curve at the k and cap shown: one trace, no selector ─────
@@ -3856,7 +3961,8 @@ def _khat_customdata(stat: dict | None) -> list[str]:
     return stat["cells"] if stat else _khat_cells(None)
 
 
-def _section_khat(payload: dict | None, k_used: float | None) -> str:
+def _section_khat(payload: dict | None, k_used: float | None, *,
+                  live_table: bool = False) -> str:
     """
     Build the "Empirical k̂ by Category, Tag and Spread Band" section.
 
@@ -3897,6 +4003,10 @@ def _section_khat(payload: dict | None, k_used: float | None) -> str:
             could not be built; the section then says so and draws nothing.
         k_used (float | None): The run's interval discount, drawn as the
             reference line; None draws none.
+        live_table (bool): Keyword-only. True when the saved live defaults
+            hold a per-category k table: the intro then says live sizing
+            reads each pair's k from that table, never the saved k
+            (_live_k_read). False (default) names the saved k.
 
     Returns:
         str: Self-contained HTML section string.
@@ -3921,7 +4031,7 @@ def _section_khat(payload: dict | None, k_used: float | None) -> str:
         "category, whose figure the cards do not show. A bar rests on its entries, but "
         "entries of one event (a ladder's rungs) settle together, so its event count is "
         "the better measure of how much evidence it holds. Recommendation only: live "
-        f"sizing reads {_LIVE_K_READ}.</p>"
+        f"sizing reads {_LIVE_TABLE_K_READ if live_table else _LIVE_K_READ}.</p>"
     )
     notice_style = "font-family:sans-serif;font-size:14px;color:#616161;"
     if payload is None:
@@ -4009,6 +4119,454 @@ def _section_khat(payload: dict | None, k_used: float | None) -> str:
         + f'<p id="khat-empty" style="{empty_style}">{html.escape(notice)}</p>'
         + f'<div id="khat-body"{body_style}>{body}</div>'
     )
+
+
+# ─── Per-category k table ─────────────────────────────────────────────────────
+
+# The section's title, spelled once: its heading and the live-rule line that
+# points at it (_live_table_clause) name it alike
+_CATEGORY_K_TITLE = "Per-category k Table"
+
+# What a live run reads for per-category k, as the section's last line names
+# it: the saved live defaults, which a main.py flag overrides for one run
+_LIVE_CATEGORY_K_READ = ("the per-category k setting saved with the live defaults (main.py "
+                         "--category-k / --no-category-k overrides it for one run)")
+
+# The short marks under a cell's k: the cell borrows its band's k or the
+# overall k, or its k is one of the two ends (0: every pair reads as sure to
+# pay, so it is bought at the full size cap; 1: the forecast is the market's
+# own, so no pair is ever bought). The legend under the table says what each
+# means, and each cell's hover text says it in full.
+_CATEGORY_K_MARKS = {"band": "band k", "overall": "overall k", "zero": "full cap",
+                     "one": "never bought"}
+
+# The section's inline styles, spelled once
+_CATEGORY_K_TH = "padding:6px 12px;"
+_CATEGORY_K_TD = "padding:4px 12px;text-align:center;vertical-align:top;"
+_CATEGORY_K_SMALL = "color:#757575;font-size:11px;"
+_CATEGORY_K_NOTE = "font-family:sans-serif;font-size:13px;color:#616161;"
+
+
+def _category_k_band_label(band: int) -> str:
+    """
+    Name one mid-spread band of the per-category k table, for a column of its table.
+
+    The bands are config.CATEGORY_K_BAND_WIDTH ($0.20) wide from 0, so the
+    columns read "0-0.2", "0.2-0.4", ... "0.8-1": config._k_band_text's
+    label, the one messages and log lines name a band by, without its
+    "band " (the column group's header says it).
+
+    Args:
+        band (int): The band, 0 to config.CATEGORY_K_BAND_COUNT - 1.
+
+    Returns:
+        str: E.g. "0.2-0.4" for band 1.
+    """
+    # config's one label for a band ("band 0.2-0.4"), so the page's columns
+    # and the live log lines name each band alike
+    return _config._k_band_text(band).removeprefix("band ")
+
+
+def _category_k_value_text(k: float) -> str:
+    """
+    Write one k of the per-category k table: two decimals, never rounded onto 0 or 1.
+
+    A k of exactly 0 or 1 carries a mark of its own (bought at the full size
+    cap, never bought), so a k near either end keeps as many decimals as it
+    takes not to read as that end: 0.004 reads "0.004" and 0.996 "0.996",
+    never "0.00" or "1.00".
+
+    Args:
+        k (float): The k, from 0 to 1.
+
+    Returns:
+        str: Two decimals, or up to six where fewer would read 0 or 1 for a
+            k that is not; the exact number (repr) where even six would.
+    """
+    for places in range(2, 7):
+        text = f"{k:.{places}f}"
+        if (float(text) == 0.0) == (k == 0.0) and (float(text) == 1.0) == (k == 1.0):
+            return text
+    return repr(k)
+
+
+def _category_k_count_text(count: int) -> str:
+    """
+    Write a count of candidate pairs with its noun, singular for 1.
+
+    Args:
+        count (int): The count, 0 or more.
+
+    Returns:
+        str: E.g. "1 candidate" or "1,397 candidates".
+    """
+    return f"{count:,} candidate{'' if count == 1 else 's'}"
+
+
+def _category_k_needed(min_count: float) -> int:
+    """
+    Count the fewest candidates a category's cell of the per-category k table needs to use its own k-hat.
+
+    A cell uses its own k-hat when it holds at least one candidate and at
+    least the table's min_count (config.KTable's rule), and min_count, a
+    percentile, is often a fraction (5.4, say): a whole count of
+    candidates meets it from the next whole number up (6).
+
+    Args:
+        min_count (float): The table's min_count, 0 or more.
+
+    Returns:
+        int: The smallest whole count that meets both: at least 1.
+    """
+    return max(1, math.ceil(min_count))
+
+
+def _category_k_cell_html(cell: KCell, where: str, min_count: float, *, band_row: bool) -> str:
+    """
+    Render one cell of the per-category k table: its k, its candidate count beneath, and its marks.
+
+    The k is in bold when the cell uses its own k-hat (the backtest's k̂ for
+    its candidates: the share that settled in between ÷ their average mid
+    spread, held at 1 at most). The short marks under the count
+    (_CATEGORY_K_MARKS) say when it borrows its band's k or the overall k
+    instead, and when its k is 0 or 1; the hover text says the same in
+    full, with the k-hat the cell measured.
+
+    Args:
+        cell (KCell): The cell.
+        where (str): Its row and band in words, e.g. "Politics, mid spread
+            0.2-0.4" (it may hold a Kalshi category name: escaped here),
+            opening the hover text.
+        min_count (float): The table's min_count: a category's cell uses its
+            own k-hat only with at least this many candidates (and at least
+            one), named as the whole count that meets it
+            (_category_k_needed).
+        band_row (bool): Keyword-only. True for the band row (every category
+            together), whose cell uses its own k-hat when it holds
+            candidates and the overall k when it holds none.
+
+    Returns:
+        str: One <td>.
+    """
+    count = _category_k_count_text(cell.count)
+    needed = _category_k_needed(min_count)
+    measured = None if cell.measured is None else f"{cell.measured:.3f}"
+    held = ", held at 1" if cell.measured is not None and cell.measured > 1.0 else ""
+    if cell.source == "own" and band_row:
+        why = f"{count} of every category, whose k̂ is {measured}{held}"
+    elif cell.source == "own":
+        why = (f"{count}, at least the {needed:,} a cell needs, so it uses its own "
+               f"k̂, {measured}{held}")
+    elif cell.source == "band" and cell.count:
+        why = (f"{count}, fewer than the {needed:,} a cell needs, so it uses its band's k "
+               f"(its own k̂ is {measured})")
+    elif cell.source == "band":
+        why = "no candidates, so it uses its band's k"
+    else:
+        why = "no candidates, so it uses the overall k"
+    marks = [_CATEGORY_K_MARKS[cell.source]] if cell.source != "own" else []
+    if cell.k <= 0.0:
+        marks.append(_CATEGORY_K_MARKS["zero"])
+        why += ". At k = 0 its pairs read as sure to pay, so each is bought at the full size cap"
+    elif cell.k >= 1.0:
+        marks.append(_CATEGORY_K_MARKS["one"])
+        why += ". At k = 1 its pairs are never bought"
+    value = _category_k_value_text(cell.k)
+    shown = f"<b>{value}</b>" if cell.source == "own" else value
+    lines = "".join(f'<br><span style="{_CATEGORY_K_SMALL}">{html.escape(text)}</span>'
+                    for text in (count, *marks))
+    title = html.escape(f"{where}: {why}.", quote=True)
+    return f'<td style="{_CATEGORY_K_TD}" title="{title}">{shown}{lines}</td>'
+
+
+def _category_k_runs_text(keys: tuple[str, ...]) -> str:
+    """
+    Name per-category k's runs by their Rebalance choice, in one sentence.
+
+    Each "Rebalance until" choice is worded by config._rebalance_until_text,
+    as the live "Live settings:" line words it.
+
+    Args:
+        keys (tuple[str, ...]): The runs' keys (CategoryKResults.runs): "no"
+            (Rebalance no), "maturity" (Rebalance yes until maturity) and
+            each other "Rebalance until" choice's days as text ("1", "7").
+
+    Returns:
+        str: E.g. "Rebalance no, and Rebalance yes until maturity, until 1
+            day before maturity and until 7 days before maturity".
+    """
+    # Each "Rebalance until" choice in the words config gives it everywhere
+    # ("maturity", "1 day before maturity")
+    until = [f"until {_config._rebalance_until_text(None if key == 'maturity' else int(key))}"
+             for key in keys if key != "no"]
+    yes = ("Rebalance yes " + (", ".join(until[:-1]) + " and " + until[-1] if len(until) > 1
+                                else until[0])) if until else ""
+    parts = (["Rebalance no"] if "no" in keys else []) + ([yes] if yes else [])
+    return ", and ".join(parts)
+
+
+def _category_k_scores_html(results: CategoryKResults) -> str:
+    """
+    Render per-category k's forecast scores beside the run's single k's, and what they leave out.
+
+    Both forecasts score the same candidates: those priced on a Monday that
+    read a walk-forward table, which gave them a k (CategoryKResults'
+    scored set). Each candidate's forecast chance of settling in between
+    is k × its mid spread, at the k its Monday's table gives it or at the
+    run's single k. The figures are the results' own (table_scores and
+    single_k_scores, each sum divided by the one count, scored), shown to
+    four decimals as the page's other forecast scores are
+    (_forecast_score_texts). The candidates left out of both are counted
+    by reason, in the order the backtest tries the reasons.
+
+    Args:
+        results (CategoryKResults): Results whose runs exist.
+
+    Returns:
+        str: A grey line, a two-row table (or a line saying nothing was
+            scored), and the left-out counts.
+    """
+    table_scores, single_scores = results.table_scores, results.single_k_scores
+    left = (f"Left out of both: {results.left_no_band:,} with no mid-spread band, "
+            f"{results.left_all_time:,} priced by the all-time table (it counts their own "
+            f"outcome), {results.left_no_category:,} with no listed category and "
+            f"{results.left_no_table:,} with no table that day (that day's table was too "
+            "large to keep).")
+    if table_scores is None or single_scores is None:
+        return (f"<p style='{_CATEGORY_K_NOTE}'>No forecast was scored: no candidate was "
+                "priced by a walk-forward table with a mid-spread band, a listed category and "
+                f"a table that day. {html.escape(left)}</p>")
+    rows = [("Per-category k (each Monday's table)", table_scores),
+            (f"Single {_k_label(results.single_k)}", single_scores)]
+    body = "".join(
+        "<tr style='border-bottom:1px solid #E0E0E0'>"
+        f"<td style='padding:4px 12px;'>{html.escape(label)}</td>"
+        + "".join(f"<td style='padding:4px 12px;'>{text}</td>"
+                  for text in _forecast_score_texts(scores))
+        + "</tr>" for label, scores in rows)
+    return (
+        f"<p style='{_CATEGORY_K_NOTE}'>The forecast scored over "
+        f"{html.escape(_category_k_count_text(results.scored))} priced by a walk-forward "
+        "table: each one's chance of settling in between is k × its mid spread, at the k its "
+        "Monday's table gives it or at this run's single k. The Brier score is the mean "
+        "squared miss and the log loss punishes a confident miss far more; lower is better "
+        "for both. Neither reads the all-time table above, which was measured on these same "
+        "candidates.</p>"
+        "<table id='catk-scores' style='font-family:sans-serif;font-size:13px;"
+        "border-collapse:collapse;margin:8px 0 8px;width:auto;'>"
+        "<tr style='background:#E3F2FD;font-weight:bold;'>"
+        f"<th style='{_CATEGORY_K_TH}'>Forecast</th><th style='{_CATEGORY_K_TH}'>Brier "
+        f"score</th><th style='{_CATEGORY_K_TH}'>Log loss</th></tr>"
+        + body + "</table>"
+        + f"<p style='{_CATEGORY_K_NOTE}'>{html.escape(left)}</p>")
+
+
+def _section_category_k(sweep: BacktestSweep | None) -> str:
+    """
+    Build the "Per-category k Table" section: the per-category k table the run built, and how its forecast scored.
+
+    Per-category k sizes, adds to and trims each time-series pair at the k
+    measured on its own Kalshi category's candidates in the band of its mid
+    spread (the later market's midpoint minus the earlier one's), instead
+    of one k for every pair. The section shows what the run saved for it
+    (sweep.category_k, a backtester.CategoryKResults), reading every figure
+    from its fields and properties, never working one out again:
+
+      - KPI cards: the overall k, the candidates the table counts, and how
+        many category cells use their own k;
+      - the all-time table (CategoryKResults.table, built from every
+        candidate): one row per Kalshi category, by name, and a column per
+        mid-spread band (_category_k_band_label), then the band row (every
+        category together). Each cell shows its k and its candidate count
+        beneath, with a short mark when it uses its band's k or the
+        overall k and when its k is 0 (bought at the full size cap) or 1
+        (never bought) (_category_k_cell_html, _CATEGORY_K_MARKS);
+      - under it, what the marks mean, the cells at k = 0 and at k = 1
+        (cells_at_zero, cells_at_one), the fewest candidates a cell needs
+        to use its own k, as a whole count (_category_k_needed, from
+        KTable.min_count, the config.CATEGORY_K_MIN_COUNT_PERCENTILE
+        percentile of the counts of the cells that hold any, which it
+        names too when that is a fraction), what the table was measured on
+        (built_from), the candidates it counts of those measured
+        (table_candidates, candidates) and how many have no listed
+        category (no_category);
+      - when the option was run (runs holds the four runs): from which day
+        each Monday read a walk-forward table, built only from candidates
+        settled before it, once backtester.CATEGORY_K_MIN_TABLE_CANDIDATES
+        (100) had settled, and how many Mondays before it read the
+        all-time table (first_walk_forward_day, all_time_mondays); the two
+        forecasts' scores and the candidates they leave out
+        (_category_k_scores_html); and the per-trade cap the runs used and
+        where it came from (size_cap, cap_source). The page does not show
+        the runs' results;
+      - when it was not run (runs None): how many candidates settled before
+        the run's last Monday (settled_before_last_monday, last_monday),
+        that the walk-forward tables need
+        backtester.CATEGORY_K_MIN_TABLE_CANDIDATES of them, and that the
+        table is not offered for live trading.
+
+    The 100 is read from backtester's own binding, the value this code's
+    builder (backtester._category_k_results) applies. CategoryKResults does
+    not record it, so a page rebuilt with --dashboard-only names the value
+    of the code it is rebuilt on; the rebuild's simulator check refuses
+    code that changed it unless --accept-changed-simulator is given, so
+    only then can the page name a count the run did not apply. The section is static:
+    the filter bar does not move it. Every name and line that came from
+    Kalshi or the run (the category names, built_from, cap_source) is
+    escaped.
+
+    Args:
+        sweep (BacktestSweep | None): The run's sweep payload, or None.
+
+    Returns:
+        str: The section's HTML; "" when there is no sweep or it holds no
+            per-category k results (the option was off, Kalshi's category
+            listing could not be read, or no table could be built), so such
+            a page carries no trace of the section.
+    """
+    results = None if sweep is None else sweep.category_k
+    if results is None:
+        return ""
+    table = results.table
+    min_count = table.min_count
+    # The settled count the walk-forward tables wait for, from backtester's
+    # own binding: the value this code's builder applies (a test may patch
+    # it). The results do not record it, so a --dashboard-only rebuild with
+    # --accept-changed-simulator could name another code's value
+    settled = _backtester.CATEGORY_K_MIN_TABLE_CANDIDATES
+    category_cells = [cell for _name, row in table.cells for cell in row]
+    own = sum(1 for cell in category_cells if cell.source == "own")
+
+    # ── KPI cards ────────────────────────────────────────────────────────────
+    overall = table.overall
+    held = (f", measured {overall.measured:.3f} and held at 1"
+            if overall.measured is not None and overall.measured > 1.0 else "")
+    measured_note = ("" if results.table_candidates == results.candidates
+                     else f"of {results.candidates:,} measured")
+    kpis = (_kpi("Overall k", _category_k_value_text(overall.k),
+                 note=f"k̂ of all {_category_k_count_text(overall.count)}{held}")
+            + _kpi("Candidates", f"{results.table_candidates:,}", note=measured_note or None)
+            + _kpi("Cells at own k", f"{own} of {len(category_cells)}"))
+
+    # ── The table ────────────────────────────────────────────────────────────
+    bands = [_category_k_band_label(band) for band in range(CATEGORY_K_BAND_COUNT)]
+    head = (
+        "<tr style='background:#E3F2FD;font-weight:bold;'>"
+        f"<th rowspan='2' style='{_CATEGORY_K_TH}text-align:left;'>Category</th>"
+        f"<th colspan='{CATEGORY_K_BAND_COUNT}' style='{_CATEGORY_K_TH}' title=\"The later "
+        "market's midpoint minus the earlier one's, in dollars\">Mid spread</th></tr>"
+        "<tr style='background:#E3F2FD;font-weight:bold;'>"
+        + "".join(f"<th style='{_CATEGORY_K_TH}'>{label}</th>" for label in bands) + "</tr>")
+    rows = "".join(
+        "<tr style='border-bottom:1px solid #E0E0E0'>"
+        f"<td style='{_CATEGORY_K_TD}text-align:left;'>{html.escape(name)}</td>"
+        + "".join(_category_k_cell_html(cell, f"{name}, mid spread {bands[band]}", min_count,
+                                        band_row=False)
+                  for band, cell in enumerate(row))
+        + "</tr>" for name, row in table.cells)
+    band_row = (
+        "<tr style='border-top:2px solid #BDBDBD'>"
+        f"<td style='{_CATEGORY_K_TD}text-align:left;'><b>All categories</b></td>"
+        + "".join(_category_k_cell_html(cell, f"All categories, mid spread {bands[band]}",
+                                        min_count, band_row=True)
+                  for band, cell in enumerate(table.bands))
+        + "</tr>")
+    grid = ("<table id='catk-table' style='font-family:sans-serif;font-size:13px;"
+            "border-collapse:collapse;margin:8px 0 8px;width:auto;'>"
+            + head + rows + band_row + "</table>")
+
+    # ── Under the table ──────────────────────────────────────────────────────
+    marks = _CATEGORY_K_MARKS
+    if any(cell.count for cell in category_cells):
+        # The whole count a cell needs; the percentile itself beside it
+        # when it is a fraction (or under 1), so the rule reads as counts
+        needed = _category_k_needed(min_count)
+        percentile = (f"the {CATEGORY_K_MIN_COUNT_PERCENTILE:g}th percentile of the counts "
+                      "of the cells that hold any")
+        # Six significant digits, unless they hide a sliver of rounding just
+        # above a whole number (5.000000000000001 would read "5" beside "at
+        # least 6"): then every digit, so the count follows from what is shown
+        shown = f"{min_count:g}"
+        if _category_k_needed(float(shown)) != needed:
+            shown = repr(min_count)
+        own_rule = (f"A category's cell uses its own k̂ (in bold) only when it holds at least "
+                    f"{_category_k_count_text(needed)}, "
+                    + (percentile if needed == min_count
+                       else f"since {percentile} is {shown}"))
+    elif category_cells:
+        own_rule = "No category's cell holds a candidate, so none uses its own k̂"
+    else:
+        own_rule = "The table names no category, so every pair uses its band's k"
+    ends = ("" if not category_cells else
+            f" Of the {len(category_cells):,} category cells, {results.cells_at_zero:,} "
+            f"{'is' if results.cells_at_zero == 1 else 'are'} at k = 0 and "
+            f"{results.cells_at_one:,} at k = 1.")
+    counted = (f"all {_category_k_count_text(results.candidates)} measured"
+               if results.table_candidates == results.candidates else
+               f"{results.table_candidates:,} of the "
+               f"{_category_k_count_text(results.candidates)} measured (those with a "
+               "mid-spread band and a settlement day the backtest can read)")
+    no_category = (
+        "Every one has a listed category." if not results.no_category else
+        f"{results.no_category:,} of them have no listed category (Kalshi's series listing "
+        "gives their series none): they count toward their band's k and the overall k only.")
+    legend = (
+        f"{own_rule}; <b>{marks['band']}</b>: a cell with fewer uses its band's k (every "
+        f"category together); <b>{marks['overall']}</b>: a band with no candidates uses the "
+        f"overall k. <b>{marks['zero']}</b>: at k = 0 every pair reads as sure to pay, so it "
+        f"is bought at the full size cap; <b>{marks['one']}</b>: at k = 1 the forecast is the "
+        f"market's own, so no pair is bought.{ends} Hover over a cell for its own figures.")
+    facts = (f"Table {html.escape(table.digest)}, measured on "
+             f"{html.escape(table.built_from)}. It counts {html.escape(counted)}. "
+             f"{html.escape(no_category)}")
+
+    # ── The walk-forward tables, the scores and the runs ─────────────────────
+    if results.runs is None:
+        last = ("this run's window holds no Monday checkpoint" if results.last_monday is None
+                else f"only {_category_k_count_text(results.settled_before_last_monday)} "
+                     f"settled before this run's last Monday ({_fmt_day(results.last_monday)})")
+        outcome = (
+            f"<p style='font-family:sans-serif;font-size:14px;color:#E65100;'><b>Not run, "
+            "and not offered for live trading.</b> Each Monday, a per-category k run reads a "
+            "table built only from candidates settled before it (a walk-forward table), "
+            f"which needs {settled:,} of them; {html.escape(last)}, so no Monday could read "
+            "one, and the backtest neither simulated nor scored the option. The table above "
+            "knows outcomes that came after the Mondays it would have priced.</p>")
+    else:
+        mondays = results.all_time_mondays
+        before = ("No Monday came before that, so none read the all-time table" if not mondays
+                  else "The Monday before that read the all-time table" if mondays == 1
+                  else f"The {mondays:,} Mondays before that read the all-time table")
+        walk = (f"From {_fmt_day(results.first_walk_forward_day)}, once "
+                f"{_category_k_count_text(settled)} had settled, each Monday of the option's "
+                "runs read a table built only from candidates settled before it. "
+                f"{before} (the one above), which knows outcomes that came later.")
+        # The runs' cap in percent, every digit that tells it apart kept
+        cap = ("no per-trade cap" if results.size_cap >= 1.0
+               else f"a {_cap_percent(results.size_cap)}% cap per trade")
+        ways = "once" if len(results.runs) == 1 else f"{len(results.runs)} ways"
+        runs = (f"This backtest ran per-category k {ways} "
+                f"({_category_k_runs_text(tuple(results.runs))}), each with {cap} "
+                f"({results.cap_source}); this page does not show their results.")
+        outcome = (f"<p style='{_CATEGORY_K_NOTE}'>{html.escape(walk)}</p>"
+                   + _category_k_scores_html(results)
+                   + f"<p style='{_CATEGORY_K_NOTE}'>{html.escape(runs)}</p>")
+
+    intro = (
+        f"<p style='{_CATEGORY_K_NOTE}'>Per-category k sizes, adds to and trims each "
+        "time-series pair at the k of its own Kalshi category in the band of its mid spread "
+        "(the later market's midpoint minus the earlier one's), not at one k for every pair. "
+        "Each k is the backtest's k̂ for that cell's candidates (the share that settled "
+        "in between ÷ their average mid spread, held at 1 at most), measured under the "
+        "option's own rules, or its band's or the overall k where the cell holds too few "
+        "(the marks say which). This is the all-time table, built from every candidate of "
+        "the run whose mid-spread band and settlement day the backtest can read; the filter "
+        "bar does not move it.</p>")
+    footer = (f"<p style='{_CATEGORY_K_NOTE}'>Recommendation only: live runs read "
+              f"{html.escape(_LIVE_CATEGORY_K_READ)}, never this page.</p>")
+    return (_SECTION_STYLE.format(title=_CATEGORY_K_TITLE) + intro + kpis + grid
+            + f"<p style='{_CATEGORY_K_NOTE}'>{legend}</p>"
+            + f"<p style='{_CATEGORY_K_NOTE}'>{facts}</p>" + outcome + footer)
 
 
 # ─── Section 5: Scenario Explorer ────────────────────────────────────────────
@@ -5252,7 +5810,9 @@ def _live_sizing_bar_clause(sweep: BacktestSweep, bar: dict | None,
     when the saved defaults' k or per-trade cap differs from this run's
     primary, and only where the line says this page shows the live rule:
     choosing a k and a cap in the bar's k and Size cap selects then shows
-    that rule at them.
+    that rule at them. Never when the saved defaults hold a per-category k
+    table: no k of the bar shows that sizing, and _live_table_clause takes
+    this clause's place.
 
     Args:
         sweep (BacktestSweep): The run's sweep, its live_* sizing recorded.
@@ -5326,6 +5886,54 @@ def _live_sizing_bar_clause(sweep: BacktestSweep, bar: dict | None,
                                         (cap_found, f"size cap {_cap_option(cap)}"))
                if found is None]
     return f"; this page's filter bar does not offer {' or '.join(missing)}"
+
+
+def _live_table_clause(sweep: BacktestSweep, shown: tuple[int | None, bool] | None) -> str:
+    """
+    Say what this page shows of saved live defaults that size from a per-category k table.
+
+    Added to the live-rule line after backtester._live_sizing_note's table
+    note, in place of _live_sizing_bar_clause. With a table saved, a live
+    run sizes, adds to and trims each pair at its own k from that table and
+    never at the saved k, while every scenario this page shows (the run's
+    primary, and each one the filter bar picks) sizes each pair at one k:
+    no k of the bar shows that sizing, so the clause names none. Where the
+    line says the page shows the rule, the clause says the page shows the
+    rule's other settings there but not its sizing, so the "Skip if
+    closing within" and rebalancing clauses after it read as the bar's
+    choices at its one k. When the page carries the Per-category k Table
+    section (the sweep holds per-category k's results, _section_category_k),
+    the clause points there and says, by digest, whether the table this
+    run built is the saved one.
+
+    Args:
+        sweep (BacktestSweep): The run's sweep; its live_category_k holds
+            the saved table.
+        shown (tuple[int | None, bool] | None): As _live_sizing_bar_clause
+            takes it: None when this page does not show the live rule at
+            all, which the line has already said.
+
+    Returns:
+        str: "; every scenario this page shows sizes each pair at one k, so
+            it shows this rule's other settings but not its sizing" where
+            the line shows the rule, then, on a page with the section, ";
+            the Per-category k Table section below shows the table this run
+            built, which is the saved one" (or "..., <digest>, not the
+            saved one"); "" when neither applies.
+
+    Raises:
+        Nothing. It only reads the sweep.
+    """
+    clause = ("" if shown is None else "; every scenario this page shows sizes each pair at "
+              "one k, so it shows this rule's other settings but not its sizing")
+    results = sweep.category_k
+    if results is not None:
+        digest = results.table.digest
+        same = (sweep.live_category_k is not None
+                and sweep.live_category_k.digest == digest)
+        clause += (f"; the {_CATEGORY_K_TITLE} section below shows the table this run built, "
+                   + ("which is the saved one" if same else f"{digest}, not the saved one"))
+    return clause
 
 
 def _sell_choice_in_bar(sweep: BacktestSweep, bar: dict | None, band_index: int | None,
@@ -5610,7 +6218,16 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
     size at a k or per-trade cap other than this run's primary, it says so
     (backtester._live_sizing_note) and, where the page shows the rule, how
     its filter bar shows it at that sizing (_live_sizing_bar_clause). When
-    the saved defaults rebalance held pairs or sell, which no primary does,
+    the saved defaults hold a per-category k table, a live run sizes each
+    pair at its own k from that table and never at the saved k, and no
+    scenario of this page sizes that way (each sizes every pair at one k):
+    the note names the table by its digest and says its k is unused, and
+    in place of the bar clause _live_table_clause says, where the page
+    shows the rule, that it shows the rule's other settings but not its
+    sizing (so the "Skip if closing within" and rebalancing clauses after
+    it name the bar's choices at its one k), and, on a page with the
+    Per-category k Table section, points there. When the saved defaults
+    rebalance held pairs or sell, which no primary does,
     it says so too, in that order (backtester._live_rebalance_note and
     _live_sell_note) and, where the page shows the rule, how the filter bar
     shows each: the Rebalance, Min. price movement and (on a page with
@@ -5703,7 +6320,13 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
             shown = (index, view.tier_floors)
     # The saved defaults' own sizing when it is not this run's, and where the bar shows it
     note = _live_sizing_note(sweep)
-    sizing = f"{note}{_live_sizing_bar_clause(sweep, bar, shown)}" if note else ""
+    if sweep.live_category_k is not None:
+        # Sized from the saved per-category k table (the note names it, and
+        # says the saved k is unused): no single-k cell of the bar sizes that
+        # way, so the bar's k and Size cap are never named
+        sizing = f"{note}{_live_table_clause(sweep, shown)}"
+    else:
+        sizing = f"{note}{_live_sizing_bar_clause(sweep, bar, shown)}" if note else ""
     # Rebalancing and selling, which no primary does: each said whenever the
     # saved defaults do it, with where the bar shows it only where the line
     # shows the rule at all
@@ -13893,6 +14516,66 @@ def _write_filter_names(out_path: Path, payload: dict | None) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _write_k_table(out_path: Path, table: KTable | None) -> None:
+    """
+    Write, beside the published page, the per-category k table its section shows, or remove an earlier one; never raises.
+
+    The file (config.K_TABLE_FILENAME in the page's folder, PROJECT_ROOT)
+    holds the table as its one compact text (config.k_table_text): the text
+    config.load_k_table_json reads back as an equal table, and whose
+    SHA-256's first 16 hex digits are the table's digest (KTable.digest),
+    the one the page's base block names ("catk_digest"). generate_dashboard
+    calls this once the page is published: with the table when the run ran
+    per-category k's four runs, so the page's Per-category k Table section
+    shows the table the file holds; with None, to remove an earlier run's
+    file, only when its caller asks (a full backtest run). It is written to
+    a temporary file beside it and renamed over the old one, so a reader
+    never meets half a file. A table whose text is longer than
+    config.K_TABLE_MAX_BYTES, which load_k_table_json refuses (a table saved
+    in a backtest's file is not checked again when it is loaded), is not
+    written, with a WARNING. A file that cannot be written costs only the
+    file, with one WARNING: the page itself is already published. In both
+    cases the earlier run's file is removed too where it can be, so no file
+    beside the page holds a table other than the one the page shows.
+
+    Args:
+        out_path (Path): The published page; the file is written in its folder.
+        table (KTable | None): The table the page's section shows, or None to
+            remove the file an earlier run wrote.
+    """
+    path = out_path.parent / K_TABLE_FILENAME
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        # The table's one compact text (config): what load_k_table_json
+        # reads back, and whose SHA-256 is the digest the page names
+        text = None if table is None else k_table_text(table)
+        if text is not None and len(text.encode("utf-8")) > K_TABLE_MAX_BYTES:
+            logging.warning("The per-category k table %s comes to more than %d bytes "
+                            "(K_TABLE_MAX_BYTES), more than a table may hold: %s is not written",
+                            table.digest, K_TABLE_MAX_BYTES, path.name)
+            text = None
+        if text is None:
+            path.unlink(missing_ok=True)
+            return
+        tmp.write_text(text, encoding="utf-8", newline="")
+        os.replace(tmp, path)
+    except (OSError, ValueError, TypeError):
+        if table is None:
+            logging.warning("Could not remove the earlier run's %s beside the dashboard: it "
+                            "holds a per-category k table this page does not show",
+                            path.name, exc_info=True)
+        else:
+            logging.warning("Could not write %s beside the dashboard: it does not hold the "
+                            "per-category k table %s this page shows", path.name, table.digest,
+                            exc_info=True)
+        # An earlier run's table must not stand beside a page that shows another
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
 def _unmark_build(folder: Path | None) -> None:
     """
     Remove a published build's mark (_BUILD_WRITING), never raising.
@@ -19014,9 +19697,10 @@ def generate_dashboard(
     sell_workers: int = 1,
     balance_source: str | None = None,
     period_end: date | None = None,
+    remove_stale_k_table: bool = False,
 ) -> Path:
     """
-    Assemble all nine dashboard sections into an HTML file, with a folder of chunk files beside it.
+    Assemble the dashboard's sections (nine, or ten with a per-category k table) into an HTML file, with a folder of chunk files beside it.
 
     Calls each _section_*() builder in order and streams the resulting HTML
     fragments into a full page with an embedded Plotly CDN script tag — plus
@@ -19112,7 +19796,12 @@ def generate_dashboard(
     is published, the names its filter bar's Exclude menus list are written
     beside it (_write_filter_names, config.BACKTEST_FILTER_NAMES_FILENAME),
     for the Trading tab's own menus; a page whose bar could not be built
-    leaves no such file.
+    leaves no such file. Then, when the sweep holds per-category k's four
+    runs, the all-time table its Per-category k Table section shows is
+    written beside it too (_write_k_table, config.K_TABLE_FILENAME, as the
+    table's compact text); otherwise an earlier run's table file is left
+    as it is, unless remove_stale_k_table asks for it to be removed. A page
+    that is not published writes neither file.
 
     The two sweep-related parameters are keyword-only with defaults, so a
     four-argument positional call works. Omit both and
@@ -19169,7 +19858,7 @@ def generate_dashboard(
             When its label_coverage is below
             config.BACKTEST_OUTCOME_LABEL_WARN_FRACTION, a one-line notice is
             also emitted under the Period line, because a strike-blind corpus
-            changes which pairs exist and so taints all nine sections, not
+            changes which pairs exist and so taints every section, not
             just the one that renders the census.
 
             Its corpus_provenance is rendered directly under the Period line
@@ -19215,6 +19904,14 @@ def generate_dashboard(
             its run finished the sweep on, which it also saves, so a page
             rebuilt from the saved sweep on a later day (--dashboard-only)
             still names the run's own last day. None (default) is today (UTC).
+        remove_stale_k_table (bool): Whether to remove the per-category k
+            table file (config.K_TABLE_FILENAME) an earlier run left beside
+            the page when this sweep holds no four runs to write in its
+            place. backtest.py's full run passes True, so a run that did not
+            run the option leaves no other run's table beside its page; its
+            --dashboard-only rebuild passes False, so a rebuild never removes
+            one. False (default) never removes it. A sweep that holds the
+            four runs writes its table whatever this says.
 
     Returns:
         Path: Absolute path to the HTML file written,
@@ -19557,6 +20254,10 @@ def generate_dashboard(
                                        and walked.off_cap_sweep is None))
         # Built after the bar, whose option texts it names (filter_data None: no bar)
         live_rule = _live_rule_html(sweep, bar=filter_data)
+        # Whether the saved live defaults size from a per-category k table: the
+        # captions that say what live sizing reads then name that table, never
+        # the saved k
+        live_table = _live_k_read(sweep) == _LIVE_TABLE_K_READ
 
         # Directly under the Period line, which it qualifies: the corpus holds
         # nothing settled after its assembly even though the period runs to today.
@@ -19624,7 +20325,7 @@ def generate_dashboard(
         # The two k-hat cards ride along (None without a sweep: no cards)
         lambda: _section_performance(equity_df, trades, start_date, initial_balance,
                                      extra_kpis=khat_cards, kpi_notes=khat_notes,
-                                     risk_free=risk_free),
+                                     risk_free=risk_free, live_table=live_table),
         lambda: _section_decomposition(trades, series_categories),
         lambda: _section_calibration(trades),
         # Takes the sweep whole (calibration + every point + the primary k),
@@ -19635,7 +20336,11 @@ def generate_dashboard(
         # The same k-hat, broken down by category, tag and spread band — read
         # off the filter's base block, so it follows the filter bar like the
         # trade sections do (None when the filter could not be built)
-        lambda: _section_khat(filter_data, k_used),
+        lambda: _section_khat(filter_data, k_used, live_table=live_table),
+        # The per-category k table the run built, and how its forecast
+        # scored; nothing at all when the sweep holds no per-category k
+        # results. Static: the filter bar does not move it
+        lambda: _section_category_k(sweep),
         # Also takes the sweep whole — it reads .scenarios and
         # .calibrations_by_band, neither of which _section_interval_discount
         # renders, and passing pieces could let the two sections (and the
@@ -19715,5 +20420,13 @@ def generate_dashboard(
     # The names the page's Exclude menus list, for the Trading tab's own menus
     # (a page whose bar could not be built lists none, and leaves no file)
     _write_filter_names(out_path, filter_data)
+    # The per-category k table the page's section shows, beside it, when the
+    # run ran the option's four runs; else an earlier run's file is removed
+    # only when the caller asks (a full run), never on a rebuild
+    catk = None if sweep is None else sweep.category_k
+    if catk is not None and catk.runs is not None:
+        _write_k_table(out_path, catk.table)
+    elif remove_stale_k_table:
+        _write_k_table(out_path, None)
     logging.info("Dashboard written: %s", out_path)
     return out_path

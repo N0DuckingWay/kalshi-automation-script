@@ -57,9 +57,10 @@ Notes:
     table too large to keep with its own KTableTooLarge), which a run
     carries as LiveSettings.category_k and the saved file holds as JSON
     (k_table_to_json, k_table_from_json). load_k_table_json is the one strict
-    loader of a table's text, pair_interval_discount the rule that reads
-    a pair's k from it (the run's single k while it is off), and pair_k_text
-    the words a log line names that k and its source in.
+    loader of a table's text (k_table_text, the text the backtest page also
+    writes beside itself as K_TABLE_FILENAME), pair_interval_discount the
+    rule that reads a pair's k from it (the run's single k while it is off),
+    and pair_k_text the words a log line names that k and its source in.
     A saved file written by an older version, which held add_to_held_pairs,
     trim_to_kelly and trim_min_rise instead, is refused as
     LiveDefaultsOutdated, which carries what it reads as now (its proposal)
@@ -1261,6 +1262,17 @@ LIVE_DASHBOARD_ORIGINS = (f"http://{LIVE_DASHBOARD_HOST}:{LIVE_DASHBOARD_PORT}",
 BACKTEST_FILTER_NAMES_FILENAME = "backtest_filter_names.json"
 BACKTEST_FILTER_NAMES_FORMAT = "backtest-filter-names-v1"
 BACKTEST_FILTER_NAMES_MAX_BYTES = 1_048_576
+
+# The backtest's latest per-category k table (DR-80), written beside the
+# backtest page in PROJECT_ROOT, only when the backtest ran the option's four
+# runs: the table that page's Per-category k Table section shows when it is
+# written, as its compact JSON (k_table_text), which load_k_table_json reads
+# back and whose SHA-256 gives the table's digest (KTable.digest). A full
+# backtest run that did not run them removes an earlier run's file; a
+# --dashboard-only rebuild never removes it, so it can leave an earlier run's
+# file beside a page that shows another table or none. No live run reads it:
+# a live run sizes only from the table saved with its live defaults
+K_TABLE_FILENAME = "k_table.json"
 
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no

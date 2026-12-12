@@ -190,9 +190,11 @@ python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics
 # each time-series pair is sized, added to and trimmed at the k a table gives its Kalshi
 # category in the band of its mid spread, and the run's k (--interval-discount) is kept but
 # unused. Give the table's JSON text in one argument, as config.k_table_text writes it, at
-# most 32,768 bytes (config.K_TABLE_MAX_BYTES), quoted for the shell; a backtest builds a table
-# from its own candidates but keeps it in its saved results only (BacktestSweep.category_k; see
-# --no-category-k-sweep below), so no command writes one out yet. A table needs the eight
+# most 32,768 bytes (config.K_TABLE_MAX_BYTES), quoted for the shell. A backtest builds a table
+# from its own candidates (BacktestSweep.category_k; see --no-category-k-sweep below), shows it
+# on the backtest page and, when it ran the option's four runs, writes it beside the page as
+# k_table.json (config.K_TABLE_FILENAME) in this same compact text, but no command reads that
+# file: a live run takes a table only from this flag or the saved defaults. A table needs the eight
 # toggles config.CATEGORY_K_FIXED_TOGGLES holds fixed (tier floors off, spread band 0-1, no
 # category or tag excluded, no minimum price movement, no sell level or minimum of days,
 # "Skip if closing within" off), saved or given, or the run exits 2 naming each one that
@@ -361,9 +363,13 @@ python3 -m kalshi_betting.backtest --no-close-sweep
 # before it (the table of every candidate until 100 have settled), at the saved live defaults'
 # size cap (or, when the run read none, at its own: 100%, which is no cap), and scores the
 # table's forecast against the run's single k. One INFO line gives the results, kept in the
-# saved run as BacktestSweep.category_k; no page shows them, and nothing writes the table out
-# for a live run. Skipping it saves the four simulations and, when no other family already
-# found the entries under those rules, one more entry pass. Backtest only — a live run
+# saved run as BacktestSweep.category_k. The backtest page's Per-category k Table section shows
+# the table, its counts and its forecast scores (none of the four runs' results yet), and when
+# the four runs exist the build that writes the page also writes the table beside it as
+# k_table.json (config.K_TABLE_FILENAME), which no live run reads. Skipping it saves the four simulations
+# and, when no other family already found the entries under those rules, one more entry pass;
+# the page then has no such section, and the run removes an earlier run's k_table.json (a
+# --dashboard-only rebuild never removes it). Backtest only — a live run
 # sizes from the per-category table saved with its live defaults, if they hold one (main.py
 # --category-k for one run)
 python3 -m kalshi_betting.backtest --no-category-k-sweep
@@ -401,7 +407,10 @@ python3 -m kalshi_betting.backtest --dashboard-only
 # drops that family (or that part of it) from the saved run, giving the page a run with that flag
 # would have built (the Sell select alone took 1.4 to 4.6 h on the last 365-day runs);
 # --no-category-k-sweep likewise drops per-category k's results (BacktestSweep.category_k),
-# which the run simulated already, so no size-cap flag narrows them
+# which the run simulated already, so no size-cap flag narrows them; the page then has no
+# Per-category k Table section, and an earlier k_table.json beside it is left as it was (a
+# rebuild never removes that file; without the flag, a rebuild whose saved run holds the four
+# runs writes it again)
 python3 -m kalshi_betting.backtest --dashboard-only --no-sell-sweep --no-rebalance-sweep
 
 # A rebuild is refused (exit 2) when the simulator's code (backtester, strategy, scanner,

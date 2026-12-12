@@ -1100,7 +1100,9 @@ class TestCloseSweepArgument:
     def test_the_help_says_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
         text = _option_help(monkeypatch, capsys, "--no-close-sweep", "--no-category-k-sweep")
         assert text.startswith("Skip the other \"Skip if closing within\" choices")
-        assert "No page shows them yet" in text
+        # The page's select that shows them, and what skipping them leaves it
+        assert ("The backtest page's \"Skip if closing within\" select shows them; skipping "
+                "them leaves that select on this run's own choice alone.") in text
         assert text.endswith("a live run applies its own saved buy_min_days_to_close "
                              "(main.py --buy-min-days-to-close for one run)")
         assert "sweep_kwargs" not in cli
@@ -1148,7 +1150,13 @@ class TestCategoryKSweepArgument:
         assert (f"once {config.CATEGORY_K_MIN_TABLE_CANDIDATES} of them "
                 "(config.CATEGORY_K_MIN_TABLE_CANDIDATES) have settled before its last "
                 "Monday") in text
-        assert "No page shows them yet" in text
+        # The page's section that shows the table, the file written beside
+        # the page (named from config, never typed), and what skipping it does
+        assert ("The backtest page's Per-category k Table section shows that table and "
+                "those scores, and once the four runs exist the table is written beside the "
+                f"page ({config.K_TABLE_FILENAME}, config.K_TABLE_FILENAME). Skipping it "
+                "leaves that section out; a full run then removes an earlier run's table "
+                "file, and with --dashboard-only that file is left as it was.") in text
         assert text.endswith("a live run sizes from the per-category table saved with its "
                              "live defaults, if they hold one (main.py --category-k for one "
                              "run)")
@@ -1631,6 +1639,17 @@ class TestDashboardHandoff:
         _run(monkeypatch)
         _, kwargs = cli["dashboard"]
         assert kwargs["risk_free"] is cli["risk_free"]
+
+    @pytest.mark.parametrize("flags", [(), ("--no-category-k-sweep",)],
+                             ids=["per-category k on", "per-category k off"])
+    def test_a_full_run_lets_the_page_remove_an_earlier_table_file(self, cli, monkeypatch,
+                                                                    flags):
+        # Whether or not the option runs: a run whose sweep holds no four runs
+        # leaves no earlier run's per-category k table beside its page (with
+        # them, the page writes their table in its place)
+        _run(monkeypatch, *flags)
+        _, kwargs = cli["dashboard"]
+        assert kwargs["remove_stale_k_table"] is True
 
     def test_the_run_closes_with_how_to_save_the_live_defaults(self, cli, monkeypatch, caplog):
         # After pointing at the page, the run says how its filter bar's
@@ -2267,16 +2286,30 @@ class TestDashboardOnly:
         pd.testing.assert_frame_equal(args[1], full_args[1])
         assert args[0] is kwargs["sweep"].primary.trades
         assert set(kwargs) == set(full_kwargs)
-        for key in set(kwargs) - {"sweep", "risk_free", "sell_workers"}:
+        for key in set(kwargs) - {"sweep", "risk_free", "sell_workers", "remove_stale_k_table"}:
             assert kwargs[key] == full_kwargs[key], key
         assert kwargs["sweep"].primary.k == full_kwargs["sweep"].primary.k
         assert kwargs["risk_free"] is rebuild["risk_free"]
         assert kwargs["sell_workers"] == 3
+        # A full run may remove an earlier run's per-category k table file;
+        # a rebuild never does
+        assert full_kwargs["remove_stale_k_table"] is True
+        assert kwargs["remove_stale_k_table"] is False
 
     def test_the_default_workers_are_the_full_runs(self, rebuild, monkeypatch):
         _run(monkeypatch, "--dashboard-only")
         assert (rebuild["dashboard"][1]["sell_workers"]
                 == rebuild["full_dashboard"][1]["sell_workers"])
+
+    @pytest.mark.parametrize("flags", [(), ("--no-category-k-sweep",)],
+                             ids=["per-category k kept", "per-category k dropped"])
+    def test_a_rebuild_never_lets_the_page_remove_the_table_file(self, rebuild, monkeypatch,
+                                                                  flags):
+        # With per-category k's results the page writes their table again;
+        # without them (dropped, or never run) an earlier run's file is left
+        _run(monkeypatch, "--dashboard-only", *flags)
+        _, kwargs = rebuild["dashboard"]
+        assert kwargs["remove_stale_k_table"] is False
 
     def test_the_rebuild_says_what_it_read(self, rebuild, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
@@ -2943,6 +2976,10 @@ class TestRebuildFromTheSavedSweep:
         assert list(data["grid_catk"]) == ["no", "maturity", "1", "7"]
         assert data["catk_digest"] == saved_golden_run.swept.category_k.table.digest
         assert rebuilt == live
+        # Beside each page, the table its section shows, as its one compact text
+        text = config.k_table_text(saved_golden_run.swept.category_k.table)
+        for _page, folder in (saved_golden_run.live_page, saved_golden_run.loaded_page):
+            assert (folder / config.K_TABLE_FILENAME).read_text(encoding="ascii") == text
 
     @pytest.mark.parametrize("off", [
         ("cap_sweep", "move_sweep", "maturity_sweep"),
@@ -2953,8 +2990,8 @@ class TestRebuildFromTheSavedSweep:
     def test_the_skip_flags_build_the_page_a_run_with_them_builds(self, saved_golden_run, off):
         flags = dict.fromkeys(off, False)
         ran = saved_golden_run.run(**flags)
-        expected = _page_and_sidecars(saved_golden_run.page(saved_golden_run.inputs_of(ran),
-                                                            "run-with-flags"))
+        expected_page = saved_golden_run.page(saved_golden_run.inputs_of(ran), "run-with-flags")
+        expected = _page_and_sidecars(expected_page)
         kept = {"cap_sweep": True, "sell_sweep": True, "rebalance_sweep": True,
                 "move_sweep": True, "maturity_sweep": True, "close_sweep": True,
                 "category_k_sweep": True}
@@ -2962,14 +2999,44 @@ class TestRebuildFromTheSavedSweep:
         loaded = saved_golden_run.loaded
         sweep, dropped = backtest._without_families(loaded["sweep"], **kept)
         assert dropped
-        rebuilt = _page_and_sidecars(saved_golden_run.page({**loaded, "sweep": sweep},
-                                                           "rebuilt-with-flags"))
+        rebuilt_page = saved_golden_run.page({**loaded, "sweep": sweep}, "rebuilt-with-flags")
+        rebuilt = _page_and_sidecars(rebuilt_page)
         assert rebuilt == expected
+        # The per-category k table file beside both pages exactly when the
+        # page holds the option's four runs
+        for _page, folder in (expected_page, rebuilt_page):
+            assert (folder / config.K_TABLE_FILENAME).exists() is ("category_k_sweep" not in off)
         # Not vacuous: each flag changes the page; without per-category k the
         # base block names none of its four runs, nor its table
         assert expected != _page_and_sidecars(saved_golden_run.live_page)
         if "category_k_sweep" in off:
             assert not {"grid_catk", "catk_cap", "catk_digest"} & set(_page_data(expected[0]))
+            # ... and the page has no Per-category k Table section, which
+            # the run's own page has
+            title = dashboard._CATEGORY_K_TITLE.encode()
+            assert title not in expected[0]
+            assert title in _page_and_sidecars(saved_golden_run.live_page)[0]
+
+    @pytest.mark.parametrize("remove", [True, False], ids=["full run", "rebuild"])
+    def test_without_the_runs_only_a_full_run_removes_an_earlier_table_file(
+            self, saved_golden_run, monkeypatch, tmp_path, remove):
+        # The saved run without per-category k's results (as
+        # --no-category-k-sweep drops them; the lazy families dropped too, for
+        # a quick page), built through the chain a full run (remove) and a
+        # rebuild (keep) share: only the full run's page removes an earlier
+        # run's table file
+        loaded = saved_golden_run.loaded
+        sweep, _ = backtest._without_families(
+            loaded["sweep"], cap_sweep=False, sell_sweep=False, rebalance_sweep=False,
+            move_sweep=False, maturity_sweep=False, close_sweep=False, category_k_sweep=False)
+        assert sweep.category_k is None
+        older = tmp_path / config.K_TABLE_FILENAME
+        older.write_text("an earlier run's table", encoding="utf-8")
+        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
+        backtest._build_pages({**loaded, "sweep": sweep}, risk_free=None, sell_workers=1,
+                              data_page=False, remove_stale_k_table=remove)
+        assert (tmp_path / config.DASHBOARD_FILENAME).exists()
+        assert older.exists() is not remove
 
     def test_the_file_holds_only_the_backtests_data(self, saved_golden_run):
         # No client, credential or other live object is pickled: every class

@@ -350,8 +350,9 @@ Notes:
     "maturity" its reader already has, simulates only the cells that
     differ: a cell whose minimum and days limit still let through every
     add-on and trim of a run no stricter (config.price_move_reached,
-    config.days_left_reached) is that run, yielded as a SameMaturity. No
-    page reads those cells yet. No other family adds to or trims held
+    config.days_left_reached) is that run, yielded as a SameMaturity. The
+    backtest page's "Rebalance until" select reads those cells
+    (dashboard._walk_maturity_cells). No other family adds to or trims held
     pairs, so a backtest never simulates one without the other.
 
     With close_sweep, it also returns the other "Skip if closing within"
@@ -361,8 +362,9 @@ Notes:
     and every scenario of the same grid at it, tier floors on and off, the
     "all" population only, never adding, trimming or selling. It too
     simulates nothing during the run; each cell is simulated when a report
-    reads it, ending its curves on the day its eager twin's ended. No page
-    reads those cells yet.
+    reads it, ending its curves on the day its eager twin's ended. The
+    backtest page's "Skip if closing within" select reads those cells
+    (dashboard._walk_close_cells).
 
     _category_k_table() builds a per-category k table (config.KTable: one k
     per Kalshi category in each band of mid spread, DR-80) from the k-hat
@@ -385,7 +387,13 @@ Notes:
     the candidates priced by a walk-forward table, returning a
     CategoryKResults on BacktestSweep.category_k (with fewer settled, it
     holds the all-time table and its counts alone). Its runs are kept there
-    alone. No page shows them yet.
+    alone. The backtest page's Per-category k Table section
+    (dashboard._section_category_k) shows the table, its counts, its
+    forecast scores and the runs' cap; the page packs the four runs' trade
+    lists as chunks but shows none of their results yet. When the four runs
+    exist, the page also writes the all-time table beside itself
+    (config.K_TABLE_FILENAME, dashboard._write_k_table); nothing here
+    writes it, and no live run reads it.
 
     An ENTRY CHECKPOINT is a moment at which the backtest may open a
     simulated trade: the weekly moment config.SCHEDULED_RUN names (Monday

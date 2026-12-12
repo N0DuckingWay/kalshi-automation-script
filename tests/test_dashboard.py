@@ -3892,7 +3892,17 @@ class TestScenarioExplorerPageSize:
     numpy 2.4.6): 4,442,374 bytes without the tier-floors-off family and
     7,885,744 with it, against 1,881,801 and 2,799,246 for the same sweep
     without the choices the same day (a page without them has no key for
-    them in its base block). Each budget is its measurement + 20%."""
+    them in its base block). Each budget is its measurement + 20%.
+
+    Per-category k's results (BacktestSweep.category_k: a table of the real
+    2026-11-22 run's shape, 13 categories, and four runs, each trading an
+    88-trade list of its own, every trade sized at a k of its own, on a
+    curve of its own) add the Per-category k Table section and a chunk file
+    per run. Measured 2026-12-11 (plotly 6.9.0, pandas 3.0.3, numpy 2.4.6),
+    without the tier-floors-off family: 2,199,966 bytes, against 1,899,514
+    for the same sweep without them the same day. The table file written
+    beside the page (config.K_TABLE_FILENAME, 5,825 bytes for this table)
+    is not counted in that total. The budget is the measurement + 20%."""
 
     PAGE_BYTES_MEASURED = 1_736_090
     BUDGET = int(PAGE_BYTES_MEASURED * 1.2)
@@ -3902,6 +3912,42 @@ class TestScenarioExplorerPageSize:
     BUDGET_CLOSE = int(PAGE_BYTES_MEASURED_CLOSE * 1.2)
     PAGE_BYTES_MEASURED_CLOSE_FAMILY = 7_885_744
     BUDGET_CLOSE_FAMILY = int(PAGE_BYTES_MEASURED_CLOSE_FAMILY * 1.2)
+    PAGE_BYTES_MEASURED_CATK = 2_199_966
+    BUDGET_CATK = int(PAGE_BYTES_MEASURED_CATK * 1.2)
+
+    @staticmethod
+    def _category_k(rng) -> backtester.CategoryKResults:
+        """
+        Per-category k's results as a long run saves them: a table of the real
+        run's shape and four runs, each trading an 88-trade list of its own,
+        every trade sized at a k of its own, on a curve of its own.
+
+        Args:
+            rng: The sweep's random generator, drawn from after the sweep.
+
+        Returns:
+            backtester.CategoryKResults: The results.
+        """
+        table = _kt_real_shaped_table()
+        runs = {}
+        for i, key in enumerate(("no", "maturity", "1", "7")):
+            walk = 10_000.0 * np.cumprod(1.0 + rng.normal(0.0, 0.01, 2459))
+            listed = [dataclasses.replace(
+                _scn_trade(profit=float(p), event_ticker=f"KXEVENT-26DEC{i}{j:02d}-ABCDEF"),
+                interval_discount=float(k))
+                for j, (p, k) in enumerate(zip(rng.normal(0.0, 20.0, 88),
+                                               rng.uniform(0.0, 1.0, 88), strict=True))]
+            runs[key] = SweepPoint(k=0.75, trades=listed,
+                                   equity_df=make_equity(list(walk), start=date(2019, 12, 31)),
+                                   spread_band=(0.0, 1.0), size_cap=0.1, tier_floors=False,
+                                   category_k_digest=table.digest)
+        return backtester.CategoryKResults(
+            table=table, runs=runs, first_walk_forward_day=date(2021, 3, 2),
+            last_monday=date(2026, 9, 21), all_time_mondays=61, candidates=1397,
+            table_candidates=1397, no_category=0, settled_before_last_monday=1350,
+            cells_at_zero=2, cells_at_one=11, size_cap=0.1, cap_source="saved live defaults",
+            single_k=0.75, table_score_sums=(201.0, 709.4), single_k_score_sums=(187.0, 580.2),
+            scored=1265, left_all_time=132)
 
     @staticmethod
     def _sweep(family: bool) -> tuple:
@@ -4049,6 +4095,32 @@ class TestScenarioExplorerPageSize:
         size = _dashboard_bytes(out_path)
         budget = self.BUDGET_CLOSE_FAMILY if family else self.BUDGET_CLOSE
         assert size <= budget, f"page was {size} bytes"
+
+    def test_per_category_k_s_four_runs_stay_under_budget(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
+        monkeypatch.setattr(dashboard.yf, "download",
+                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
+        sweep, rng = self._sweep(False)
+        # Drawn after the sweep, so the rest of the page is the same either way
+        sweep = dataclasses.replace(sweep, category_k=self._category_k(rng))
+        out_path = dashboard.generate_dashboard(
+            sweep.primary.trades, sweep.primary.equity_df, date(2020, 1, 1), 10_000.0,
+            sweep=sweep)
+        page = _read_page(out_path)
+        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
+        # A chunk per run past the walk's 13, each a file beside the page;
+        # the section, with its 13 categories' rows and its scores
+        assert len(chunks) == 13 + 4
+        assert list(data["grid_catk"]) == ["no", "maturity", "1", "7"]
+        section = _catk_section(page)
+        assert len(_catk_rows(section, "catk-table")) == 2 + 13 + 1
+        assert "catk-scores" in section
+        # The page and its chunk files together
+        size = _dashboard_bytes(out_path)
+        assert size <= self.BUDGET_CATK, f"page was {size} bytes"
+        # The table file beside the page, which that total leaves out
+        assert ((tmp_path / config.K_TABLE_FILENAME).stat().st_size
+                == TestKTableFile.SHAPED_TABLE_BYTES)
 
 
 class TestMedianReturns:
@@ -19484,14 +19556,17 @@ class TestParkedChunks:
     # ─── A Ctrl-C between the build's steps ───────────────────────────────────
 
     @pytest.mark.parametrize("window", ["the lost bar's warning", "between header and page",
+                                        "the saved table's check",
                                         "the parking folder just made"])
     def test_a_ctrl_c_between_the_build_s_steps_leaves_nothing_parked(
             self, monkeypatch, tmp_path, window):
         # A Ctrl-C at the few points that lie outside the walk, the header and
         # the page's write while chunks are parked: while the WARNING that the
-        # bar was lost is logged, as the temporary page is named, and the
-        # instant the parking folder exists. The interruption reaches the
-        # caller, and no parking folder (nor build folder) is left
+        # bar was lost is logged, as the temporary page is named, as the page
+        # checks whether the saved live defaults hold a per-category k table
+        # (for the captions that say what live sizing reads), and the instant
+        # the parking folder exists. The interruption reaches the caller, and
+        # no parking folder (nor build folder) is left
         root = tmp_path / config.DASHBOARD_FILES_DIRNAME
         if window == "the lost bar's warning":
             # The walk files the primary under chunk 1 after parking chunks,
@@ -19522,6 +19597,27 @@ class TestParkedChunks:
                 return real_getpid()
 
             monkeypatch.setattr(os, "getpid", getpid)
+        elif window == "the saved table's check":
+            # generate_dashboard's own check, beside the header's live-rule
+            # line (the Interval Discount section asks too, while the page
+            # is written, which this leaves alone)
+            real_read = dashboard._live_k_read
+
+            def live_k_read(sweep):
+                """
+                Raise KeyboardInterrupt when generate_dashboard itself asks.
+
+                Args:
+                    sweep: The run's sweep, handed on to the real check.
+
+                Returns:
+                    str: What the real check returns, for any other caller.
+                """
+                if sys._getframe(1).f_code.co_name == "generate_dashboard":
+                    raise KeyboardInterrupt
+                return real_read(sweep)
+
+            monkeypatch.setattr(dashboard, "_live_k_read", live_k_read)
         else:
             real_mkdir = Path.mkdir
 
@@ -19533,7 +19629,7 @@ class TestParkedChunks:
             monkeypatch.setattr(Path, "mkdir", mkdir)
         with pytest.raises(KeyboardInterrupt):
             _kc_page(monkeypatch, tmp_path, _kc_sweep_tiers())
-        if window == "between header and page":
+        if window in ("between header and page", "the saved table's check"):
             # The build folder was made (with the builds' lock file) and removed
             assert self._entries(root) == [".lock"]
         else:
@@ -26738,7 +26834,9 @@ class TestCategoryKChunks:
     page shows none of the runs: only the Exclude menus list a category or
     tag only they traded (at 0 trades), and the shared row table ("rows")
     gains their best and worst rows, which name each trade's k, at its end.
-    A run that cannot be packed costs the four runs alone."""
+    A run that cannot be packed costs the four runs alone. Without the runs
+    the page packs nothing of the option and differs from a page without it
+    only by the Per-category k Table section (TestCategoryKSection)."""
 
     def test_the_runs_are_packed_after_the_walk_and_named_by_run(self, monkeypatch, tmp_path):
         sweep = _ck_sweep()
@@ -26941,10 +27039,15 @@ class TestCategoryKChunks:
         assert [cap["value"] for cap in base["caps"]] == [0.05, 0.2, 1.0]
         assert base["catk_cap"] == index
 
-    def test_without_the_runs_the_page_is_the_page_without_the_option(
+    def test_without_the_runs_the_page_adds_only_the_table_section(
             self, monkeypatch, tmp_path):
         plain = _ck_page(monkeypatch, tmp_path / "plain", _kc_sweep())
         unrun = _ck_page(monkeypatch, tmp_path / "unrun", _ck_sweep(runs=False))
+        # The one difference: the Per-category k Table section, which shows
+        # the table and says the option was not run
+        section = dashboard._section_category_k(_ck_sweep(runs=False))
+        assert "Not run, and not offered for live trading." in section
+        assert unrun.count(section) == 1 and dashboard._CATEGORY_K_TITLE not in plain
         for page in (plain, unrun):
             assert not set(_CK_BASE_KEYS) & set(TestFilterPage._data(page))
         # The same chunks, the same files and the same base block but for the
@@ -26955,9 +27058,9 @@ class TestCategoryKChunks:
         blocks = {name: _packed_blocks(page) for name, page in (("p", plain), ("u", unrun))}
         folders = {name: b["dash-data"].pop("sidecar_dir") for name, b in blocks.items()}
         assert blocks["u"] == blocks["p"]
-        # ... and the same page around its packed blocks
+        # ... and the same page around its packed blocks, but for the section
         packed = re.compile(r'(data-encoding="gzip\+base64">)[^<]*(</script>)')
-        assert (packed.sub(r"\1\2", unrun).replace(folders["u"], "")
+        assert (packed.sub(r"\1\2", unrun).replace(folders["u"], "").replace(section, "")
                 == packed.sub(r"\1\2", plain).replace(folders["p"], ""))
         # ... and _filter_payload ships none of the keys unless handed the ids
         _, _, base, _ = _flt_payload(_ck_sweep(), series=_FLT_SERIES_TIERS)
@@ -27078,3 +27181,891 @@ class TestOwnKPricing:
         again = chunker._chunk(0, 0, None, list(trades), curve, False, phase="catk_7",
                                own_k=True)
         assert (single, own, again) == (0, 1, 1)
+
+
+# ─── The Per-category k Table section ───────────────────────────────────────
+
+def _catk_section(page: str) -> str:
+    """
+    Cut the Per-category k Table section out of a whole page.
+
+    Args:
+        page (str): The page's HTML.
+
+    Returns:
+        str: From the section's heading to the Scenario Explorer's.
+    """
+    start = page.index(f"\n{dashboard._CATEGORY_K_TITLE}\n</div>")
+    return page[start:page.index("\nScenario Explorer\n</div>", start)]
+
+
+def _catk_rows(section: str, table_id: str) -> list[list[str]]:
+    """
+    Read one table of the section as rows of cell texts.
+
+    Each cell's lines (split at <br>) are joined with "|", every tag is
+    dropped and every entity unescaped, so a category cell reads
+    "0.60|40 candidates" and a cell with marks "0.70|0 candidates|band k".
+
+    Args:
+        section (str): The section's HTML.
+        table_id (str): The table's id ("catk-table" or "catk-scores").
+
+    Returns:
+        list[list[str]]: One list per row, header rows included.
+    """
+    table = re.search(rf"<table id='{table_id}'.*?</table>", section, re.S).group(0)
+    rows = []
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", table, re.S):
+        cells = re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S)
+        rows.append([html.unescape(re.sub(r"<[^>]+>", "", cell.replace("<br>", "|")))
+                     for cell in cells])
+    return rows
+
+
+def _catk_titles(section: str) -> list[str]:
+    """
+    Read the hover texts of the section's k table's cells, in order.
+
+    Args:
+        section (str): The section's HTML.
+
+    Returns:
+        list[str]: Each cell's title, entities unescaped: the category rows'
+            cells first, row by row, then the band row's.
+    """
+    table = re.search(r"<table id='catk-table'.*?</table>", section, re.S).group(0)
+    return [html.unescape(t) for t in re.findall(r'<td style="[^"]*" title="([^"]*)"', table)]
+
+
+def _catk_plain(section: str) -> str:
+    """
+    Read the section as plain text.
+
+    Args:
+        section (str): The section's HTML (or a whole page's).
+
+    Returns:
+        str: Its text with every tag dropped, entities unescaped and every
+            run of white space one space.
+    """
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", section)))
+
+
+def _catk_cell_text(cell: config.KCell) -> str:
+    """
+    Write a cell of the k table as _catk_rows reads it: its k and its count, no marks.
+
+    Args:
+        cell (config.KCell): The cell.
+
+    Returns:
+        str: E.g. "0.60|40 candidates".
+    """
+    return (f"{dashboard._category_k_value_text(cell.k)}|"
+            f"{cell.count:,} candidate{'' if cell.count == 1 else 's'}")
+
+
+class TestCategoryKSection:
+    """dashboard._section_category_k: the per-category k table the run built
+    (BacktestSweep.category_k), one row per Kalshi category and a column per
+    mid-spread band, each cell its k and candidate count with a mark where
+    it borrows its band's or the overall k or sits at k = 0 or 1, then the
+    table's counts, and, when the option was run, the walk-forward tables'
+    first day, the forecast scores beside the single k's, the candidates
+    they leave out and the runs' cap; when it was not run, why. Every figure
+    is the results' own. A sweep with no results gives no section at all, so
+    a page built without the option is unchanged."""
+
+    _BANDS = ["0-0.2", "0.2-0.4", "0.4-0.6", "0.6-0.8", "0.8-1"]
+
+    @staticmethod
+    def _section(results) -> str:
+        """The section of _kc_sweep() carrying these results."""
+        return dashboard._section_category_k(dataclasses.replace(_kc_sweep(),
+                                                                 category_k=results))
+
+    def test_the_band_labels_are_the_bands_config_files_spreads_in(self, monkeypatch):
+        labels = [dashboard._category_k_band_label(b)
+                  for b in range(config.CATEGORY_K_BAND_COUNT)]
+        assert labels == self._BANDS
+        # Each label's middle falls in its own band
+        for band, label in enumerate(labels):
+            low, high = (float(x) for x in label.split("-"))
+            assert config.category_k_band((low + high) / 2) == band
+        # config's own label for a band, without its "band ", so it is built
+        # from config's width, never typed
+        for band in range(config.CATEGORY_K_BAND_COUNT):
+            assert config._k_band_text(band) == f"band {labels[band]}"
+        monkeypatch.setattr(config, "CATEGORY_K_BAND_WIDTH", 0.25)
+        assert dashboard._category_k_band_label(3) == "0.75-1"
+
+    # Two decimals for a measured k (0.6234 reads "0.62"), but never 0.00 or
+    # 1.00 for a k that is not exactly 0 or 1: more places, up to six, then
+    # the exact number
+    @pytest.mark.parametrize(("k", "text"), [
+        (0.6, "0.60"), (0.6234, "0.62"), (0.004, "0.004"), (0.996, "0.996"),
+        (0.0, "0.00"), (1.0, "1.00"), (0.9999999, "0.9999999"), (1e-9, "1e-09")])
+    def test_a_k_never_reads_as_an_end_it_is_not(self, k, text):
+        assert dashboard._category_k_value_text(k) == text
+
+    def test_the_section_shows_the_results_figures(self):
+        results = _ck_results()
+        section = self._section(results)
+        plain = _catk_plain(section)
+        assert section.startswith(dashboard._SECTION_STYLE.format(
+            title="Per-category k Table"))
+        table = results.table
+        # The table: two header rows, a row per category by name, then the band row
+        rows = _catk_rows(section, "catk-table")
+        assert rows[0] == ["Category", "Mid spread"] and rows[1] == self._BANDS
+        assert [row[0] for row in rows[2:]] == ["Climate", "Sports", "All categories"]
+        for (_name, cells), row in zip(table.cells, rows[2:4], strict=True):
+            assert row[1:] == [_catk_cell_text(cell) for cell in cells] == [
+                "0.60|40 candidates"] * 5
+        assert rows[4][1:] == [_catk_cell_text(cell) for cell in table.bands] == [
+            "0.60|100 candidates"] * 5
+        # Every cell here uses its own k-hat: in bold, with no mark
+        assert section.count("<b>0.60</b>") == 15
+        # The KPI cards
+        assert "Overall k" in section and "k̂ of all 500 candidates" in plain
+        assert "Candidates 150 of 160 measured" in plain
+        assert "Cells at own k 10 of 10" in plain
+        # The counts under the table
+        assert (f"Table {table.digest}, measured on backtest candidates, tier floors off, "
+                "spread band 0-1. It counts 150 of the 160 candidates measured") in plain
+        assert "4 of them have no listed category" in plain
+        assert ("only when it holds at least 12 candidates, the 30th percentile of the counts "
+                "of the cells that hold any") in plain
+        assert "Of the 10 category cells, 0 are at k = 0 and 0 at k = 1." in plain
+        # The walk-forward tables
+        assert ("From Jan 13, 2026, once 100 candidates had settled, each Monday of the "
+                "option's runs read a table built only from candidates settled before it. "
+                "The 2 Mondays before that read the all-time table") in plain
+        # The scores, the results' own, beside the single k's
+        assert results.table_scores == (0.125, 0.4)
+        assert results.single_k_scores == (0.13, 0.42)
+        assert _catk_rows(section, "catk-scores") == [
+            ["Forecast", "Brier score", "Log loss"],
+            ["Per-category k (each Monday's table)",
+             *dashboard._forecast_score_texts(results.table_scores)],
+            ["Single k = 0.75", *dashboard._forecast_score_texts(results.single_k_scores)]]
+        assert _catk_rows(section, "catk-scores")[1][1:] == ["0.1250", "0.4000"]
+        assert "The forecast scored over 100 candidates priced by a walk-forward table" in plain
+        assert ("Left out of both: 10 with no mid-spread band, 46 priced by the all-time "
+                "table (it counts their own outcome), 4 with no listed category and 0 with no "
+                "table that day") in plain
+        # The runs' cap and where it came from
+        assert ("This backtest ran per-category k 4 ways (Rebalance no, and Rebalance yes "
+                "until maturity, until 1 day before maturity and until 7 days before "
+                "maturity), each with a 20% cap per trade (saved live defaults); this page "
+                "does not show their results.") in plain
+        assert "Not run" not in plain
+        assert plain.rstrip().endswith(
+            "Recommendation only: live runs read the per-category k setting saved with the "
+            "live defaults (main.py --category-k / --no-category-k overrides it for one run), "
+            "never this page.")
+
+    def test_the_runs_cap_and_its_source_are_the_results(self):
+        results = dataclasses.replace(_ck_results(size_cap=1.0), cap_source="the run's own")
+        plain = _catk_plain(self._section(results))
+        assert "each with no per-trade cap (the run's own)" in plain
+        results = dataclasses.replace(_ck_results(size_cap=0.05),
+                                      runs={"no": _ck_results().runs["no"]})
+        plain = _catk_plain(self._section(results))
+        assert "ran per-category k once (Rebalance no), each with a 5% cap per trade" in plain
+
+    def test_the_walk_forward_count_is_the_one_the_run_applied(self, monkeypatch):
+        # backtester's own binding, which the run's builder reads
+        monkeypatch.setattr(backtester, "CATEGORY_K_MIN_TABLE_CANDIDATES", 1)
+        assert "once 1 candidate had settled" in _catk_plain(self._section(_ck_results()))
+        monkeypatch.setattr(backtester, "CATEGORY_K_MIN_TABLE_CANDIDATES", 7)
+        assert "which needs 7 of them" in _catk_plain(self._section(_ck_results(runs=False)))
+
+    @pytest.mark.parametrize(("mondays", "words"), [
+        (0, "No Monday came before that, so none read the all-time table"),
+        (1, "The Monday before that read the all-time table"),
+        (12, "The 12 Mondays before that read the all-time table")])
+    def test_the_mondays_before_are_counted(self, mondays, words):
+        results = dataclasses.replace(_ck_results(), all_time_mondays=mondays)
+        assert words in _catk_plain(self._section(results))
+
+    def test_the_marks_and_hover_texts(self):
+        def cell(count, measured, k, source):
+            """One cell of the table."""
+            return config.KCell(count=count, measured=measured, k=k, source=source)
+
+        # Band 1 holds no candidate (the overall k); band 2 measured over 1
+        # (held at 1); band 3 measured 0
+        bands = (cell(100, 0.5, 0.5, "own"), cell(0, None, 0.7, "overall"),
+                 cell(50, 1.4, 1.0, "own"), cell(30, 0.0, 0.0, "own"),
+                 cell(20, 0.6, 0.6, "own"))
+        sports = (cell(20, 0.004, 0.004, "own"), cell(0, None, 0.7, "band"),
+                  cell(15, 1.3, 1.0, "own"), cell(5, 0.2, 0.0, "band"),
+                  cell(13, 0.996, 0.996, "own"))
+        table = config.KTable(cells=(("Sports", sports),), bands=bands,
+                              overall=cell(200, 0.7, 0.7, "own"), min_count=12.0,
+                              built_from="a hand-built table")
+        results = dataclasses.replace(_ck_results(), table=table, cells_at_zero=1,
+                                      cells_at_one=1)
+        section = self._section(results)
+        rows = _catk_rows(section, "catk-table")
+        assert rows[2] == ["Sports", "0.004|20 candidates", "0.70|0 candidates|band k",
+                           "1.00|15 candidates|never bought",
+                           "0.00|5 candidates|band k|full cap", "0.996|13 candidates"]
+        assert rows[3] == ["All categories", "0.50|100 candidates",
+                           "0.70|0 candidates|overall k", "1.00|50 candidates|never bought",
+                           "0.00|30 candidates|full cap", "0.60|20 candidates"]
+        # Bold marks a cell's own k-hat only
+        assert re.findall(r"<b>([0-9.]+)</b>", section) == [
+            "0.004", "1.00", "0.996", "0.50", "1.00", "0.00", "0.60"]
+        titles = _catk_titles(section)
+        assert titles[0] == ("Sports, mid spread 0-0.2: 20 candidates, at least the 12 a cell "
+                             "needs, so it uses its own k̂, 0.004.")
+        assert titles[1] == ("Sports, mid spread 0.2-0.4: no candidates, so it uses its "
+                             "band's k.")
+        assert titles[2] == ("Sports, mid spread 0.4-0.6: 15 candidates, at least the 12 a "
+                             "cell needs, so it uses its own k̂, 1.300, held at 1. At k = 1 "
+                             "its pairs are never bought.")
+        assert titles[3] == ("Sports, mid spread 0.6-0.8: 5 candidates, fewer than the 12 a "
+                             "cell needs, so it uses its band's k (its own k̂ is 0.200). At "
+                             "k = 0 its pairs read as sure to pay, so each is bought at the "
+                             "full size cap.")
+        assert titles[6] == ("All categories, mid spread 0.2-0.4: no candidates, so it uses "
+                             "the overall k.")
+        assert titles[5] == ("All categories, mid spread 0-0.2: 100 candidates of every "
+                             "category, whose k̂ is 0.500.")
+        plain = _catk_plain(section)
+        assert "Cells at own k 3 of 5" in plain
+        assert "Of the 5 category cells, 1 is at k = 0 and 1 at k = 1." in plain
+        assert "Overall k 0.70 k̂ of all 200 candidates" in plain
+
+    # A cell uses its own k-hat with at least one candidate and at least the
+    # table's min_count, a percentile often a fraction: a whole count meets
+    # it from the next whole number up
+    @pytest.mark.parametrize(("min_count", "needed"), [
+        (12.0, 12), (12.3, 13), (5.4, 6), (1.0, 1), (0.4, 1), (0.0, 1),
+        (3.0000000000000004, 4)])
+    def test_the_fewest_candidates_a_cell_needs_is_a_whole_count(self, min_count, needed):
+        assert dashboard._category_k_needed(min_count) == needed
+
+    def test_a_fractional_percentile_reads_as_a_whole_count(self):
+        def cell(count, measured, k, source):
+            """One cell of the table."""
+            return config.KCell(count=count, measured=measured, k=k, source=source)
+
+        bands = (cell(100, 0.5, 0.5, "own"),) * 5
+        # 13 candidates meet 12.3; 12 do not, so that cell uses its band's k
+        sports = (cell(13, 0.6, 0.6, "own"), cell(12, 0.2, 0.5, "band"),
+                  *(cell(0, None, 0.5, "band"),) * 3)
+        table = config.KTable(cells=(("Sports", sports),), bands=bands, overall=bands[0],
+                              min_count=12.3, built_from="a hand-built table")
+        section = self._section(dataclasses.replace(_ck_results(), table=table))
+        plain = _catk_plain(section)
+        assert ("A category's cell uses its own k̂ (in bold) only when it holds at least 13 "
+                "candidates, since the 30th percentile of the counts of the cells that hold "
+                "any is 12.3;") in plain
+        titles = _catk_titles(section)
+        assert titles[0] == ("Sports, mid spread 0-0.2: 13 candidates, at least the 13 a cell "
+                             "needs, so it uses its own k̂, 0.600.")
+        assert titles[1] == ("Sports, mid spread 0.2-0.4: 12 candidates, fewer than the 13 a "
+                             "cell needs, so it uses its band's k (its own k̂ is 0.200).")
+        # No count of candidates is a fraction
+        assert "12.3 candidates" not in plain and "12.3 a cell" not in " ".join(titles)
+
+    def test_a_percentile_just_over_a_whole_number_is_named_in_full(self):
+        # numpy's linear percentile can land a sliver above a whole number
+        # (5.000000000000001 where the counts give 5): six digits would read
+        # "is 5" beside "at least 6", so the legend names every digit
+        def cell(count, measured, k, source):
+            """One cell of the table."""
+            return config.KCell(count=count, measured=measured, k=k, source=source)
+
+        bands = (cell(100, 0.5, 0.5, "own"),) * 5
+        sports = (cell(6, 0.6, 0.6, "own"), cell(4, 0.2, 0.5, "band"),
+                  *(cell(0, None, 0.5, "band"),) * 3)
+        table = config.KTable(cells=(("Sports", sports),), bands=bands, overall=bands[0],
+                              min_count=5.000000000000001, built_from="a hand-built table")
+        plain = _catk_plain(self._section(dataclasses.replace(_ck_results(), table=table)))
+        assert ("only when it holds at least 6 candidates, since the 30th percentile of the "
+                "counts of the cells that hold any is 5.000000000000001;") in plain
+        # A sliver below a whole number rounds onto it, as the count does
+        table = dataclasses.replace(table, min_count=5.999999999999999)
+        plain = _catk_plain(self._section(dataclasses.replace(_ck_results(), table=table)))
+        assert ("only when it holds at least 6 candidates, since the 30th percentile of the "
+                "counts of the cells that hold any is 6;") in plain
+
+    def test_a_table_naming_no_category(self):
+        bands = (config.KCell(count=10, measured=0.5, k=0.5, source="own"),) * 5
+        table = config.KTable(cells=(), bands=bands, overall=bands[0], min_count=0.0,
+                              built_from="no categories")
+        plain = _catk_plain(self._section(dataclasses.replace(
+            _ck_results(), table=table, no_category=150)))
+        assert "The table names no category, so every pair uses its band's k" in plain
+        assert "category cells," not in plain
+        assert "150 of them have no listed category" in plain
+
+    def test_the_option_not_run(self):
+        results = _ck_results(runs=False)
+        section = self._section(results)
+        plain = _catk_plain(section)
+        assert ("Not run, and not offered for live trading. Each Monday, a per-category k run "
+                "reads a table built only from candidates settled before it (a walk-forward "
+                "table), which needs 100 of them; only 30 candidates settled before this "
+                "run's last Monday (Jan 19, 2026), so no Monday could read one") in plain
+        # The table and its counts are still shown
+        assert _catk_rows(section, "catk-table")[2][0] == "Climate"
+        assert "It counts 38 of the 40 candidates measured" in plain
+        assert "2 of them have no listed category" in plain
+        # ... and nothing of the runs or the scores
+        assert "catk-scores" not in section and "ran per-category k" not in plain
+        assert "From " not in plain
+        none = dataclasses.replace(results, last_monday=None)
+        assert "this run's window holds no Monday checkpoint, so no Monday could read one" in (
+            _catk_plain(self._section(none)))
+
+    def test_nothing_scored_says_so(self):
+        results = dataclasses.replace(_ck_results(), table_score_sums=None,
+                                      single_k_score_sums=None, scored=0, left_all_time=150)
+        section = self._section(results)
+        assert "catk-scores" not in section
+        plain = _catk_plain(section)
+        assert ("No forecast was scored: no candidate was priced by a walk-forward table "
+                "with a mid-spread band, a listed category and a table that day.") in plain
+        assert "150 priced by the all-time table" in plain
+
+    def test_every_name_is_escaped(self):
+        names = ("<b>A&B</b>", "it's \"x\"")
+        table = make_k_table(0.6, categories=names, built_from="<i>runs</i> & more")
+        section = self._section(dataclasses.replace(_ck_results(), table=table,
+                                                    cap_source='<u>src</u> & "q"'))
+        assert "<b>A&B</b>" not in section and "<i>runs</i>" not in section
+        # The runs' cap source, in the runs sentence
+        assert "<u>src</u>" not in section
+        assert "(&lt;u&gt;src&lt;/u&gt; &amp; &quot;q&quot;)" in section
+        assert '20% cap per trade (<u>src</u> & "q")' in _catk_plain(section)
+        assert "&lt;b&gt;A&amp;B&lt;/b&gt;" in section
+        assert "&lt;i&gt;runs&lt;/i&gt; &amp; more" in section
+        # Inside a hover text too, quotes included
+        assert "it&#x27;s &quot;x&quot;, mid spread 0-0.2" in section
+        assert [row[0] for row in _catk_rows(section, "catk-table")[2:4]] == sorted(names)
+        assert _catk_titles(section)[0].startswith("<b>A&B</b>, mid spread 0-0.2:")
+
+    def test_no_results_no_section(self, monkeypatch, tmp_path):
+        assert dashboard._section_category_k(None) == ""
+        assert dashboard._section_category_k(_kc_sweep()) == ""
+        plain = _ck_page(monkeypatch, tmp_path / "plain", _kc_sweep())
+        assert dashboard._CATEGORY_K_TITLE not in plain
+        # With results it sits after the k-hat breakdown, before the explorer
+        page = _ck_page(monkeypatch, tmp_path / "catk", _ck_sweep())
+
+        def heading(title: str) -> int:
+            """
+            Find a section's heading on the page.
+
+            Args:
+                title (str): The section's title.
+
+            Returns:
+                int: Where its heading starts.
+            """
+            return page.index(f"\n{title}\n</div>")
+        assert (heading("Empirical k̂ by Category, Tag and Spread Band")
+                < heading("Per-category k Table") < heading("Scenario Explorer"))
+        # The page carries the section exactly as the builder renders it
+        assert dashboard._section_category_k(_ck_sweep()) in page
+
+
+class TestLiveRuleWithATable:
+    """_live_rule_html when the saved live defaults hold a per-category k table:
+    a live run sizes each pair from that table, which no single-k scenario of
+    the filter bar does, so the line names the table
+    (backtester._live_sizing_note), never a k or Size cap of the bar, says the
+    page shows the rule's other settings but not its sizing where it shows
+    the rule, and points at the Per-category k Table section only on a page
+    that has it. The page's three captions that say what live sizing reads
+    (under the k-hat cards, in the Interval Discount section and in the k-hat
+    breakdown) name the saved table too, never the saved k."""
+
+    _CLAUSE = ("; every scenario this page shows sizes each pair at one k, so it shows this "
+               "rule's other settings but not its sizing")
+
+    @staticmethod
+    def _header() -> "TestLiveRuleHeader":
+        """
+        Borrow TestLiveRuleHeader's sweep, bar and line helpers.
+
+        Returns:
+            TestLiveRuleHeader: An instance whose _sweep, _bar and _text
+                build a sweep, a bar and the live-rule line's text.
+        """
+        return TestLiveRuleHeader()
+
+    def test_no_k_or_cap_of_the_bar_is_named(self):
+        header = self._header()
+        bar = header._bar(ks=(0.75, 0.8), caps=(0.2, 0.1))
+        single = header._sweep(live_sizing=(0.8, 0.1))
+        # Without a table, the bar's k and cap show the saved sizing
+        assert header._text(single, bar).endswith(
+            "; choose k = 0.80 and Size cap 10% in the filter bar to see it")
+        table = make_k_table(0.6)
+        sweep = dataclasses.replace(single, live_category_k=table)
+        note = backtester._live_sizing_note(sweep)
+        assert note == (f"; live runs size each pair from the saved per-category table "
+                        f"{table.digest}; its k is unused, and the live defaults cap each "
+                        "trade at 10%, where this run's primary capped it at 20%")
+        text = header._text(sweep, bar)
+        assert text.endswith(f"— this run's primary{html.escape(note, quote=False)}"
+                             f"{self._CLAUSE}")
+        assert "choose k" not in text and "Size cap" not in text
+        # Even at the run's own k and cap, the note and the clause stand
+        own = dataclasses.replace(header._sweep(live_sizing=(0.75, 0.2)), live_category_k=table)
+        assert header._text(own, bar).endswith(
+            f"its k is unused{self._CLAUSE}")
+
+    def test_a_page_that_does_not_show_the_rule_adds_no_clause(self):
+        header = self._header()
+        table = make_k_table(0.6)
+        sweep = dataclasses.replace(
+            header._sweep(live_spread_band=(0.3, 0.6), live_sizing=(0.8, 0.1),
+                          calibrations_by_band={(0.0, 1.0): None}), live_category_k=table)
+        text = header._text(sweep, header._bar(ks=(0.75, 0.8), caps=(0.2, 0.1)))
+        assert text.endswith("its k is unused, and the live defaults cap each trade at 10%, "
+                             "where this run's primary capped it at 20%")
+        assert "— not simulated by this run" in text and "every scenario" not in text
+
+    def test_the_section_is_pointed_at_only_when_the_page_has_it(self):
+        header = self._header()
+        bar = header._bar()
+        results = _ck_results()
+        saved = header._sweep(live_sizing=(0.75, 0.2))
+        # The run built the saved table itself
+        same = dataclasses.replace(saved, live_category_k=results.table, category_k=results)
+        assert header._text(same, bar).endswith(
+            f"{self._CLAUSE}; the Per-category k Table section below shows the table this "
+            "run built, which is the saved one")
+        # Another table was saved
+        other = dataclasses.replace(same, live_category_k=make_k_table(0.7))
+        assert header._text(other, bar).endswith(
+            f"{self._CLAUSE}; the Per-category k Table section below shows the table this "
+            f"run built, {results.table.digest}, not the saved one")
+        # No results, no section: no pointer
+        assert header._text(dataclasses.replace(other, category_k=None), bar).endswith(
+            f"its k is unused{self._CLAUSE}")
+        # A page that does not show the rule still points at the section
+        hidden = dataclasses.replace(
+            header._sweep(live_spread_band=(0.3, 0.6), calibrations_by_band={(0.0, 1.0): None},
+                          live_sizing=(0.75, 0.2)),
+            live_category_k=make_k_table(0.7), category_k=results)
+        assert header._text(hidden, bar).endswith(
+            "its k is unused; the Per-category k Table section below shows the table this "
+            f"run built, {results.table.digest}, not the saved one")
+
+    def test_what_live_sizing_reads(self):
+        header = self._header()
+        single = header._sweep(live_sizing=(0.8, 0.1))
+        assert dashboard._live_k_read(None) == dashboard._LIVE_K_READ
+        assert dashboard._live_k_read(single) == dashboard._LIVE_K_READ
+        table = dataclasses.replace(single, live_category_k=make_k_table(0.6))
+        assert dashboard._live_k_read(table) == dashboard._LIVE_TABLE_K_READ == (
+            "each pair's k from the per-category k table saved with the live defaults, never "
+            "their k (main.py --category-k / --no-category-k overrides the table for one run)")
+        # The run's own results, without a saved table, name the saved k
+        assert dashboard._live_k_read(dataclasses.replace(
+            single, category_k=_ck_results())) == dashboard._LIVE_K_READ
+        # The k-hat cards' caption ends on it; with the saved k it is the
+        # constant every page without a saved table carries
+        assert dashboard._khat_cards_caption(dashboard._LIVE_K_READ) == (
+            dashboard._KHAT_CARDS_CAPTION)
+        assert dashboard._khat_cards_caption(dashboard._LIVE_TABLE_K_READ).endswith(
+            f"Recommendation only: live sizing reads {dashboard._LIVE_TABLE_K_READ}.</p>")
+        # The k-hat breakdown's intro, even when its data could not be built
+        assert (f"sizing reads {dashboard._LIVE_TABLE_K_READ}." in
+                dashboard._section_khat(None, 0.75, live_table=True))
+        assert dashboard._LIVE_TABLE_K_READ not in dashboard._section_khat(None, 0.75)
+
+    def test_results_without_a_saved_table_change_nothing(self):
+        header = self._header()
+        bar = header._bar(ks=(0.75, 0.8), caps=(0.2, 0.1))
+        sweep = header._sweep(live_sizing=(0.8, 0.1))
+        with_results = dataclasses.replace(sweep, category_k=_ck_results())
+        assert header._text(with_results, bar) == header._text(sweep, bar)
+
+    # The selling golden fixture's series filed under Kalshi categories, as
+    # tests/test_backtest.py's _GOLDEN_LISTING files them
+    _LISTING = {
+        "EVA": ("Politics", ("Elections",)), "EVB": ("Politics", ("Elections",)),
+        "KXSTARSHIP": ("Science and Technology", ("Space",)),
+        "SERA": ("Sports", ("Soccer",)), "SERB": ("Sports", ("Soccer",)),
+        "RAINA": ("Climate and Weather", ("Rain",)), "RAINB": ("Climate and Weather", ("Rain",)),
+        "SNOWA": ("Climate and Weather", ("Snow",)), "SNOWB": ("Climate and Weather", ("Snow",)),
+        "HAILA": ("Climate and Weather", ()), "HAILB": ("Climate and Weather", ()),
+    }
+
+    @staticmethod
+    def _rule_line(page: str) -> str:
+        """The page's live-rule line, its tags dropped and entities unescaped."""
+        start = page.index('<p style="color:#616161; font-size:14px;">Live rule')
+        return html.unescape(re.sub(r"<[^>]+>", "", page[start:page.index("</p>", start)]))
+
+    @pytest.mark.usefixtures("pre_toggle_defaults")
+    def test_a_golden_page_with_a_saved_table(self, monkeypatch, tmp_path):
+        # Saved defaults sizing from a table; a real run of the selling golden
+        # fixture with per-category k on (its four runs, on the fixture's few
+        # candidates once backtester's own 100 is 1)
+        saved_table = make_k_table(0.6)
+        config.save_live_defaults(dataclasses.replace(
+            config.LIVE_DEFAULTS_SEED, category_k=saved_table,
+            **config.CATEGORY_K_FIXED_TOGGLES), source="")
+        golden = _tb._SellingGolden()
+        golden._patch(monkeypatch)
+        monkeypatch.setattr(backtester, "SPREAD_BAND_SWEEP_FLOORS", (0.0,))
+        monkeypatch.setattr(backtester, "SPREAD_BAND_SWEEP_CEILINGS", (1.0,))
+        monkeypatch.setattr(backtester, "INTERVAL_DISCOUNT_SWEEP", (0.5,))
+        monkeypatch.setattr(backtester, "CATEGORY_K_MIN_TABLE_CANDIDATES", 1)
+        run = backtester.run_backtest_sweep(
+            MagicMock(), MagicMock(), golden._START, 10_000.0, same_event_ladders=True,
+            interval_discount=0.5, band_sweep=True, tier_off_sweep=True, cap_sweep=True,
+            category_k_sweep=True, series_categories=dict(self._LISTING))
+        results = run.category_k
+        assert run.live_category_k == saved_table
+        assert results is not None and results.runs is not None
+        assert results.table.digest != saved_table.digest
+        monkeypatch.setattr(dashboard.yf, "download",
+                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
+
+        def page_of(sweep, folder: str) -> str:
+            """The whole page of one sweep, in a folder of its own."""
+            (tmp_path / folder).mkdir()
+            monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path / folder)
+            return _read_page(dashboard.generate_dashboard(
+                run.primary.trades, run.primary.equity_df, golden._START, 10_000.0,
+                sweep=sweep))
+
+        page = page_of(run, "with")
+        line = self._rule_line(page)
+        note = backtester._live_sizing_note(run)
+        assert note.startswith(f"; live runs size each pair from the saved per-category "
+                               f"table {saved_table.digest}; its k is unused")
+        assert note in line
+        # No k or Size cap of the bar is named; the section is
+        assert "choose k" not in line and "Size cap" not in line
+        assert (f"; the Per-category k Table section below shows the table this run built, "
+                f"{results.table.digest}, not the saved one") in line
+        # The section's figures are the run's own results
+        section = _catk_section(page)
+        rows = _catk_rows(section, "catk-table")
+        assert [row[0] for row in rows[2:]] == [name for name, _ in results.table.cells] + [
+            "All categories"]
+        for (_name, cells), row in zip(results.table.cells, rows[2:-1], strict=True):
+            assert [text.split("|")[:2] for text in row[1:]] == [
+                _catk_cell_text(cell).split("|") for cell in cells]
+        assert [text.split("|")[:2] for text in rows[-1][1:]] == [
+            _catk_cell_text(cell).split("|") for cell in results.table.bands]
+        plain = _catk_plain(section)
+        assert f"Table {results.table.digest}, measured on " in plain
+        assert results.table.built_from in plain
+        assert (f"From {dashboard._fmt_day(results.first_walk_forward_day)}, once 1 candidate "
+                "had settled") in plain
+        needed = dashboard._category_k_needed(results.table.min_count)
+        assert (f"only when it holds at least {needed} "
+                f"candidate{'' if needed == 1 else 's'}") in plain
+        # The fixture's candidates are all priced by the all-time table, so
+        # nothing is scored (TestCategoryKSection's hand-built results show
+        # the scores)
+        assert results.table_scores is None and results.scored == 0
+        assert "No forecast was scored" in plain and "catk-scores" not in section
+        assert (f"{results.left_all_time:,} priced by the all-time table") in plain
+        # The runs at the saved defaults' 10% cap
+        assert results.cap_source == "saved live defaults" and results.size_cap == 0.10
+        assert "each with a 10% cap per trade (saved live defaults)" in plain
+        # The three captions that say what live sizing reads name the saved
+        # table, never the saved k: under the k-hat cards, in the Interval
+        # Discount section and in the k-hat breakdown
+        assert page.count(f"live sizing reads {dashboard._LIVE_TABLE_K_READ}.") == 3
+        assert dashboard._LIVE_K_READ not in page
+        assert dashboard._KHAT_CARDS_CAPTION not in page
+        assert dashboard._khat_cards_caption(dashboard._LIVE_TABLE_K_READ) in page
+        # Without the results the page has no section and the line no pointer
+        bare = page_of(dataclasses.replace(run, category_k=None), "without")
+        assert dashboard._CATEGORY_K_TITLE not in bare
+        line = self._rule_line(bare)
+        assert note in line and "Per-category k Table" not in line
+        assert "choose k" not in line and "Size cap" not in line
+        # ... and its captions still name the saved table, which it holds
+        assert bare.count(f"live sizing reads {dashboard._LIVE_TABLE_K_READ}.") == 3
+        # With no saved table, the same page's captions name the saved k
+        single = page_of(dataclasses.replace(run, category_k=None, live_category_k=None),
+                         "single")
+        assert single.count(f"live sizing reads {dashboard._LIVE_K_READ}.") == 3
+        assert dashboard._LIVE_TABLE_K_READ not in single
+        assert dashboard._KHAT_CARDS_CAPTION in single
+
+
+# ── Per-category k's table file ──────────────────────────────────────────────
+# Beside a page whose sweep holds per-category k's four runs, generate_dashboard
+# writes the all-time table its Per-category k Table section shows
+# (config.K_TABLE_FILENAME), as the table's one compact text.
+
+# The 13 Kalshi categories of the 2026-11-22 run's table
+_KT_CATEGORIES = ("Climate and Weather", "Companies", "Crypto", "Economics", "Elections",
+                  "Entertainment", "Financials", "Health", "Mentions", "Politics",
+                  "Science and Technology", "Sports", "World")
+
+
+def _kt_real_shaped_table() -> config.KTable:
+    """
+    A per-category k table of the 2026-11-22 run's shape, with full-precision k's.
+
+    Thirteen categories, a 30th-percentile count of 5.4 candidates, cells
+    with 0 to 59 candidates each (an empty one, or one under 5.4, uses its
+    band's k), every measured k-hat a seeded random float from 0 to 1.6 (held
+    at 1 above it), and the bands' and the overall k-hat full-precision
+    floats too: the digits a measured table carries, which a short round
+    number would understate.
+
+    Returns:
+        config.KTable: The table.
+    """
+    rng = np.random.default_rng(11)
+    min_count = 5.4
+    bands = tuple(config.KCell(count=int(rng.integers(150, 400)), measured=float(m),
+                               k=min(1.0, float(m)), source="own")
+                  for m in rng.uniform(0.6, 1.1, config.CATEGORY_K_BAND_COUNT))
+    rows = []
+    for name in _KT_CATEGORIES:
+        row = []
+        for band in range(config.CATEGORY_K_BAND_COUNT):
+            count = int(rng.integers(0, 60))
+            measured = float(rng.uniform(0.0, 1.6))
+            if count == 0:
+                row.append(config.KCell(count=0, measured=None, k=bands[band].k, source="band"))
+            elif count >= min_count:
+                row.append(config.KCell(count=count, measured=measured,
+                                        k=min(1.0, measured), source="own"))
+            else:
+                row.append(config.KCell(count=count, measured=measured, k=bands[band].k,
+                                        source="band"))
+        rows.append((name, tuple(row)))
+    return config.KTable(
+        cells=tuple(rows), bands=bands,
+        overall=config.KCell(count=1397, measured=0.8590461273, k=0.8590461273, source="own"),
+        min_count=min_count,
+        built_from="backtest 2024-01-01 to 2026-11-23, 1,397 candidates, tier floors off, "
+                   "spread band 0-1")
+
+
+def _kt_page(monkeypatch, root: Path, sweep: BacktestSweep, *,
+             remove_stale_k_table: bool = False) -> _Page:
+    """
+    The whole page of a sweep, written in `root`, its trades filed by _FLT_SERIES_TIERS.
+
+    Args:
+        monkeypatch: The test's monkeypatch.
+        root (Path): The folder the page (and every file beside it) goes in.
+        sweep (BacktestSweep): The sweep.
+        remove_stale_k_table (bool): generate_dashboard's keyword.
+
+    Returns:
+        _Page: The page.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dashboard, "PROJECT_ROOT", root)
+    monkeypatch.setattr(dashboard.yf, "download",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
+    out = dashboard.generate_dashboard(sweep.primary.trades, sweep.primary.equity_df,
+                                       _FLT_START, 1000.0, sweep=sweep, interval_discount=0.75,
+                                       series_categories=_FLT_SERIES_TIERS,
+                                       remove_stale_k_table=remove_stale_k_table)
+    return _read_page(out)
+
+
+class TestKTableFile:
+    """Beside a page whose sweep holds per-category k's four runs, the table its
+    Per-category k Table section shows is written as config.K_TABLE_FILENAME:
+    the table's compact text (config.k_table_text), which
+    config.load_k_table_json reads back and whose SHA-256 is the table's
+    digest. Any other page writes none, and removes an earlier one only when
+    its caller asks (backtest.py's full run does, its --dashboard-only
+    rebuild never does). A file that cannot be written costs only the file,
+    and an earlier run's is then removed.
+
+    The real table of the 2026-11-22 run (13 categories) came to 5,510 bytes
+    as that compact text (docs/claude/known-gotchas/per-category-k.md's
+    measurement), about a sixth of the 32,768 bytes
+    (config.K_TABLE_MAX_BYTES) a table may hold; a table of the same shape
+    with full-precision k's (_kt_real_shaped_table) writes 5,825 bytes."""
+
+    REAL_TABLE_BYTES = 5_510
+    SHAPED_TABLE_BYTES = 5_825
+
+    @staticmethod
+    def _older(root: Path) -> str:
+        """Write an earlier run's table file in `root` (a table of k 0.3); return its text."""
+        root.mkdir(parents=True, exist_ok=True)
+        text = config.k_table_text(make_k_table(0.3, built_from="an earlier run"))
+        (root / config.K_TABLE_FILENAME).write_text(text, encoding="utf-8")
+        return text
+
+    def test_the_file_reads_back_as_the_table_the_page_shows(self, monkeypatch, tmp_path):
+        sweep = _ck_sweep()
+        table = sweep.category_k.table
+        page = _kt_page(monkeypatch, tmp_path, sweep)
+        raw = (tmp_path / config.K_TABLE_FILENAME).read_bytes()
+        # The table's one compact text, read back by the strict reader as
+        # the same table
+        assert raw.decode("ascii") == config.k_table_text(table)
+        assert config.load_k_table_json(raw.decode("ascii")) == table
+        # Its SHA-256 is the table's digest, the one the base block and the
+        # section name
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        assert digest == table.digest == TestFilterPage._data(page)["catk_digest"]
+        assert f"Table {digest}, measured on " in _catk_plain(_catk_section(page))
+        # Beside the page: its folder of chunk files, the names file and the
+        # table, and no temporary file
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted([
+            config.DASHBOARD_FILENAME, config.DASHBOARD_FILES_DIRNAME,
+            config.BACKTEST_FILTER_NAMES_FILENAME, config.K_TABLE_FILENAME])
+
+    def test_a_rebuild_with_the_runs_rewrites_an_earlier_file(self, monkeypatch, tmp_path):
+        # As --dashboard-only does from a saved sweep that holds the runs
+        older = self._older(tmp_path)
+        sweep = _ck_sweep()
+        _kt_page(monkeypatch, tmp_path, sweep)
+        text = (tmp_path / config.K_TABLE_FILENAME).read_text(encoding="utf-8")
+        assert text != older
+        assert config.load_k_table_json(text) == sweep.category_k.table
+
+    @pytest.mark.parametrize("results", ["none", "not run"])
+    def test_without_the_runs_no_file_is_written_and_an_earlier_one_is_kept(
+            self, monkeypatch, tmp_path, caplog, results):
+        # No results (the option was off, or skipped on a rebuild), or the
+        # option was not run (too few candidates settled before the last
+        # Monday): the page writes no table, and by default leaves an
+        # earlier run's file as it was
+        sweep = _kc_sweep() if results == "none" else _ck_sweep(runs=False)
+        _kt_page(monkeypatch, tmp_path / "fresh", sweep)
+        assert not (tmp_path / "fresh" / config.K_TABLE_FILENAME).exists()
+        older = self._older(tmp_path / "older")
+        with caplog.at_level(logging.WARNING):
+            page = _kt_page(monkeypatch, tmp_path / "older", sweep)
+        assert (tmp_path / "older" / config.K_TABLE_FILENAME).read_text(
+            encoding="utf-8") == older
+        assert config.K_TABLE_FILENAME not in caplog.text
+        # The page itself: the section only when the results exist, and no
+        # chunk of the runs
+        assert (dashboard._CATEGORY_K_TITLE in page) is (results == "not run")
+        assert "grid_catk" not in TestFilterPage._data(page)
+
+    @pytest.mark.parametrize("results", ["none", "not run"])
+    def test_a_full_run_without_the_runs_removes_an_earlier_file(
+            self, monkeypatch, tmp_path, caplog, results):
+        # A full run's remove_stale_k_table: no other run's table is left
+        # beside a page that shows none, or one that was not offered
+        self._older(tmp_path)
+        sweep = _kc_sweep() if results == "none" else _ck_sweep(runs=False)
+        with caplog.at_level(logging.WARNING):
+            page = _kt_page(monkeypatch, tmp_path, sweep, remove_stale_k_table=True)
+        assert not (tmp_path / config.K_TABLE_FILENAME).exists()
+        assert (tmp_path / config.DASHBOARD_FILENAME).exists() and 'id="flt-bar"' in page
+        assert config.K_TABLE_FILENAME not in caplog.text
+        # Nothing to remove is no failure either
+        with caplog.at_level(logging.WARNING):
+            _kt_page(monkeypatch, tmp_path, sweep, remove_stale_k_table=True)
+        assert config.K_TABLE_FILENAME not in caplog.text
+
+    def test_with_the_runs_the_keyword_changes_nothing(self, monkeypatch, tmp_path):
+        # The four runs' table is written whether the caller asked to remove
+        # an earlier file or not: the same bytes either way
+        sweep = _ck_sweep()
+        for remove in (False, True):
+            self._older(tmp_path / str(remove))
+            _kt_page(monkeypatch, tmp_path / str(remove), sweep, remove_stale_k_table=remove)
+        assert ((tmp_path / "False" / config.K_TABLE_FILENAME).read_bytes()
+                == (tmp_path / "True" / config.K_TABLE_FILENAME).read_bytes()
+                == config.k_table_text(sweep.category_k.table).encode("ascii"))
+
+    def test_a_file_that_cannot_be_written_costs_only_the_file(
+            self, monkeypatch, tmp_path, caplog):
+        # The page is published first; a table file that cannot be renamed
+        # into place is one WARNING, never a failed build, and leaves no
+        # temporary file. An earlier run's file is removed, so no file
+        # beside the page holds a table other than the one it shows
+        self._older(tmp_path)
+        real = os.replace
+
+        def refuse(src, dst):
+            """
+            Refuse the table file's rename; pass every other rename through.
+
+            Args:
+                src: The source path.
+                dst: The destination path.
+
+            Raises:
+                OSError: For the table file.
+            """
+            if Path(dst).name == config.K_TABLE_FILENAME:
+                raise OSError("read-only")
+            return real(src, dst)
+        monkeypatch.setattr(dashboard.os, "replace", refuse)
+        sweep = _ck_sweep()
+        with caplog.at_level(logging.WARNING):
+            page = _kt_page(monkeypatch, tmp_path, sweep)
+        assert 'id="flt-bar"' in page and dashboard._CATEGORY_K_TITLE in page
+        assert TestFilterPage._data(page)["catk_digest"] == sweep.category_k.table.digest
+        assert not (tmp_path / config.K_TABLE_FILENAME).exists()
+        assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+        warnings = [r.getMessage() for r in caplog.records
+                    if r.levelno == logging.WARNING and config.K_TABLE_FILENAME in r.getMessage()]
+        assert warnings == [f"Could not write {config.K_TABLE_FILENAME} beside the dashboard: it "
+                            "does not hold the per-category k table "
+                            f"{sweep.category_k.table.digest} this page shows"]
+
+    def test_a_folder_that_is_not_there_never_raises(self, tmp_path, caplog):
+        # Called directly with a page in a folder that does not exist: one
+        # WARNING, nothing made, no exception; removing from it is no failure
+        out = tmp_path / "missing" / config.DASHBOARD_FILENAME
+        with caplog.at_level(logging.WARNING):
+            dashboard._write_k_table(out, make_k_table())
+        assert not (tmp_path / "missing").exists()
+        assert [r.levelno for r in caplog.records] == [logging.WARNING]
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            dashboard._write_k_table(out, None)
+        assert not caplog.records
+
+    def test_a_table_longer_than_a_table_may_hold_is_not_written(
+            self, monkeypatch, tmp_path, caplog):
+        # A table loaded from a saved sweep is not checked again (an older
+        # limit could have let it through), so the writer checks its text
+        # against the limit the strict reader applies: no file (an older one
+        # removed), and a WARNING says why
+        older = self._older(tmp_path)
+        table = make_k_table(0.6)
+        out = tmp_path / config.DASHBOARD_FILENAME
+        monkeypatch.setattr(dashboard, "K_TABLE_MAX_BYTES", 40)
+        with caplog.at_level(logging.WARNING):
+            dashboard._write_k_table(out, table)
+        assert not (tmp_path / config.K_TABLE_FILENAME).exists()
+        assert any("comes to more than 40 bytes (K_TABLE_MAX_BYTES)" in r.getMessage()
+                   and table.digest in r.getMessage() for r in caplog.records)
+        monkeypatch.setattr(dashboard, "K_TABLE_MAX_BYTES", config.K_TABLE_MAX_BYTES)
+        dashboard._write_k_table(out, table)
+        text = (tmp_path / config.K_TABLE_FILENAME).read_text(encoding="utf-8")
+        assert text != older and config.load_k_table_json(text) == table
+
+    def test_a_table_of_the_real_run_s_shape_is_under_a_fifth_of_the_limit(self, tmp_path):
+        # The size the file takes for a measured table: the real 2026-11-22
+        # table came to 5,510 bytes, this table of its shape to 5,825, each
+        # under a fifth of what a table may hold
+        table = _kt_real_shaped_table()
+        assert len(table.cells) == 13
+        dashboard._write_k_table(tmp_path / config.DASHBOARD_FILENAME, table)
+        raw = (tmp_path / config.K_TABLE_FILENAME).read_bytes()
+        assert len(raw) == len(config.k_table_text(table)) == self.SHAPED_TABLE_BYTES
+        assert config.load_k_table_json(raw.decode("ascii")) == table
+        assert hashlib.sha256(raw).hexdigest()[:16] == table.digest
+        assert config.K_TABLE_MAX_BYTES == 32_768
+        for size in (self.REAL_TABLE_BYTES, self.SHAPED_TABLE_BYTES):
+            assert size * 5 < config.K_TABLE_MAX_BYTES
