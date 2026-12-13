@@ -65,8 +65,9 @@ Notes:
     error, rather than being left out: a fill left out would make every later
     figure wrong without saying so.
 
-    The trade log's dates and times are this computer's local time (reporter
-    writes them that way), so they are read in the local time zone.
+    The trade log's dates and times are on the bot's own clock, the time zone
+    of config.SCHEDULED_RUN (Pacific time): reporter writes them that way and
+    they are read in that zone, whatever time zone this computer is set to.
 
     A holding is valued at, in order: its market's decided result; the
     midpoint of its quote (Kalshi shows an empty side as 0 for the bid or 1
@@ -147,7 +148,8 @@ _COL_MARKET_B = 4
 _COL_COUNT_A, _COL_COUNT_B, _COL_STATUS, _COL_NOTES = 11, 12, 16, 17
 _LOG_COLUMNS = 18
 
-# A run's banner row: "── Run: 2026-09-28 02:27  |  Balance before: $132.45  →  ..."
+# A run's banner row: "── Run: 2026-09-28 02:27 PDT  |  Balance before: $132.45  →  ..."
+# (the zone name after the time may be missing; only the cash is read here)
 _BANNER_START = "── Run:"
 _BANNER = re.compile(r"^── Run: .*?Balance before: \$(-?[\d,]+\.\d+)")
 
@@ -854,10 +856,14 @@ def _log_readings(day: Any, clock: Any) -> tuple[datetime, datetime]:
     """
     Read a trade-log row's Date and Time as UTC moments.
 
-    reporter writes them as text in this computer's local time. A workbook
-    saved by hand can turn them into a date and a time instead; those read
-    the same. In the hour that repeats when clocks go back, the same Date
-    and Time name two moments an hour apart; everywhere else they name one.
+    reporter writes them as text on the bot's own clock, the time zone of
+    config.SCHEDULED_RUN (Pacific time), whatever time zone this computer is
+    set to, so they are read in that zone too: moving this computer to
+    another zone moves no logged time, and each purchase still lines up with
+    the Kalshi order that made it (match_bot_fills). A workbook saved by
+    hand can turn them into a date and a time instead; those read the same.
+    In the hour that repeats when clocks go back, the same Date and Time
+    name two moments an hour apart; everywhere else they name one.
 
     Args:
         day (Any): The Date cell, e.g. "2026-09-28" (or a date).
@@ -869,7 +875,11 @@ def _log_readings(day: Any, clock: Any) -> tuple[datetime, datetime]:
 
     Raises:
         ValueError: If the cells are not a date and a time.
+        zoneinfo.ZoneInfoNotFoundError, OSError: The bot's zone cannot be
+            loaded (as config.ScheduledRun.zone); read_trade_logs then
+            reports the whole file as unreadable.
     """
+    zone = config.SCHEDULED_RUN.zone()
     if hasattr(day, "strftime"):
         day = day.strftime("%Y-%m-%d")
     if hasattr(clock, "strftime"):
@@ -880,7 +890,8 @@ def _log_readings(day: Any, clock: Any) -> tuple[datetime, datetime]:
             naive = datetime.strptime(text, fmt)
         except ValueError:
             continue
-        first, second = (naive.replace(fold=fold).astimezone(UTC) for fold in (0, 1))
+        first, second = (naive.replace(tzinfo=zone, fold=fold).astimezone(UTC)
+                         for fold in (0, 1))
         return min(first, second), max(first, second)
     raise ValueError(f"unreadable date and time: {text!r}")
 
