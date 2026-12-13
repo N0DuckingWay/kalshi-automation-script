@@ -4488,8 +4488,8 @@ class RebalanceSweep:
             (config.price_move_reached) and with at least this choice's days
             left (config.days_left_reached): the three tests the walk itself
             asks before a trim and before an add-on. A run that made neither
-            always qualifies; a day the run could not count (None) never
-            does. Nothing is simulated;
+            always qualifies; days left the run could not read (None) never
+            pass a days limit. Nothing is simulated;
           * a point — simulated at this wait, choice and minimum, the caps
             that cannot change the run sharing one simulation (CapSweep).
             Later cells of that cap can name it.
