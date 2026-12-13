@@ -5899,7 +5899,7 @@ def _yes_settings(table: config.KTable | None = None, **changes) -> LiveSettings
 
 
 class TestKTable:
-    """The per-category k table (DR-80): its band rule (category_k_band), its
+    """The per-category k table (DR-81): its band rule (category_k_band), its
     cells and their checks (KCell, KTable), its lookup, its JSON
     (k_table_to_json, k_table_text, k_table_from_json) and its digest."""
 

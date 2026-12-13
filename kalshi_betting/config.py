@@ -52,7 +52,7 @@ Notes:
     production run both trims held pairs (and lone legs: the later market of
     a time-series pair, still held after the earlier one paid out $0) and may
     add to them.
-    Per-category k (DR-80) lives here too: a table the backtest measures, one
+    Per-category k (DR-81) lives here too: a table the backtest measures, one
     k per Kalshi category in each band of mid spread (KTable, which refuses a
     table too large to keep with its own KTableTooLarge), which a run
     carries as LiveSettings.category_k and the saved file holds as JSON
@@ -773,7 +773,7 @@ SIZE_CAP_STEP = 0.05
 # LIVE_DEFAULTS_SEED stay within it.
 LIVE_EXPOSURE_WARN_FRACTION = 0.20
 
-# ── Per-category k (DR-80) ────────────────────────────────────────────────────
+# ── Per-category k (DR-81) ────────────────────────────────────────────────────
 # Per-category k is a table the backtest measures (KTable): one k per Kalshi
 # category in each band of mid spread (the later market's mid price minus the
 # earlier's, time_series_mid_spread). A live run carries it as
@@ -1270,7 +1270,7 @@ BACKTEST_FILTER_NAMES_FILENAME = "backtest_filter_names.json"
 BACKTEST_FILTER_NAMES_FORMAT = "backtest-filter-names-v1"
 BACKTEST_FILTER_NAMES_MAX_BYTES = 1_048_576
 
-# The backtest's latest per-category k table (DR-80), written beside the
+# The backtest's latest per-category k table (DR-81), written beside the
 # backtest page in PROJECT_ROOT, only when the backtest ran the option's four
 # runs: the table that page's Per-category k Table section shows when it is
 # written, as its compact JSON (k_table_text), which load_k_table_json reads

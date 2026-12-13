@@ -186,7 +186,7 @@ python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics
 # tags menu (the page's Live rule line names these boxes)
 python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics --exclude-tag "Sports · Hockey"
 
-# Per-category k for this run only (--category-k JSON; DR-80, known-gotchas/per-category-k.md):
+# Per-category k for this run only (--category-k JSON; DR-81, known-gotchas/per-category-k.md):
 # each time-series pair is sized, added to and trimmed at the k a table gives its Kalshi
 # category in the band of its mid spread, and the run's k (--interval-discount) is kept but
 # unused. Give the table's JSON text in one argument, as config.k_table_text writes it, at
@@ -352,7 +352,7 @@ python3 -m kalshi_betting.backtest --no-maturity-sweep
 # run applies its own saved buy_min_days_to_close (main.py --buy-min-days-to-close for one run)
 python3 -m kalshi_betting.backtest --no-close-sweep
 
-# Backtest without the per-category k option (ON by default in the CLI; DR-80,
+# Backtest without the per-category k option (ON by default in the CLI; DR-81,
 # known-gotchas/per-category-k.md). By default the run builds a per-category k table
 # (a k for each Kalshi category in each band of mid spread) from its own candidates, found
 # with the tier floors off, spread band 0-1 and "Skip if closing within" off and each

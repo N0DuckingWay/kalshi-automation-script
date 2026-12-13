@@ -367,7 +367,7 @@ Notes:
     (dashboard._walk_close_cells).
 
     _category_k_table() builds a per-category k table (config.KTable: one k
-    per Kalshi category in each band of mid spread, DR-80) from the k-hat
+    per Kalshi category in each band of mid spread, DR-81) from the k-hat
     observations _interval_calibration() measures: every k-hat through
     _calibration_bucket, and each observation filed by
     historical.listed_category, the rule live runs file a pair by.
@@ -4631,7 +4631,7 @@ class CloseSweep:
 @dataclass
 class CategoryKResults:
     """
-    What the backtest found for per-category k (DR-80): the table, its four runs and its forecast scores.
+    What the backtest found for per-category k (DR-81): the table, its four runs and its forecast scores.
 
     Per-category k sizes, adds to and trims each pair at the k measured on
     its own Kalshi category's candidates in the band of its mid spread,
@@ -12754,7 +12754,7 @@ def _simulate_at_discount(
     for.
 
     day_tables (None, the default: a single-k run) turns on per-category k
-    (DR-80). It is any object with table_on(day), the config.KTable a day
+    (DR-81). It is any object with table_on(day), the config.KTable a day
     reads (None when that day has none), and all_time, the table built from
     every candidate (_DayTables has both). Every pair is then bought, added
     to and trimmed at its own k: the cell of the day's table for its Kalshi
@@ -15138,7 +15138,7 @@ def _log_interval_calibration(calibration: IntervalCalibration | None) -> None:
         )
 
 
-# ─── Per-category k tables (DR-80) ────────────────────────────────────────────
+# ─── Per-category k tables (DR-81) ────────────────────────────────────────────
 
 
 def _table_observations(
@@ -15637,7 +15637,7 @@ def _category_k_results(
     """
     Build per-category k's tables from the backtest's own candidates, run its four runs and score its forecast.
 
-    Per-category k (DR-80) sizes, adds to and trims each pair at the k
+    Per-category k (DR-81) sizes, adds to and trims each pair at the k
     measured on its own Kalshi category's candidates in the band of its mid
     spread, rather than at one k for every pair. _sweep_from_candidates
     calls this once per run with category_k_sweep on, after the primary

@@ -7887,7 +7887,7 @@ def _warnings(caplog) -> list[str]:
 
 
 class TestCategoryKTable:
-    """backtester._category_k_table: the per-category k table (DR-80) built
+    """backtester._category_k_table: the per-category k table (DR-81) built
     from k-hat observations. Each candidate is filed by
     historical.listed_category, the rule live runs file a pair by; every
     k-hat comes from _calibration_bucket; a cell with fewer candidates than
@@ -25355,7 +25355,7 @@ class TestRebalanceUntil:
         assert calls == [7]
 
 
-# ─── Per-category k in the simulation (DR-80) ────────────────────────────────
+# ─── Per-category k in the simulation (DR-81) ────────────────────────────────
 
 
 def _filed_under(records: list[dict], category: str = "Economics") -> dict:
@@ -25396,7 +25396,7 @@ def _tables(table_on, all_time: config.KTable) -> SimpleNamespace:
 
 class TestPerCategoryKSimulation:
     """_simulate_at_discount(day_tables=...): per-category k in the
-    backtest's simulation (DR-80). Each pair is bought, added to and trimmed
+    backtest's simulation (DR-81). Each pair is bought, added to and trimmed
     at its own k: the cell of the day's table (day_tables.table_on) for its
     Kalshi category in the band of its mid spread
     (config.pair_interval_discount), never the run's k. Each record is filed
@@ -25997,12 +25997,12 @@ class TestPerCategoryKSimulation:
         assert {id(settings.category_k) for settings in handed["_kelly_trim"]} == {id(high)}
 
 
-# ─── Per-category k's results: its tables, four runs and scores (DR-80) ─────
+# ─── Per-category k's results: its tables, four runs and scores (DR-81) ─────
 
 
 class TestCategoryKResults:
     """backtester._category_k_results and its place in _sweep_from_candidates
-    (category_k_sweep): per-category k (DR-80) measured on the backtest's own
+    (category_k_sweep): per-category k (DR-81) measured on the backtest's own
     candidates. Its entries are those found under the rules per-category k
     holds fixed (tier floors off, band 0-1, "Skip if closing within" off),
     taken from the first source that already holds them (the close family's
