@@ -405,23 +405,23 @@ class TestBodyConstruction:
     def test_close_body_uses_the_real_rollback_builder_then_overrides_count_and_price(
         self, structure, ranges, expected_price,
     ):
-        """Re-pinned and renamed from
-        test_close_body_uses_the_real_rollback_builder_then_overrides_only_count
-        (DR-04): the old expectation that the close carries the BUILDER's price
-        was wrong. The builder prices a real unwind at a loss floor derived
-        from the leg's scanned entry, and the probe's placeholder entry of 0.5
-        puts that floor at $0.62 on every regime below (pinned here) — a bid
-        structurally killed on any market whose YES ask is above 62c, which
-        FAILed the mapping gate for a reason unrelated to the mapping and left
-        a real 0.01 NO position open. Every other key still comes from the
-        builder, so the probe still submits the real unwind body.
+        """The close carries the real unwind body, with the probe's count and
+        the top of the market's own grid as its price. The probe sets that
+        price itself (DR-04: a builder that once priced the unwind at a loss
+        floor, $0.62 for the probe's 0.5 placeholder entry, FAILed the
+        mapping gate on any market whose YES ask sat above 62c and left a real
+        0.01 NO position open). The builder now bids the same top-of-grid
+        level for a real unwind, so the two agree on every regime below.
+        Every other key comes from the builder, so the probe still submits the
+        real unwind body.
         """
         market = SimpleNamespace(
             ticker=TICKER, price_level_structure=structure, price_ranges=ranges,
             exchange_index=0,
         )
         body = v2_probe._no_close_body(market)
-        reference = trader._build_rollback_order_v2(v2_probe._probe_leg(market, 0.5))
+        leg = v2_probe._probe_leg(market, 0.5)
+        reference = trader._build_rollback_order_v2(leg, leg.count)
         for key in ("ticker", "side", "time_in_force",
                     "self_trade_prevention_type", "exchange_index",
                     "reduce_only", "post_only"):
@@ -430,12 +430,13 @@ class TestBodyConstruction:
         # The endpoint accepts reduce_only only with immediate_or_cancel
         assert body["time_in_force"] == "immediate_or_cancel"
         assert body["count"] == v2_probe.PROBE_COUNT_STR
-        # The price is the one key that must NOT be the builder's.
+        # The price is the top of this market's grid, set by the probe; the
+        # builder bids the same level for a real unwind
         assert body["price"] == expected_price
         assert body["price"] == trader._format_price(
             trader._v2_top_of_grid_price(market)
         )
-        assert reference["price"] == "0.6200"
+        assert reference["price"] == expected_price
 
 
 class TestConfirmationGate:
@@ -559,7 +560,7 @@ class TestCloseCrossesTheBook:
     book that honours limit prices.
     """
 
-    def test_close_fills_against_a_resting_ask_the_builder_price_could_not(
+    def test_close_fills_against_a_resting_ask_a_loss_floored_price_could_not(
         self, monkeypatch,
     ):
         """End-to-end on a linear-cent market quoting 0.89 / 0.90.
@@ -567,10 +568,10 @@ class TestCloseCrossesTheBook:
         The NO buy goes out as an ask at 0.8800 and crosses the resting YES
         bid of 0.89, opening -0.01. The close then goes out as a bid at
         0.9900 and crosses the resting YES ask of 0.90, returning the account
-        to flat — PASS. The builder's own loss-floored price of $0.62 on the
-        same market sits BELOW that ask, so before DR-04 the close was killed,
-        the step reported FAIL against the mapping, and a real 0.01 NO
-        position was left open.
+        to flat — PASS. A close priced at a 12-cent loss floor below the 0.5
+        placeholder entry, $0.62, would sit BELOW that ask: that is how the
+        close was killed before DR-04, the step reported FAIL against the
+        mapping, and a real 0.01 NO position was left open.
         """
         exchange = FakeExchange(yes_bid="0.89", yes_ask="0.90")
         monkeypatch.setattr(v2_probe, "signed_request_json", exchange.submit)
@@ -588,16 +589,19 @@ class TestCloseCrossesTheBook:
         assert (ask_body["side"], ask_body["price"]) == ("ask", "0.8800")
         assert (close_body["side"], close_body["price"]) == ("bid", "0.9900")
 
-        # The counter-factual, on the same market: the rollback builder's
-        # loss-floored price cannot reach the resting ask this close crossed.
-        builder = trader._build_rollback_order_v2(v2_probe._probe_leg(market, 0.5))
-        assert builder["price"] == "0.6200"
-        assert Decimal(builder["price"]) < exchange.yes_ask
+        # The counter-factual, on the same market: a loss-floored price (the
+        # sizer's cap, scanner.unwind_loss_cap_price) cannot reach the resting
+        # ask this close crossed, while the rollback builder's top-of-grid bid
+        # is the very price the close carried
+        assert scanner.unwind_loss_cap_price(0.5, market) == Decimal("0.62")
+        assert scanner.unwind_loss_cap_price(0.5, market) < exchange.yes_ask
+        leg = v2_probe._probe_leg(market, 0.5)
+        assert trader._build_rollback_order_v2(leg, leg.count)["price"] == "0.9900"
 
-    def test_the_old_builder_price_would_have_left_the_position_open(
+    def test_a_loss_floored_close_would_have_left_the_position_open(
         self, monkeypatch,
     ):
-        """The same book, with the close forced back to the builder's price.
+        """The same book, with the close forced to a 12-cent loss-floored price.
 
         Pins the failure DR-04 describes rather than asserting it in prose: a
         $0.62 bid does not cross a 0.90 ask, the position stays at -0.01, and
@@ -609,12 +613,14 @@ class TestCloseCrossesTheBook:
         # The open position is read again after the close's re-read pause
         monkeypatch.setattr(v2_probe.time, "sleep", lambda s: None)
 
-        def builder_priced_close(market):
-            body = trader._build_rollback_order_v2(v2_probe._probe_leg(market, 0.5))
+        def loss_floored_close(market):
+            leg = v2_probe._probe_leg(market, 0.5)
+            body = trader._build_rollback_order_v2(leg, leg.count)
+            body["price"] = trader._format_price(scanner.unwind_loss_cap_price(0.5, market))
             body["count"] = v2_probe.PROBE_COUNT_STR
             return body
 
-        monkeypatch.setattr(v2_probe, "_no_close_body", builder_priced_close)
+        monkeypatch.setattr(v2_probe, "_no_close_body", loss_floored_close)
         client = probe_client([])
         client.get_market_orderbook_without_preload_content = MagicMock(
             return_value=orderbook_resp(yes_bid="0.89", qty="500")

@@ -88,19 +88,20 @@ Notes:
     NOT modified for the probe's benefit: the thing being verified must stay
     byte-identical to the thing that will run.
 
-    PRICE OVERRIDE. _no_close_body() overrides a second field, the closing
-    bid's price, and _step_unfillable_ask overrides the same field on its own
-    body. The rollback builder prices a real unwind at a loss floor derived
-    from the leg's scanned entry, and the probe's placeholder entry of 0.5
-    makes that floor $0.62 on every market and every tick regime — a bid that
-    is structurally killed whenever the YES ask sits above 62c, which FAILed
-    the mapping gate for a reason unrelated to the mapping and left a real
-    position open (DR-04). The probe verifies a SIDE mapping, not a price, so
-    the close bids the top of the market's own grid instead
+    PRICE OVERRIDE. _no_close_body() sets a second field, the closing bid's
+    price, and _step_unfillable_ask overrides the same field on its own body.
+    The close bids the top of the market's own grid
     (trader._v2_top_of_grid_price: 0.99 on a linear-cent grid, 0.999 on
     deci-cent, 0.9999 on a centi-cent edge band), exactly the level the
-    unfillable-ask step submits at. reduce_only=True is what bounds that bid:
-    it can only close the 0.01 contracts the probe just opened.
+    unfillable-ask step submits at, because the probe verifies a SIDE
+    mapping, not a price. The rollback builder bids that same level for a
+    real unwind, so the override changes nothing; it is kept so the probe's
+    close never depends on how the builder prices. A close priced any lower
+    could be killed by the book (a 12-cent loss floor below the placeholder
+    entry of 0.5 would be $0.62, killed whenever the YES ask sits above 62c),
+    which would FAIL the mapping gate for a reason unrelated to the mapping
+    and leave a real position open (DR-04). reduce_only=True is what bounds
+    the bid: it can only close the 0.01 contracts the probe just opened.
 
     SUBMISSION AND FILL READING. trader._submit_order_v2 classifies fills
     against `int(Decimal(body["count"]))`, which truncates the probe's
@@ -389,7 +390,8 @@ def _probe_leg(market: Any, no_price: float) -> trader._Leg:
     _build_rollback_order_v2 read), side "no" (the probe verifies the NO-leg
     mapping and nothing else), `price_dollars` = the scanned NO price, `count`
     1 (a whole-contract placeholder, immediately overridden — see
-    _no_buy_body) and a fixed "NO on v2-probe" label.
+    _no_buy_body; the rollback builder is handed it as its count) and a
+    fixed "NO on v2-probe" label.
 
     Args:
         market (Any): The scanner.ApiMarket the probe trades.
@@ -443,29 +445,30 @@ def _no_close_body(market: Any) -> dict:
     "close_no"), reduce_only=True, time_in_force "immediate_or_cancel",
     self_trade_prevention_type, the ticker and the market's own exchange shard
     — so the probe verifies the real unwind body rather than a
-    reimplementation of it. TWO fields are then overridden:
-    the count (the V2 fractional minimum, see _no_buy_body) and the price. See
-    the module header's PRICE OVERRIDE note for why the builder's price cannot
-    be used here.
+    reimplementation of it. TWO fields are then set here: the count (the V2
+    fractional minimum, see _no_buy_body) and the price, the top of the
+    market's grid. The builder bids that same level today; see the module
+    header's PRICE OVERRIDE note for why the probe sets it itself.
 
     Args:
         market (Any): The scanner.ApiMarket whose NO position is being closed.
 
     Returns:
         dict: The request body — trader._build_rollback_order_v2's output with
-            the count and the price overridden.
+            the count and the price set here.
     """
-    body = trader._build_rollback_order_v2(_probe_leg(market, 0.5))
-    # The real unwind builder fixes the SHAPE of the close (reduce-only YES
-    # bid, this market's shard; count overridden below). Its PRICE is a loss
-    # floor derived from the 0.5 placeholder entry — $0.62 on every market —
-    # and a bid at $0.62 is structurally killed whenever the YES ask is above
-    # it, which made the mapping gate FAIL for a reason unrelated to the
-    # mapping and left a real position open (DR-04). The probe wants a close
-    # that fills regardless of price at 0.01 contracts, so it bids the top of
-    # the market's own grid — the same LEVEL _step_unfillable_ask submits its
-    # deliberately unfillable ASK at, on the opposite side. reduce_only bounds
-    # the exposure to the held 0.01 contracts.
+    leg = _probe_leg(market, 0.5)
+    # Cross-module: the real unwind builder fixes the SHAPE of the close
+    # (reduce-only YES bid, this market's shard; count overridden below)
+    body = trader._build_rollback_order_v2(leg, leg.count)
+    # The probe wants a close that fills regardless of price at 0.01
+    # contracts, so it bids the top of the market's own grid — the same LEVEL
+    # _step_unfillable_ask submits its deliberately unfillable ASK at, on the
+    # opposite side. The builder bids this level too; setting it here keeps
+    # the close from depending on how the builder prices, since a lower
+    # price could be killed by the book and FAIL this gate for a reason
+    # unrelated to the mapping (DR-04). reduce_only bounds the exposure to
+    # the held 0.01 contracts.
     body["price"] = trader._format_price(trader._v2_top_of_grid_price(market))
     body["count"] = PROBE_COUNT_STR
     return body
@@ -997,9 +1000,8 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
          disproven assumption and would add to the wrong exposure instead.
       5. Submit the closing body from trader._build_rollback_order_v2 (side
          "bid", reduce_only=True, time_in_force "immediate_or_cancel"), priced
-         at the top of this market's own grid rather than at the builder's
-         loss floor, so the close crosses whatever is resting on the book
-         (see _no_close_body). PASS half two
+         at the top of this market's own grid, so the close crosses whatever
+         is resting on the book (see _no_close_body). PASS half two
          iff the position returns to 0. A position that is not exactly 0
          straight after the close is read once more after
          trader._V2_MAPPING_RECHECK_DELAY_SECONDS and the re-read is judged,

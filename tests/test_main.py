@@ -4160,11 +4160,10 @@ class TestRunProdLiveV2Replay:
         assert rollback_body["reduce_only"] is True
         # The endpoint accepts reduce_only only with immediate_or_cancel
         assert rollback_body["time_in_force"] == "immediate_or_cancel"
-        # The unwind is LOSS-FLOORED, not a flat top-of-grid bid: the NO leg's
-        # scanned NO entry is 0.45, so the floor is 45 - 12 = 33c and the bid
-        # cap is its YES-book mirror, 1 - 0.33 = 0.67, already on the replay
-        # markets' default $0.01 grid and well under the 0.99 top-of-grid clamp
-        assert rollback_body["price"] == "0.6700"
+        # The unwind bids the top of the replay markets' default $0.01 grid,
+        # whatever the NO leg paid, so it buys back from every seller at each
+        # one's own price
+        assert rollback_body["price"] == "0.9900"
 
         assert captured["results"][0].status == "rolled_back"
         client.create_order_without_preload_content.assert_not_called()

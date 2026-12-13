@@ -133,6 +133,7 @@ def make_booked_pair(
     nA: float | None = None,
     max_contracts: int | None = None,
     mid_spread: object = _FROM_QUOTES,
+    unwind_levels: tuple | None = None,
 ) -> CandidatePair:
     """Build a REAL CandidatePair carrying order-book depth.
 
@@ -150,7 +151,11 @@ def make_booked_pair(
     config.time_series_mid_spread over the four scalar quotes, the tops of the
     books, as enrichment writes it; pass either to set it. pair_type only
     labels the pair, so a refusal test can hand the sizer these very books
-    under another type.
+    under another type. unwind_levels are the later market's YES asks, as
+    (price, qty) cheapest first, that an unwind of the NO leg would buy from
+    (DR-80); the default None means no book was read for them, which leaves
+    the sizer's unwind check off, so every sizing test that does not pass
+    them sizes exactly as before.
     """
     depth = tuple(levels)
     best_a, best_b, _ = depth[0]
@@ -174,6 +179,7 @@ def make_booked_pair(
         max_contracts=total if max_contracts is None else max_contracts,
         depth_levels=depth,
         mid_spread=mid_spread,
+        unwind_levels=unwind_levels,
     )
 
 
@@ -2829,7 +2835,7 @@ class TestTimeSeriesKellyParity:
         # wrapper prices nothing itself
         assert _function_calls(scanner, "enrich_with_orderbook_prices", "_enrich_pair")
         for helper in ("_leg_ask_levels", "_pair_orderbooks", "prefix_fill_prices",
-                       "_reference_yes_ask", "_pair_max_sum", "_levels_with_edge_after_fee",
+                       "_no_leg_yes_asks", "_pair_max_sum", "_levels_with_edge_after_fee",
                        "max_affordable_pairs", "time_series_spread_refusal"):
             assert _function_calls(scanner, "_enrich_pair", helper), helper
             assert not _function_calls(scanner, "enrich_with_orderbook_prices", helper), helper
@@ -2844,6 +2850,58 @@ class TestTimeSeriesKellyParity:
         kwonly = [a.arg for a in node.args.kwonlyargs]
         assert "settings" in kwonly
         assert node.args.kw_defaults[kwonly.index("settings")] is None
+
+    def test_ast_every_trade_is_sized_to_what_its_unwind_could_close(self):
+        # DR-80: the sizer and the last check before the orders both count the
+        # unwind's sellers through the one definition, scanner.unwind_reach
+        assert _function_calls(strategy, "_evaluate_size", "unwind_reach")
+        assert _function_calls(scanner, "validate_pair_price", "unwind_reach")
+        # Enrichment hands the sizer those sellers: its final copy of the pair
+        # carries them by name
+        values = _keyword_values(scanner, "_enrich_pair", "dc_replace", "unwind_levels")
+        assert any(isinstance(v, ast.Name) and v.id == "unwind_levels" for v in values)
+        # Each reads the later market's YES asks once (so the book reader's
+        # drop WARNING is never doubled), and nothing else reads them
+        tree = ast.parse(inspect.getsource(scanner))
+        readers: dict[str, int] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                calls = sum(1 for sub in ast.walk(node) if isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Name)
+                            and sub.func.id == "_no_leg_yes_asks")
+                if calls:
+                    readers[node.name] = calls
+        assert readers == {"_enrich_pair": 1, "validate_pair_price": 1}
+        # The unwind order itself bids at the top of the market's grid, the one
+        # definition in scanner, and reads no loss cap: the cap bounds the
+        # size only, so trader keeps no wrapper of its own around it
+        assert _function_calls(trader, "_build_rollback_order_v2", "_v2_top_of_grid_price")
+        assert trader._v2_top_of_grid_price is scanner.v2_top_of_grid_price
+        for gone in ("_v2_rollback_price", "_rollback_floor_cents"):
+            assert not hasattr(trader, gone), gone
+        for cap_reader in ("unwind_loss_cap_price", "rollback_floor_cents"):
+            assert cap_reader not in inspect.getsource(trader), cap_reader
+
+    def test_ast_the_unwind_loss_cap_arithmetic_has_one_home(self):
+        # ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT enters arithmetic in one place
+        # only, scanner.rollback_floor_cents, so the size bound and the
+        # pre-execution check can never disagree on it
+        sites = []
+        for module in (backtester, config, dashboard, historical, main, scanner, seller,
+                       strategy, trader):
+            tree = ast.parse(inspect.getsource(module))
+            for func in ast.walk(tree):
+                if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for node in ast.walk(func):
+                    if isinstance(node, ast.BinOp) and any(
+                            (isinstance(side, ast.Name)
+                             and side.id == "ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT")
+                            or (isinstance(side, ast.Attribute)
+                                and side.attr == "ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT")
+                            for side in (node.left, node.right)):
+                        sites.append((module.__name__, func.name))
+        assert set(sites) == {("kalshi_betting.scanner", "rollback_floor_cents")}
 
     def test_ast_the_series_prefix_has_one_definition(self):
         # The backtester must not re-split the event ticker itself: the mirror
@@ -7009,6 +7067,202 @@ class TestReachableDepthSizing:
                 assert self._reach(spec, levels) >= spec.x, (levels, balance, spec.x)
         # Not empty: every one of the 28 cases sizes
         assert sized == 28, sized
+
+
+# DR-80: the sized count must be what an unwind of the NO leg could buy back.
+# ---------------------------------------------------------------------------
+# The 2026-12-02 incident's books. Market A (the earlier contract) rests NO
+# bids 0.82 x 139: YES asks of 0.18 for the YES leg. Market B (the later one)
+# rests YES bids 0.77 x 139, NO asks of 0.23 for the NO leg, and NO bids
+# 0.14 x 6 and 0.10 x 200: YES asks of 0.86 x 6 and 0.90 x 200, the sellers an
+# unwind of the NO leg buys from. At a NO price of 0.23 the unwind may pay at
+# most 1 - (23 - 12) cents = 0.89 for YES, so only 6 can be bought back.
+_INCIDENT_LEVELS = [(0.18, 0.23, 139.0)]
+_INCIDENT_B_NO_BIDS = [["0.14", "6"], ["0.10", "200"]]
+
+
+def _incident_unwind_levels(no_bids=None) -> tuple:
+    """Market B's YES asks, as enrichment reads them off its NO bids."""
+    return tuple(scanner._bids_to_ask_levels(
+        _INCIDENT_B_NO_BIDS if no_bids is None else no_bids))
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestUnwindReachSizing:
+    """
+    If a pair's YES leg is not filled after its NO leg is, the bot unwinds
+    (buys back) the NO leg with a YES bid on the later market capped at the
+    loss cap (ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT below the NO price). The
+    sizer buys no more contract pairs than the later market's YES asks at or
+    under that cap could absorb, at the NO price the trade pays at its own
+    size (scanner.unwind_reach, DR-80). k is 0.75 with a 20% cap
+    (pre_toggle_defaults).
+    """
+
+    def test_the_incident_books_size_to_what_the_unwind_could_close(self):
+        # Without the unwind's sellers the book alone sizes 139 (the live
+        # run bought 139 and closed 6); with them, 6
+        free = make_booked_pair(_INCIDENT_LEVELS, pB=0.86)
+        assert compute_trade(free, _AMPLE_BALANCE_CENTS).x == 139
+        pair = make_booked_pair(_INCIDENT_LEVELS, pB=0.86,
+                                unwind_levels=_incident_unwind_levels())
+        spec = compute_trade(pair, _AMPLE_BALANCE_CENTS)
+        assert spec.x == 6
+        assert leg_prices(spec.pair) == pytest.approx((0.18, 0.23))
+        # The levels travel on the spec's pair, so the trader's pair carries them
+        assert spec.pair.unwind_levels == _incident_unwind_levels()
+
+    def test_a_seller_exactly_on_the_cap_counts(self):
+        # A NO bid of 0.11 is a YES ask of exactly 0.89, the cap at a 0.23 NO
+        # price: its 50 count, so 56 can be bought back
+        levels = _incident_unwind_levels([["0.14", "6"], ["0.11", "50"], ["0.10", "200"]])
+        pair = make_booked_pair(_INCIDENT_LEVELS, pB=0.86, unwind_levels=levels)
+        assert compute_trade(pair, _AMPLE_BALANCE_CENTS).x == 56
+
+    def test_the_search_lands_on_the_largest_count_whose_own_cap_reaches(self):
+        # The NO leg ladders 0.23 x 100 then 0.25 x 100. Up to 133 contracts its
+        # average rounds to 23 cents (unwind cap 0.89); from 134 to 24 cents
+        # (cap 0.88). The sellers: 120 at 0.88 and 30 at 0.89. So 133 is
+        # reachable (150 at or under 0.89), but 134 is not (120 at or under
+        # 0.88), nor is anything larger: the sizer settles on 133
+        levels = [(0.18, 0.23, 100.0), (0.18, 0.25, 100.0)]
+        sellers = ((0.88, 120.0), (0.89, 30.0))
+        pair = make_booked_pair(levels, pB=0.86, unwind_levels=sellers)
+        averages = {n: prefix_fill_prices(tuple(levels), n)[1] for n in (133, 134)}
+        assert round(averages[133] * 100) == 23 and round(averages[134] * 100) == 24
+        assert scanner.unwind_reach(pair, sellers, 0.18, averages[133]) == 150
+        assert scanner.unwind_reach(pair, sellers, 0.18, averages[134]) == 120
+        assert compute_trade(pair, _AMPLE_BALANCE_CENTS).x == 133
+        # Control: with no unwind check the book alone sizes all 200
+        free = make_booked_pair(levels, pB=0.86)
+        assert compute_trade(free, _AMPLE_BALANCE_CENTS).x == 200
+
+    @staticmethod
+    def _valid_counts(pair) -> list:
+        """Every count _evaluate_size passes and Kelly funds, found one by one."""
+        settings = live_settings()
+        return [n for n in range(1, pair.max_contracts + 1)
+                if (s := strategy._evaluate_size(pair, pair.depth_levels, n,
+                                                 _AMPLE_BALANCE_CENTS, settings)) is not None
+                and s.target >= n]
+
+    def test_a_fill_or_kill_gap_below_the_unwind_limit_does_not_trap_the_search(self):
+        # The NO leg ladders 0.40 x 46 then 0.43 x 104. Past 46 contracts the
+        # order's limit (its average NO price rounded up, plus slippage) stays
+        # under 0.43 until 70, so 47-69 cannot fill (TS-08). The sellers (25 at
+        # 0.60, 46 at 0.62, 2 at 0.65) let the unwind close 73 at most. Halving
+        # 1-150 with only the unwind check refuses 75, then every count it
+        # tries above 46 falls in 47-69, so it settles on 46. The search now
+        # clamps to 73 first and prices it: it passes, so it is the answer
+        levels = [(0.08, 0.40, 46.0), (0.08, 0.43, 104.0)]
+        sellers = ((0.60, 25.0), (0.62, 46.0), (0.65, 2.0))
+        pair = make_booked_pair(levels, pB=0.80, unwind_levels=sellers)
+        valid = self._valid_counts(pair)
+        assert valid == list(range(1, 47)) + list(range(70, 74))
+        assert strategy._largest_unwind_closable(
+            pair, pair.depth_levels, sellers, pair.max_contracts) == 73
+        assert compute_trade(pair, _AMPLE_BALANCE_CENTS).x == 73 == max(valid)
+        # Control: with no unwind check the whole book is reachable
+        free = make_booked_pair(levels, pB=0.80)
+        assert compute_trade(free, _AMPLE_BALANCE_CENTS).x == 150
+
+    @staticmethod
+    def _random_book(rng: random.Random) -> tuple:
+        """A book whose leg prices never fall along its levels, and the later market's asks."""
+        a, b = round(rng.uniform(0.03, 0.15), 2), round(rng.uniform(0.25, 0.45), 2)
+        levels = []
+        for _ in range(rng.randint(1, 4)):
+            levels.append((a, b, float(rng.randint(5, 80))))
+            a = round(a + 0.01 * rng.randint(0, 2) * (rng.random() < 0.5), 2)
+            b = round(b + 0.01 * rng.randint(1, 4), 2)
+        # The cheapest ask sits at or just under the unwind's cap at the top NO price
+        ask = round(1 - levels[0][1] + 0.12 - 0.01 * rng.randint(0, 8), 2)
+        sellers = []
+        for _ in range(rng.randint(1, 4)):
+            sellers.append((ask, float(rng.randint(3, 60))))
+            ask = round(ask + 0.01 * rng.randint(1, 3), 2)
+        return levels, tuple(sellers)
+
+    def test_the_search_matches_brute_force_where_the_unwind_limit_binds(self):
+        # Over seeded random books, against every count tried one by one: no
+        # valid count exceeds the largest the unwind could close, the count
+        # the sizer returns is one of the valid ones and never below what the
+        # plain halving search over the whole range finds, and whenever that
+        # largest count itself passes every check the sizer returns exactly
+        # it, the best valid count. (Otherwise the fill-or-kill reach check
+        # can still refuse a band of counts that halving lands under, as it
+        # does with no unwind check.)
+        settings = live_settings()
+        binding = 0
+        for seed in range(40):
+            levels, sellers = self._random_book(random.Random(seed))
+            pair = make_booked_pair(levels, pB=0.80, unwind_levels=sellers)
+            valid = self._valid_counts(pair)
+            clamp = strategy._largest_unwind_closable(
+                pair, pair.depth_levels, sellers, pair.max_contracts)
+            assert all(n <= clamp for n in valid), seed
+            sized = strategy._solve_marginal_size(pair, pair.depth_levels,
+                                                  _AMPLE_BALANCE_CENTS, settings)
+            assert (sized is None) == (not valid), seed
+            plain = strategy._halving_search(pair, pair.depth_levels, 1, pair.max_contracts,
+                                             _AMPLE_BALANCE_CENTS, settings)
+            if sized is not None:
+                assert sized.n in valid, seed
+                assert plain is None or sized.n >= plain.n, seed
+            if valid and max(valid) == clamp:
+                binding += 1
+                assert sized.n == clamp, seed
+        # Not vacuous: the largest closable count is the best in most books
+        assert binding >= 20, binding
+
+    def test_no_sellers_means_no_trade(self):
+        # () is a book read with no YES asks on the later market: nothing could
+        # buy the NO leg back, so no size fits
+        pair = make_booked_pair(_INCIDENT_LEVELS, pB=0.86, unwind_levels=())
+        assert compute_trade(pair, _AMPLE_BALANCE_CENTS) is None
+
+    def test_no_book_read_sizes_exactly_as_without_the_check(self, monkeypatch):
+        # None (the default) is no book read: the check is skipped and never
+        # even counted, so the spec is the one the sizer gave before the check
+        # existed. validate_pair_price reads the book again before any order
+        # and always checks
+        def must_not_run(*_args):
+            raise AssertionError("unwind_reach ran for a pair with no book read")
+
+        monkeypatch.setattr(strategy, "unwind_reach", must_not_run)
+        pair = make_booked_pair(_INCIDENT_LEVELS, pB=0.86)
+        assert pair.unwind_levels is None
+        spec = compute_trade(pair, _AMPLE_BALANCE_CENTS)
+        assert spec.x == 139
+        assert leg_prices(spec.pair) == pytest.approx((0.18, 0.23))
+        # A MagicMock pair's auto-attribute reads as no book, never as sellers
+        assert strategy._unwind_levels(MagicMock()) is None
+
+    def test_enrichment_hands_the_sizer_the_later_markets_no_bids(self, monkeypatch):
+        # End to end: enrichment reads market B's NO bids (never market A's,
+        # whose YES asks would let all 139 through) and the sizer holds the
+        # trade to 6
+        close = datetime.now(UTC) + timedelta(days=15)
+        mA = SimpleNamespace(ticker="A1", title="A", subtitle="", event_ticker="EV-A",
+                             close_time=close, exchange_index=0,
+                             price_level_structure="", price_ranges=None)
+        mB = SimpleNamespace(ticker="B1", title="B", subtitle="", event_ticker="EV-B",
+                             close_time=close + timedelta(days=22), exchange_index=0,
+                             price_level_structure="", price_ranges=None)
+        pair = CandidatePair(market_a=mA, market_b=mB, pA=0.18, pB=0.86, nA=0.82,
+                             nB=0.23, tradeable=True, canonical_title="incident pair",
+                             pair_type="time_series")
+        books = {"A1": {"yes": [], "no": [["0.82", "139"]]},
+                 "B1": {"yes": [["0.77", "139"]], "no": _INCIDENT_B_NO_BIDS}}
+        monkeypatch.setattr(scanner, "_fetch_orderbook", lambda client, ticker: books[ticker])
+        settings = dataclasses.replace(live_settings(), tier_floors=False,
+                                       spread_band=(0.0, 1.0))
+        [priced] = enrich_with_orderbook_prices(MagicMock(), [pair], _AMPLE_BALANCE_CENTS,
+                                                settings=settings)
+        assert priced.tradeable and priced.max_contracts == 139
+        assert priced.unwind_levels == _incident_unwind_levels()
+        spec = compute_trade(priced, _AMPLE_BALANCE_CENTS, settings=settings)
+        assert spec.x == 6
 
 
 class TestPortfolioSummaryIsFeeInclusive:

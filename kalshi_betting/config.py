@@ -1388,19 +1388,33 @@ TAKER_FEE_RATE                = 0.07
 CONFIRMED_FEE_MULTIPLIERS: frozenset[float] = frozenset({1.0})
 
 # Largest loss per contract, in cents below the NO leg's entry price, that
-# the unwind of a filled NO leg may take when the YES leg did not fill. The
-# unwind buys the YES side back (holding NO is the same as being short YES)
-# with a reduce-only immediate-or-cancel bid (it fills what it can right away
-# and cancels the rest) capped at 1 - floor/100 dollars, where floor is the
-# entry price in cents less this, kept within 1..99 cents; see
-# trader._rollback_floor_cents and trader._v2_rollback_price. If the book has
-# moved further than that, what is left stays open and the pair is reported
-# as "rollback_failed" for a person to handle.
+# every trade is SIZED for, should its YES leg not fill after its NO leg did.
+# The bot then unwinds the NO leg: it buys the YES side back on the later
+# market (holding NO is the same as being short YES). That unwind bids at the
+# top of the market's price grid (V2_ROLLBACK_BID_PRICE_DOLLARS below), so it
+# buys from every seller whatever the price; this cap is what keeps that
+# price normal. Its floor is the entry price in cents less this, kept within
+# 1..99 cents, and 1 - floor/100 dollars is the highest YES price within the
+# cap (scanner.rollback_floor_cents and scanner.unwind_loss_cap_price, the
+# one definition).
+#
+# It bounds the size of every trade, live and in the backtest, where an
+# order book was read (DR-80; a pair priced with no book, such as the
+# backtest's no-book path, carries no later-market asks and skips this):
+# the sizer buys no more contract pairs than the later market's YES asks at or
+# under that cap could absorb, at the NO price the trade pays at that size
+# (scanner.unwind_reach, read by strategy's sizer), and the last price
+# check before the orders (scanner.validate_pair_price) drops a trade whose
+# fresh book no longer could. So on a book that holds still between the two
+# legs, the unwind closes the whole NO leg within this cap; on a book that
+# moved, it closes what it can at a worse price: at worst, per contract, the
+# NO price less one tick of the market's grid (1 cent on a whole-cent
+# market), plus fees.
 #
 # The allowance must cover the whole bid-ask spread, because the NO leg was
 # bought at the ask and is closed at the bid: the spread alone is lost even
-# if prices do not move. 12 cents lets a normal book close the position while
-# a collapsed book still stops the unwind.
+# if prices do not move. 12 cents lets a normal book's sellers close a
+# trade's whole count.
 ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT = 12
 
 # How far above the scanned price, in ticks of the market's own price grid,
@@ -1506,7 +1520,8 @@ V2_ORDER_PATH                 = "/trade-api/v2/portfolio/events/orders"
 # handles each shape through its existing paths. Nothing filled is an ordinary
 # non-fill. On a buy leg, part filled or an error response goes to the
 # position-delta check (a part fill the account shows ends as manual_review).
-# On the unwind, either one is rollback_failed.
+# On the unwind, a part fill its 2xx reply counts in whole contracts gets one
+# follow-up unwind for the rest, and an error response is rollback_failed.
 # On a sale, a part fill is ordinary and an error response goes to the position-delta check.
 V2_SELF_TRADE_PREVENTION_TYPE = "taker_at_cross"
 
@@ -1522,28 +1537,35 @@ V2_SELF_TRADE_PREVENTION_TYPE = "taker_at_cross"
 V2_FOK_KILL_HTTP_STATUS       = 409
 V2_FOK_KILL_ERROR_CODE        = "fill_or_kill_insufficient_resting_volume"
 
-# TOP-OF-GRID CEILING CLAMP, as a dollar string, on the V2 reduce-only rollback
-# bid that unwinds a filled NO leg (market_b of a time-series pair, the later
-# contract — see trader._ordered_legs). On the single-YES-book model a held
-# NO position is a short YES, so closing it is a YES BUY (bid).
+# The price, as a dollar string, of the V2 reduce-only bid that unwinds a
+# filled NO leg (market_b of a time-series pair, the later contract — see
+# trader._ordered_legs) when the YES leg did not fill. A held NO position is a
+# short YES, so closing it is a YES BUY (bid).
 #
-# This is NOT the price submitted. The submitted bid is the bounded-loss
-# ceiling derived from ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT — (1 - floor/100),
-# ceiling-quantized onto the market's own tick grid — and this constant is only
-# the upper clamp applied to it (trader._v2_rollback_price(no_leg), via
-# min(derived_cap, this_clamp)). With the current ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT
-# value and _rollback_floor_cents(no_leg)'s [1, 99]-cent range, the derived cap can
-# never exceed 0.99 — i.e. this clamp cannot actually bind today, since 0.99
-# is already <= every regime's top-of-grid level. It is kept as a defensive
-# invariant (a future change to the floor's bound could otherwise push the
-# cap above a tradeable level) and it defines what "as aggressive as
-# possible" means IF the clamp ever does bind: this is the finest-grid target
-# ($0.0001 ticks), floored onto the grid of the market actually being
-# unwound (0.99 on linear-cent, 0.999 on deci-cent, 0.9999 on a centi-cent
-# edge band) — a flat 0.99 would fail to cross asks resting in (0.99, 1) on
-# sub-cent regimes. Deliberately not "1" — that is a settlement value, not a
-# tradeable level.
+# It is the finest grid's top level ($0.0001 ticks), rounded down onto the
+# grid of the market being unwound (scanner.v2_top_of_grid_price): 0.99 on a
+# linear-cent market, 0.999 on deci-cent, 0.9999 on a centi-cent edge band. A
+# flat 0.99 would miss asks resting between 0.99 and 1 on the finer grids,
+# and "1" is a settlement value, not a tradeable level. V2 has no market
+# order type, so this is how the unwind buys back at any price: the bid is a
+# ceiling, not the price paid, since the exchange fills it against the
+# cheapest asks first, each at its resting order's own price. The worst case
+# per contract is the NO price less one tick of the market's grid (1 cent on
+# a whole-cent market), plus fees; sizing
+# (ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, DR-80) keeps a normal book within
+# 12 cents. The human-run order-path check and trader._sale_limit read the
+# same level.
 V2_ROLLBACK_BID_PRICE_DOLLARS = "0.9999"
+
+# How long the bot waits, in seconds, after an unwind that left part of a
+# failed trade's NO leg open, before it sends the one follow-up unwind for
+# the rest (trader._rollback_no_leg). An unwind that finds too few sellers
+# may have met a book whose sellers pulled their quotes for a moment, as
+# market makers can when a fill moves the market; a second gives them time
+# to quote again. It is short because the position stays unhedged
+# meanwhile, and a book that is still empty after it is left to a person
+# (the alert names what is still open).
+UNWIND_REMAINDER_PAUSE_SECONDS = 1
 
 # Pauses before each re-read, in seconds, when the V2 NO-leg mapping check
 # (trader._confirm_v2_no_mapping) finds the account position UNMOVED right
