@@ -243,6 +243,29 @@ def _trim_settings(*, k: float = 0.8, cap: float = 1.0,
                       interval_discount=k, size_cap=cap)
 
 
+def _with_wait(monkeypatch, days) -> None:
+    """
+    Make every settings _trim_settings builds for this test carry `days` as its wait after a trade.
+
+    The wait is set past LiveSettings' own check, so a value no saved file
+    can hold (0, 8, 99 or a bad one) reaches the seller, and the seller's own
+    check and arithmetic are what the test sees.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+        days: The wait to carry, in days (or a bad value).
+    """
+    real = _trim_settings
+
+    def patched(**kwargs) -> config.LiveSettings:
+        """_trim_settings' settings with the wait replaced."""
+        settings = real(**kwargs)
+        object.__setattr__(settings, "rebalance_wait_days", days)
+        return settings
+
+    monkeypatch.setitem(globals(), "_trim_settings", patched)
+
+
 # ─── The same position, in the backtest and live ──────────────────────────────
 
 class _Parity:
@@ -2541,8 +2564,8 @@ def _lone_trims(world: _World, monkeypatch, *, cap: float = 0.10, k: float = 0.7
 
 
 class TestTrimWaitAtAnyFrequency:
-    """A pair or lone leg is trimmed only once 7 calendar days
-    (REBALANCE_MIN_DAYS_SINCE_TRADE), on the bot's own clock, have passed since
+    """A pair or lone leg is trimmed only once 7 calendar days (the run's
+    rebalance_wait_days, here at its default), on the bot's own clock, have passed since
     its last fill (on either market of a pair; for a lone leg, on its own market
     or a market of its ladder in the run's list). The rule compares two dates
     and reads only the schedule's time zone, never its run days, so it holds
@@ -2839,7 +2862,7 @@ class TestPlanTrims:
     def test_off_reads_nothing_and_checks_nothing(self, monkeypatch, caplog):
         case = _TrimCase()
         # Not even the number of days is checked: a run that does not trim never stops on it
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", 99)
+        _with_wait(monkeypatch, 99)
         with caplog.at_level(logging.DEBUG):
             assert case.world.trims(monkeypatch, _trim_settings(on=False)) == []
         assert case.world.calls == _NO_READS and case.world.fill_reads == 0
@@ -2847,9 +2870,9 @@ class TestPlanTrims:
 
     @pytest.mark.parametrize("days", [True, 7.5, -1, 31, None, "7"])
     def test_a_bad_number_of_days_stops_the_run_before_any_request(self, monkeypatch, days):
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", days)
+        _with_wait(monkeypatch, days)
         case = _TrimCase()
-        with pytest.raises(ValueError, match="REBALANCE_MIN_DAYS_SINCE_TRADE must be a "
+        with pytest.raises(ValueError, match="rebalance_wait_days must be a "
                                              "whole number from 0 to 30"):
             case.live(monkeypatch, 10_000, cap=0.10)
         assert case.world.calls == _NO_READS and case.world.fill_reads == 0
@@ -3424,15 +3447,29 @@ class TestPlanTrims:
                 in caplog.text)
 
     def test_a_wait_of_eight_days_blocks_a_fill_seven_days_old(self, monkeypatch):
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", 8)
+        _with_wait(monkeypatch, 8)
         case = _TrimCase()
         assert case.live(monkeypatch, 10_000, cap=0.10) == []
         assert case.live(monkeypatch, 10_000, cap=0.10, now=_NOW + timedelta(days=1))
-        # config's own number is not what the seller reads
+        # config's own number is not what the seller reads: the run's settings are
         assert config.REBALANCE_MIN_DAYS_SINCE_TRADE == 7
 
+    @pytest.mark.parametrize("wait, trims", [(1, True), (2, True), (3, True), (7, False)])
+    def test_each_wait_a_saved_file_can_hold_is_the_one_counted(self, monkeypatch, wait,
+                                                                 trims):
+        # Last traded 3 days before the run: the run's own wait decides, 1, 2 or 3
+        # days letting the trim through and 7 holding it back
+        case = _TrimCase()
+        three_days_ago = _NOW - timedelta(days=3)
+        case.world.fills = _fills({_A: three_days_ago, _B: three_days_ago},
+                                  oldest=_NOW - timedelta(days=30))
+        real = _trim_settings
+        monkeypatch.setitem(globals(), "_trim_settings",
+                            lambda **kwargs: dc_replace(real(**kwargs), rebalance_wait_days=wait))
+        assert bool(case.live(monkeypatch, 10_000, cap=0.10)) == trims
+
     def test_no_wait_asks_for_no_fills(self, monkeypatch, caplog):
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", 0)
+        _with_wait(monkeypatch, 0)
         case = _TrimCase()
         # Traded a minute ago, and the fills list could not even be read
         case.world.fills = None
@@ -3917,7 +3954,7 @@ class TestPlanTrims:
         assert case.world.calls["candles"] == []
 
     def test_a_minimum_with_no_wait_still_reads_the_fills(self, monkeypatch, caplog):
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", 0)
+        _with_wait(monkeypatch, 0)
         case = self._risen(20)
         with caplog.at_level(logging.INFO):
             assert case.live(monkeypatch, 10_000, cap=0.10, min_move=0.10)
@@ -4180,7 +4217,7 @@ def _waiting_add_on_case(*fills_at: datetime, only: str | None = None) -> _TrimC
 
 class TestPlanAddOns:
     """seller.plan_add_ons keeps a held pair (or lone leg) a run may add to only once
-    REBALANCE_MIN_DAYS_SINCE_TRADE calendar days have passed since the last fill on
+    the run's rebalance_wait_days calendar days have passed since the last fill on
     its markets (a lone leg's also on any market of its ladder in the run's list, so
     a partner sold by hand is not bought back within the wait) and, with a minimum
     price movement, once its price has moved that far, up or down, since that fill:
@@ -4408,7 +4445,7 @@ class TestPlanAddOns:
     def test_a_wait_of_eight_days_holds_back_a_fill_seven_days_old(self, monkeypatch):
         case = _add_on_case()
         assert _add_ons(case, monkeypatch)
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", 8)
+        _with_wait(monkeypatch, 8)
         assert _add_ons(case, monkeypatch) == {}
 
     # ── What it cannot read ─────────────────────────────────────────────────
@@ -4523,7 +4560,7 @@ class TestPlanAddOns:
         assert case.world.fill_reads == 0 and caplog.records == []
 
     def test_no_wait_and_no_minimum_reads_nothing(self, monkeypatch, caplog):
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", 0)
+        _with_wait(monkeypatch, 0)
         # A fill an hour ago: with no wait it holds nothing back
         case = _waiting_add_on_case(_NOW - timedelta(hours=1))
         with caplog.at_level(logging.INFO):
@@ -4534,7 +4571,7 @@ class TestPlanAddOns:
             "Held pairs that may be added to this run: 1 of 1"]
 
     def test_a_minimum_with_no_wait_still_reads_the_fills(self, monkeypatch, caplog):
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", 0)
+        _with_wait(monkeypatch, 0)
         case = _moved(20)
         with caplog.at_level(logging.INFO):
             assert _add_ons(case, monkeypatch, min_move=0.10)
@@ -4553,12 +4590,12 @@ class TestPlanAddOns:
 
     @pytest.mark.parametrize("days", [True, 7.0, -1, 31, None])
     def test_a_bad_number_of_days_stops_the_run_before_any_request(self, monkeypatch, days):
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", days)
+        _with_wait(monkeypatch, days)
         case = _add_on_case()
-        with pytest.raises(ValueError, match="REBALANCE_MIN_DAYS_SINCE_TRADE"):
+        with pytest.raises(ValueError, match="rebalance_wait_days must be"):
             _add_ons(case, monkeypatch)
         # ... even with nothing to add to
-        with pytest.raises(ValueError, match="REBALANCE_MIN_DAYS_SINCE_TRADE"):
+        with pytest.raises(ValueError, match="rebalance_wait_days must be"):
             _add_ons(case, monkeypatch, pairs={})
         assert case.world.fill_reads == 0
 
@@ -4685,7 +4722,7 @@ class TestPlanAddOns:
                                                                until, adds):
         # With nothing to wait for the fills are never read, but a pair whose later
         # market closes in 3 days is still held back at 7
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", 0)
+        _with_wait(monkeypatch, 0)
         case = _closing_in(_add_on_case(), 3)
         with caplog.at_level(logging.INFO):
             kept = _add_ons(case, monkeypatch, until=until)
@@ -4861,7 +4898,7 @@ class TestAddOnParityWithTheBacktest:
         # ... and six are not, on either
         early = _NOW - timedelta(days=1)
         assert not config.rebalance_rested(last_day, seller._day(early),
-                                           seller._rebalance_min_days())
+                                           seller._rebalance_min_days(_trim_settings()))
         assert _add_ons(case, monkeypatch, now=early) == {}
 
     @pytest.mark.parametrize("wait", [7, 8, 30])
@@ -4879,7 +4916,7 @@ class TestAddOnParityWithTheBacktest:
             "by hand on A": {_A: three_days_ago, _B: _BOUGHT},
             "by hand on B": {_A: _BOUGHT, _B: three_days_ago},
             "none listed": {}}[fills_at])
-        monkeypatch.setattr(seller, "REBALANCE_MIN_DAYS_SINCE_TRADE", wait)
+        _with_wait(monkeypatch, wait)
         # Both planners' words for the day, on a check line or a held-back line
         pattern = re.compile(r"last traded \S+, -?\d+ day\(s\) ago"
                              r"|no fill listed \(the fills list starts \S+\)")
@@ -5072,9 +5109,18 @@ class TestIsolation:
         # wait's number of days
         for callee in ("get_fill_times", "held_positions_bid_value", "_rebalance_min_days"):
             assert len(_calls_of("plan_trims", callee)) == 1, callee
-        # The wait's number of days is seller's own binding, checked by config
+        # The wait's number of days is the run's own setting, checked by config,
+        # and both planners pass it the run's settings
         assert ast.unparse(_def("_rebalance_min_days").body[-1]) == (
-            "return rebalance_min_days(REBALANCE_MIN_DAYS_SINCE_TRADE)")
+            "return rebalance_min_days(settings.rebalance_wait_days, 'rebalance_wait_days')")
+        for planner in ("plan_trims", "plan_add_ons"):
+            (read,) = _calls_of(planner, "_rebalance_min_days")
+            assert ast.unparse(read) == "_rebalance_min_days(settings)", planner
+        # config.py's own wait is never imported or read here
+        assert not {node.id for node in ast.walk(_tree()) if isinstance(node, ast.Name)} & {
+            "REBALANCE_MIN_DAYS_SINCE_TRADE"}
+        assert not [alias.name for node in ast.walk(_tree()) if isinstance(node, ast.ImportFrom)
+                    for alias in node.names if alias.name == "REBALANCE_MIN_DAYS_SINCE_TRADE"]
         # ... and a day is read on seller's own binding of the schedule
         assert ast.unparse(_def("_day").body[-1]) == "return trade_day(moment, SCHEDULED_RUN)"
 

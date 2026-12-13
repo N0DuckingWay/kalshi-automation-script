@@ -4065,6 +4065,7 @@ class TestTimeSeriesKellyParity:
             "REBALANCE",
             "MIN_PRICE_MOVE",
             "REBALANCE_MIN_DAYS_TO_MATURITY",
+            "REBALANCE_MIN_DAYS_SINCE_TRADE",
             "SELL_AT",
             "SELL_MIN_DAYS",
             "BUY_MIN_DAYS_TO_CLOSE",
@@ -5568,19 +5569,30 @@ class TestTimeSeriesKellyParity:
 
         plan = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
                     and node.name == "planned_trims")
-        # planned_trims asks with exactly this call
+        # planned_trims asks with exactly this call, on the day of the pair's
+        # last trade, kept in last_day so a trim records the very wait its
+        # gate tested (SweepPoint.rebalance_waits)
         [rested] = _calls_to(plan, "rebalance_rested")
-        asked = "rebalance_rested(_last_trade_day(position, last_trim), d, wait_days)"
+        asked = "rebalance_rested(last_day, d, wait_days)"
         assert ast.unparse(rested) == asked
         [day] = _calls_to(plan, "_last_trade_day")
-        assert rested.args[0] is day
-        # ... for an exact pair only; a pair still waiting is counted and skipped
+        # last_day is that day for an exact pair only, and set in one place
+        [kept] = [node for node in ast.walk(plan) if isinstance(node, ast.Assign)
+                  and [ast.unparse(target) for target in node.targets] == ["last_day"]]
+        assert ast.unparse(kept.value) == (
+            "_last_trade_day(position, last_trim) if _exact_pair(position) else None")
+        assert kept.value.body is day
+        # ... so only an exact pair is asked; a pair still waiting is counted and skipped
         [gate] = [node for node in ast.walk(plan) if isinstance(node, ast.If)
                   and any(sub is rested for sub in ast.walk(node.test))]
         assert ast.unparse(gate.test) == ast.unparse(ast.parse(
-            f"_exact_pair(position) and not {asked}", mode="eval").body)
+            f"last_day is not None and not {asked}", mode="eval").body)
         assert [ast.unparse(stmt) for stmt in gate.body] == ["pairs_waiting += 1", "continue"]
         assert not gate.orelse
+        # ... right after the day is worked out, in the same loop body
+        body = next(node.body for node in ast.walk(plan) if isinstance(node, ast.For)
+                    and kept in node.body)
+        assert body.index(gate) == body.index(kept) + 1
         # ... after only "Rebalance until" (config.days_left_reached, the first
         # gate: test_ast_rebalance_until_is_the_first_gate_of_a_trim_and_an_add_on),
         # and before the price move or trim size is worked out, so a waiting pair is
@@ -5589,8 +5601,8 @@ class TestTimeSeriesKellyParity:
         [measured] = _calls_to(plan, "_price_move")
         [tested] = _calls_to(plan, "price_move_reached")
         decided, *_counted = _calls_to(plan, "_kelly_trim")
-        assert (near.lineno < gate.lineno < gate.end_lineno < measured.lineno < tested.lineno
-                < decided.lineno)
+        assert (near.lineno < kept.lineno < gate.lineno < gate.end_lineno < measured.lineno
+                < tested.lineno < decided.lineno)
         # Only the walk asks the rule (for a trim in planned_trims, for an
         # add-on in its own body). It needs no config.trade_day: its
         # checkpoints are already dates
@@ -5634,7 +5646,17 @@ class TestTimeSeriesKellyParity:
         [days] = [node for node in walk.body if isinstance(node, ast.Assign)
                   and ast.unparse(node.targets[0]) == "wait_days"]
         assert ast.unparse(days.value) == (
-            "_resolve_rebalance_min_days() if add_to_held or trim_to_kelly else 0")
+            "_resolve_rebalance_wait(rebalance_wait_days, add_to_held or trim_to_kelly)")
+        # ... which, with no wait asked for, reads that binding only on a run
+        # that rebalances, and otherwise checks the wait asked for as the live
+        # setting is checked (config.REBALANCE_WAIT_DAYS_CHOICES)
+        chosen = _def_named(source, "_resolve_rebalance_wait")
+        [unset] = [node for node in chosen.body if isinstance(node, ast.If)
+                   and ast.unparse(node.test) == "wait_days is None"]
+        assert [ast.unparse(stmt) for stmt in unset.body] == [
+            "return _resolve_rebalance_min_days() if rebalances else 0"]
+        assert ast.unparse(chosen.body[-1]) == "return wait_days"
+        assert "REBALANCE_WAIT_DAYS_CHOICES" in ast.unparse(chosen)
         scored = next(node.lineno for node in walk.body if isinstance(node, ast.Assign)
                       and ast.unparse(node.targets[0]) == "candidates")
         assert days.lineno < scored
@@ -5649,8 +5671,22 @@ class TestTimeSeriesKellyParity:
         [first_line] = [call for call in _calls_to(sweep, "info")
                         if ast.unparse(call.args[0]).startswith("'Starting backtest")]
         assert checked.lineno < first_line.lineno < fetched.lineno
-        assert callers("_resolve_rebalance_min_days") == {"_simulate_at_discount",
-                                                     "run_backtest_sweep"}
+        # Every other reader of the binding goes through the same check: the
+        # walk's wait when none is asked for (_resolve_rebalance_wait), the
+        # Rebalance family's own wait (RebalanceSweep.base_wait), the other
+        # waits it simulates (_resolve_wait_days), the live-rule clause that
+        # names a saved wait only when it differs (_live_rebalance_note) and
+        # per-category k's record of the wait its runs used when the run read
+        # no saved one (_category_k_results)
+        assert callers("_resolve_rebalance_min_days") == {
+            "_simulate_at_discount", "run_backtest_sweep", "_resolve_rebalance_wait",
+            "base_wait", "_resolve_wait_days", "_live_rebalance_note", "_category_k_results"}
+        assert not [node for node in ast.walk(tree) if isinstance(node, ast.Name)
+                    and node.id == "REBALANCE_MIN_DAYS_SINCE_TRADE"
+                    and isinstance(node.ctx, ast.Load)
+                    and not any(func.name == "_resolve_rebalance_min_days"
+                                and func.lineno <= node.lineno <= func.end_lineno
+                                for func in ast.walk(tree) if isinstance(func, ast.FunctionDef))]
 
     def test_ast_an_add_on_waits_and_reads_the_move_before_it_is_sized(self):
         # An add-on is a rebalance: in the walk's own body (not a helper inside
@@ -5732,10 +5768,11 @@ class TestTimeSeriesKellyParity:
         tree = ast.parse(source)
         askers = {func.name for func in ast.walk(tree) if isinstance(func, ast.FunctionDef)
                   and _calls_to(func, "days_left_reached")}
-        # ... and RebalanceSweep.maturity_grid's cover (its nested covers()),
-        # about the days of every add-on and trim of a run it already has
+        # ... and RebalanceSweep.maturity_grid's and wait_grid's covers (each
+        # nested covers()), about the days of every add-on and trim of a run
+        # it already has
         assert askers == {"_simulate_at_discount", "planned_trims", "_far_enough",
-                          "maturity_grid", "covers"}
+                          "maturity_grid", "wait_grid", "covers"}
         # _far_enough is that one call, on _days_left (its docstring, then the return)
         far = _def_named(source, "_far_enough")
         assert isinstance(far.body[0], ast.Expr) and len(far.body) == 2
@@ -5752,7 +5789,7 @@ class TestTimeSeriesKellyParity:
                     and node.name == "planned_trims")
         [loop] = [node for node in ast.walk(plan) if isinstance(node, ast.For)
                   and ast.unparse(node.iter) == "_positions(open_now)"]
-        worked, gate, waited = loop.body[:3]
+        worked, gate, day, waited = loop.body[:4]
         assert ast.unparse(worked) == (
             "left = _rebalance_days_left(position, d, position[0].ticker_b "
             "if _lone_leg(position[0], d) else None)")
@@ -5768,7 +5805,8 @@ class TestTimeSeriesKellyParity:
         assert [ast.unparse(stmt) for stmt in gate.body] == ["trims_near_maturity += 1",
                                                              "continue"]
         assert not gate.orelse
-        # ... before the wait
+        # ... before the wait (its day worked out first, then tested)
+        assert isinstance(day, ast.Assign) and ast.unparse(day.targets[0]) == "last_day"
         [rested] = _calls_to(plan, "rebalance_rested")
         assert isinstance(waited, ast.If) and any(sub is rested for sub in ast.walk(waited.test))
         # Each sale planned records the days tested, beside its move
@@ -5866,12 +5904,13 @@ class TestTimeSeriesKellyParity:
         [loop] = tested.generators
         assert (ast.unparse(loop.target), ast.unparse(loop.iter), loop.ifs) == (
             "move", "moves", [])
-        # Only the walk and the two grids ask it (each named with the function it
-        # sits in): move_grid's cells_at, and maturity_grid's covers
+        # Only the walk and the three grids ask it (each named with the function
+        # it sits in): move_grid's cells_at, and maturity_grid's and
+        # wait_grid's covers
         askers = {func.name for func in ast.walk(tree) if isinstance(func, ast.FunctionDef)
                   and _calls_to(func, "price_move_reached")}
         assert askers == {"_simulate_at_discount", "planned_trims", "move_grid", "cells_at",
-                          "maturity_grid", "covers"}
+                          "maturity_grid", "wait_grid", "covers"}
 
         def rise_comparisons(source_tree: ast.AST) -> list[str]:
             """Every <, <=, > or >= with a side that names a price movement."""
@@ -6514,9 +6553,10 @@ class TestTimeSeriesKellyParity:
             assert reads <= {"settings.buy_min_days_to_close"}, (func_name, reads)
 
         # The backtest's half: _find_entry decides through the same function,
-        # once per Monday, as the LAST test before a Monday is recorded, with
-        # each leg's _buy_rule_close, the Monday's checkpoint and the run's
-        # minimum, skipping only that Monday (`continue`)
+        # once per tested day, as the LAST test before a Monday (or, with
+        # daily, a day between Mondays a held pair may be added to on) is
+        # recorded, with each leg's _buy_rule_close, the day's checkpoint and
+        # the run's minimum, skipping only that day (`continue`)
         assert backtester.closes_far_enough is config.closes_far_enough
         find = _def_named(inspect.getsource(backtester), "_find_entry")
         deciding = [c for c in _calls_to(find, "closes_far_enough")
@@ -6528,8 +6568,14 @@ class TestTimeSeriesKellyParity:
         [moment] = [n for n in loop.body if isinstance(n, ast.Assign)
                     and [ast.unparse(t) for t in n.targets] == ["moment"]]
         assert ast.unparse(moment.value) == "datetime.fromtimestamp(ts, tz=UTC)"
+        # The one append files the day as a Monday or as an add-on day: both
+        # come after the rule
         [append] = [i for i, n in enumerate(loop.body) if isinstance(n, ast.Expr)
-                    and ast.unparse(n.value).startswith("mondays.append(")]
+                    and ast.unparse(n.value).startswith(
+                        "(mondays if ts in run_days else other_days).append(")]
+        assert not [n for n in ast.walk(find) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute) and n.func.attr == "append"
+                    and ast.unparse(n.func.value) in ("mondays", "other_days")]
         rule = loop.body[append - 1]
         assert isinstance(rule, ast.If) and ast.unparse(rule.test) == (
             "not closes_far_enough(buy_closes, moment, min_days_to_close)")

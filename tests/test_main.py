@@ -429,7 +429,7 @@ class TestNoPairsMsg:
 @pytest.fixture
 def pinned_config_toggles(monkeypatch, _isolate_live_defaults):
     """
-    Pin the thirteen live toggles and save them as this test's live defaults.
+    Pin the fourteen live toggles and save them as this test's live defaults.
 
     Through conftest's apply_pre_toggle_defaults, the one definition of their
     values, then save_config_live_defaults into the test's own path (requested
@@ -1614,7 +1614,7 @@ class TestLiveSettingsFlags:
                      "--interval-discount", "--size-cap",
                      "--rebalance", "--no-rebalance", "--min-price-move",
                      "--no-min-price-move", "--rebalance-min-days-to-maturity",
-                     "--no-rebalance-min-days-to-maturity",
+                     "--no-rebalance-min-days-to-maturity", "--rebalance-wait-days",
                      "--sell-at", "--no-sell", "--sell-min-days", "--no-sell-min-days",
                      "--buy-min-days-to-close", "--no-buy-min-days-to-close",
                      "--exclude-category", "--no-exclude-category", "--exclude-tag", "--no-exclude-tag",
@@ -1626,7 +1626,7 @@ class TestLiveSettingsFlags:
                      "--same-title-size-cap"):
             assert gone not in out, gone
         # Every value flag defaults to the saved live defaults, never a config.py constant
-        assert out.count("default: the saved live defaults") == 14
+        assert out.count("default: the saved live defaults") == 15
         assert out.count("whatever the saved live defaults say") == 8
         # Per-category k names the toggles a table needs, from the one
         # definition, in the "Live settings:" line's labels and words, and the
@@ -1664,6 +1664,15 @@ class TestLiveSettingsFlags:
                      "or 1 or 7. Needs rebalancing on, saved or given with --rebalance")
         assert days_help in out
         assert config.REBALANCE_MATURITY_DAYS == (0, 1, 7)
+        # The wait after a trade names its four choices from the one tuple, that it
+        # has no off, and what a file without it reads as
+        wait_help = ("Calendar days, on the bot's own clock, that must pass after the last "
+                     "trade on a held position (by the bot or by hand) before a Kelly trim "
+                     "may sell part of it or an add-on may buy more of it: 1, 2, 3 or 7. It "
+                     "has no off, and with rebalancing off it changes nothing (default: the "
+                     "saved live defaults; a saved file that leaves it out reads 7)")
+        assert wait_help in out
+        assert config.REBALANCE_WAIT_DAYS_CHOICES == (1, 2, 3, 7)
         assert "--no-rebalance-min-days-to-maturity" in out
         # --exclude-category and --exclude-tag each replace the whole saved list,
         # and say so
@@ -1716,8 +1725,8 @@ class TestLiveSettingsFlags:
         # the pinned words stop short of one
         assert ("Rebalance the held pairs this run: before buying, sell part of each exact "
                 "held time-series pair, or lone leg whose partner has paid out, that has "
-                "outgrown its Kelly size, once config.REBALANCE_MIN_DAYS_SINCE_TRADE calendar "
-                "days have passed since its last trade, and let this run add to a pair the "
+                "outgrown its Kelly size, once the wait after a trade (") in out
+        assert ("has passed since its last trade, and let this run add to a pair the "
                 "account already holds (exactly the same two markets, the same side on each, "
                 "or a lone leg beside a market not held) after the same wait") in out
         assert ("neither trims nor adds to a held pair, and clears the saved minimum price "
@@ -1803,6 +1812,8 @@ class TestLogLiveSettings:
         "rebalance_min_days_to_maturity": (
             ["--rebalance-min-days-to-maturity", "7"],
             "rebalance until 7 days before maturity (default: maturity)"),
+        "rebalance_wait_days": (["--rebalance-wait-days", "2"],
+                                "wait after a trade 2 days (default: 7 days)"),
         "sell_at": (["--sell-at", "85"], "sell at 85% of potential profit (default: off)"),
         "sell_min_days": (["--sell-min-days", "3"], "min days to maturity 3 (default: any)"),
         "buy_min_days_to_close": (["--buy-min-days-to-close", "3"],
@@ -2083,7 +2094,8 @@ class TestLiveDefaultsRequired:
         # an older version saved, it holds a same-title cap too, which every
         # older version required
         record = json.loads(_saved_record())
-        for name in ("rebalance", "min_price_move", "rebalance_min_days_to_maturity"):
+        for name in ("rebalance", "min_price_move", "rebalance_min_days_to_maturity",
+                     "rebalance_wait_days"):
             record["settings"].pop(name, None)
         record["settings"].update(same_title_size_cap=0.2, add_to_held_pairs=True,
                                   trim_to_kelly=True, trim_min_rise=0.1)
@@ -4681,6 +4693,7 @@ class TestLiveSettingsReachEverySite:
                              exclude_tags=("Hockey", "sports · soccer"),
                              rebalance=True,
                              min_price_move=0.10, rebalance_min_days_to_maturity=7,
+                             rebalance_wait_days=2,
                              sell_at=0.85, sell_min_days=3, buy_min_days_to_close=3)
 
     # Per-category k on: the eight toggles a table holds at their fixed
@@ -4692,7 +4705,7 @@ class TestLiveSettingsReachEverySite:
     _TABLE_SETTINGS = LiveSettings(**config.CATEGORY_K_FIXED_TOGGLES, interval_discount=0.9,
                                    size_cap=0.35, rebalance=True,
                                    rebalance_min_days_to_maturity=7,
-                                   category_k=_run_k_table())
+                                   rebalance_wait_days=2, category_k=_run_k_table())
     # With _LISTING, the category each pair's earlier market is filed under
     # by mode: the tick pair's under Sports, the shard pair's and (in dev,
     # where the held market is not left out) the held pair's under none
@@ -4972,7 +4985,7 @@ class TestLiveSettingsReachEverySite:
                   if getattr(settings, name) != getattr(reference, name)}
         free = set(config.LIVE_TOGGLE_FIELDS) - set(config.CATEGORY_K_FIXED_TOGGLES)
         assert free == {"interval_discount", "size_cap", "rebalance",
-                        "rebalance_min_days_to_maturity", "category_k"}
+                        "rebalance_min_days_to_maturity", "rebalance_wait_days", "category_k"}
         assert differ == free | {"tier_floors"}
 
     @staticmethod
@@ -5051,13 +5064,13 @@ class TestLiveSettingsReachEverySite:
         assert ("Time-series entry rule: "
                 + config.describe_time_series_rule(False, (0.05, 0.9))) in caplog.text
         echo = f"Live settings: {describe_live_settings(settings, reference)}"
-        assert echo in caplog.text and echo.count("(config:") == 12
+        assert echo in caplog.text and echo.count("(config:") == 13
         assert "This PRODUCTION run overrides" not in caplog.text
         assert "one time-series pair may stake up to 35%" in caplog.text
         assert "same-title pair may stake" not in caplog.text
         # The workbook's separator row carries the same marked line
         assert captured["run_note"] == f"settings: {describe_live_settings(settings, reference)}"
-        assert captured["run_note"].count("(config:") == 12
+        assert captured["run_note"].count("(config:") == 13
 
     def test_a_dev_run_handed_its_settings_reads_them_at_every_site(self, monkeypatch, caplog):
         settings, reference, calls, captured = self._run_under_the_tripwire(
@@ -5078,7 +5091,7 @@ class TestLiveSettingsReachEverySite:
         assert ("Time-series entry rule: "
                 + config.describe_time_series_rule(False, (0.05, 0.9))) in caplog.text
         echo = f"Live settings: {describe_live_settings(settings, reference)}"
-        assert echo in caplog.text and echo.count("(config:") == 12
+        assert echo in caplog.text and echo.count("(config:") == 13
         # Dev never submits an order, so never the production WARNING
         assert "This PRODUCTION run overrides" not in caplog.text
 
@@ -5109,11 +5122,11 @@ class TestLiveSettingsReachEverySite:
         assert main_spec.kelly_fraction == settings.size_cap
         assert "No size fits" not in caplog.text and "No k for" not in caplog.text
         assert "Pre-execution check raised" not in caplog.text
-        # The echo marks the six toggles that differ from config.py's (the
-        # table, tier floors and the four toggles a table leaves free), and
+        # The echo marks the seven toggles that differ from config.py's (the
+        # table, tier floors and the five toggles a table leaves free), and
         # says the run's own k goes unused
         echo = f"Live settings: {describe_live_settings(settings, reference)}"
-        assert echo in caplog.text and echo.count("(config:") == 6
+        assert echo in caplog.text and echo.count("(config:") == 7
         assert "(unused: per-category k on)" in echo
         assert "This PRODUCTION run overrides" not in caplog.text
 
@@ -10704,11 +10717,14 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         # From a backtest page that simulated rebalancing, a choice on its filter
         # bar passes the dashboard's Trading tab the Rebalance choice and the Min.
         # price movement together, as the two live settings, so a scenario with
-        # Rebalance no, saved there, turns a saved live rebalance off
+        # Rebalance no, saved there, turns a saved live rebalance off; the wait
+        # after a trade has no off, so Rebalance no leaves the tab's own wait
         section = self._readme_section("### The Trading tab")
         bullet = " ".join(section.split("- **A choice on the Backtest tab's bar**", 1)[1]
                           .split("- **A change on the Trading tab**", 1)[0].split())
-        assert "rebalance and Min. price movement, Sell level" in bullet
+        assert "rebalance, Min. price movement and Wait after a trade, Sell level" in bullet
+        assert "sent as `rebalance_wait_days`" in bullet
+        assert "with Rebalance no it is not sent" in bullet
         assert "the Rebalance choice with the Min. price movement shown" in bullet
         assert "sent as `rebalance` and `min_price_move`" in bullet
 
@@ -13345,7 +13361,7 @@ def _assert_every_toggle_differs(settings: LiveSettings, reference: LiveSettings
 
 def _other_toggles(target: LiveSettings) -> LiveSettings:
     """
-    Build live defaults that differ from target in every one of the thirteen toggles.
+    Build live defaults that differ from target in every one of the fourteen toggles.
 
     All but three cases: a target that rebalances with no minimum price move, or
     with no days to maturity, meets defaults that do not rebalance, and so hold
@@ -13377,6 +13393,8 @@ def _other_toggles(target: LiveSettings) -> LiveSettings:
         min_price_move=None if target.rebalance else 0.25,
         # Days to maturity likewise: only where the saved defaults rebalance
         rebalance_min_days_to_maturity=None if target.rebalance else 7,
+        # The wait after a trade, always another choice (it has no off)
+        rebalance_wait_days=3 if target.rebalance_wait_days != 3 else 1,
         # Always selling, so a target that sells nothing needs --no-sell and
         # --no-sell-min-days to win over them
         sell_at=0.5 if target.sell_at != 0.5 else 0.6,
@@ -13520,6 +13538,17 @@ _ARGV_TARGETS = {
         tier_floors=False, spread_band=(0.0, 0.5), interval_discount=0.8,
         size_cap=0.1, rebalance=True,
         rebalance_min_days_to_maturity=1),
+    # Each wait after a trade: 1, 2 and 3 days beside rebalancing, and 3 with
+    # rebalancing off, where it is still saved and spelled
+    "rebalancing-a-day-after-a-trade": LiveSettings(
+        tier_floors=False, spread_band=(0.0, 0.5), interval_discount=0.8,
+        size_cap=0.1, rebalance=True, rebalance_wait_days=1),
+    "rebalancing-two-days-after-a-trade-with-a-move": LiveSettings(
+        tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
+        size_cap=0.2, rebalance=True, min_price_move=0.10, rebalance_wait_days=2),
+    "a-three-day-wait-with-rebalancing-off": LiveSettings(
+        tier_floors=False, spread_band=(0.0, 0.5), interval_discount=0.8,
+        size_cap=0.1, rebalance_wait_days=3),
     "rebalancing-until-7-days-with-a-move-and-selling": LiveSettings(
         tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
         size_cap=0.2, rebalance=True, min_price_move=0.10,
@@ -13592,6 +13621,8 @@ class TestLiveSettingsArgv:
         else:
             assert args.rebalance_min_days_to_maturity == target.rebalance_min_days_to_maturity
             assert args.no_rebalance_min_days_to_maturity is None
+        # ... and so is the wait after a trade, which has no off
+        assert args.rebalance_wait_days == target.rebalance_wait_days
         # The sell settings are given either way: a percent or --no-sell, a
         # number of days or --no-sell-min-days
         if target.sell_at is None:
@@ -13633,6 +13664,7 @@ class TestLiveSettingsArgv:
             "--no-tier-floors", "--spread-min=0.0", "--spread-max=0.5",
             "--interval-discount=0.8", "--size-cap=10",
             "--rebalance", "--no-min-price-move", "--no-rebalance-min-days-to-maturity",
+            "--rebalance-wait-days=7",
             "--no-sell", "--no-sell-min-days", "--buy-min-days-to-close=7",
             "--no-exclude-category", "--no-exclude-tag", "--no-category-k"]
 
@@ -13648,6 +13680,44 @@ class TestLiveSettingsArgv:
         assert config.load_k_table_json(argv[-1].removeprefix("--category-k=")) == table
         args = main._build_parser().parse_args(["--mode", "prod", *argv])
         assert args.category_k == config.k_table_text(table)
+
+    @pytest.mark.parametrize("days", [1, 2, 3, 7])
+    def test_the_wait_after_a_trade_is_spelled_after_rebalance_until(self, days):
+        # One flag, right after "Rebalance until" and before the sell flags, read
+        # back by main's parser over saved defaults that hold another wait
+        target = dataclasses.replace(config.LIVE_DEFAULTS_SEED, rebalance_wait_days=days)
+        argv = config.live_settings_argv(target)
+        at = argv.index("--no-rebalance-min-days-to-maturity")
+        assert argv[at:at + 3] == ["--no-rebalance-min-days-to-maturity",
+                                   f"--rebalance-wait-days={days}", "--no-sell"]
+        assert len([flag for flag in argv if "rebalance-wait-days" in flag]) == 1
+        saved = config.save_live_defaults(_other_toggles(target), source="")
+        parser = main._build_parser()
+        settings, reference = main._resolve_live_settings(
+            parser.parse_args(["--mode", "prod", *argv]), parser)
+        assert settings == target and settings.rebalance_wait_days == days
+        assert reference == saved and reference.rebalance_wait_days != days
+
+    @pytest.mark.parametrize("value", ["0", "4", "8", "30"])
+    def test_a_wait_no_saved_file_may_hold_is_refused_by_name(self, value, capsys):
+        config.save_live_defaults(config.LIVE_DEFAULTS_SEED, source="")
+        parser = main._build_parser()
+        args = parser.parse_args(["--mode", "prod", f"--rebalance-wait-days={value}"])
+        with pytest.raises(SystemExit) as exc:
+            main._resolve_live_settings(args, parser)
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "invalid live setting for this run (--rebalance-wait-days)" in err
+        assert f"rebalance_wait_days must be 1, 2, 3 or 7 days, got {value}" in err
+
+    def test_no_rebalance_leaves_the_saved_wait_as_it_is(self):
+        saved = config.save_live_defaults(
+            dataclasses.replace(config.LIVE_DEFAULTS_SEED, rebalance_wait_days=2), source="")
+        parser = main._build_parser()
+        settings, _ = main._resolve_live_settings(
+            parser.parse_args(["--mode", "prod", "--no-rebalance"]), parser)
+        assert not settings.rebalance and settings.rebalance_wait_days == 2 == (
+            saved.rebalance_wait_days)
 
     @pytest.mark.parametrize("days, spelled", [
         (None, "--no-buy-min-days-to-close"), (3, "--buy-min-days-to-close=3"),
@@ -13676,9 +13746,9 @@ class TestLiveSettingsArgv:
 
     def test_rebalancing_is_spelled_as_a_switch_and_whole_cents(self):
         argv = config.live_settings_argv(_ARGV_TARGETS["rebalancing-after-a-15c-move"])
-        assert argv[argv.index("--size-cap=20"):][:5] == [
+        assert argv[argv.index("--size-cap=20"):][:6] == [
             "--size-cap=20", "--rebalance", "--min-price-move=15",
-            "--no-rebalance-min-days-to-maturity", "--no-sell"]
+            "--no-rebalance-min-days-to-maturity", "--rebalance-wait-days=7", "--no-sell"]
         # Every 5c step is spelled as exact whole cents and reads back the same
         # (0.55 * 100 is 55.00000000000001, so a plain product would not do)
         assert [c for c in range(5, 101, 5) if c / 100 * 100 != c] == [55]
@@ -13714,9 +13784,9 @@ class TestLiveSettingsArgv:
         target = dataclasses.replace(_ARGV_TARGETS["seed"], min_price_move=0.10,
                                      rebalance_min_days_to_maturity=days)
         argv = config.live_settings_argv(target)
-        assert argv[argv.index("--rebalance"):][:4] == [
+        assert argv[argv.index("--rebalance"):][:5] == [
             "--rebalance", "--min-price-move=10",
-            f"--rebalance-min-days-to-maturity={text}", "--no-sell"]
+            f"--rebalance-min-days-to-maturity={text}", "--rebalance-wait-days=7", "--no-sell"]
         assert "--no-rebalance-min-days-to-maturity" not in argv
         args = main._build_parser().parse_args(["--mode", "prod", *argv])
         assert args.rebalance_min_days_to_maturity == days
@@ -13741,9 +13811,9 @@ class TestLiveSettingsArgv:
 
     def test_selling_is_spelled_as_whole_percents_and_days(self):
         argv = config.live_settings_argv(_ARGV_TARGETS["selling-at-85-with-a-minimum"])
-        assert argv[argv.index("--no-rebalance"):][:5] == [
+        assert argv[argv.index("--no-rebalance"):][:6] == [
             "--no-rebalance", "--no-min-price-move", "--no-rebalance-min-days-to-maturity",
-            "--sell-at=85", "--sell-min-days=7"]
+            "--rebalance-wait-days=7", "--sell-at=85", "--sell-min-days=7"]
         # Every level of the grid is spelled as its exact whole percent (0.29 * 100
         # is 28.999999999999996) and reads back as the same level
         parser = main._build_parser()

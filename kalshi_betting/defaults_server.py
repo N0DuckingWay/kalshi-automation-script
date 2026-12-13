@@ -29,7 +29,7 @@ Purpose:
         the seed values, config.LIVE_DEFAULTS_SEED); with fields in its
         address (from a link, --seed, or its own dropdown bar) it proposes
         those. At its top, a bar of dropdowns (the backtest page's filter
-        bar's thirteen controls, in that bar's order and words) shows the
+        bar's fourteen controls, in that bar's order and words) shows the
         proposal; choosing another value shows the page again proposing it,
         and nothing is written on the way. Under the bar it shows the live
         defaults in force beside the proposed ones with every change
@@ -82,7 +82,7 @@ Purpose:
     or press its buttons.
 
     Each run is its own `python -m kalshi_betting.main --mode prod` process,
-    started with all thirteen toggles as explicit flags (config.live_settings_argv)
+    started with all fourteen toggles as explicit flags (config.live_settings_argv)
     so it trades exactly what its page showed, in a new session (so Ctrl-C on
     this server, or closing its terminal, never reaches it), from
     config.PROJECT_ROOT, writing everything it prints to its own folder under
@@ -119,7 +119,7 @@ Dependencies:
     the dropdown bar's choices (DEFAULTS_SERVER_SPREAD_BANDS,
     DEFAULTS_SERVER_SIZE_CAPS, INTERVAL_DISCOUNT_SWEEP,
     BUY_MIN_DAYS_TO_CLOSE_CHOICES, MIN_PRICE_MOVES, REBALANCE_MATURITY_DAYS,
-    TAKE_PROFIT_LEVELS, TAKE_PROFIT_MIN_DAYS), the
+    REBALANCE_WAIT_DAYS_CHOICES, TAKE_PROFIT_LEVELS, TAKE_PROFIT_MIN_DAYS), the
     backtest page's names file (BACKTEST_FILTER_NAMES_*),
     LIVE_DASHBOARD_ORIGINS (the only pages that may frame this server's),
     count_text (a run page writes an add-on's held count exactly) and
@@ -198,8 +198,8 @@ Notes:
     which is always offered and selected, as every dropdown's own value is;
     picking a table makes the bar script set every toggle the table
     holds fixed to its fixed value and untick every excluded name, and the
-    page for it offers each of those toggles that value alone, and k and
-    the size cap their own. A link may name several
+    page for it offers each of those toggles that value alone, and k, the
+    size cap and the wait after a trade their own. A link may name several
     categories and several tags to exclude (an exclude_category or
     exclude_tag field given more than once, at most
     config.DEFAULTS_SERVER_MAX_FILTER_NAMES of each, no name twice; a second
@@ -320,6 +320,7 @@ from .config import (
     LIVE_RUN_RESULT_FORMAT,
     MIN_PRICE_MOVES,
     REBALANCE_MATURITY_DAYS,
+    REBALANCE_WAIT_DAYS_CHOICES,
     SALE_KIND_KELLY_TRIM,
     SCHEDULED_RUNS_DIRNAME,
     SCHEDULER_JOB_TIMEOUT_SECONDS,
@@ -357,9 +358,9 @@ from .config import (
 # bar: "off", or the digest of the per-category k table to use
 # (config.KTable.digest), which _proposal turns back into that table
 _FIELDS = ("category_k", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
-           "rebalance", "min_price_move", "rebalance_min_days_to_maturity", "sell_at",
-           "sell_min_days", "buy_min_days_to_close", "exclude_category", "exclude_tag",
-           "source")
+           "rebalance", "min_price_move", "rebalance_min_days_to_maturity",
+           "rebalance_wait_days", "sell_at", "sell_min_days", "buy_min_days_to_close",
+           "exclude_category", "exclude_tag", "source")
 # The fields a link built by an older version could carry, in the order the
 # changes came: add_to_held_pairs, trim_to_kelly and trim_min_rise, which
 # rebalance and min_price_move replaced; category (a category to trade), which
@@ -373,10 +374,10 @@ _RETIRED_FIELDS = ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise", "categ
 _REQUIRED = ("tier_floors", "spread_min", "spread_max", "k", "size_cap")
 # The fields a request may give more than once: one per excluded category or tag named
 _REPEATABLE = ("exclude_category", "exclude_tag")
-# The largest number of fields a query or form may hold: the thirteen of its
-# fifteen fields given once (the two name lists, exclude_category and
+# The largest number of fields a query or form may hold: the fourteen of its
+# sixteen fields given once (the two name lists, exclude_category and
 # exclude_tag, are counted below), the fingerprint, nonce, token, action and
-# acknowledgement, with two to spare, plus the most categories and tags a link
+# acknowledgement, with one to spare, plus the most categories and tags a link
 # may name; more is refused unread
 _MAX_FIELDS = 20 + 2 * DEFAULTS_SERVER_MAX_FILTER_NAMES
 # A plain decimal number in ASCII digits: no underscores, spaces, digits of
@@ -531,10 +532,10 @@ def _query_value(name: str, value: object) -> str:
     share, and which _proposal reads back as the same value: a switch as on or
     off, a days-to-maturity limit as its days with "maturity" (None) as 0, an
     unset minimum price movement, sell level, minimum of days or "Skip if
-    closing within" days as off, a minimum of days and "Skip if closing
-    within" days as their digits, per-category k as off or its table's digest
-    (config.KTable.digest, which _proposal turns back into the table), and
-    every other number as its repr (the exact float).
+    closing within" days as off, a minimum of days, "Skip if closing within"
+    days and the wait after a trade as their digits, per-category k as off or
+    its table's digest (config.KTable.digest, which _proposal turns back into
+    the table), and every other number as its repr (the exact float).
 
     Args:
         name (str): A proposal field's name (one of _FIELDS, but for
@@ -554,7 +555,7 @@ def _query_value(name: str, value: object) -> str:
         return "off"
     if name == "category_k":
         return value.digest
-    if name in ("sell_min_days", "buy_min_days_to_close"):
+    if name in ("sell_min_days", "buy_min_days_to_close", "rebalance_wait_days"):
         return str(value)
     return repr(value)
 
@@ -772,6 +773,7 @@ _BAR_SELECT_LABELS = (("tier_floors", "Tier floors"), ("k", "k"), ("size_cap", "
                       ("buy_min_days_to_close", "Skip if closing within"),
                       ("rebalance", "Rebalance"), ("min_price_move", "Min. price movement"),
                       ("rebalance_min_days_to_maturity", "Rebalance until"),
+                      ("rebalance_wait_days", "Wait after a trade"),
                       ("sell_at", "Sell"), ("sell_min_days", "Min. days to maturity"))
 _BAR_MENU_LABELS = (("exclude_category", "Exclude categories"),
                     ("exclude_tag", "Exclude tags"))
@@ -811,7 +813,8 @@ _CATEGORY_K_HELD_NOTE = (
     "Spread band, Tier floors, Skip if closing within, Min. price movement, Sell and "
     "Min. days to maturity are held while per-category k is on, at the values its table "
     "needs, and nothing is excluded. k is kept but not used: each pair gets its own k from "
-    "the table. Size cap still caps each trade. Rebalance and Rebalance until stay free. "
+    "the table. Size cap still caps each trade, and Wait after a trade still applies, each at "
+    "the value picked before. Rebalance and Rebalance until stay free. "
     "Pick No to change the others.")
 # What each Exclude menu says in place of its boxes while per-category k is on
 _CATEGORY_K_NOTHING_EXCLUDED = "Nothing is excluded while per-category k is on."
@@ -1518,11 +1521,13 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     size_cap (a fraction, e.g. 0.2). Optional: rebalance ("on"/"off"),
     min_price_move ("off" or dollars, e.g. 0.1 for 10c),
     rebalance_min_days_to_maturity (0, 1 or 7 days; 0 is "maturity", always
-    rebalance), sell_at ("off" or a share in (0, 1]), sell_min_days ("off"
-    or whole days) and buy_min_days_to_close ("Skip if closing within":
-    "off" or 0 for off, else 3, 7 or 14 days). One left out keeps the saved
-    value (for a file an older version saved, its value in the new form; a
-    saved file that leaves buy_min_days_to_close out reads it as 7 days), or
+    rebalance), rebalance_wait_days ("Wait after a trade": 1, 2, 3 or 7
+    days; it has no off), sell_at ("off" or a share in (0, 1]),
+    sell_min_days ("off" or whole days) and buy_min_days_to_close ("Skip if
+    closing within": "off" or 0 for off, else 3, 7 or 14 days). One left
+    out keeps the saved value (for a file an older version saved, its value
+    in the new form; a saved file that leaves buy_min_days_to_close or
+    rebalance_wait_days out reads it as 7 days), or
     takes the seed's when none is saved or when the link carries the seed's
     note, so a link with the seed's note that leaves some out still proposes
     exactly the seed, whatever is saved. The one exception: a link that names rebalance=off and
@@ -1532,7 +1537,8 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     tab while its Rebalance is no and the Trading tab's proposal is not yet
     known, or a link made by hand) is not refused over a saved limit.
     LiveSettings refuses a minimum price movement or a days-to-maturity limit
-    with rebalancing off, as it refuses a minimum of days with no sell level.
+    with rebalancing off, as it refuses a minimum of days with no sell level;
+    the wait after a trade has no off, so rebalance=off leaves it as it is.
     A link that names one of _RETIRED_FIELDS (built before rebalance and
     min_price_move replaced the first three, before exclude_category replaced
     category, before exclude_tag replaced tag, or before the same-title cap,
@@ -1667,6 +1673,14 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
         rebalance_until = None
     else:
         rebalance_until = _kept("rebalance_min_days_to_maturity", current, source)
+    # "Wait after a trade": whole days, one of config.REBALANCE_WAIT_DAYS_CHOICES
+    # (LiveSettings refuses any other). It has no off, so a link that leaves it
+    # out keeps the saved value, rebalancing on or off
+    if "rebalance_wait_days" in value:
+        rebalance_wait_days = _whole_number(value["rebalance_wait_days"],
+                                            "rebalance_wait_days")
+    else:
+        rebalance_wait_days = _kept("rebalance_wait_days", current, source)
     # "off" means never selling, or no minimum of days
     if "sell_at" in value:
         sell_at = None if value["sell_at"] == "off" else _number(value["sell_at"], "sell_at")
@@ -1710,6 +1724,7 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
         "rebalance": rebalance,
         "min_price_move": min_price_move,
         "rebalance_min_days_to_maturity": rebalance_until,
+        "rebalance_wait_days": rebalance_wait_days,
         "sell_at": sell_at,
         "sell_min_days": sell_min_days,
         "buy_min_days_to_close": buy_min_days_to_close,
@@ -1763,7 +1778,8 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
     Numbers are written as their repr (the exact float, which _proposal reads
     back as the same number), switches as on or off, an unset minimum price
     movement, sell level, minimum of days or "Skip if closing within" days as
-    off, an unset days-to-maturity limit ("maturity") as 0, and each excluded
+    off, an unset days-to-maturity limit ("maturity") as 0, the wait after a
+    trade as its days, and each excluded
     category and each excluded tag as a field of its own, in the values'
     order. Every field is named, so the page proposes these settings whatever
     is saved, as long as the table it names is still one _proposal can find.
@@ -1786,6 +1802,7 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
         ("rebalance", values.rebalance),
         ("min_price_move", values.min_price_move),
         ("rebalance_min_days_to_maturity", values.rebalance_min_days_to_maturity),
+        ("rebalance_wait_days", values.rebalance_wait_days),
         ("sell_at", values.sell_at),
         ("sell_min_days", values.sell_min_days),
         ("buy_min_days_to_close", values.buy_min_days_to_close),
@@ -1892,7 +1909,7 @@ def _fingerprint(current: LiveSettings | None,
 
     Returns:
         str: The SHA-256 hex digest of "none", of the outdated file's
-            refusal, or of the origin and the thirteen toggles as JSON, each
+            refusal, or of the origin and the fourteen toggles as JSON, each
             toggle as the saved file writes it (config.live_toggle_values: a
             per-category k table as its JSON object), so a change to the
             table alone changes the fingerprint.
@@ -2722,10 +2739,10 @@ def _yes_refusal(settings: LiveSettings, table: KTable, source: str) -> str | No
     saves is not the proposal as it stands: the bar script sets every toggle
     a table holds fixed to its fixed value and unticks every excluded name
     before it sends the bar, so the save is this proposal with the table and
-    those values
-    (config.CATEGORY_K_FIXED_TOGGLES), its k, size cap, Rebalance and
-    Rebalance until as they are. That save goes through the very check
-    Confirm and save runs (config.stage_live_defaults), which writes nothing.
+    those values (config.CATEGORY_K_FIXED_TOGGLES), its k, size cap, Rebalance,
+    Rebalance until and wait after a trade as they are. That save goes through
+    the very check Confirm and save runs (config.stage_live_defaults), which
+    writes nothing.
 
     Args:
         settings (LiveSettings): The proposal the page shows.
@@ -2831,32 +2848,36 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     """
     Build the trading page's dropdown bar: a GET form back to /confirm showing the proposal.
 
-    The thirteen controls, in the backtest page's filter bar's order and
+    The fourteen controls, in the backtest page's filter bar's order and
     words: Per-category k, Spread band, Tier floors, k, Size cap, Skip if
-    closing within, Rebalance, Min. price movement, Rebalance until, Sell,
-    Min. days to maturity, then the Exclude categories and Exclude tags
-    menus. Per-category k offers No, Yes and Yes (new table)
+    closing within, Rebalance, Min. price movement, Rebalance until, Wait
+    after a trade, Sell, Min. days to maturity, then the Exclude categories
+    and Exclude tags menus. Per-category k offers No, Yes and Yes (new table)
     (_category_k_menu). With it off, each other dropdown offers config's
     grid (DEFAULTS_SERVER_SPREAD_BANDS, INTERVAL_DISCOUNT_SWEEP,
     DEFAULTS_SERVER_SIZE_CAPS, BUY_MIN_DAYS_TO_CLOSE_CHOICES,
-    MIN_PRICE_MOVES, REBALANCE_MATURITY_DAYS, TAKE_PROFIT_LEVELS,
-    TAKE_PROFIT_MIN_DAYS) plus the proposal's own value when it is off the
+    MIN_PRICE_MOVES, REBALANCE_MATURITY_DAYS, REBALANCE_WAIT_DAYS_CHOICES,
+    TAKE_PROFIT_LEVELS, TAKE_PROFIT_MIN_DAYS) plus the proposal's own value
+    when it is off the
     grid, that value selected. Choices that do not apply are not offered:
     with Rebalance no, Min. price movement offers only "any" and Rebalance
     until only "maturity"; with Sell off, Min. days to maturity offers only
     "any". "Skip if closing within" (the bot buys no pair, and adds to none,
     whose markets stop trading within that many days) depends on no other
     setting, so it always offers every choice of
-    BUY_MIN_DAYS_TO_CLOSE_CHOICES, its 0 as "off". Every one of these grids
-    holds each value a per-category k table holds fixed
+    BUY_MIN_DAYS_TO_CLOSE_CHOICES, its 0 as "off". "Wait after a trade" has
+    no off and is saved with Rebalance no as well (it then changes nothing),
+    so it too always offers every choice. Every grid a per-category k
+    table holds a value from holds that fixed value
     (config.CATEGORY_K_FIXED_TOGGLES), so the bar script can set each to it
     when Yes is picked.
 
     With per-category k on (the proposal has a table), the page draws what
     the table holds: each dropdown it holds fixed (Spread band, Tier floors,
     Skip if closing within, Min. price movement, Sell, Min. days to
-    maturity) offers its fixed value alone, k and Size cap the proposal's
-    own value alone (k is kept but unused; the cap still caps each trade),
+    maturity) offers its fixed value alone, and k, Size cap and Wait after a
+    trade the proposal's own value alone (k is kept but unused; the cap
+    still caps each trade, and the wait still holds back each rebalance),
     and both menus list no name, each saying nothing is excluded; a grey
     note beside the Per-category k menu says why (_CATEGORY_K_HELD_NOTE).
     Rebalance and Rebalance until stay free. Picking No asks for the page
@@ -2893,7 +2914,7 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     band = settings.spread_band
     until = settings.rebalance_min_days_to_maturity
     # With per-category k on, each dropdown a table holds fixed offers its
-    # fixed value alone, and k and Size cap their own value alone
+    # fixed value alone, and k, Size cap and Wait after a trade their own alone
     held = settings.category_k is not None
     fixed = CATEGORY_K_FIXED_TOGGLES
     bands = (fixed["spread_band"],) if held else DEFAULTS_SERVER_SPREAD_BANDS
@@ -2935,6 +2956,13 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
             _bar_choices(tuple(days or None for days in REBALANCE_MATURITY_DAYS)
                          if settings.rebalance else (None,), until),
             until, "rebalance_min_days_to_maturity"),
+        # The wait has no off, and is kept with rebalancing off for when it is
+        # turned on, so every choice always applies; with per-category k on, the
+        # proposal's own alone, which still applies
+        "rebalance_wait_days": (
+            _bar_choices(() if held else REBALANCE_WAIT_DAYS_CHOICES,
+                         settings.rebalance_wait_days),
+            settings.rebalance_wait_days, "rebalance_wait_days"),
         "sell_at": (_bar_choices((fixed["sell_at"],) if held else (None, *TAKE_PROFIT_LEVELS),
                                  settings.sell_at),
                     settings.sell_at, "sell_at"),
@@ -3129,7 +3157,8 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     rebalance_change_warnings' against the settings a save replaces (with
     rebalancing on, a lower size cap or a higher k, cell by cell where
     either side has a per-category k table, sells more of the held pairs
-    at the next run); and _category_k_warnings' against the same settings
+    at the next run, and a shorter wait after a trade sells them sooner);
+    and _category_k_warnings' against the same settings
     (per-category k turned off while the proposal keeps values its table
     held fixed, naming them, or turned on with Rebalance yes over a minimum
     price move, which the table lifts). The settings a save replaces are
@@ -5526,7 +5555,7 @@ class _App:
         The one place the server starts a process. It makes the run's folder
         under config.LIVE_RUNS_DIR, writes run.json (what the run is) before
         anything starts, locks output.log and starts
-        `python -m kalshi_betting.main --mode prod` with all thirteen toggles as
+        `python -m kalshi_betting.main --mode prod` with all fourteen toggles as
         flags (config.live_settings_argv), --result-file in the folder and,
         for a dry run, --dry-run, from config.PROJECT_ROOT, its output going
         to output.log. The process inherits the lock through its output, so
@@ -5556,7 +5585,7 @@ class _App:
         started = datetime.now(UTC)
         folder = config.LIVE_RUNS_DIR / f"{started.strftime(_FOLDER_TIME)}-{run_id}"
         folder.mkdir(parents=True)
-        # All thirteen toggles as flags, so the run trades exactly these settings
+        # All fourteen toggles as flags, so the run trades exactly these settings
         argv = [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
                 *live_settings_argv(settings), "--result-file", str(folder / _RESULT_NAME)]
         if dry_run:

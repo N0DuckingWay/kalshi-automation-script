@@ -71,21 +71,22 @@ python3 -m kalshi_betting.main --mode prod --dry-run --result-file /tmp/run_resu
 
 # Production dry run replaying the live rule as it stood before the 2026-09-27
 # decision, for this run only (for time-series pairs, the only kind the bot trades).
-# It gives all thirteen toggles, because a toggle no flag gives keeps its saved value (--no-rebalance, --no-sell,
-# --no-buy-min-days-to-close and --no-category-k too, so a saved "yes", a saved sell level, a saved "Skip if closing
-# within" or a saved per-category k table does not leak into a replay of a rule that never rebalanced, sold, skipped a
-# market for closing soon or sized at more than one k; --no-rebalance clears the saved minimum price movement and
-# "rebalance until" setting as well, and a saved table would also refuse --tier-floors, so the run would exit 2); each flag that
+# It gives all fourteen toggles, because a toggle no flag gives keeps its saved value (--no-rebalance,
+# --rebalance-wait-days 7, --no-sell, --no-buy-min-days-to-close and --no-category-k too, so a saved "yes", a saved sell
+# level, a saved "Skip if closing within" or a saved per-category k table does not leak into a replay of a rule that never
+# rebalanced, sold, skipped a market for closing soon or sized at more than one k; --no-rebalance clears the saved minimum
+# price movement and "rebalance until" setting as well, and a saved table would also refuse --tier-floors, so the run
+# would exit 2); each flag that
 # departs from the saved live defaults is marked "(default: X)" on the "Live
 # settings:" line
-python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag --no-category-k
+python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --rebalance-wait-days 7 --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag --no-category-k
 
 # Production dry run that rebalances (no orders, nothing saved): before buying, sell part of each
 # exact held time-series pair, and of each lone leg whose earlier market paid out $0 (the later
 # market of a time-series pair, still held), that has outgrown its Kelly share of the portfolio
-# value, by the backtest's rule (config.kelly_trim_count), once 7 calendar days
-# (config.REBALANCE_MIN_DAYS_SINCE_TRADE) have passed since the last fill on its markets, a fill
-# by hand included, and only if
+# value, by the backtest's rule (config.kelly_trim_count), once the saved wait after a trade
+# (rebalance_wait_days, "Wait after a trade": 1, 2, 3 or 7 calendar days, 7 when a saved file
+# leaves it out) has passed since the last fill on its markets, a fill by hand included, and only if
 # Kalshi's list of the account's fills reaches back that far; and add to the pairs the account
 # already holds (exactly the same two markets, the same side on each, or a lone held market whose
 # partner has paid out), after the same wait since the last fill on their markets. It trims
@@ -131,6 +132,15 @@ python3 -m kalshi_betting.main --mode prod --dry-run --rebalance --min-price-mov
 # backtest page's "Rebalance until" menu shows; the dashboard's Trading tab offers the
 # choice too (a link naming rebalance=off clears it)
 python3 -m kalshi_betting.main --mode prod --dry-run --rebalance --rebalance-min-days-to-maturity 7
+# The same with "Wait after a trade" for this run only: a held pair (or lone leg) is trimmed or
+# added to once 2 calendar days, on the bot's own clock, have passed since the last fill on its
+# markets, instead of the saved wait (seller._rebalance_min_days(settings) checks it before any
+# request). The choices are config.REBALANCE_WAIT_DAYS_CHOICES, 1, 2, 3 and 7 days; it has no off,
+# --no-rebalance keeps it as saved, and with rebalancing off it changes nothing. The "Live
+# settings:" line reads `wait after a trade 2 days`. The backtest's Rebalance family simulates every
+# choice (RebalanceSweep.wait_grid), which the backtest page's "Wait after a trade" menu shows; the
+# dashboard's Trading tab offers it too
+python3 -m kalshi_betting.main --mode prod --dry-run --rebalance --rebalance-wait-days 2
 python3 -m kalshi_betting.main --mode prod --dry-run --no-rebalance
 
 # Production dry run that sells (no orders, nothing saved): judge every held position by the
@@ -318,9 +328,13 @@ python3 -m kalshi_betting.backtest --no-cap-sweep
 # the cap sweep: the run simulates nothing — BacktestSweep.rebalance_sweep simulates every
 # band x k x cap cell with held pairs both added to and trimmed (add_to_held and trim_to_kelly
 # together) when the dashboard reads it, the tier floors on and off, the "all" population
-# only). Skipping it makes that dashboard step faster and leaves the filter bar's Rebalance
-# and Min. price movement selects disabled; backtest only — a live run adds to and trims held
-# pairs by its own saved settings
+# only, checking held pairs every day: with the family, every quote holds a checkpoint each
+# day, and a day between two Mondays may only add to or trim a held pair, new pairs and
+# take-profit sales staying on Mondays). Skipping it makes that dashboard step faster and
+# leaves the filter bar's Rebalance, Min. price movement, Rebalance until and Wait after a
+# trade selects disabled; the quotes go back to weekly only with --no-category-k-sweep as
+# well, since per-category k's runs check held pairs every day too; backtest only — a live
+# run adds to and trims held pairs by its own saved settings
 python3 -m kalshi_betting.backtest --no-rebalance-sweep
 
 # Backtest with the "Rebalance" family but without its minimum price movements (ON by default
@@ -342,6 +356,18 @@ python3 -m kalshi_betting.backtest --no-move-sweep
 # Rebalance itself is still built, and --no-rebalance-sweep skips them too. Backtest only
 python3 -m kalshi_betting.backtest --no-maturity-sweep
 
+# Backtest with the "Rebalance" family but without its other waits after a trade (ON by default
+# with that family, and lazy the same way: BacktestSweep.rebalance_sweep.wait_days holds
+# config.REBALANCE_WAIT_DAYS_CHOICES less the run's own wait, backtester.REBALANCE_MIN_DAYS_SINCE_TRADE,
+# so 1, 2 and 3 days; each is simulated only when a report reads it, at every "Rebalance until"
+# choice and minimum price movement, and only where it changes a run: RebalanceSweep.wait_grid,
+# whose repeats are SameWait). Skipping them leaves the dashboard's "Wait after a trade" select
+# shut at the run's own wait, with the note "(only the run's own wait was simulated in this
+# backtest)"; its bar then leaves the Trading tab's wait as it is. Rebalance itself is still
+# built, and --no-rebalance-sweep skips them too. A live run waits its own saved
+# rebalance_wait_days (main.py --rebalance-wait-days for one run). Backtest only
+python3 -m kalshi_betting.backtest --no-wait-sweep
+
 # Backtest without the other "Skip if closing within" choices (ON by default in the CLI:
 # BacktestSweep.close_sweep, a lazy backtester.CloseSweep, holds for every choice of
 # config.BUY_MIN_DAYS_TO_CLOSE_CHOICES but the run's own the pairs it would buy, found during
@@ -359,13 +385,15 @@ python3 -m kalshi_betting.backtest --no-close-sweep
 # filed under its Kalshi category by the /series listing the run reads once; and, once
 # config.CATEGORY_K_MIN_TABLE_CANDIDATES (100) of them have settled before its last Monday,
 # it simulates four runs during the run (Rebalance no, and Rebalance yes until maturity,
-# 1 day and 7 days before it), each Monday at the table built from the candidates settled
-# before it (the table of every candidate until 100 have settled), at the saved live defaults'
-# size cap (or, when the run read none, at its own: 100%, which is no cap), and scores the
-# table's forecast against the run's single k. One INFO line gives the results, kept in the
-# saved run as BacktestSweep.category_k. The backtest page's Per-category k Table section shows
-# the table, its counts and its forecast scores, its filter bar's Per-category k menu shows the
-# four runs' results at Yes (on a page that can show every value they held), and when the four
+# 1 day and 7 days before it), each Monday, and for the three that rebalance each day
+# between, at the table built from the candidates settled before it (the table of every
+# candidate until 100 have settled), at the saved live defaults' size cap (or, when the run
+# read none, at its own: 100%, which is no cap) and, for those three, their wait after a
+# trade (the run's own 7 days without them), and scores the table's forecast against the run's
+# single k. One INFO line gives the results, kept in the saved run as
+# BacktestSweep.category_k. The backtest page's Per-category k Table section shows the table,
+# its counts and its forecast scores, its filter bar's Per-category k menu shows the four runs'
+# results at Yes (on a page that can show every value they held), and when the four
 # runs exist the build that writes the page also writes the table beside it as k_table.json
 # (config.K_TABLE_FILENAME), which the Trading tab offers and no live run reads. Skipping it
 # saves the four simulations and, when no other family already found the entries under those
@@ -405,7 +433,7 @@ python3 -m kalshi_betting.backtest --sell-workers 4
 python3 -m kalshi_betting.backtest --dashboard-only
 
 # The same, quickly, to check a small dashboard change: each of --no-sell-sweep,
-# --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-close-sweep and --no-cap-sweep
+# --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-wait-sweep, --no-close-sweep and --no-cap-sweep
 # drops that family (or that part of it) from the saved run, giving the page a run with that flag
 # would have built (the Sell select alone took 1.4 to 4.6 h on the last 365-day runs);
 # --no-category-k-sweep likewise drops per-category k's results (BacktestSweep.category_k),
@@ -468,7 +496,7 @@ python3 -m kalshi_betting.scheduler
 # Data, eda_dashboard.html (what backtest_cache/ holds, rebuilt at the end of each
 # backtest), and Run, the latest run's page, shown once a run starts. The Trading tab opens
 # on the live defaults in force (an outdated file's values in their new form; with none
-# saved, the seed values); its dropdowns, the backtest bar's thirteen settings, propose other
+# saved, the seed values); its dropdowns, the backtest bar's fourteen settings, propose other
 # values (Per-category k: No, Yes for the saved table, or with none saved the backtest's
 # latest k_table.json, and Yes (new table) for a newer backtest's), and the Backtest tab's
 # filter bar and the Trading tab follow each other. The
@@ -489,7 +517,7 @@ python3 -m kalshi_betting.scheduler
 # saved file, or one an older version saved (every file saved before the same-title cap was
 # removed), every live run exits 2. Confirm and trade (it saves first when the settings
 # change anything; with nothing changed it trades the saved defaults) and Dry run (no
-# orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all thirteen
+# orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all fourteen
 # toggles as flags, in its own session; each run's folder is under live_runs/, and its page,
 # /runs/<id>, opens in the Run tab. Confirm and save with nothing changed writes nothing
 # (/saved?unchanged=1), and /trade answers with a redirect to /confirm. Run it again

@@ -80,16 +80,19 @@ from .conftest import apply_pre_toggle_defaults, make_k_table
 
 def _settings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, size_cap=0.20,
               exclude_categories=None, exclude_tags=None, rebalance=False,
-              min_price_move=None, rebalance_min_days_to_maturity=None, sell_at=None,
-              sell_min_days=None, buy_min_days_to_close=None, category_k=None):
+              min_price_move=None, rebalance_min_days_to_maturity=None,
+              rebalance_wait_days=7, sell_at=None, sell_min_days=None,
+              buy_min_days_to_close=None, category_k=None):
     """A LiveSettings with every toggle named, defaulting to the pre-toggle
-    values conftest's apply_pre_toggle_defaults pins (no rebalancing, no
-    selling, no "Skip if closing within", per-category k off)."""
+    values conftest's apply_pre_toggle_defaults pins (no rebalancing, a
+    7-day wait after a trade, no selling, no "Skip if closing within",
+    per-category k off)."""
     return LiveSettings(tier_floors=tier_floors, spread_band=spread_band,
                         interval_discount=interval_discount, size_cap=size_cap,
                         exclude_categories=exclude_categories, exclude_tags=exclude_tags,
                         rebalance=rebalance, min_price_move=min_price_move,
                         rebalance_min_days_to_maturity=rebalance_min_days_to_maturity,
+                        rebalance_wait_days=rebalance_wait_days,
                         sell_at=sell_at, sell_min_days=sell_min_days,
                         buy_min_days_to_close=buy_min_days_to_close, category_k=category_k)
 
@@ -1447,13 +1450,14 @@ class TestLiveSettings:
         monkeypatch.setattr(config, "REBALANCE", True)
         monkeypatch.setattr(config, "MIN_PRICE_MOVE", 0.10)
         monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_TO_MATURITY", 7)
+        monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_SINCE_TRADE", 2)
         monkeypatch.setattr(config, "SELL_AT", 0.85)
         monkeypatch.setattr(config, "SELL_MIN_DAYS", 3)
         monkeypatch.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", 3)
         expected = _settings(True, (0.1, 0.6), 0.6, 0.35,
                              ("Economics",), ("Oil & Gas",),
                              rebalance=True, min_price_move=0.10,
-                             rebalance_min_days_to_maturity=7,
+                             rebalance_min_days_to_maturity=7, rebalance_wait_days=2,
                              sell_at=0.85, sell_min_days=3, buy_min_days_to_close=3)
         assert live_settings() == expected
         # A minimum needs rebalancing on, and a per-category k table needs eight
@@ -1587,16 +1591,18 @@ class TestLiveSettings:
         assert s.exclude_categories is None and s.exclude_tags is None
         assert s.rebalance is False and s.min_price_move is None
         assert s.rebalance_min_days_to_maturity is None
+        # The wait has no "off": it defaults to one week
+        assert s.rebalance_wait_days == config.REBALANCE_WAIT_DAYS_DEFAULT == 7
         assert s.sell_at is None and s.sell_min_days is None
         assert s.buy_min_days_to_close is None and s.category_k is None
         # Defaulted and last of the toggles, after the four required ones;
         # origin, not a toggle, comes after them
         assert list(config.LIVE_TOGGLE_FIELDS)[:4] == [
             "tier_floors", "spread_band", "interval_discount", "size_cap"]
-        assert list(config.LIVE_TOGGLE_FIELDS)[-9:] == [
+        assert list(config.LIVE_TOGGLE_FIELDS)[-10:] == [
             "exclude_categories", "exclude_tags", "rebalance", "min_price_move",
-            "rebalance_min_days_to_maturity", "sell_at", "sell_min_days",
-            "buy_min_days_to_close", "category_k"]
+            "rebalance_min_days_to_maturity", "rebalance_wait_days", "sell_at",
+            "sell_min_days", "buy_min_days_to_close", "category_k"]
         assert [f.name for f in dataclasses.fields(LiveSettings)][-1] == "origin"
         assert LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
                             size_cap=0.2, exclude_categories=("Sports",),
@@ -3217,7 +3223,8 @@ class TestRebalanceRested:
             "rebalance_min_days": {"isinstance", "bool", "numbers", "operator", "TypeError",
                                     "ValueError", "REBALANCE_MIN_DAYS_SINCE_TRADE_MAX"},
             "trade_day": {"isinstance", "datetime", "ScheduledRun", "TypeError"},
-            "rebalance_rested": {"type", "date", "TypeError", "rebalance_min_days"},
+            "rebalance_rested": {"type", "date", "TypeError", "rested_days_reached"},
+            "rested_days_reached": {"rebalance_min_days"},
         }
         # Attributes allowed: trade_day reads only its schedule's zone, and
         # rebalance_min_days only operator.index (which refuses a numpy duration)
@@ -3239,7 +3246,7 @@ class TestRebalanceRested:
                         read = {sub.attr for sub in inside if isinstance(sub, ast.Attribute)
                                 and isinstance(sub.value, ast.Name) and sub.value.id == name}
                         assert read == expected, (function, name)
-        assert found == 3
+        assert found == 4
 
 
 _PACIFIC = ZoneInfo("America/Los_Angeles")
@@ -3518,8 +3525,8 @@ class TestDescribeLiveSettings:
             "tier floors on | spread band none | k 0.75 | per-trade cap 20% | "
             "exclude categories none | exclude tags none | "
             "rebalance no | min price movement any | rebalance until maturity | "
-            "sell at off | min days to maturity any | skip if closing within off | "
-            "per-category k off")
+            "wait after a trade 7 days | sell at off | min days to maturity any | "
+            "skip if closing within off | per-category k off")
         assert config.describe_live_settings(s) == config.describe_live_settings(s, s)
 
     def test_the_shipped_values_render_with_no_mark(self):
@@ -3547,6 +3554,7 @@ class TestDescribeLiveSettings:
         "min_price_move": (0.10, "min price movement 10c (config: any)"),
         "rebalance_min_days_to_maturity": (
             7, "rebalance until 7 days before maturity (config: maturity)"),
+        "rebalance_wait_days": (2, "wait after a trade 2 days (config: 7 days)"),
         "sell_at": (None, "sell at off (config: 85% of potential profit)"),
         "sell_min_days": (3, "min days to maturity 3 (config: any)"),
         "buy_min_days_to_close": (3, "skip if closing within 3 days (config: off)"),
@@ -3578,8 +3586,8 @@ class TestDescribeLiveSettings:
             "k 0.8 (config: 0.75) | per-trade cap 100% (no cap) (config: 20%) | "
             "exclude categories none | exclude tags none | "
             "rebalance no | min price movement any | rebalance until maturity | "
-            "sell at off | min days to maturity any | skip if closing within off | "
-            "per-category k off")
+            "wait after a trade 7 days | sell at off | min days to maturity any | "
+            "skip if closing within off | per-category k off")
         for name in config.LIVE_TOGGLE_FIELDS:
             value, mark = self._DEPARTURES[name]
             reference = self._reference_for(name)
@@ -3599,7 +3607,7 @@ class TestDescribeLiveSettings:
             line = config.describe_live_settings(
                 _settings(rebalance=True, min_price_move=cents / 100))
             assert (f"| rebalance yes | min price movement {cents}c | rebalance until "
-                    "maturity | sell at") in line, (cents, line)
+                    "maturity | wait after a trade 7 days | sell at") in line, (cents, line)
         # Turning a minimum on over rebalancing with none marks that one field
         ref = _settings(rebalance=True)
         line = config.describe_live_settings(
@@ -3619,7 +3627,8 @@ class TestDescribeLiveSettings:
                            (7, "7 days before maturity")):
             line = config.describe_live_settings(
                 _settings(rebalance=True, rebalance_min_days_to_maturity=days))
-            assert f"| min price movement any | rebalance until {text} | sell at off |" in line
+            assert (f"| min price movement any | rebalance until {text} | "
+                    "wait after a trade 7 days | sell at off |") in line
         # The mark names the reference's value, and only this field departs
         ref = _settings(rebalance=True, rebalance_min_days_to_maturity=7)
         line = config.describe_live_settings(_settings(rebalance=True), ref)
@@ -3710,7 +3719,7 @@ class TestDescribeLiveSettings:
                         "per-trade cap 100% (no cap) | "
                         "exclude categories none | exclude tags none | rebalance no | "
                         "min price movement any | rebalance until maturity | "
-                        "sell at off | min days to maturity any | "
+                        "wait after a trade 7 days | sell at off | min days to maturity any | "
                         "skip if closing within off | per-category k off")
 
     def test_a_filter_renders_its_names_and_none_for_none(self):
@@ -3754,8 +3763,8 @@ class TestDescribeLiveSettings:
             "k 0.8 (default: 0.75) | per-trade cap 100% (no cap) (default: 20%) | "
             "exclude categories none | exclude tags none | "
             "rebalance no | min price movement any | rebalance until maturity | "
-            "sell at off | min days to maturity any | skip if closing within off | "
-            "per-category k off")
+            "wait after a trade 7 days | sell at off | min days to maturity any | "
+            "skip if closing within off | per-category k off")
         assert "(config:" not in line
         # Every field's mark follows the reference's origin, one mark per departure
         for name in config.LIVE_TOGGLE_FIELDS:
@@ -3927,8 +3936,9 @@ class TestLiveRuleWarnings:
 
 class TestRebalanceChangeWarnings:
     """rebalance_change_warnings: with Rebalance yes, a lower size cap or a
-    higher k can sell more of the held pairs (through a Kelly trim). One
-    sentence names every such change, and nothing else is warned about."""
+    higher k can sell more of the held pairs (through a Kelly trim), and a
+    shorter wait after a trade can sell them sooner. One sentence names every
+    such change, and nothing else is warned about."""
 
     # A per-trade cap of 20%, k 0.8, rebalancing on
     _NOW = LiveSettings(tier_floors=False, spread_band=(0.0, 0.5), interval_discount=0.8,
@@ -4115,6 +4125,31 @@ class TestRebalanceChangeWarnings:
         assert config.rebalance_change_warnings(
             off, dataclasses.replace(off, interval_discount=0.95)) == (
                 self._sentence(self._HIGHER_K))
+
+    _SHORTER_WAIT = ("the wait after a trade goes from 7 days to 1 day, so a pair can be sold "
+                     "down sooner after its last trade")
+
+    def test_a_shorter_wait_is_named_with_a_table_as_without_one(self):
+        # Per-category k leaves the wait after a trade free and still applies
+        # it, so a shorter one is named under the same table, as under one k
+        on = _yes_settings(_varied_table())
+        assert on.rebalance_wait_days == 7
+        for settings in (on, dataclasses.replace(on, category_k=None)):
+            sooner = dataclasses.replace(settings, rebalance_wait_days=1)
+            assert config.rebalance_change_warnings(settings, sooner) == (
+                self._sentence(self._SHORTER_WAIT))
+            # A longer wait only holds a trim back
+            assert config.rebalance_change_warnings(sooner, settings) == []
+        # Beside a lower cap, joined by "and"; beside cells whose k rises,
+        # before them
+        assert config.rebalance_change_warnings(
+            on, dataclasses.replace(on, rebalance_wait_days=1, size_cap=0.05)) == (
+                self._sentence(f"the per-trade cap goes from 10% to 5% and {self._SHORTER_WAIT}"))
+        higher = _yes_settings(make_k_table(0.9))
+        [text] = config.rebalance_change_warnings(
+            _yes_settings(make_k_table(0.5)),
+            dataclasses.replace(higher, rebalance_wait_days=1))
+        assert f"more of the held pairs: {self._SHORTER_WAIT}, and " in text
 
     def test_a_higher_single_k_is_not_named_on_turning_per_category_k_on(self):
         # Every cell at or below the old single k, and the new single k kept
@@ -4337,8 +4372,8 @@ class TestPreToggleDefaults:
         "TIME_SERIES_TIER_FLOORS", "TIME_SERIES_SPREAD_BAND",
         "TIME_SERIES_INTERVAL_PROB_DISCOUNT", "BUDGET_FRACTION",
         "TRADE_EXCLUDE_CATEGORIES", "TRADE_EXCLUDE_TAGS", "REBALANCE", "MIN_PRICE_MOVE",
-        "REBALANCE_MIN_DAYS_TO_MATURITY", "SELL_AT", "SELL_MIN_DAYS",
-        "BUY_MIN_DAYS_TO_CLOSE", "CATEGORY_K"})
+        "REBALANCE_MIN_DAYS_TO_MATURITY", "REBALANCE_MIN_DAYS_SINCE_TRADE", "SELL_AT",
+        "SELL_MIN_DAYS", "BUY_MIN_DAYS_TO_CLOSE", "CATEGORY_K"})
 
     @classmethod
     def _by_value_binders(cls, directory: pathlib.Path) -> list[tuple[str, str, str]]:
@@ -4363,12 +4398,13 @@ class TestPreToggleDefaults:
         # them first: the helper's own pins, not the shipped values, must read back
         monkeypatch.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", 14)
         monkeypatch.setattr(config, "CATEGORY_K", make_k_table())
+        monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_SINCE_TRADE", 2)
         apply_pre_toggle_defaults(monkeypatch)
         assert live_settings() == LiveSettings(
             tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, size_cap=0.20,
             exclude_categories=None, exclude_tags=None, rebalance=False,
-            min_price_move=None, rebalance_min_days_to_maturity=None, sell_at=None,
-            sell_min_days=None, buy_min_days_to_close=None, category_k=None)
+            min_price_move=None, rebalance_min_days_to_maturity=None, rebalance_wait_days=7,
+            sell_at=None, sell_min_days=None, buy_min_days_to_close=None, category_k=None)
         for module, bound, toggle in binders:
             assert getattr(importlib.import_module(f"kalshi_betting.{module}"), bound) == (
                 getattr(config, toggle)), (module, toggle)
@@ -4656,26 +4692,32 @@ class TestLiveSettingsOrigin:
         assert dataclasses.replace(s, size_cap=0.35).origin == _SAVED_ORIGIN
         assert dataclasses.replace(s, exclude_categories=("Sports",)).origin == _SAVED_ORIGIN
 
-    def test_the_toggle_fields_are_the_thirteen(self):
+    def test_the_toggle_fields_are_the_fourteen(self):
         assert config.LIVE_TOGGLE_FIELDS == (
             "tier_floors", "spread_band", "interval_discount", "size_cap",
             "exclude_categories", "exclude_tags", "rebalance", "min_price_move",
-            "rebalance_min_days_to_maturity", "sell_at", "sell_min_days",
-            "buy_min_days_to_close", "category_k")
-        assert len(config.LIVE_TOGGLE_FIELDS) == 13
-        # The seven a saved file may leave out, in field order, at the end
+            "rebalance_min_days_to_maturity", "rebalance_wait_days", "sell_at",
+            "sell_min_days", "buy_min_days_to_close", "category_k")
+        assert len(config.LIVE_TOGGLE_FIELDS) == 14
+        # The eight a saved file may leave out, in field order, at the end
         assert config._OPTIONAL_TOGGLES == ("rebalance", "min_price_move",
-                                            "rebalance_min_days_to_maturity", "sell_at",
+                                            "rebalance_min_days_to_maturity",
+                                            "rebalance_wait_days", "sell_at",
                                             "sell_min_days", "buy_min_days_to_close",
                                             "category_k")
         assert config._TOGGLE_DEFAULTS == {
             "rebalance": False, "min_price_move": None,
-            "rebalance_min_days_to_maturity": None, "sell_at": None, "sell_min_days": None,
-            "buy_min_days_to_close": None, "category_k": None}
-        # One of them a file that leaves it out reads as something other than
-        # its default: "Skip if closing within" reads as 7 days there
-        assert config._UNSAVED_TOGGLE_VALUES == {"buy_min_days_to_close": 7}
+            "rebalance_min_days_to_maturity": None, "rebalance_wait_days": 7,
+            "sell_at": None, "sell_min_days": None, "buy_min_days_to_close": None,
+            "category_k": None}
+        # Two of them a file that leaves them out reads as something other
+        # than off: "Skip if closing within" and the wait after a trade read
+        # as 7 days there
+        assert config._UNSAVED_TOGGLE_VALUES == {"buy_min_days_to_close": 7,
+                                                 "rebalance_wait_days": 7}
         assert config.BUY_MIN_DAYS_TO_CLOSE_DEFAULT == 7
+        assert config.REBALANCE_WAIT_DAYS_DEFAULT == 7
+        assert config.REBALANCE_WAIT_DAYS_CHOICES == (1, 2, 3, 7)
         assert set(config._UNSAVED_TOGGLE_VALUES) <= set(config._OPTIONAL_TOGGLES)
         # The settings an older version saved in their place (or, for the
         # same-title cap, beside them, which nothing replaced), refused when read
@@ -4842,7 +4884,7 @@ _SIX_TOGGLE_BYTES = (
 # "Skip if closing within", which is always written (here the seed's 7 days)
 _SEED_REBALANCE_OFF_BYTES = _SIX_TOGGLE_BYTES.replace(
     b'    "exclude_tags": null\n',
-    b'    "exclude_tags": null,\n    "buy_min_days_to_close": 7\n')
+    b'    "exclude_tags": null,\n    "rebalance_wait_days": 7,\n    "buy_min_days_to_close": 7\n')
 
 
 def _text(record) -> bytes:
@@ -4910,7 +4952,7 @@ class TestSavedLiveDefaults:
         assert '"exclude_categories": ["Sports"],' in text and '"exclude_tags": ["Basketball"],\n' in text
         # "Skip if closing within" off is written as null, last
         assert text.endswith('"buy_min_days_to_close": null\n  }\n}\n')
-        # No same-title cap is written: the file holds the thirteen toggles' names only
+        # No same-title cap is written: the file holds the fourteen toggles' names only
         assert "same_title_size_cap" not in text
 
     def test_the_written_text_is_pinned(self, monkeypatch):
@@ -4929,7 +4971,7 @@ class TestSavedLiveDefaults:
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SIX_TOGGLE_BYTES.replace(
             b'    "exclude_tags": null\n',
             b'    "exclude_tags": null,\n    "rebalance": true,\n'
-            b'    "buy_min_days_to_close": 7\n')
+            b'    "rebalance_wait_days": 7,\n    "buy_min_days_to_close": 7\n')
         assert config.read_saved_live_defaults() == config.LIVE_DEFAULTS_SEED
 
     def test_selling_off_leaves_both_sell_keys_out(self, monkeypatch):
@@ -4943,7 +4985,7 @@ class TestSavedLiveDefaults:
             assert "sell_at" not in text and "sell_min_days" not in text
         assert config.LIVE_DEFAULTS_FILE.read_bytes().endswith(
             b'    "exclude_tags": null,\n    "rebalance": true,\n'
-            b'    "buy_min_days_to_close": 7\n  }\n}\n')
+            b'    "rebalance_wait_days": 7,\n    "buy_min_days_to_close": 7\n  }\n}\n')
 
     def test_a_selling_save_writes_its_keys_last_in_field_order(self, monkeypatch):
         monkeypatch.setattr(config, "datetime", _FrozenDatetime)
@@ -4953,7 +4995,7 @@ class TestSavedLiveDefaults:
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SIX_TOGGLE_BYTES.replace(
             b'    "exclude_tags": null\n',
             b'    "exclude_tags": null,\n    "rebalance": true,\n'
-            b'    "sell_at": 0.85,\n    "sell_min_days": 3,\n'
+            b'    "rebalance_wait_days": 7,\n    "sell_at": 0.85,\n    "sell_min_days": 3,\n'
             b'    "buy_min_days_to_close": 7\n')
         assert config.read_saved_live_defaults() == both
         # A level alone leaves the minimum out; rebalancing off leaves its key out too
@@ -4961,8 +5003,8 @@ class TestSavedLiveDefaults:
         config.save_live_defaults(level, source=config.LIVE_DEFAULTS_SEED_SOURCE)
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SIX_TOGGLE_BYTES.replace(
             b'    "exclude_tags": null\n',
-            b'    "exclude_tags": null,\n    "sell_at": 0.5,\n'
-            b'    "buy_min_days_to_close": 7\n')
+            b'    "exclude_tags": null,\n    "rebalance_wait_days": 7,\n'
+            b'    "sell_at": 0.5,\n    "buy_min_days_to_close": 7\n')
         assert config.read_saved_live_defaults() == level
         # Every level of the grid round-trips as the same float
         for percent in range(1, 101):
@@ -4980,9 +5022,9 @@ class TestSavedLiveDefaults:
 
     def test_rebalancing_off_leaves_both_rebalance_keys_out(self, monkeypatch):
         # Both rebalance settings at their defaults are left out of the file:
-        # with selling off too it is the six-toggle file plus the one line of
-        # "Skip if closing within", which is always written (7 days here, or
-        # null for off)
+        # with selling off too it is the six-toggle file plus the two lines
+        # that are always written, the wait after a trade and "Skip if closing
+        # within" (7 days here, or null for off)
         monkeypatch.setattr(config, "datetime", _FrozenDatetime)
         assert (_SEED_REBALANCE_OFF.rebalance, _SEED_REBALANCE_OFF.min_price_move) == (
             False, None)
@@ -4993,15 +5035,19 @@ class TestSavedLiveDefaults:
             source=config.LIVE_DEFAULTS_SEED_SOURCE)
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SIX_TOGGLE_BYTES.replace(
             b'    "exclude_tags": null\n',
-            b'    "exclude_tags": null,\n    "buy_min_days_to_close": null\n')
+            b'    "exclude_tags": null,\n    "rebalance_wait_days": 7,\n'
+            b'    "buy_min_days_to_close": null\n')
         for settings in (_SEED_REBALANCE_OFF,
                          dataclasses.replace(_SEED_REBALANCE_OFF, sell_at=0.85,
                                              sell_min_days=3)):
             config.save_live_defaults(settings, source=config.LIVE_DEFAULTS_SEED_SOURCE)
             text = config.LIVE_DEFAULTS_FILE.read_bytes()
-            assert b"rebalance" not in text and b"min_price_move" not in text
+            # The wait after a trade is always written; the other rebalance keys are not
+            assert b'"rebalance"' not in text and b"min_price_move" not in text
+            assert b"rebalance_min_days_to_maturity" not in text
+            assert b'"rebalance_wait_days": 7' in text
         assert config.LIVE_DEFAULTS_FILE.read_bytes().endswith(
-            b'    "sell_at": 0.85,\n    "sell_min_days": 3,\n'
+            b'    "rebalance_wait_days": 7,\n    "sell_at": 0.85,\n    "sell_min_days": 3,\n'
             b'    "buy_min_days_to_close": 7\n  }\n}\n')
 
     def test_a_rebalancing_save_writes_its_keys_in_field_order(self, monkeypatch):
@@ -5014,7 +5060,7 @@ class TestSavedLiveDefaults:
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SIX_TOGGLE_BYTES.replace(
             b'    "exclude_tags": null\n',
             b'    "exclude_tags": null,\n    "rebalance": true,\n    "min_price_move": 0.1,\n'
-            b'    "sell_at": 0.85,\n    "sell_min_days": 3,\n'
+            b'    "rebalance_wait_days": 7,\n    "sell_at": 0.85,\n    "sell_min_days": 3,\n'
             b'    "buy_min_days_to_close": 7\n')
         assert config.read_saved_live_defaults() == everything
         # Every 5c step round-trips as the same float
@@ -5034,7 +5080,7 @@ class TestSavedLiveDefaults:
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SIX_TOGGLE_BYTES.replace(
             b'    "exclude_tags": null\n',
             b'    "exclude_tags": null,\n    "rebalance": true,\n'
-            b'    "buy_min_days_to_close": 7\n')
+            b'    "rebalance_wait_days": 7,\n    "buy_min_days_to_close": 7\n')
         # A 0 given in is stored as None, so it is left out too
         zero = dataclasses.replace(config.LIVE_DEFAULTS_SEED, rebalance_min_days_to_maturity=0)
         config.save_live_defaults(zero, source=config.LIVE_DEFAULTS_SEED_SOURCE)
@@ -5051,7 +5097,7 @@ class TestSavedLiveDefaults:
             b'    "exclude_tags": null\n',
             b'    "exclude_tags": null,\n    "rebalance": true,\n    "min_price_move": 0.1,\n'
             b'    "rebalance_min_days_to_maturity": 7,\n'
-            b'    "sell_at": 0.85,\n    "sell_min_days": 3,\n'
+            b'    "rebalance_wait_days": 7,\n    "sell_at": 0.85,\n    "sell_min_days": 3,\n'
             b'    "buy_min_days_to_close": 7\n')
         assert config.read_saved_live_defaults() == everything
         # Alone, it follows rebalance directly
@@ -5061,7 +5107,7 @@ class TestSavedLiveDefaults:
             b'    "exclude_tags": null\n',
             b'    "exclude_tags": null,\n    "rebalance": true,\n'
             b'    "rebalance_min_days_to_maturity": 1,\n'
-            b'    "buy_min_days_to_close": 7\n')
+            b'    "rebalance_wait_days": 7,\n    "buy_min_days_to_close": 7\n')
         assert config.read_saved_live_defaults() == one
 
     @pytest.mark.parametrize("days", [1, 7])
@@ -5086,7 +5132,7 @@ class TestSavedLiveDefaults:
                             sell_min_days=3),
     ])
     def test_the_writer_never_writes_a_retired_key(self, settings):
-        # Only the thirteen toggles' names reach the file, so a save always
+        # Only the fourteen toggles' names reach the file, so a save always
         # writes a file every live run reads
         config.save_live_defaults(settings, source="")
         record = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))
@@ -5249,7 +5295,8 @@ class TestSavedLiveDefaults:
         line = b'    "buy_min_days_to_close": ' + (b"null" if days is None
                                                    else str(days).encode()) + b"\n"
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SIX_TOGGLE_BYTES.replace(
-            b'    "exclude_tags": null\n', b'    "exclude_tags": null,\n' + line)
+            b'    "exclude_tags": null\n',
+            b'    "exclude_tags": null,\n    "rebalance_wait_days": 7,\n' + line)
         assert config.read_saved_live_defaults() == settings
         # A 0 given in is off, and written as null
         if days is None:
@@ -5647,9 +5694,19 @@ class TestSavedLiveDefaults:
              '"spread_band" must be [floor, ceiling]'),
             (_text(_with_toggles(rebalance=1)), "rebalance must be True or False"),
             (_text(_with_toggles(exclude_tags=_DROP)),
-             "(rebalance, min_price_move, rebalance_min_days_to_maturity, sell_at, "
-             "sell_min_days, buy_min_days_to_close, category_k may be left out, and then "
-             "each reads as off, except buy_min_days_to_close, which reads as 7)"),
+             "(rebalance, min_price_move, rebalance_min_days_to_maturity, "
+             "rebalance_wait_days, sell_at, sell_min_days, buy_min_days_to_close, "
+             "category_k may be left out, and then each reads as off, except "
+             "rebalance_wait_days, which reads as 7, and buy_min_days_to_close, which "
+             "reads as 7)"),
+            (_text(_with_toggles(rebalance_wait_days=True)),
+             '"rebalance_wait_days" must be a number of days, got True'),
+            (_text(_with_toggles(rebalance_wait_days=5)),
+             "rebalance_wait_days must be 1, 2, 3 or 7 days, got 5"),
+            (_text(_with_toggles(rebalance_wait_days=7.0)),
+             "rebalance_wait_days must be 1, 2, 3 or 7 days, got 7.0"),
+            (_text(_with_toggles(rebalance_wait_days=None)),
+             "rebalance_wait_days must be 1, 2, 3 or 7 days, got None"),
             (_text(_with_toggles(buy_min_days_to_close=True)),
              '"buy_min_days_to_close" must be a number or null'),
             (_text(_with_toggles(buy_min_days_to_close=False)),
@@ -6974,13 +7031,20 @@ class TestOutdatedSavedFile:
          {"add_to_held_pairs": True, "trim_to_kelly": False, "trim_min_rise": 0.1},
          '"trim_min_rise" needs trim_to_kelly on'),
         ("old and new names together", {"add_to_held_pairs": True, "rebalance": True},
-         "it also holds rebalance, min_price_move or rebalance_min_days_to_maturity"),
+         "it also holds rebalance, min_price_move, rebalance_min_days_to_maturity or "
+         "rebalance_wait_days"),
         ("an old switch beside a minimum move", {"trim_to_kelly": True, "min_price_move": 0.1},
-         "it also holds rebalance, min_price_move or rebalance_min_days_to_maturity"),
+         "it also holds rebalance, min_price_move, rebalance_min_days_to_maturity or "
+         "rebalance_wait_days"),
         ("an old switch beside the days to maturity",
          {"add_to_held_pairs": True, "trim_to_kelly": True,
           "rebalance_min_days_to_maturity": 7},
-         "it also holds rebalance, min_price_move or rebalance_min_days_to_maturity"),
+         "it also holds rebalance, min_price_move, rebalance_min_days_to_maturity or "
+         "rebalance_wait_days"),
+        ("an old switch beside the wait after a trade",
+         {"add_to_held_pairs": True, "rebalance_wait_days": 2},
+         "it also holds rebalance, min_price_move, rebalance_min_days_to_maturity or "
+         "rebalance_wait_days"),
     ])
     def test_a_broken_setting_beside_an_old_one_leaves_no_proposal(self, label, old, reason):
         # Still refused as outdated, but with nothing to offer: the message says
@@ -7015,6 +7079,7 @@ class TestOutdatedSavedFile:
         stored = json.loads(text)["settings"]
         assert not any(name in stored for name in config._RETIRED_TOGGLES)
         assert ('"rebalance": true,\n    "min_price_move": 0.1,\n'
+                '    "rebalance_wait_days": 7,\n'
                 '    "buy_min_days_to_close": 7\n') in text
 
 
@@ -7411,13 +7476,15 @@ class TestSameTitleCapRetirement:
             assert getattr(err.proposal, name) == (
                 tuple(value) if isinstance(value, list) else value), name
         # ... the two sell settings and per-category k it leaves out read as
-        # off, and "Skip if closing within", which it leaves out too, as 7 days
+        # off, and "Skip if closing within" and the wait after a trade, which
+        # it leaves out too, as 7 days each
         assert err.proposal.sell_at is None and err.proposal.sell_min_days is None
         assert err.proposal.category_k is None
         assert err.proposal.buy_min_days_to_close == 7
+        assert err.proposal.rebalance_wait_days == 7
         assert set(settings) - {"same_title_size_cap"} | {
-            "sell_at", "sell_min_days", "buy_min_days_to_close", "category_k"} == set(
-            config.LIVE_TOGGLE_FIELDS)
+            "sell_at", "sell_min_days", "rebalance_wait_days",
+            "buy_min_days_to_close", "category_k"} == set(config.LIVE_TOGGLE_FIELDS)
         assert err.proposal.origin == (
             "live_defaults.json, saved 2026-11-09T22:38:14Z from backtest dashboard for "
             "2024-01-01 to 2026-11-05")
@@ -7682,6 +7749,7 @@ class TestLiveSettingsChanges:
             ("rebalance", "no", "no", False),
             ("min price movement", "any", "any", False),
             ("rebalance until", "maturity", "maturity", False),
+            ("wait after a trade", "7 days", "7 days", False),
             ("sell at", "off", "off", False),
             ("min days to maturity", "any", "any", False),
             ("skip if closing within", "off", "off", False),
@@ -7706,11 +7774,11 @@ class TestLiveSettingsChanges:
 
     def test_no_current_defaults_changes_every_row(self):
         rows = config.live_settings_changes(None, config.LIVE_DEFAULTS_SEED)
-        assert len(rows) == len(config.LIVE_TOGGLE_FIELDS) == 13
+        assert len(rows) == len(config.LIVE_TOGGLE_FIELDS) == 14
         assert all(old == "—" and changed for _, old, _, changed in rows)
         assert [new for _, _, new, _ in rows] == [
             "off", "0-0.5", "0.8", "10%", "none", "none", "yes", "any", "maturity",
-            "off", "any", "7 days", "off"]
+            "7 days", "off", "any", "7 days", "off"]
         # No row names a same-title cap
         assert not any("same-title" in label for label, *_ in rows)
 

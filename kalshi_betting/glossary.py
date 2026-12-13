@@ -20,11 +20,11 @@ Notes:
     textbook version. Change a figure's arithmetic and its entry here in the
     same commit. Every cell is escaped when it is rendered, so a term may
     hold any text; the rows are written as plain text, never as HTML. The
-    tier-floor figures in the "Tier floors" entry and the 7-day wait in the
-    "Rebalance" entry are typed out here, because this module imports only the
-    standard library; a test holds them equal to config's
-    MIN_PRICE_DIFF_SHORT_GAP, MIN_PRICE_DIFF_LONG_GAP, SHORT_DEADLINE_GAP_DAYS
-    and REBALANCE_MIN_DAYS_SINCE_TRADE.
+    tier-floor figures in the "Tier floors" entry are typed out here, because
+    this module imports only the standard library; a test holds them equal to
+    config's MIN_PRICE_DIFF_SHORT_GAP, MIN_PRICE_DIFF_LONG_GAP and
+    SHORT_DEADLINE_GAP_DAYS. The "Rebalance" entry names the menu its wait is
+    picked on, never a number of days.
 """
 
 import html
@@ -112,8 +112,8 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "where that category has too few past pairs. While Yes, every other setting "
      "but Rebalance and Rebalance until is held: spread band 0-1, tier floors off, "
      "nothing excluded, no selling, any price movement, Skip if closing within "
-     "off; the size cap still caps each trade, and the single k is not used. "
-     "Live runs follow the saved setting.",
+     "off; the size cap and the wait after a trade still apply, and the single k "
+     "is not used. Live runs follow the saved setting.",
      "Shows whether trusting each category's own history beats one k for every "
      "pair.",
      _BACKTEST),
@@ -141,10 +141,10 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Limits how much one wrong forecast can cost.",
      _BACKTEST),
     ("Rebalance",
-     "Yes: at each weekly run a held pair is topped up to its Kelly size (its Kelly "
+     "Yes: every day a held pair is topped up to its Kelly size (its Kelly "
      "fraction of the portfolio value, held to the size cap) when it has room, and "
-     "sold down to it when it has grown past it, once 7 days have passed since its "
-     "last trade. Once a time-series pair's earlier market has paid out $0, the "
+     "sold down to it when it has grown past it, once the days picked in Wait after "
+     "a trade have passed since its last trade. Once a time-series pair's earlier market has paid out $0, the "
      "later market still held is sold down the same way. No: a pair is bought "
      "once and held. Live runs follow the saved setting.",
      "Shows whether keeping every pair at the size Kelly wants beats buying once "
@@ -268,8 +268,8 @@ TERMS_ANCHOR = "terms"
 
 _LINK_STYLE = "font-size:13px; font-family:sans-serif;"
 # scroll-margin-top keeps a jump to #terms below the page's sticky filter bar
-# (dashboard.py's #flt-bar, position:sticky; top:0): the bar's thirteen
-# controls (eleven selects and two check-box menus) wrap onto rows of about
+# (dashboard.py's #flt-bar, position:sticky; top:0): the bar's fourteen
+# controls (twelve selects and two check-box menus) wrap onto rows of about
 # 35px, with a summary paragraph under them. On a test page in a browser,
 # with the red note empty, the bar stands about 175px tall in a window
 # 1280px wide and about 210px at 1024px, and 220px clears both; at 800px it

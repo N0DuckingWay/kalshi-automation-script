@@ -3945,9 +3945,9 @@ class TestScenarioExplorerPageSize:
             table=table, runs=runs, first_walk_forward_day=date(2021, 3, 2),
             last_monday=date(2026, 9, 21), all_time_mondays=61, candidates=1397,
             table_candidates=1397, no_category=0, settled_before_last_monday=1350,
-            cells_at_zero=2, cells_at_one=11, size_cap=0.1, cap_source="saved live defaults",
-            single_k=0.75, table_score_sums=(201.0, 709.4), single_k_score_sums=(187.0, 580.2),
-            scored=1265, left_all_time=132)
+            cells_at_zero=2, cells_at_one=11, size_cap=0.1, rebalance_wait_days=7,
+            cap_source="saved live defaults", single_k=0.75, table_score_sums=(201.0, 709.4),
+            single_k_score_sums=(187.0, 580.2), scored=1265, left_all_time=132)
 
     @staticmethod
     def _sweep(family: bool) -> tuple:
@@ -7055,7 +7055,8 @@ class TestFilterSummary:
                          "T.cal_bin", "D.text.khat_bar", "D.text.catk_scenario",
                          "T.catk_single_label", "T.catk_single_none",
                          "T.catk_single_fallback", "T.catk_rebalance", "D.text.catk_notes",
-                         "T.sync_catk_earlier", "T.sync_catk_yes", "T.sync_catk_cap"):
+                         "T.sync_catk_earlier", "T.sync_catk_yes", "T.sync_catk_cap",
+                         "T.sync_catk_wait"):
             assert template in js
         # Nor the tier-floors-off views' words, nor the Sell and Min. days
         # selects': Python's scenario, note, sell-level, minimum-days and k-hat
@@ -8854,8 +8855,8 @@ class TestTradingSync:
         assert query["category_k"] == "off"
         known = {"category_k", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
                  "source", "exclude_category", "exclude_tag", "rebalance",
-                 "min_price_move", "rebalance_min_days_to_maturity", "sell_at",
-                 "sell_min_days", "buy_min_days_to_close"}
+                 "min_price_move", "rebalance_min_days_to_maturity", "rebalance_wait_days",
+                 "sell_at", "sell_min_days", "buy_min_days_to_close"}
         assert set(query) <= known
         # "Skip if closing within" has no open menu on this page (its run worked
         # out no other choice), so it goes only as the Trading tab spelled it:
@@ -9386,7 +9387,7 @@ class TestTradingSync:
         assert target == {"dashboard_origins": _ORIGINS,
                           "source": "backtest dashboard for 2026-01-05 to 2026-09-28",
                           "live_rebalances": False, "live_rebalance_until": None,
-                          "live_sells": False,
+                          "live_rebalance_wait": None, "live_sells": False,
                           "live_exclusions": None, "live_tag_exclusions": None,
                           "max_names": config.DEFAULTS_SERVER_MAX_FILTER_NAMES,
                           "max_query_bytes": config.TRADING_QUERY_MAX_BYTES,
@@ -13471,11 +13472,25 @@ class _FakeRebalanceSweep:
     `maturity_raise` = (cell, step) makes that cell's read raise as that
     step is read (step 0: the first). `asked_maturities` records each call
     as (cell, caps, starts).
+
+    With `wait_days` it also carries the family's other waits after a trade
+    and wait_grid(), a generator as the real one is, yielding every wait
+    ascending, in each every choice ("maturity" first) and in each no
+    minimum, then every minimum. `waits` scripts it: (tier floors off, band,
+    k) -> {(wait, choice, minimum): {cap: SweepPoint | SameWait}}, or a
+    callable returning that dict, called as the step is read; a cap, a step
+    or a whole cell left out is the very point the run's own wait shows at
+    that choice and minimum (the Rebalance point, its minimum's run or its
+    choice's run, as the other scripts name them), so it packs no new
+    chunk. Like the real one it adds what it yields to `stats`. `wait_raise`
+    = (cell, step) makes that cell's read raise as that step is read (step
+    0: the first). `asked_waits` records each call as (cell, caps).
     """
 
     def __init__(self, sweeps: dict, *, bands=(_KC_B0, _KC_B1), off_bands=(),
                  ks=(0.6, 0.75), caps=(0.05, 0.2, 1.0), min_moves=(), moves=None,
-                 move_raise=None, maturity_days=(), maturities=None, maturity_raise=None):
+                 move_raise=None, maturity_days=(), maturities=None, maturity_raise=None,
+                 wait_days=(), waits=None, wait_raise=None):
         self.sweeps = sweeps
         self.bands, self.off_bands, self.ks, self.caps = bands, off_bands, ks, caps
         self.asked: list = []
@@ -13487,6 +13502,10 @@ class _FakeRebalanceSweep:
         self.maturities = maturities or {}
         self.maturity_raise = maturity_raise
         self.asked_maturities: list = []
+        self.wait_days = tuple(wait_days)
+        self.waits = waits or {}
+        self.wait_raise = wait_raise
+        self.asked_waits: list = []
 
     def sweep(self, *, tier_floors=True):
         self.asked.append(not tier_floors)
@@ -13538,6 +13557,51 @@ class _FakeRebalanceSweep:
                 stats["simulated"] += len(by_cap) - same
                 yield days, minimum, by_cap
                 i += 1
+
+    def _base_at(self, cell, cap, days, minimum):
+        """The point the run's own wait shows at one cap, choice and minimum."""
+        off, band, k = cell
+        if days is None:
+            if minimum is None:
+                point = self.sweeps[off].points[(band, k, cap)]
+                return point["all"] if isinstance(point, dict) else point
+            steps = self.moves.get(cell, [])
+            i = self.min_moves.index(minimum)
+            entry = (steps[i] if i < len(steps) else {}).get(cap, backtester.SameMove(None))
+            if isinstance(entry, backtester.SameMove):
+                return self._base_at(cell, cap, None, entry.min_move)
+            return entry
+        scripted = self.maturities.get(cell, {}).get((days, minimum), {})
+        if callable(scripted):
+            scripted = scripted()
+        entry = scripted.get(cap, backtester.SameMaturity(minimum, None))
+        if isinstance(entry, backtester.SameMaturity):
+            return self._base_at(cell, cap, entry.min_days, entry.min_move)
+        return entry
+
+    def wait_grid(self, band, k, *, tier_floors=True, caps=None, stats=None):
+        cell = (not tier_floors, band, k)
+        self.asked_waits.append((cell, tuple(caps)))
+        for key in ("simulated", "reused", "same"):
+            stats.setdefault(key, 0)
+        steps = self.waits.get(cell, {})
+        i = 0
+        for wait in self.wait_days:
+            for days in (None, *self.maturity_days):
+                for minimum in (None, *self.min_moves):
+                    if self.wait_raise == (cell, i):
+                        raise RuntimeError("the wait simulation failed")
+                    scripted = steps.get((wait, days, minimum), {})
+                    if callable(scripted):
+                        scripted = scripted()
+                    by_cap = {cap: (scripted[cap] if cap in scripted
+                                    else self._base_at(cell, cap, days, minimum))
+                              for cap in caps}
+                    same = sum(isinstance(e, backtester.SameWait) for e in by_cap.values())
+                    stats["same"] += same
+                    stats["simulated"] += len(by_cap) - same
+                    yield wait, days, minimum, by_cap
+                    i += 1
 
     def entry_events(self):
         return {event for capped in self.sweeps.values() for event in capped.entry_events()}
@@ -15341,7 +15405,8 @@ class TestRebalanceSelect:
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
         ids = re.findall(r'<select id="(flt-[a-z]+)"', page)
         assert ids == ["flt-catk", "flt-band", "flt-tier", "flt-k", "flt-cap", "flt-close",
-                       "flt-rebalance", "flt-move", "flt-until", "flt-sell", "flt-days"]
+                       "flt-rebalance", "flt-move", "flt-until", "flt-wait", "flt-sell",
+                       "flt-days"]
         # ... and before the Exclude categories and Exclude tags menus
         bar = page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
         assert (bar.index('id="flt-cap"') < bar.index('id="flt-rebalance"')
@@ -15394,19 +15459,18 @@ class TestRebalanceSelect:
     def test_the_title_names_the_wait_after_a_trade(self, monkeypatch, tmp_path):
         title = dashboard._rebalance_select_title
         rule = ("sold down to it when it has grown past it, once at least {} passed since its "
-                "last trade (its purchase, an add-on or a trim) and, with a Min. price "
-                "movement, once its price has moved that far up or down.{}")
-        # Weekly runs are 7 days apart: a wait of 7 days or fewer holds nothing
-        # back, and the text says so
-        weekly = (" Weekly runs are 7 days apart, so the wait never holds anything back "
-                  "here.")
-        assert rule.format("7 days have", weekly) in title(7)
-        assert rule.format("1 day has", weekly) in title(1)
-        assert rule.format("6 days have", weekly) in title(6)
-        # A longer wait does hold a rebalance back, so nothing of the kind is said
-        for days in (8, 14, 30):
-            assert rule.format(f"{days} days have", "") in title(days)
+                "last trade (its purchase, an add-on or a trim; Wait after a trade picks "
+                "another wait where the page offers it) and, with a Min. price movement, once "
+                "its price has moved that far up or down; new pairs are still bought at the "
+                "weekly run alone.")
+        # A rebalancing run checks held pairs every day, so every wait can hold
+        # a rebalance back and the text claims no wait is harmless
+        for days, passed in ((1, "1 day has"), (6, "6 days have"), (7, "7 days have"),
+                             (8, "8 days have"), (14, "14 days have"), (30, "30 days have")):
+            assert rule.format(passed) in title(days)
+            assert "yes: every day a held pair is topped up to its Kelly size" in title(days)
             assert "never holds anything back" not in title(days)
+            assert "Weekly runs" not in title(days)
         # With no wait there is nothing to count
         assert ("sold down to it when it has grown past it, however recently it was last "
                 "traded and, with a Min. price movement,") in title(0)
@@ -15420,11 +15484,10 @@ class TestRebalanceSelect:
             assert live in title(days)
         assert "A live run" not in title(0)
         # Nothing but the wait's sentence differs between two waits
-        assert title(7).replace(rule.format("7 days have", weekly),
-                                rule.format("14 days have", "")) == title(14)
-        # The week is the gap between two of the backtest's checkpoints
-        first, second = backtester._sale_checkpoints(date(2026, 1, 5), date(2026, 1, 12))
-        assert (second - first).days == dashboard._DAYS_BETWEEN_WEEKLY_RUNS == 7
+        assert title(7).replace(rule.format("7 days have"),
+                                rule.format("14 days have")) == title(14)
+        # The text no longer reasons from the gap between two weekly runs
+        assert not hasattr(dashboard, "_DAYS_BETWEEN_WEEKLY_RUNS")
         # The page names the wait its rebalancing runs read
         monkeypatch.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 14)
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
@@ -15435,13 +15498,14 @@ class TestRebalanceSelect:
                                      Decimal("NaN"), Decimal("sNaN")])
     def test_a_bad_wait_never_stops_the_bar_being_drawn(self, bad):
         # A backtest refuses these before it runs, but the hover text must
-        # still build, and says nothing about the week for a value it cannot
-        # compare with a number of days (a string, None, a decimal NaN)
+        # still build, and claims neither no wait nor a one-day wait for a
+        # value it cannot compare with a number of days (a string, None, a
+        # decimal NaN)
         text = dashboard._rebalance_select_title(bad)
         assert text.startswith("no: a pair is bought once and held as it is.")
         assert text.endswith("always show it as no.")
         if not isinstance(bad, (int, float)):
-            assert "never holds anything back" not in text
+            assert "1 day has" not in text and "however recently" not in text
         _, _, base = _rb_payload(_kc_sweep())
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", bad)
@@ -15589,10 +15653,12 @@ class TestCategoryKBarMenu:
             assert data["close_own"] == 7 and data["grid_close_off"][data["close"].index(0)]
         else:
             assert "close" not in data
+        # The runs' wait after a trade (the run's own, 7 days) on its menu
+        assert data["catk_wait"] == 0 and data["base_wait"] == 7
         # The three keys follow the runs' own, before the Sell view's
         keys = list(data)
         at = keys.index("catk_offer")
-        assert keys[at - 3:at + 3] == [*_CK_BASE_KEYS, "catk_offer", "catk_why", "catk_band"]
+        assert keys[at - 4:at + 3] == [*_CK_BASE_KEYS, "catk_offer", "catk_why", "catk_band"]
         assert keys[at + 3] == "sell_blocks"
 
     # Each page lacks one thing the runs held fixed; the note names the first
@@ -15600,7 +15666,7 @@ class TestCategoryKBarMenu:
         ("no_cap_sweep", "cap"), ("no_band_sweep", "band"), ("one_band_no_tiers", "tiers"),
         ("no_close_sweep_own_7", "close"), ("close_without_off", "close"),
         ("no_rebalance", "rebalance"), ("no_maturity", "maturity"),
-        ("other_until_days", "until"), ("not_run", "not_run")])
+        ("other_wait", "wait"), ("other_until_days", "until"), ("not_run", "not_run")])
     def test_yes_is_not_offered_and_the_note_says_why(self, monkeypatch, tmp_path, case, why):
         base = _kc_sweep()
         b1 = base.scenarios[2]
@@ -15628,6 +15694,11 @@ class TestCategoryKBarMenu:
             # The Rebalance family without its "Rebalance until" choices
             "no_maturity": lambda: dataclasses.replace(
                 _ck_sweep(_kc_sweep_move(_kc_sweep_tiers())), buy_min_days_to_close=False),
+            # Runs that waited 2 days after a trade, on a page whose
+            # Rebalance family has the run's own 7 days alone
+            "other_wait": lambda: dataclasses.replace(
+                _ck_sweep(_kc_sweep_until(_kc_sweep_tiers()), wait=2),
+                buy_min_days_to_close=False),
             # "Rebalance until" 3 days, which no run used
             "other_until_days": lambda: dataclasses.replace(_ck_sweep(_kc_sweep_until(
                 _kc_sweep_tiers(), maturity_days=(1, 3), scripted=False)),
@@ -15646,6 +15717,8 @@ class TestCategoryKBarMenu:
             assert list(data["grid_catk"]) == list(_CK_KEYS)
         if case == "no_cap_sweep":
             assert [cap["value"] for cap in data["caps"]] == [0.2] and data["catk_cap"] is None
+        if case == "other_wait":
+            assert data["waits"] == [] and data["catk_wait"] is None
         if case == "no_band_sweep":
             assert [band["value"] for band in data["bands"]] == [[0.3, 0.6]]
             assert data["catk_band"] is None
@@ -15687,7 +15760,12 @@ class TestCategoryKBarMenu:
         assert why(source, ids, 1, 0, **{**_CK_VIEWS, "own_close": 0}) is None
         assert why(source, ids, 1, 0, **{**_CK_VIEWS, "rebalance_view": False,
                                          "maturity_view": False}) == "rebalance"
-        assert why(source, ids, 1, 0, **{**_CK_VIEWS, "maturity_view": False}) == "maturity"
+        assert why(source, ids, 1, 0, **{**_CK_VIEWS, "maturity_view": False,
+                                         "wait_place": None}) == "maturity"
+        # The runs' wait must be a choice of the Wait after a trade menu
+        assert why(source, ids, 1, 0, **{**_CK_VIEWS, "wait_place": None}) == "wait"
+        assert why(_CkSource(category_k=results, maturity_days=(1, 3)), ids, 1, 0,
+                   **{**_CK_VIEWS, "wait_place": None}) == "wait"
         assert why(_CkSource(category_k=results, maturity_days=(1, 3)), ids, 1, 0,
                    **_CK_VIEWS) == "until"
         assert why(source, {"maturity": 2, "1": 2, "7": 3}, 1, 0, **_CK_VIEWS) == "until"
@@ -15861,7 +15939,7 @@ class TestCategoryKScript:
             assert self._src(data, key) in snap["files"], name
             assert (sel["flt-catk"]["value"], sel["flt-catk"]["disabled"]) == ("yes", False)
             held = {"flt-band": str(b), "flt-tier": "off", "flt-k": k, "flt-cap": str(c),
-                    "flt-close": "0", "flt-sell": "none", "flt-move": "0"}
+                    "flt-close": "0", "flt-sell": "none", "flt-move": "0", "flt-wait": "0"}
             for element, value in held.items():
                 assert (sel[element]["value"], sel[element]["disabled"]) == (value, True), (
                     name, element)
@@ -15953,12 +16031,13 @@ class TestCategoryKScript:
             assert len(told) == 1, name
             query = TestTradingSync._query(told[0])
             # The table, every value the runs held, the Rebalance choices
-            # shown, and k and the cap as the Trading tab has them
+            # shown, and k, the cap and the wait as the Trading tab has them
             assert query == {"category_k": table.digest, **held,
                              "k": repr(data["ks"][0]["value"]),
                              "size_cap": repr(data["caps"][0]["value"]),
                              "rebalance": rebalance,
                              "rebalance_min_days_to_maturity": until,
+                             "rebalance_wait_days": "7",
                              "source": data["sync"]["source"]}, name
             assert list(query)[0] == "category_k"
             settings = self._sends(told[0], table=table)
@@ -16010,6 +16089,8 @@ class TestCategoryKScript:
         k = data["ks"][int(snaps["yes"]["selects"]["flt-k"]["value"])]["value"]
         cap = data["caps"][data["catk_cap"]]["value"]
         assert (query["k"], query["size_cap"]) == (repr(k), repr(cap))
+        # No wait goes, so the Trading tab keeps its own
+        assert "rebalance_wait_days" not in query
         settings = self._sends(told[0], current=saved, table=sweep.category_k.table)
         assert settings.category_k == sweep.category_k.table
         assert (settings.interval_discount, settings.size_cap) == (k, cap)
@@ -16113,6 +16194,70 @@ class TestCategoryKScript:
             field="Size cap", value=config.live_setting_text("size_cap", 1.0), runs="20%")
         assert _note(snaps["applied"]) == data["text"]["sync_not_here"].format(items=named)
 
+    def test_yes_holds_the_runs_wait_and_names_and_keeps_the_trading_tab_s(
+            self, monkeypatch, tmp_path):
+        # Runs that waited 2 days after a trade, on a page that shows every
+        # wait (its own 7 days): at Yes the Wait after a trade menu is shut on
+        # 2 days. Live runs at Yes wait as long as the Trading tab says, so
+        # its 3 days are told back unchanged, named in red while Rebalance is
+        # on, and the menu returns to them at No
+        sweep = dataclasses.replace(_ck_sweep(_kc_sweep_wait(_kc_sweep_tiers()), wait=2),
+                                    buy_min_days_to_close=False)
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        assert data["catk_offer"] and data["waits"][data["catk_wait"] - 1]["value"] == 2
+        table, cap = sweep.category_k.table, data["caps"][data["catk_cap"]]["value"]
+        k = data["ks"][0]["value"]
+        proposal = _proposed(interval_discount=k, size_cap=cap, spread_band=(0.0, 1.0),
+                             rebalance=True, rebalance_wait_days=3)
+        named = data["text"]["sync_not_here"].format(
+            items=data["text"]["sync_catk_wait"].format(
+                field="Wait after a trade", value="3 days", runs="2 days"))
+        pick = [["set", "flt-catk", "yes"], ["fire", "flt-catk"], ["settle"]]
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "applied"],
+            *pick, ["snap", "yes"],
+            # A change event on the shut menu draws and tells nothing
+            ["fire", "flt-wait"], ["settle"], ["snap", "ignored"],
+            ["set", "flt-rebalance", "no"], ["fire", "flt-rebalance"], ["settle"],
+            ["snap", "rebalance no"],
+            ["set", "flt-rebalance", "yes"], ["fire", "flt-rebalance"], ["settle"],
+            ["set", "flt-catk", "off"], ["fire", "flt-catk"], ["settle"], ["snap", "no"]],
+            strict=True, framed=True)
+        applied = snaps["applied"]["selects"]["flt-wait"]
+        assert (applied["value"], applied["disabled"]) == ("3", False)
+        yes = snaps["yes"]["selects"]["flt-wait"]
+        assert (yes["value"], yes["disabled"]) == (str(data["catk_wait"]), True)
+        assert (data["waits"][data["catk_wait"] - 1]["phrase"]
+                in snaps["yes"]["text"]["flt-summary"])
+        assert _note(snaps["yes"]) == named
+        assert snaps["ignored"]["reacts"] == [] and _told(snaps["ignored"]) == []
+        for name in ("yes", "rebalance no"):
+            [told] = _told(snaps[name])
+            assert TestTradingSync._query(told)["rebalance_wait_days"] == "3", name
+            settings = self._sends(told, current=proposal, table=table)
+            assert (settings.category_k, settings.rebalance_wait_days) == (table, 3), name
+        # With Rebalance no nothing waits, so the wait is not named
+        assert _note(snaps["rebalance no"]) == ""
+        back = snaps["no"]["selects"]["flt-wait"]
+        assert (back["value"], back["disabled"]) == ("3", False)
+        [told] = _told(snaps["no"])[-1:]
+        settings = self._sends(told, current=proposal)
+        assert (settings.category_k, settings.rebalance_wait_days) == (None, 3)
+
+        # The Trading tab's own proposal of this table opens at Yes, on the
+        # runs' wait, naming its own; one that waits as the runs did names none
+        for days, note in ((3, named), (2, "")):
+            at_yes = _proposed(**config.CATEGORY_K_FIXED_TOGGLES, category_k=table,
+                               interval_discount=k, size_cap=cap, rebalance=True,
+                               rebalance_wait_days=days)
+            snap = _run_script(tmp_path, page, [
+                ["wait"], *_apply(defaults_server._settings_query(at_yes)), ["snap", "s"]],
+                strict=True, framed=True)["s"]
+            assert snap["selects"]["flt-catk"]["value"] == "yes", days
+            assert snap["selects"]["flt-wait"]["value"] == str(data["catk_wait"]), days
+            assert (_note(snap), _told(snap)) == (note, []), days
+
     def test_another_table_is_named_and_kept_until_a_held_menu_moves(
             self, monkeypatch, tmp_path):
         sweep = _ck_offering()
@@ -16173,7 +16318,7 @@ class _CkSource:
 
 # Every view "Yes" needs, with the run's own "Skip if closing within" off
 _CK_VIEWS = {"off_view": True, "close_off": None, "own_close": False, "rebalance_view": True,
-             "maturity_view": True}
+             "maturity_view": True, "wait_place": 0}
 
 
 class TestMoveSelect:
@@ -16192,10 +16337,12 @@ class TestMoveSelect:
         moves = tuple(config.MIN_PRICE_MOVES)
         assert len(moves) == 19
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_move(min_moves=moves))
-        # Right after Rebalance and before Rebalance until (then Sell)
+        # Right after Rebalance and before Rebalance until (then Wait after a
+        # trade and Sell)
         ids = re.findall(r'<(?:select|details) id="(flt-[a-z]+)"', page)
         at = ids.index("flt-rebalance")
-        assert ids[at:at + 4] == ["flt-rebalance", "flt-move", "flt-until", "flt-sell"]
+        assert ids[at:at + 5] == ["flt-rebalance", "flt-move", "flt-until", "flt-wait",
+                                  "flt-sell"]
         # ... with nothing but the gap between Rebalance's label and its own
         assert ('</select></label>&nbsp;&nbsp;<label>Min. price movement: <select '
                 'id="flt-move" disabled autocomplete="off" title="') in page
@@ -16392,10 +16539,10 @@ class TestUntilSelect:
     def test_the_select_follows_min_price_movement_with_maturity_and_every_choice(
             self, monkeypatch, tmp_path):
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_until())
-        # Right after Min. price movement and before Sell
+        # Right after Min. price movement and before Wait after a trade (then Sell)
         ids = re.findall(r'<(?:select|details) id="(flt-[a-z]+)"', page)
         at = ids.index("flt-move")
-        assert ids[at:at + 3] == ["flt-move", "flt-until", "flt-sell"]
+        assert ids[at:at + 4] == ["flt-move", "flt-until", "flt-wait", "flt-sell"]
         # ... with nothing but the gap between Min. price movement's label and its own
         assert ('</select></label>&nbsp;&nbsp;<label>Rebalance until: <select '
                 'id="flt-until" disabled autocomplete="off" title="') in page
@@ -16482,7 +16629,7 @@ class TestUntilSelect:
         else:
             # Right after the select, in the Min. price movement note's style
             assert ('</select></label>&nbsp;<span id="flt-until-note" style="color:#9E9E9E; '
-                    f'font-size:13px;">{note}</span>&nbsp;&nbsp;<label>Sell: ') in bar
+                    f'font-size:13px;">{note}</span>&nbsp;&nbsp;<label>Wait after a trade: ') in bar
         assert ('id="flt-rebalance-note"' in bar) is (rebalance_state != "shown")
 
     def test_a_payload_without_the_state_reads_as_not_simulated(self):
@@ -19836,10 +19983,11 @@ class TestParkedChunks:
     note, the hidden single-k figures and section notes it shows at "Yes"
     and the page script that draws "Yes", then the red note naming a
     Trading-tab size cap other than the runs' at "Yes" and the single-k
-    figures kept by run), and every
-    case's for the glossary term "Skip if closing within" in the page's
-    Terms section, for the forecast's scores and for the glossary term
-    "Per-category k" (with "k" and "k̂ − k" reworded), each previous one in the
+    figures kept by run) and once for its "Wait after a trade" menu, and
+    every case's for the glossary term "Skip if closing within" in the page's
+    Terms section, for the forecast's scores, for the glossary term
+    "Per-category k" (with "k" and "k̂ − k" reworded) and for its "Rebalance"
+    entry saying held pairs are checked every day, each previous one in the
     fixture's "amended" notes), and
     the parking folder is gone however the build ends but a kill (or a
     Ctrl-C during that folder's own deletion). A files folder that cannot
@@ -20773,9 +20921,13 @@ class TestCloseData:
         page = _cl_page(monkeypatch, tmp_path, _cl_sweep())
         data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
         assert (data["close"], data["close_own"], data["close_state"]) == ([0, 3, 14], 7, "shown")
-        # The keys come right after the "Rebalance until" ones
+        # The keys come right after the "Rebalance until" ones and the
+        # "Wait after a trade" ones that follow them
         keys = list(data)
         at = keys.index("maturity_state") + 1
+        assert tuple(keys[at:at + 5]) == ("waits", "base_wait", "grid_wait", "grid_wait_off",
+                                          "wait_state")
+        at = keys.index("wait_state") + 1
         assert tuple(keys[at:at + len(_CL_KEYS)]) == _CL_KEYS
         assert data["tier_binds"] == [True, False]
         for ci in range(3):
@@ -27448,8 +27600,8 @@ def _ck_trades(n: int, ks: tuple, *, count: int = 3, rain: bool = False) -> list
     return trades
 
 
-def _ck_results(*, size_cap: float = 0.2, runs: bool = True, lists: dict | None = None
-                ) -> backtester.CategoryKResults:
+def _ck_results(*, size_cap: float = 0.2, runs: bool = True, lists: dict | None = None,
+                wait: int = 7) -> backtester.CategoryKResults:
     """
     Per-category k's results as a run with the option on saves them.
 
@@ -27458,7 +27610,8 @@ def _ck_results(*, size_cap: float = 0.2, runs: bool = True, lists: dict | None 
     the table's digest as a run sized from it is. Without `runs` the option
     was not run (fewer than 100 candidates settled before the last Monday):
     runs and both score sums are None. `lists` replaces the runs' trade lists
-    (run key -> trades). The counts are made up but add up.
+    (run key -> trades), and `wait` is the days after a trade the runs that
+    rebalance waited. The counts are made up but add up.
     """
     table = make_k_table(0.6, categories=("Climate", "Sports"),
                          built_from="backtest candidates, tier floors off, spread band 0-1")
@@ -27467,7 +27620,7 @@ def _ck_results(*, size_cap: float = 0.2, runs: bool = True, lists: dict | None 
             table=table, runs=None, first_walk_forward_day=None,
             last_monday=date(2026, 1, 19), all_time_mondays=3, candidates=40,
             table_candidates=38, no_category=2, settled_before_last_monday=30,
-            cells_at_zero=0, cells_at_one=0, size_cap=size_cap,
+            cells_at_zero=0, cells_at_one=0, size_cap=size_cap, rebalance_wait_days=wait,
             cap_source="saved live defaults", single_k=0.75)
     lists = lists or {
         "no": _ck_trades(5, (0.55, 0.62, 0.7)),
@@ -27484,7 +27637,7 @@ def _ck_results(*, size_cap: float = 0.2, runs: bool = True, lists: dict | None 
         table=table, runs=points, first_walk_forward_day=date(2026, 1, 13),
         last_monday=date(2026, 1, 19), all_time_mondays=2, candidates=160,
         table_candidates=150, no_category=4, settled_before_last_monday=120,
-        cells_at_zero=0, cells_at_one=0, size_cap=size_cap,
+        cells_at_zero=0, cells_at_one=0, size_cap=size_cap, rebalance_wait_days=wait,
         cap_source="saved live defaults", single_k=0.75, table_score_sums=(12.5, 40.0),
         single_k_score_sums=(13.0, 42.0), scored=100, left_no_band=10, left_all_time=46,
         left_no_category=4, left_no_table=0)
@@ -27517,7 +27670,7 @@ def _ck_payload(sweep: BacktestSweep) -> tuple:
     return walked, base, chunks
 
 
-_CK_BASE_KEYS = ("grid_catk", "catk_cap", "catk_digest")
+_CK_BASE_KEYS = ("grid_catk", "catk_cap", "catk_wait", "catk_digest")
 
 
 class TestCategoryKChunks:
@@ -27545,9 +27698,11 @@ class TestCategoryKChunks:
         assert data["catk_cap"] == 1 and data["caps"][1]["value"] == 0.2
         assert data["catk_digest"] == sweep.category_k.table.digest
         assert re.fullmatch(r"[0-9a-f]{16}", data["catk_digest"])
-        # The three keys close the "Skip if closing within" ones' place
+        # The runs' wait is the run's own, the Wait after a trade menu's "0"
+        assert data["catk_wait"] == 0 and data["base_wait"] == 7
+        # The four keys close the "Skip if closing within" ones' place
         keys = list(data)
-        assert keys[keys.index("grid_catk"):keys.index("grid_catk") + 3] == list(_CK_BASE_KEYS)
+        assert keys[keys.index("grid_catk"):keys.index("grid_catk") + 4] == list(_CK_BASE_KEYS)
         assert keys.index("maturity_state") < keys.index("grid_catk") < keys.index("sell_blocks")
         # Each is a file beside the page, as every chunk past the page's own
         assert {f"{data['sidecar_dir']}/chunk-{cid}.js" for cid in (5, 6, 7)} <= set(page.files)
@@ -28046,7 +28201,8 @@ class TestCategoryKSection:
         assert "Of the 10 category cells, 0 are at k = 0 and 0 at k = 1." in plain
         # The walk-forward tables
         assert ("From Jan 13, 2026, once 100 candidates had settled, each Monday of the "
-                "option's runs read a table built only from candidates settled before it. "
+                "option's runs, and with Rebalance yes each day between, read a table built "
+                "only from candidates settled before it. "
                 "The 2 Mondays before that read the all-time table") in plain
         # The scores, the results' own, beside the single k's
         assert results.table_scores == (0.125, 0.4)
@@ -28061,11 +28217,12 @@ class TestCategoryKSection:
         assert ("Left out of both: 10 with no mid-spread band, 46 priced by the all-time "
                 "table (it counts their own outcome), 4 with no listed category and 0 with no "
                 "table that day") in plain
-        # The runs' cap and where it came from
+        # The runs' cap and wait, and where they came from
         assert ("This backtest ran per-category k 4 ways (Rebalance no, and Rebalance yes "
                 "until maturity, until 1 day before maturity and until 7 days before "
-                "maturity), each with a 20% cap per trade (saved live defaults); this page "
-                "does not show their results.") in plain
+                "maturity), each with a 20% cap per trade and, with Rebalance yes, a wait of "
+                "7 days after a trade (saved live defaults); this page does not show their "
+                "results.") in plain
         assert "Not run" not in plain
         assert plain.rstrip().endswith(
             "Recommendation only: live runs read the per-category k setting saved with the "
@@ -28074,10 +28231,12 @@ class TestCategoryKSection:
             f"({config.K_TABLE_FILENAME}) on its Per-category k menu; only a save there puts "
             "it in the live defaults.")
 
-    def test_the_runs_cap_and_its_source_are_the_results(self):
-        results = dataclasses.replace(_ck_results(size_cap=1.0), cap_source="the run's own")
+    def test_the_runs_cap_wait_and_their_source_are_the_results(self):
+        results = dataclasses.replace(_ck_results(size_cap=1.0, wait=1),
+                                      cap_source="the run's own")
         plain = _catk_plain(self._section(results))
-        assert "each with no per-trade cap (the run's own)" in plain
+        assert ("each with no per-trade cap and, with Rebalance yes, a wait of 1 day after a "
+                "trade (the run's own)") in plain
         results = dataclasses.replace(_ck_results(size_cap=0.05),
                                       runs={"no": _ck_results().runs["no"]})
         plain = _catk_plain(self._section(results))
@@ -28086,8 +28245,9 @@ class TestCategoryKSection:
     @pytest.mark.usefixtures("_cl_stopped_clock")
     def test_the_runs_line_names_the_menu_where_the_page_offers_yes(
             self, monkeypatch, tmp_path):
-        said = ("each with a 20% cap per trade (saved live defaults); the filter bar's "
-                "Per-category k menu shows their results at Yes.")
+        said = ("each with a 20% cap per trade and, with Rebalance yes, a wait of 7 days "
+                "after a trade (saved live defaults); the filter bar's Per-category k menu "
+                "shows their results at Yes.")
         plain = _catk_plain(self._section(_ck_results()))
         assert said not in plain and "this page does not show their results." in plain
         section = dashboard._section_category_k(
@@ -28272,7 +28432,7 @@ class TestCategoryKSection:
         # The runs' cap source, in the runs sentence
         assert "<u>src</u>" not in section
         assert "(&lt;u&gt;src&lt;/u&gt; &amp; &quot;q&quot;)" in section
-        assert '20% cap per trade (<u>src</u> & "q")' in _catk_plain(section)
+        assert 'a wait of 7 days after a trade (<u>src</u> & "q")' in _catk_plain(section)
         assert "&lt;b&gt;A&amp;B&lt;/b&gt;" in section
         assert "&lt;i&gt;runs&lt;/i&gt; &amp; more" in section
         # Inside a hover text too, quotes included
@@ -28322,8 +28482,9 @@ class TestLiveRuleWithATable:
                "rule's other settings but not its sizing")
     _YES_CLAUSE = ("; the filter bar's Per-category k Yes shows per-category k as this run "
                    "simulated it, each pair at its own k from the tables this run built")
-    # With the four runs' results (_ck_results' cap, 20%): their cap named
-    _YES_RUNS = f"{_YES_CLAUSE}, with a 20% cap per trade"
+    # With the four runs' results (_ck_results' 20% cap and 7-day wait): both named
+    _YES_RUNS = (f"{_YES_CLAUSE}, with a 20% cap per trade and, with Rebalance yes, a wait "
+                 "of 7 days after a trade")
 
     @staticmethod
     def _header() -> "TestLiveRuleHeader":
@@ -28428,10 +28589,11 @@ class TestLiveRuleWithATable:
             "run built, which is the saved one")
         assert dashboard._live_table_clause(sweep, None, offered=True).startswith(
             self._YES_RUNS)
-        # Runs with no cap: named so
-        nocap = dataclasses.replace(sweep, category_k=_ck_results(size_cap=1.0))
+        # Runs with no cap, and another wait: named so
+        nocap = dataclasses.replace(sweep, category_k=_ck_results(size_cap=1.0, wait=2))
         assert dashboard._live_table_clause(nocap, None, offered=True).startswith(
-            f"{self._YES_CLAUSE}, with no per-trade cap; ")
+            f"{self._YES_CLAUSE}, with no per-trade cap and, with Rebalance yes, a wait of 2 "
+            "days after a trade; ")
 
     def test_what_live_sizing_reads(self):
         header = self._header()
@@ -28548,9 +28710,10 @@ class TestLiveRuleWithATable:
         assert results.table_scores is None and results.scored == 0
         assert "No forecast was scored" in plain and "catk-scores" not in section
         assert (f"{results.left_all_time:,} priced by the all-time table") in plain
-        # The runs at the saved defaults' 10% cap
+        # The runs at the saved defaults' 10% cap and 7-day wait
         assert results.cap_source == "saved live defaults" and results.size_cap == 0.10
-        assert "each with a 10% cap per trade (saved live defaults)" in plain
+        assert ("each with a 10% cap per trade and, with Rebalance yes, a wait of 7 days "
+                "after a trade (saved live defaults)") in plain
         # The three captions that say what live sizing reads name the saved
         # table, never the saved k: under the k-hat cards, in the Interval
         # Discount section and in the k-hat breakdown
@@ -28842,3 +29005,555 @@ class TestKTableFile:
         assert config.K_TABLE_MAX_BYTES == 32_768
         for size in (self.REAL_TABLE_BYTES, self.SHAPED_TABLE_BYTES):
             assert size * 5 < config.K_TABLE_MAX_BYTES
+# ─── Wait after a trade ──────────────────────────────────────────────────────
+
+# The other waits after a trade _kc_sweep_wait's family carries: every choice
+# of config.REBALANCE_WAIT_DAYS_CHOICES but the run's own (7 days)
+_WT_WAITS = (1, 2, 3)
+_WT_WARNING = ("A simulation of another wait after a trade failed; the filter bar's Wait "
+               "after a trade select offers the run's own wait alone")
+
+
+def _wt_point(like: SweepPoint, trades: list, wait: int) -> SweepPoint:
+    """`like`'s scenario as a run that rebalances only `wait` days after a
+    trade: its own trade list and curve."""
+    curve = backtester._build_equity_curve(trades, _FLT_START, 1000.0)
+    return dataclasses.replace(like, trades=trades, equity_df=curve, rebalance_wait_days=wait)
+
+
+def _wt_trimmed(trades: list) -> list:
+    """A list whose first pair was sold down by amounts no other helper sells
+    it by (_rb_split, _rb_resplit, _ut_trimmed): no other scenario trades it."""
+    return [_kc_resized(trades[0], 5), _kc_resized(trades[0], 6), *trades[1:]]
+
+
+def _kc_sweep_wait(base: BacktestSweep | None = None, *, wait_days=_WT_WAITS,
+                   scripted: bool = True, raise_on=None, move_raise=None,
+                   maturity_raise=None, wait_raise=None) -> BacktestSweep:
+    """
+    _kc_sweep_until() whose family also carries other waits after a trade.
+
+    Unless `scripted` is False (every step then shows what the run's own wait
+    shows there), the family's wait_grid reads, at (0-1, k 0.75):
+      * tier floors on. 20% cap: a 1-day wait is a run of its own (a list no
+        other scenario trades) at "maturity" with no minimum, which 5c
+        repeats; at 2 days, "maturity" with no minimum repeats that 1-day
+        run; every other step, and every step of the 5% and uncapped runs,
+        is what the run's own wait shows there;
+      * tier floors off: a 1-day wait at "maturity" with no minimum is one
+        run every cap shares (again a list no other scenario trades), which
+        2 days repeats.
+    Every other cell is what the run's own wait shows at every step.
+    `raise_on`, `move_raise` and `maturity_raise` are _kc_sweep_until's;
+    `wait_raise` is _FakeRebalanceSweep's.
+    """
+    sweep = _kc_sweep_until(base, raise_on=raise_on, move_raise=move_raise,
+                            maturity_raise=maturity_raise)
+    family = sweep.rebalance_sweep
+    same = backtester.SameWait
+    waits: dict = {}
+    if scripted:
+        plain = sweep.cap_sweep.points
+        untouched = plain[(_KC_B0, 0.75, 0.2)]
+        untouched = (untouched["all"] if isinstance(untouched, dict) else untouched).trades
+        on = family.sweeps[False].points
+        one = _wt_point(on[(_KC_B0, 0.75, 0.2)], _wt_trimmed(untouched), 1)
+        waits[(False, _KC_B0, 0.75)] = {
+            (1, None, None): {0.2: one},
+            (1, None, 0.05): {0.2: same(1, None, None)},
+            (2, None, None): {0.2: same(1, None, None)}}
+        if True in family.sweeps:
+            off_trades = sweep.tier_off_scenarios[0].trades
+            shared = _wt_point(family.sweeps[True].points[(_KC_B0, 0.75, 0.2)],
+                               _wt_trimmed([*off_trades, _rb_added(off_trades[0])]), 1)
+            waits[(True, _KC_B0, 0.75)] = {
+                (1, None, None): dict.fromkeys(family.caps, shared),
+                (2, None, None): dict.fromkeys(family.caps, same(1, None, None))}
+    family.wait_days = tuple(wait_days)
+    family.waits = waits
+    family.wait_raise = wait_raise
+    return sweep
+
+
+def _wt_warnings(caplog) -> list:
+    """Every WARNING record about the other waits after a trade."""
+    return [r for r in caplog.records
+            if r.levelno == logging.WARNING and "wait after a trade" in r.getMessage()]
+
+
+def _wt_payload(sweep: BacktestSweep, wait_state: str = "not simulated", **states) -> tuple:
+    """_rb_payload's (grid walked, chunk visitor, base block), with the
+    waits' state the page would pass."""
+    trades, curve = sweep.primary.trades, sweep.primary.equity_df
+    source = dashboard._grid_source(sweep, trades, curve, 0.75)
+    walked, chunker, kd = dashboard._build_filter_grid(
+        source, trades, curve, 0.75, _FLT_START, 1000.0, _FLT_SERIES_TIERS)
+    base = dashboard._filter_payload(
+        walked, chunker, _FLT_START, 1000.0, _FLT_SERIES_TIERS, kd=kd.payload(),
+        rebalance_state=states.get("state", "not simulated"),
+        move_state=states.get("move_state", "not simulated"),
+        maturity_state=states.get("maturity_state", "not simulated"), wait_state=wait_state)
+    return walked, chunker, base
+
+
+class TestWaitView:
+    """The page's data for the Rebalance family's other waits after a trade:
+    the walk reads every rebalancing scenario again at each wait, "Rebalance
+    until" choice and minimum; a run of its own gets a chunk, a run that
+    repeats another stores that run's chunk id, a step that changes nothing
+    shows the run's own wait's chunk, and the base block carries them."""
+
+    # (0-1, k 0.75) of _kc_sweep_wait(), the 20% cap: [wait][choice
+    # place][minimum place] (choices maturity, 1 day, 7 days; minimums none,
+    # 5c, 10c, 25c). What the run's own wait shows is the movement view's 5,
+    # 5, 8, 8 at maturity and TestUntilView._CELL's rows at the two choices.
+    # The 1-day run of its own is the first chunk packed for a wait (10, after
+    # the "Rebalance until" view's ten), which 5c and the 2-day wait repeat
+    _SHOWN = [[5, 5, 8, 8], [5, 5, 8, 8], [9, 9, 0, 0]]
+    _CELL = [[[10, 10, 8, 8], [5, 5, 8, 8], [9, 9, 0, 0]],
+             [[10, 5, 8, 8], [5, 5, 8, 8], [9, 9, 0, 0]],
+             _SHOWN]
+
+    def test_the_waits_join_the_grid_with_their_family(self):
+        sweep = _kc_sweep_wait()
+        source = dashboard._grid_source(sweep, sweep.primary.trades, sweep.primary.equity_df,
+                                        0.75)
+        assert source.wait_days == _WT_WAITS and source.wait_cell is not None
+        assert source.wait_stats == {}
+        # Attaching them reads nothing
+        assert sweep.rebalance_sweep.asked_waits == []
+
+    @pytest.mark.parametrize("how", ["none", "no such attribute"])
+    def test_a_family_without_waits_has_no_such_view(self, how):
+        sweep = _kc_sweep_until()
+        if how == "no such attribute":
+            del sweep.rebalance_sweep.wait_days
+        walked, _, base = _wt_payload(sweep)
+        assert walked.wait_days == () and walked.wait_cell is None
+        assert base["waits"] == [] and base["wait_state"] == "not simulated"
+        assert base["grid_wait"] is None and base["grid_wait_off"] is None
+        # The run's own wait is still named, for the select's one option
+        assert base["base_wait"] == backtester.REBALANCE_MIN_DAYS_SINCE_TRADE == 7
+        # The "Rebalance until" view is there as before
+        assert base["maturity_state"] == "shown" and base["grid_maturity"] is not None
+
+    def test_a_wait_is_its_own_chunk_or_the_chunk_of_the_run_it_repeats(self):
+        sweep = _kc_sweep_wait()
+        _, _, base, chunks = _flt_payload(sweep)
+        # The page's other grids are what they are without the waits
+        assert base["grid"] == _KC_GRID and base["grid_rebalance"] == _RB_GRID
+        assert base["grid_maturity"][0][1] == TestUntilView._CELL
+        assert base["wait_state"] == "shown"
+        # Everywhere but the 20% cap of (0-1, 0.75) every step shows the run's own wait
+        assert base["grid_wait"] == [[[None, None, None], [None, self._CELL, None]],
+                                     [[None, None, None], [None, None, None]]]
+        # One list no other scenario trades: one chunk more than the until view's ten
+        assert len(chunks) == 11
+        one = sweep.rebalance_sweep.waits[(False, _KC_B0, 0.75)][(1, None, None)][0.2]
+        assert chunks[10]["list"]["views"]["all"]["n"] == len(one.trades) == 4
+        assert base["grid_wait_off"] is None
+
+    def test_the_payload_names_every_wait(self):
+        _, _, base = _wt_payload(_kc_sweep_wait())
+        assert base["waits"] == [
+            {"label": "1 day", "phrase": ", waiting 1 day after a trade", "value": 1},
+            {"label": "2 days", "phrase": ", waiting 2 days after a trade", "value": 2},
+            {"label": "3 days", "phrase": ", waiting 3 days after a trade", "value": 3}]
+        # The words of the backtest's log and of the Trading tab
+        for entry in base["waits"]:
+            assert entry["phrase"] == backtester._wait_label(entry["value"])
+            assert entry["label"] == config._rebalance_wait_text(entry["value"])
+        assert base["base_wait"] == 7
+
+    def test_the_cells_are_the_rebalance_walk_s_over_their_caps(self):
+        sweep = _kc_sweep_wait()
+        _wt_payload(sweep)
+        # Each cell with a rebalancing point once, in the Rebalance walk's
+        # order, over the page's caps; (0.3-0.6, 0.60) was never simulated
+        assert sweep.rebalance_sweep.asked_waits == [
+            ((False, _KC_B0, 0.6), (0.05, 0.2, 1.0)), ((False, _KC_B0, 0.75), (0.05, 0.2, 1.0)),
+            ((False, _KC_B1, 0.75), (0.05, 0.2, 1.0))]
+
+    def test_tier_floors_off_have_their_own_half(self):
+        sweep = _kc_sweep_wait(_kc_sweep_tiers())
+        _, _, base = _wt_payload(sweep)
+        off = base["grid_wait_off"]
+        # The binding band's own cells: the shared 1-day run at every cap,
+        # which 2 days repeats; the other band's row is its tier-on row
+        assert off is not None and off[1] == base["grid_wait"][1]
+        cell = off[0][1]
+        assert cell[0] is not None and cell[0] == cell[1] == cell[2]
+        shared = cell[0][0][0][0]
+        assert cell[0][1][0][0] == shared and isinstance(shared, int)
+
+    def test_a_cell_with_every_wait_as_the_run_s_own_is_null(self):
+        _, _, base = _wt_payload(_kc_sweep_wait(scripted=False))
+        # A view of nothing but null cells is still a view: no wait changed a run
+        assert base["wait_state"] == "shown"
+        assert base["grid_wait"] == [[[None] * 3, [None] * 3], [[None] * 3, [None] * 3]]
+
+
+class TestWaitFailures:
+    """What each failure costs the waits after a trade: a wait that raises
+    costs the waits alone (one WARNING, the page of the same family without
+    them); a failure of the minimums, the "Rebalance until" choices or
+    Rebalance itself takes the waits with it."""
+
+    @staticmethod
+    def _only_the_waits_are_lost(base, chunks, clean_base, clean_chunks) -> None:
+        """A page whose waits could not be read is, but for saying so, the page
+        of the same family without them."""
+        assert base["grid_wait"] is None and base["grid_wait_off"] is None
+        assert base["waits"] == [] and base["wait_state"] == "unavailable"
+        assert base["maturity_state"] == "shown" and base["grid_maturity"] is not None
+        assert set(base) == set(clean_base)
+        for key in clean_base:
+            if key == "sidecar_dir" and None not in (base[key], clean_base[key]):
+                assert base[key].rsplit("/", 1)[0] == clean_base[key].rsplit("/", 1)[0]
+            elif key != "wait_state":
+                assert base[key] == clean_base[key], key
+        assert chunks == clean_chunks
+
+    @pytest.mark.parametrize("cell, step", [
+        # The first step of the first cell: nothing was packed yet
+        ((False, _KC_B0, 0.6), 0),
+        # Mid-cell, after the 1-day run of its own was packed
+        ((False, _KC_B0, 0.75), 13),
+        # The last setting, after the other setting's waits were packed
+        ((True, _KC_B0, 0.75), 2),
+    ])
+    def test_a_wait_that_raises_costs_only_the_waits(self, monkeypatch, tmp_path, caplog,
+                                                     cell, step):
+        clean = _rb_page(monkeypatch, tmp_path, _kc_sweep_until(_kc_sweep_tiers()))
+        sweep = _kc_sweep_wait(_kc_sweep_tiers(), wait_raise=(cell, step))
+        with caplog.at_level(logging.WARNING):
+            page = _rb_page(monkeypatch, tmp_path, sweep)
+        [warned] = _wt_warnings(caplog)
+        assert warned.getMessage() == _WT_WARNING
+        assert isinstance(warned.exc_info[1], RuntimeError)
+        assert _ut_warnings(caplog) == []
+        self._only_the_waits_are_lost(
+            TestFilterPage._data(page), TestFilterPage._chunks(page),
+            TestFilterPage._data(clean), TestFilterPage._chunks(clean))
+        assert sweep.rebalance_sweep.asked_waits[-1][0] == cell
+
+    @pytest.mark.parametrize("named", [
+        # A wait the grid lacks
+        backtester.SameWait(5, None, None),
+        # A choice the grid lacks
+        backtester.SameWait(1, 3, None),
+        # A minimum the grid lacks
+        backtester.SameWait(1, None, 0.5),
+        # A run the cell has not stored yet: 2 days, named at 1 day
+        backtester.SameWait(2, None, None),
+    ])
+    def test_a_repeat_of_a_run_the_cell_lacks_costs_only_the_waits(self, caplog, named):
+        sweep = _kc_sweep_wait()
+        sweep.rebalance_sweep.waits[(False, _KC_B0, 0.75)][(1, None, 0.10)] = {0.2: named}
+        _, clean_chunker, clean = _wt_payload(_kc_sweep_until())
+        with caplog.at_level(logging.WARNING):
+            walked, chunker, base = _wt_payload(sweep, "unavailable")
+        [warned] = _wt_warnings(caplog)
+        assert isinstance(warned.exc_info[1], ValueError) and not chunker.failed
+        assert walked.wait_cell is None and walked.wait_days == () and walked.wait_stats == {}
+        self._only_the_waits_are_lost(base, _rb_chunks(chunker), clean,
+                                      _rb_chunks(clean_chunker))
+
+    def test_a_choice_that_raises_takes_the_waits_with_it(self, caplog):
+        sweep = _kc_sweep_wait(maturity_raise=((False, _KC_B0, 0.75), 3))
+        with caplog.at_level(logging.WARNING):
+            walked, _, base = _wt_payload(sweep, "unavailable", maturity_state="unavailable")
+        # The "Rebalance until" failure is the one thing said, and no wait is read
+        assert len(_ut_warnings(caplog)) == 1 and _wt_warnings(caplog) == []
+        assert sweep.rebalance_sweep.asked_waits == []
+        assert walked.wait_cell is None and walked.maturity_cell is None
+        assert base["grid_wait"] is None and base["wait_state"] == "unavailable"
+        assert base["move_state"] == "shown"
+
+    def test_a_minimum_that_raises_takes_the_waits_with_it(self, caplog):
+        sweep = _kc_sweep_wait(move_raise=((False, _KC_B0, 0.75), 1))
+        with caplog.at_level(logging.WARNING):
+            walked, _, base = _wt_payload(sweep, "unavailable", move_state="unavailable",
+                                          maturity_state="unavailable")
+        assert _wt_warnings(caplog) == [] and sweep.rebalance_sweep.asked_waits == []
+        assert walked.wait_cell is None and base["grid_wait"] is None
+        assert base["grid_rebalance"] is not None
+
+    def test_a_rebalance_cell_that_raises_takes_the_waits_with_it(self, caplog):
+        sweep = _kc_sweep_wait(raise_on=(_KC_B1, 0.75))
+        with caplog.at_level(logging.WARNING):
+            walked, _, base = _wt_payload(sweep, "unavailable", state="unavailable",
+                                          move_state="unavailable",
+                                          maturity_state="unavailable")
+        assert _wt_warnings(caplog) == [] and sweep.rebalance_sweep.asked_waits == []
+        assert walked.wait_cell is None and walked.wait_days == ()
+        assert base["grid_wait"] is None and base["grid_rebalance"] is None
+
+    def test_a_wait_cell_reset_drops_only_its_own_chunks(self):
+        sweep = _kc_sweep_wait()
+        trades, curve = sweep.primary.trades, sweep.primary.equity_df
+        source = dashboard._grid_source(sweep, trades, curve, 0.75)
+        walked, chunker, _ = dashboard._build_filter_grid(
+            source, trades, curve, 0.75, _FLT_START, 1000.0, _FLT_SERIES_TIERS)
+        assert len(chunker.chunks) == 11 and chunker.wait_grid() is not None
+        chunker.reset_wait(dataclasses.replace(walked, wait_days=(), wait_cell=None))
+        assert len(chunker.chunks) == 10 and chunker.wait_grid() is None
+        # Every earlier view is kept
+        assert chunker.maturity_grid() is not None and chunker.move_grid() is not None
+
+
+class TestWaitSelect:
+    """The bar's "Wait after a trade" select, as Python renders it: after
+    "Rebalance until", shut, the run's own wait selected among the waits the
+    page carries in ascending order, its rule in its title, and a grey note
+    where the page shows Rebalance without the other waits."""
+
+    @staticmethod
+    def _select(page: str) -> str:
+        """The rendered <select id="flt-wait"> element, whole."""
+        start = page.index('<select id="flt-wait"')
+        return page[start:page.index("</select>", start) + len("</select>")]
+
+    def test_it_offers_every_wait_ascending_with_the_run_s_own_selected(self):
+        _, chunker, base = _wt_payload(_kc_sweep_wait(), "shown", state="shown")
+        bar = dashboard._filter_bar_html(base, chunker.primary_views or {})
+        select = self._select(bar)
+        assert select == (
+            '<select id="flt-wait" disabled autocomplete="off" title="'
+            + html.escape(dashboard._WAIT_TITLE) + '">'
+            '<option value="1">1 day</option><option value="2">2 days</option>'
+            '<option value="3">3 days</option><option value="0" selected>7 days</option>'
+            '</select>')
+        # Its label, after "Rebalance until" and before Sell
+        assert (bar.index("Rebalance until: <select") < bar.index("Wait after a trade: <select")
+                < bar.index("Sell: <select"))
+        assert 'id="flt-wait-note"' not in bar
+
+    @pytest.mark.parametrize("state, note", [
+        ("not simulated", "(only the run's own wait was simulated in this backtest)"),
+        ("unavailable", "(not available on this page; see the log)"),
+    ])
+    def test_without_the_waits_it_offers_the_run_s_own_alone(self, state, note):
+        _, chunker, base = _wt_payload(_kc_sweep_until(), state, state="shown")
+        bar = dashboard._filter_bar_html(base, chunker.primary_views or {})
+        assert self._select(bar).endswith('<option value="0" selected>7 days</option></select>')
+        assert self._select(bar).count("<option") == 1
+        assert (f'<span id="flt-wait-note" style="color:#9E9E9E; font-size:13px;">'
+                f'{html.escape(note)}</span>') in bar
+
+    def test_without_rebalance_its_note_is_rebalance_s(self):
+        _, chunker, base = _wt_payload(_kc_sweep())
+        bar = dashboard._filter_bar_html(base, chunker.primary_views or {})
+        assert 'id="flt-wait"' in bar and 'id="flt-wait-note"' not in bar
+        assert 'id="flt-rebalance-note"' in bar
+
+    @pytest.mark.parametrize("saved, shown", [(2, True), (7, False), (None, False)])
+    def test_a_saved_wait_other_than_the_run_s_own_is_noted(self, saved, shown):
+        _, chunker, base = _wt_payload(_kc_sweep_wait(), "shown", state="shown")
+        base["sync"] = {"live_rebalances": True, "live_rebalance_wait": saved}
+        bar = dashboard._filter_bar_html(base, chunker.primary_views or {})
+        assert ('id="flt-wait-sync-note"' in bar) is shown
+        if shown:
+            assert html.escape(dashboard._wait_sync_note(saved)) in bar
+            assert dashboard._wait_sync_note(saved) == (
+                'The live defaults wait 2 days after a trade; with Wait after a trade '
+                '"7 days" here, the Trading tab proposes 7 days.')
+
+    def test_a_page_without_the_waits_says_nothing_of_a_saved_wait(self):
+        _, chunker, base = _wt_payload(_kc_sweep_until(), state="shown")
+        base["sync"] = {"live_rebalances": True, "live_rebalance_wait": 2}
+        bar = dashboard._filter_bar_html(base, chunker.primary_views or {})
+        assert 'id="flt-wait-sync-note"' not in bar
+
+    def test_the_sync_target_carries_the_saved_wait_only_with_rebalancing(self):
+        today = date(2026, 9, 28)
+        on = dataclasses.replace(_flt_sweep(), live_rebalance=True,
+                                 live_rebalance_wait_days=2)
+        assert dashboard._sync_target(on, _FLT_START, today)["live_rebalance_wait"] == 2
+        off = dataclasses.replace(on, live_rebalance=False)
+        assert dashboard._sync_target(off, _FLT_START, today)["live_rebalance_wait"] is None
+
+
+class TestWaitScript:
+    """The bar's "Wait after a trade" select under the page script (run
+    outside a browser): open only while Rebalance is yes, on a page with the
+    waits; a wait shows its own run's chunk at the choice and minimum shown,
+    or the run's own wait's where no wait changes the scenario; Rebalance no
+    shows the plain run and keeps the wait; the wait shown is told to the
+    Trading tab only with Rebalance yes, and the Trading tab's wait is set on
+    the bar. Skipped without a JavaScript runtime.
+
+    The page is _kc_sweep_wait()'s: at (0-1, k 0.75), the 20% cap,
+    TestWaitView._CELL names each wait's chunk. The select's values: "0" the
+    run's own 7 days, "1" 1 day, "2" 2 days, "3" 3 days."""
+
+    WAIT = TestRebalanceScript.WAIT
+    ON, OFF = TestRebalanceScript.ON, TestRebalanceScript.OFF
+
+    @staticmethod
+    def _wait(value) -> list:
+        """The steps of a reader choosing one option of the Wait after a trade select."""
+        return [["set", "flt-wait", str(value)], ["fire", "flt-wait"], ["settle"]]
+
+    @classmethod
+    def _run(cls, tmp_path, page, steps, **kwargs) -> dict:
+        """_run_script over a page, waiting on the Rebalance select too."""
+        return _run_script(tmp_path, page, steps, setup_js=cls.WAIT + kwargs.pop("js", ""),
+                           **kwargs)
+
+    def test_it_is_shut_on_load_and_while_rebalance_is_no(self, monkeypatch, tmp_path):
+        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_wait())
+        snaps = self._run(tmp_path, page, [
+            ["snap", "loaded"], ["wait"], ["snap", "ready"], *self._wait(1), ["snap", "ignored"],
+            *self._wait(0), *self.ON, ["snap", "on"], *self.OFF, ["snap", "off"]], strict=True)
+        assert snaps["loaded"]["selects"]["flt-wait"]["disabled"] is True
+        ready = snaps["ready"]["selects"]["flt-wait"]
+        assert ready["disabled"] is True and ready["value"] == "0"
+        assert ready["options"] == [["1", "1 day"], ["2", "2 days"], ["3", "3 days"],
+                                    ["0", "7 days"]]
+        ignored = snaps["ignored"]
+        assert ignored["reacts"] == [] and ignored["files"] == []
+        assert snaps["on"]["selects"]["flt-wait"]["disabled"] is False
+        assert snaps["off"]["selects"]["flt-wait"]["disabled"] is True
+
+    def test_each_wait_shows_its_own_chunk(self, monkeypatch, tmp_path):
+        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_wait())
+        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
+        cell = data["grid_wait"][0][1][1]
+        assert cell == TestWaitView._CELL
+        steps = [["wait"], *self.ON, ["set", "flt-cap", "1"], ["fire", "flt-cap"], ["settle"]]
+        cases = []
+        for wi in (1, 2, 3):
+            for mi in (0, 1, 2):
+                name = f"wait {wi}, minimum {mi}"
+                steps += [*TestMoveScript._move(mi), *self._wait(wi), ["snap", name]]
+                cases.append((name, wi, mi))
+        snaps = self._run(tmp_path, page, steps, strict=True)
+        for name, wi, mi in cases:
+            snap, cid = snaps[name], cell[wi - 1][0][mi]
+            n = chunks[cid]["list"]["views"]["all"]["n"]
+            assert snap["text"]["hdr-trades"] == str(n), name
+            # The summary names the wait last, in Python's words
+            assert data["waits"][wi - 1]["phrase"] in snap["text"]["flt-summary"], name
+            assert snap["selects"]["flt-wait"]["value"] == str(wi), name
+        # Not vacuous: the 1-day run of its own was drawn
+        assert snaps["wait 1, minimum 0"]["text"]["hdr-trades"] == str(
+            chunks[10]["list"]["views"]["all"]["n"])
+
+    def test_the_wait_shown_is_told_only_with_rebalance_yes(self, monkeypatch, tmp_path):
+        sync = TestTradingSync()
+        page = sync._kc(monkeypatch, tmp_path, _kc_sweep_wait())
+        data = TestFilterPage._data(page)
+        steps = [["wait"], *self.ON, ["snap", "own"], *self._wait(2), ["snap", "2"],
+                 *self.OFF, ["snap", "off"]]
+        snaps = self._run(tmp_path, page, steps, strict=True, framed=True)
+        # With Rebalance no the bar shows no wait, so the field goes as the
+        # Trading tab has it: the 2 days told just before (a wait has no off)
+        for name, wait, yes in (("own", "7", True), ("2", "2", True), ("off", "2", False)):
+            [raw] = _told(snaps[name])
+            query = sync._query(raw)
+            sync._assert_sends(data, query, 0, 1, 1)
+            assert query["rebalance_wait_days"] == wait, name
+            assert query["rebalance"] == ("on" if yes else "off"), name
+            settings, _ = defaults_server._proposal(defaults_server._params(raw), None)
+            assert (settings.rebalance, settings.rebalance_wait_days) == (yes, int(wait)), name
+        # Rebalance no: the shut select still names 2 days
+        assert snaps["off"]["selects"]["flt-wait"]["value"] == "2"
+        assert snaps["off"]["selects"]["flt-wait"]["disabled"] is True
+
+    def test_a_page_without_the_waits_never_tells_one(self, monkeypatch, tmp_path):
+        sync = TestTradingSync()
+        page = sync._kc(monkeypatch, tmp_path, _kc_sweep_until())
+        data = TestFilterPage._data(page)
+        assert data["grid_wait"] is None and data["waits"] == []
+        snaps = self._run(tmp_path, page, [["wait"], *self.ON, ["snap", "on"]], strict=True,
+                          framed=True)
+        assert snaps["on"]["selects"]["flt-wait"]["disabled"] is True
+        assert snaps["on"]["selects"]["flt-wait"]["options"] == [["0", "7 days"]]
+        [raw] = _told(snaps["on"])
+        assert "rebalance_wait_days" not in sync._query(raw)
+
+    @pytest.mark.parametrize("wait, value, missing", [
+        (2, "2", False), (7, "0", False), (1, "1", False)])
+    def test_the_trading_tab_s_wait_is_set_on_the_bar(self, monkeypatch, tmp_path, wait,
+                                                      value, missing):
+        sync = TestTradingSync()
+        page = sync._kc(monkeypatch, tmp_path, _kc_sweep_wait())
+        data = TestFilterPage._data(page)
+        proposal = _proposed(spread_band=tuple(data["bands"][0]["value"]),
+                             size_cap=data["caps"][1]["value"], rebalance=True,
+                             rebalance_wait_days=wait)
+        snap = self._run(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "s"]],
+            strict=True, framed=True)["s"]
+        assert snap["selects"]["flt-wait"]["value"] == value
+        assert snap["selects"]["flt-rebalance"]["value"] == "yes"
+        assert ("Wait after a trade" in _note(snap)) is missing
+
+    def test_a_page_without_the_waits_names_a_wait_it_cannot_show(self, monkeypatch, tmp_path):
+        sync = TestTradingSync()
+        page = sync._kc(monkeypatch, tmp_path, _kc_sweep_until())
+        data = TestFilterPage._data(page)
+        proposal = _proposed(spread_band=tuple(data["bands"][0]["value"]),
+                             size_cap=data["caps"][1]["value"], rebalance=True,
+                             rebalance_wait_days=2)
+        snap = self._run(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "s"]],
+            strict=True, framed=True)["s"]
+        text = data["text"]
+        assert text["sync_no_view"].format(field="Wait after a trade", value="2 days") in _note(
+            snap)
+        assert snap["selects"]["flt-wait"]["value"] == "0"
+
+
+class TestWaitInTheLiveRuleLine:
+    """The live-rule line's clause on how the filter bar shows the saved
+    rebalancing names the saved wait after a trade: the run's own wait where
+    the page offers the other waits, another wait where some k and cap of the
+    band has a chunk for it (its own, or the run's own wait's where its cell
+    is null), and says when the page cannot show it."""
+
+    @staticmethod
+    def _bar(wait_cells, *, maturity: bool = False) -> dict:
+        """A base block of one band, one k and two caps (rebalancing chunks 5
+        and 6), no minimums, with the waits' grid `wait_cells` (one cell per
+        cap; None: no such view) and, with maturity, an empty "Rebalance
+        until" view."""
+        return {"grid_rebalance": [[[5, 6]]], "moves": [], "grid_move": None,
+                "maturity": [], "grid_maturity": [[[None, None]]] if maturity else None,
+                "waits": [{"label": "1 day", "value": 1}, {"label": "2 days", "value": 2}],
+                "base_wait": 7,
+                "grid_wait": None if wait_cells is None else [[list(wait_cells)]]}
+
+    @staticmethod
+    def _clause(bar: dict, wait: int | None) -> str:
+        """The clause for saved defaults with no minimum and no days limit."""
+        return dashboard._rebalance_choice_in_bar(bar, 0, True, None, min_days=None,
+                                                  wait_days=wait)
+
+    def test_a_wait_the_page_shows_is_named_last(self):
+        # The 5% cap's own 1-day run, and no 2-day one; the uncapped cell is
+        # null, so it shows the run's own wait at every wait
+        bar = self._bar([[[[11]], [[None]]], None])
+        for wait, label in ((1, "1 day"), (2, "2 days"), (7, "7 days"), (None, "7 days")):
+            assert self._clause(bar, wait) == (
+                f'choose Rebalance yes, Min. price movement "any" and Wait after a trade '
+                f'"{label}" in the filter bar to see it'), wait
+        bar = self._bar([[[[11]], [[None]]], None], maturity=True)
+        assert self._clause(bar, 2) == (
+            'choose Rebalance yes, Min. price movement "any", Rebalance until "maturity" and '
+            'Wait after a trade "2 days" in the filter bar to see it')
+
+    def test_a_wait_the_page_cannot_show_is_said(self):
+        cannot = "this page cannot show that wait after a trade"
+        # No chunk at any cap for 2 days
+        assert self._clause(self._bar([[[[11]], [[None]]], [[[12]], [[None]]]]), 2) == cannot
+        # A wait the page does not offer, and a page without the waits
+        assert self._clause(self._bar([None, None]), 3) == cannot
+        assert self._clause(self._bar(None), 2) == cannot
+
+    def test_without_the_waits_the_run_s_own_is_not_named(self):
+        # The select stays shut at it, as "Rebalance until" at maturity
+        assert self._clause(self._bar(None), 7) == (
+            'choose Rebalance yes and Min. price movement "any" in the filter bar to see it')
+        assert self._clause(self._bar(None), None) == self._clause(self._bar(None), 7)

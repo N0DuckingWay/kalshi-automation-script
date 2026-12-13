@@ -85,7 +85,7 @@ class TestTerms:
         data = {t for t, _, _ in glossary.terms_for(glossary.PAGE_DATA)}
         assert "Per-category k" not in data
         # Its words name every value "Yes" holds, as config holds them, and
-        # the two settings left free
+        # the two settings left free, then the two live runs still read
         text = {t: m for t, m, _, _ in glossary.TERMS}["Per-category k"]
         assert config.CATEGORY_K_FIXED_TOGGLES == {
             "tier_floors": False, "spread_band": (0.0, 1.0), "exclude_categories": None,
@@ -93,7 +93,8 @@ class TestTerms:
             "sell_min_days": None, "buy_min_days_to_close": None}
         for words in ("spread band 0-1", "tier floors off", "nothing excluded", "no selling",
                       "any price movement", "Skip if closing within off",
-                      "but Rebalance and Rebalance until", "the size cap still caps"):
+                      "but Rebalance and Rebalance until",
+                      "the size cap and the wait after a trade still apply"):
             assert words in text, words
         bands = [config.k_band_label(b) for b in range(config.CATEGORY_K_BAND_COUNT)]
         assert f"({bands[0]}, {bands[1]}, up to {bands[-1]})" in text
@@ -108,11 +109,13 @@ class TestTerms:
         assert text.endswith("maturity: no days limit.")
         assert not re.search(r"\d", text)
 
-    def test_the_rebalance_wait_matches_config(self):
-        # The entry types the wait out, since this module imports no project
-        # module, so a changed wait must change the entry
+    def test_the_rebalance_entry_names_the_wait_s_menu_and_no_number_of_days(self):
+        # The wait is a choice of the Wait after a trade menu, and held pairs
+        # are checked every day, so the entry types out no wait and no weekly run
         text = {t: m for t, m, _, _ in glossary.TERMS}["Rebalance"]
-        assert f"{config.REBALANCE_MIN_DAYS_SINCE_TRADE} days have passed" in text
+        assert text.startswith("Yes: every day a held pair is topped up")
+        assert "once the days picked in Wait after a trade have passed" in text
+        assert not re.search(r"\d days", text) and "weekly" not in text
 
     def test_the_movement_example_is_a_choice_the_menu_offers(self):
         # "10c is 10% of a $1 payout": a contract pays $1, and 10c is one of the

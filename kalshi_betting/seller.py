@@ -32,7 +32,8 @@ Purpose:
     can read, so it is never trimmed (a saved sell level can still sell it
     whole, since plan_sales never asks a position's kind). A position is
     trimmed only after enough calendar days without a fill (a trade) on its
-    markets and, with LiveSettings.min_price_move set, once its price has
+    markets (LiveSettings.rebalance_wait_days, the "Wait after a trade"
+    setting) and, with LiveSettings.min_price_move set, once its price has
     moved that far since, up or down. A trim sells only into bids within
     config.KELLY_TRIM_MAX_BID_DROP of the best bid, never into a gap in a
     book. Its chance of paying is read at the pair's own k: the run's k, or
@@ -77,7 +78,6 @@ from .config import (
     KELLY_TRIM_MAX_BID_DROP,
     MIN_ACTIVE_PRICE_DOLLARS,
     PRICE_THEN_MAX_AGE_DAYS,
-    REBALANCE_MIN_DAYS_SINCE_TRADE,
     SALE_KIND_KELLY_TRIM,
     SALE_KIND_TAKE_PROFIT,
     SALE_PARTNER_MAX_AGE_DAYS,
@@ -253,12 +253,18 @@ def _hold_days() -> int:
     return int(days)
 
 
-def _rebalance_min_days() -> int:
+def _rebalance_min_days(settings: LiveSettings) -> int:
     """
     Check how many days a held pair must go without a trade before a rebalance: a Kelly trim or an add-on.
 
-    Reads seller.REBALANCE_MIN_DAYS_SINCE_TRADE when called: a test patches it
-    here, never config's.
+    The wait is the run's "Wait after a trade" setting
+    (settings.rebalance_wait_days, saved in live_defaults.json or given for
+    one run with main.py's --rebalance-wait-days), never a config.py constant.
+    LiveSettings allows only config.REBALANCE_WAIT_DAYS_CHOICES; this checks
+    it again, so a value that slipped past stops the run before any request.
+
+    Args:
+        settings (LiveSettings): The run's settings.
 
     Returns:
         int: A whole number from 0 (no wait) to config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX.
@@ -266,8 +272,8 @@ def _rebalance_min_days() -> int:
     Raises:
         ValueError: For any other value, a bool or a float included.
     """
-    # Cross-module: config's one check of this number
-    return rebalance_min_days(REBALANCE_MIN_DAYS_SINCE_TRADE)
+    # Cross-module: config's one check of this number, named as the setting
+    return rebalance_min_days(settings.rebalance_wait_days, "rebalance_wait_days")
 
 
 def _day(moment: datetime) -> date:
@@ -1567,8 +1573,8 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
         held_labels (dict): Ticker -> ladder labels (scanner.resolve_held_ladders' labels_out).
         markets_by_ticker (dict): This run's whole market list by ticker, held markets included.
         settings (LiveSettings): rebalance (off: trim and read nothing), min_price_move,
-            rebalance_min_days_to_maturity, k (or with per-category k on, its
-            table) and the per-trade cap.
+            rebalance_min_days_to_maturity, rebalance_wait_days, k (or with
+            per-category k on, its table) and the per-trade cap.
         now (datetime): The run's moment, timezone-aware.
         cash_cents (float): The account's cash on every shard, in cents.
         positions_value_cents (float | None): Kalshi's value of the open positions, in
@@ -1588,13 +1594,13 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
 
     Raises:
         ValueError: Before any request, when now is not timezone-aware, cash_cents is
-            not a finite number at least 0, or REBALANCE_MIN_DAYS_SINCE_TRADE is
+            not a finite number at least 0, or settings.rebalance_wait_days is
             invalid; later, when KELLY_TRIM_MAX_BID_DROP is invalid.
     """
     if not settings.rebalance:
         return []
     # Checked first, so a bad number stops the run before any request
-    min_days = _rebalance_min_days()
+    min_days = _rebalance_min_days(settings)
     if not isinstance(now, datetime) or now.utcoffset() is None:
         raise ValueError(f"now must be a timezone-aware datetime, got {now!r}")
     if (isinstance(cash_cents, bool) or not isinstance(cash_cents, numbers.Real)
@@ -1886,7 +1892,7 @@ def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
     Keep the held pairs and lone legs this run may add to: rested and, with a minimum, moved.
 
     An add-on is a rebalance, so it follows the Kelly trim's two rules
-    (plan_trims): at least REBALANCE_MIN_DAYS_SINCE_TRADE calendar days since
+    (plan_trims): at least settings.rebalance_wait_days calendar days since
     the last fill on any of its markets, by the bot or by hand
     (config.rebalance_rested, on the bot's own clock; for a lone leg, also on
     any market of its ladder in this run's list, the one kind of market the
@@ -1915,7 +1921,7 @@ def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
             found the run may add to (less any pair at its cap or picked for a sale).
         markets_by_ticker (dict): This run's whole market list by ticker, held markets included.
         settings (LiveSettings): rebalance (off: keep nothing, read nothing),
-            min_price_move and rebalance_min_days_to_maturity.
+            min_price_move, rebalance_min_days_to_maturity and rebalance_wait_days.
         now (datetime): The run's moment, timezone-aware.
 
     Returns:
@@ -1923,13 +1929,13 @@ def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
             objects under the same keys; empty when none.
 
     Raises:
-        ValueError: Before any request, when REBALANCE_MIN_DAYS_SINCE_TRADE is
+        ValueError: Before any request, when settings.rebalance_wait_days is
             invalid or now is not timezone-aware.
     """
     if not settings.rebalance:
         return {}
     # Checked first, so a bad number stops the run before any request
-    min_days = _rebalance_min_days()
+    min_days = _rebalance_min_days(settings)
     if not isinstance(now, datetime) or now.utcoffset() is None:
         raise ValueError(f"now must be a timezone-aware datetime, got {now!r}")
     if not add_on_pairs:
