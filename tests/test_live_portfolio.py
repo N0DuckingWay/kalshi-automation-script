@@ -573,6 +573,13 @@ def pacific():
         yield
 
 
+@pytest.fixture(params=["America/Los_Angeles", "America/Phoenix", "UTC", "Asia/Tokyo"])
+def any_host_zone(request):
+    """The host's clock on each of several zones in turn: the trade log must read the same on all."""
+    with _host_zone(request.param):
+        yield request.param
+
+
 def _write_run(monkeypatch, at: datetime, results: list, cash_before: float, *,
                sales: list = (), cash_after: float | None = None) -> None:
     """
@@ -963,14 +970,23 @@ class TestReadTradeLogs:
     def test_no_trade_log_is_no_path(self, log_paths):
         assert live_portfolio.trade_log_paths() == []
 
-    def test_local_time_is_read_as_utc(self, pacific):
+    def test_log_times_are_read_as_pacific(self, any_host_zone):
         once = datetime(2026, 9, 28, 9, 27, tzinfo=UTC)
         assert live_portfolio._log_readings("2026-09-28", "02:27:00") == (once, once)
         assert live_portfolio._log_readings("2026-09-28", "02:27") == (once, once)
         winter = datetime(2026, 12, 1, 10, 27, tzinfo=UTC)
         assert live_portfolio._log_readings("2026-12-01", "02:27:00") == (winter, winter)
 
-    def test_the_repeated_hour_has_two_readings(self, pacific):
+    def test_a_bot_zone_that_cannot_load_is_a_warning(self, log_paths, pacific, monkeypatch):
+        _write_run(monkeypatch, T0, [_trade_result("A1", "B1", "executed")], 50.0)
+        monkeypatch.setattr(config, "SCHEDULED_RUN",
+                            dataclasses.replace(config.SCHEDULED_RUN, timezone="Nowhere/Missing"))
+        trades, _, warnings = live_portfolio.read_trade_logs(live_portfolio.trade_log_paths())
+        assert trades == []
+        assert warnings == ["Could not read trade_log.xlsx (ZoneInfoNotFoundError): its trades "
+                            f"count as {live_portfolio.OTHER_BETS}"]
+
+    def test_the_repeated_hour_has_two_readings(self, any_host_zone):
         # 01:30 happens twice on 2026-11-01 in Los Angeles: 08:30 UTC, then 09:30 UTC
         assert live_portfolio._log_readings("2026-11-01", "01:30:00") == (
             datetime(2026, 11, 1, 8, 30, tzinfo=UTC), datetime(2026, 11, 1, 9, 30, tzinfo=UTC))
@@ -1237,6 +1253,27 @@ class TestTradeLogToOwners:
         trades, _, _ = live_portfolio.read_trade_logs(live_portfolio.trade_log_paths())
         fills = [_fill("no", "B1", T0 - timedelta(seconds=3), False, 13),
                  _fill("yes", "A1", T0 - timedelta(seconds=2), True, 13)]
+        owner, warnings = live_portfolio.match_bot_fills(trades, fills)
+        assert owner == {"no": "trade_log.xlsx#3", "yes": "trade_log.xlsx#3"}
+        assert warnings == []
+
+    @pytest.mark.parametrize("written_in, read_in", [
+        ("America/Los_Angeles", "America/Phoenix"),   # the computer moved after the run
+        ("America/Phoenix", "America/Los_Angeles"),   # the run happened away from home
+        ("Asia/Tokyo", "UTC"),
+    ])
+    def test_a_time_zone_change_keeps_every_purchase_matched(self, log_paths, monkeypatch,
+                                                             written_in, read_in):
+        # Pacific standard time (UTC-8) is an hour from Arizona's (UTC-7): read
+        # in the computer's own zone, this run's orders would fall outside its window
+        at = datetime(2026, 11, 23, 6, 5, 59, tzinfo=UTC)
+        with _host_zone(written_in):
+            _write_run(monkeypatch, at, [_trade_result("A1", "B1", "executed", count=17)], 50.0)
+        with _host_zone(read_in):
+            trades, _, _ = live_portfolio.read_trade_logs(live_portfolio.trade_log_paths())
+        assert [t.logged_at for t in trades] == [at]
+        fills = [_fill("no", "B1", at - timedelta(milliseconds=600), False, 17),
+                 _fill("yes", "A1", at - timedelta(milliseconds=500), True, 17)]
         owner, warnings = live_portfolio.match_bot_fills(trades, fills)
         assert owner == {"no": "trade_log.xlsx#3", "yes": "trade_log.xlsx#3"}
         assert warnings == []

@@ -1080,7 +1080,11 @@ How the figures are worked out:
 - **The bot's purchases** come from the trade log; each is matched to the one
   Kalshi order that made it, inside the run's own time window (the previous
   run's log time, or 6 hours before its own if that is later, to its own),
-  then up to two minutes past it.
+  then up to two minutes past it. The log's times are Pacific time, the
+  bot's own clock, both when the bot writes them and when the tab reads
+  them, whatever time zone this computer is set to (each run's banner
+  names the zone, PST or PDT), so moving the computer to another zone
+  moves no purchase out of its window.
 - **The bot's sales** (a run with a sell level saved, or with `rebalance`
   on, sells before it buys; a Kelly trim's rows are sale rows too)
   are rows of their own in the trade log, under a banner of their own; they
@@ -1127,8 +1131,9 @@ pages (`127.0.0.1:8765`), which the tab page can neither read nor press: every
 save and every run goes through that server's buttons and checks. Each load
 adds one line to `live_portfolio_log.jsonl`.
 Known limits: how deposit and withdrawal fees are charged is assumed, not checked;
-a run whose trade-log write failed counts as Other bets; the trade log's times
-are this computer's local time;
+a run whose trade-log write failed counts as Other bets; a run logged while
+this computer could not load the Pacific time zone is written in the
+computer's own zone (its banner names it) and read as Pacific;
 a sale of a bot pair, your own or the bot's, is recognised only when both
 markets are sold within 10 minutes; a read has no overall time limit; and with a short history
 Sharpe and Sortino are noisy.
