@@ -30,7 +30,8 @@ for the Rebalance family (rebalance_sweep), named after that, and the old
 --no-move-sweep leaves that family on without its minimum price movements
 (move_sweep=False), and changes only the echo's rebalance clause;
 --no-maturity-sweep does the same for its "Rebalance until" choices
-(maturity_sweep=False).
+(maturity_sweep=False), and --no-wait-sweep for its other waits after a
+trade (wait_sweep=False).
 
 And the echo's "live rule=" clause: the saved live defaults' rule (with their
 origin), "none saved" with no file, "not recorded" with a refused one — a read
@@ -1051,12 +1052,72 @@ class TestMaturitySweepArgument:
             "on (no minimum price movements, no Rebalance until)")
 
     def test_the_help_names_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-maturity-sweep", "--no-close-sweep")
+        text = _option_help(monkeypatch, capsys, "--no-maturity-sweep", "--no-wait-sweep")
         assert text.startswith("Skip the Rebalance family's \"Rebalance until\" choices")
         assert "Rebalance itself is still built" in text
         assert "skipping them leaves the page's \"Rebalance until\" select shut" in text
         assert text.endswith("its own saved rebalance_min_days_to_maturity (main.py "
                              "--rebalance-min-days-to-maturity for one run)")
+        assert "sweep_kwargs" not in cli
+
+
+class TestWaitSweepArgument:
+    """--no-wait-sweep: the Rebalance family's other waits after a trade
+    (RebalanceSweep.wait_days) are ON with the family by default; the flag
+    threads wait_sweep=False into run_backtest_sweep and leaves the family
+    itself, its minimum price movements and its "Rebalance until" choices
+    on; --no-rebalance-sweep turns them off too. The echo's rebalance clause
+    names each part left out."""
+
+    _echo = staticmethod(TestMoveSweepArgument._echo)
+
+    def test_the_waits_are_on_with_the_family_by_default(self, cli, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        kwargs = cli["sweep_kwargs"]
+        assert (kwargs["rebalance_sweep"], kwargs["maturity_sweep"],
+                kwargs["wait_sweep"]) == (True, True, True)
+        assert ") | rebalance sweep=on | live rule=" in self._echo(caplog)
+
+    def test_no_wait_sweep_turns_only_them_off(self, cli, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        default_kwargs, default_echo = cli["sweep_kwargs"], self._echo(caplog)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--no-wait-sweep")
+        kwargs = cli["sweep_kwargs"]
+        assert (kwargs["wait_sweep"], kwargs["maturity_sweep"], kwargs["move_sweep"],
+                kwargs["rebalance_sweep"]) == (False, True, True, True)
+        skipped = {"wait_sweep", "hist_client"}
+        assert set(kwargs) == set(default_kwargs)
+        assert ({key: value for key, value in kwargs.items() if key not in skipped}
+                == {key: value for key, value in default_kwargs.items()
+                    if key not in skipped})
+        assert self._echo(caplog) == default_echo.replace(
+            "| rebalance sweep=on | live rule=",
+            "| rebalance sweep=on (no other waits after a trade) | live rule=")
+
+    def test_no_rebalance_sweep_turns_them_off(self, cli, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--no-rebalance-sweep")
+        kwargs = cli["sweep_kwargs"]
+        assert (kwargs["rebalance_sweep"], kwargs["wait_sweep"]) == (False, False)
+
+    def test_the_echo_names_them_last(self):
+        assert backtest._rebalance_echo(True, True, True, False) == (
+            "on (no other waits after a trade)")
+        assert backtest._rebalance_echo(True, False, False, False) == (
+            "on (no minimum price movements, no Rebalance until, no other waits after a "
+            "trade)")
+        assert backtest._rebalance_echo(False, True, True, False) == "off"
+
+    def test_the_help_names_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
+        text = _option_help(monkeypatch, capsys, "--no-wait-sweep", "--no-close-sweep")
+        assert text.startswith("Skip the Rebalance family's other waits after a trade")
+        assert "Rebalance itself is still built" in text
+        assert text.endswith("a live run waits by its own saved rebalance_wait_days (main.py "
+                             "--rebalance-wait-days for one run)")
         assert "sweep_kwargs" not in cli
 
 
@@ -2239,7 +2300,8 @@ class TestDashboardOnly:
                                         "before rebalance until", "before until choices",
                                         "before the same-title removal",
                                         "before skip if closing within",
-                                        "before the other closing choices", "no fingerprint"])
+                                        "before the other closing choices",
+                                        "before daily rebalancing", "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
         if damage == "not gzip":
@@ -2279,6 +2341,11 @@ class TestDashboardOnly:
             # The format a run saved before BacktestSweep held close_sweep, the
             # other "Skip if closing within" choices
             _rewrite_header(path, format="backtest-sweep-v8")
+        elif damage == "before daily rebalancing":
+            # The format a run saved before the backtest rebalanced every day:
+            # its quotes held weekly checkpoints alone and nothing held the
+            # wait after a trade
+            _rewrite_header(path, format="backtest-sweep-v9")
         else:
             _rewrite_header(path, fingerprint_parts=None)
         with pytest.raises(SystemExit) as exc:
@@ -2289,15 +2356,17 @@ class TestDashboardOnly:
         assert exc.value.code.endswith("run the backtest again to save a new one")
         if damage in ("other format", "before tag exclusions", "before rebalance until",
                       "before until choices", "before the same-title removal",
-                      "before skip if closing within", "before the other closing choices"):
+                      "before skip if closing within", "before the other closing choices",
+                      "before daily rebalancing"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
                    "before skip if closing within": "v7",
-                   "before the other closing choices": "v8"}[damage]
+                   "before the other closing choices": "v8",
+                   "before daily rebalancing": "v9"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v9"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v10"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])
@@ -2380,7 +2449,7 @@ class TestDashboardOnly:
         run_only = {dest for dest, _ in backtest._RUN_ONLY_FLAGS}
         rebuild = {"dashboard_only", "accept_changed_simulator", "sell_workers",
                    "no_cap_sweep", "no_sell_sweep", "no_rebalance_sweep", "no_move_sweep",
-                   "no_maturity_sweep", "no_close_sweep", "no_eda"}
+                   "no_maturity_sweep", "no_wait_sweep", "no_close_sweep", "no_eda"}
         assert run_only | rebuild == dests
         assert not run_only & rebuild
 
@@ -2420,7 +2489,8 @@ def _families() -> dict:
         "sell_sweep": SellSweep(levels=(0.5,), min_days=(1,), caps=(0.1, 0.2), bands=band,
                                 **lists, **common),
         "rebalance_sweep": RebalanceSweep(caps=(0.1, 0.2), bands=band, min_moves=(0.05, 0.1),
-                                          maturity_days=(1, 7), **lists, **common),
+                                          maturity_days=(1, 7), wait_days=(1, 2, 3), **lists,
+                                          **common),
         "close_sweep": CloseSweep(days=(0, 3, 14), own_days=7, caps=(0.1, 0.2), bands=band,
                                   off_bands=(), entries_by_days={0: {}, 3: {}, 14: {}},
                                   off_entries_by_days={}, end_dates={}, off_end_dates={},
@@ -2440,7 +2510,8 @@ class TestWithoutFamilies:
     @staticmethod
     def _call(sweep, **off):
         flags = {"cap_sweep": True, "sell_sweep": True, "rebalance_sweep": True,
-                 "move_sweep": True, "maturity_sweep": True, "close_sweep": True}
+                 "move_sweep": True, "maturity_sweep": True, "close_sweep": True,
+                 "wait_sweep": True}
         flags.update(dict.fromkeys(off, False))
         return backtest._without_families(sweep, **flags)
 
@@ -2507,6 +2578,26 @@ class TestWithoutFamilies:
         plain = dataclasses.replace(sweep, rebalance_sweep=dataclasses.replace(
             sweep.rebalance_sweep, maturity_days=()))
         assert self._call(plain, maturity_sweep=False) == (plain, [])
+
+    def test_without_the_waits_rebalancing_stays(self):
+        sweep = self._sweep()
+        out, notes = self._call(sweep, wait_sweep=False)
+        assert out.rebalance_sweep == dataclasses.replace(sweep.rebalance_sweep, wait_days=())
+        assert notes == ["Wait after a trade (--no-wait-sweep)"]
+        # With the choices dropped too, both go, each named
+        out, notes = self._call(sweep, maturity_sweep=False, wait_sweep=False)
+        assert out.rebalance_sweep == dataclasses.replace(sweep.rebalance_sweep,
+                                                          maturity_days=(), wait_days=())
+        assert notes == ["Rebalance until (--no-maturity-sweep)",
+                         "Wait after a trade (--no-wait-sweep)"]
+        # Dropping the family drops its waits with it, named once
+        out, notes = self._call(sweep, rebalance_sweep=False, wait_sweep=False)
+        assert out.rebalance_sweep is None and notes == ["Rebalance (--no-rebalance-sweep)"]
+        assert sweep.rebalance_sweep.wait_days == (1, 2, 3)
+        # A family that carries no waits is not named
+        plain = dataclasses.replace(sweep, rebalance_sweep=dataclasses.replace(
+            sweep.rebalance_sweep, wait_days=()))
+        assert self._call(plain, wait_sweep=False) == (plain, [])
 
     def test_a_family_the_run_did_not_build_is_not_named(self):
         out, notes = self._call(_sweep(), cap_sweep=False, sell_sweep=False,

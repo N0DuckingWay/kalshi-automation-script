@@ -502,8 +502,10 @@ TAKE_PROFIT_MIN_DAYS = (1, 2, 3, 4, 5, 6, 7, 14, 21)
 TAKE_PROFIT_HOLD_DAYS = 3
 
 # The most checks TAKE_PROFIT_HOLD_DAYS may ask for: one week, so every check of
-# a backtest sale falls after the previous entry checkpoint and the position
-# held each of its trades at every check (trades are bought only at checkpoints).
+# a backtest sale falls after the previous entry checkpoint. Each check values
+# the position held at the sale, as live selling values the position held now:
+# an add-on a daily-rebalancing backtest bought between two Mondays is valued at
+# the checks before it too.
 TAKE_PROFIT_HOLD_DAYS_MAX = 7
 
 # The price moves the backtest dashboard's "Min. price movement" select offers
@@ -524,20 +526,36 @@ PRICE_MOVE_STEP_CENTS = 5
 MIN_PRICE_MOVES = tuple(
     cents / 100 for cents in range(PRICE_MOVE_STEP_CENTS, 100, PRICE_MOVE_STEP_CENTS))
 
-# Calendar days that must pass after the last trade of any sort on a held
-# pair (on either of its markets) before it may be rebalanced: before a Kelly
-# trim may sell part of it, and before an add-on may buy more of it, live and
-# in the backtest alike. Days are counted on the bot's own clock (trade_day) and
-# rebalance_rested reads no schedule, so a pair traded on a Tuesday may be
-# rebalanced from the next Tuesday on, however often the bot runs. A whole
-# number from 0 (no wait) to the maximum below. Each module that applies the
-# wait binds this by value and checks its own copy, so a test patches that
-# module's binding, never config's.
+# "Wait after a trade": the calendar days that must pass after the last trade
+# of any sort on a held pair (on either of its markets) before it may be
+# rebalanced: before a Kelly trim may sell part of it, and before an add-on may
+# buy more of it. Days are counted on the bot's own clock (trade_day) and
+# rebalance_rested reads no schedule, so with 7 a pair traded on a Tuesday may
+# be rebalanced from the next Tuesday on, however often the bot runs. These
+# are the choices LiveSettings.rebalance_wait_days accepts, the defaults
+# server's Trading page offers and the backtest dashboard's "Wait after a
+# trade" menu simulates (the backtest rebalances daily, so each choice can
+# differ there).
+REBALANCE_WAIT_DAYS_CHOICES = (1, 2, 3, 7)
+# What a saved live defaults file that leaves the wait out (one saved before
+# the setting existed) reads as: one week, the wait every live run used
+# before it could be chosen, and the longest choice, so such a file
+# rebalances no sooner than it did when it was saved.
+REBALANCE_WAIT_DAYS_DEFAULT = 7
+
+# config.py's own value of the wait, a whole number from 0 (no wait) to the
+# maximum below. Read by live_settings() (tests and direct library calls; a
+# live run reads the saved live defaults' rebalance_wait_days instead, or
+# main.py --rebalance-wait-days N for one run) and by the backtest as the wait
+# its runs use when no wait is asked for (backtester binds it by value and
+# checks its own copy, so a test patches backtester's binding, never
+# config's).
 REBALANCE_MIN_DAYS_SINCE_TRADE = 7
 
-# The longest wait allowed. A live run sees a pair's last trade only as far
-# back as Kalshi's list of the account's fills reaches (Kalshi moves older
-# fills to an archive), so the wait must stay short enough for that list.
+# The longest wait allowed (every choice above is within it). A live run
+# sees a pair's last trade only as far back as Kalshi's list of the account's
+# fills reaches (Kalshi moves older fills to an archive), so the wait must
+# stay short enough for that list.
 REBALANCE_MIN_DAYS_SINCE_TRADE_MAX = 30
 
 # With a minimum price move set, the oldest (in days) a quote may be for
@@ -562,13 +580,15 @@ KELLY_TRIM_MAX_BID_DROP = 0.20
 
 # ── Live trading toggles ──────────────────────────────────────────────────────
 #
-# Twelve live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
+# Thirteen live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
 # TRADE_EXCLUDE_CATEGORIES, TRADE_EXCLUDE_TAGS, REBALANCE, MIN_PRICE_MOVE,
 # REBALANCE_MIN_DAYS_TO_MATURITY, SELL_AT, SELL_MIN_DAYS and
-# BUY_MIN_DAYS_TO_CLOSE below; k and BUDGET_FRACTION above). They are NOT the
+# BUY_MIN_DAYS_TO_CLOSE below; k and BUDGET_FRACTION above;
+# REBALANCE_MIN_DAYS_SINCE_TRADE, the wait after a trade, above). They are NOT the
 # live defaults: a live run starts only from the saved ones (LIVE_DEFAULTS_FILE,
 # below) and never falls back to these. k and BUDGET_FRACTION are also the backtest's k and
-# per-trade cap (backtester binds both by value, backtest binds k). All of them
+# per-trade cap (backtester binds both by value, backtest binds k), and
+# REBALANCE_MIN_DAYS_SINCE_TRADE the backtest's wait when none is asked for. All of them
 # are what live_settings() returns: the settings a live entry point
 # falls back to when a caller hands it none, which only tests and direct
 # library calls do. No live module reads them but through LiveSettings (see
@@ -763,9 +783,10 @@ LIVE_EXPOSURE_WARN_FRACTION = 0.20
 
 # ── Saved live defaults ───────────────────────────────────────────────────────
 
-# The live defaults every live run starts from: one JSON record of the twelve
+# The live defaults every live run starts from: one JSON record of the thirteen
 # live toggles (any of _OPTIONAL_TOGGLES may be left out, and then reads as off,
 # except buy_min_days_to_close, which then reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT,
+# 7 days, and rebalance_wait_days, which then reads as REBALANCE_WAIT_DAYS_DEFAULT,
 # 7 days: _UNSAVED_TOGGLE_VALUES),
 # saved through defaults_server's confirmation page
 # (python3 -m kalshi_betting.defaults_server; its --seed proposes
@@ -1015,12 +1036,16 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v9: BacktestSweep gained close_sweep, the
-# lazy family holding the other "Skip if closing within" choices' entries
-# and results (backtester.CloseSweep); v8 files, from before, are refused.
-# (v8 added buy_min_days_to_close, the run's own value, and
-# live_buy_min_days_to_close, the saved live defaults' value.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v9"
+# refused rather than misread. v10: the backtest rebalances held pairs
+# every day, so the entries and quotes it saves hold daily checkpoints
+# (backtester.LegQuotes gained checkpoint_days), SweepPoint and CapSweep
+# gained the wait after a trade (rebalance_wait_days), SweepPoint the waits
+# each rebalance came after (rebalance_waits) and daily_rebalance,
+# RebalanceSweep the other waits (wait_days) and BacktestSweep
+# live_rebalance_wait_days, the saved live defaults' wait; v9 files, from
+# before, are refused. (v9 added close_sweep, the other "Skip if closing
+# within" choices, backtester.CloseSweep.)
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v10"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -3637,6 +3662,16 @@ class LiveSettings:
             its later market closes at least this many days from today. None
             (default) is "maturity": always rebalance. 1 or 7 days; a 0 given
             in is stored as None. Refused with rebalance off.
+        rebalance_wait_days (int): "Wait after a trade": the calendar days
+            (on the bot's own clock, trade_day) that must pass after the last
+            trade on a held pair, or lone leg, before it is rebalanced (a
+            Kelly trim or an add-on): 1, 2, 3 or 7
+            (REBALANCE_WAIT_DAYS_CHOICES). A real int: a bool, a float such
+            as 7.0 or a numpy integer is refused. Default
+            REBALANCE_WAIT_DAYS_DEFAULT, 7 days, which is also what a saved
+            file that leaves it out (one saved before the setting existed)
+            reads as. Read only while rebalance is on, and allowed with it
+            off, where it changes nothing.
         sell_at (float | None): The share of its potential profit at which a
             held position is sold, in (0, 1] on the 1% grid (0.85 for 85%); None
             (default) never sells.
@@ -3676,6 +3711,7 @@ class LiveSettings:
     rebalance: bool = False
     min_price_move: float | None = None
     rebalance_min_days_to_maturity: int | None = None
+    rebalance_wait_days: int = REBALANCE_WAIT_DAYS_DEFAULT
     sell_at: float | None = None
     sell_min_days: int | None = None
     buy_min_days_to_close: int | None = None
@@ -3740,6 +3776,14 @@ class LiveSettings:
             if not self.rebalance:
                 raise ValueError("rebalance_min_days_to_maturity needs rebalance on, got "
                                  f"rebalance_min_days_to_maturity {days!r} with rebalance off")
+        wait = self.rebalance_wait_days
+        # type() is int refuses a bool, a float such as 7.0 and a numpy integer.
+        # Allowed with rebalance off, where nothing reads it, so turning
+        # rebalancing off keeps the wait a person chose
+        if type(wait) is not int or wait not in REBALANCE_WAIT_DAYS_CHOICES:
+            raise ValueError("rebalance_wait_days must be "
+                             f"{', '.join(str(d) for d in REBALANCE_WAIT_DAYS_CHOICES[:-1])}"
+                             f" or {REBALANCE_WAIT_DAYS_CHOICES[-1]} days, got {wait!r}")
         if self.sell_at is not None:
             object.__setattr__(self, "sell_at", _step_share(self.sell_at, "sell_at"))
         if self.sell_min_days is not None:
@@ -3769,7 +3813,7 @@ class LiveSettings:
             raise ValueError(f"origin must be a printable description, got {self.origin!r}")
 
 
-# The twelve toggles by field name: every LiveSettings field except origin
+# The thirteen toggles by field name: every LiveSettings field except origin
 LIVE_TOGGLE_FIELDS = tuple(f.name for f in fields(LiveSettings) if f.compare)
 
 # Toggles a saved file may leave out. A missing one reads as its LiveSettings
@@ -3777,13 +3821,17 @@ LIVE_TOGGLE_FIELDS = tuple(f.name for f in fields(LiveSettings) if f.compare)
 # for it in that file, except a toggle in _UNSAVED_TOGGLE_VALUES.
 # save_live_defaults leaves one out while it is at its default, except those.
 _OPTIONAL_TOGGLES = ("rebalance", "min_price_move", "rebalance_min_days_to_maturity",
-                     "sell_at", "sell_min_days", "buy_min_days_to_close")
+                     "rebalance_wait_days", "sell_at", "sell_min_days",
+                     "buy_min_days_to_close")
 # The optional toggles a file that leaves them out reads as something other
-# than off, and what each then reads as: "Skip if closing within" reads as
-# 7 days in a file saved before the setting existed. save_live_defaults always
-# writes these keys (null for off), so a file saved with one off reads back
-# off, and only a file saved before the setting leaves one out.
-_UNSAVED_TOGGLE_VALUES = {"buy_min_days_to_close": BUY_MIN_DAYS_TO_CLOSE_DEFAULT}
+# than off, and what each then reads as: "Skip if closing within" and "Wait
+# after a trade" each read as 7 days in a file saved before the setting
+# existed (the wait has no "off": 7 days is what every live run waited before
+# it could be chosen). save_live_defaults always writes these keys (null for
+# off), so a file saved with one off reads back off, and only a file saved
+# before the setting leaves one out.
+_UNSAVED_TOGGLE_VALUES = {"rebalance_wait_days": REBALANCE_WAIT_DAYS_DEFAULT,
+                          "buy_min_days_to_close": BUY_MIN_DAYS_TO_CLOSE_DEFAULT}
 # Each of those toggles' LiveSettings default
 _TOGGLE_DEFAULTS = {f.name: f.default for f in fields(LiveSettings)
                     if f.name in _OPTIONAL_TOGGLES}
@@ -3810,7 +3858,8 @@ _RETIREMENTS = (
 # The Rebalance settings: a saved file holding one of them beside an old
 # switch (add_to_held_pairs, trim_to_kelly, trim_min_rise) says two things at
 # once, so _retired_proposal gives it no proposal
-_REBALANCE_SETTINGS = ("rebalance", "min_price_move", "rebalance_min_days_to_maturity")
+_REBALANCE_SETTINGS = ("rebalance", "min_price_move", "rebalance_min_days_to_maturity",
+                       "rebalance_wait_days")
 
 # The category/tag filter's keys that each retired filter key was saved beside
 # by some version: categories (the oldest filter) only beside tags, never
@@ -3829,8 +3878,9 @@ _RETIRED_FILTER_COMPANIONS = {
 # The values `python3 -m kalshi_betting.defaults_server --seed` offers for a
 # first save of the live defaults: tier floors off, spread band 0-0.5, k 0.80,
 # a 10% per-trade cap, no category or tag excluded, rebalancing
-# on with no minimum price movement and no limit on how close to maturity (the
-# days to maturity read "maturity"), no selling, and "Skip if closing within"
+# on with no minimum price movement, no limit on how close to maturity (the
+# days to maturity read "maturity") and a 7-day wait after a trade
+# (REBALANCE_WAIT_DAYS_DEFAULT), no selling, and "Skip if closing within"
 # at 7 days (BUY_MIN_DAYS_TO_CLOSE_DEFAULT: a pair is bought or added to only
 # when each of its markets stops trading at least 7 days after the run looks).
 # One pair stakes at most
@@ -3976,7 +4026,7 @@ class _RetiredSettings(ValueError):
 
 def live_settings() -> LiveSettings:
     """
-    Return config.py's own twelve toggle constants as LiveSettings, validated.
+    Return config.py's own thirteen toggle constants as LiveSettings, validated.
 
     Read at call time, so a test that monkeypatches a constant here takes
     effect. It is NOT the live defaults: a live run starts only from the saved
@@ -4002,6 +4052,7 @@ def live_settings() -> LiveSettings:
         rebalance=REBALANCE,
         min_price_move=MIN_PRICE_MOVE,
         rebalance_min_days_to_maturity=REBALANCE_MIN_DAYS_TO_MATURITY,
+        rebalance_wait_days=REBALANCE_MIN_DAYS_SINCE_TRADE,
         sell_at=SELL_AT,
         sell_min_days=SELL_MIN_DAYS,
         buy_min_days_to_close=BUY_MIN_DAYS_TO_CLOSE,
@@ -4108,15 +4159,17 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     """
     Turn a saved file's "settings" object into LiveSettings, or refuse it.
 
-    Checks what LiveSettings cannot see in JSON: exactly the twelve toggle
+    Checks what LiveSettings cannot see in JSON: exactly the thirteen toggle
     names (a toggle in _OPTIONAL_TOGGLES may be left out, and then takes its
-    LiveSettings default, off, except buy_min_days_to_close, which a file
-    saved before it existed leaves out and which then reads as
-    BUY_MIN_DAYS_TO_CLOSE_DEFAULT, 7 days: _UNSAVED_TOGGLE_VALUES), a spread
+    LiveSettings default, off, except buy_min_days_to_close and
+    rebalance_wait_days, which a file saved before each existed leaves out
+    and which then read as BUY_MIN_DAYS_TO_CLOSE_DEFAULT and
+    REBALANCE_WAIT_DAYS_DEFAULT, 7 days each: _UNSAVED_TOGGLE_VALUES), a spread
     band of two real numbers (LiveSettings would read a JSON true as 1), no
     JSON true or false as a sell level, minimum of days, minimum price move,
-    rebalance-until days or skip-if-closing-within days (refused here so the
-    error names the field), and printable filter names. LiveSettings then
+    rebalance-until days, wait after a trade or skip-if-closing-within days
+    (refused here so the error names the field), and printable filter names.
+    LiveSettings then
     validates every value.
 
     Args:
@@ -4133,8 +4186,10 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     required = set(LIVE_TOGGLE_FIELDS) - set(_OPTIONAL_TOGGLES)
     if not isinstance(raw, dict) or not required <= set(raw) <= set(LIVE_TOGGLE_FIELDS):
         # The optional toggles a missing key does not read as off, by name
-        exceptions = ", ".join(f"{name}, which reads as {value}"
-                               for name, value in _UNSAVED_TOGGLE_VALUES.items())
+        exceptions = [f"{name}, which reads as {value}"
+                      for name, value in _UNSAVED_TOGGLE_VALUES.items()]
+        exceptions = ", and ".join([", ".join(exceptions[:-1]), exceptions[-1]]
+                                   if len(exceptions) > 1 else exceptions)
         raise ValueError(f'"settings" must hold exactly {", ".join(LIVE_TOGGLE_FIELDS)} '
                          f'({", ".join(_OPTIONAL_TOGGLES)} may be left out, and then '
                          f"each reads as off, except {exceptions})")
@@ -4147,6 +4202,10 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
                  "rebalance_min_days_to_maturity", "buy_min_days_to_close"):
         if isinstance(raw.get(name), bool):
             raise ValueError(f'"{name}" must be a number or null, got {raw[name]!r}')
+    # The wait has no null (no "off"): a whole number of days
+    if isinstance(raw.get("rebalance_wait_days"), bool):
+        raise ValueError('"rebalance_wait_days" must be a number of days, got '
+                         f"{raw['rebalance_wait_days']!r}")
     for name in ("exclude_categories", "exclude_tags"):
         _filter_names(raw[name], name)
     # A toggle left out by a file saved before it existed reads as the value
@@ -4298,8 +4357,9 @@ def _retired_proposal(raw: dict, origin: str
     beside any other retired setting, and it must pass that rule. Every other
     setting is as saved, and the result must pass every check a saved file
     does (_settings_from_toggles), which also reads a setting the file leaves
-    out as a saved file's: buy_min_days_to_close, which no older version
-    saved, as BUY_MIN_DAYS_TO_CLOSE_DEFAULT (7 days). Those checks come
+    out as a saved file's: buy_min_days_to_close and rebalance_wait_days,
+    which no older version saved, as BUY_MIN_DAYS_TO_CLOSE_DEFAULT and
+    REBALANCE_WAIT_DAYS_DEFAULT (7 days each). Those checks come
     before the old cap's, so when another setting is broken too, that
     setting is the one named.
 
@@ -4320,8 +4380,9 @@ def _retired_proposal(raw: dict, origin: str
             the object holds another retired setting but no
             same_title_size_cap, which every older version saved, so no
             version saved it; or the object also holds the settings that
-            replaced a retired one (rebalance, min_price_move or
-            rebalance_min_days_to_maturity beside the Rebalance ones), or a
+            replaced a retired one (rebalance, min_price_move,
+            rebalance_min_days_to_maturity or rebalance_wait_days beside the
+            Rebalance ones), or a
             key of the new category/tag filter that no version saved beside a
             retired filter key (_RETIRED_FILTER_COMPANIONS: exclude_categories
             or exclude_tags beside categories, exclude_tags beside tags), so
@@ -4347,8 +4408,8 @@ def _retired_proposal(raw: dict, origin: str
     rebalance_keys = _RETIREMENTS[0][0]
     if any(name in raw for name in rebalance_keys):
         if any(name in raw for name in _REBALANCE_SETTINGS):
-            raise ValueError("it also holds rebalance, min_price_move or "
-                             "rebalance_min_days_to_maturity")
+            raise ValueError("it also holds rebalance, min_price_move, "
+                             "rebalance_min_days_to_maturity or rebalance_wait_days")
         for name in ("add_to_held_pairs", "trim_to_kelly"):
             if name in raw and type(raw[name]) is not bool:
                 raise ValueError(f'"{name}" must be true or false, got {raw[name]!r}')
@@ -4576,7 +4637,7 @@ def read_saved_live_defaults() -> LiveSettings | None:
     - "format": LIVE_DEFAULTS_FORMAT;
     - "saved_at": UTC, e.g. 2026-09-27T21:05:13Z;
     - "source": a note (live_defaults_source's rules);
-    - "settings": the twelve toggles by LiveSettings field name. tier_floors is
+    - "settings": the thirteen toggles by LiveSettings field name. tier_floors is
       true/false, spread_band is [floor, ceiling], interval_discount and
       size_cap are numbers (the cap as a fraction),
       exclude_categories is null (none excluded) or a list of names,
@@ -4584,7 +4645,9 @@ def read_saved_live_defaults() -> LiveSettings | None:
       true/false or left out, which reads as off, and min_price_move is
       dollars (0.1 for 10c), or null or left out for no minimum.
       rebalance_min_days_to_maturity is 1 or 7 (days), or null or left out for
-      "maturity" (always rebalance). sell_at (a share, e.g. 0.85) and
+      "maturity" (always rebalance). rebalance_wait_days is 1, 2, 3 or 7
+      (days); left out (a file saved before the setting existed) it reads
+      as 7 (REBALANCE_WAIT_DAYS_DEFAULT). sell_at (a share, e.g. 0.85) and
       sell_min_days (whole days) are numbers, or null or left out for off.
       buy_min_days_to_close is 3, 7 or 14 (days), or null for off; left out
       (a file saved before the setting existed) it reads as 7
@@ -4749,15 +4812,16 @@ def save_live_defaults(settings: LiveSettings, *, source: str) -> LiveSettings:
     this process id, flushed, and renamed over the file, so a reader at the
     same moment sees the old file or the new one, never part of one. The
     directory is flushed too, so the rename survives a power cut. The file is
-    then read back from disk and must equal settings (the twelve toggles;
+    then read back from disk and must equal settings (the thirteen toggles;
     origin is not compared). A toggle in _OPTIONAL_TOGGLES is written only
     when it is not at its default, except one in _UNSAVED_TOGGLE_VALUES
-    (buy_min_days_to_close), which is always written, as null for off, since
-    a file that leaves it out reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT (7 days);
-    if the text ever left that null out, the check of the text above would
-    read it back as 7 and refuse the save. So a file with the other five
-    optional toggles off holds the six required toggles and
-    buy_min_days_to_close. Only the twelve toggles' names are written, never one
+    (buy_min_days_to_close, always written, as null for off, since a file
+    that leaves it out reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT, 7 days; and
+    rebalance_wait_days, always written); if the text ever left that null
+    out, the check of the text above would read it back as 7 and refuse the
+    save. So a file with the other five optional toggles off holds the six
+    required toggles, rebalance_wait_days and buy_min_days_to_close. Only the
+    thirteen toggles' names are written, never one
     of _RETIRED_TOGGLES, so a save replaces a file an older version saved
     with one every live run reads. No older version reads a file this one
     writes: each of them refuses the always-written buy_min_days_to_close as
@@ -5515,19 +5579,23 @@ def price_move_reached(move: float, min_move: float | None) -> bool:
     return math.isfinite(min_move) and abs(move) >= min_move - PRICE_EPSILON
 
 
-def rebalance_min_days(days) -> int:
+def rebalance_min_days(days, name: str = "REBALANCE_MIN_DAYS_SINCE_TRADE") -> int:
     """
     Check the days a held pair must go without a trade before a rebalance, and return them.
 
-    The wait applies to Kelly trims and to add-ons alike. Each
-    module that applies it checks its own copy of
-    REBALANCE_MIN_DAYS_SINCE_TRADE here, so a mistyped constant stops the
-    run instead of shortening the wait; rebalance_rested checks it too.
+    The wait applies to Kelly trims and to add-ons alike. A live run's wait
+    is its settings' rebalance_wait_days (one of REBALANCE_WAIT_DAYS_CHOICES,
+    which LiveSettings already checked); the seller checks it here again
+    before any request, so a value that slipped past stops the run instead
+    of shortening the wait. The backtest checks each wait it simulates here
+    too, and rebalance_rested checks the one it is given.
 
     Args:
         days: A whole number from 0 (no wait) to
             REBALANCE_MIN_DAYS_SINCE_TRADE_MAX. A bool, a float (even 7.0)
             and a numpy duration (timedelta64) are refused.
+        name (str): What the error calls the number: the constant or the
+            setting it was read from.
 
     Returns:
         int: The same number of days, as a plain int.
@@ -5545,7 +5613,7 @@ def rebalance_min_days(days) -> int:
         except TypeError:
             whole = None
     if whole is None or not 0 <= whole <= REBALANCE_MIN_DAYS_SINCE_TRADE_MAX:
-        raise ValueError("REBALANCE_MIN_DAYS_SINCE_TRADE must be a whole number from 0 to "
+        raise ValueError(f"{name} must be a whole number from 0 to "
                          f"{REBALANCE_MIN_DAYS_SINCE_TRADE_MAX}, got {days!r}")
     return whole
 
@@ -5608,7 +5676,31 @@ def rebalance_rested(last_trade: date, day: date, min_days: int) -> bool:
     if type(last_trade) is not date or type(day) is not date:
         raise TypeError("rebalance_rested reads two calendar dates (trade_day of each "
                         f"time), got {last_trade!r} and {day!r}")
-    return (day - last_trade).days >= rebalance_min_days(min_days)
+    return rested_days_reached((day - last_trade).days, min_days)
+
+
+def rested_days_reached(days_since: int, min_days: int) -> bool:
+    """
+    Return whether a held pair that last traded `days_since` days ago has waited long enough for a rebalance.
+
+    The comparison inside rebalance_rested, on its own so the backtest can
+    ask it of a day count a run recorded (SweepPoint.rebalance_waits, read by
+    backtester.RebalanceSweep.wait_grid to tell which longer waits give the
+    same run) with the very rule a walk asks.
+
+    Args:
+        days_since (int): Whole calendar days from the pair's last trade to
+            the day of the trim or add-on.
+        min_days (int): The wait (REBALANCE_MIN_DAYS_SINCE_TRADE, or a
+            choice of REBALANCE_WAIT_DAYS_CHOICES); 0 for no wait.
+
+    Returns:
+        bool: True when days_since is at least min_days.
+
+    Raises:
+        ValueError: `min_days` is not one rebalance_min_days accepts.
+    """
+    return days_since >= rebalance_min_days(min_days)
 
 
 def _exact_number(value: float) -> str:
@@ -5797,6 +5889,19 @@ def _rebalance_until_text(days: int | None) -> str:
     return f"{days} day{'' if days == 1 else 's'} before maturity"
 
 
+def _rebalance_wait_text(days: int) -> str:
+    """
+    Name a validated "wait after a trade" on the "Live settings:" line.
+
+    Args:
+        days (int): LiveSettings.rebalance_wait_days (1, 2, 3 or 7).
+
+    Returns:
+        str: "1 day" or e.g. "7 days".
+    """
+    return f"{days} day{'' if days == 1 else 's'}"
+
+
 # Every live toggle as the "Live settings:" line (describe_live_settings) and
 # the comparison of two sets of defaults (live_settings_changes) name it:
 # (label, field, renderer), each exact where a short form would print two
@@ -5811,6 +5916,7 @@ _LIVE_SETTING_FIELDS = (
     ("rebalance", "rebalance", lambda v: "yes" if v else "no"),
     ("min price movement", "min_price_move", _move_text),
     ("rebalance until", "rebalance_min_days_to_maturity", _rebalance_until_text),
+    ("wait after a trade", "rebalance_wait_days", _rebalance_wait_text),
     ("sell at", "sell_at", _sell_at_text),
     ("min days to maturity", "sell_min_days", lambda v: "any" if v is None else str(v)),
     ("skip if closing within", "buy_min_days_to_close",
@@ -5929,8 +6035,8 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
         str: e.g. "tier floors off | spread band 0-0.5 | k 0.8 | per-trade cap
             100% (no cap) | exclude categories none | exclude tags none |
             rebalance yes | min price movement any | rebalance until maturity |
-            sell at off | min days to maturity any | skip if closing within
-            off",
+            wait after a trade 7 days | sell at off | min days to maturity any |
+            skip if closing within off",
             with " (default: X)" after each field that differs from reference's
             when reference is the saved live defaults (its origin is anything
             but LIVE_DEFAULTS_FROM_CONFIG), " (config: X)" when it was built
@@ -6005,7 +6111,7 @@ def live_setting_text(field: str, value: object) -> str:
 
 def live_settings_argv(settings: LiveSettings) -> list[str]:
     """
-    Spell a run's settings as main.py's toggle flags, all twelve toggles.
+    Spell a run's settings as main.py's toggle flags, all thirteen toggles.
 
     A program that starts main.py with these flags gets a run that trades
     exactly these settings, whatever the saved live defaults say:
@@ -6021,7 +6127,8 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     it, and so is its minimum price move in whole cents (--min-price-move=10
     / --no-min-price-move), how close to maturity it still rebalances
     (--rebalance-min-days-to-maturity=7 / --no-rebalance-min-days-to-maturity),
-    the sell level and its minimum (--sell-at=85 / --no-sell,
+    its wait after a trade (--rebalance-wait-days=7, always written: the wait
+    has no "off"), the sell level and its minimum (--sell-at=85 / --no-sell,
     --sell-min-days=7 / --no-sell-min-days), and "Skip if closing within"
     (--buy-min-days-to-close=7 / --no-buy-min-days-to-close).
 
@@ -6031,8 +6138,9 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     Returns:
         list[str]: The flags, in the order main.py lists them: the tier-floor
             switch, --spread-min, --spread-max, --interval-discount,
-            --size-cap, the rebalance switch, its minimum and its days to
-            maturity, the two sell flags, the skip-if-closing-within flag,
+            --size-cap, the rebalance switch, its minimum, its days to
+            maturity and its wait after a trade, the two sell flags, the
+            skip-if-closing-within flag,
             then the excluded-category flags and the excluded-tag flags.
     """
     argv = ["--tier-floors" if settings.tier_floors else "--no-tier-floors",
@@ -6047,6 +6155,7 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     argv += ([f"--rebalance-min-days-to-maturity={settings.rebalance_min_days_to_maturity}"]
              if settings.rebalance_min_days_to_maturity is not None
              else ["--no-rebalance-min-days-to-maturity"])
+    argv.append(f"--rebalance-wait-days={settings.rebalance_wait_days}")
     # The sell level is a multiple of 1%, so its whole percent is exact
     argv += ([f"--sell-at={round(settings.sell_at * 100)}"] if settings.sell_at is not None
              else ["--no-sell"])
@@ -6151,7 +6260,9 @@ def rebalance_change_warnings(current: LiveSettings,
     anything is bought, once its wait has passed (a Kelly trim). So with the
     proposed settings rebalancing, a lower per-trade cap (as pair_size_cap
     applies it to a time-series pair) or a higher k can sell pairs and lone
-    legs the current settings would keep. A held pair of any other type is
+    legs the current settings would keep, and a shorter wait after a trade
+    can sell them sooner, while the current settings would still be waiting.
+    A held pair of any other type is
     never trimmed (scanner.held_pair_kind gives it no kind).
     main._log_live_settings logs the sentence as a WARNING on a real-money
     run whose flags depart from the saved defaults; the defaults server's
@@ -6179,6 +6290,11 @@ def rebalance_change_warnings(current: LiveSettings,
         changes.append(f"k goes from {_exact_number(current.interval_discount)} to "
                        f"{_exact_number(proposed.interval_discount)}, which lowers a "
                        "time-series pair's chance of paying")
+    if proposed.rebalance_wait_days < current.rebalance_wait_days:
+        changes.append("the wait after a trade goes from "
+                       f"{_rebalance_wait_text(current.rebalance_wait_days)} to "
+                       f"{_rebalance_wait_text(proposed.rebalance_wait_days)}, so a pair "
+                       "can be sold down sooner after its last trade")
     if not changes:
         return []
     named = " and ".join(changes)

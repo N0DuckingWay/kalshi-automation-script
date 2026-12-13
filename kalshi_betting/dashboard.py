@@ -98,15 +98,15 @@ Purpose:
     counts.
 
     The bar's Rebalance choice is "no" (the page as rendered) or "yes": the
-    same scenario re-simulated so that, at each weekly run, every held pair
-    is brought back to its Kelly size (the share of the portfolio the Kelly
+    same scenario re-simulated so that, every day, every held pair is
+    brought back to its Kelly size (the share of the portfolio the Kelly
     rule gives it) — topped up when it has room below that size
     (backtester._simulate_at_discount's add_to_held) and sold down when it
     has grown past it at that day's sale prices, or past the size cap
     (trim_to_kelly) — but only once backtester.REBALANCE_MIN_DAYS_SINCE_TRADE
-    calendar days have passed since its last trade (at weekly runs the
-    shipped 7 days never hold anything back; the select's hover text says
-    so, _rebalance_select_title). Every rebalancing run does both: the run
+    calendar days have passed since its last trade (the select's hover text
+    says so, _rebalance_select_title). New pairs are still bought at the
+    weekly checkpoint alone. Every rebalancing run does both: the run
     itself simulates none of them, the sweep carries a lazy family
     (BacktestSweep.rebalance_sweep), and this module simulates every cell as
     the page is built, the "all" population only (_with_rebalance,
@@ -156,6 +156,25 @@ Purpose:
     chunk, and a page that shows Rebalance without the choices says why in
     a short note beside it. Like Rebalance it changes the trade sections and
     the header's trade count only.
+
+    When the family also carries other waits after a trade
+    (backtester.RebalanceSweep.wait_days: add to or trim a held pair only
+    once that many calendar days have passed since its last trade, in place
+    of the run's own wait), the walk then reads every Rebalance scenario at
+    each wait, each "Rebalance until" choice and each minimum
+    (_walk_wait_cells, through RebalanceSweep.wait_grid, which simulates only
+    the runs that differ). A run of its own is packed as a chunk; a run that
+    repeats another stores that run's chunk id. The base block carries the
+    waits ("waits", besides the run's own "base_wait") and, per scenario, a
+    chunk id per wait, choice and minimum ("grid_wait" and its
+    tier-floors-off twin), where a null cell means every wait shows what the
+    run's own wait shows. The bar's "Wait after a trade" select, right after
+    "Rebalance until", picks one: the run's own wait or another ("1 day",
+    "2 days", ...), ascending. It is on every page and open only while
+    Rebalance is yes, on a page that carries the waits; a page that shows
+    Rebalance without them says why in a short note beside it. Like
+    Rebalance it changes the trade sections and the header's trade count
+    only.
 
     The run's own "Skip if closing within" choice (the backtest buys a pair
     only when both its contracts close at least that many days after the
@@ -521,8 +540,9 @@ Notes:
     visitors that define a `rebalance` method: the chunk visitor), their
     minimum price movements (move_cell, to the visitors with a `move`
     method), their "Rebalance until" choices (maturity_cell, to the
-    visitors with a `maturity` method) and, last, each other "Skip if
-    closing within" choice in turn (_GridSource.close_sweeps, to the
+    visitors with a `maturity` method), their other waits after a trade
+    (wait_cell, to the visitors with a `wait` method) and, last, each other
+    "Skip if closing within" choice in turn (_GridSource.close_sweeps, to the
     visitors with a `close` method: the chunk visitor) — by
     visitors that keep only what they
     build (the Sell select's cells are not walked: _build_sell_grid simulates
@@ -710,6 +730,7 @@ from .backtester import (
     SameMaturity,
     SameMove,
     SameSale,
+    SameWait,
     SweepPoint,
     _band_label,
     _build_equity_curve,
@@ -5348,24 +5369,29 @@ _NO_REBALANCE_VIEW = "this page has no Rebalance view"
 
 
 def _rebalance_choice_in_bar(bar: dict | None, band_index: int | None, tier_on: bool,
-                             min_move: float | None, *, min_days: int | None) -> str:
+                             min_move: float | None, *, min_days: int | None,
+                             wait_days: int | None = None) -> str:
     """
     Say how the filter bar shows the saved defaults' rebalancing at one band, or why it cannot.
 
     Part of the live-rule line, at the band and Tier floors setting where it
     says the bar shows the rule, for saved defaults that rebalance (add to
     held pairs and trim them, together, as the bar shows them). It reads the
-    grids the page script reads (gridAt, moveGridAt, untilGridAt). A minimum
-    counts as shown when some k and cap of the band has a chunk for it: its
-    own entry, or the rebalancing chunk where the cell is null (no minimum
-    changes that run), as chunkAt picks. A "Rebalance until" days limit
-    counts as shown likewise, at that minimum: its own entry, or the
-    movement chunk where its cell is null.
+    grids the page script reads (gridAt, moveGridAt, untilGridAt,
+    waitGridAt). A minimum counts as shown when some k and cap of the band
+    has a chunk for it: its own entry, or the rebalancing chunk where the
+    cell is null (no minimum changes that run), as chunkAt picks. A
+    "Rebalance until" days limit counts as shown likewise, at that minimum:
+    its own entry, or the movement chunk where its cell is null; and a wait
+    after a trade other than the run's own likewise, at that choice and
+    minimum: its own entry, or what the run's own wait shows there where
+    its cell is null.
 
     Args:
         bar (dict | None): _filter_payload's base block (the
-            "grid_rebalance*", "grid_move*" and "grid_maturity*" grids,
-            "moves" and "maturity"), or None without a filter bar.
+            "grid_rebalance*", "grid_move*", "grid_maturity*" and
+            "grid_wait*" grids, "moves", "maturity", "waits" and
+            "base_wait"), or None without a filter bar.
         band_index (int | None): The band's index in the bar (None with no bar).
         tier_on (bool): True for the Tier floors on grids, False for the off ones.
         min_move (float | None): The saved minimum price movement in dollars,
@@ -5373,18 +5399,26 @@ def _rebalance_choice_in_bar(bar: dict | None, band_index: int | None, tier_on: 
         min_days (int | None): Keyword-only. The saved "Rebalance until" days
             limit (BacktestSweep.live_rebalance_min_days_to_maturity), or None
             for none ("maturity").
+        wait_days (int | None): Keyword-only. The saved wait after a trade
+            in whole days (BacktestSweep.live_rebalance_wait_days), or None
+            when the run recorded none, which reads as the run's own wait.
+            None (default).
 
     Returns:
         str: 'choose Rebalance yes and Min. price movement "10c" in the
             filter bar to see it' ("any" with no minimum) on a page without
-            the "Rebalance until" choices; on a page with them, 'choose
-            Rebalance yes, Min. price movement "10c" and Rebalance until "7
-            days before" in the filter bar to see it' ("maturity" with no
-            days limit); "this page has no Rebalance view" when the grid
-            holds no chunk at the band; "this page cannot show that minimum
-            price movement"; or 'this page cannot show that "Rebalance until"
-            choice' for a days limit the page does not offer or holds no
-            chunk of at the band.
+            the "Rebalance until" choices or the other waits; on a page with
+            the choices, 'choose Rebalance yes, Min. price movement "10c" and
+            Rebalance until "7 days before" in the filter bar to see it'
+            ("maturity" with no days limit), and on one with the waits too,
+            the wait named last (', Rebalance until "maturity" and Wait after
+            a trade "2 days"'); "this page has no Rebalance view" when the
+            grid holds no chunk at the band; "this page cannot show that
+            minimum price movement"; 'this page cannot show that "Rebalance
+            until" choice' for a days limit the page does not offer or holds
+            no chunk of at the band; or "this page cannot show that wait
+            after a trade" for a wait other than the run's own that the page
+            does not offer or holds no chunk of there.
 
     Raises:
         Nothing. It only reads the bar's entries.
@@ -5414,67 +5448,115 @@ def _rebalance_choice_in_bar(bar: dict | None, band_index: int | None, tier_on: 
                 for cid, ids in zip(cells, move_cells, strict=False)):
             return "this page cannot show that minimum price movement"
         label = bar["moves"][place]["label"]
-    choices = f'Min. price movement "{label}"'
+    choices = [f'Min. price movement "{label}"']
+    # The minimum's place in a cell's [choice] row: 0 for no minimum
+    at = 0 if place is None else place + 1
+
+    def movement(cid, ids):
+        """
+        The movement view's chunk of one scenario at the saved minimum, as chunkAt picks it.
+
+        Args:
+            cid (int | None): The scenario's rebalancing chunk id.
+            ids (list | None): Its cell of the minimums' grid (None:
+                every minimum shows `cid`).
+
+        Returns:
+            int | None: The chunk id, or None where the page holds none.
+        """
+        if place is None or ids is None:
+            return cid
+        return ids[place] if place < len(ids) else None
+
+    # Without a minimum the minimums' grid is not read: every cell shows its own
+    move_cells = (move_row if move_row is not None
+                  else [[None] * len(cells) for cells in row])
+    # The saved days limit's place in the bar's choices (None for "maturity",
+    # which every page shows) and the band's row of the choices' grid
+    choice, until_row = None, None
     if min_days is not None:
         choice = next((i for i, entry in enumerate(bar.get("maturity") or [])
                        if entry["value"] == min_days), None)
         until = bar.get("grid_maturity" + suffix)
         until_row = until[band_index] if until is not None and band_index < len(until) else None
-        # The minimum's place in a cell's [choice] row: 0 for no minimum
-        at = 0 if place is None else place + 1
 
-        def movement(cid, ids):
-            """
-            The movement view's chunk of one scenario at the saved minimum, as chunkAt picks it.
+    def until_id(cid, ids, cell):
+        """
+        One scenario's chunk at the saved days limit and minimum, as chunkAt picks it.
 
-            Args:
-                cid (int | None): The scenario's rebalancing chunk id.
-                ids (list | None): Its cell of the minimums' grid (None:
-                    every minimum shows `cid`).
+        Args:
+            cid (int | None): The scenario's rebalancing chunk id.
+            ids (list | None): Its cell of the minimums' grid.
+            cell (list | None): Its cell of the "Rebalance until" grid
+                (None: every choice shows the movement chunk; always None
+                with no days limit).
 
-            Returns:
-                int | None: The chunk id, or None where the page holds none.
-            """
-            if place is None or ids is None:
-                return cid
-            return ids[place] if place < len(ids) else None
+        Returns:
+            int | None: The chunk id, or None where the page holds none.
+        """
+        if choice is None or cell is None:
+            return movement(cid, ids)
+        entries = cell[choice] if choice < len(cell) else None
+        return entries[at] if entries is not None and at < len(entries) else None
 
-        def until_id(cid, ids, cell):
-            """
-            One scenario's chunk at the saved days limit and minimum, as chunkAt picks it.
-
-            Args:
-                cid (int | None): The scenario's rebalancing chunk id.
-                ids (list | None): Its cell of the minimums' grid.
-                cell (list | None): Its cell of the "Rebalance until" grid
-                    (None: every choice shows the movement chunk).
-
-            Returns:
-                int | None: The chunk id, or None where the page holds none.
-            """
-            if cell is None:
-                return movement(cid, ids)
-            entries = cell[choice] if choice < len(cell) else None
-            return entries[at] if entries is not None and at < len(entries) else None
-
-        # Without a minimum the minimums' grid is not read: every cell shows its own
-        move_cells = (move_row if move_row is not None
-                      else [[None] * len(cells) for cells in row])
+    until_cells = (until_row if until_row is not None
+                   else [[None] * len(cells) for cells in row])
+    if min_days is not None:
         if choice is None or until_row is None or not any(
                 until_id(cid, ids, cell) is not None
                 for cells, mcells, ucells in zip(row, move_cells, until_row, strict=False)
                 for cid, ids, cell in zip(cells, mcells, ucells, strict=False)):
             return 'this page cannot show that "Rebalance until" choice'
-        until_label = bar["maturity"][choice]["label"]
-    else:
+        choices.append(f'Rebalance until "{bar["maturity"][choice]["label"]}"')
+    elif bar.get("grid_maturity") is not None:
         # No days limit is "maturity", named only where the page offers the
         # choices (elsewhere the select stays shut at it)
-        until_label = (_UNTIL_OPTION_MATURITY if bar.get("grid_maturity") is not None
-                       else None)
-    if until_label is None:
-        return f"choose Rebalance yes and {choices} in the filter bar to see it"
-    return (f'choose Rebalance yes, {choices} and Rebalance until "{until_label}" in the '
-            "filter bar to see it")
+        choices.append(f'Rebalance until "{_UNTIL_OPTION_MATURITY}"')
+    # The wait after a trade: the run's own is the select's first option,
+    # named only where the page offers the other waits (elsewhere the select
+    # stays shut at it); another is that wait's entry in the waits' grid at
+    # the saved choice and minimum, or what the run's own wait shows where
+    # the cell is null
+    base_wait = bar.get("base_wait")
+    if wait_days is not None and wait_days != base_wait:
+        wait_at = next((i for i, entry in enumerate(bar.get("waits") or [])
+                        if entry["value"] == wait_days), None)
+        waits = bar.get("grid_wait" + suffix)
+        wait_row = waits[band_index] if waits is not None and band_index < len(waits) else None
+        # The saved choice's place in a wait's rows: 0 for "maturity"
+        row_at = 0 if choice is None else choice + 1
+
+        def wait_id(cid, ids, ucell, wcell):
+            """
+            One scenario's chunk at the saved wait, days limit and minimum, as chunkAt picks it.
+
+            Args:
+                cid (int | None): The scenario's rebalancing chunk id.
+                ids (list | None): Its cell of the minimums' grid.
+                ucell (list | None): Its cell of the "Rebalance until" grid.
+                wcell (list | None): Its cell of the waits' grid (None:
+                    every wait shows the run's own wait's chunk).
+
+            Returns:
+                int | None: The chunk id, or None where the page holds none.
+            """
+            if wcell is None:
+                return until_id(cid, ids, ucell)
+            layer = wcell[wait_at] if wait_at < len(wcell) else None
+            entries = layer[row_at] if layer is not None and row_at < len(layer) else None
+            return entries[at] if entries is not None and at < len(entries) else None
+
+        if wait_at is None or wait_row is None or not any(
+                wait_id(cid, ids, ucell, wcell) is not None
+                for cells, mcells, ucells, wcells
+                in zip(row, move_cells, until_cells, wait_row, strict=False)
+                for cid, ids, ucell, wcell in zip(cells, mcells, ucells, wcells, strict=False)):
+            return "this page cannot show that wait after a trade"
+        choices.append(f'Wait after a trade "{bar["waits"][wait_at]["label"]}"')
+    elif bar.get("grid_wait") is not None and type(base_wait) is int:
+        choices.append(f'Wait after a trade "{_wait_option(base_wait)}"')
+    named = ["Rebalance yes", *choices]
+    return f"choose {', '.join(named[:-1])} and {named[-1]} in the filter bar to see it"
 
 
 def _live_close_note(sweep: BacktestSweep, bar: dict | None,
@@ -5686,7 +5768,8 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
     if rebalance_note and shown is not None:
         clause = _rebalance_choice_in_bar(
             bar, *shown, sweep.live_min_price_move,
-            min_days=sweep.live_rebalance_min_days_to_maturity)
+            min_days=sweep.live_rebalance_min_days_to_maturity,
+            wait_days=getattr(sweep, "live_rebalance_wait_days", None))
         # The bar never shows rebalancing together with selling (Sell is shut
         # while Rebalance is yes): with selling saved too, a page that holds
         # rebalancing runs still cannot show them beside it; a page with none
@@ -7270,16 +7353,14 @@ _TIER_SELECT_TITLE = (
     f"live trading follows {_LIVE_TIER_FLOORS_READ}.")
 
 # The filter bar's "Rebalance" options: the run as simulated (no), or the same
-# scenario re-simulated so that, at every weekly run, a held pair is brought
-# back to its Kelly size (the share of the portfolio the Kelly rule gives it):
-# topped up when it has room below that size, sold down when it has grown past
-# it (BacktestSweep.rebalance_sweep, whose runs always do both). Short menu
-# words; the select's title carries the detail (_rebalance_select_title).
+# scenario re-simulated so that, every day, a held pair is brought back to its
+# Kelly size (the share of the portfolio the Kelly rule gives it): topped up
+# when it has room below that size, sold down when it has grown past it
+# (BacktestSweep.rebalance_sweep, whose runs always do both, checking held
+# pairs every day as a live run checks them at every scheduled run). Short
+# menu words; the select's title carries the detail (_rebalance_select_title).
 _REBALANCE_OPTION_NO = "no"
 _REBALANCE_OPTION_YES = "yes"
-# Days between two of the backtest's weekly runs: a wait after a trade no
-# longer than this never holds an add-on or a trim back on the page
-_DAYS_BETWEEN_WEEKLY_RUNS = timedelta(weeks=1).days
 
 
 def _rebalance_select_title(days) -> str:
@@ -7296,21 +7377,20 @@ def _rebalance_select_title(days) -> str:
             as it stands.
 
     Returns:
-        str: The rule in plain words: the wait (at a week or less, that it
-            never holds anything back here) and, when there is one, how a
-            live run counts it before an add-on or a trim; the Min. price
-            movement it can also wait for; that Sell is shut while it is yes;
-            what the live dashboard's Trading tab follows; and the sections
-            that always show it as no.
+        str: The rule in plain words: that held pairs are checked every day
+            while new pairs are bought at the weekly run; the wait and, when
+            there is one, how a live run counts it before an add-on or a
+            trim; the Min. price movement it can also wait for; that Sell is
+            shut while it is yes; what the live dashboard's Trading tab
+            follows; and the sections that always show it as no.
     """
     try:
-        # No wait, a one-day wait, and whether the week between runs covers it
+        # No wait, and a one-day wait
         none, one = bool(days == 0), bool(days == 1)
-        covered = bool(days <= _DAYS_BETWEEN_WEEKLY_RUNS)
     except (TypeError, ValueError, ArithmeticError):
         # Not comparable with a number of days (a decimal NaN raises
         # ArithmeticError): claim nothing about it
-        none = one = covered = False
+        none = one = False
     if none:
         wait = "however recently it was last traded"
         # No wait for a live run to count either
@@ -7318,24 +7398,23 @@ def _rebalance_select_title(days) -> str:
     else:
         passed = "day has" if one else "days have"
         wait = (f"once at least {days} {passed} passed since its last trade (its purchase, "
-                "an add-on or a trim)")
+                "an add-on or a trim; Wait after a trade picks another wait where the page "
+                "offers it)")
         # A live run reads a pair's trades from Kalshi's list of the account's
         # fills, before an add-on and before a trim alike
         live = ("A live run waits this way before an add-on or a trim, counting calendar "
                 "days on the bot's own clock from the last fill of any sort on the pair's "
                 "markets, a trade by hand included. ")
-    weekly = (f" Weekly runs are {_DAYS_BETWEEN_WEEKLY_RUNS} days apart, so the wait never "
-              "holds anything back here." if covered and not none else "")
-    return ("no: a pair is bought once and held as it is. yes: at each weekly run a held "
-            "pair is topped up to its Kelly size when it has room, and sold down to it when "
-            f"it has grown past it, {wait} and, with a Min. price movement, once its price "
-            f"has moved that far up or down.{weekly} Each added purchase and each part sold "
-            f"counts as a trade of its own. {live}While yes, Sell is set to no selling (the "
-            "two are not simulated together). From a page that simulated rebalancing, the "
-            "Trading tab follows this choice and the Min. price movement shown; from any "
-            "other page it keeps the saved ones. With yes, from a page that simulated "
-            "selling, it proposes no live selling. The Scenario Explorer and Interval "
-            "Discount sections always show it as no.")
+    return ("no: a pair is bought once and held as it is. yes: every day a held pair is "
+            "topped up to its Kelly size when it has room, and sold down to it when it has "
+            f"grown past it, {wait} and, with a Min. price movement, once its price has moved "
+            "that far up or down; new pairs are still bought at the weekly run alone. Each "
+            f"added purchase and each part sold counts as a trade of its own. {live}While "
+            "yes, Sell is set to no selling (the two are not simulated together). From a "
+            "page that simulated rebalancing, the Trading tab follows this choice and the "
+            "Min. price movement shown; from any other page it keeps the saved ones. With "
+            "yes, from a page that simulated selling, it proposes no live selling. The "
+            "Scenario Explorer and Interval Discount sections always show it as no.")
 
 
 # Beside the select when the page keeps it shut, by the payload's
@@ -7515,6 +7594,110 @@ def _until_reach(move_view: bool, explorer: bool) -> str:
             f"them, and {sections} no rebalancing.")
 
 
+# The "Wait after a trade" select after "Rebalance until": how many days a held
+# pair must go without a trade before it is topped up or sold down. Its
+# options are the run's own wait (backtester.REBALANCE_MIN_DAYS_SINCE_TRADE,
+# the Rebalance view's runs) and the other waits the family worked out
+# (_wait_option names each, as the Trading tab does), its hover text, and the
+# note beside it when the page shows Rebalance without the other waits, by the
+# payload's "wait_state"
+_WAIT_TITLE = (
+    "Used only while Rebalance is yes. A held pair is topped up or sold down only once at "
+    "least this many calendar days have passed since its last trade: its purchase, an "
+    "add-on or a trim. Held pairs are checked every day, so a shorter wait lets a "
+    "rebalance come sooner after a trade. From a page with these choices, the Trading tab "
+    "follows the wait shown; from any other page it keeps the saved one.")
+_WAIT_NOTES = {
+    "not simulated": "(only the run's own wait was simulated in this backtest)",
+    "unavailable": "(not available on this page; see the log)",
+}
+
+
+def _wait_option(days: int) -> str:
+    """
+    Name a wait after a trade as the select's option, and the Trading tab, name it.
+
+    The words of the live settings (config._rebalance_wait_text). The base
+    block ships it as each wait's "label" (_filter_payload's "waits" and
+    "base_wait").
+
+    Args:
+        days (int): A wait of config.REBALANCE_WAIT_DAYS_CHOICES, in whole days.
+
+    Returns:
+        str: "1 day" for 1, else "<days> days".
+    """
+    return _config._rebalance_wait_text(days)
+
+
+def _wait_phrase(days: int) -> str:
+    """
+    Name a wait after a trade as it follows the Rebalance phrases in a scenario's summary.
+
+    The words are the backtester's own (backtester._wait_label), so the
+    page names a run as that run's log line does. The base block ships it as
+    each other wait's "phrase".
+
+    Args:
+        days (int): A wait of RebalanceSweep.wait_days.
+
+    Returns:
+        str: ", waiting <days> days after a trade" (", waiting 1 day after
+            a trade" for 1).
+    """
+    return _backtester._wait_label(days)
+
+
+def _wait_reach(move_view: bool, maturity_view: bool, explorer: bool) -> str:
+    """
+    The summary line's reach sentence on a page that shows the other waits after a trade.
+
+    It takes the place of _until_reach's, _MOVE_REACH's or
+    _REBALANCE_REACH's sentence and names every held-pair select the page
+    shows, since all of them reach the same sections.
+
+    Args:
+        move_view (bool): Whether the page also shows the minimum price movements.
+        maturity_view (bool): Whether it shows the "Rebalance until" choices.
+        explorer (bool): Whether the page carries the Scenario Explorer grid
+            (without it the sentence names the Interval Discount section alone).
+
+    Returns:
+        str: e.g. 'Rebalance, Min. price movement, "Rebalance until" and Wait
+            after a trade change the trade sections only; the k̂ figures do
+            not depend on them, and the Scenario Explorer and Interval
+            Discount sections always show no rebalancing.'
+    """
+    names = (["Rebalance"] + (["Min. price movement"] if move_view else [])
+             + (['"Rebalance until"'] if maturity_view else []))
+    selects = f"{', '.join(names)} and Wait after a trade"
+    sections = ("the Scenario Explorer and Interval Discount sections always show" if explorer
+                else "the Interval Discount section always shows")
+    return (f"{selects} change the trade sections only; the k̂ figures do not depend on "
+            f"them, and {sections} no rebalancing.")
+
+
+def _wait_sync_note(days: int) -> str:
+    """
+    The grey note beside the Exclude menus when the saved live defaults wait after a trade other than the run's own.
+
+    Shown only on a page with the other waits (_filter_bar_html), whose bar
+    the Trading tab follows: the select opens at the run's own wait, so
+    left there it proposes that wait in place of the saved one.
+
+    Args:
+        days (int): The saved wait (BacktestSweep.live_rebalance_wait_days,
+            as _sync_target's "live_rebalance_wait" carries it).
+
+    Returns:
+        str: e.g. 'The live defaults wait 2 days after a trade; with Wait
+            after a trade "7 days" here, the Trading tab proposes 7 days.'
+    """
+    own = _wait_option(_backtester.REBALANCE_MIN_DAYS_SINCE_TRADE)
+    return (f"The live defaults wait {_wait_option(days)} after a trade; with Wait after a "
+            f'trade "{own}" here, the Trading tab proposes {own}.')
+
+
 # Beside the Exclude menus on a page with the Rebalance view, when the saved
 # live defaults rebalance (live_rebalance is on): the Trading tab follows the
 # choice shown, and Rebalance no proposes turning it off
@@ -7655,8 +7838,9 @@ _CLOSE_LABEL = "Skip if closing within"
 _CLOSE_TITLE = (
     "The bot doesn't buy a pair, or add to one, when either contract stops trading within "
     "this many days of the moment it looks; off buys however soon they close. Sales and "
-    "trims are never held back. This backtest looks at each weekly entry checkpoint and "
-    "judges a contract on its scheduled close or, where none is known, on the start "
+    "trims are never held back. This backtest looks at each weekly entry checkpoint (and, "
+    "with rebalancing, at each day's check before an add-on) and judges a contract on its "
+    "scheduled close or, where none is known, on the start "
     "(00:00 UTC) of the last day its wording names; a live run reads Kalshi's listed close "
     "time.")
 _CLOSE_TITLE_CHOICES = (
@@ -8120,7 +8304,8 @@ _SYNC_BLOCKED_TEXT = {
 # words of the table on the Trading tab (config.live_setting_text): a size
 # cap as a percentage ("sync_percent", "sync_cap_full" for no cap), a
 # minimum price movement in cents ("sync_cents"), a "Rebalance until" limit
-# as days before maturity ("sync_until_one", "sync_until_many"), a sell
+# as days before maturity ("sync_until_one", "sync_until_many"), a wait
+# after a trade as days ("sync_wait_one", "sync_wait_many"), a sell
 # level as its share of the potential profit ("sync_sell_value"), a spread
 # band as its two ends ("sync_band_value", each end as the shortest number
 # that reads back as it: 0, not the query's 0.0) or "sync_band_none" for 0 to
@@ -8145,7 +8330,7 @@ _SYNC_APPLY_TEXT = {
     "sync_fields": {"band": "Spread band", "tier": "Tier floors", "k": "k",
                     "cap": "Size cap", "rebalance": "Rebalance",
                     "move": "Min. price movement", "until": "Rebalance until",
-                    "sell": "Sell", "days": "Min. days to maturity",
+                    "wait": "Wait after a trade", "sell": "Sell", "days": "Min. days to maturity",
                     "category": _MENU_CAT_LABEL, "tag": _MENU_TAG_LABEL},
     "sync_band_value": "{low}-{high}",
     "sync_band_none": live_setting_text("spread_band", (0.0, 1.0)),
@@ -8154,6 +8339,8 @@ _SYNC_APPLY_TEXT = {
     "sync_cents": "{n}c",
     "sync_until_one": live_setting_text("rebalance_min_days_to_maturity", 1),
     "sync_until_many": "{n} days before maturity",
+    "sync_wait_one": live_setting_text("rebalance_wait_days", 1),
+    "sync_wait_many": "{n} days",
     "sync_sell_value": "{n}% of potential profit",
     "sync_on": _REBALANCE_OPTION_YES,
     "sync_off": "off",
@@ -8262,7 +8449,7 @@ def _sync_target(sweep: BacktestSweep | None, start_date: date, today: date) -> 
     The bar tells the live dashboard's tab page its settings as the trading
     page's query (its spread band, Tier floors choice, k, size cap,
     "Skip if closing within" choice, Rebalance choice, Min. price movement,
-    "Rebalance until" choice, Sell
+    "Rebalance until" choice, wait after a trade, Sell
     level and Min. days to maturity, each category ticked in the Exclude
     categories menu as a category live runs must not trade, and each tag
     ticked in the Exclude tags menu as a tag they must not trade); this is
@@ -8276,7 +8463,8 @@ def _sync_target(sweep: BacktestSweep | None, start_date: date, today: date) -> 
         sweep (BacktestSweep | None): The run's sweep, read for its
             same-event ladder setting beside config.py's, and for what it
             recorded of the saved live defaults: whether they rebalance
-            (and their "Rebalance until" days limit), whether they sell, and
+            (and their "Rebalance until" days limit and wait after a trade),
+            whether they sell, and
             the categories and tags they exclude. None for a page built
             without one.
         start_date (date): The backtest's first day (the Period line's).
@@ -8300,6 +8488,11 @@ def _sync_target(sweep: BacktestSweep | None, start_date: date, today: date) -> 
             neither: the note on a page with the "Rebalance until" choices
             shows only with a limit, since "maturity" proposes turning it
             off);
+            "live_rebalance_wait" (their wait after a trade in whole days,
+            as the run recorded it, when they rebalance; None for saved
+            defaults that do not rebalance and for a run that recorded none:
+            the note on a page with the other waits shows only when it
+            differs from the run's own, which the select opens at);
             "live_sells" (whether they sell: the Sell view's note shows only then);
             "live_exclusions" (the categories they exclude, as a list, or None)
             and "live_tag_exclusions" (the tags they exclude, likewise): the
@@ -8340,6 +8533,9 @@ def _sync_target(sweep: BacktestSweep | None, start_date: date, today: date) -> 
         # A days limit counts only with rebalancing on, as the live settings hold it
         "live_rebalance_until": (getattr(sweep, "live_rebalance_min_days_to_maturity", None)
                                  if rebalances else None),
+        # The same for the wait after a trade
+        "live_rebalance_wait": (getattr(sweep, "live_rebalance_wait_days", None)
+                                if rebalances else None),
         "live_sells": getattr(sweep, "live_sell_at", None) is not None,
         "live_exclusions": _recorded_names(getattr(sweep, "live_exclude_categories", None)),
         "live_tag_exclusions": _recorded_names(getattr(sweep, "live_exclude_tags", None)),
@@ -8474,8 +8670,8 @@ class _GridSource:
             here: they are simulated in worker processes, level by level.
         rebalance_cell: Callable (band, k) -> {cap: {population:
             SweepPoint}} — the same cell simulated with held pairs
-            rebalanced: topped up to their Kelly size and sold down to it
-            at each weekly run (BacktestSweep.rebalance_sweep's tier-on
+            rebalanced: topped up to their Kelly size and sold down to it,
+            checked every day (BacktestSweep.rebalance_sweep's tier-on
             sweep, run as the walk reads it, so it may raise); None when the
             page has no Rebalance view (_with_rebalance).
         rebalance_off_cell: The same over a binding band's tier-floors-off
@@ -8531,6 +8727,26 @@ class _GridSource:
             "reused" and "same" counts maturity_cell's reads have added up
             for that setting, read only for the walk's log; empty until a
             cell is read.
+        wait_days (tuple[int, ...]): The waits after a trade the Rebalance
+            family covers besides its own
+            (backtester.RebalanceSweep.wait_days), whole days, ascending:
+            with one, a held pair is topped up or sold down only once that
+            many days have passed since its last trade. Empty when the
+            family carries none, or the page has no Rebalance view.
+        wait_cell: Callable (band, k, tier floors off, caps) -> an iterator
+            of (wait, "Rebalance until" choice or None, minimum price
+            movement or None, {cap: SweepPoint | SameWait}): every wait of
+            wait_days, ascending, at every choice ("maturity" first, then
+            maturity_days) and every minimum (none first, then moves), over
+            the caps named (backtester.RebalanceSweep.wait_grid). A
+            SweepPoint is the "all" point of a run simulated there; a
+            SameWait(w, d, m) says the cap's run is the point yielded earlier
+            at wait w, choice d and minimum m. The runs are simulated as the
+            iterator is read, so it may raise. None without wait_days.
+        wait_stats (dict): Tier floors off (bool) -> the "simulated",
+            "reused" and "same" counts wait_cell's reads have added up for
+            that setting, read only for the walk's log; empty until a cell
+            is read.
         close_days (tuple[int, ...]): The other "Skip if closing within"
             choices the run worked out (backtester.CloseSweep.days: every
             choice of the menu but the run's own, in whole days, ascending,
@@ -8580,6 +8796,9 @@ class _GridSource:
     maturity_days: tuple[int, ...] = ()
     maturity_cell: Callable | None = None
     maturity_stats: dict = field(default_factory=dict)
+    wait_days: tuple[int, ...] = ()
+    wait_cell: Callable | None = None
+    wait_stats: dict = field(default_factory=dict)
     close_days: tuple[int, ...] = ()
     close_own: int | None = None
     close_attached: tuple[int, ...] = ()
@@ -8840,7 +9059,11 @@ def _with_rebalance(source: "_GridSource", sweep: BacktestSweep | None) -> "_Gri
     maturity_days) gives the grid those and maturity_cell, the reader of one
     cell at every choice and minimum (the family's maturity_grid), whose
     counts add up in maturity_stats; one without them, or a stand-in with no
-    such attribute, gets no such reader either.
+    such attribute, gets no such reader either. A family that carries other
+    waits after a trade (its wait_days) gives the grid those and wait_cell,
+    the reader of one cell at every wait, choice and minimum (the family's
+    wait_grid), whose counts add up in wait_stats; one without them gets
+    none.
 
     The grid's off_fallback (the eager tier-off lookup the walk swaps in when
     a tier-floors-off cell fails) is re-wrapped to keep the family, so the
@@ -8855,8 +9078,9 @@ def _with_rebalance(source: "_GridSource", sweep: BacktestSweep | None) -> "_Gri
         _GridSource: The source itself when there is no family, no band or
             no fit; else a copy carrying rebalance_cell (and
             rebalance_off_cell), their sweeps, the events the family's trades
-            can carry and, when the family covers minimum price movements
-            or "Rebalance until" choices, those and their readers.
+            can carry and, when the family covers minimum price movements,
+            "Rebalance until" choices or other waits after a trade, those and
+            their readers.
     """
     family = getattr(sweep, "rebalance_sweep", None) if sweep is not None else None
     if family is None or source.bands == (None,):
@@ -8877,6 +9101,8 @@ def _with_rebalance(source: "_GridSource", sweep: BacktestSweep | None) -> "_Gri
             moves = tuple(getattr(family, "min_moves", ()) or ())
             # ... and its "Rebalance until" choices, read the same way
             days = tuple(getattr(family, "maturity_days", ()) or ())
+            # ... and its other waits after a trade
+            waits = tuple(getattr(family, "wait_days", ()) or ())
     except Exception:
         logging.warning("The Rebalance simulations could not be read; the filter bar's "
                         "Rebalance select stays disabled", exc_info=True)
@@ -8984,11 +9210,34 @@ def _with_rebalance(source: "_GridSource", sweep: BacktestSweep | None) -> "_Gri
                                     caps=[cap for cap in source.caps if cap in starts],
                                     starts=starts, stats=maturity_stats.setdefault(off, {}))
 
+    # The same for its other waits after a trade
+    wait_stats: dict = {}
+
+    def wait_cell(band, k, off, caps):
+        """
+        One (band, k)'s rebalancing runs at every other wait after a trade, "Rebalance until" choice and minimum, at the caps named.
+
+        Args:
+            band: The cell's band.
+            k: The cell's k.
+            off: Whether the tier floors are off (a band the tiers bind at).
+            caps: The caps to read: those the cell has a rebalancing point at.
+
+        Returns:
+            Iterator: (wait, choice, minimum, {cap: SweepPoint | SameWait})
+                per wait, choice and minimum, ascending
+                (backtester.RebalanceSweep.wait_grid). A run is simulated
+                when its step is read, so reading it may raise.
+        """
+        return family.wait_grid(band, k, tier_floors=not off, caps=caps,
+                                stats=wait_stats.setdefault(off, {}))
+
     fields = {"rebalance_cell": rebalance_cell, "rebalance_off_cell": rebalance_off_cell,
               "rebalance_sweeps": sweeps, "events": source.events | found, "moves": moves,
               "move_cell": move_cell if moves else None, "move_stats": move_stats,
               "maturity_days": days, "maturity_cell": maturity_cell if days else None,
-              "maturity_stats": maturity_stats}
+              "maturity_stats": maturity_stats, "wait_days": waits,
+              "wait_cell": wait_cell if waits else None, "wait_stats": wait_stats}
     attached = dataclasses.replace(source, **fields)
     if source.off_fallback is None:
         return attached
@@ -10024,6 +10273,92 @@ def _walk_maturity_cells(source: _GridSource, takers: list,
     return None
 
 
+def _walk_wait_cells(source: _GridSource, takers: list,
+                     axis_end: pd.Timestamp | None, records: dict) -> Exception | None:
+    """
+    Hand every other wait after a trade of every Rebalance scenario, at every "Rebalance until" choice and minimum price movement, to the visitors that take it.
+
+    The cells are the ones the Rebalance walk read (the keys of `records`),
+    in the same order: each Tier floors setting in turn, one (band, k) at a
+    time, over the caps that cell has a rebalancing point at. A cell is read
+    one (wait, choice, minimum) at a time (source.wait_cell — the family
+    simulates the runs that differ as each step is read): each wait
+    ascending, in each the choices ("maturity" first, then each of
+    source.maturity_days) and in each choice no minimum, then every minimum
+    ascending. At each step every simulated point's curve is cut to the
+    page's axis (_cut_to_axis) and every cap's entry — the cut point, or the
+    SameWait naming the run that cap repeats — is handed to each visitor's
+    wait(band index, k index, cap index, wait index, choice place, minimum
+    place, entry, off=...), the primary cap first; the choice's place is 0
+    for "maturity" and i + 1 for source.maturity_days[i], and the minimum's
+    0 for no minimum and i + 1 for source.moves[i]. Only one step's points
+    are alive at a time. A cell in which the Rebalance walk found no point
+    has nothing to read and is passed over.
+
+    Args:
+        source (_GridSource): The grid (its wait_cell is not None).
+        takers (list): The visitors with a `wait` method.
+        axis_end (pd.Timestamp | None): The page's last date.
+        records (dict): (tier floors off, band index, k index) -> {cap: ...},
+            as _walk_rebalance_cells recorded it: only its keys and caps are
+            read.
+
+    Returns:
+        Exception | None: The exception reading a cell raised, which stops
+            this phase — a run that could not be simulated, or a wait,
+            choice or minimum the grid does not name; None when every cell
+            was visited, or when every visitor had failed and the rest were
+            left unread.
+    """
+    pc = source.primary[2]
+    caps = [pc] + [ci for ci in range(len(source.caps)) if ci != pc]
+    waits = {days: wi for wi, days in enumerate(source.wait_days)}
+    untils = {None: 0, **{days: di + 1 for di, days in enumerate(source.maturity_days)}}
+    places = {None: 0, **{move: mi + 1 for mi, move in enumerate(source.moves)}}
+    # Each setting's cells, in the order the Rebalance walk read them
+    settings: dict[bool, list] = {}
+    for (off, bi, ki), by_cap in records.items():
+        settings.setdefault(off, []).append((bi, ki, list(by_cap)))
+    for off, cells in settings.items():
+        step = max(1, math.ceil(len(cells) / _WALK_PROGRESS_LINES))
+        for done, (bi, ki, wanted) in enumerate(cells, 1):
+            if all(getattr(visit, "failed", False) for visit in takers):
+                # A visitor that has failed keeps nothing it is handed, so
+                # no further run is simulated for it
+                return None
+            try:
+                steps = (source.wait_cell(source.bands[bi], source.ks[ki], off, wanted)
+                         if wanted else ())
+                for wait, days, move, by_cap in steps:
+                    wi, ui, mi = waits[wait], untils[days], places[move]
+                    # A SameWait holds no curve: only the simulated points are cut
+                    cut = _cut_to_axis({cap: {_ALL_VIEW: entry} for cap, entry in by_cap.items()
+                                        if not isinstance(entry, SameWait)}, axis_end)
+                    entries = {cap: cut[cap][_ALL_VIEW] if cap in cut else entry
+                               for cap, entry in by_cap.items()}
+                    del by_cap, cut
+                    for ci in caps:
+                        if source.caps[ci] in entries:
+                            for visit in takers:
+                                visit.wait(bi, ki, ci, wi, ui, mi, entries[source.caps[ci]],
+                                           off=off)
+                    # One step's points at a time: gone before the next is simulated
+                    del entries
+            except Exception as exc:
+                return exc
+            if done % step == 0 or done == len(cells):
+                counts = source.wait_stats.get(off, {})
+                logging.info("Dashboard: %d/%d %s read from the waits after a trade%s (%d "
+                             "cap points simulated, %d shared across caps, %d the same run as "
+                             "a shorter wait, fewer days or a lower minimum so far)",
+                             done, len(cells),
+                             "binding band x k cells" if off else "band x k cells",
+                             " with the tier floors off" if off else "",
+                             counts.get("simulated", 0), counts.get("reused", 0),
+                             counts.get("same", 0))
+    return None
+
+
 def _walk_close_cells(source: _GridSource, takers: list, axis_end: pd.Timestamp | None,
                       days: int) -> Exception | None:
     """
@@ -10133,8 +10468,18 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     without them, and `reset_maturity(grid)` on each taker — while the
     Rebalance and Min. price movement views keep their chunks and grids. A
     grid whose "Rebalance until" choices were not read to the end, for any
-    reason, is returned without them, so no page shows a view of them that
-    was never built. Last, each other "Skip if closing within" choice the
+    reason, is returned without them (and without the other waits after a
+    trade, which sit at every choice), so no page shows a view of them that
+    was never built. Then, when the family carries other waits after a trade
+    (source.wait_cell), its cells were walked and so were their minimums and
+    choices (where it has any), every one of those cells is read again at
+    each wait, choice and minimum for the visitors with a `wait` method
+    (_walk_wait_cells). A cell that raises there costs the waits alone — ONE
+    WARNING (with the traceback), the grid returned without them, and
+    `reset_wait(grid)` on each taker — while every earlier view keeps its
+    chunks and grids; a grid whose waits were not read to the end, for any
+    reason, is returned without them. A failure that costs the minimums or
+    the choices costs the waits too. Last, each other "Skip if closing within" choice the
     grid carries (source.close_attached), one at a time, ascending, for the
     visitors with a `close` method (_walk_close_cells: its tier-on cells,
     then its binding bands' tier-off cells). These are the last cells to
@@ -10165,6 +10510,10 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             place, SweepPoint | SameMaturity, off=bool) method taking each
             "Rebalance until" choice of those cells, with a
             reset_maturity(grid) method dropping what maturity() built — and
+            a wait(band index, k index, cap index, wait index, choice place,
+            minimum place, SweepPoint | SameWait, off=bool) method taking
+            each other wait after a trade of those cells, with a
+            reset_wait(grid) method dropping what wait() built — and
             a close(choice, band index, k index, cap index, {population:
             SweepPoint}, off=bool) method taking each cell of the other
             "Skip if closing within" choices, with a reset_close(grid,
@@ -10177,8 +10526,9 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             the walk, else None; and the grid walked — the source, its
             off_fallback when the tier-off size-cap sweep could not be read,
             and without the Rebalance family, or that family's minimum price
-            movements or "Rebalance until" choices, when it could not be
-            simulated, and without each other "Skip if closing within"
+            movements, "Rebalance until" choices or other waits after a
+            trade, when it could not be simulated, and without each other
+            "Skip if closing within"
             choice that could not be read to the end.
     """
     error = _walk_cells(source, visitors, axis_end)
@@ -10209,9 +10559,14 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     # choices start from, filled as those cells (and then their minimums) are
     # walked; None on a grid that carries neither
     records: dict | None = ({} if (source.move_cell is not None
-                                   or source.maturity_cell is not None) else None)
-    # The grid without the "Rebalance until" choices: no reader, no counts
-    no_choices = {"maturity_days": (), "maturity_cell": None, "maturity_stats": {}}
+                                   or source.maturity_cell is not None
+                                   or source.wait_cell is not None) else None)
+    # The grid without the other waits after a trade: no reader, no counts.
+    # Their cells sit at every "Rebalance until" choice and minimum, so they
+    # go whenever either of those views goes
+    no_waits = {"wait_days": (), "wait_cell": None, "wait_stats": {}}
+    # The grid without the "Rebalance until" choices (or the waits): no reader, no counts
+    no_choices = {"maturity_days": (), "maturity_cell": None, "maturity_stats": {}, **no_waits}
     if source.rebalance_cell is not None and rebalance_takers:
         error = _walk_rebalance_cells(source, rebalance_takers, axis_end, records)
         if error is not None:
@@ -10252,6 +10607,9 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     # below: dropping these chunks drops nothing else
     maturity_takers = [visit for visit in move_takers
                        if hasattr(visit, "maturity") and not getattr(visit, "failed", False)]
+    # Whether the "Rebalance until" choices are in hand for the waits after a
+    # trade, which sit at every choice (a grid with no choice has none to read)
+    had_choices = source.maturity_cell is not None
     chosen = False
     if (source.rebalance_cell is not None and source.maturity_cell is not None and moved
             and maturity_takers):
@@ -10266,12 +10624,36 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
                             '"Rebalance until" select stays disabled', exc_info=error)
     if source.maturity_cell is not None and not chosen:
         # Choices that were not read to the end (a failure, or no visitor left
-        # to read them) leave the page no view of them
+        # to read them) leave the page no view of them, nor of the waits
         source = dataclasses.replace(source, **no_choices)
         for visit in visitors:
             reset_maturity = getattr(visit, "reset_maturity", None)
             if reset_maturity is not None:
                 reset_maturity(source)
+    # Then the other waits after a trade, at every choice and minimum: packed
+    # after the "Rebalance until" choices and before the other "Skip if
+    # closing within" choices, so dropping them cuts into nothing earlier
+    wait_takers = [visit for visit in (maturity_takers if had_choices else move_takers)
+                   if hasattr(visit, "wait") and not getattr(visit, "failed", False)]
+    waited = False
+    if (source.rebalance_cell is not None and source.wait_cell is not None and moved
+            and (chosen or not had_choices) and wait_takers):
+        error = _walk_wait_cells(source, wait_takers, axis_end, records)
+        if error is None:
+            # Read to the end, unless every taker failed and the rest was left unread
+            waited = not all(getattr(visit, "failed", False) for visit in wait_takers)
+        else:
+            # Costs the waits alone: every earlier view keeps what it built
+            logging.warning("A simulation of another wait after a trade failed; the filter "
+                            "bar's Wait after a trade select offers the run's own wait alone",
+                            exc_info=error)
+    if source.wait_cell is not None and not waited:
+        # Waits that were not read to the end leave the page no view of them
+        source = dataclasses.replace(source, **no_waits)
+        for visit in visitors:
+            reset_wait = getattr(visit, "reset_wait", None)
+            if reset_wait is not None:
+                reset_wait(source)
     # Last, the other "Skip if closing within" choices, one at a time and
     # ascending: the last cells to pack a chunk, each choice after the one
     # before it, so dropping one choice's chunks cuts into nothing else
@@ -11209,6 +11591,17 @@ class _ChunkVisitor:
     cells packed and leaves everything else, the Rebalance and movement
     grids included, as it was.
 
+    Each other wait after a trade of a Rebalance cell, at each "Rebalance
+    until" choice and minimum price movement, that the walk hands to `wait`
+    is filed in grids_wait, one chunk id per (wait, choice, minimum): a run
+    simulated there is packed the same way, and a run that repeats another
+    (backtester.SameWait) stores the id this cell stored for that run, with
+    nothing packed. wait_grid() and wait_off_grid() read those grids for the
+    page, a cell null where every wait at every choice and minimum shows the
+    run's own wait. They are packed after the "Rebalance until" choices and
+    before the other "Skip if closing within" choices, so reset_wait() drops
+    what these cells packed and leaves everything else as it was.
+
     Each cell of another "Skip if closing within" choice (one the run worked
     out besides its own: off, 3, 7 or 14 days) that the walk hands to
     `close` is packed the same way (its own run, priced at the cell's k,
@@ -11228,7 +11621,7 @@ class _ChunkVisitor:
     _ChunkParkError passes every handler here, and the build stops.
 
     Every cut the walk makes (reset, reset_off, reset_rebalance, reset_move,
-    reset_maturity, reset_close, a failure) shortens the list of chunks
+    reset_maturity, reset_wait, reset_close, a failure) shortens the list of chunks
     alone, placeholders included; the files of parked chunks it drops stay
     in the parking folder, where nothing moves them, and go with it, and an
     id handed out again parks the new chunk over the dropped one's file.
@@ -11262,6 +11655,13 @@ class _ChunkVisitor:
             choices those of source.maturity_days and the places 0 for no
             minimum and i + 1 for source.moves[i]; empty when the grid
             carries no choice.
+        grids_wait (dict): The same keys -> [band][k][cap] -> None until
+            the cell's other waits after a trade are read, then [wait
+            index][choice place][minimum place] -> chunk id (None for one
+            not read), the waits those of source.wait_days, the choice
+            places 0 for "maturity" and i + 1 for source.maturity_days[i],
+            and the minimum places as in grids_maturity; empty when the grid
+            carries no other wait.
         grids_close (dict): "Skip if closing within" choice (whole days, 0
             for off) -> [band][k][cap] -> chunk id or None, for that
             choice's tier-on cells; one per choice of source.close_attached,
@@ -11329,8 +11729,8 @@ class _ChunkVisitor:
         Start again for a grid: its labels, an empty grid, no chunk.
 
         Every grid starts empty (all None) on the grid's axes: the tier-on
-        grid, the tier-off one, the Rebalance, movement and "Rebalance
-        until" ones, and, per other "Skip if closing within" choice in
+        grid, the tier-off one, the Rebalance, movement, "Rebalance until"
+        and wait-after-a-trade ones, and, per other "Skip if closing within" choice in
         source.close_attached, grids_close[choice] for its tier-on cells and,
         on a grid with the tier-floors-off view, grids_close_off[choice] for
         its binding bands' tier-off cells.
@@ -11369,6 +11769,12 @@ class _ChunkVisitor:
             {} if source.maturity_cell is None else
             {key: [[[None] * len(source.caps) for _ in source.ks] for _ in source.bands]
              for key in self.grids_rebalance})
+        # ... and at every other wait after a trade, choice and minimum: empty
+        # on a grid that carries no other wait
+        self.grids_wait: dict[bool, list] = (
+            {} if source.wait_cell is None else
+            {key: [[[None] * len(source.caps) for _ in source.ks] for _ in source.bands]
+             for key in self.grids_rebalance})
         # Each other "Skip if closing within" choice's grids: one per choice
         # the walk will read, tier on, and the tier-off ones only on a grid
         # with the tier-floors-off view
@@ -11390,7 +11796,9 @@ class _ChunkVisitor:
         # ("move<i>", or "move<i>_off"), since one minimum's lists are gone
         # before the next minimum's are made; so has each "Rebalance until"
         # choice at each minimum ("maturity<days>_<place>", or with "_off"),
-        # and each other "Skip if closing within" choice under each Tier
+        # each other wait at each choice and minimum ("wait<days>_<choice
+        # place>_<minimum place>", or with "_off"), and each other "Skip if
+        # closing within" choice under each Tier
         # floors setting ("close<days>", or "close<days>_off")
         self._cell: tuple[str, int, int] | None = None
         self._keys: dict[tuple[int, float | None], str] = {}
@@ -11403,6 +11811,8 @@ class _ChunkVisitor:
         self._move_mark: tuple[int, int] | None = None
         # ... and for the first "Rebalance until" choice packed, for reset_maturity
         self._maturity_mark: tuple[int, int] | None = None
+        # ... and for the first other wait after a trade packed, for reset_wait
+        self._wait_mark: tuple[int, int] | None = None
         # ... and, per other "Skip if closing within" choice, its first chunk
         # packed, for reset_close
         self._close_marks: dict[int, tuple[int, int]] = {}
@@ -11449,8 +11859,10 @@ class _ChunkVisitor:
                 tier-on cell), "off" (tier floors off), "rebalance" (held
                 pairs rebalanced), "rebalance_off" (both), a Rebalance
                 cell at one minimum price movement ("move<i>", or
-                "move<i>_off") or at one "Rebalance until" choice and minimum
-                ("maturity<days>_<place>", or with "_off"), or a cell of
+                "move<i>_off"), at one "Rebalance until" choice and minimum
+                ("maturity<days>_<place>", or with "_off") or at one other
+                wait after a trade, choice and minimum ("wait<days>_<choice
+                place>_<minimum place>", or with "_off"), or a cell of
                 another "Skip if closing within" choice ("close<days>", or
                 "close<days>_off" with the tier floors off); each is a
                 separate memo from the others' cell of the same band and k.
@@ -11592,10 +12004,11 @@ class _ChunkVisitor:
 
         Every chunk and row head packed since the first Rebalance cell is
         dropped (with its dedup key); those cells are walked after every
-        other kind but their own minimum price movements and "Rebalance
-        until" choices, which go with them (their chunks come later still,
-        and their grids are dropped too), so the chunks before that mark and
-        every other grid are kept, as are the labels.
+        other kind but their own minimum price movements, "Rebalance until"
+        choices and other waits after a trade, which go with them (their
+        chunks come later still, and their grids are dropped too), so the
+        chunks before that mark and every other grid are kept, as are the
+        labels.
 
         Args:
             source (_GridSource): The grid walked from here on (without the
@@ -11603,11 +12016,13 @@ class _ChunkVisitor:
         """
         self.source = source
         # The Rebalance cells are packed before their minimum price movements,
-        # and those before the "Rebalance until" choices, so the earliest mark
-        # set covers all three
-        self._drop_since(self._rebalance_mark, self._move_mark, self._maturity_mark)
-        self._rebalance_mark = self._move_mark = self._maturity_mark = None
+        # those before the "Rebalance until" choices and those before the
+        # other waits, so the earliest mark set covers all four
+        self._drop_since(self._rebalance_mark, self._move_mark, self._maturity_mark,
+                         self._wait_mark)
+        self._rebalance_mark = self._move_mark = self._maturity_mark = self._wait_mark = None
         self.grids_rebalance, self.grids_move, self.grids_maturity = {}, {}, {}
+        self.grids_wait = {}
 
     def rebalance_grid(self) -> list | None:
         """
@@ -11703,19 +12118,20 @@ class _ChunkVisitor:
 
         Every chunk and row head packed since the first minimum price
         movement is dropped (with its dedup key). Only the "Rebalance until"
-        choices, which start from those runs, are packed after them, and
-        their chunks and grids go too; every chunk before that mark and
-        every other grid — the Rebalance ones included — are kept, as are
-        the labels.
+        choices, which start from those runs, and the other waits after a
+        trade, which sit at every minimum, are packed after them, and their
+        chunks and grids go too; every chunk before that mark and every
+        other grid — the Rebalance ones included — are kept, as are the
+        labels.
 
         Args:
             source (_GridSource): The grid walked from here on (without the
-                minimums or the choices).
+                minimums, the choices or the waits).
         """
         self.source = source
-        self._drop_since(self._move_mark, self._maturity_mark)
-        self._move_mark = self._maturity_mark = None
-        self.grids_move, self.grids_maturity = {}, {}
+        self._drop_since(self._move_mark, self._maturity_mark, self._wait_mark)
+        self._move_mark = self._maturity_mark = self._wait_mark = None
+        self.grids_move, self.grids_maturity, self.grids_wait = {}, {}, {}
 
     @staticmethod
     def _move_ids(cell: list | None, own: int | None) -> list | None:
@@ -11861,20 +12277,21 @@ class _ChunkVisitor:
         Drop every "Rebalance until" chunk and grid.
 
         Every chunk and row head packed since the first "Rebalance until"
-        choice is dropped (with its dedup key). The walk packs nothing after
-        those cells before it calls this (the other "Skip if closing within"
-        choices come later), so every chunk before that mark and every other
-        grid — the Rebalance and minimum-price-movement ones included — are
-        kept, as are the labels.
+        choice is dropped (with its dedup key), and with them those of the
+        other waits after a trade, which sit at every choice. The walk packs
+        nothing else after those cells before it calls this (the other "Skip
+        if closing within" choices come later), so every chunk before that
+        mark and every other grid — the Rebalance and
+        minimum-price-movement ones included — are kept, as are the labels.
 
         Args:
             source (_GridSource): The grid walked from here on (without the
-                choices).
+                choices or the waits).
         """
         self.source = source
-        self._drop_since(self._maturity_mark)
-        self._maturity_mark = None
-        self.grids_maturity = {}
+        self._drop_since(self._maturity_mark, self._wait_mark)
+        self._maturity_mark = self._wait_mark = None
+        self.grids_maturity, self.grids_wait = {}, {}
 
     @staticmethod
     def _maturity_ids(cell: list | None, own: int | None, moved: list | None) -> list | None:
@@ -11961,6 +12378,187 @@ class _ChunkVisitor:
         if on is None or self.source.tier_binds is None:
             return None
         return [self._maturity_rows(True, bi) if binds else on[bi]
+                for bi, binds in enumerate(self.source.tier_binds)]
+
+    def wait(self, bi: int, ki: int, ci: int, wi: int, ui: int, mi: int,
+             entry: SweepPoint | SameWait, *, off: bool = False) -> None:
+        """
+        Keep one other wait after a trade of one Rebalance scenario at one "Rebalance until" choice and minimum: its own chunk, or the chunk of the run it repeats.
+
+        A run simulated there is packed like any scenario (priced at the
+        cell's k, sharing a chunk with any equal list at an equal k). A
+        SameWait is a run this cell already stored at a wait, a choice and
+        a minimum no stricter, so its chunk id is copied and nothing is
+        packed.
+
+        Args:
+            bi (int): Band index.
+            ki (int): k index.
+            ci (int): Cap index.
+            wi (int): The wait's index in source.wait_days.
+            ui (int): The choice's place: 0 for "maturity", i + 1 for
+                source.maturity_days[i].
+            mi (int): The minimum's place: 0 for no minimum, i + 1 for
+                source.moves[i].
+            entry (SweepPoint | SameWait): The "all" point of the run
+                rebalancing only that long after a trade (at that choice and
+                after that move), or the run it repeats.
+            off (bool): Keyword-only. Whether the cell is a binding band's
+                with the tier floors off. False (default).
+
+        Raises:
+            ValueError: If a SameWait names a wait, a choice or a minimum
+                the grid does not carry, or a run this cell has not stored
+                yet (never from backtester.RebalanceSweep.wait_grid). The
+                walk reads it as a cell that cannot be read.
+        """
+        grid = self.grids_wait.get(off)
+        if self.failed or grid is None:
+            return
+        cell = grid[bi][ki][ci]
+        if cell is None:
+            cell = grid[bi][ki][ci] = [
+                [[None] * (1 + len(self.source.moves))
+                 for _ in range(1 + len(self.source.maturity_days))]
+                for _ in self.source.wait_days]
+        if isinstance(entry, SameWait):
+            # list.index raises ValueError for a step the grid does not carry
+            named = cell[self.source.wait_days.index(entry.wait_days)][
+                0 if entry.min_days is None
+                else self.source.maturity_days.index(entry.min_days) + 1][
+                0 if entry.min_move is None else self.source.moves.index(entry.min_move) + 1]
+            if named is None:
+                raise ValueError(f"a repeat of the run waiting {entry.wait_days!r} day(s), at "
+                                 f"{entry.min_days!r} day(s) and minimum {entry.min_move!r}, "
+                                 "which this cell has no chunk for")
+            cell[wi][ui][mi] = named
+            return
+        if self._wait_mark is None:
+            self._wait_mark = (len(self.chunks), len(self.heads.items))
+        try:
+            # The wait, the choice and the minimum are part of the phase, so a
+            # key memoised for another step's list (an object since freed) is
+            # never read here
+            phase = f"wait{self.source.wait_days[wi]}_{ui}_{mi}" + ("_off" if off else "")
+            cell[wi][ui][mi] = self._chunk(bi, ki, self.source.ks[ki], entry.trades,
+                                           entry.equity_df, False, phase=phase)
+        except Exception:
+            self._fail()
+
+    def reset_wait(self, source: _GridSource) -> None:
+        """
+        Drop every chunk and grid of the other waits after a trade.
+
+        Every chunk and row head packed since the first of those cells is
+        dropped (with its dedup key). The walk packs nothing after them
+        before it calls this (the other "Skip if closing within" choices
+        come later), so every chunk before that mark and every other grid
+        are kept, as are the labels.
+
+        Args:
+            source (_GridSource): The grid walked from here on (without the
+                waits).
+        """
+        self.source = source
+        self._drop_since(self._wait_mark)
+        self._wait_mark = None
+        self.grids_wait = {}
+
+    @staticmethod
+    def _wait_ids(cell: list | None, own: int | None, moved: list | None,
+                  matured: list | None) -> list | None:
+        """
+        One scenario's chunk ids at every other wait after a trade, choice and minimum, as the page reads them.
+
+        Args:
+            cell (list | None): The ids wait() stored, [wait][choice
+                place][minimum place]; None for a cell whose waits were
+                never read.
+            own (int | None): The chunk id of the same scenario's Rebalance
+                cell.
+            moved (list | None): The ids move() stored for the same
+                scenario, one per minimum; None where there are none.
+            matured (list | None): The ids maturity() stored for the same
+                scenario, [choice index][minimum place]; None where there are
+                none.
+
+        Returns:
+            list | None: None when the waits were never read, or every wait
+                at every choice and minimum shows the run's own wait there
+                (the page then reads that one); else a copy of the ids.
+        """
+        if cell is None:
+            return None
+        # What the run's own wait shows at each (choice place, minimum place):
+        # at "maturity" the movement view, at a choice the "Rebalance until"
+        # view (its movement view where that was never read)
+        at_maturity = [own, *(moved if moved is not None else [own] * (len(cell[0][0]) - 1))]
+        shown = [at_maturity] + [list(matured[di]) if matured is not None else at_maturity
+                                 for di in range(len(cell[0]) - 1)]
+        if all(cid == shown[ui][mi] for layer in cell for ui, row in enumerate(layer)
+               for mi, cid in enumerate(row)):
+            return None
+        return [[list(row) for row in layer] for layer in cell]
+
+    def _wait_rows(self, off: bool, bi: int) -> list:
+        """
+        One band's wait-after-a-trade cells under one Tier floors setting, as the page reads them.
+
+        Args:
+            off (bool): Whether to read the tier-floors-off grids.
+            bi (int): Band index.
+
+        Returns:
+            list: [k][cap] -> None or [wait][choice place][minimum place] ->
+                chunk id (_wait_ids); every cell None when that setting has
+                no grids.
+        """
+        own, rebalanced = self.grids_wait.get(off), self.grids_rebalance.get(off)
+        if own is None or rebalanced is None:
+            return [[None] * len(self.source.caps) for _ in self.source.ks]
+        moved, matured = self.grids_move.get(off), self.grids_maturity.get(off)
+        return [[self._wait_ids(cell, cid,
+                                None if moved is None else moved[bi][ki][ci],
+                                None if matured is None else matured[bi][ki][ci])
+                 for ci, (cell, cid) in enumerate(zip(cells, cids, strict=True))]
+                for ki, (cells, cids) in enumerate(zip(own[bi], rebalanced[bi], strict=True))]
+
+    def wait_grid(self) -> list | None:
+        """
+        The wait-after-a-trade grid with the tier floors on.
+
+        Returns:
+            list | None: [band][k][cap] -> None where every other wait at
+                every choice and minimum shows the run's own wait (or the
+                cell was never read), else [wait index][0 for "maturity", i
+                + 1 for source.maturity_days[i]][0 for no minimum, i + 1 for
+                source.moves[i]] -> chunk id. A grid of nothing but None is
+                still a view: no wait changed any run. None when the grid
+                carries no other wait, a chunk failed, or there is no
+                Rebalance grid to read it beside.
+        """
+        if self.rebalance_grid() is None or self.grids_wait.get(False) is None:
+            return None
+        return [self._wait_rows(False, bi) for bi in range(len(self.source.bands))]
+
+    def wait_off_grid(self) -> list | None:
+        """
+        The wait-after-a-trade grid with the tier floors off.
+
+        A binding band's row is its own tier-floors-off cells (None where
+        the grid has no tier-off half), every other band's its tier-on row,
+        as maturity_off_grid() has it.
+
+        Returns:
+            list | None: [band][k][cap] -> None or [wait][choice place]
+                [minimum place] -> chunk id, as wait_grid() gives them; None
+                without the tier-on grid or without a tier-floors-off view to
+                pair it with.
+        """
+        on = self.wait_grid()
+        if on is None or self.source.tier_binds is None:
+            return None
+        return [self._wait_rows(True, bi) if binds else on[bi]
                 for bi, binds in enumerate(self.source.tier_binds)]
 
     def close(self, days: int, bi: int, ki: int, ci: int, pops: dict, *,
@@ -14447,6 +15045,7 @@ def _filter_payload(
     inline_chunks: int | None = None,
     move_state: str = "not simulated",
     maturity_state: str = "not simulated",
+    wait_state: str = "not simulated",
     close_state: str | None = None,
 ) -> dict:
     """
@@ -14547,6 +15146,11 @@ def _filter_payload(
             carried none) or "unavailable" (it carried some, and the page
             could not read them or has no Rebalance view to show them
             beside); ignored when it has the view. "not simulated" (default).
+        wait_state (str): Keyword-only. The same for the family's other
+            waits after a trade: "not simulated" (the run's family carried
+            none) or "unavailable" (it carried some, and the page could not
+            read them or has no Rebalance view to show them beside); ignored
+            when it has the view. "not simulated" (default).
         close_state (str | None): Keyword-only. Whether the run carried other
             "Skip if closing within" choices (BacktestSweep.close_sweep):
             None (default) when it carried none, and the block then has no
@@ -14585,7 +15189,8 @@ def _filter_payload(
             "Skip if closing within" choice has a view, then _REBALANCE_REACH, or
             _MOVE_REACH in its place when the page also shows the minimum
             price movements, or _until_reach's when it also shows the
-            "Rebalance until" choices, then _SELL_REACH (each one's
+            "Rebalance until" choices, or _wait_reach's when it also shows
+            the other waits after a trade, then _SELL_REACH (each one's
             _NO_EXPLORER twin without the explorer) — _SYNC_BLOCKED_TEXT and
             _SYNC_APPLY_TEXT, the notes on what the Trading tab cannot
             follow or the bar cannot show, with "sync_too_long" worded from
@@ -14630,7 +15235,22 @@ def _filter_payload(
             has no minimums — chunks.maturity_grid()), "grid_maturity_off"
             (the same beside "grid_move_off" and "grid_rebalance_off", null
             wherever "grid_rebalance_off" is) and "maturity_state" ("shown",
-            else maturity_state); only when close_state is not None, the
+            else maturity_state); the data of that family's other waits after
+            a trade: "waits" ([{label, phrase, value}] per wait besides the
+            run's own — _wait_option's "2 days", _wait_phrase's words after
+            the other Rebalance phrases and the days themselves; [] without
+            the view), "base_wait" (the run's own wait in whole days, which
+            the select's first option names, on every page),
+            "grid_wait" (null without the view, else [band][k][cap] -> null
+            where every wait at every choice and minimum shows what the run's
+            own wait shows there — its "grid_maturity" chunk at a choice, its
+            "grid_move" or "grid_rebalance" chunk at "maturity", as above —
+            else [wait, in "waits" order][0 for "maturity", i + 1 for
+            "maturity"[i]][0 for no minimum, i + 1 for "moves"[i]] -> chunk
+            id — chunks.wait_grid()), "grid_wait_off" (the same beside the
+            other tier-floors-off grids, null wherever "grid_rebalance_off"
+            is) and "wait_state" ("shown", else wait_state); only when
+            close_state is not None, the
             data of the other "Skip if closing within" choices, which the
             bar's select of that name draws: "close" (every choice the run worked out
             besides its own, ascending, in the menu's own values — whole
@@ -14690,6 +15310,14 @@ def _filter_payload(
                      if (rebalance_view and source.maturity_cell is not None
                          and (move_view or not source.moves)) else None)
     maturity_view = grid_maturity is not None
+    # ... and at every other wait after a trade, only from a grid whose walk
+    # read them to the end, beside the minimum and "Rebalance until" views
+    # whenever the family has minimums or choices
+    grid_wait = (chunks.wait_grid()
+                 if (rebalance_view and source.wait_cell is not None
+                     and (move_view or not source.moves)
+                     and (maturity_view or not source.maturity_days)) else None)
+    wait_view = grid_wait is not None
     # The other "Skip if closing within" choices: each one's grid, null for a
     # choice the page has no view of, read only when the run carried them;
     # the bar's select offers them when one has a view
@@ -14764,9 +15392,11 @@ def _filter_payload(
                  + ("" if not close_view else
                     " " + (_CLOSE_REACH if explorer else _CLOSE_REACH_NO_EXPLORER))
                  # Rebalance alone, or with Min. price movement where the
-                 # page shows the minimums too, and with "Rebalance until"
-                 # where it shows the choices
+                 # page shows the minimums too, with "Rebalance until"
+                 # where it shows the choices, and with Wait after a trade
+                 # where it shows the other waits
                  + ("" if not rebalance_view else " " + (
+                     _wait_reach(move_view, maturity_view, explorer) if wait_view else
                      _until_reach(move_view, explorer) if maturity_view else
                      (_MOVE_REACH if explorer else _MOVE_REACH_NO_EXPLORER)
                      if move_view else
@@ -14834,6 +15464,17 @@ def _filter_payload(
         "grid_maturity_off": (chunks.maturity_off_grid()
                               if (maturity_view and off_view) else None),
         "maturity_state": "shown" if maturity_view else maturity_state,
+        # The same scenarios at each other wait after a trade, choice and
+        # minimum: the waits' names, the run's own wait (the select's first
+        # option, on every page), each scenario's chunk id per (wait, choice,
+        # minimum) (a null cell: every one shows the run's own wait's chunk)
+        # and why a page has none
+        "waits": ([{"label": _wait_option(days), "phrase": _wait_phrase(days),
+                    "value": days} for days in source.wait_days] if wait_view else []),
+        "base_wait": _backtester.REBALANCE_MIN_DAYS_SINCE_TRADE,
+        "grid_wait": grid_wait,
+        "grid_wait_off": chunks.wait_off_grid() if (wait_view and off_view) else None,
+        "wait_state": "shown" if wait_view else wait_state,
         # The other "Skip if closing within" choices, only when the run
         # carried them (no key at all otherwise): the choices in
         # the menu's own values, the run's own, each choice's grid and its
@@ -15171,11 +15812,11 @@ def _menu_html(menu_id: str, all_label: str, rows: list[str], *, button: str,
 
 def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> str:
     """
-    Render the sticky filter bar: ten <select>s, two check-box menus, its notes and a summary line.
+    Render the sticky filter bar: eleven <select>s, two check-box menus, its notes and a summary line.
 
     Spread band, Tier floors, k, Size cap, Skip if closing within,
-    Rebalance, Min. price movement, Rebalance until, Sell and Min. days to
-    maturity choose the scenario —
+    Rebalance, Min. price movement, Rebalance until, Wait after a trade, Sell
+    and Min. days to maturity choose the scenario —
     each option one of the grid's axes, the run's own marked
     " (primary)" (a band's option text is the payload's "option", which the
     script swaps for its tier-off one when the Tier floors choice changes) —
@@ -15207,8 +15848,8 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
     payload carries "close", "not simulated" when not), so the script
     always finds the select.
     The Rebalance select offers the run as simulated ("no", selected) or the
-    same scenario with every held pair brought back to its Kelly size at
-    each weekly run, topped up and sold down ("yes"), its title carrying the
+    same scenario with every held pair brought back to its Kelly size,
+    checked every day, topped up and sold down ("yes"), its title carrying the
     detail (_rebalance_select_title, at backtester.REBALANCE_MIN_DAYS_SINCE_TRADE
     as the page's rebalancing runs read it); a payload with no Rebalance
     view ("grid_rebalance" null) puts a grey note beside it by its
@@ -15232,6 +15873,15 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
     carries the choices ("grid_maturity"). A payload that shows Rebalance
     without them puts a grey note beside it by its "maturity_state"
     (_UNTIL_NOTES), as Min. price movement's does.
+    The "Wait after a trade" select after it offers the run's own wait
+    ("base_wait", selected; value "0") and every other wait the payload
+    names (waits: "1 day", "2 days", ...; an option's value is its place in
+    that list plus one), all ascending by days, its title carrying the rule
+    (_WAIT_TITLE). It is on every page, so the script always finds it; the
+    script opens it only while Rebalance is yes, on a page whose payload
+    carries the other waits ("grid_wait"). A payload that shows Rebalance
+    without them puts a grey note beside it by its "wait_state"
+    (_WAIT_NOTES), as Min. price movement's does.
     The Sell select offers "no selling" (selected) and every sell level the
     payload names (sell_levels), its title carrying the rule
     (_sell_select_title, at backtester.TAKE_PROFIT_HOLD_DAYS as the page's
@@ -15262,7 +15912,10 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
     proposes turning that off); on a page with the "Rebalance until"
     choices whose saved live defaults have a days limit
     (sync["live_rebalance_until"]), _until_sync_note's ("maturity" proposes
-    turning that limit off); on a page with the Sell view whose saved live
+    turning that limit off); on a page with the other waits after a trade
+    whose saved live defaults wait another number of days than the run
+    (sync["live_rebalance_wait"]), _wait_sync_note's (the run's own wait
+    proposes that wait); on a page with the Sell view whose saved live
     defaults sell (sync["live_sells"]), _SELL_SYNC_NOTE; and
     _filter_sync_note's (sync["live_exclusions"],
     sync["live_tag_exclusions"]): once a box is ticked or unticked, the
@@ -15398,6 +16051,22 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
                   '&nbsp;<span id="flt-until-note" style="color:#9E9E9E; font-size:13px;">'
                   f"{html.escape(until_why)}</span>")
     until_title = html.escape(_UNTIL_TITLE)
+    # The wait after a trade: the run's own (value "0") and each other wait
+    # the payload names (value: its place in "waits" plus one), ascending by
+    # days, the run's own selected
+    base_wait = payload.get("base_wait", _backtester.REBALANCE_MIN_DAYS_SINCE_TRADE)
+    waits = sorted([(base_wait, "0", _wait_option(base_wait))]
+                   + [(entry["value"], str(i + 1), entry["label"])
+                      for i, entry in enumerate(payload.get("waits") or [])])
+    wait_opts = "".join(f'<option value="{value}"{" selected" if value == "0" else ""}>'
+                        f"{html.escape(label)}</option>" for _days, value, label in waits)
+    wait_state = payload.get("wait_state", "not simulated")
+    # Said only where Rebalance itself is shown, as for Min. price movement
+    wait_why = _WAIT_NOTES.get(wait_state, _WAIT_NOTES["not simulated"])
+    wait_note = ("" if rebalance_state != "shown" or wait_state == "shown" else
+                 '&nbsp;<span id="flt-wait-note" style="color:#9E9E9E; font-size:13px;">'
+                 f"{html.escape(wait_why)}</span>")
+    wait_title = html.escape(_WAIT_TITLE)
     # The Sell choice: no selling (the page as rendered) or a level, each
     # option's value its index in the payload's sell_levels; a page with no
     # Sell view says why beside the select it keeps shut
@@ -15436,6 +16105,15 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
     sync_note += ('&nbsp;<span id="flt-until-sync-note" style="color:#9E9E9E; '
                   f'font-size:13px;">{html.escape(_until_sync_note(until_days))}</span>'
                   if sync_until else "")
+    # The same for the wait after a trade: a page with the other waits
+    # proposes the one shown, so the run's own wait proposes it in place of
+    # a different saved one
+    wait_days = sync.get("live_rebalance_wait")
+    sync_wait = (rebalance_state == "shown" and wait_state == "shown"
+                 and type(wait_days) is int and wait_days != base_wait)
+    sync_note += ('&nbsp;<span id="flt-wait-sync-note" style="color:#9E9E9E; '
+                  f'font-size:13px;">{html.escape(_wait_sync_note(wait_days))}</span>'
+                  if sync_wait else "")
     # The same for selling: "no selling" shown proposes turning it off
     sync_note += ('&nbsp;<span id="flt-sell-sync-note" style="color:#9E9E9E; font-size:13px;">'
                   f"{html.escape(_SELL_SYNC_NOTE)}</span>"
@@ -15487,6 +16165,8 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
         f'title="{move_title}">{move_opts}</select></label>{move_note}&nbsp;&nbsp;'
         f'<label>Rebalance until: <select id="flt-until" disabled autocomplete="off" '
         f'title="{until_title}">{until_opts}</select></label>{until_note}&nbsp;&nbsp;'
+        f'<label>Wait after a trade: <select id="flt-wait" disabled autocomplete="off" '
+        f'title="{wait_title}">{wait_opts}</select></label>{wait_note}&nbsp;&nbsp;'
         f'<label>Sell: <select id="flt-sell" disabled autocomplete="off" '
         f'title="{sell_title}">{sell_opts}</select></label>{sell_note}&nbsp;&nbsp;'
         f'<label>Min. days to maturity: <select id="flt-days" disabled autocomplete="off" '
@@ -15635,8 +16315,8 @@ def _pack_text(raw: str) -> str:
 # when the base block carries an off grid, and the interval-discount section
 # never follows it (renderKd reads D.kd, tier-on). The Rebalance select
 # (SHOWN[6]) picks between the grid as simulated (D.grid) and the same
-# scenario with every held pair topped up to and sold down to its Kelly size
-# at each weekly run (D.grid_rebalance, or D.grid_rebalance_off with the tier
+# scenario with every held pair topped up to and sold down to its Kelly size,
+# checked every day (D.grid_rebalance, or D.grid_rebalance_off with the tier
 # floors off: gridAt); it is enabled only when the base block carries a
 # Rebalance grid, its phrase and the summary line's note while it is yes are
 # Python's (D.text.rebalance, D.text.rebalance_note), and neither the k-hat
@@ -15690,19 +16370,34 @@ def _pack_text(raw: str) -> str:
 # the bar tells the Trading tab as rebalance_min_days_to_maturity (its days, or 0
 # for maturity or with Rebalance no), only from a page with that view, and
 # like Rebalance it reaches neither the k-hat figures, the interval-discount
-# section nor the scenario explorer. The "Skip if closing within" select
-# (SHOWN[11]) picks the run's own choice (D.close_own's days: the page as
+# section nor the scenario explorer. The "Wait after a trade" select
+# (SHOWN[12]) picks how many days a held pair must go without a trade
+# before it is added to or trimmed: "0" is the run's own wait (D.base_wait
+# days: the "Rebalance until" view's run), and i names D.waits[i - 1]. It
+# counts, and is open, only while Rebalance is yes, on a page whose base
+# block carries D.grid_wait (refreshWait, waitAt); shut, it keeps its value.
+# A scenario's chunk at a wait is that wait's entry, at the choice and
+# minimum shown, in the scenario's cell of D.grid_wait (or of
+# D.grid_wait_off with the tier floors off: waitGridAt), and where that cell
+# is null — no wait changes the run — the run's own wait's chunk (chunkAt).
+# Its phrase is Python's (D.waits[i - 1].phrase, after the days limit's); the
+# wait goes into what the bar tells the Trading tab as rebalance_wait_days
+# (its days, D.base_wait for "0"), only from a page with that view and only
+# while Rebalance is yes (with no the Trading tab keeps its own: a wait has
+# no off), and like Rebalance it reaches neither the k-hat figures, the
+# interval-discount section nor the scenario explorer. The "Skip if closing
+# within" select (SHOWN[11]) picks the run's own choice (D.close_own's days: the page as
 # rendered) or another the run worked out (its days, naming D.close[i]:
 # closeAt); it is open only on a page whose base block shows some other
 # choice (closeShown: D.close_state "shown"). At another choice a scenario's
 # chunk is that choice's own, in D.grid_close[i] (D.grid_close_off[i] with
-# the tier floors off: closeGridAt), whatever the Rebalance and Sell selects
-# say — those runs neither rebalance nor sell — and a choice or cell the
+# the tier floors off: closeGridAt), whatever the Rebalance, Wait after a
+# trade and Sell selects say — those runs neither rebalance nor sell — and a choice or cell the
 # page has no chunk for is a scenario the run never simulated, never
 # another choice's chunk (chunkAt); an option whose choice has no grid
 # under the Tier floors choice shown is shut (markCloseOptions). There the
-# Rebalance, Min. price movement, "Rebalance until", Sell and Min. days
-# selects are shut and keep their values (GREYED, refreshClose), so the
+# Rebalance, Min. price movement, "Rebalance until", Wait after a trade, Sell
+# and Min. days selects are shut and keep their values (GREYED, refreshClose), so the
 # run's own choice shows them again as they were, and a grey note
 # (flt-close-note) says what those runs leave out, in Python's words
 # (D.close_text.note); the scenario's phrase names the choice
@@ -15850,7 +16545,7 @@ _FILTER_JS = r"""
   // deadline-gap tier floors not applied (off, D.grid_off)
   var tierSel = document.getElementById('flt-tier');
   // "Rebalance": the runs as simulated (no), or with each held pair topped up
-  // to and sold down to its Kelly size at every weekly run (yes,
+  // to and sold down to its Kelly size, checked every day (yes,
   // D.grid_rebalance)
   var rebalanceSel = document.getElementById('flt-rebalance');
   // "Sell": the runs as simulated (none), or each position sold whole at a
@@ -15868,14 +16563,18 @@ _FILTER_JS = r"""
   // held back once the position's later market is that near its close (i:
   // D.maturity[i - 1]); it counts only while Rebalance is yes
   var untilSel = document.getElementById('flt-until');
+  // "Wait after a trade": the run's own wait ("0": D.base_wait days), or an
+  // add-on or a trim held back until that many days have passed since the
+  // pair's last trade (i: D.waits[i - 1]); it counts only while Rebalance is yes
+  var waitSel = document.getElementById('flt-wait');
   // "Skip if closing within": the run's own choice (the page as rendered:
   // D.close_own's days, "0" for off) or another choice the run worked out
   // (a value naming D.close[i]); open only on a page whose base block shows
   // some other choice (closeShown)
   var closeSel = document.getElementById('flt-close');
   if (!dataEl || !bandSel || !tierSel || !kSel || !capSel || !closeSel || !rebalanceSel
-      || !moveSel || !untilSel || !sellSel || !daysSel || !catMenu || !tagMenu || !catAll
-      || !tagAll) {
+      || !moveSel || !untilSel || !waitSel || !sellSel || !daysSel || !catMenu || !tagMenu
+      || !catAll || !tagAll) {
     return;
   }
   // FRAMED: the page is shown in the live dashboard's Backtest frame, so
@@ -15884,10 +16583,10 @@ _FILTER_JS = r"""
   // opened on its own is its own parent, and tells and takes nothing
   var FRAMED = !!window.parent && window.parent !== window;
   var SELECTS = [bandSel, tierSel, kSel, capSel, closeSel, rebalanceSel, moveSel, untilSel,
-                 sellSel, daysSel];
+                 waitSel, sellSel, daysSel];
   // The selects whose results exist for the run's own "Skip if closing
   // within" choice only: shut, keeping their values, at any other (refreshClose)
-  var GREYED = [rebalanceSel, moveSel, untilSel, sellSel, daysSel];
+  var GREYED = [rebalanceSel, moveSel, untilSel, waitSel, sellSel, daysSel];
   // The k-hat chart's own "Group by" select follows the bar's rules
   var khatGroup = document.getElementById('khat-group');
   if (khatGroup) { SELECTS.push(khatGroup); }
@@ -15902,8 +16601,10 @@ _FILTER_JS = r"""
   // ("none", or a level's index), the Min. days to maturity choice (an index
   // into D.sell_days), the Min. price movement choice ("0" for any, or a
   // minimum's place in D.moves plus one), the "Rebalance until" choice
-  // ("0" for maturity, or a choice's place in D.maturity plus one) and the
-  // "Skip if closing within" choice (its days, as the select's value).
+  // ("0" for maturity, or a choice's place in D.maturity plus one), the
+  // "Skip if closing within" choice (its days, as the select's value) and
+  // the Wait after a trade choice ("0" for the run's own wait, or a wait's
+  // place in D.waits plus one).
   // SELL: every Sell block ("dash-sell-<i>")
   // inflated or inflating, by i — one band's chunk ids under one Tier floors
   // setting at every sell level and minimum of days, inflated the first time
@@ -15930,7 +16631,7 @@ _FILTER_JS = r"""
   // (applyQuery), or the last query the bar told it (refreshSync), which the
   // Trading tab then shows — or null before either. PICKED: the settings the
   // reader has chosen on the bar since then, by name ("tier", "band", "k",
-  // "cap", "close", "rebalance", "move", "until", "sell", "days", and
+  // "cap", "close", "rebalance", "move", "until", "wait", "sell", "days", and
   // "names" for the two menus); PENDING: those of a choice not drawn yet, added to PICKED
   // once it is and dropped when it is put back. A choice tells each setting
   // the reader picked as the bar shows it and every other one as the Trading
@@ -15946,8 +16647,8 @@ _FILTER_JS = r"""
   // page then takes that choice, or sends the Trading tab's proposal back
   // with its number
   var TOLD = 0;
-  var SETTINGS = ['tier', 'band', 'k', 'cap', 'close', 'rebalance', 'move', 'until', 'sell',
-                  'days', 'names'];
+  var SETTINGS = ['tier', 'band', 'k', 'cap', 'close', 'rebalance', 'move', 'until', 'wait',
+                  'sell', 'days', 'names'];
   // The trading page's single-valued fields in its query's order, each with
   // the setting a reader picks it by. "Skip if closing within"
   // (buy_min_days_to_close, setting "close") goes as the bar shows it only
@@ -15958,7 +16659,7 @@ _FILTER_JS = r"""
   var SYNC_FIELDS = [['tier_floors', 'tier'], ['spread_min', 'band'], ['spread_max', 'band'],
                      ['k', 'k'], ['size_cap', 'cap'], ['rebalance', 'rebalance'],
                      ['min_price_move', 'move'], ['rebalance_min_days_to_maturity', 'until'],
-                     ['sell_at', 'sell'], ['sell_min_days', 'days'],
+                     ['rebalance_wait_days', 'wait'], ['sell_at', 'sell'], ['sell_min_days', 'days'],
                      ['buy_min_days_to_close', 'close']];
   // PICK: the menus' ticks as last asked for (pickKey), so a click that
   // leaves them as they were redraws nothing
@@ -16049,6 +16750,20 @@ _FILTER_JS = r"""
   // (every choice shows the movement cell) or [choice][0 for no minimum, i
   // for D.moves[i - 1]] -> id; null when the page holds none
   function untilGridAt(t) { return offAt(t) ? D.grid_maturity_off : D.grid_maturity; }
+  // The Wait after a trade choice w counts only while the Rebalance choice r
+  // is yes, on a page whose base block carries the other waits: 0 is the
+  // run's own wait (D.base_wait), i the i-th entry of D.waits
+  function waitAt(r, w) {
+    if (!rebalanceOn(r) || !D.grid_wait) { return 0; }
+    var i = parseInt(w, 10);
+    return (i > 0 && i <= D.waits.length) ? i : 0;
+  }
+  // The grid of per-wait chunk ids beside the "Rebalance until" grid
+  // untilGridAt picks for a Tier floors choice t: [band][k][cap] -> null
+  // (every wait shows the run's own wait's chunk) or [wait][0 for maturity,
+  // i for D.maturity[i - 1]][0 for no minimum, i for D.moves[i - 1]] -> id;
+  // null when the page holds none
+  function waitGridAt(t) { return offAt(t) ? D.grid_wait_off : D.grid_wait; }
   // Whether the page shows other "Skip if closing within" choices: its base
   // block carries them (D.close, only on a page whose run worked them out)
   // and some choice has a grid. On any other page the select stays shut on
@@ -16076,9 +16791,10 @@ _FILTER_JS = r"""
   }
   // The chunk id of a scenario: band b, k, cap c, Tier floors choice t, Sell
   // choice s, Min. days choice d, Rebalance choice r, Min. price movement
-  // choice m, "Rebalance until" choice u and "Skip if closing within" choice
-  // x. At a choice x other than the run's own the id is that choice's own, in
-  // its grid under t (closeGridAt), and r, m, u, s and d are not read: its
+  // choice m, "Rebalance until" choice u, "Skip if closing within" choice x
+  // and Wait after a trade choice w. At a choice x other than the run's own
+  // the id is that choice's own, in its grid under t (closeGridAt), and r,
+  // m, u, w, s and d are not read: its
   // runs neither rebalance nor sell, and a missing grid or cell is null —
   // never another choice's chunk, nor the main grid's. Three results: an id; null for
   // a scenario the run never simulated (a whole grid missing included, and
@@ -16092,8 +16808,11 @@ _FILTER_JS = r"""
   // maturity, it is the movement cell's: with a minimum chosen, that
   // minimum's in the scenario's cell of moveGridAt's grid (null when the
   // page holds no such grid), or the rebalancing cell's own where that cell
-  // is null.
-  function chunkAt(b, k, c, t, s, d, r, m, u, x) {
+  // is null. With Rebalance yes and a wait other than the run's own, the id
+  // is that wait's, at the choice and minimum shown, in the scenario's cell
+  // of waitGridAt's grid (null when the page holds no such grid); where that
+  // cell is null it is the run's own wait's, as above.
+  function chunkAt(b, k, c, t, s, d, r, m, u, x, w) {
     var xi = closeAt(x);
     if (xi !== null) {
       var cg = closeGridAt(t, xi);
@@ -16103,7 +16822,18 @@ _FILTER_JS = r"""
     var g = gridAt(t, r), level = sellAt(s);
     if (level === null) {
       if (!g) { return null; }
-      var mi = moveAt(r, m), ui = untilAt(r, u);
+      var mi = moveAt(r, m), ui = untilAt(r, u), wi = waitAt(r, w);
+      if (wi > 0) {
+        var wg = waitGridAt(t);
+        if (!wg) { return null; }
+        var waits = wg[b][k][c];
+        // A null cell: no wait changes this scenario's runs, so it shows
+        // the run's own wait, below
+        if (waits) {
+          var layer = waits[wi - 1], at = layer ? layer[ui] : null;
+          return (at && typeof at[mi] === 'number') ? at[mi] : null;
+        }
+      }
       if (ui > 0) {
         var ug = untilGridAt(t);
         if (!ug) { return null; }
@@ -16140,7 +16870,7 @@ _FILTER_JS = r"""
   function cellChunk() {
     return chunkAt(bandIndex(), kIndex(), capIndex(), tierSel.value, sellSel.value,
                    daysSel.value, rebalanceSel.value, moveSel.value, untilSel.value,
-                   closeSel.value);
+                   closeSel.value, waitSel.value);
   }
   // The select names a "Skip if closing within" choice other than the run's
   // own, whose runs neither rebalance nor sell
@@ -16165,6 +16895,10 @@ _FILTER_JS = r"""
   // Rebalance is no — a shut select can still name one); from a page that
   // also carries the "Rebalance until" choices, the days of the choice shown
   // (0, no days limit, for maturity and whenever Rebalance is no); from a
+  // page that also carries the other waits after a trade, the wait shown
+  // while Rebalance is yes (the run's own for "0"; with Rebalance no the
+  // field is left out, since no wait is shown, and goes as the Trading tab
+  // has it); from a
   // page with the Sell view, the level and the minimum of days shown (off
   // for both when Sell shows no level); and from a page that shows the other
   // "Skip if closing within" choices, the choice shown (off for 0, else its
@@ -16190,6 +16924,10 @@ _FILTER_JS = r"""
       if (D.grid_maturity) {
         var ui = untilAt(SHOWN[6], SHOWN[10]);
         out.rebalance_min_days_to_maturity = ui > 0 ? D.maturity[ui - 1].value : 0;
+      }
+      if (D.grid_wait && rebalanceOn(SHOWN[6])) {
+        var wi = waitAt(SHOWN[6], SHOWN[12]);
+        out.rebalance_wait_days = wi > 0 ? D.waits[wi - 1].value : D.base_wait;
       }
     }
     if (D.sell_blocks) {
@@ -16452,12 +17190,12 @@ _FILTER_JS = r"""
     settled(told);
   }
   // At a "Skip if closing within" choice other than the run's own, the shut
-  // Rebalance, Min. price movement, "Rebalance until", Sell and Min. days
-  // selects show the Trading tab's settings as the bar knows them (TRADING,
+  // Rebalance, Min. price movement, "Rebalance until", Wait after a trade,
+  // Sell and Min. days selects show the Trading tab's settings as the bar knows them (TRADING,
   // as wanted reads them), since the bar told it those and not what the
   // shut selects read, so back at the run's own choice the bar shows them.
   // A field TRADING leaves out (a choice told while no proposal was known
-  // leaves all five out) keeps what its select shows, and stays out of what
+  // leaves all six out) keeps what its select shows, and stays out of what
   // the bar tells until the reader picks it or a proposal names it
   // (syncPairs), so the Trading tab keeps its own. Nothing is drawn again:
   // the scenario on screen reads none of them
@@ -16467,6 +17205,7 @@ _FILTER_JS = r"""
     rebalanceSel.value = w.r;
     moveSel.value = w.m;
     untilSel.value = w.u;
+    waitSel.value = w.wt;
     sellSel.value = w.s;
     daysSel.value = w.d;
     SHOWN[6] = w.r;
@@ -16474,6 +17213,7 @@ _FILTER_JS = r"""
     SHOWN[8] = w.d;
     SHOWN[9] = w.m;
     SHOWN[10] = w.u;
+    SHOWN[12] = w.wt;
     refreshSell();
   }
   // A reader's choice has settled: told (told, its query) or not (null,
@@ -17139,28 +17879,30 @@ _FILTER_JS = r"""
   // named as the Tier floors choice t reads it (_band_where, _tier_off_where),
   // closed by Python's rebalancing phrase when the Rebalance choice r is yes
   // — followed by the phrase of the minimum the Min. price movement choice m
-  // names, if any, and then by the phrase of the days the "Rebalance until"
-  // choice u names, if any — and, when the Sell choice s names a level, by
+  // names, if any, then by the phrase of the days the "Rebalance until"
+  // choice u names, if any, and then by the phrase of the wait the Wait
+  // after a trade choice w names, if any — and, when the Sell choice s names a level, by
   // that level's phrase and the phrase of the Min. days choice d. At a "Skip
   // if closing within" choice x other than the run's own (left out: the
   // run's own), whose runs neither rebalance nor sell, it is closed by that
   // choice's phrase instead (D.close_text.phrases)
-  function scenarioAt(b, k, c, t, s, d, r, m, u, x) {
+  function scenarioAt(b, k, c, t, s, d, r, m, u, x, w) {
     var xi = closeAt(x);
     if (xi !== null) { r = 'no'; s = 'none'; }
-    var level = sellAt(s), mi = moveAt(r, m), ui = untilAt(r, u);
+    var level = sellAt(s), mi = moveAt(r, m), ui = untilAt(r, u), wi = waitAt(r, w);
     return fill(D.text.scenario, {where: bandsAt(t)[b].where, k: D.ks[k].text,
                                   cap: D.caps[c].text})
       + (xi !== null ? D.close_text.phrases[xi] : '')
       + (rebalanceOn(r) ? D.text.rebalance + (mi > 0 ? D.moves[mi - 1].phrase : '')
-                          + (ui > 0 ? D.maturity[ui - 1].phrase : '') : '')
+                          + (ui > 0 ? D.maturity[ui - 1].phrase : '')
+                          + (wi > 0 ? D.waits[wi - 1].phrase : '') : '')
       + (level !== null ? D.sell_levels[level].phrase
                           + D.sell_days[parseInt(d, 10)].phrase : '');
   }
   function scenario() {
     return scenarioAt(bandIndex(), kIndex(), capIndex(), tierSel.value, sellSel.value,
                       daysSel.value, rebalanceSel.value, moveSel.value, untilSel.value,
-                      closeSel.value);
+                      closeSel.value, waitSel.value);
   }
   // The summary line: the templates _filter_summary_text fills for the view
   // Python rendered, filled here for every other one. With any tick it
@@ -17825,12 +18567,17 @@ _FILTER_JS = r"""
   function refreshUntil() {
     untilSel.disabled = !D || !D.grid_maturity || !rebalanceOn(rebalanceSel.value);
   }
+  // The Wait after a trade select likewise: shut while Rebalance is no, and
+  // on a page whose base block carries no other wait. Shut, it keeps its value.
+  function refreshWait() {
+    waitSel.disabled = !D || !D.grid_wait || !rebalanceOn(rebalanceSel.value);
+  }
   // No sell level is built for a run that rebalances: while Rebalance is yes,
   // Sell is set to no level and shut, and it opens again when Rebalance goes
   // back to no. A page without the Sell view keeps Sell shut. The Min. days,
-  // Min. price movement and "Rebalance until" selects are opened or shut to
-  // match, and then all five as the "Skip if closing within" choice says
-  // (refreshClose).
+  // Min. price movement, "Rebalance until" and Wait after a trade selects are
+  // opened or shut to match, and then all six as the "Skip if closing
+  // within" choice says (refreshClose).
   function refreshSell() {
     if (D && D.sell_blocks) {
       var shut = rebalanceOn(rebalanceSel.value);
@@ -17840,11 +18587,12 @@ _FILTER_JS = r"""
     refreshDays();
     refreshMove();
     refreshUntil();
+    refreshWait();
     refreshClose();
   }
   // At a "Skip if closing within" choice other than the run's own, the
-  // Rebalance, Min. price movement, "Rebalance until", Sell and Min. days
-  // selects (GREYED) are shut and keep their values — their results exist
+  // Rebalance, Min. price movement, "Rebalance until", Wait after a trade,
+  // Sell and Min. days selects (GREYED) are shut and keep their values — their results exist
   // for the run's own choice only, so they reach nothing there — and the grey
   // note beside the select says what that choice's results leave out
   // (D.close_text.note). Back at the run's own choice the note is cleared
@@ -17875,7 +18623,7 @@ _FILTER_JS = r"""
     refreshMenus();
     SHOWN = [bandIndex(), kIndex(), capIndex(), excluded, tags, tierSel.value,
              rebalanceSel.value, sellSel.value, daysSel.value, moveSel.value, untilSel.value,
-             closeSel.value];
+             closeSel.value, waitSel.value];
     render(v, excluded, tags);
     refreshSell();
     return true;
@@ -17888,12 +18636,13 @@ _FILTER_JS = r"""
   // drawn either — the menus rebuilt for the ticks shown — and the line
   // says what could not be shown, in Python's words; the Tier floors,
   // "Skip if closing within", Rebalance, Min. price movement, "Rebalance
-  // until", Sell and Min. days choices go back too, with the band options
-  // named and the closing options marked for the first, Sell shut again
-  // while a rebalancing scenario is shown, the Min. price movement and
-  // "Rebalance until" selects shut again when one is not, the Min. days
-  // select shut again when Sell names none, and all five shut again at a
-  // "Skip if closing within" choice other than the run's own
+  // until", Wait after a trade, Sell and Min. days choices go back too, with
+  // the band options named and the closing options marked for the first,
+  // Sell shut again while a rebalancing scenario is shown, the Min. price
+  // movement, "Rebalance until" and Wait after a trade selects shut again
+  // when one is not, the Min. days select shut again when Sell names none,
+  // and all six shut again at a "Skip if closing within" choice other than
+  // the run's own
   function putBack(err) {
     var tried = scenario(), ticks = selectionName(excludedCats(), tagTicks());
     bandSel.value = String(SHOWN[0]);
@@ -17902,6 +18651,7 @@ _FILTER_JS = r"""
     rebalanceSel.value = SHOWN[6];
     moveSel.value = SHOWN[9];
     untilSel.value = SHOWN[10];
+    waitSel.value = SHOWN[12];
     sellSel.value = SHOWN[7];
     daysSel.value = SHOWN[8];
     relabelBands();
@@ -17913,7 +18663,7 @@ _FILTER_JS = r"""
     PICK = pickKey();
     refreshSell();
     var still = scenarioAt(SHOWN[0], SHOWN[1], SHOWN[2], SHOWN[5], SHOWN[7], SHOWN[8],
-                           SHOWN[6], SHOWN[9], SHOWN[10], SHOWN[11]);
+                           SHOWN[6], SHOWN[9], SHOWN[10], SHOWN[11], SHOWN[12]);
     // A mix that could not be shown: the ticks tried and the scenario they
     // were tried at, then what is ticked again now — and at which scenario,
     // when the selects went back to another one too
@@ -18007,7 +18757,8 @@ _FILTER_JS = r"""
     if (D) {
       var p = D.primary;
       // The page as rendered (no "Skip if closing within" choice named: the run's own)
-      var here = scenarioAt(p[0], p[1], p[2], 'on', 'none', '0', 'no', '0', '0');
+      var here = scenarioAt(p[0], p[1], p[2], 'on', 'none', '0', 'no', '0', '0', undefined,
+                            '0');
       setText('flt-summary', fill(D.text.unavailable,
                                   {failed: here, reason: reason, scenario: here}));
       return;
@@ -18019,7 +18770,8 @@ _FILTER_JS = r"""
   // reload, or on going back; the page as rendered is the primary scenario's
   // unfiltered view with the tier floors on, the run's own "Skip if closing
   // within" choice, Rebalance no, no minimum price movement, "Rebalance
-  // until" at maturity and no sell level, so the bar is
+  // until" at maturity, the run's own wait after a trade and no sell level,
+  // so the bar is
   // set back to it: every select to its rendered
   // option, both menus to nothing ticked. Python renders the selects and the
   // menus' boxes disabled: they are enabled once the
@@ -18057,13 +18809,13 @@ _FILTER_JS = r"""
       // Nothing ticked: no category left out (SHOWN[3]) and no tag (SHOWN[4])
       SHOWN = D.primary.concat([[], [], tierSel.value, rebalanceSel.value, sellSel.value,
                                 daysSel.value, moveSel.value, untilSel.value,
-                                closeSel.value]);
+                                closeSel.value, waitSel.value]);
     }
     // A run with no tier-off (or Rebalance, or Sell) view keeps that select
     // disabled, and a page that shows no other "Skip if closing within"
     // choice keeps that one shut; the Min. days select opens only while Sell
-    // names a level, the Min. price movement and "Rebalance until" selects
-    // only while Rebalance is yes, and Sell is shut while a rebalancing
+    // names a level, the Min. price movement, "Rebalance until" and Wait
+    // after a trade selects only while Rebalance is yes, and Sell is shut while a rebalancing
     // scenario is chosen (refreshSell, just below, shuts what this loop opened)
     SELECTS.forEach(function(s) {
       s.disabled = (s === tierSel && !D.grid_off) || (s === rebalanceSel && !D.grid_rebalance)
@@ -18129,16 +18881,16 @@ _FILTER_JS = r"""
     if (!D || !D.grid_rebalance || closeOther()) { return; }
     // Sell goes to no level and shuts while Rebalance is yes, and opens again
     // on the Trading tab's sell level when it goes back to no (sellBack); the
-    // Min. price movement and "Rebalance until" selects open with yes. Those
-    // two count as picked: the bar shows the values Rebalance opens or shuts
-    // them on. So do Sell and Min. days with yes, which shuts Sell at no
+    // Min. price movement, "Rebalance until" and Wait after a trade selects
+    // open with yes. Those three count as picked: the bar shows the values
+    // Rebalance opens or shuts them on. So do Sell and Min. days with yes, which shuts Sell at no
     // level; with no they go as the Trading tab has them, which Sell now
     // shows (the red note names a level it cannot)
     var yes = rebalanceOn(rebalanceSel.value);
     if (!yes) { sellBack(); }
     refreshSell();
-    readerChose(yes ? ['rebalance', 'move', 'until', 'sell', 'days']
-                    : ['rebalance', 'move', 'until']);
+    readerChose(yes ? ['rebalance', 'move', 'until', 'wait', 'sell', 'days']
+                    : ['rebalance', 'move', 'until', 'wait']);
   });
   moveSel.addEventListener('change', function() {
     // The minimum counts only while Rebalance is yes, on a page that carries
@@ -18153,6 +18905,14 @@ _FILTER_JS = r"""
       return;
     }
     readerChose(['until']);
+  });
+  waitSel.addEventListener('change', function() {
+    // The wait counts only while Rebalance is yes, on a page that carries the
+    // other waits (the select is shut otherwise)
+    if (!D || !D.grid_wait || !rebalanceOn(rebalanceSel.value) || closeOther()) {
+      return;
+    }
+    readerChose(['wait']);
   });
   sellSel.addEventListener('change', function() {
     // Nothing to switch to without the Sell view (the select stays shut)
@@ -18285,6 +19045,9 @@ _FILTER_JS = r"""
   function untilText(text) {
     return text === '1' ? D.text.sync_until_one : fill(D.text.sync_until_many, {n: text});
   }
+  function waitText(text) {
+    return text === '1' ? D.text.sync_wait_one : fill(D.text.sync_wait_many, {n: text});
+  }
   function bandText(low, high) {
     var lo = queryNumber(low), hi = queryNumber(high);
     function end(x, text) {
@@ -18363,8 +19126,8 @@ _FILTER_JS = r"""
     }
     var w = {b: bandIndex(), k: kIndex(), c: capIndex(), t: tierSel.value,
              r: rebalanceSel.value, m: moveSel.value, u: untilSel.value,
-             s: sellSel.value, d: daysSel.value, x: closeSel.value, ex: [], tags: [],
-             missing: missing};
+             wt: waitSel.value, s: sellSel.value, d: daysSel.value, x: closeSel.value,
+             ex: [], tags: [], missing: missing};
     var low = one('spread_min'), high = one('spread_max');
     if (low !== null && high !== null) {
       var b = placeOf(D.bands, queryNumber(low), queryNumber(high));
@@ -18416,14 +19179,19 @@ _FILTER_JS = r"""
     // shut and keep their values. At another "Skip if closing within" choice
     // each one shown is named too (notWith), and kept on its shut select
     var rebalance = one('rebalance'), move = one('min_price_move');
-    var until = one('rebalance_min_days_to_maturity');
+    var until = one('rebalance_min_days_to_maturity'), wait = one('rebalance_wait_days');
     var moving = move !== null && move !== 'off', limited = until !== null && until !== '0';
+    // A wait other than the run's own (a wait the query names that is not
+    // D.base_wait, which every page with rebalancing shows)
+    var waitDays = wait === null ? null : queryNumber(wait);
+    var waiting = wait !== null && waitDays !== D.base_wait;
     if (rebalance === 'off') {
       w.r = 'no';
     } else if (rebalance === 'on' && !D.grid_rebalance) {
       miss(T.sync_no_view, 'rebalance', T.sync_on);
       if (moving) { miss(T.sync_no_view, 'move', fill(T.sync_cents, {n: hundredths(move)})); }
       if (limited) { miss(T.sync_no_view, 'until', untilText(until)); }
+      if (waiting) { miss(T.sync_no_view, 'wait', waitText(wait)); }
     } else if (rebalance === 'on') {
       w.r = 'yes';
       if (notWith !== null) { miss(notWith, 'rebalance', T.sync_on); }
@@ -18449,6 +19217,16 @@ _FILTER_JS = r"""
         } else {
           miss(D.grid_maturity ? T.sync_off_grid : T.sync_no_view, 'until',
                untilText(until));
+        }
+      }
+      if (wait !== null && !waiting) { w.wt = '0'; }
+      else if (waiting) {
+        var wi = D.grid_wait ? placeOf(D.waits, waitDays) : -1;
+        if (wi >= 0) {
+          w.wt = String(wi + 1);
+          if (notWith !== null) { miss(notWith, 'wait', waitText(wait)); }
+        } else {
+          miss(D.grid_wait ? T.sync_off_grid : T.sync_no_view, 'wait', waitText(wait));
         }
       }
     }
@@ -18519,19 +19297,19 @@ _FILTER_JS = r"""
   // at another choice the Rebalance and Sell selects count as they read
   // although that scenario reads none of them, so a proposal that differs
   // only there is still set on them, for the run's own choice
-  function stateKey(b, k, c, ex, tags, t, r, s, d, m, u, x) {
+  function stateKey(b, k, c, ex, tags, t, r, s, d, m, u, x, wt) {
     var level = sellAt(s), lists = syncLists(ex, tags), xi = closeAt(x);
     return [b, k, c, lists.cats.join(','), lists.tags.join(','), lists.split ? 'split' : '',
             offAt(t) ? 'off' : 'on', rebalanceOn(r) ? 'yes' : 'no', moveAt(r, m),
             untilAt(r, u), level === null ? '' : level, level === null ? '' : d,
-            xi === null ? '' : xi].join('|');
+            xi === null ? '' : xi, waitAt(r, wt)].join('|');
   }
   // The bar's selects and ticks as they stand: the scenario on screen, or
   // the one a proposal still loading will draw
   function barKey() {
     return stateKey(bandIndex(), kIndex(), capIndex(), excludedCats(), tagTicks(),
                     tierSel.value, rebalanceSel.value, sellSel.value, daysSel.value,
-                    moveSel.value, untilSel.value, closeSel.value);
+                    moveSel.value, untilSel.value, closeSel.value, waitSel.value);
   }
   // Show the Trading tab's proposal on the bar: every setting the bar can
   // show is chosen, every category and tag it excludes ticked with its
@@ -18561,7 +19339,7 @@ _FILTER_JS = r"""
     PENDING = {};
     UNSHOWN = false;
     setText('flt-sync-note', proposalNote(w.missing));
-    if (stateKey(w.b, w.k, w.c, w.ex, w.tags, w.t, w.r, w.s, w.d, w.m, w.u, w.x)
+    if (stateKey(w.b, w.k, w.c, w.ex, w.tags, w.t, w.r, w.s, w.d, w.m, w.u, w.x, w.wt)
         === barKey()) {
       return;
     }
@@ -18575,6 +19353,7 @@ _FILTER_JS = r"""
     rebalanceSel.value = w.r;
     moveSel.value = w.m;
     untilSel.value = w.u;
+    waitSel.value = w.wt;
     sellSel.value = w.s;
     daysSel.value = w.d;
     setTicks(w.ex, w.tags);
@@ -19069,6 +19848,10 @@ def generate_dashboard(
                 # ... and for its "Rebalance until" choices, the same way
                 maturity_state=("unavailable" if getattr(
                     getattr(sweep, "rebalance_sweep", None), "maturity_days", ())
+                    else "not simulated"),
+                # ... and for its other waits after a trade, the same way
+                wait_state=("unavailable" if getattr(
+                    getattr(sweep, "rebalance_sweep", None), "wait_days", ())
                     else "not simulated"),
                 # ... and whether the run carried other "Skip if closing
                 # within" choices: None ships no key for them at all
