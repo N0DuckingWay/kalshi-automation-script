@@ -15,6 +15,11 @@ Purpose:
     at the midpoints (a midpoint is halfway between a market's YES ask and
     its YES bid): the mid spread enrichment writes on the pair (DR-78), never
     the prices an order pays, which set the cost, the fees and Kelly's b.
+    Where the later market's order book was read, no trade buys more
+    contract pairs than its YES asks could buy back within the unwind's loss
+    cap if the YES leg does not fill (scanner.unwind_reach over
+    CandidatePair.unwind_levels, DR-80); a pair priced with no book (its
+    unwind_levels None) is sized without that check.
 
 Dependencies:
     Imports config (fees, budget and size-cap rules, the chance-of-profit
@@ -23,7 +28,8 @@ Dependencies:
     in, held_pair_fraction, which sizes a trade that adds to a pair
     the account holds, and count_text for the "adds to N held" marker) and
     scanner (CandidatePair, pair_held, pair_mid_spread, the forecast's input,
-    pair_log_name, which names a refused pair in its log line, and order-book
+    pair_log_name, which names a refused pair in its log line, unwind_reach,
+    which counts an unwind's sellers under its loss cap, and order-book
     pricing helpers). main calls
     compute_trade and select_portfolio; trader and reporter read TradeSpec.
 
@@ -83,6 +89,7 @@ from .scanner import (
     pair_log_name,
     pair_mid_spread,
     prefix_fill_prices,
+    unwind_reach,
     v2_effective_cap,
 )
 
@@ -149,6 +156,26 @@ def _depth_levels(pair: CandidatePair) -> tuple:
     """
     levels = getattr(pair, "depth_levels", None)
     return tuple(levels) if isinstance(levels, (tuple, list)) else ()
+
+
+def _unwind_levels(pair: CandidatePair) -> tuple | None:
+    """
+    Return the pair's recorded unwind sellers, or None when no book was read.
+
+    CandidatePair.unwind_levels are the YES asks on the NO leg's market that
+    an unwind of the NO leg would buy from (DR-80). Read by type, as
+    _depth_levels reads its levels: a MagicMock pair's auto-attribute is not
+    a book, so it reads as None (no unwind check), never as sellers.
+
+    Args:
+        pair (CandidatePair): The pair being sized.
+
+    Returns:
+        tuple | None: (YES ask, contracts) levels, cheapest first; () when
+            the book held no sellers; None when the pair carries no book.
+    """
+    levels = getattr(pair, "unwind_levels", None)
+    return tuple(levels) if isinstance(levels, (tuple, list)) else None
 
 
 def pair_k(pair: CandidatePair, settings: LiveSettings) -> float | None:
@@ -342,8 +369,9 @@ def _evaluate_size(
 
     Returns:
         _Sizing | None: The result, or None if any check fails (such as no edge after fees,
-            too little budget or depth, a time-series pair with no mid spread, or an add-on
-            whose held pair already holds its Kelly share).
+            too little budget or depth, an order that cannot reach n, an unwind of the NO
+            leg that could not buy n back within its loss cap, a time-series pair with no
+            mid spread, or an add-on whose held pair already holds its Kelly share).
     """
     if levels:
         fills = prefix_fill_prices(levels, n)
@@ -364,6 +392,19 @@ def _evaluate_size(
         # A fill-or-kill order only buys depth at or under its own limit
         # (TS-08); if n is out of reach, return None so the search tries less
         if _reachable_contracts(pair, levels, price_a, price_b) < n:
+            return None
+        # An unwind of the NO leg must be able to buy all n back within its
+        # loss cap (DR-80). A larger n pays the same or a higher NO price,
+        # which lowers the cap and so the reach, so the counts this check
+        # allows are every count up to one size: _solve_marginal_size finds
+        # that size first (_largest_unwind_closable) and searches no higher,
+        # and this check stays as the backstop for each count it prices. None (no book
+        # read) skips it; validate_pair_price always makes it before the
+        # orders go out
+        unwind = _unwind_levels(pair)
+        # Cross-module: scanner's count of the sellers under the loss cap, the
+        # one definition validate_pair_price checks the fresh book with
+        if unwind is not None and unwind_reach(pair, unwind, price_a, price_b) < n:
             return None
 
     # Net edge after the continuous fee approximation, each leg at its own
@@ -439,24 +480,63 @@ def _evaluate_size(
     )
 
 
-def _solve_marginal_size(
-    pair: CandidatePair, levels: tuple, portfolio_value_cents: int, settings: LiveSettings,
-    *, k: float, cash_cents: int | None = None,
-) -> _Sizing | None:
+def _largest_unwind_closable(
+    pair: CandidatePair, levels: tuple, unwind: tuple, hi: int,
+) -> int:
     """
-    Find the largest contract count whose own fill price still justifies buying it.
+    Largest count up to hi that an unwind of the NO leg could buy back within its loss cap.
 
-    Searches 1 to pair.max_contracts by repeatedly halving the range. It can
-    land low, but every count it returns has been checked by _evaluate_size,
-    each at the same k. Where it lands depends on that range, not only on
-    the checks: with per-category k on, enrichment writes max_contracts at
-    the smallest k the run's table holds, so a pair whose own k is higher
-    can settle on a different count than in a run whose one k is its own,
-    never more than its own k allows (config.max_kelly_fraction says why).
+    A count n is allowed when the later market's YES asks at or under the
+    unwind's loss-cap price, taken at the NO price n itself pays
+    (prefix_fill_prices), hold at least n contracts (scanner.unwind_reach,
+    DR-80). Along the book's levels neither leg's price falls, so a larger n
+    pays the same or a higher NO price, which lowers the cap and the asks
+    under it: the allowed counts are every count up to one size. Halving the
+    range finds that size. _evaluate_size still checks each count it prices,
+    so a hand-built book whose NO prices fall along the levels can only make
+    the search land lower, never on a count the unwind could not close.
 
     Args:
-        pair (CandidatePair): The pair being sized; max_contracts bounds the search.
+        pair (CandidatePair): A time-series pair (its NO leg's market and price).
+        levels (tuple): The pair's book levels (depth_levels), market order.
+        unwind (tuple): The later market's YES asks, (price, contracts),
+            cheapest first (CandidatePair.unwind_levels).
+        hi (int): The largest count to consider (pair.max_contracts).
+
+    Returns:
+        int: The largest allowed count, or 0 when not even one contract pair is.
+    """
+    lo, best = 1, 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        # The leg prices mid contract pairs pay; None when the book is too thin
+        fills = prefix_fill_prices(levels, mid)
+        # Cross-module: scanner's count of the asks under the loss cap at mid's NO price
+        if fills is not None and unwind_reach(pair, unwind, *fills) >= mid:
+            best, lo = mid, mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _halving_search(
+    pair: CandidatePair, levels: tuple, lo: int, hi: int, portfolio_value_cents: int,
+    settings: LiveSettings, *, k: float, cash_cents: int | None = None,
+) -> _Sizing | None:
+    """
+    Halve the range lo..hi toward the largest count _evaluate_size passes and Kelly funds.
+
+    Each count tried that fails a check, or that Kelly would not fund in
+    full, sends the search lower; each that passes sends it higher. It can
+    land low when a check refuses a band of counts in the middle (the
+    fill-or-kill reach check, TS-08, can), but every count it returns has
+    been checked.
+
+    Args:
+        pair (CandidatePair): The pair being sized.
         levels (tuple): The pair's book levels (not empty).
+        lo (int): The smallest count to try, at least 1.
+        hi (int): The largest count to try.
         portfolio_value_cents (int): The value the Kelly share is taken of, in cents.
         settings (LiveSettings): The run's settings (the per-trade cap).
         k (float): Keyword-only, required. The k the pair is sized at
@@ -464,9 +544,8 @@ def _solve_marginal_size(
         cash_cents (int | None): Keyword-only. The cash on hand in cents; None means it is all cash.
 
     Returns:
-        _Sizing | None: The largest checked count, or None if no count works.
+        _Sizing | None: The largest checked count it found, or None if none passed.
     """
-    lo, hi = 1, pair.max_contracts
     best: _Sizing | None = None
     for _ in range(SIZE_SOLVE_MAX_ITERATIONS):
         if lo > hi:
@@ -487,6 +566,69 @@ def _solve_marginal_size(
         pair.canonical_title, SIZE_SOLVE_MAX_ITERATIONS,
     )
     return best
+
+
+def _solve_marginal_size(
+    pair: CandidatePair, levels: tuple, portfolio_value_cents: int, settings: LiveSettings,
+    *, k: float, cash_cents: int | None = None,
+) -> _Sizing | None:
+    """
+    Find the largest contract count whose own fill price still justifies buying it.
+
+    Searches 1 to pair.max_contracts by repeatedly halving the range
+    (_halving_search). It can land low, but every count it returns has been
+    checked by _evaluate_size, each at the same k. Where it lands depends on
+    that range, not only on the checks: with per-category k on, enrichment
+    writes max_contracts at the smallest k the run's table holds, so a pair
+    whose own k is higher can settle on a different count than in a run
+    whose one k is its own, never more than its own k allows
+    (config.max_kelly_fraction says why).
+
+    When the pair carries the later market's YES asks (unwind_levels), it
+    first finds the largest count an unwind of the NO leg could buy back
+    within its loss cap (_largest_unwind_closable, DR-80); no larger count is
+    allowed. That count is priced first: if every other check passes there,
+    it is the answer, the best count there is. This matters because the
+    counts the unwind allows are all the counts up to one size, while the
+    fill-or-kill reach check (TS-08) can refuse a band of counts in the
+    middle, and halving over a range whose top the unwind refuses can drop
+    into that band and settle far lower. When that count fails another check,
+    the larger of two halving searches stands: one below it, and the plain
+    one over the whole range (whose counts above it the unwind check inside
+    _evaluate_size refuses), so the result is never below what the plain
+    search alone finds. With no unwind levels only the plain search runs.
+
+    Args:
+        pair (CandidatePair): The pair being sized; max_contracts bounds the search.
+        levels (tuple): The pair's book levels (not empty).
+        portfolio_value_cents (int): The value the Kelly share is taken of, in cents.
+        settings (LiveSettings): The run's settings (the per-trade cap).
+        k (float): Keyword-only, required. The k the pair is sized at
+            (compute_trade's pair_k), handed to every count it checks.
+        cash_cents (int | None): Keyword-only. The cash on hand in cents; None means it is all cash.
+
+    Returns:
+        _Sizing | None: The largest checked count, or None if no count works.
+    """
+    unwind = _unwind_levels(pair)
+    if unwind is None:
+        return _halving_search(pair, levels, 1, pair.max_contracts, portfolio_value_cents,
+                               settings, k=k, cash_cents=cash_cents)
+    # No count above what the unwind could buy back is allowed (DR-80)
+    clamp = _largest_unwind_closable(pair, levels, unwind, pair.max_contracts)
+    if clamp < 1:
+        return None
+    # The largest allowed count, priced first: if it passes, nothing larger can
+    top = _evaluate_size(pair, levels, clamp, portfolio_value_cents, settings,
+                         k=k, cash_cents=cash_cents)
+    if top is not None and top.target >= clamp:
+        return top
+    # Below it, the larger of the search under the clamp and the plain search
+    found = [_halving_search(pair, levels, 1, hi, portfolio_value_cents, settings,
+                             k=k, cash_cents=cash_cents)
+             for hi in (clamp - 1, pair.max_contracts)]
+    found = [sized for sized in found if sized is not None]
+    return max(found, key=lambda sized: sized.n) if found else None
 
 
 def _holds_kelly_share(
@@ -611,9 +753,9 @@ def _log_no_size(pair: CandidatePair, settings: LiveSettings, *, level: int) -> 
     Log, with per-category k on, the k a new pair no size fits was sized at; otherwise nothing.
 
     compute_trade calls this at each return that sizes a pair to nothing
-    once its k is read (no count Kelly allows, fees that eat the budget,
-    nothing the book can reach, no profit after the exact fees), right
-    before _log_no_add_on, which gives an add-on its own line. With
+    once its k is read (no count Kelly allows, or none its unwind could buy
+    back within the loss cap, fees that eat the budget, nothing the book can
+    reach, no profit after the exact fees), right before _log_no_add_on, which gives an add-on its own line. With
     per-category k on, a new pair refused there gets one line naming its k
     and where that k came from (config.pair_k_text, the words a live Kelly
     trim's line uses too): enrichment reads every book as deep as the
@@ -738,8 +880,9 @@ def compute_trade(
     an add-on that line is its add-on line, "Not adding to held pair
     '<title>': no k (category none, mid spread 0.300)". With it on, a new
     pair that has a k but no size fits (no count Kelly allows at that k,
-    fees that eat the budget, nothing the book can reach, no profit after
-    the exact fees) is refused with one INFO line (DEBUG when quiet) naming
+    or none its unwind could buy back within the loss cap, fees that eat
+    the budget, nothing the book can reach, no profit after the exact fees)
+    is refused with one INFO line (DEBUG when quiet) naming
     its k and where that k came from (_log_no_size): "No size fits
     '<title>' this run at k 0.62 ('Politics' in band 0.2-0.4: the cell's own
     k)". With it off, such a pair is refused with no line.
