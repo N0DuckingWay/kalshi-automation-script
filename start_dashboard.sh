@@ -7,7 +7,8 @@
 # tabs: Live trading, which reads the account from Kalshi on every load;
 # Backtest, backtest_dashboard.html as it is; Trading, the live-defaults
 # server's trading page, where the live defaults are saved and live runs are
-# started; Data, eda_dashboard.html, which each backtest rebuilds (or python3
+# started; Scheduler, the live-defaults server's scheduler page, which starts
+# the scheduler and lists its runs; Data, eda_dashboard.html, which each backtest rebuilds (or python3
 # -m kalshi_betting.eda); and Run, the latest run's page, shown once a run
 # starts. It opens the page in the browser. The live-defaults server
 # (kalshi_betting.defaults_server) serves the pages the Trading and Run tabs
@@ -39,7 +40,7 @@ usage() {
   cat <<'EOF'
 usage: start_dashboard.sh [--seed] [--no-browser]
 
-Start the live dashboard (its Live trading, Backtest, Trading and Data tabs) and the
+Start the live dashboard (its Live trading, Backtest, Trading, Scheduler and Data tabs) and the
 live-defaults server (the Trading tab's pages, where the live defaults are saved and
 live runs are started) from this checkout, and open the page on its Live trading tab.
 

@@ -557,6 +557,7 @@ def _isolate_live_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LIVE_RUN_LOCK_WAIT_SECONDS", 0.2)
     monkeypatch.setattr(config, "LIVE_RUN_LOCK_POLL_SECONDS", 0.01)
     monkeypatch.setattr(config, "LIVE_RUNS_DIR", tmp_path / "live_runs")
+    monkeypatch.setattr(config, "SCHEDULER_LOCK_FILE", tmp_path / "lock" / "scheduler.lock")
 
 
 @pytest.fixture(autouse=True)

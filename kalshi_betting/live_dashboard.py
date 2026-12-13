@@ -5,7 +5,7 @@ Last edited by: Zachary Hoffman
 
 Purpose:
     Serves the dashboard on this computer: one tab page with the Live
-    trading, Backtest, Trading and Data tabs, and a Run tab that appears
+    trading, Backtest, Trading, Scheduler and Data tabs, and a Run tab that appears
     after the first run started from the Trading tab. 127.0.0.1:8766
     (config.LIVE_DASHBOARD_PORT) serves the tab page and the Live trading
     tab's data: GET /api/live reads the account from Kalshi through
@@ -25,7 +25,8 @@ Purpose:
     saved and live runs are started), loaded as soon as the tab page opens,
     so it shows the live defaults in force; the Run tab the page of the
     latest run started there (/runs/<id>). This server serves neither page
-    and never empties either frame. Run it with
+    and never empties either frame. The Scheduler tab frames that server's
+    scheduler page (/scheduler), loaded afresh on each visit. Run it with
 
         python3 -m kalshi_betting.live_dashboard [--no-browser]
 
@@ -1299,6 +1300,8 @@ DATA_URL = f"{_BACKTEST_ORIGIN}/eda/"
 _DEFAULTS_ORIGIN = f"http://{config.DEFAULTS_SERVER_HOST}:{config.DEFAULTS_SERVER_PORT}"
 TRADING_URL = f"{_DEFAULTS_ORIGIN}/confirm"
 RUN_URL = f"{_DEFAULTS_ORIGIN}/runs/"
+# The Scheduler tab's page: the button that starts the scheduler, and its runs
+SCHEDULER_URL = f"{_DEFAULTS_ORIGIN}/scheduler"
 # The longest proposal (the query after "?") the tab page puts on the trading
 # page's address, counted as the browser sends it (the page's script counts
 # each apostrophe as three characters, since the browser writes it as %27):
@@ -1733,7 +1736,7 @@ _SCRIPT_TEMPLATE = """
   var DATA = null;
   var CHOSEN = 0;
   // The tabs in page order, and the one shown
-  var TABS = ['live', 'backtest', 'trading', 'data', 'run'];
+  var TABS = ['live', 'backtest', 'trading', 'scheduler', 'data', 'run'];
   var SHOWN = 'live';
   var FRAMES = {backtest: ['backtest-frame', BACKTEST_URL], data: ['data-frame', DATA_URL]};
   var OPENED = {};
@@ -1764,6 +1767,7 @@ _SCRIPT_TEMPLATE = """
   var BACKTEST_ORIGIN = __BACKTEST_ORIGIN__;
   var TRADING_URL = __TRADING_URL__;
   var RUN_URL = __RUN_URL__;
+  var SCHEDULER_URL = __SCHEDULER_URL__;
   var MAX_QUERY = __MAX_QUERY__;
   var QUERY_TEXT = /^[A-Za-z0-9_.!~*\\x27()%&=+-]*$/;
   var RUN_ID = /^[0-9a-f]{16}$/;
@@ -1921,6 +1925,9 @@ _SCRIPT_TEMPLATE = """
     // page can be clicked no more), so the press (whose answer opens the
     // page of the run) is never cut off
     if (name === 'trading' && before !== 'trading' && !SENDING) { loadTrading(false); }
+    // The scheduler page too is loaded afresh on each visit: its button arms
+    // only on a page the reader has been looking at, and its table is current
+    if (name === 'scheduler' && before !== 'scheduler') { point('scheduler-frame', SCHEDULER_URL); }
     Object.keys(FRAMES).forEach(function (t) {
       if (t === name) {
         // Back before the delay: the frame stays as it was left
@@ -2080,6 +2087,9 @@ _SCRIPT_TEMPLATE = """
   });
   byId('live-refresh').addEventListener('click', load);
   byId('trading-reload').addEventListener('click', function () { loadTrading(false); });
+  byId('scheduler-reload').addEventListener('click', function () {
+    point('scheduler-frame', SCHEDULER_URL);
+  });
   for (var k = 0; k < PERIODS; k++) {
     (function (i) {
       byId('period-' + i).addEventListener('click', function () { choose(i); });
@@ -2112,6 +2122,7 @@ def _script() -> str:
         "__BACKTEST_ORIGIN__": json.dumps(_BACKTEST_ORIGIN),
         "__TRADING_URL__": json.dumps(TRADING_URL),
         "__RUN_URL__": json.dumps(RUN_URL),
+        "__SCHEDULER_URL__": json.dumps(SCHEDULER_URL),
         "__MAX_QUERY__": str(_TRADING_QUERY_MAX),
         "__UNLOAD_MS__": str(config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000),
         "__TEXT__": json.dumps(_SCRIPT_TEXT, ensure_ascii=False),
@@ -2205,13 +2216,14 @@ summary {{ color: var(--ink-2); cursor: pointer; }}
 .notes li {{ color: var(--ink-2); margin: 4px 0; }}
 .warnings li {{ color: var(--down); margin: 4px 0; }}
 .empty {{ color: var(--ink-2); font-size: 15px; }}
-#panel-backtest iframe, #panel-data iframe, #panel-run iframe, #panel-trading iframe {{
+#panel-backtest iframe, #panel-data iframe, #panel-run iframe, #panel-trading iframe,
+#panel-scheduler iframe {{
   display: block; width: 100%; height: calc(100vh - 48px); border: 0; background: var(--surface); }}
 .frame-note {{ display: flex; align-items: center; gap: 12px; height: 40px; margin: 0;
   padding: 0 16px; color: var(--ink-2); font-size: 14px; }}
 .frame-note span {{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
 .frame-note button {{ flex: none; }}
-#panel-trading iframe {{ height: calc(100vh - 88px); }}
+#panel-trading iframe, #panel-scheduler iframe {{ height: calc(100vh - 88px); }}
 """
 
 
@@ -2245,11 +2257,11 @@ _RUN_FRAME_SANDBOX = "allow-scripts allow-same-origin"
 
 def _shell() -> str:
     """
-    The tab page: its five tabs, the Live trading panel's places, the four frames and the script.
+    The tab page: its six tabs, the Live trading panel's places, the five frames and the script.
 
-    The tabs are Live trading, Backtest, Trading, Data and Run; the Run tab
+    The tabs are Live trading, Backtest, Trading, Scheduler, Data and Run; the Run tab
     starts hidden and the script shows it once the first run is reported.
-    The frames are the Backtest, Trading, Data and Run tabs' (the Trading
+    The frames are the Backtest, Trading, Scheduler, Data and Run tabs' (the Trading
     frame under a one-line note with a Reload button); none is given an
     address here, the script sets each. Built once, from config: the period
     buttons from config.LIVE_DASHBOARD_PERIODS (twice: at the top, and again
@@ -2280,6 +2292,7 @@ def _shell() -> str:
     # The Trading tab's one line: whose page it shows, and what starts that server
     trading_note = (f"Trading uses the live-defaults server ({config.DEFAULTS_SERVER_HOST}:"
                     f"{config.DEFAULTS_SERVER_PORT}), which ./start_dashboard.sh starts.")
+    scheduler_note = trading_note.replace("Trading uses", "The scheduler page is served by")
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2294,6 +2307,7 @@ def _shell() -> str:
 <button type="button" id="tab-live" role="tab" aria-selected="true" aria-controls="panel-live">Live trading</button>
 <button type="button" id="tab-backtest" role="tab" aria-selected="false" aria-controls="panel-backtest">Backtest</button>
 <button type="button" id="tab-trading" role="tab" aria-selected="false" aria-controls="panel-trading">Trading</button>
+<button type="button" id="tab-scheduler" role="tab" aria-selected="false" aria-controls="panel-scheduler">Scheduler</button>
 <button type="button" id="tab-data" role="tab" aria-selected="false" aria-controls="panel-data">Data</button>
 <button type="button" id="tab-run" role="tab" aria-selected="false" aria-controls="panel-run" hidden>Run</button>
 </div>
@@ -2328,6 +2342,11 @@ def _shell() -> str:
 <p class="frame-note"><span>{escape(trading_note)}</span>
 <button type="button" class="action" id="trading-reload">Reload</button></p>
 <iframe id="trading-frame" title="Trading" sandbox="{_TRADING_FRAME_SANDBOX}"></iframe>
+</section>
+<section id="panel-scheduler" role="tabpanel" aria-labelledby="tab-scheduler" hidden>
+<p class="frame-note"><span>{escape(scheduler_note)}</span>
+<button type="button" class="action" id="scheduler-reload">Reload</button></p>
+<iframe id="scheduler-frame" title="Scheduler" sandbox="{_TRADING_FRAME_SANDBOX}"></iframe>
 </section>
 <section id="panel-data" role="tabpanel" aria-labelledby="tab-data" hidden>
 <iframe id="data-frame" title="Data" sandbox="{_DATA_FRAME_SANDBOX}"></iframe>
@@ -2860,7 +2879,7 @@ def _open_page(base: str, *, no_browser: bool) -> None:
         base (str): The tab page's address, "http://host:port".
         no_browser (bool): Whether to open nothing.
     """
-    logging.info("Open %s/ for the Live trading, Backtest, Trading and Data tabs", base)
+    logging.info("Open %s/ for the Live trading, Backtest, Trading, Scheduler and Data tabs", base)
     if not no_browser:
         webbrowser.open(f"{base}/")
 

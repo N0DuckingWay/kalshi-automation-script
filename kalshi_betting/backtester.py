@@ -444,6 +444,7 @@ from .config import (
     CANDLESTICK_FETCH_MAX_WORKERS,
     CANDLESTICK_PERIOD_INTERVAL_MINUTES,
     CONTRACT_PAYOUT_DOLLARS,
+    FORECAST_SCORE_PROB_FLOOR,
     INTEGRITY_MAX_EXAMPLES,
     INTERVAL_DISCOUNT_SWEEP,
     LARGE_GROUP_WARN_THRESHOLD,
@@ -14061,6 +14062,112 @@ def _calibration_bucket(
         realised_rate=realised_rate, mean_implied=mean_implied,
         empirical_k=empirical_k,
     )
+
+
+def _in_between_forecast(implied: float, k: float) -> float:
+    """
+    The forecast chance that a time-series candidate settles in between, as the scores read it.
+
+    The strategy's chance of profit is config.time_series_profit_prob (1 − k
+    × the mid spread), so its forecast of the in-between outcome, the one
+    loss, is 1 minus that. The scores need a chance strictly between 0 and 1
+    (log loss takes its logarithm), so it is held inside
+    [FORECAST_SCORE_PROB_FLOOR, 1 − FORECAST_SCORE_PROB_FLOOR].
+
+    Args:
+        implied (float): The candidate's mid spread at entry, in dollars
+            (CalibrationObservation.implied).
+        k (float): The interval discount scored, in (0, 1].
+
+    Returns:
+        float: The held forecast, in [FORECAST_SCORE_PROB_FLOOR,
+            1 − FORECAST_SCORE_PROB_FLOOR].
+    """
+    forecast = 1.0 - time_series_profit_prob(implied, k)
+    return min(max(forecast, FORECAST_SCORE_PROB_FLOOR), 1.0 - FORECAST_SCORE_PROB_FLOOR)
+
+
+def _forecast_score_sums(
+    observations: Sequence[CalibrationObservation],
+    k: float | None,
+) -> tuple[float, float] | None:
+    """
+    Add up how far the forecast k × mid spread fell from what happened, two ways.
+
+    The one definition of the backtest's forecast scores: the Brier score and
+    the log loss the dashboard shows are these sums divided by the number of
+    observations (_forecast_scores). They are sums, not means, so the
+    dashboard can pool several groups (several tags) by adding their sums
+    and dividing by their combined count. Each observation's forecast is
+    _in_between_forecast(o.implied, k) and its outcome 1 when it settled in
+    between, else 0.
+
+    Args:
+        observations (Sequence[CalibrationObservation]): The candidates
+            scored, the same population k-hat is measured over.
+        k (float | None): The interval discount the forecast uses. None when
+            it is not known.
+
+    Returns:
+        tuple[float, float] | None: (sum of squared errors, sum of log
+            losses): each squared error is (forecast − outcome)², each log
+            loss −ln(forecast) for one that settled in between and
+            −ln(1 − forecast) for one that did not. None when k is None.
+    """
+    if k is None:
+        return None
+    squared = logs = 0.0
+    for o in observations:
+        forecast = _in_between_forecast(o.implied, k)
+        outcome = 1.0 if o.in_between else 0.0
+        squared += (forecast - outcome) ** 2
+        logs -= math.log(forecast if o.in_between else 1.0 - forecast)
+    return squared, logs
+
+
+def _forecast_scores(
+    observations: Sequence[CalibrationObservation],
+    k: float | None,
+) -> tuple[float, float] | None:
+    """
+    The Brier score and the log loss of the forecast k × mid spread over a group of candidates.
+
+    Both score each candidate's forecast chance of settling in between
+    against what happened and average over the group; lower is better for
+    both. The Brier score is the mean squared error (0 is perfect, and a
+    forecast of 0.5 for every candidate scores 0.25); the log loss punishes
+    a confident miss far more. Unlike k-hat, which compares only the
+    average forecast with the average outcome, they score each candidate on
+    its own, so a forecast that is right on average but wrong pair by pair
+    scores worse.
+
+    Args:
+        observations (Sequence[CalibrationObservation]): The candidates.
+        k (float | None): The interval discount the forecast uses.
+
+    Returns:
+        tuple[float, float] | None: (Brier score, log loss). None with no
+            observation or no k.
+    """
+    return _mean_forecast_scores(_forecast_score_sums(observations, k), len(observations))
+
+
+def _mean_forecast_scores(sums: tuple[float, float] | None, n: int) -> tuple[float, float] | None:
+    """
+    Turn _forecast_score_sums' sums over n candidates into the two scores.
+
+    Args:
+        sums (tuple | None): (sum of squared errors, sum of log losses), or
+            None when there is no k.
+        n (int): The candidates the sums run over.
+
+    Returns:
+        tuple[float, float] | None: (Brier score, log loss): each sum divided
+            by n. None with no sums or no candidate.
+    """
+    if sums is None or n <= 0:
+        return None
+    return sums[0] / n, sums[1] / n
 
 
 def _interval_calibration(

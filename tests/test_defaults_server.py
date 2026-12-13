@@ -8490,17 +8490,18 @@ class TestIsolation:
                 inside |= {id(n) for n in ast.walk(root)}
         return inside
 
-    def test_the_only_process_start_is_start_run_s(self):
+    def test_the_only_process_starts_are_start_run_s_and_start_scheduler_s(self):
         parents = self._parents(self.TREE)
         starts = [node for node in ast.walk(self.TREE)
                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                   and node.func.attr == "_start_process"]
-        assert [self._enclosing(node, parents) for node in starts] == ["_App._start_run"]
-        [start] = starts
-        assert isinstance(start.func.value, ast.Name) and start.func.value.id == "self"
-        keywords = {kw.arg: kw.value for kw in start.keywords}
-        assert isinstance(keywords["start_new_session"], ast.Constant)
-        assert keywords["start_new_session"].value is True
+        assert sorted(self._enclosing(node, parents) for node in starts) == [
+            "_App._start_run", "_App._start_scheduler"]
+        for start in starts:
+            assert isinstance(start.func.value, ast.Name) and start.func.value.id == "self"
+            keywords = {kw.arg: kw.value for kw in start.keywords}
+            assert isinstance(keywords["start_new_session"], ast.Constant)
+            assert keywords["start_new_session"].value is True
 
     def test_popen_is_named_only_as_main_s_start_process(self):
         parents = self._parents(self.TREE)
@@ -8543,3 +8544,122 @@ class TestIsolation:
         assert isinstance(head[0], ast.Attribute) and head[0].attr == "executable"
         assert head[0].value.id == "sys"
         assert [c.value for c in head[1:]] == ["-m", "kalshi_betting.main", "--mode", "prod"]
+
+
+class _FakeScheduler:
+    """Stands in for the scheduler's process: running until `code` is set."""
+
+    pid = 4321
+    code = None
+
+    def poll(self):
+        return self.code
+
+
+class TestScheduler:
+    """The scheduler page: its Start scheduler button and its table of runs."""
+
+    @staticmethod
+    def _starter(calls):
+        def start(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return _FakeScheduler()
+        return start
+
+    @staticmethod
+    def _fields(page: str) -> dict:
+        fields = dict(re.findall(r'name="(fingerprint|nonce|token)" value="([0-9a-f]+)"', page))
+        return {**fields, "action": "start"}
+
+    @staticmethod
+    def _save():
+        config.save_live_defaults(config.LIVE_DEFAULTS_SEED, source=config.LIVE_DEFAULTS_SEED_SOURCE)
+
+    def test_the_button_starts_one_scheduler_in_a_new_session(self):
+        self._save()
+        calls = []
+        app = _app(start_process=self._starter(calls))
+        page = _get(app, "/scheduler")
+        assert page.status == 200 and 'id="start-scheduler"' in page.body
+        assert calls == []
+        fields = self._fields(page.body)
+        answer = _post(app, fields, target="/scheduler")
+        assert answer.status == 303 and answer.location == "/scheduler"
+        [(argv, kwargs)] = calls
+        assert argv == [sys.executable, "-m", "kalshi_betting.scheduler", "--log-file-only"]
+        assert kwargs["start_new_session"] is True and kwargs["cwd"] == config.PROJECT_ROOT
+        # The same page posted again starts nothing more
+        assert _post(app, fields, target="/scheduler").status == 303
+        assert len(calls) == 1
+        after = _get(app, "/scheduler").body
+        assert "The scheduler is running." in after and 'id="start-scheduler"' not in after
+        assert "kill 4321" in after
+
+    def test_nothing_starts_without_saved_defaults(self):
+        calls = []
+        app = _app(start_process=self._starter(calls))
+        page = _get(app, "/scheduler").body
+        assert "Save the live defaults first" in page and 'id="start-scheduler"' not in page
+        assert _post(app, self._fields(page), target="/scheduler").status == 409
+        assert calls == []
+
+    def test_a_scheduler_already_running_blocks_a_second(self):
+        self._save()
+        calls = []
+        app = _app(start_process=self._starter(calls))
+        fields = self._fields(_get(app, "/scheduler").body)
+        fd = run_lock.acquire_scheduler()
+        try:
+            assert _post(app, fields, target="/scheduler").status == 409
+        finally:
+            os.close(fd)
+        assert calls == []
+
+    @pytest.mark.parametrize("change", [
+        {"token": "0" * 64}, {"nonce": "0" * 32}, {"action": "trade"}, {"k": "0.5"}])
+    def test_a_form_this_page_did_not_sign_starts_nothing(self, change):
+        self._save()
+        calls = []
+        app = _app(start_process=self._starter(calls))
+        fields = {**self._fields(_get(app, "/scheduler").body), **change}
+        assert _post(app, fields, target="/scheduler").status in (400, 403)
+        assert calls == []
+
+    def test_another_origin_is_refused(self):
+        self._save()
+        calls = []
+        app = _app(start_process=self._starter(calls))
+        fields = self._fields(_get(app, "/scheduler").body)
+        answer = _post(app, fields, target="/scheduler", origin="http://127.0.0.1:8766")
+        assert answer.status == 403 and calls == []
+
+    def test_a_server_without_a_starter_offers_no_button(self):
+        self._save()
+        assert 'id="start-scheduler"' not in _get(_app(), "/scheduler").body
+
+    def test_the_table_has_one_row_per_run_with_a_line_per_trade(self):
+        folder = config.PROJECT_ROOT / config.SCHEDULED_RUNS_DIRNAME
+        folder.mkdir(parents=True)
+        record = {"started_at": "2026-12-04T20:00:00Z", "finished_at": "2026-12-04T20:05:00Z",
+                  "exit_code": 0, "error": None}
+        (folder / "20261204T200000Z-0000000a.json").write_text(json.dumps(record))
+        leg = {"ticker": "KX-A", "market": "Will <X> ship?: Will X ship — Before April",
+               "side": "yes", "count": 88, "price": 0.4}
+        trade = {"status": "executed", "a": leg, "cost_with_fees": 66.19,
+                 "b": {**leg, "ticker": "KX-B",
+                       "market": "Will <X> ship?: Will X ship — Before May", "side": "no"}}
+        (folder / "20261204T200000Z-0000000a.result.json").write_text(json.dumps(
+            {"format": config.LIVE_RUN_RESULT_FORMAT, "dry_run": False, "exit_code": 0,
+             "trades": [trade, {**trade, "status": "rolled_back"}]}))
+        # An older run with no result file
+        (folder / "20261204T190000Z-0000000b.json").write_text(json.dumps(
+            {**record, "started_at": "2026-12-04T19:00:00Z", "exit_code": 1}))
+        page = _get(_app(), "/scheduler").body
+        rows = re.findall(r'<tr><td class="when">(.*?)</td><td class="when">(.*?)</td><td>(.*?)</td></tr>', page)
+        assert [(d, t) for d, t, _ in rows] == [
+            ("Fri Dec 4, 2026", "12:00 PM"), ("Fri Dec 4, 2026", "11:00 AM")]
+        newest = re.findall(r"<li[^>]*>(.*?)</li>", rows[0][2])
+        assert newest == [
+            "Bought 88 × Will &lt;X&gt; ship? (Before April / Before May) — $66.19",
+            "Rolled back: 88 × Will &lt;X&gt; ship? (Before April / Before May)"]
+        assert "Run failed (exit 1)" in rows[1][2]

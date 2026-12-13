@@ -725,18 +725,20 @@ class TestPageApp:
         # The Run tab is hidden until the first run is reported
         assert re.search(r'id="tab-run" role="tab" aria-selected="false" '
                          r'aria-controls="panel-run" hidden>Run</button>', page)
-        # Five tab buttons, in order, and nothing else in the tab list
+        assert re.search(r'id="tab-scheduler" role="tab" aria-selected="false" '
+                         r'aria-controls="panel-scheduler">Scheduler</button>', page)
+        # Six tab buttons, in order, and nothing else in the tab list
         assert re.findall(r'role="tab"[^>]*>([^<]+)</button>', page) == [
-            "Live trading", "Backtest", "Trading", "Data", "Run"]
+            "Live trading", "Backtest", "Trading", "Scheduler", "Data", "Run"]
         tablist = page.split('<div class="tabs" role="tablist">', 1)[1].split("</div>", 1)[0]
-        assert re.findall(r"<(\w+)", tablist) == ["button"] * 5
-        for name in ("backtest", "trading", "data", "run"):
+        assert re.findall(r"<(\w+)", tablist) == ["button"] * 6
+        for name in ("backtest", "trading", "scheduler", "data", "run"):
             assert re.search(rf'<section id="panel-{name}" role="tabpanel" '
                              rf'aria-labelledby="tab-{name}" hidden>', page)
         # Only the Run tab button starts hidden; the page opens on Live trading
         assert _hidden_at_start() == ["tab-run", "live-warnings", "live-empty",
                                       "live-holdings-empty", "panel-backtest", "panel-trading",
-                                      "panel-data", "panel-run"]
+                                      "panel-scheduler", "panel-data", "panel-run"]
         for i, (label, _) in enumerate(config.LIVE_DASHBOARD_PERIODS):
             pressed = "true" if i == 0 else "false"
             assert f'id="period-{i}" aria-pressed="{pressed}">{label}</button>' in page
@@ -746,12 +748,14 @@ class TestPageApp:
                             page)
         assert [(i, t) for i, t, _ in frames] == [("backtest-frame", "Backtest dashboard"),
                                                  ("trading-frame", "Trading"),
+                                                 ("scheduler-frame", "Scheduler"),
                                                  ("data-frame", "Data"),
                                                  ("run-frame", "Latest run")]
-        # Four frames in all, each in its tab's panel
-        assert page.count("<iframe") == 4
+        # Five frames in all, each in its tab's panel
+        assert page.count("<iframe") == 5
         for frame, panel in (("backtest-frame", "backtest"), ("trading-frame", "trading"),
-                             ("data-frame", "data"), ("run-frame", "run")):
+                             ("scheduler-frame", "scheduler"), ("data-frame", "data"),
+                             ("run-frame", "run")):
             section = page.split(f'<section id="panel-{panel}"', 1)[1].split("</section>", 1)[0]
             assert f'<iframe id="{frame}"' in section
         sandboxes = {i: sandbox.split() for i, _, sandbox in frames}
@@ -769,6 +773,8 @@ class TestPageApp:
         # live-defaults server refuses); no window, no download
         assert sandboxes["trading-frame"] == ["allow-scripts", "allow-same-origin",
                                               "allow-forms"]
+        # The scheduler page likewise posts its own form, in its own origin
+        assert sandboxes["scheduler-frame"] == sandboxes["trading-frame"]
         # A run page: its one script, in its own origin, and nothing more
         assert sandboxes["run-frame"] == ["allow-scripts", "allow-same-origin"]
         # No frame may open a window
@@ -2218,6 +2224,8 @@ class TestPageScript:
 
 # ---- the Trading and Run tabs: the frames of the live-defaults server's pages -----------
 
+# The tabs the message tests read; the Scheduler tab, which takes no part in any
+# message, has its own tests (TestSchedulerTab)
 _TABS = ("live", "backtest", "trading", "data", "run")
 _DEFAULTS = live_dashboard._DEFAULTS_ORIGIN
 _BACKTEST = live_dashboard._BACKTEST_ORIGIN
@@ -2858,7 +2866,8 @@ class TestTradingAndRunTabs:
         # tradingPage) and a run page's (with a checked id); nothing else from a message
         # reaches an address
         assert re.findall(r"\bpoint\('([\w-]+)', ([^;]+)\);", script) == [
-            ("trading-frame", "tradingPage()"), ("run-frame", "RUN_URL + m.run")]
+            ("scheduler-frame", "SCHEDULER_URL"), ("trading-frame", "tradingPage()"),
+            ("run-frame", "RUN_URL + m.run"), ("scheduler-frame", "SCHEDULER_URL")]
         assert ("function tradingPage() { return TRADING_URL + (QUERY === null ? '' : '?' + "
                 "QUERY); }") in script
         # QUERY is set only from a query goodQuery passed, RUN only from an id RUN_ID passed
@@ -3121,3 +3130,19 @@ class TestIsolation:
         for name in ("trader", "main", "scheduler", "run_lock", "defaults_server", "v2_probe",
                      "eda", "backtest"):
             assert f"kalshi_betting.{name}" not in loaded, name
+
+
+class TestSchedulerTab:
+    """The Scheduler tab: a frame of the live-defaults server's scheduler page."""
+
+    def test_each_visit_loads_the_scheduler_page_afresh(self, tmp_path):
+        snaps = _relay(tmp_path, [
+            ["snap", "start"], ["click", "tab-scheduler"], ["snap", "first"],
+            ["click", "tab-scheduler"], ["snap", "same"], ["click", "tab-live"],
+            ["click", "tab-scheduler"], ["snap", "again"]])
+        assert "scheduler-frame" not in snaps["start"]["loads"]
+        assert snaps["first"]["el"]["scheduler-frame"]["src"] == live_dashboard.SCHEDULER_URL
+        assert snaps["first"]["loads"]["scheduler-frame"] == 1
+        # Its tab clicked while shown loads nothing; coming back loads it again
+        assert snaps["same"]["loads"]["scheduler-frame"] == 1
+        assert snaps["again"]["loads"]["scheduler-frame"] == 2

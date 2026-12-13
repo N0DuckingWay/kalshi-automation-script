@@ -5,7 +5,7 @@ Last edited by: Zachary Hoffman
 
 Purpose:
     A long-running daemon that runs the production bot every day at
-    config.SCHEDULER_RUN_TIMES' times (07:00 and 21:00) on the host's clock.
+    config.SCHEDULER_RUN_TIMES' times (every hour, 01:00 to 23:00 Pacific) on the host's clock.
     It polls `schedule` every 60 seconds, logs to its own
     kalshi_scheduler.log, and records each run's slot in scheduler_state.json
     so a restart can catch up on a slot missed while it was down.
@@ -25,6 +25,12 @@ Dependencies:
     subprocess (via sys.executable) rather than importing it directly, to
     isolate run-time errors and capture stdout/stderr separately. Entry point for
     `python3 -m kalshi_betting.scheduler`.
+
+    Each run it starts is recorded in PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME and
+    writes its result beside the record (main.py --result-file), which the
+    dashboard's Scheduler tab lists. The daemon holds the machine's scheduler
+    lock (run_lock.acquire_scheduler) while it lives, so only one runs;
+    --log-file-only (how the defaults server starts it) drops the console log.
 
 Notes:
     The scheduler runs the bot in production mode (--mode prod) with no live
@@ -83,6 +89,7 @@ import json
 import logging
 import logging.handlers
 import pathlib
+import secrets
 import subprocess
 import sys
 import time
@@ -102,6 +109,7 @@ from .config import (
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
     PROJECT_ROOT,
+    SCHEDULED_RUNS_DIRNAME,
     SCHEDULER_BLIND_MAX_RETRIES,
     SCHEDULER_BLIND_RETRY_SECONDS,
     SCHEDULER_JOB_TIMEOUT_SECONDS,
@@ -144,6 +152,49 @@ def _state_file_path() -> Path:
             ("scheduler_state.json").
     """
     return PROJECT_ROOT / SCHEDULER_STATE_FILENAME
+
+
+def _new_run_record() -> tuple[Path, dict]:
+    """
+    Name the record of a run about to start, in PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME.
+
+    The record is "<UTC start>-<8 hex digits>.json"; the run writes its result
+    beside it as "<same name>.result.json" (main.py --result-file). The
+    dashboard's Scheduler tab reads both.
+
+    Returns:
+        tuple[Path, dict]: The record's path and its first contents
+            (started_at in UTC; finished_at, exit_code and error all None).
+    """
+    started = datetime.now(UTC)
+    name = f"{started:%Y%m%dT%H%M%SZ}-{secrets.token_hex(4)}.json"
+    record = {"started_at": f"{started:%Y-%m-%dT%H:%M:%SZ}", "finished_at": None,
+              "exit_code": None, "error": None}
+    return PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME / name, record
+
+
+def _write_run_record(path: Path, record: dict, **ending: Any) -> None:
+    """
+    Write a run's record whole (a staging file renamed over it); never raises.
+
+    The record only feeds the dashboard's table, so a write that fails is
+    logged and the run goes on: it must never stop a trading run.
+
+    Args:
+        path (Path): The record's path.
+        record (dict): The record, updated in place with `ending`.
+        **ending (Any): When the run has ended: exit_code and error. Giving any
+            also stamps finished_at.
+    """
+    if ending:
+        record.update(ending, finished_at=f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staging = path.with_name(f".{path.name}.tmp")
+        staging.write_text(json.dumps(record), encoding="utf-8")
+        staging.replace(path)
+    except OSError as exc:
+        logging.warning("Could not write the run record %s: %s", path, exc)
 
 
 def _decode(stream) -> str:
@@ -543,13 +594,16 @@ def _slot_already_run(slot: datetime) -> bool:
     """
     Say whether scheduler_state.json already records a run for `slot` (or a later one).
 
-    `schedule` fires every overdue job in one poll tick. When the host sleeps
-    (or the daemon is paused) through two run times, both daily jobs are
-    overdue on waking and fire one after the other, and both would take the
-    same slot (_most_recent_slot reads the wall clock). run_job() calls this
+    `schedule` fires every overdue job in one poll tick, and two jobs that
+    fire together would take the same slot (_most_recent_slot reads the wall
+    clock). That happens when the host sleeps (or the daemon is paused)
+    through two run times, and on the spring clock-change day, when the clock
+    jumps past a run time (02:00 Pacific) and that run's job comes due
+    together with the next one (_skipped_run_due_at). run_job() calls this
     for an ordinary fire (retries == 0) so the second one does not trade
-    again: one scheduled run per slot. A blind-run retry never asks, since it
-    re-runs a slot on purpose. An unreadable state file reads as "not run".
+    again: one scheduled run per slot. The skip's log line names which of the
+    two causes it was. A blind-run retry never asks, since it re-runs a slot
+    on purpose. An unreadable state file reads as "not run".
 
     Args:
         slot (datetime): The slot the run would claim (naive, host clock).
@@ -564,13 +618,60 @@ def _slot_already_run(slot: datetime) -> bool:
     recorded = datetime.fromisoformat(state["last_slot"])
     if recorded < slot:
         return False
-    logging.info(
-        "Scheduler: the %s slot already has a recorded run (last slot %s), so this "
-        "fire is skipped — one scheduled run per slot (two run times passed while "
-        "the host slept or the daemon was paused).",
-        slot.isoformat(), recorded.isoformat(),
-    )
+    skipped_time = _skipped_run_due_at(slot)
+    if skipped_time is not None:
+        logging.info(
+            "Scheduler: the %s slot already has a recorded run (last slot %s), so this "
+            "fire is skipped — one scheduled run per slot (the clock change skipped "
+            "the %s run time today, so that run's job came due together with this "
+            "one and ran first, for this slot).",
+            slot.isoformat(), recorded.isoformat(), skipped_time,
+        )
+    else:
+        logging.info(
+            "Scheduler: the %s slot already has a recorded run (last slot %s), so this "
+            "fire is skipped — one scheduled run per slot (two run times passed while "
+            "the host slept or the daemon was paused).",
+            slot.isoformat(), recorded.isoformat(),
+        )
     return True
+
+
+def _skipped_run_due_at(slot: datetime) -> str | None:
+    """
+    Name the run time a clock change skipped on `slot`'s date whose job comes due at `slot`.
+
+    On the spring clock-change day the host's clock never reads a run time
+    inside the skipped hour, so that run's job is overdue at the next run
+    time and fires in the same poll tick as the next run's job. This finds
+    that skipped run time: on `slot`'s date, earlier than `slot`, skipped by
+    the change (ScheduledRun.clock_change), with no run time between it and
+    `slot` that the clock did read. _slot_already_run() uses it only to word
+    its log line, so it never raises.
+
+    Args:
+        slot (datetime): The slot being claimed (naive, host clock).
+
+    Returns:
+        str | None: The skipped run time as "HH:MM", or None when no skipped
+            run time comes due at `slot` (or the zone cannot be read).
+    """
+    try:
+        found = None
+        for run in SCHEDULER_RUN_TIMES.on(slot.date()):
+            if (run.hour, run.minute) >= (slot.hour, slot.minute):
+                break
+            # A run time the clock read resets the search: its own job fired
+            # on time, so only skipped times after it come due at `slot`
+            if run.clock_change(slot.date()) == "skipped":
+                found = found or run.at_time()
+            else:
+                found = None
+        return found
+    except Exception:
+        # Broad on purpose: this only words a log line, and must never stop
+        # run_job() from deciding the slot
+        return None
 
 
 def run_job(retries: int = 0) -> None:
@@ -662,12 +763,18 @@ def run_job(retries: int = 0) -> None:
     # restart until one attempt happens to finish cleanly.
     _save_state(last_slot=slot, started_at=started_at, finished_at=None,
                 exit_code=None, retries=retries)
+    # What the dashboard's Scheduler tab lists: this record, and the result the
+    # run writes beside it
+    record_path, record = _new_run_record()
+    _write_run_record(record_path, record)
+    result_path = record_path.with_suffix(".result.json")
 
     try:
         # Use sys.executable to ensure the subprocess uses the same Python environment
         # (venv, conda, etc.) as the scheduler itself
         result = subprocess.run(
-            [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod"],
+            [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
+             "--result-file", str(result_path)],
             capture_output=True,
             text=True,
             # Run from the project root so relative paths in main.py resolve correctly
@@ -680,6 +787,8 @@ def run_job(retries: int = 0) -> None:
             "Job killed after %ds timeout.\nPartial stdout:\n%s\nPartial stderr:\n%s",
             SCHEDULER_JOB_TIMEOUT_SECONDS, _decode(exc.stdout), _decode(exc.stderr),
         )
+        _write_run_record(record_path, record, exit_code=None,
+                          error="stopped at the scheduler's time limit")
         _save_state(
             last_slot=slot, started_at=started_at,
             finished_at=datetime.now(), exit_code=None, retries=retries,
@@ -687,11 +796,15 @@ def run_job(retries: int = 0) -> None:
         return
     except OSError as exc:
         logging.error("Failed to spawn bot subprocess: %s", exc)
+        _write_run_record(record_path, record, exit_code=None,
+                          error=f"could not be started: {exc}")
         _save_state(
             last_slot=slot, started_at=started_at,
             finished_at=datetime.now(), exit_code=None, retries=retries,
         )
         return
+
+    _write_run_record(record_path, record, exit_code=result.returncode, error=None)
 
     if result.stdout:
         logging.info("stdout:\n%s", result.stdout)
@@ -917,7 +1030,7 @@ def _check_live_defaults() -> None:
                       "Trading tab (./start_dashboard.sh)", PROJECT_ROOT)
 
 
-def _setup_logging(log_path: pathlib.Path) -> None:
+def _setup_logging(log_path: pathlib.Path, *, console: bool = True) -> None:
     """
     Configure root logging with both a console handler and a rotating file
     handler.
@@ -940,6 +1053,9 @@ def _setup_logging(log_path: pathlib.Path) -> None:
 
     Args:
         log_path (pathlib.Path): Path to the log file to append to.
+        console (bool): Keyword-only. Whether to log to the console too
+            (default); False when the defaults server starts the daemon, whose
+            console output nothing reads.
 
     Returns:
         None
@@ -949,7 +1065,7 @@ def _setup_logging(log_path: pathlib.Path) -> None:
         format="%(asctime)s %(levelname)-8s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=[
-            logging.StreamHandler(),
+            *((logging.StreamHandler(),) if console else ()),
             logging.handlers.RotatingFileHandler(
                 log_path, maxBytes=5 * 1024 * 1024, backupCount=3, delay=True,
             ),
@@ -972,7 +1088,16 @@ def main() -> None:
     """
     # The daemon logs to its OWN file — see _SCHEDULER_LOG_PATH for why it
     # must not share kalshi_arb.log with the subprocess that rotates it.
-    _setup_logging(_SCHEDULER_LOG_PATH)
+    # --log-file-only is how the defaults server starts it (the dashboard's
+    # Scheduler tab)
+    _setup_logging(_SCHEDULER_LOG_PATH, console="--log-file-only" not in sys.argv[1:])
+
+    # One scheduler on this machine: the lock is never closed, so it is held
+    # until the process ends, however it ends
+    if run_lock.acquire_scheduler() is None:
+        logging.error("A scheduler is already running on this machine (%s), so this one "
+                      "stops.", run_lock.scheduler_holder().describe())
+        sys.exit(1)
 
     # Check the host's clock before any catch-up run, and only after
     # _setup_logging: an earlier log call would install Python's default

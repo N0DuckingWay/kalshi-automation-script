@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -34,12 +35,35 @@ from kalshi_betting.config import (
     EXIT_SKIPPED_LOW_BALANCE,
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
-    SCHEDULER_BLIND_MAX_RETRIES,
     SCHEDULER_BLIND_RETRY_SECONDS,
     SCHEDULER_JOB_TIMEOUT_SECONDS,
     DailyRuns,
     ScheduledRun,
 )
+
+# The mechanics tests below were written for two runs a day with up to four
+# blind-run retries. The shipped schedule is hourly with no retries, so they
+# run against these values (patched into the scheduler module by the autouse
+# fixture below); a test that needs the shipped values asks for the
+# `shipped_schedule` fixture.
+_TWICE_DAILY = DailyRuns(((7, 0), (21, 0)), "America/Los_Angeles")
+SCHEDULER_BLIND_MAX_RETRIES = 4
+
+
+@pytest.fixture
+def shipped_schedule():
+    """Marker fixture: a test that asks for it sees the shipped run times and retry cap."""
+
+
+@pytest.fixture(autouse=True)
+def _mechanics_schedule(request, monkeypatch):
+    """
+    Run each test against a twice-daily schedule with four blind-run retries,
+    unless it asks for `shipped_schedule`.
+    """
+    if "shipped_schedule" not in request.fixturenames:
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", _TWICE_DAILY)
+        monkeypatch.setattr(scheduler, "SCHEDULER_BLIND_MAX_RETRIES", SCHEDULER_BLIND_MAX_RETRIES)
 
 
 def _completed(returncode: int, stdout: str = "", stderr: str = "") -> SimpleNamespace:
@@ -434,7 +458,7 @@ class TestMostRecentSlot:
             (datetime(2027, 1, 1, 3, 0), datetime(2026, 12, 31, 21, 0)),
         ],
     )
-    def test_the_shipped_times(self, now, expected):
+    def test_the_twice_daily_times(self, now, expected):
         assert scheduler._most_recent_slot(now) == expected
 
     def test_seconds_are_zeroed(self):
@@ -961,6 +985,15 @@ class TestBlindRunRetry:
         assert schedule.jobs == [], "a blind retry must never become a recurring job"
 
     @patch("kalshi_betting.scheduler.subprocess.run")
+    def test_the_shipped_schedule_registers_no_retry(self, mock_run, shipped_schedule):
+        # With hourly runs the next run is the retry, so a blind run schedules none
+        mock_run.return_value = _completed(EXIT_NO_TRADEABLE_SHARDS)
+
+        scheduler.run_job()
+
+        assert schedule.jobs == []
+
+    @patch("kalshi_betting.scheduler.subprocess.run")
     def test_at_the_cap_logs_error_and_registers_nothing(
         self, mock_run, tmp_path, caplog,
     ):
@@ -1315,6 +1348,58 @@ class TestOneRunPerSlot:
         mock_run.assert_called_once()
 
 
+
+class TestSlotSkipWording:
+    """_slot_already_run() names why two fires took one slot: a host that slept
+    through two run times, or the spring clock change, when the clock jumps from
+    01:59 to 03:00 and the 02:00 job comes due with the 03:00 one."""
+
+    _HOURLY = DailyRuns(tuple((hour, 0) for hour in range(1, 24)), "America/Los_Angeles")
+
+    @pytest.mark.parametrize(
+        ("slot", "expected"),
+        [
+            # Spring change day: 02:00 never happens, so its job is due at 03:00
+            (datetime(2027, 3, 14, 3, 0), "02:00"),
+            # 03:00's own job fired on time, so nothing skipped is due at 04:00
+            (datetime(2027, 3, 14, 4, 0), None),
+            (datetime(2027, 3, 14, 1, 0), None),
+            # The next day and the autumn change (01:00 repeats, nothing skipped)
+            (datetime(2027, 3, 15, 3, 0), None),
+            (datetime(2027, 11, 7, 3, 0), None),
+        ],
+    )
+    def test_the_skipped_run_due_at_a_slot(self, monkeypatch, slot, expected):
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", self._HOURLY)
+        assert scheduler._skipped_run_due_at(slot) == expected
+
+    def test_a_schedule_without_a_skipped_time_finds_none(self):
+        # The twice-daily schedule the mechanics tests use has nothing in 02:00
+        assert scheduler._skipped_run_due_at(datetime(2027, 3, 14, 7, 0)) is None
+
+    def test_an_unreadable_zone_finds_none(self, monkeypatch):
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES",
+                            DailyRuns(((2, 0), (3, 0)), "No/Such_Zone"))
+        assert scheduler._skipped_run_due_at(datetime(2027, 3, 14, 3, 0)) is None
+
+    @pytest.mark.parametrize(
+        ("slot", "cause"),
+        [
+            (datetime(2027, 3, 14, 3, 0), "the clock change skipped the 02:00 run time"),
+            (datetime(2027, 3, 15, 3, 0), "the host slept or the daemon was paused"),
+        ],
+    )
+    def test_the_skip_names_its_cause(self, monkeypatch, tmp_path, caplog, slot, cause):
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", self._HOURLY)
+        _write_state(tmp_path, last_slot=slot.isoformat())
+
+        with caplog.at_level(logging.INFO):
+            assert scheduler._slot_already_run(slot) is True
+
+        [message] = [r.getMessage() for r in caplog.records
+                     if "already has a recorded run" in r.getMessage()]
+        assert cause in message
+
 class TestMoveFromTheWeeklySchedule:
     """The first daemon start after the move from one Monday 09:00 run a week
     to 07:00 and 21:00 every day: scheduler_state.json still records a Monday
@@ -1431,9 +1516,12 @@ class TestRunJob:
         mock_run.side_effect = fake_run
         scheduler.run_job()
 
-        assert captured["argv"] == [
-            sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
+        assert captured["argv"][:6] == [
+            sys.executable, "-m", "kalshi_betting.main", "--mode", "prod", "--result-file",
         ]
+        result = Path(captured["argv"][6])
+        assert len(captured["argv"]) == 7 and result.name.endswith(".result.json")
+        assert result.parent == tmp_path / config.SCHEDULED_RUNS_DIRNAME
         # PROJECT_ROOT is redirected to tmp_path by the autouse fixture, so this
         # asserts run_job reads it live rather than freezing a module constant
         assert captured["kwargs"]["cwd"] == str(tmp_path)
@@ -1568,18 +1656,27 @@ class TestOneRunSchedule:
         for call in at_calls:
             assert len(call.args) == 1 and not call.keywords, ast.unparse(call)
 
-    def test_the_scheduler_reads_the_config_schedule(self):
+    def test_the_scheduler_reads_the_config_schedule(self, shipped_schedule):
         assert scheduler.SCHEDULER_RUN_TIMES is config.SCHEDULER_RUN_TIMES
         # The backtest's weekly checkpoint is not the scheduler's to read
         assert not hasattr(scheduler, "SCHEDULED_RUN")
 
-    def test_the_blind_retries_end_before_the_next_run(self):
+    def test_the_blind_retries_end_before_the_next_run(self, shipped_schedule):
         # A retry chain started at a run time and still going at the next one
         # would run that slot twice
         minutes = [hour * 60 + minute for hour, minute in config.SCHEDULER_RUN_TIMES.times]
         gaps = [later - earlier for earlier, later in zip(minutes, minutes[1:], strict=False)]
         gaps.append(minutes[0] + 24 * 60 - minutes[-1])
-        assert SCHEDULER_BLIND_RETRY_SECONDS * SCHEDULER_BLIND_MAX_RETRIES < min(gaps) * 60
+        assert (config.SCHEDULER_BLIND_RETRY_SECONDS * config.SCHEDULER_BLIND_MAX_RETRIES
+                < min(gaps) * 60)
+
+    def test_the_shipped_schedule_is_hourly_with_no_retries(self, shipped_schedule):
+        # The next hourly run is the retry of a run that scanned nothing
+        assert config.SCHEDULER_BLIND_MAX_RETRIES == 0
+        assert scheduler._cron_lines("/repo", "/py") == [
+            "0 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23 * * * "
+            "cd '/repo' && /py -m kalshi_betting.main --mode prod "
+            ">> /tmp/kalshi_arb.log 2>&1"]
 
 
 @contextlib.contextmanager
@@ -1784,7 +1881,7 @@ class TestCronLines:
     _TAIL = ("cd '/repo' && /py -m kalshi_betting.main --mode prod "
              ">> /tmp/kalshi_arb.log 2>&1")
 
-    def test_the_shipped_schedule_is_0700_and_2100_daily(self):
+    def test_a_twice_daily_schedule_is_one_line(self):
         assert scheduler._cron_lines("/repo", "/py") == [f"0 7,21 * * * {self._TAIL}"]
 
     @pytest.mark.parametrize(
@@ -1810,3 +1907,50 @@ class TestCronLines:
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
             and n.func.id == "_cron_lines"
         ]
+
+
+class TestRunRecords:
+    """Each run leaves a record, which the dashboard's Scheduler tab lists."""
+
+    @staticmethod
+    def _records(root):
+        return [json.loads(p.read_text())
+                for p in sorted((root / config.SCHEDULED_RUNS_DIRNAME).glob("*.json"))]
+
+    @patch("kalshi_betting.scheduler.subprocess.run")
+    def test_a_finished_run_records_its_exit_code(self, mock_run, tmp_path):
+        mock_run.return_value = _completed(EXIT_OK)
+        scheduler.run_job()
+        [record] = self._records(tmp_path)
+        assert record["exit_code"] == EXIT_OK and record["error"] is None
+        assert record["started_at"] and record["finished_at"]
+
+    @patch("kalshi_betting.scheduler.subprocess.run")
+    def test_a_timed_out_run_records_why(self, mock_run, tmp_path):
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="x", timeout=1)
+        scheduler.run_job()
+        [record] = self._records(tmp_path)
+        assert record["exit_code"] is None and "time limit" in record["error"]
+
+    @patch("kalshi_betting.scheduler.subprocess.run")
+    def test_a_record_that_cannot_be_written_never_stops_the_run(self, mock_run, tmp_path):
+        (tmp_path / config.SCHEDULED_RUNS_DIRNAME).write_text("a file, not a folder")
+        mock_run.return_value = _completed(EXIT_OK)
+        scheduler.run_job()
+        assert mock_run.call_count == 1
+
+
+class TestOneSchedulerPerMachine:
+    def test_a_second_daemon_stops_before_running_anything(self, monkeypatch):
+        fd = run_lock.acquire_scheduler()
+        try:
+            assert run_lock.scheduler_held()
+            monkeypatch.setattr(scheduler, "_setup_logging", lambda *a, **k: None)
+            ran = []
+            monkeypatch.setattr(scheduler, "_startup_catch_up", lambda: ran.append(1))
+            with pytest.raises(SystemExit) as stopped:
+                scheduler.main()
+            assert stopped.value.code == 1 and ran == []
+        finally:
+            os.close(fd)
+        assert not run_lock.scheduler_held()

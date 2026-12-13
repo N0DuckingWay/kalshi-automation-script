@@ -34,7 +34,15 @@ import pytest
 # /historical route through its own _signed_raw_get, since the pinned SDK has
 # no historical_api module at all), so backtester.py is always importable
 # and its pure-logic functions are unit-testable offline.
-from kalshi_betting import backtester, config, depth_model, historical, market_details, scanner
+from kalshi_betting import (
+    backtester,
+    config,
+    depth_model,
+    historical,
+    market_details,
+    scanner,
+    strategy,
+)
 from kalshi_betting.backtester import (
     _can_ever_enter,
     _extract_pairs,
@@ -13005,6 +13013,67 @@ class TestSimulationLabelsAndStamps:
                                              population=population)
 
 
+class TestForecastScores:
+    """The Brier score and log loss of the forecast k × mid spread, which the
+    dashboard's cards and scenario explorer show beside k-hat: each candidate's
+    forecast chance of settling in between against whether it did."""
+
+    @staticmethod
+    def _obs(implied: float, between: bool) -> backtester.CalibrationObservation:
+        return backtester.CalibrationObservation(7, implied, between, "KX-1", "Other")
+
+    def test_the_scores_by_hand(self):
+        obs = [self._obs(0.10, True), self._obs(0.20, False), self._obs(0.40, False)]
+        # Forecasts at k 0.5: 0.05, 0.10, 0.20; outcomes 1, 0, 0
+        brier, log_loss = backtester._forecast_scores(obs, 0.5)
+        assert brier == pytest.approx((0.95 ** 2 + 0.10 ** 2 + 0.20 ** 2) / 3)
+        assert log_loss == pytest.approx(
+            -(math.log(0.05) + math.log(0.90) + math.log(0.80)) / 3)
+        # The sums the dashboard pools a mix from, divided by the count
+        squared, logs = backtester._forecast_score_sums(obs, 0.5)
+        assert (squared / 3, logs / 3) == pytest.approx((brier, log_loss))
+
+    def test_the_forecast_is_one_minus_the_strategy_s_chance_of_profit(self):
+        for implied, k in ((0.1, 0.75), (0.33, 0.9), (0.02, 0.6)):
+            assert backtester._in_between_forecast(implied, k) == pytest.approx(
+                1.0 - config.time_series_profit_prob(implied, k))
+
+    def test_a_forecast_of_zero_or_one_is_held_inside_the_floor(self, monkeypatch):
+        floor = config.FORECAST_SCORE_PROB_FLOOR
+        # A crossed earlier quote (a mid spread at or below 0) forecasts 0,
+        # which log loss cannot take: it is held at the floor, so a candidate
+        # that then settles in between costs −ln(floor), not infinity
+        assert backtester._in_between_forecast(-0.05, 0.75) == floor
+        assert backtester._forecast_scores([self._obs(-0.05, True)], 0.75) == pytest.approx(
+            ((1 - floor) ** 2, -math.log(floor)))
+        assert backtester._in_between_forecast(1.5, 1.0) == 1 - floor
+        # The module's own binding is what it reads
+        monkeypatch.setattr(backtester, "FORECAST_SCORE_PROB_FLOOR", 0.01)
+        assert backtester._in_between_forecast(0.0, 0.75) == 0.01
+
+    def test_no_k_or_no_candidate_has_no_score(self):
+        assert backtester._forecast_score_sums([self._obs(0.1, True)], None) is None
+        assert backtester._forecast_scores([self._obs(0.1, True)], None) is None
+        assert backtester._forecast_scores([], 0.75) is None
+        assert backtester._mean_forecast_scores((1.0, 2.0), 0) is None
+
+    def test_a_forecast_right_on_average_but_wrong_pair_by_pair_scores_worse(self):
+        # k-hat equals k in both groups (the same share settled in between at
+        # the same mean mid spread), but only the first forecasts the riskier
+        # pair as riskier: k-hat − k cannot tell them apart, the scores can
+        sharp = [self._obs(0.05, False), self._obs(0.05, False), self._obs(0.40, True),
+                 self._obs(0.40, False)]
+        blunt = [self._obs(0.05, True), self._obs(0.05, False), self._obs(0.40, False),
+                 self._obs(0.40, False)]
+        k_sharp = backtester._calibration_bucket("", 0.0, sharp).empirical_k
+        k_blunt = backtester._calibration_bucket("", 0.0, blunt).empirical_k
+        assert k_sharp == pytest.approx(k_blunt)
+        assert backtester._forecast_scores(sharp, 1.0)[0] < \
+            backtester._forecast_scores(blunt, 1.0)[0]
+        assert backtester._forecast_scores(sharp, 1.0)[1] < \
+            backtester._forecast_scores(blunt, 1.0)[1]
+
+
 class TestIntervalCalibrationBandFloor:
     """_interval_calibration(spread_min=...) labels each gap band with the
     floor its entries were actually detected under."""
@@ -19848,6 +19917,35 @@ class TestWalkedTradeParity:
         assert (top.fill_price_a, top.fill_price_b) == (top.entry_pA, top.entry_nB)
         assert top.n > trade.n
 
+    def test_a_thin_later_book_sizes_the_walked_trade_to_its_unwind(self, monkeypatch):
+        # DR-80: market B's book is 0.07 wide (YES ask 0.77, YES bid 0.70), so
+        # an unwind of the NO leg, a YES bid capped at (1 - the NO price it
+        # pays) + 12 cents, reaches only the modeled sellers near the top. The backtest sizes
+        # through the live code, so its walked trade shrinks exactly as the
+        # live spec does: 1060 with the unwind's reach counted, 2091 without
+        model = _walk_model()
+        quotes = (0.04, 0.77, 0.30)
+        settings = self._settings(cap=1.0)
+
+        def walk():
+            rec, candles = self._ts(quotes=quotes)
+            (trade,) = self._sim(_walked([rec], candles, model), size_cap=1.0).trades
+            spec = _live_walk(rec, _LADDER_M1, candles, model, settings,
+                              self._BALANCE, self._BALANCE)
+            _assert_trade_is_spec(trade, spec)
+            return trade, spec
+
+        trade, spec = walk()
+        assert trade.n == spec.x == 1060
+        # The modeled book's sellers: market B's NO bids, recorded on the pair
+        sellers = spec.pair.unwind_levels
+        assert sellers and sellers[0][0] == pytest.approx(0.77)
+        assert scanner.unwind_reach(spec.pair, sellers, *scanner.leg_prices(spec.pair)) >= spec.x
+        # Control: with the unwind's reach not counted, both size larger, alike
+        monkeypatch.setattr(strategy, "unwind_reach", lambda *args: float("inf"))
+        free, free_spec = walk()
+        assert free.n == free_spec.x == 2091
+
     def test_an_add_on_is_the_live_spec_on_its_stake(self, caplog):
         # At k 0.40 and no cap the first trade walks deep into Monday 1's book;
         # on Monday 2 YES on A is far cheaper, so the pair is short of its
@@ -20451,14 +20549,17 @@ class TestCapSweepSharesFromCapFreeFrom:
                                                  end_date=self._END)
 
     @pytest.mark.parametrize("quotes, k", [
-        # Peak below the 20% eager cap, cap_free_from above it: the eager
-        # point must not stand in for the caps between them. Market B's book is
-        # 0.07 wide, so the mid spread is 0.695 (the YES-ask gap 0.73 less half
-        # the width) and the peak 0.189
-        ((0.04, 0.77, 0.30), 0.75),
-        # Peak above 20%: the first simulated cap at or above the peak must
-        # not stand in for the caps below cap_free_from
-        ((0.20, 0.75, 0.40), 0.5),
+        # Peak below the 20% eager cap, cap_free_from (0.23 at k 0.77) above
+        # it: the eager point must not stand in for the caps between them.
+        # Market B's book is 0.03 wide, so the mid spread is 0.705 (the
+        # YES-ask gap 0.72 less half the width) and the peak 0.193. A book
+        # that narrow lets an unwind of the NO leg buy back every size here
+        # within its loss cap (DR-80), so only the size cap moves the trade
+        ((0.08, 0.80, 0.23), 0.77),
+        # Peak above 20% (0.388; cap_free_from 0.45): the first simulated cap
+        # at or above the peak must not stand in for the caps below
+        # cap_free_from. Market B's book is 0.02 wide, for the same reason
+        ((0.25, 0.65, 0.37), 0.55),
     ])
     def test_every_cap_equals_a_fresh_simulation(self, quotes, k):
         rec, candles = TestWalkedTradeParity._ts(quotes=quotes)
@@ -20513,10 +20614,11 @@ class TestCapSweepSharesFromCapFreeFrom:
 
     @pytest.mark.parametrize("quotes, k, later_pA", [
         # Peak below the 20% eager cap, cap_free_from above it (the mid
-        # spread 0.695 on Monday 1, 0.715 on Monday 2)
-        ((0.04, 0.77, 0.30), 0.75, 0.02),
+        # spread 0.705 on Monday 1, 0.745 on Monday 2); market B's books are
+        # narrow enough for an unwind to reach every size (DR-80), as above
+        ((0.08, 0.80, 0.23), 0.77, 0.04),
         # Peak above 20%, cap_free_from above the peak
-        ((0.20, 0.75, 0.40), 0.5, 0.10),
+        ((0.25, 0.65, 0.37), 0.55, 0.20),
     ])
     @pytest.mark.parametrize("family", list(_FAMILIES))
     def test_every_kind_of_sweep_shares_only_from_cap_free_from(self, family, quotes, k,

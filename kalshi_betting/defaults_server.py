@@ -53,6 +53,10 @@ Purpose:
         spaces in a row) are not proposed with no address fields: /confirm
         answers instead with a page (409) that says why, has no buttons and
         links to the seed values. GET /trade answers with a redirect here.
+      - /scheduler, the dashboard's Scheduler tab: a Start scheduler button,
+        which starts the scheduler daemon (python -m kalshi_betting.scheduler)
+        after the checks Confirm and trade goes through, and a table with one
+        row per scheduled run: its date, time and a short line per trade.
       - /runs/<id> shows one run: while it runs, its progress and the end of
         its output; once it ends, its outcome, read from the result file the
         run wrote (main.py --result-file) and the exit code, with each pair
@@ -77,7 +81,9 @@ Purpose:
     so it trades exactly what its page showed, in a new session (so Ctrl-C on
     this server, or closing its terminal, never reaches it), from
     config.PROJECT_ROOT, writing everything it prints to its own folder under
-    config.LIVE_RUNS_DIR. The server never places an order itself.
+    config.LIVE_RUNS_DIR. The server never places an order itself. The one other
+    process it starts is the scheduler daemon, also in a new session; it never
+    stops either.
 
 Dependencies:
     Imports config and run_lock only (besides the standard library). From
@@ -121,7 +127,7 @@ Notes:
     line, say) gets only a refusal page. A POST must also come from this
     server's own page (its Origin header), carry the token that page was
     built with (an HMAC, keyed by this process, over the page's purpose —
-    "confirm", the one form this server signs — the fingerprint of the
+    "confirm" or, for the scheduler page, "scheduler" — the fingerprint of the
     defaults in force, a one-time nonce and the proposed fields) and find
     the same defaults still in force; otherwise it is refused, or the page
     is shown again against the defaults now in force. A page's nonce works
@@ -257,6 +263,8 @@ from .config import (
     DEFAULTS_SERVER_RUN_LOG_TAIL_BYTES,
     DEFAULTS_SERVER_RUN_LOG_TAIL_LINES,
     DEFAULTS_SERVER_RUN_REFRESH_SECONDS,
+    DEFAULTS_SERVER_SCHEDULED_ROWS,
+    DEFAULTS_SERVER_SCHEDULER_REFRESH_SECONDS,
     DEFAULTS_SERVER_SIZE_CAPS,
     DEFAULTS_SERVER_SOCKET_TIMEOUT_SECONDS,
     DEFAULTS_SERVER_SPREAD_BANDS,
@@ -276,7 +284,9 @@ from .config import (
     MIN_PRICE_MOVES,
     REBALANCE_MATURITY_DAYS,
     SALE_KIND_KELLY_TRIM,
+    SCHEDULED_RUNS_DIRNAME,
     SCHEDULER_JOB_TIMEOUT_SECONDS,
+    SCHEDULER_RUN_TIMES,
     SCHEDULER_STATE_FILENAME,
     TAG_SCOPE_SEPARATOR,
     TAKE_PROFIT_LEVELS,
@@ -342,8 +352,32 @@ _LOG_NAME = "kalshi_defaults_server.log"
 # What the trading page's buttons post as "action"
 _CONFIRM_ACTIONS = ("save", "trade", "dry_run")
 # The purpose every token this server issues signs: the trading page's form,
-# the one form it signs
+# the form of that page (the scheduler page's has its own, below)
 _CONFIRM_PURPOSE = "confirm"
+# The same two for the scheduler page's form, its Start scheduler button
+_SCHEDULER_PURPOSE = "scheduler"
+_SCHEDULER_ACTIONS = ("start",)
+# A scheduled run's record in config.SCHEDULED_RUNS_DIRNAME (scheduler.py writes
+# it; the run's result sits beside it as <name>.result.json)
+_SCHEDULED_RECORD = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{8}\.json", re.ASCII)
+# What a trade's line starts with, by the pair's status
+_TRADE_VERBS = {"executed": "Bought", "simulated": "Would buy", "failed": "Not filled:",
+                "rolled_back": "Rolled back:", "rollback_failed": "ROLLBACK FAILED:",
+                "manual_review": "CHECK BY HAND:"}
+# What a run that traded nothing, or ended other than cleanly, says, by exit code
+_SCHEDULED_EXITS = {
+    EXIT_SKIPPED_LOW_BALANCE: "Skipped: balance below the minimum",
+    EXIT_TRADES_NEED_ATTENTION: "Needs manual review: check your positions",
+    EXIT_NO_TRADEABLE_SHARDS: "Nothing scanned",
+    EXIT_TIME_SERIES_SKIPPED: "Bought nothing: a held market could not be identified",
+    EXIT_RUN_IN_PROGRESS: "Skipped: another run was trading",
+}
+# The longest market name a trade's line shows (the whole name is its tooltip)
+_LINE_NAME_CHARS = 70
+# The red line above the Start scheduler button
+_SCHEDULER_MONEY_LINE = ("Start scheduler places real orders: it runs the live bot with the "
+                         "saved defaults at every scheduled time, and at once if the latest "
+                         "one has no run.")
 # The query the page a Confirm and save that changed nothing is sent to:
 # /saved, saying nothing was written
 _UNCHANGED_QUERY = "unchanged=1"
@@ -351,9 +385,10 @@ _UNCHANGED_QUERY = "unchanged=1"
 # the run printed, and what the run is (written before it starts)
 _RESULT_NAME, _OUTPUT_NAME, _RUN_NAME = "result.json", "output.log", "run.json"
 # The ids of the buttons the arming script (_CONFIRM_JS) arms, in page order:
-# Dry run, Confirm and save, Confirm and trade. A placeholder for a button that
+# Dry run, Confirm and save, Confirm and trade, and the scheduler page's Start
+# scheduler. A placeholder for a button that
 # does not apply has no id, so it is never armed
-_ARMED_BUTTONS = ("confirm-dry-run", "confirm", "confirm-trade")
+_ARMED_BUTTONS = ("confirm-dry-run", "confirm", "confirm-trade", "start-scheduler")
 # UTC times as a run's folder records them (run_lock and the run result write
 # the same format), and the start time at the head of a run folder's name
 _TIME = "%Y-%m-%dT%H:%M:%SZ"
@@ -542,6 +577,8 @@ tr.changed td { background: #FFF8E1; }
 .warn { color: #B71C1C; }
 .banner { color: #B71C1C; border: 1px solid #B71C1C; padding: 8px 12px; }
 .ok { color: #1B5E20; }
+ul.trades { margin: 0; padding-left: 0; list-style: none; }
+td.when { white-space: nowrap; vertical-align: top; }
 .gap { margin-top: 32px; }
 .money { color: #B71C1C; font-weight: 700; }
 pre { background: #FAFAFA; border: 1px solid #E0E0E0; padding: 8px; font-size: 12px;
@@ -2738,6 +2775,19 @@ def _sale(value) -> dict | None:
 
 def _read_result(folder: Path) -> _Result:
     """
+    Read the result file in a run's folder; see _read_result_file.
+
+    Args:
+        folder (Path): The run's folder.
+
+    Returns:
+        _Result: As _read_result_file returns.
+    """
+    return _read_result_file(folder / _RESULT_NAME)
+
+
+def _read_result_file(path: Path) -> _Result:
+    """
     Read a run's result file strictly: the record's type-checked fields, or why there are none.
 
     The file must be a JSON object in config.LIVE_RUN_RESULT_FORMAT, with a
@@ -2747,12 +2797,11 @@ def _read_result(folder: Path) -> _Result:
     A sale's fields are read the same way; a result with no list of sales has none.
 
     Args:
-        folder (Path): The run's folder.
+        path (Path): The result file.
 
     Returns:
         _Result: state "missing" (no file), "unreadable", or "ok" with the record.
     """
-    path = folder / _RESULT_NAME
     try:
         present = path.exists()
     except OSError:
@@ -3578,6 +3627,179 @@ def _index_html() -> str:
     return _page("Live trading defaults", "\n".join(parts))
 
 
+def _short(text: str) -> str:
+    """
+    Cut a name to the length a trade's line shows.
+
+    Args:
+        text (str): The name.
+
+    Returns:
+        str: The name, cut with "…" past _LINE_NAME_CHARS characters.
+    """
+    return text if len(text) <= _LINE_NAME_CHARS else text[:_LINE_NAME_CHARS - 1] + "…"
+
+
+def _pair_name(trade: dict) -> str:
+    """
+    Name a pair briefly: its question, then each leg's outcome label.
+
+    A leg's recorded market reads "<question>: <market> — <outcome label>"; a
+    part that is missing falls back to the tickers.
+
+    Args:
+        trade (dict): One pair of a run result (_read_result).
+
+    Returns:
+        str: e.g. "When will X ship? (Before April / Before May)".
+    """
+    legs = [leg or {} for leg in (trade["a"], trade["b"])]
+    markets = [leg.get("market") or "" for leg in legs]
+    question = markets[0].split(": ", 1)[0].split(" — ", 1)[0]
+    if not question:
+        return " / ".join(leg.get("ticker") or "?" for leg in legs)
+    labels = [market.rsplit(" — ", 1)[1] if " — " in market else leg.get("ticker") or "?"
+              for market, leg in zip(markets, legs, strict=True)]
+    return f"{_short(question)} ({labels[0]} / {labels[1]})"
+
+
+def _trade_line(trade: dict) -> tuple[str, str]:
+    """
+    Write one pair of a scheduled run as a short line, with its full wording for a tooltip.
+
+    Args:
+        trade (dict): One pair of a run result (_read_result).
+
+    Returns:
+        tuple[str, str]: The line, e.g. "Bought 88 × <name> — $66.19", and
+            the two markets in full with the trade's error, if any.
+    """
+    counts = [leg["count"] for leg in (trade["a"], trade["b"])
+              if leg is not None and leg["count"] is not None]
+    count = f"{counts[0]} × " if counts else ""
+    verb = _TRADE_VERBS.get(trade["status"], f"{trade['status']}:")
+    cost = (f" — {_money(trade['cost_with_fees'])}"
+            if trade["status"] in ("executed", "simulated") else "")
+    tip = " | ".join(part for part in (_market_text(trade["a"]), _market_text(trade["b"]),
+                                       trade["error"]) if part)
+    return f"{verb} {count}{_pair_name(trade)}{cost}", tip
+
+
+def _sale_line(sale: dict) -> tuple[str, str]:
+    """
+    Write one sale of a scheduled run as a short line, with its full wording for a tooltip.
+
+    Args:
+        sale (dict): One sale of a run result (_sale).
+
+    Returns:
+        tuple[str, str]: The line, e.g. "Sold: 30 of 30 YES on KX-A — profit
+            $3.20", and the position's name with the sale's error, if any.
+    """
+    status = _SALE_STATUS_WORDS.get(sale["status"], sale["status"])
+    sold = ", ".join(_sold_text(leg) for leg in sale["legs"]) or _short(sale["title"] or "?")
+    trim = _KELLY_TRIM_MARK if sale["kind"] == SALE_KIND_KELLY_TRIM else ""
+    profit = (f" — profit {_money(sale['profit'])}"
+              if sale["status"] in ("sold", "simulated") else "")
+    tip = " | ".join(part for part in (sale["title"], sale["error"]) if part)
+    return f"{status.capitalize()}{trim}: {sold}{profit}", tip
+
+
+def _scheduled_lines(path: Path, record: dict, *, running: bool) -> list[tuple[str, str]]:
+    """
+    List what one scheduled run did, a short line each.
+
+    Sales come first (a run sells before it buys), then pairs. A run that did
+    neither says "No trades", or why it ended other than cleanly. A run with
+    no result file says what its record says.
+
+    Args:
+        path (Path): The run's record file.
+        record (dict): The record's contents.
+        running (bool): Keyword-only. Whether this run may still be going (the
+            newest record, with a scheduler alive).
+
+    Returns:
+        list[tuple[str, str]]: (line, tooltip) pairs, never empty.
+    """
+    result_path = path.with_suffix(".result.json")
+    raw_result = _read_result_file(result_path)
+    if raw_result.state != "ok":
+        if record.get("finished_at") is None:
+            return [("Running now" if running else
+                     "Ended without a result: check your positions", "")]
+        error = _text(record.get("error"))
+        if error:
+            return [(f"Run failed: {error}", "")]
+        code = _int(record.get("exit_code"))
+        return [(_SCHEDULED_EXITS.get(code, f"Run failed (exit {code}): see the logs"), "")]
+    result = raw_result.record
+    lines = [_sale_line(sale) for sale in result["sales"]]
+    lines += [_trade_line(trade) for trade in result["trades"]]
+    code = result["exit_code"]
+    if code != EXIT_OK:
+        why = _SCHEDULED_EXITS.get(code, "Run stopped by an error: see the logs")
+        if result["submission_started"] and code not in _SCHEDULED_EXITS:
+            why = "An error stopped it while sending orders: check your positions"
+        lines.append((why, result["error"] or result["message"]))
+    return lines or [("No trades", result["message"])]
+
+
+def _run_times_text() -> str:
+    """
+    Say briefly when the scheduler runs: how many times a day, the first and last, and the zone.
+
+    Returns:
+        str: e.g. "23 runs a day, 01:00 to 23:00 America/Los_Angeles".
+    """
+    times = SCHEDULER_RUN_TIMES.at_times()
+    return (f"{len(times)} runs a day, {times[0]} to {times[-1]} "
+            f"{SCHEDULER_RUN_TIMES.timezone}")
+
+
+def _scheduled_table(*, alive: bool) -> str:
+    """
+    Show the scheduler's runs, newest first, one row each: date, time and trades.
+
+    Args:
+        alive (bool): Keyword-only. Whether a scheduler is running.
+
+    Returns:
+        str: The table, or a note when no run is recorded. Times are in
+            config.SCHEDULER_RUN_TIMES' zone.
+    """
+    try:
+        paths = sorted((p for p in (config.PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME).iterdir()
+                        if _SCHEDULED_RECORD.fullmatch(p.name)),
+                       key=lambda p: p.name, reverse=True)
+    except OSError:
+        paths = []
+    zone = SCHEDULER_RUN_TIMES.zone()
+    rows = []
+    for index, path in enumerate(paths[:DEFAULTS_SERVER_SCHEDULED_ROWS]):
+        record = _read_json_file(path)
+        record = record if isinstance(record, dict) else {}
+        started = _parse_utc(record.get("started_at"))
+        if started is None:
+            date_text, time_text = path.name[:8], "?"
+        else:
+            local = started.astimezone(zone)
+            date_text = f"{local:%a %b} {local.day}, {local.year}"
+            time_text = f"{local.hour % 12 or 12}:{local:%M %p}"
+        items = "".join(
+            f"<li title=\"{html.escape(tip)}\">{html.escape(line)}</li>"
+            for line, tip in _scheduled_lines(path, record, running=alive and index == 0))
+        rows.append(f"<tr><td class=\"when\">{html.escape(date_text)}</td>"
+                    f"<td class=\"when\">{html.escape(time_text)}</td>"
+                    f"<td><ul class=\"trades\">{items}</ul></td></tr>")
+    if not rows:
+        return "<p class=\"note\">No scheduled run is recorded yet.</p>"
+    return ("<table><tr><th>Date</th><th>Time</th><th>Trades</th></tr>"
+            + "".join(rows) + "</table>\n"
+            f"<p class=\"note\">Times are {html.escape(SCHEDULER_RUN_TIMES.timezone)}. "
+            "Hover a line for the full market names.</p>")
+
+
 class _App:
     """
     The server's routes and checks, apart from any socket.
@@ -3608,6 +3830,8 @@ class _App:
         self._origins = frozenset(f"http://{host}" for host in self._hosts)
         self._start_process = start_process
         self._runs: dict[str, _Run] = {}
+        # The scheduler daemon this server started, if it has
+        self._scheduler: subprocess.Popen | None = None
         self._used_nonces: dict[str, _NonceUse] = {}
 
     def handle(self, request: _Request) -> _Response:
@@ -3641,6 +3865,8 @@ class _App:
                 return self._get_confirm(query)
             if path == "/saved":
                 return self._get_saved(query)
+            if path == "/scheduler":
+                return self._get_scheduler()
             if path == "/trade":
                 # Trading the saved defaults is the trading page's own first view
                 return _Response(303, _message_html(303, "Moved", "The trading page is "
@@ -3654,6 +3880,8 @@ class _App:
         elif request.method == "POST":
             if path == "/confirm":
                 return self._post_confirm(request)
+            if path == "/scheduler":
+                return self._post_scheduler(request)
         return self._refuse(404, "Not found", "This server has no such page.")
 
     def _token(self, purpose: str, fingerprint: str, nonce: str,
@@ -3663,7 +3891,7 @@ class _App:
 
         Args:
             purpose (str): The page's purpose; _CONFIRM_PURPOSE, the trading
-                page's form, the one form this server signs.
+                page's form, or _SCHEDULER_PURPOSE, the scheduler page's.
             fingerprint (str): _fingerprint of the defaults the page was built on.
             nonce (str): The page's one-time nonce.
             params (dict[str, list[str]]): The proposal's fields.
@@ -4051,6 +4279,207 @@ class _App:
             run = _load_run(found[0])
         return _Response(200, _run_html(run))
 
+    def _own_scheduler_alive(self) -> bool:
+        """
+        Tell whether the scheduler this server started is still running.
+
+        Returns:
+            bool: True while its process is.
+        """
+        return self._scheduler is not None and self._scheduler.poll() is None
+
+    def _scheduler_blocker(self, current: LiveSettings | None) -> _Notice | None:
+        """
+        Say why a scheduler cannot be started now, or None when it can.
+
+        In order: a server built without a process starter starts nothing; a
+        scheduler already running (this server's own, or any holding the
+        machine's scheduler lock) blocks a second; and with no live defaults
+        saved every run it made would refuse to start.
+
+        Args:
+            current (LiveSettings | None): The live defaults in force.
+
+        Returns:
+            _Notice | None: The reason, or None.
+        """
+        if self._start_process is None:
+            text = _NOT_STARTED_TO_TRADE
+        elif self._own_scheduler_alive() or run_lock.scheduler_held():
+            text = "A scheduler is already running"
+        elif current is None:
+            text = "Save the live defaults first, in the Trading tab"
+        else:
+            return None
+        return _Notice(text, html.escape(text))
+
+    def _scheduler_status_html(self, alive: bool) -> str:
+        """
+        Say whether a scheduler is running, and how to stop one that is.
+
+        Args:
+            alive (bool): Whether one is running.
+
+        Returns:
+            str: The paragraphs.
+        """
+        if not alive:
+            if self._scheduler is not None:
+                return ("<p class=\"banner\">The scheduler started here has stopped (exit "
+                        f"{self._scheduler.poll()}); see <code>kalshi_scheduler.log</code>.</p>")
+            return "<p><strong>The scheduler is not running.</strong></p>"
+        pid = (self._scheduler.pid if self._own_scheduler_alive()
+               else run_lock.scheduler_holder().pid)
+        stop = (f" To stop it, run <code>kill {int(pid)}</code> in a terminal, between runs."
+                if pid is not None else "")
+        return ("<p class=\"ok\"><strong>The scheduler is running.</strong></p>\n"
+                f"<p class=\"note\">It keeps running when this server stops.{stop}</p>")
+
+    def _render_scheduler(self, current: LiveSettings | None, *, banner: str | None,
+                          outdated: LiveDefaultsOutdated | None) -> str:
+        """
+        Build the scheduler page: its state, the Start scheduler button and the table of runs.
+
+        Args:
+            current (LiveSettings | None): The live defaults in force.
+            banner (str | None): A notice to show above everything else.
+            outdated (LiveDefaultsOutdated | None): The refusal of a file an
+                older version saved, when that is at the path.
+
+        Returns:
+            str: The HTML page.
+        """
+        alive = self._own_scheduler_alive() or run_lock.scheduler_held()
+        blocker = self._scheduler_blocker(current)
+        attention = self._attention()
+        slot = _Slot("Start scheduler", "start-scheduler", "start",
+                     None if blocker is None else blocker.html)
+        nonce = secrets.token_hex(16)
+        fingerprint = _fingerprint(current, outdated)
+        form = [
+            "<form method=\"post\" action=\"/scheduler\">",
+            f"<input type=\"hidden\" name=\"fingerprint\" value=\"{fingerprint}\">"
+            f"<input type=\"hidden\" name=\"nonce\" value=\"{nonce}\">"
+            "<input type=\"hidden\" name=\"token\" value=\""
+            f"{self._token(_SCHEDULER_PURPOSE, fingerprint, nonce, {})}\">"]
+        if blocker is None:
+            settings = current  # what every run the scheduler starts will trade
+            form.append(f"<p class=\"money\">{html.escape(_SCHEDULER_MONEY_LINE)}</p>")
+            form.append(f"<p class=\"note\">{html.escape(_run_times_text())}. "
+                        f"Saved defaults: {html.escape(describe_live_settings(settings))}</p>")
+            if attention is not None:
+                form.append(f"<p class=\"banner\">{attention.html}</p>\n<p><label><input "
+                            "type=\"checkbox\" name=\"ack_attention\" value=\"1\"> "
+                            f"{html.escape(_ACK_LABEL)}</label></p>")
+        form += [f"<p>{_slot_html(slot)}</p>", "</form>"]
+        parts = ([f"<p class=\"banner\">{html.escape(banner)}</p>"] if banner else [])
+        if outdated is not None:
+            parts.append(_outdated_notice_html(outdated))
+        parts += [self._scheduler_status_html(alive), "\n".join(form), "<h2>Runs</h2>",
+                  _scheduled_table(alive=alive)]
+        return _page("Scheduler", "\n".join(parts),
+                     scripts=(_CONFIRM_JS,) if blocker is None else (),
+                     refresh=DEFAULTS_SERVER_SCHEDULER_REFRESH_SECONDS if alive else None)
+
+    def _get_scheduler(self) -> _Response:
+        """
+        Show the scheduler page.
+
+        Returns:
+            _Response: 200 with the page; 409 when the saved file is refused.
+        """
+        outdated = None
+        try:
+            current = _current_defaults()
+        except LiveDefaultsOutdated as exc:
+            current, outdated = None, exc
+        except LiveDefaultsError as exc:
+            return self._refused_file(exc)
+        return _Response(200, self._render_scheduler(current, banner=None, outdated=outdated))
+
+    def _post_scheduler(self, request: _Request) -> _Response:
+        """
+        Start the scheduler daemon, after the checks a Confirm and trade goes through.
+
+        In order: the Origin and the form; the fingerprint, nonce, token and
+        action, with no other field; a nonce already used; the saved file; the
+        defaults still the ones the page was built on (else the page is shown
+        again); the blockers; and the last real-money run's attention box.
+
+        Args:
+            request (_Request): The POST.
+
+        Returns:
+            _Response: 303 to /scheduler; 400, 403, 409 or 500 when refused or
+                when the start fails.
+        """
+        form = self._read_form(request)
+        if isinstance(form, _Response):
+            return form
+        signed = self._signed_fields(form, purpose=_SCHEDULER_PURPOSE,
+                                     actions=_SCHEDULER_ACTIONS)
+        if isinstance(signed, _Response):
+            return signed
+        posted_fingerprint, nonce, _, acked = signed
+        if form:
+            return self._refuse(400, "Refused", f"The form holds fields it should not: "
+                                f"{sorted(form)!r}.")
+        used = self._used(nonce)
+        if used is not None:
+            return used
+        try:
+            current = _current_defaults()
+        except LiveDefaultsError as exc:
+            return self._refused_file(exc)
+        if _fingerprint(current, None) != posted_fingerprint:
+            return _Response(409, self._render_scheduler(
+                current, banner=_STALE_BANNER, outdated=None))
+        blocker = self._scheduler_blocker(current)
+        if blocker is not None:
+            return self._refuse(409, "Not started", f"{blocker.text}. Nothing was started.")
+        if not acked and self._attention() is not None:
+            return _Response(409, self._render_scheduler(
+                current, banner=_ACK_BANNER, outdated=None))
+        use = _NonceUse(None, "the request did not finish")
+        self._used_nonces[nonce] = use
+        try:
+            self._start_scheduler()
+        except (OSError, ValueError) as exc:
+            logging.error("The scheduler could not be started: %s", _log_safe(str(exc)))
+            use.outcome = "the scheduler could not be started"
+            return _Response(500, _message_html(500, "The scheduler could not be started",
+                                                f"The scheduler could not be started: {exc}."))
+        use.path = "/scheduler"
+        return _Response(303, _message_html(303, "Started", "The scheduler started; see "
+                                            "/scheduler."), location="/scheduler")
+
+    def _start_scheduler(self) -> None:
+        """
+        Start the scheduler daemon as its own process in a new session.
+
+        With _start_run, one of the two places the server starts a process. It
+        runs `python -m kalshi_betting.scheduler --log-file-only` from
+        config.PROJECT_ROOT; anything it prints before its log is set up goes
+        to daemon.out in the scheduled runs' folder. Its own session keeps
+        Ctrl-C on this server, or closing its terminal, from reaching it.
+
+        Raises:
+            RuntimeError: When the server was built without a process starter.
+            OSError, ValueError: When it cannot be started.
+        """
+        if self._start_process is None:
+            raise RuntimeError(_NOT_STARTED_TO_TRADE)
+        folder = config.PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME
+        folder.mkdir(parents=True, exist_ok=True)
+        argv = [sys.executable, "-m", "kalshi_betting.scheduler", "--log-file-only"]
+        with (folder / "daemon.out").open("wb") as output:
+            # Its own session: Ctrl-C on this server never reaches the scheduler
+            # or a run it is placing orders with
+            self._scheduler = self._start_process(
+                argv, cwd=config.PROJECT_ROOT, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        logging.info("Started the scheduler, process %s", self._scheduler.pid)
+
     def _read_form(self, request: _Request) -> dict[str, list[str]] | _Response:
         """
         Check a POST comes from this server's own page as a form, and read its fields.
@@ -4074,7 +4503,9 @@ class _App:
         except ValueError as exc:
             return self._refuse(400, "Refused", f"The form cannot be read: {exc}")
 
-    def _signed_fields(self, form: dict[str, list[str]]) -> tuple[str, str, str, bool] | _Response:
+    def _signed_fields(self, form: dict[str, list[str]], *, purpose: str = _CONFIRM_PURPOSE,
+                       actions: tuple[str, ...] = _CONFIRM_ACTIONS,
+                       ) -> tuple[str, str, str, bool] | _Response:
         """
         Take a form's signed fields and action out of it, check them, and check its token.
 
@@ -4082,12 +4513,14 @@ class _App:
         left is the proposal. Each of the first three must be given once, as
         64, 32 and 64 hex digits (else 403); the action once, as one of
         _CONFIRM_ACTIONS (else 400); ack_attention at most once, as "1" (else
-        400). Then the token must sign the trading page's purpose
-        (_CONFIRM_PURPOSE), this fingerprint, nonce and proposal for this
+        400). Then the token must sign the page's purpose (the trading page's
+        unless another is given), this fingerprint, nonce and proposal for this
         server (else 403).
 
         Args:
             form (dict[str, list[str]]): The form's fields; changed in place.
+            purpose (str): Keyword-only. The purpose the token must sign.
+            actions (tuple[str, ...]): Keyword-only. The actions the form may name.
 
         Returns:
             tuple[str, str, str, bool] | _Response: (fingerprint, nonce,
@@ -4101,13 +4534,13 @@ class _App:
                 and _HEX64.fullmatch(tokens[0])):
             return self._refuse(403, "Refused", "The form does not carry this server's "
                                 "fingerprint, nonce and token.")
-        if len(chosen) != 1 or chosen[0] not in _CONFIRM_ACTIONS:
+        if len(chosen) != 1 or chosen[0] not in actions:
             return self._refuse(400, "Refused", "The form must name one action of "
-                                f"{', '.join(_CONFIRM_ACTIONS)}; it named {chosen!r}.")
+                                f"{', '.join(actions)}; it named {chosen!r}.")
         if acks not in ([], ["1"]):
             return self._refuse(400, "Refused", "The acknowledgement box's value cannot be read.")
         fingerprint, nonce, token = fingerprints[0], nonces[0], tokens[0]
-        expected = self._token(_CONFIRM_PURPOSE, fingerprint, nonce, form)
+        expected = self._token(purpose, fingerprint, nonce, form)
         if not hmac.compare_digest(token.encode("ascii"), expected.encode("ascii")):
             return self._refuse(
                 403, "Refused", "This page was issued by another server session or for "
@@ -4919,6 +5352,9 @@ def main(argv: list[str] | None = None) -> None:
                 logging.warning("A live trading run started here is still running (process "
                                 "%s); it keeps running on its own — its result will be in %s",
                                 run.process.pid, run.folder)
+        if app._own_scheduler_alive():
+            logging.warning("The scheduler started here is still running (process %s); it "
+                            "keeps running and trading on its own", app._scheduler.pid)
 
 
 if __name__ == "__main__":

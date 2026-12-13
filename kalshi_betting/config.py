@@ -1049,6 +1049,12 @@ LIVE_RUNS_DIR = PROJECT_ROOT / "live_runs"
 # How often, in seconds, the page of a run that is still going reloads itself.
 DEFAULTS_SERVER_RUN_REFRESH_SECONDS = 2
 
+# The most scheduled runs the Scheduler tab's table lists, newest first (about
+# a week of hourly runs), and how often, in seconds, that page reloads itself
+# while a scheduler is running.
+DEFAULTS_SERVER_SCHEDULED_ROWS = 168
+DEFAULTS_SERVER_SCHEDULER_REFRESH_SECONDS = 60
+
 # How much of a run's output.log its page shows: the last this-many lines,
 # read from at most its last this-many bytes, so a long log is never read whole.
 DEFAULTS_SERVER_RUN_LOG_TAIL_LINES = 25
@@ -1396,19 +1402,33 @@ TAKER_FEE_RATE                = 0.07
 CONFIRMED_FEE_MULTIPLIERS: frozenset[float] = frozenset({1.0})
 
 # Largest loss per contract, in cents below the NO leg's entry price, that
-# the unwind of a filled NO leg may take when the YES leg did not fill. The
-# unwind buys the YES side back (holding NO is the same as being short YES)
-# with a reduce-only immediate-or-cancel bid (it fills what it can right away
-# and cancels the rest) capped at 1 - floor/100 dollars, where floor is the
-# entry price in cents less this, kept within 1..99 cents; see
-# trader._rollback_floor_cents and trader._v2_rollback_price. If the book has
-# moved further than that, what is left stays open and the pair is reported
-# as "rollback_failed" for a person to handle.
+# every trade is SIZED for, should its YES leg not fill after its NO leg did.
+# The bot then unwinds the NO leg: it buys the YES side back on the later
+# market (holding NO is the same as being short YES). That unwind bids at the
+# top of the market's price grid (V2_ROLLBACK_BID_PRICE_DOLLARS below), so it
+# buys from every seller whatever the price; this cap is what keeps that
+# price normal. Its floor is the entry price in cents less this, kept within
+# 1..99 cents, and 1 - floor/100 dollars is the highest YES price within the
+# cap (scanner.rollback_floor_cents and scanner.unwind_loss_cap_price, the
+# one definition).
+#
+# It bounds the size of every trade, live and in the backtest, where an
+# order book was read (DR-80; a pair priced with no book, such as the
+# backtest's no-book path, carries no later-market asks and skips this):
+# the sizer buys no more contract pairs than the later market's YES asks at or
+# under that cap could absorb, at the NO price the trade pays at that size
+# (scanner.unwind_reach, read by strategy's sizer), and the last price
+# check before the orders (scanner.validate_pair_price) drops a trade whose
+# fresh book no longer could. So on a book that holds still between the two
+# legs, the unwind closes the whole NO leg within this cap; on a book that
+# moved, it closes what it can at a worse price: at worst, per contract, the
+# NO price less one tick of the market's grid (1 cent on a whole-cent
+# market), plus fees.
 #
 # The allowance must cover the whole bid-ask spread, because the NO leg was
 # bought at the ask and is closed at the bid: the spread alone is lost even
-# if prices do not move. 12 cents lets a normal book close the position while
-# a collapsed book still stops the unwind.
+# if prices do not move. 12 cents lets a normal book's sellers close a
+# trade's whole count.
 ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT = 12
 
 # How far above the scanned price, in ticks of the market's own price grid,
@@ -1514,7 +1534,8 @@ V2_ORDER_PATH                 = "/trade-api/v2/portfolio/events/orders"
 # handles each shape through its existing paths. Nothing filled is an ordinary
 # non-fill. On a buy leg, part filled or an error response goes to the
 # position-delta check (a part fill the account shows ends as manual_review).
-# On the unwind, either one is rollback_failed.
+# On the unwind, a part fill its 2xx reply counts in whole contracts gets one
+# follow-up unwind for the rest, and an error response is rollback_failed.
 # On a sale, a part fill is ordinary and an error response goes to the position-delta check.
 V2_SELF_TRADE_PREVENTION_TYPE = "taker_at_cross"
 
@@ -1530,28 +1551,35 @@ V2_SELF_TRADE_PREVENTION_TYPE = "taker_at_cross"
 V2_FOK_KILL_HTTP_STATUS       = 409
 V2_FOK_KILL_ERROR_CODE        = "fill_or_kill_insufficient_resting_volume"
 
-# TOP-OF-GRID CEILING CLAMP, as a dollar string, on the V2 reduce-only rollback
-# bid that unwinds a filled NO leg (market_b of a time-series pair, the later
-# contract — see trader._ordered_legs). On the single-YES-book model a held
-# NO position is a short YES, so closing it is a YES BUY (bid).
+# The price, as a dollar string, of the V2 reduce-only bid that unwinds a
+# filled NO leg (market_b of a time-series pair, the later contract — see
+# trader._ordered_legs) when the YES leg did not fill. A held NO position is a
+# short YES, so closing it is a YES BUY (bid).
 #
-# This is NOT the price submitted. The submitted bid is the bounded-loss
-# ceiling derived from ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT — (1 - floor/100),
-# ceiling-quantized onto the market's own tick grid — and this constant is only
-# the upper clamp applied to it (trader._v2_rollback_price(no_leg), via
-# min(derived_cap, this_clamp)). With the current ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT
-# value and _rollback_floor_cents(no_leg)'s [1, 99]-cent range, the derived cap can
-# never exceed 0.99 — i.e. this clamp cannot actually bind today, since 0.99
-# is already <= every regime's top-of-grid level. It is kept as a defensive
-# invariant (a future change to the floor's bound could otherwise push the
-# cap above a tradeable level) and it defines what "as aggressive as
-# possible" means IF the clamp ever does bind: this is the finest-grid target
-# ($0.0001 ticks), floored onto the grid of the market actually being
-# unwound (0.99 on linear-cent, 0.999 on deci-cent, 0.9999 on a centi-cent
-# edge band) — a flat 0.99 would fail to cross asks resting in (0.99, 1) on
-# sub-cent regimes. Deliberately not "1" — that is a settlement value, not a
-# tradeable level.
+# It is the finest grid's top level ($0.0001 ticks), rounded down onto the
+# grid of the market being unwound (scanner.v2_top_of_grid_price): 0.99 on a
+# linear-cent market, 0.999 on deci-cent, 0.9999 on a centi-cent edge band. A
+# flat 0.99 would miss asks resting between 0.99 and 1 on the finer grids,
+# and "1" is a settlement value, not a tradeable level. V2 has no market
+# order type, so this is how the unwind buys back at any price: the bid is a
+# ceiling, not the price paid, since the exchange fills it against the
+# cheapest asks first, each at its resting order's own price. The worst case
+# per contract is the NO price less one tick of the market's grid (1 cent on
+# a whole-cent market), plus fees; sizing
+# (ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT, DR-80) keeps a normal book within
+# 12 cents. The human-run order-path check and trader._sale_limit read the
+# same level.
 V2_ROLLBACK_BID_PRICE_DOLLARS = "0.9999"
+
+# How long the bot waits, in seconds, after an unwind that left part of a
+# failed trade's NO leg open, before it sends the one follow-up unwind for
+# the rest (trader._rollback_no_leg). An unwind that finds too few sellers
+# may have met a book whose sellers pulled their quotes for a moment, as
+# market makers can when a fill moves the market; a second gives them time
+# to quote again. It is short because the position stays unhedged
+# meanwhile, and a book that is still empty after it is left to a person
+# (the alert names what is still open).
+UNWIND_REMAINDER_PAUSE_SECONDS = 1
 
 # Pauses before each re-read, in seconds, when the V2 NO-leg mapping check
 # (trader._confirm_v2_no_mapping) finds the account position UNMOVED right
@@ -1990,19 +2018,28 @@ class DailyRuns:
                      for hour, minute in self.times)
 
 
-# When the scheduler starts a live run: every day at 07:00 and 21:00 Pacific
-# time (SCHEDULED_RUN's zone, the bot's own clock), on the host's clock
-# (scheduler.py). Both are clear of Kalshi's nightly maintenance window around
-# 00:30 Pacific, when every shard reports trading inactive and a run scans
-# nothing (a blind 21:00 run's hourly retries do reach into it). The shortest
-# gap between two runs (10 hours) is longer than a blind-run retry chain
-# started at a run time (SCHEDULER_BLIND_MAX_RETRIES hourly attempts), so such
-# a chain ends before the next run; one a startup catch-up starts at another
-# hour can still cross a run time. The backtest
-# does not follow these times: it enters trades once a week, at
-# SCHEDULED_RUN. scheduler.py binds this at import: tests patch
-# scheduler.SCHEDULER_RUN_TIMES, never config.*.
-SCHEDULER_RUN_TIMES = DailyRuns(times=((7, 0), (21, 0)), timezone=SCHEDULED_RUN.timezone)
+# When the scheduler starts a live run: every hour on the hour, 01:00 through
+# 23:00 Pacific time (SCHEDULED_RUN's zone, the bot's own clock), on the host's
+# clock (scheduler.py). 00:00 is left out because Kalshi's nightly maintenance
+# window sits around 00:30 Pacific, when every shard reports trading inactive
+# and a run scans nothing. That is 23 runs a day, and the longest gap between
+# two runs is 2 hours (23:00 to 01:00).
+#
+# Pacific clocks change at 02:00. On the spring day the clock jumps from 01:59
+# to 03:00, so the 02:00 job comes due at 03:00 together with the 03:00 job:
+# the first of them runs the bot for the 03:00 slot and the other is skipped,
+# so that day has one run at 03:00 and no 02:00 run. The scheduler's startup
+# clock check logs this as a CRITICAL line on every start, because it looks
+# two years ahead and always finds a spring change; the line is expected and
+# nothing else is wrong. On the autumn day 01:00 happens twice and the daemon
+# runs once, at the first.
+#
+# A run slot that scans nothing is not retried (SCHEDULER_BLIND_MAX_RETRIES is
+# 0): the next hourly run is the retry. The backtest does not follow these
+# times: it enters trades once a week, at SCHEDULED_RUN. scheduler.py binds
+# this at import: tests patch scheduler.SCHEDULER_RUN_TIMES, never config.*.
+SCHEDULER_RUN_TIMES = DailyRuns(
+    times=tuple((hour, 0) for hour in range(1, 24)), timezone=SCHEDULED_RUN.timezone)
 
 # Maximum seconds a run the scheduler starts may take before it is killed (4
 # hours), so a hung run (for example a network stall inside the SDK) cannot
@@ -2023,17 +2060,22 @@ SCHEDULER_JOB_TIMEOUT_SECONDS = 4 * 60 * 60
 # the blind-run retries spent on it.
 SCHEDULER_STATE_FILENAME = "scheduler_state.json"
 
+# The folder under PROJECT_ROOT where the scheduler keeps one small record per
+# run it starts (when it started, how it ended) beside that run's result file
+# (main.py --result-file). The dashboard's Scheduler tab lists them. Operator
+# state (it holds trades and balances), so gitignored.
+SCHEDULED_RUNS_DIRNAME = "scheduled_runs"
+
 # A run that exits EXIT_NO_TRADEABLE_SHARDS (exchange-wide halt) is retried
 # after this many seconds, at most SCHEDULER_BLIND_MAX_RETRIES times per
-# slot, so a maintenance window overlapping a scheduled run does not silently
-# cost that run (TS-01). Hourly x4 covers a four-hour outage while keeping
-# the scan close to the intended slot, and a chain started at a run time
-# ends before the next one (the runs are at least 10 hours apart,
-# SCHEDULER_RUN_TIMES). Bounded on purpose:
-# a longer outage stops retrying after the cap and scheduler_state.json
-# records the attempts.
+# slot (TS-01). The cap is 0 while runs are hourly (SCHEDULER_RUN_TIMES): the
+# next hourly run is the retry, and a retry chain would put a second run in the
+# same hour as the next slot. With runs further apart, a cap of N retries at
+# SCHEDULER_BLIND_RETRY_SECONDS spacing must end before the next run, so
+# SCHEDULER_BLIND_RETRY_SECONDS * SCHEDULER_BLIND_MAX_RETRIES stays under the
+# shortest gap between runs. scheduler_state.json records the attempts.
 SCHEDULER_BLIND_RETRY_SECONDS = 3600
-SCHEDULER_BLIND_MAX_RETRIES   = 4
+SCHEDULER_BLIND_MAX_RETRIES   = 0
 
 # ── Process exit-code contract ────────────────────────────────────────────────
 # main.py's process exit code is the only signal the scheduler (a separate
@@ -2095,6 +2137,12 @@ LIVE_PEAK_RSS_WARN_MIB: float | None = 1024
 # checkout and worktree trading this account shares it. Read at call time, so
 # tests point it elsewhere (tests/conftest.py).
 LIVE_RUN_LOCK_FILE = pathlib.Path.home() / ".kalshi_betting" / "live_run.lock"
+
+# The file the scheduler daemon keeps locked while it is alive (run_lock.py),
+# so only one scheduler runs on this machine and the dashboard can tell
+# whether one is. Beside the live-run lock, for the same reason: every
+# checkout trades the same account. Read at call time, so tests redirect it.
+SCHEDULER_LOCK_FILE = pathlib.Path.home() / ".kalshi_betting" / "scheduler.lock"
 
 # How long a run keeps trying a taken lock before it stops with
 # EXIT_RUN_IN_PROGRESS, and how often it tries. This is long enough to ride out
@@ -2419,6 +2467,18 @@ FLAT_RETURN_TOLERANCE: float = 1e-12
 # built from this one number. Reporting only: nothing sizes, prices or trades
 # on it.
 KHAT_CONFIDENCE_LEVEL: float = 0.95
+# The backtest dashboard's "Brier score" and "Log loss" cards and heatmap
+# metrics score the forecast chance that each time-series candidate settles
+# in between (k × its mid spread, backtester._in_between_forecast) against
+# what happened. Log loss takes the logarithm of that chance (or of 1 minus
+# it), which is infinite at 0 or 1, and a candidate whose earlier quote was
+# crossed has a mid spread at or below 0, so a forecast of 0. The forecast
+# scored is therefore held inside [this, 1 − this]: 0.001 is a tenth of a
+# cent, the finest price step Kalshi quotes, so no market quote could state a
+# smaller chance. A forecast held at the floor that then lands costs ln(1000),
+# about 6.9, in log loss. Both scores use the same held forecast. Reporting
+# only: nothing sizes, prices or trades on it.
+FORECAST_SCORE_PROB_FLOOR: float = 0.001
 
 # Number of worker threads used by trader.py for both of its pools: the
 # pre-execution order-book re-checks (pre_execution_check) and the per-pair
