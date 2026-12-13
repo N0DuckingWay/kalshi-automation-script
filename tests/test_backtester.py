@@ -34,7 +34,15 @@ import pytest
 # /historical route through its own _signed_raw_get, since the pinned SDK has
 # no historical_api module at all), so backtester.py is always importable
 # and its pure-logic functions are unit-testable offline.
-from kalshi_betting import backtester, config, depth_model, historical, market_details, scanner
+from kalshi_betting import (
+    backtester,
+    config,
+    depth_model,
+    historical,
+    market_details,
+    scanner,
+    strategy,
+)
 from kalshi_betting.backtester import (
     _can_ever_enter,
     _extract_pairs,
@@ -19909,6 +19917,35 @@ class TestWalkedTradeParity:
         assert (top.fill_price_a, top.fill_price_b) == (top.entry_pA, top.entry_nB)
         assert top.n > trade.n
 
+    def test_a_thin_later_book_sizes_the_walked_trade_to_its_unwind(self, monkeypatch):
+        # DR-80: market B's book is 0.07 wide (YES ask 0.77, YES bid 0.70), so
+        # an unwind of the NO leg, a YES bid capped at (1 - the NO price it
+        # pays) + 12 cents, reaches only the modeled sellers near the top. The backtest sizes
+        # through the live code, so its walked trade shrinks exactly as the
+        # live spec does: 1060 with the unwind's reach counted, 2091 without
+        model = _walk_model()
+        quotes = (0.04, 0.77, 0.30)
+        settings = self._settings(cap=1.0)
+
+        def walk():
+            rec, candles = self._ts(quotes=quotes)
+            (trade,) = self._sim(_walked([rec], candles, model), size_cap=1.0).trades
+            spec = _live_walk(rec, _LADDER_M1, candles, model, settings,
+                              self._BALANCE, self._BALANCE)
+            _assert_trade_is_spec(trade, spec)
+            return trade, spec
+
+        trade, spec = walk()
+        assert trade.n == spec.x == 1060
+        # The modeled book's sellers: market B's NO bids, recorded on the pair
+        sellers = spec.pair.unwind_levels
+        assert sellers and sellers[0][0] == pytest.approx(0.77)
+        assert scanner.unwind_reach(spec.pair, sellers, *scanner.leg_prices(spec.pair)) >= spec.x
+        # Control: with the unwind's reach not counted, both size larger, alike
+        monkeypatch.setattr(strategy, "unwind_reach", lambda *args: float("inf"))
+        free, free_spec = walk()
+        assert free.n == free_spec.x == 2091
+
     def test_an_add_on_is_the_live_spec_on_its_stake(self, caplog):
         # At k 0.40 and no cap the first trade walks deep into Monday 1's book;
         # on Monday 2 YES on A is far cheaper, so the pair is short of its
@@ -20512,14 +20549,17 @@ class TestCapSweepSharesFromCapFreeFrom:
                                                  end_date=self._END)
 
     @pytest.mark.parametrize("quotes, k", [
-        # Peak below the 20% eager cap, cap_free_from above it: the eager
-        # point must not stand in for the caps between them. Market B's book is
-        # 0.07 wide, so the mid spread is 0.695 (the YES-ask gap 0.73 less half
-        # the width) and the peak 0.189
-        ((0.04, 0.77, 0.30), 0.75),
-        # Peak above 20%: the first simulated cap at or above the peak must
-        # not stand in for the caps below cap_free_from
-        ((0.20, 0.75, 0.40), 0.5),
+        # Peak below the 20% eager cap, cap_free_from (0.23 at k 0.77) above
+        # it: the eager point must not stand in for the caps between them.
+        # Market B's book is 0.03 wide, so the mid spread is 0.705 (the
+        # YES-ask gap 0.72 less half the width) and the peak 0.193. A book
+        # that narrow lets an unwind of the NO leg buy back every size here
+        # within its loss cap (DR-80), so only the size cap moves the trade
+        ((0.08, 0.80, 0.23), 0.77),
+        # Peak above 20% (0.388; cap_free_from 0.45): the first simulated cap
+        # at or above the peak must not stand in for the caps below
+        # cap_free_from. Market B's book is 0.02 wide, for the same reason
+        ((0.25, 0.65, 0.37), 0.55),
     ])
     def test_every_cap_equals_a_fresh_simulation(self, quotes, k):
         rec, candles = TestWalkedTradeParity._ts(quotes=quotes)
@@ -20574,10 +20614,11 @@ class TestCapSweepSharesFromCapFreeFrom:
 
     @pytest.mark.parametrize("quotes, k, later_pA", [
         # Peak below the 20% eager cap, cap_free_from above it (the mid
-        # spread 0.695 on Monday 1, 0.715 on Monday 2)
-        ((0.04, 0.77, 0.30), 0.75, 0.02),
+        # spread 0.705 on Monday 1, 0.745 on Monday 2); market B's books are
+        # narrow enough for an unwind to reach every size (DR-80), as above
+        ((0.08, 0.80, 0.23), 0.77, 0.04),
         # Peak above 20%, cap_free_from above the peak
-        ((0.20, 0.75, 0.40), 0.5, 0.10),
+        ((0.25, 0.65, 0.37), 0.55, 0.20),
     ])
     @pytest.mark.parametrize("family", list(_FAMILIES))
     def test_every_kind_of_sweep_shares_only_from_cap_free_from(self, family, quotes, k,
