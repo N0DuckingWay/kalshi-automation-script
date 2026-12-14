@@ -1230,6 +1230,24 @@ class CandidatePair:
             None before that. The finder never sets it. Read it through
             pair_mid_spread(), by type: the sizer refuses a time-series pair
             without a usable one.
+        category (str | None): The Kalshi category of the series of the
+            pair's earlier market, as Kalshi's series listing names it; None
+            when nothing has set it, or the listing lacks the series. The
+            finder never sets it: a live run with per-category k on files
+            every pair it may buy or add to right after the category/tag
+            filter (main._with_categories, through historical.listed_category,
+            the one filing rule, which never guesses from the ticker prefix),
+            and a run with it off sets it on no pair. The backtest sets it on
+            each pair it sizes (backtester._candidate_pair, from the category
+            the simulation filed the candidate under by the same rule; None
+            when the simulation had no listing). With per-category k on,
+            the sizer reads the pair's k from the run's table at it
+            (strategy.pair_k): its category's cell in the band of its mid
+            spread, or that band's k for a category the table does not name;
+            a pair with no category has no k and is not sized. With
+            per-category k off it changes nothing: every pair is sized at the
+            run's one k. Enrichment and compute_trade copy it through
+            dc_replace, so it reaches spec.pair.
         unwind_levels (tuple | None): The YES asks on the NO leg's market
             (market_b, the later contract), as (price in dollars, contracts),
             cheapest first: the sellers an unwind of the NO leg buys from
@@ -1268,6 +1286,16 @@ class CandidatePair:
     # Monday's candle quotes; None until then. Read via pair_mid_spread(), by
     # type.
     mid_spread: float | None = None
+    # The Kalshi category of the earlier market's series, from Kalshi's
+    # series listing, set by a live run's filing while per-category k is on
+    # (main._with_categories, through historical.listed_category) and by
+    # the backtest's _candidate_pair (filed by the same rule); None when
+    # nothing has set it (every live pair of a run with the mode off) or the
+    # listing lacks the series. With per-category k on, the sizer reads
+    # the pair's k from the run's table at it (its cell, or its band's k for
+    # a category the table lacks; strategy.pair_k), and a pair with none is
+    # not sized. With per-category k off it changes nothing
+    category: str | None = None
     # The YES asks on the NO leg's market, (price, qty) cheapest first: what an
     # unwind of the NO leg buys from (DR-80). None = no book was read (the
     # sizer then has no unwind check; validate_pair_price always re-reads it);
@@ -6653,8 +6681,8 @@ def _cash_binds(portfolio_value_cents: int, bound: float, cash_cents: int | None
 
     Args:
         portfolio_value_cents (int): Cash plus open positions' value, in cents.
-        bound (float): The largest Kelly share the sizer can return for the
-            pair (config.max_kelly_fraction).
+        bound (float): The largest Kelly share the sizer can return for a
+            pair of the run (config.max_kelly_fraction).
         cash_cents (int | None): The cash on hand in cents; None means it is all cash.
 
     Returns:
@@ -6792,7 +6820,11 @@ def _enrich_pair(
     # Average only over the most contracts the largest possible Kelly share
     # could buy at the book's best price (never more than the cash), not the
     # whole book. For time-series pairs this limit holds only because of the
-    # checks below.
+    # checks below. With per-category k on, that share is the largest any
+    # pair of the run could be sized at (config.max_kelly_fraction reads the
+    # table's smallest k), so a pair whose own k is higher can be averaged
+    # over more contracts than it could buy (max_kelly_fraction's docstring
+    # says what that changes)
     best_a, best_b, _ = depth_levels[0]
     bound = max_kelly_fraction(pair.pair_type, settings)
     affordable = max_affordable_pairs(portfolio_value_cents, best_a + best_b, bound,
@@ -6809,11 +6841,17 @@ def _enrich_pair(
         # different fixes (add funds vs. the book is too thin), and the
         # binding one is whichever is smaller. A bound of 0 gets its own
         # wording: only 1 - k rounding to 0 (k = 1) makes one, since a
-        # time-series pair's per-trade cap is never 0.
+        # time-series pair's per-trade cap is never 0. With per-category k
+        # on, the bound reads the smallest k the run's table gives any pair
+        # (config.max_kelly_fraction), so the line names the table: every k
+        # in it is 1, and the run's own k is not read.
         why = ""
         if bound == 0:
+            k_text = ("every k in the per-category k table is 1.00"
+                      if settings.category_k is not None
+                      else f"k = {settings.interval_discount:.2f}")
             why = (
-                f"; the per-trade bound is 0 (k = {settings.interval_discount:.2f}: "
+                f"; the per-trade bound is 0 ({k_text}: "
                 "time-series Kelly cannot be positive)"
             )
         # If the cash, not the portfolio share, limited the budget, say so

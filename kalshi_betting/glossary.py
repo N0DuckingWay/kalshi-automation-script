@@ -20,11 +20,11 @@ Notes:
     textbook version. Change a figure's arithmetic and its entry here in the
     same commit. Every cell is escaped when it is rendered, so a term may
     hold any text; the rows are written as plain text, never as HTML. The
-    tier-floor figures in the "Tier floors" entry and the 7-day wait in the
-    "Rebalance" entry are typed out here, because this module imports only the
-    standard library; a test holds them equal to config's
-    MIN_PRICE_DIFF_SHORT_GAP, MIN_PRICE_DIFF_LONG_GAP, SHORT_DEADLINE_GAP_DAYS
-    and REBALANCE_MIN_DAYS_SINCE_TRADE.
+    tier-floor figures in the "Tier floors" entry are typed out here, because
+    this module imports only the standard library; a test holds them equal to
+    config's MIN_PRICE_DIFF_SHORT_GAP, MIN_PRICE_DIFF_LONG_GAP and
+    SHORT_DEADLINE_GAP_DAYS. The "Rebalance" entry names the menu its wait is
+    picked on, never a number of days.
 """
 
 import html
@@ -105,6 +105,18 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "The market's own estimate, after removing the cost of trading, of the chance "
      "the event happens between the deadlines.",
      _BOTH),
+    ("Per-category k",
+     "Yes: each time-series pair is sized at its own k, read from a table the "
+     "backtest measures: k̂ for the pair's Kalshi category in the band of its mid "
+     "spread (0-0.2, 0.2-0.4, up to 0.8-1), or the band's k over every category "
+     "where that category has too few past pairs. While Yes, every other setting "
+     "but Rebalance and Rebalance until is held: spread band 0-1, tier floors off, "
+     "nothing excluded, no selling, any price movement, Skip if closing within "
+     "off; the size cap and the wait after a trade still apply, and the single k "
+     "is not used. Live runs follow the saved setting.",
+     "Shows whether trusting each category's own history beats one k for every "
+     "pair.",
+     _BACKTEST),
     ("Spread band",
      "The range of gaps between the later market's Yes ask and the earlier one's "
      "that a time-series pair must fall in to be entered.",
@@ -129,10 +141,10 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Limits how much one wrong forecast can cost.",
      _BACKTEST),
     ("Rebalance",
-     "Yes: at each weekly run a held pair is topped up to its Kelly size (its Kelly "
+     "Yes: every day a held pair is topped up to its Kelly size (its Kelly "
      "fraction of the portfolio value, held to the size cap) when it has room, and "
-     "sold down to it when it has grown past it, once 7 days have passed since its "
-     "last trade. Once a time-series pair's earlier market has paid out $0, the "
+     "sold down to it when it has grown past it, once the days picked in Wait after "
+     "a trade have passed since its last trade. Once a time-series pair's earlier market has paid out $0, the "
      "later market still held is sold down the same way. No: a pair is bought "
      "once and held. Live runs follow the saved setting.",
      "Shows whether keeping every pair at the size Kelly wants beats buying once "
@@ -170,8 +182,10 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      _BACKTEST),
     ("k",
      "The share of the mid spread the bot believes will really happen in between; "
-     "it forecasts a time-series trade's chance of paying as 1 − k × mid spread.",
-     "The one setting that decides how much a time-series trade is trusted.",
+     "it forecasts a time-series trade's chance of paying as 1 − k × mid spread. "
+     "This single k sizes every pair unless Per-category k is Yes, which gives "
+     "each pair its own k and leaves this one unused.",
+     "Decides how much a time-series trade is trusted.",
      _BOTH),
     ("k̂ (empirical k)",
      "What k turned out to be: the share of qualifying time-series pairs (traded or "
@@ -180,7 +194,8 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Checks the setting against what really happened.",
      _BOTH),
     ("k̂ − k",
-     "Empirical k minus the k the trades were sized at.",
+     "Empirical k minus the scenario's single k, the k its trades were sized at "
+     "while Per-category k is No.",
      "Above 0 means the in-between outcome happened more than assumed, so trades "
      "were sized too large; below 0, too small.",
      _BOTH),
@@ -253,10 +268,15 @@ TERMS_ANCHOR = "terms"
 
 _LINK_STYLE = "font-size:13px; font-family:sans-serif;"
 # scroll-margin-top keeps a jump to #terms below the page's sticky filter bar
-# (dashboard.py's #flt-bar, position:sticky; top:0): the bar's ten controls
-# wrap onto two to four rows of about 35px, with a summary line under them, so
-# it can stand about 130px to 190px tall. 220px clears that; a page with no
-# sticky bar just scrolls the heading a little below the top
+# (dashboard.py's #flt-bar, position:sticky; top:0): the bar's fourteen
+# controls (twelve selects and two check-box menus) wrap onto rows of about
+# 35px, with a summary paragraph under them. On a test page in a browser,
+# with the red note empty, the bar stands about 175px tall in a window
+# 1280px wide and about 210px at 1024px, and 220px clears both; at 800px it
+# stands 254px to 278px, mostly its summary wrapping onto more lines, so in
+# a window that narrow the heading lands partly under the bar. A grey or red
+# note on the bar adds lines at any width. A page with no sticky bar just
+# scrolls the heading a little below the top
 _SCROLL_MARGIN = "scroll-margin-top:220px;"
 _HEAD_STYLE = ("margin:40px 0 0 0; padding:0 0 8px 0; border-bottom:2px solid #E0E0E0; "
                "font-size:22px; font-weight:700; color:#212121; font-family:sans-serif; "
