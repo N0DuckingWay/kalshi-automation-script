@@ -8258,6 +8258,10 @@ class TestMarketsNoPairCouldUseHaveOneDefinition:
             assert fetch.lineno < market_filter.lineno < horizon.lineno < finder.lineno, name
             assert {k.arg: ast.unparse(k.value) for k in fetch.keywords}["excluded"] == "excluded"
             assert [ast.unparse(a) for a in market_filter.args] == ["markets", "excluded"], name
+            # One record of the markets with no listed series: filled by the test
+            # wherever it is asked, read by the filter's WARNING
+            assert [ast.unparse(k) for k in built.keywords] == ["unlisted_out=unlisted"], name
+            assert [ast.unparse(k) for k in market_filter.keywords] == ["unlisted=unlisted"], name
         # The test files a market as a pair is filed, through the one filter
         assert _function_calls(main, "_market_exclusion", "trade_filter")
         assert _function_calls(main, "_market_exclusion", "series_labels")

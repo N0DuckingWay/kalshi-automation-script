@@ -1081,7 +1081,8 @@ def _attach_fee_multipliers(markets: list, *, fee_multipliers: dict | None = Non
         logging.info(unconfirmed)
 
 
-def _market_exclusion(settings: LiveSettings, series_categories: dict | None):
+def _market_exclusion(settings: LiveSettings, series_categories: dict | None, *,
+                      unlisted_out: dict | None = None):
     """
     Build the test of whether a market's own series is in an excluded category or tag.
 
@@ -1094,12 +1095,17 @@ def _market_exclusion(settings: LiveSettings, series_categories: dict | None):
     closed, as _filter_by_category does: while anything is excluded, a
     market whose series Kalshi's /series listing lacks (or with no listing
     at all), or whose event ticker is blank, counts as excluded, since its
-    real category and tag are not known.
+    real category and tag are not known. The markets refused that way are
+    named in unlisted_out, so the run can say so (_filter_markets_by_category).
 
     Args:
         settings (LiveSettings): The run's toggles (exclude_categories and exclude_tags).
         series_categories (dict | None): Kalshi's /series listing
             (load_series_categories); None or {} when it could not be read.
+        unlisted_out (dict | None): Keyword-only. When given, filled as markets
+            are asked about: each series the listing lacks -> the set of its
+            market tickers. Left empty when there is no listing at all, which
+            _filter_by_category's own WARNING says.
 
     Returns:
         Callable[[Any], bool] | None: excluded(market), True when the run may
@@ -1125,6 +1131,10 @@ def _market_exclusion(settings: LiveSettings, series_categories: dict | None):
         # Cross-module: the market's literal series, the key the listing files by
         series = series_ticker(event) if isinstance(event, str) and event else ""
         if not series or series not in listing:
+            if unlisted_out is not None and listing:
+                # A set of tickers, since the fetch and the filter may both ask
+                unlisted_out.setdefault(series or "(no event ticker)", set()).add(
+                    getattr(market, "ticker", ""))
             return True
         # Cross-module: filed exactly as a pair (and a backtest trade) is filed
         category, tag = series_labels(event, infer_category(event), listing)
@@ -1133,7 +1143,7 @@ def _market_exclusion(settings: LiveSettings, series_categories: dict | None):
     return excluded
 
 
-def _filter_markets_by_category(markets: list, excluded) -> list:
+def _filter_markets_by_category(markets: list, excluded, *, unlisted: dict | None = None) -> list:
     """
     Take the markets in an excluded category or tag out of the list the finder reads.
 
@@ -1142,11 +1152,17 @@ def _filter_markets_by_category(markets: list, excluded) -> list:
     out already (config.LEAVE_OUT_UNBUYABLE_MARKETS) it removes only those
     the fetch kept: the markets the run holds or has traded, or every
     market when the fetch kept everything. One INFO line says how many were
-    removed (silent with no filter set).
+    removed (silent with no filter set). One WARNING counts the markets left
+    out, here or by the fetch, only because their series is not in Kalshi's
+    /series listing (silent at zero): no pair is ever formed from them, so
+    _filter_by_category's own WARNING about such pairs cannot name them.
 
     Args:
         markets (list): ApiMarket objects.
         excluded: The run's test from _market_exclusion, or None for no filter.
+        unlisted (dict | None): Keyword-only. The run's unlisted_out from
+            _market_exclusion (series -> market tickers), which the fetch and
+            this filter fill; None warns of nothing.
 
     Returns:
         list: markets unchanged when excluded is None, else the markets it
@@ -1158,6 +1174,17 @@ def _filter_markets_by_category(markets: list, excluded) -> list:
     logging.info("Category/tag filter: %d of %d markets left for the finder (a market in an "
                  "excluded category or tag, or one whose series is not listed, is never bought)",
                  len(kept), len(markets))
+    if unlisted:
+        # The series with the most markets first
+        named = sorted(unlisted, key=lambda name: (-len(unlisted[name]), name))
+        more = len(named) - CATEGORY_FILTER_MAX_NAMED_SERIES
+        logging.warning(
+            "Category/tag filter: %d open market(s) left out because their series is not in "
+            "Kalshi's /series listing, so their category and tag are not known and may be "
+            "ones this run excludes (series: %s%s)",
+            sum(len(tickers) for tickers in unlisted.values()),
+            ", ".join(named[:CATEGORY_FILTER_MAX_NAMED_SERIES]),
+            f", and {more} more" if more > 0 else "")
     return kept
 
 
@@ -1995,8 +2022,10 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     # and pair by, and per-category k each pair, read before the fetch so the
     # fetch can leave out markets in an excluded category or tag
     series_categories = load_series_categories(None)
+    # The markets refused because the listing lacks their series, for one WARNING
+    unlisted: dict = {}
     # The run's test of an excluded market; None with no category or tag excluded
-    excluded = _market_exclusion(settings, series_categories)
+    excluded = _market_exclusion(settings, series_categories, unlisted_out=unlisted)
     # What the fetch read, before anything was left out
     ingest: dict = {}
     # Fetch all open sandbox markets — the sandbox public endpoint does not require
@@ -2040,7 +2069,7 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     _attach_fee_multipliers(markets, fee_multipliers=fee_multipliers)
 
     # Buy no market in an excluded category or tag, as either leg
-    markets = _filter_markets_by_category(markets, excluded)
+    markets = _filter_markets_by_category(markets, excluded, unlisted=unlisted)
     # Optional opt-in cap so the finder only sees markets closing within the
     # requested window — a no-op (returns markets unchanged) when unset
     markets = filter_markets_within_horizon(markets, args.max_horizon_days)
@@ -2335,8 +2364,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # excluded category or tag, and before the fee multipliers, because its
     # fetch writes the cache file they are read from
     series_categories = load_series_categories(client)
+    # The markets refused because the listing lacks their series, for one WARNING
+    unlisted: dict = {}
     # The run's test of an excluded market; None with no category or tag excluded
-    excluded          = _market_exclusion(settings, series_categories)
+    excluded          = _market_exclusion(settings, series_categories, unlisted_out=unlisted)
     # The markets the fetch keeps whatever their price or close: every held
     # market and, when a trim or add-on would wait on fills, every market the
     # account has traded (the fills read here serve both planners); None keeps all
@@ -2658,7 +2689,7 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     markets           = [m for m in markets if m.ticker not in blocked_tickers]
     # Buy no market in an excluded category or tag, as either leg (the fetch
     # kept the held and traded ones, which an add-on could otherwise buy)
-    markets           = _filter_markets_by_category(markets, excluded)
+    markets           = _filter_markets_by_category(markets, excluded, unlisted=unlisted)
 
     # Optional opt-in cap so the finder only sees markets closing within the
     # requested window — a no-op (returns markets unchanged) when unset
@@ -3052,10 +3083,11 @@ def _build_parser() -> argparse.ArgumentParser:
     categories = live.add_mutually_exclusive_group()
     categories.add_argument(
         "--exclude-category", action="append", default=None, metavar="NAME",
-        help="Do not trade pairs filed under this Kalshi category, as the backtest "
-             "dashboard's \"Exclude categories\" menu names it; every other category "
-             "trades, one the backtest never saw included, but a pair whose series "
-             "Kalshi's /series listing lacks is not traded while any category or tag is "
+        help="Buy no market filed under this Kalshi category, as the backtest "
+             "dashboard's \"Exclude categories\" menu names it, as either leg of a "
+             "pair; every other category "
+             "trades, one the backtest never saw included, but a market whose series "
+             "Kalshi's /series listing lacks is not bought while any category or tag is "
              "excluded (repeatable; case-insensitive; default: the saved live "
              "defaults). REPLACES the saved excluded categories for this run, so a "
              "category the saved defaults exclude trades this run unless it is listed "
@@ -3074,11 +3106,11 @@ def _build_parser() -> argparse.ArgumentParser:
     tags = live.add_mutually_exclusive_group()
     tags.add_argument(
         "--exclude-tag", action="append", default=None, metavar="NAME",
-        help="Do not trade pairs whose series' FIRST Kalshi tag is NAME, in any "
-             "category; or give \"Category · Tag\", as the backtest dashboard's "
+        help="Buy no market whose series' FIRST Kalshi tag is NAME, in any "
+             "category, as either leg of a pair; or give \"Category · Tag\", as the backtest dashboard's "
              "\"Exclude tags\" menu names it, to exclude that tag in that one category "
-             "alone. Every other tag trades, but a pair whose series Kalshi's /series "
-             "listing lacks is not traded while any category or tag is excluded "
+             "alone. Every other tag trades, but a market whose series Kalshi's /series "
+             "listing lacks is not bought while any category or tag is excluded "
              "(repeatable; case-insensitive; default: the saved live defaults). "
              "REPLACES the saved excluded tags for this run, so a tag the saved "
              "defaults exclude trades this run unless it is listed again",

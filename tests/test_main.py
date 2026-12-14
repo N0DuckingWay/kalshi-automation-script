@@ -1683,8 +1683,10 @@ class TestLiveSettingsFlags:
         # ... and say what happens to a series the listing lacks; no saved tag
         # makes an exclusion exit 2 any more
         assert "the run exits 2 until" not in out
-        assert out.count("a pair whose series Kalshi's /series listing lacks is not traded "
+        assert out.count("a market whose series Kalshi's /series listing lacks is not bought "
                          "while any category or tag is excluded") == 2
+        # ... and that an excluded market is bought as neither leg
+        assert out.count("as either leg of a pair") == 2
         assert "\"Exclude categories\" menu" in out
         assert "\"Exclude tags\" menu" in out
         assert "config.TIME_SERIES" not in out and "config.TRADE" not in out
@@ -14356,6 +14358,90 @@ class TestMarketExclusion:
         assert [m.ticker for m in kept] == ["S1", "S2"]
         assert any(m.startswith("Category/tag filter: 2 of 3 markets left for the finder")
                    for m in caplog.messages)
+
+    _UNLISTED = ("Category/tag filter: {n} open market(s) left out because their series is not "
+                 "in Kalshi's /series listing, so their category and tag are not known and may "
+                 "be ones this run excludes (series: {series})")
+
+    def _unlisted_lines(self, caplog):
+        return [(r.levelno, r.getMessage()) for r in caplog.records
+                if "/series listing" in r.getMessage()]
+
+    def test_markets_with_no_listed_series_are_named_in_one_warning(self, caplog):
+        # The fetch asks first and drops them, so the filter's list never held
+        # them; a market both asked about counts once, and the series with the
+        # most markets is named first
+        unlisted: dict = {}
+        excluded = main._market_exclusion(self._settings(exclude_categories=("Crypto",)),
+                                          self._LISTING, unlisted_out=unlisted)
+        market = lambda ticker, event: SimpleNamespace(ticker=ticker, event_ticker=event)  # noqa: E731
+        dropped_by_the_fetch = [market("N1", "KXAAA-1"), market("N2", "KXNEW-1"),
+                                market("N3", "KXNEW-1"), market("B1", "KXBTC-1")]
+        assert all(excluded(m) for m in dropped_by_the_fetch)
+        with caplog.at_level(logging.INFO):
+            kept = main._filter_markets_by_category(
+                [market("S1", "KXSKI-1"), market("N3", "KXNEW-1")], excluded, unlisted=unlisted)
+        assert [m.ticker for m in kept] == ["S1"]
+        assert self._unlisted_lines(caplog) == [
+            (logging.WARNING, self._UNLISTED.format(n=3, series="KXNEW, KXAAA"))]
+
+    def test_the_unlisted_warning_names_at_most_the_configured_number(self, caplog):
+        unlisted = {f"KX{i:02d}": {f"M{i}"}
+                    for i in range(config.CATEGORY_FILTER_MAX_NAMED_SERIES + 2)}
+        with caplog.at_level(logging.INFO):
+            main._filter_markets_by_category([], lambda m: True, unlisted=unlisted)
+        named = ", ".join(sorted(unlisted)[:config.CATEGORY_FILTER_MAX_NAMED_SERIES])
+        assert self._unlisted_lines(caplog) == [
+            (logging.WARNING, self._UNLISTED.format(n=len(unlisted), series=f"{named}, and 2 more"))]
+
+    def test_no_unlisted_warning_when_every_series_is_listed_or_none_is(self, caplog):
+        # With no listing at all the pair filter's own WARNING says so: naming
+        # every open market's series here would say nothing more
+        for listing in (self._LISTING, None, {}):
+            unlisted: dict = {}
+            excluded = main._market_exclusion(self._settings(exclude_categories=("Crypto",)),
+                                              listing, unlisted_out=unlisted)
+            with caplog.at_level(logging.INFO):
+                main._filter_markets_by_category(
+                    [SimpleNamespace(ticker="B1", event_ticker="KXBTC-1")], excluded,
+                    unlisted=unlisted)
+            assert unlisted == {}
+        assert self._unlisted_lines(caplog) == []
+
+    @pytest.mark.parametrize("mode", ["prod", "dev"])
+    def test_a_run_warns_of_the_markets_the_fetch_dropped_for_no_listed_series(
+        self, monkeypatch, caplog, mode,
+    ):
+        # End to end: the fetch asks the run's own test and returns none of
+        # them, and the run still says how many it left out
+        settings = self._settings(exclude_categories=("Crypto",))
+        new = SimpleNamespace(ticker="N1", event_ticker="KXNEW-1",
+                              exchange_index=DEFAULT_EXCHANGE_INDEX)
+
+        def fetch(client, inactive_shards=None, **kwargs):
+            """Ask the run's test of one market with no listed series, and leave it out."""
+            assert kwargs["excluded"](new) is True
+            kwargs["ingest_out"].update(read=1, read_shards={DEFAULT_EXCHANGE_INDEX},
+                                        never_paired=1)
+            return []
+
+        _seed_series_listing(self._LISTING)
+        monkeypatch.setattr(main, "fetch_open_events_with_markets", fetch)
+        monkeypatch.setattr(main, "fetch_shard_statuses", lambda client: None)
+        monkeypatch.setattr(main, "get_held_positions", _held_positions())
+        monkeypatch.setattr(main, "read_account_balance",
+                            lambda client: _account(MIN_BALANCE_CENTS * 10))
+        monkeypatch.setattr(main, "write_dev_simulation", lambda *a, **k: "dev_sim.xlsx")
+        with caplog.at_level(logging.INFO):
+            if mode == "prod":
+                code = main._run_prod(MagicMock(), _args(), settings)
+            else:
+                code = main._run_dev(
+                    MagicMock(), SimpleNamespace(sandbox_balance=1000.0, max_horizon_days=None),
+                    settings)
+        assert code == EXIT_OK
+        assert self._unlisted_lines(caplog) == [
+            (logging.WARNING, self._UNLISTED.format(n=1, series="KXNEW"))]
 
     def test_an_excluded_later_market_forms_no_pair(self):
         # The pair filter files a pair by its earlier market only; leaving out
