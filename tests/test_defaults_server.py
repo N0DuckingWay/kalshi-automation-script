@@ -11,11 +11,17 @@ Purpose:
     highlighted, warnings, escaping, its three scripts and their
     Content-Security-Policy hashes, who may frame it, the buttons in their
     fixed order with placeholders for those that do not apply, and its
-    dropdown bar: its twelve controls in the backtest page's order and
-    words, their choices, the names file its menus read, and a round trip of
-    every choice through the server), the page with no address fields (the
+    dropdown bar: its fourteen controls in the backtest page's order and
+    words, their choices, the names file its menus read, its Per-category k
+    menu (which tables it offers, and the page it draws while a table is
+    on), and a round trip of every choice through the server), the page
+    with no address fields (the
     defaults in force, or no buttons when a link cannot carry them as they
-    are), every refused proposal, the save and each check in
+    are), every refused proposal, the per-category k choice a link names
+    (off, or a table's digest, found in the saved defaults or in the
+    backtest's table file, refused when neither holds it or when a link
+    that leaves the choice out moves a toggle the saved table holds fixed),
+    the save and each check in
     front of it (Origin, content type, fingerprint, nonce and token, a stale
     page, a failed write, a save that changes nothing and so writes
     nothing), the redirect of the retired /trade address, the three actions
@@ -48,8 +54,8 @@ Dependencies:
     kalshi_betting.run_lock (a lock held in-process) and
     kalshi_betting.defaults_server. tests/conftest.py points
     config.LIVE_DEFAULTS_FILE at each test's own tmp_path, so every save here
-    lands there, and config.LIVE_RUN_LOCK_FILE and config.LIVE_RUNS_DIR
-    there too; an autouse fixture here also points config.PROJECT_ROOT
+    lands there, and config.LIVE_RUN_LOCK_FILE, config.LIVE_RUNS_DIR and
+    config.K_TABLE_FILE (the backtest's per-category k table file) there too; an autouse fixture here also points config.PROJECT_ROOT
     there, so the scheduler's state file the attention banner reads is the
     test's own.
 
@@ -91,13 +97,15 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode
 
 import pytest
 
 import kalshi_betting
 from kalshi_betting import config, defaults_server, run_lock
 from kalshi_betting.config import LiveSettings
+
+from .conftest import make_k_table
 
 PORT = config.DEFAULTS_SERVER_PORT
 HOST = f"127.0.0.1:{PORT}"
@@ -109,10 +117,11 @@ KEY = b"k" * 32
 _REAL_POPEN = subprocess.Popen
 # A source note of the dashboard's shape
 DASHBOARD_NOTE = "backtest dashboard for 2025-09-24 to 2026-09-27"
-# The twelve rows of a comparison, in their order on the page
+# The fourteen rows of a comparison, in their order on the page
 LABELS = ["tier floors", "spread band", "k", "per-trade cap",
           "exclude categories", "exclude tags", "rebalance", "min price movement",
-          "rebalance until", "sell at", "min days to maturity", "skip if closing within"]
+          "rebalance until", "wait after a trade", "sell at", "min days to maturity",
+          "skip if closing within", "per-category k"]
 # A proposal's fields: the seed's values, spelled as the dashboard spells them
 _BASE = {"tier_floors": "off", "spread_min": "0", "spread_max": "0.5", "k": "0.8",
          "size_cap": "0.1"}
@@ -925,7 +934,7 @@ class TestConfirmPage:
         assert changed == {"tier floors", "spread band"}
         assert all(css == "same" for label, css in page.rows.items() if label not in changed)
         assert response.body.count('<span class="tag">changed</span>') == 2
-        assert "2 of 12 settings change." in response.body
+        assert "2 of 14 settings change." in response.body
         assert "Overwrite the live trading defaults?" in response.body
         assert f"This writes <code>{config.LIVE_DEFAULTS_FILE.absolute()}</code>" \
             in response.body
@@ -952,7 +961,7 @@ class TestConfirmPage:
         assert "none saved — live runs refuse to start until defaults are saved" in response.body
         assert set(page.rows.values()) == {"changed"}
         assert all(cells[1] == "—" for cells in page.cells.values())
-        assert "12 of 12 settings change." in response.body
+        assert "14 of 14 settings change." in response.body
         # The fields the link leaves out take the seed's values
         assert page.cells["rebalance"][2] == "yes"
         assert page.cells["min price movement"][2] == "any"
@@ -1244,7 +1253,7 @@ class TestConfirmPage:
             "rebalance until"]
         assert page.cells["rebalance until"][1:3] == ["7 days before maturity",
                                                       "1 day before maturity"]
-        assert "1 of 12 settings change." in response.body
+        assert "1 of 14 settings change." in response.body
         # Naming 0 puts it back to "maturity"
         page = _parse(_get(_app(), "/confirm?" + _query(
             rebalance_min_days_to_maturity="0")).body)
@@ -1268,7 +1277,7 @@ class TestConfirmPage:
         assert [label for label, css in page.rows.items() if css == "changed"] == [
             "rebalance", "min price movement", "rebalance until"]
         assert page.cells["rebalance until"][1:3] == ["7 days before maturity", "maturity"]
-        assert "3 of 12 settings change." in response.body
+        assert "3 of 14 settings change." in response.body
 
     def test_rebalance_off_without_the_field_clears_it_with_nothing_saved(self):
         settings, _ = defaults_server._proposal(
@@ -1308,7 +1317,7 @@ class TestConfirmPage:
         words = "off" if saved is None else f"{saved} days"
         assert page.rows["skip if closing within"] == "same"
         assert page.cells["skip if closing within"][1:3] == [words, words]
-        assert "0 of 12 settings change." in response.body
+        assert "0 of 14 settings change." in response.body
         proposed, _ = defaults_server._proposal(defaults_server._params(_query()),
                                                 config.read_saved_live_defaults())
         assert proposed.buy_min_days_to_close == saved
@@ -1324,7 +1333,7 @@ class TestConfirmPage:
         assert response.status == 200
         assert _parse(response.body).cells["skip if closing within"][1:3] == [
             "7 days", "7 days"]
-        assert "0 of 12 settings change." in response.body
+        assert "0 of 14 settings change." in response.body
 
     def test_a_missing_skip_if_closing_within_with_none_saved_is_the_seed_s(self):
         settings, _ = defaults_server._proposal(defaults_server._params(_query()), None)
@@ -1355,7 +1364,7 @@ class TestConfirmPage:
             assert [label for label, css in page.rows.items() if css == "changed"] == [
                 "skip if closing within"]
             assert page.cells["skip if closing within"][1:3] == ["7 days", "off"]
-            assert "1 of 12 settings change." in response.body
+            assert "1 of 14 settings change." in response.body
         app = _app()
         posted = _post(app, _page_form(app, _query(buy_min_days_to_close="off"), "confirm"))
         assert posted.status == 303 and posted.location == "/saved"
@@ -1463,7 +1472,7 @@ class TestConfirmPage:
         assert ("These are already the live defaults: Confirm and save writes nothing, and "
                 "Dry run and Confirm and trade run them as they are.") in response.body
         assert "nothing to save" not in response.body.lower()
-        assert "0 of 12 settings change." in response.body
+        assert "0 of 14 settings change." in response.body
         # With nothing to save, the page does not say it writes, and the red
         # line says Confirm and trade runs the saved defaults as they are
         assert "This writes" not in response.body
@@ -1543,7 +1552,7 @@ class TestTradeAddress:
         assert "<form" not in response.body
         # Where it is sent, the saved defaults are proposed as they are
         page = _get(app, response.location)
-        assert page.status == 200 and "0 of 12 settings change." in page.body
+        assert page.status == 200 and "0 of 14 settings change." in page.body
         assert starter.calls == []
 
     def test_get_is_sent_there_with_nothing_saved_too(self):
@@ -1900,7 +1909,7 @@ class TestHome:
         response = _get(_app(start_process=_Starter()), "/confirm")
         assert response.status == 200
         assert "Overwrite the live trading defaults?" in response.body
-        assert "0 of 12 settings change." in response.body
+        assert "0 of 14 settings change." in response.body
         page = _parse(response.body)
         assert set(page.rows.values()) == {"same"}
         # Three real buttons, in their order
@@ -1928,7 +1937,7 @@ class TestHome:
         assert response.status == 200
         assert "Save the live trading defaults again?" in response.body
         assert f'<p class="banner">{_OUTDATED_CONFIRM_NOTICE}</p>' in response.body
-        assert "12 of 12 settings change." in response.body
+        assert "14 of 14 settings change." in response.body
         assert self._proposed(response) == (_OLD_VERSION_READS_AS, "")
         # Nothing is in force, so a dry run asks for the save first
         assert [b.get("id") for b in _parse(response.body).buttons] == [
@@ -2222,10 +2231,13 @@ def _bar_query(page: _PageParser, choose: dict | None = None,
     Build the query a browser sends for the dropdown bar, after the bar script's settle().
 
     One dropdown may be set first (choose), and a menu's boxes ticked anew
-    (ticks). Then settle()'s rules: the spread band's choice goes into
-    spread_min and spread_max, and Rebalance no turns Min. price movement to
-    "off" and Rebalance until to "0", Sell off turns Min. days to maturity to
-    "off" (each a value its dropdown must offer, or a browser would select
+    (ticks). Then settle()'s rules: while Per-category k reads anything but
+    "off", each dropdown a table holds fixed is set to its fixed value
+    (config.CATEGORY_K_FIXED_TOGGLES, as the query spells it) and every box
+    is unticked; the spread band's choice goes into spread_min and
+    spread_max, and Rebalance no turns Min. price movement to "off" and
+    Rebalance until to "0", Sell off turns Min. days to maturity to "off"
+    (each a value its dropdown must offer, or a browser would select
     nothing). Then the form's named controls in page order, as a browser
     serialises a GET form: each named dropdown's selected option, each
     ticked box, each hidden field; the unnamed band dropdown and the
@@ -2263,6 +2275,16 @@ def _bar_query(page: _PageParser, choose: dict | None = None,
         assert value in offered[key], (key, value, offered[key])
         values[key] = value
 
+    if values.get("category_k", "off") != "off":
+        # A table holds these at their fixed values, and excludes nothing
+        fixed = config.CATEGORY_K_FIXED_TOGGLES
+        low, high = fixed["spread_band"]
+        force("tb-band", f"{defaults_server._query_value('spread_min', low)}|"
+                         f"{defaults_server._query_value('spread_max', high)}")
+        for name in ("tier_floors", "buy_min_days_to_close", "min_price_move", "sell_at",
+                     "sell_min_days"):
+            force(name, defaults_server._query_value(name, fixed[name]))
+        ticks = {"exclude_category": (), "exclude_tag": ()}
     hidden["spread_min"], hidden["spread_max"] = values["tb-band"].split("|")
     if values["rebalance"] == "off":
         force("min_price_move", "off")
@@ -2293,10 +2315,18 @@ _FULL_BASE = LiveSettings(tier_floors=True, spread_band=(0.2, 0.8), interval_dis
 # ... and with the narrowed ones: rebalancing and selling off
 _NARROW_BASE = LiveSettings(tier_floors=False, spread_band=(0.0, 0.5), interval_discount=0.8,
                             size_cap=0.1)
+# ... and with per-category k on: _FULL_BASE's free toggles (k 0.85, a 15% cap,
+# rebalancing on until 7 days before maturity) and a table, every toggle it
+# holds fixed at its fixed value
+_YES_BASE = replace(_FULL_BASE, category_k=make_k_table(), **config.CATEGORY_K_FIXED_TOGGLES)
+# The grey note beside the Per-category k menu when it has no table to offer:
+# none saved, and no table file from a backtest
+_NO_TABLE_NOTE = ("Per-category k: Yes is not offered: no backtest table yet (a backtest "
+                  "writes k_table.json beside its page when it runs per-category k).")
 
 
 class TestTradingBar:
-    """The trading page's dropdown bar: the backtest page's twelve controls, its choices, the
+    """The trading page's dropdown bar: the backtest page's fourteen controls, its choices, the
     names its menus list, and a form of its own that only asks for the page again."""
 
     @staticmethod
@@ -2346,7 +2376,7 @@ class TestTradingBar:
         [option] = [o for o in page.bar_select(key)["options"] if o["selected"]]
         return option["value"], option["text"]
 
-    def test_twelve_controls_in_the_backtest_bar_s_order_and_words(self):
+    def test_fourteen_controls_in_the_backtest_bar_s_order_and_words(self):
         from kalshi_betting import dashboard
 
         page = self._page()
@@ -2356,16 +2386,31 @@ class TestTradingBar:
         source = inspect.getsource(dashboard._filter_bar_html)
         expected = re.findall(r"<label>([^<:]+): <select id=\"flt-", source)
         expected += [dashboard._MENU_CAT_LABEL, dashboard._MENU_TAG_LABEL]
-        assert len(expected) == 12
+        assert len(expected) == 14
         assert labels == expected == [
-            "Spread band", "Tier floors", "k", "Size cap", "Skip if closing within",
-            "Rebalance", "Min. price movement", "Rebalance until", "Sell",
-            "Min. days to maturity", "Exclude categories", "Exclude tags"]
+            "Per-category k", "Spread band", "Tier floors", "k", "Size cap",
+            "Skip if closing within", "Rebalance", "Min. price movement", "Rebalance until",
+            "Wait after a trade",
+            "Sell", "Min. days to maturity", "Exclude categories", "Exclude tags"]
         # The dropdowns in that order, the band by its id, the rest by the field they send
         assert [c.get("name") or c.get("id") for c in page.bar_controls
                 if c["tag"] == "select"] == [
-            "tb-band", "tier_floors", "k", "size_cap", "buy_min_days_to_close", "rebalance",
-            "min_price_move", "rebalance_min_days_to_maturity", "sell_at", "sell_min_days"]
+            "category_k", "tb-band", "tier_floors", "k", "size_cap", "buy_min_days_to_close",
+            "rebalance", "min_price_move", "rebalance_min_days_to_maturity",
+            "rebalance_wait_days", "sell_at", "sell_min_days"]
+
+    @pytest.mark.parametrize("rebalance", ["on", "off"])
+    def test_the_wait_after_a_trade_offers_every_choice_in_the_table_s_words(self,
+                                                                            rebalance):
+        # 1, 2, 3 and 7 days, with rebalancing on or off (the wait has no off and is
+        # kept for when rebalancing is turned on), the proposal's own selected
+        fields = {**_BASE, "rebalance": rebalance, "rebalance_wait_days": "2"}
+        page = self._page(query=urlencode(fields))
+        options = page.bar_select("rebalance_wait_days")["options"]
+        assert [(o["value"], o["text"]) for o in options] == [
+            ("1", "1 day"), ("2", "2 days"), ("3", "3 days"), ("7", "7 days")]
+        assert [o["value"] for o in options if o["selected"]] == ["2"]
+        assert config.REBALANCE_WAIT_DAYS_CHOICES == (1, 2, 3, 7)
 
     @pytest.mark.parametrize("refused", [None, 3], ids=["every-choice", "one-with-no-results"])
     def test_skip_if_closing_within_offers_the_backtest_page_s_choices_in_its_words(
@@ -2671,7 +2716,9 @@ class TestTradingBar:
         boxes = [(b["value"], "checked" in b) for b in page.bar_boxes("exclude_tag")]
         assert boxes == [("Health · Covid", True), ("Sports · Soccer", False),
                          ("Sports · Basketball", False)]
-        assert page.bar_notes == []
+        # The one note is the Per-category k menu's (no table to offer): none
+        # about the names file
+        assert page.bar_notes == [_NO_TABLE_NOTE]
         body = _get(_app(), "/confirm").body
         assert "<summary>2 excluded</summary>" in body and "<summary>1 excluded</summary>" in body
 
@@ -2694,7 +2741,8 @@ class TestTradingBar:
         assert {"Politics", "Sports"} <= {b["value"] for b in page.bar_boxes("exclude_category")}
         assert {"Sports · Basketball", "Sports · Soccer"} <= {
             b["value"] for b in page.bar_boxes("exclude_tag")}
-        assert page.bar_notes == []
+        # The one note is the Per-category k menu's (no table to offer)
+        assert page.bar_notes == [_NO_TABLE_NOTE]
 
     def test_the_names_file_is_read_again_for_every_page(self):
         app = _app()
@@ -2749,7 +2797,9 @@ class TestTradingBar:
         assert [b["value"] for b in page.bar_boxes("exclude_category")] == ["Sports",
                                                                             "Economics"]
         assert [b["value"] for b in page.bar_boxes("exclude_tag")] == ["Health · Covid"]
-        [note] = page.bar_notes
+        # After the Per-category k menu's note (no table to offer)
+        [no_table, note] = page.bar_notes
+        assert no_table == _NO_TABLE_NOTE
         assert note == names.note
         assert "Build the backtest dashboard (python3 -m kalshi_betting.backtest)" in note
 
@@ -2844,7 +2894,9 @@ class TestTradingBar:
         assert names.categories == ("A", "B") and names.tags == ("A · x", "B · y")
         assert "the first 2 categories and the first 2 tags" in names.note
         page = self._page()
-        [note] = page.bar_notes
+        # After the Per-category k menu's note (no table to offer)
+        [no_table, note] = page.bar_notes
+        assert no_table == _NO_TABLE_NOTE
         assert note == names.note
 
     def test_a_hostile_name_in_the_file_is_escaped(self):
@@ -2863,7 +2915,8 @@ class TestBarRoundTrip:
     settle(), is a proposal the server takes and proposes exactly; so are the menus' ticks."""
 
     @staticmethod
-    def _expected(base: LiveSettings, key: str, value: str) -> LiveSettings:
+    def _expected(base: LiveSettings, key: str, value: str,
+                  tables: tuple[config.KTable, ...] = ()) -> LiveSettings:
         """
         Work out what choosing one option should propose, from the option's value alone.
 
@@ -2871,12 +2924,20 @@ class TestBarRoundTrip:
             base (LiveSettings): The proposal the bar showed.
             key (str): The dropdown's name (tb-band for the spread band).
             value (str): The option's value.
+            tables (tuple[config.KTable, ...]): The per-category k tables a
+                Per-category k option may name by its digest.
 
         Returns:
             LiveSettings: The base with that one choice made, and what settle()
-                turns off with it.
+                turns off with it (with a table, every toggle it holds fixed
+                at its fixed value).
         """
         off = value == "off"
+        if key == "category_k":
+            if off:
+                return replace(base, category_k=None)
+            [table] = [table for table in tables if table.digest == value]
+            return replace(base, category_k=table, **config.CATEGORY_K_FIXED_TOGGLES)
         if key == "tb-band":
             lo, hi = value.split("|")
             return replace(base, spread_band=(float(lo), float(hi)))
@@ -2894,6 +2955,8 @@ class TestBarRoundTrip:
             return replace(base, min_price_move=None if off else float(value))
         if key == "rebalance_min_days_to_maturity":
             return replace(base, rebalance_min_days_to_maturity=int(value) or None)
+        if key == "rebalance_wait_days":
+            return replace(base, rebalance_wait_days=int(value))
         if key == "sell_at":
             return (replace(base, sell_at=None, sell_min_days=None) if off
                     else replace(base, sell_at=float(value)))
@@ -2902,14 +2965,30 @@ class TestBarRoundTrip:
         assert key == "sell_min_days"
         return replace(base, sell_min_days=None if off else int(value))
 
-    @pytest.mark.parametrize("base", [_FULL_BASE, _NARROW_BASE], ids=["full", "narrowed"])
-    def test_every_choice_is_proposed_exactly(self, base):
+    @pytest.mark.parametrize("table_file", [False, True], ids=["no-table-file", "a-table-file"])
+    @pytest.mark.parametrize("base", [_FULL_BASE, _NARROW_BASE, _YES_BASE],
+                             ids=["full", "narrowed", "per-category-k"])
+    def test_every_choice_is_proposed_exactly(self, base, table_file):
+        # Over defaults saved with per-category k off (every choice offered)
+        # or on (each toggle the table holds fixed offering its value alone),
+        # with or without a newer table from the backtest
         _save(base)
+        if table_file:
+            _table_file(_NEW_TABLE)
+        tables = tuple(table for table in (base.category_k, _NEW_TABLE) if table is not None)
         app = _app()
         page = _parse(_get(app, "/confirm").body)
+        # Per-category k offers No, the saved table (or, with none saved, the
+        # backtest's) as Yes, and the backtest's as Yes (new table) when both are there
+        assert [(o["value"], o["text"]) for o in page.bar_select("category_k")["options"]] == [
+            ("off", "No"),
+            *([] if base.category_k is None and not table_file else [(
+                (base.category_k or _NEW_TABLE).digest, "Yes")]),
+            *([(_NEW_TABLE.digest, "Yes (new table)")]
+              if base.category_k is not None and table_file else [])]
         # Unchanged, the bar asks for exactly what it shows: nothing changes
         response = _get(app, "/confirm?" + _bar_query(page))
-        assert response.status == 200 and "0 of 12 settings change." in response.body
+        assert response.status == 200 and "0 of 14 settings change." in response.body
         tried = 0
         walked = []
         for control in page.bar_controls:
@@ -2921,7 +3000,7 @@ class TestBarRoundTrip:
                 query = _bar_query(page, {key: option["value"]})
                 response = _get(app, "/confirm?" + query)
                 assert response.status == 200, (key, option["value"], response.body[:400])
-                expected = self._expected(base, key, option["value"])
+                expected = self._expected(base, key, option["value"], tables)
                 assert defaults_server._proposal(defaults_server._params(query), base) == (
                     expected, ""), (key, option["value"])
                 # The page it opens proposes that, and its bar shows the choice made
@@ -2931,10 +3010,20 @@ class TestBarRoundTrip:
                 assert [o["value"] for o in again.bar_select(key)["options"]
                         if o["selected"]] == [option["value"]], (key, option["value"])
                 tried += 1
-        # Every option of the ten dropdowns was tried, "Skip if closing within"'s too
-        assert len(walked) == 10 and "buy_min_days_to_close" in walked
+        # Every option of the twelve dropdowns was tried, "Skip if closing
+        # within"'s, "Wait after a trade"'s and Per-category k's too
+        assert len(walked) == 12
+        assert {"buy_min_days_to_close", "rebalance_wait_days", "category_k"} <= set(walked)
         assert tried == sum(len(c["options"]) for c in page.bar_controls if c["tag"] == "select")
-        assert tried > (100 if base is _FULL_BASE else 80)
+        if base.category_k is None:
+            assert tried > (100 if base is _FULL_BASE else 80)
+        else:
+            # Only Per-category k, Rebalance and Rebalance until offer more than one
+            assert {key: len(c["options"]) for key, c in zip(walked, (
+                c for c in page.bar_controls if c["tag"] == "select"), strict=True)
+                if len(c["options"]) > 1} == {
+                "category_k": 3 if table_file else 2, "rebalance": 2,
+                "rebalance_min_days_to_maturity": len(config.REBALANCE_MATURITY_DAYS)}
 
     def test_the_menus_ticks_are_proposed_in_their_order(self):
         _names_file(categories=("Politics", "Crypto"), tags=("Sports · Soccer",))
@@ -2970,17 +3059,22 @@ class TestBarRoundTrip:
                 for control in page.bar_controls if control["tag"] == "select"
                 for option in control["options"]]
 
+    @pytest.mark.parametrize("table_file", [False, True], ids=["no-table-file", "a-table-file"])
     @pytest.mark.parametrize("base", [_FULL_BASE, _NARROW_BASE], ids=["full", "narrowed"])
-    def test_a_kept_source_note_goes_with_every_choice(self, base):
+    def test_a_kept_source_note_goes_with_every_choice(self, base, table_file):
+        # Per-category k's Yes included, when the backtest's table file offers one
+        if table_file:
+            _table_file(_NEW_TABLE)
         app = _app()
         query = defaults_server._settings_query(base, source=DASHBOARD_NOTE)
         page = _parse(_get(app, f"/confirm?{query}").body)
         choices = self._each_choice(page)
         assert len(choices) > (100 if base is _FULL_BASE else 80)
+        assert (("category_k", _NEW_TABLE.digest) in choices) == table_file
         for key, value in choices:
             sent = _bar_query(page, {key: value})
             assert defaults_server._proposal(defaults_server._params(sent), None) == (
-                self._expected(base, key, value), DASHBOARD_NOTE), (key, value)
+                self._expected(base, key, value, (_NEW_TABLE,)), DASHBOARD_NOTE), (key, value)
 
     def test_the_seed_s_note_goes_with_no_choice(self):
         # The seed's note is dropped, so a changed seed is never refused for it
@@ -3010,35 +3104,64 @@ class TestBarRoundTrip:
 
 # A stand-in for the few browser pieces the bar script touches: the bar form
 # (its elements by name or id, each with a value; its dropdowns, which take
-# listeners; its own listeners; and submit(), which records the elements'
-# values as a GET would send them, and whether the page was inert then) and the
-# body, whose inert switch starts off. The script runs inside a function whose
-# parameter is the stand-in document. The steps: ["set", key, value] sets an
-# element's value, ["change", key] fires that dropdown's change listeners,
-# ["submit"] fires the form's submit listeners (as an Apply button does, without
-# submit()), ["snap", label] records every value, each submit() made, whether
-# the page was inert at each, whether it is inert now, the form's listeners and
-# each dropdown's
+# listeners; its check boxes, each with a checked switch, which the form's
+# elements give as a browser does: no element for a name no box has, the box
+# itself for a name one box has, and a list of the boxes (a stand-in for the
+# browser's RadioNodeList: a length, an index for each box, item()) for a name
+# several have; its own listeners; and submit(), which records the dropdowns'
+# and hidden fields' values as a GET would send them, the ticked boxes, and
+# whether the page was inert then) and the body, whose inert switch starts
+# off. The script runs inside a function whose parameter is the stand-in
+# document. The steps: ["set", key, value] sets an element's value, ["tick",
+# name, index, checked] ticks or unticks one box of a menu, ["change", key]
+# fires that dropdown's change listeners, ["submit"] fires the form's submit
+# listeners (as an Apply button does, without submit()), ["snap", label]
+# records every value, every menu's ticked boxes, each submit() made (its
+# values, its ticks, and whether the page was inert at it), whether the page
+# is inert now, the form's listeners and each dropdown's
 _BAR_HARNESS = """
 var __emit = (typeof print === 'function') ? print : function(s) { console.log(s); };
 var __formListeners = {};
 var __submitted = [];
+var __tickedAtSubmit = [];
 var __inertAtSubmit = [];
 var __body = {inert: false};
 var __elements = {};
+var __keys = [];
 var __selects = [];
+var __boxes = {};
 __CONTROLS__.forEach(function(c) {
   var el = {value: c.value, listeners: {}};
   el.addEventListener = function(type, fn) {
     (el.listeners[type] = el.listeners[type] || []).push(fn);
   };
   __elements[c.key] = el;
+  __keys.push(c.key);
   if (c.select) { __selects.push(el); }
+});
+Object.keys(__BOXES__).forEach(function(name) {
+  var boxes = __BOXES__[name].map(function(b) { return {value: b.value, checked: b.checked}; });
+  __boxes[name] = boxes;
+  if (boxes.length === 1) {
+    __elements[name] = boxes[0];
+  } else if (boxes.length > 1) {
+    var list = {length: boxes.length, value: '', item: function(i) { return boxes[i]; }};
+    boxes.forEach(function(b, i) { list[i] = b; });
+    __elements[name] = list;
+  }
 });
 function __values() {
   var values = {};
-  Object.keys(__elements).forEach(function(k) { values[k] = __elements[k].value; });
+  __keys.forEach(function(k) { values[k] = __elements[k].value; });
   return values;
+}
+function __ticked() {
+  var ticked = {};
+  Object.keys(__boxes).forEach(function(name) {
+    ticked[name] = __boxes[name].filter(function(b) { return b.checked; })
+      .map(function(b) { return b.value; });
+  });
+  return ticked;
 }
 var __form = {
   elements: __elements,
@@ -3046,7 +3169,11 @@ var __form = {
     (__formListeners[type] = __formListeners[type] || []).push(fn);
   },
   getElementsByTagName: function(tag) { return tag === 'select' ? __selects : []; },
-  submit: function() { __submitted.push(__values()); __inertAtSubmit.push(__body.inert); }
+  submit: function() {
+    __submitted.push(__values());
+    __tickedAtSubmit.push(__ticked());
+    __inertAtSubmit.push(__body.inert);
+  }
 };
 var __document = {
   body: __body,
@@ -3059,6 +3186,8 @@ var __out = {};
 __STEPS__.forEach(function(step) {
   if (step[0] === 'set') {
     __elements[step[1]].value = step[2];
+  } else if (step[0] === 'tick') {
+    __boxes[step[1]][step[2]].checked = step[3];
   } else if (step[0] === 'change') {
     (__elements[step[1]].listeners.change || []).forEach(function(fn) { fn({type: 'change'}); });
   } else if (step[0] === 'submit') {
@@ -3066,7 +3195,9 @@ __STEPS__.forEach(function(step) {
   } else if (step[0] === 'snap') {
     __out[step[1]] = {
       values: __values(),
+      ticked: __ticked(),
       submitted: __submitted.slice(),
+      ticked_at_submit: __tickedAtSubmit.slice(),
       inert_at_submit: __inertAtSubmit.slice(),
       inert: __body.inert,
       form: Object.keys(__formListeners).sort(),
@@ -3078,9 +3209,10 @@ __emit(JSON.stringify(__out));
 """
 
 # The stand-in's dropdowns, in the bar's order, and its two hidden band
-# fields, at a proposal that skips contracts closing within 7 days, rebalances
-# and sells
+# fields, at a proposal with per-category k off that skips contracts closing
+# within 7 days, rebalances and sells
 _BAR_CONTROLS = [
+    {"key": "category_k", "value": "off", "select": True},
     {"key": "tb-band", "value": "0.2|0.8", "select": True},
     {"key": "spread_min", "value": "0.2", "select": False},
     {"key": "spread_max", "value": "0.8", "select": False},
@@ -3094,6 +3226,16 @@ _BAR_CONTROLS = [
     {"key": "sell_at", "value": "0.85", "select": True},
     {"key": "sell_min_days", "value": "3", "select": True},
 ]
+# The stand-in's check boxes, by menu, at that proposal: two categories, one
+# of them excluded (so the form gives a list), and one tag, excluded (so the
+# form gives the box itself)
+_BAR_BOXES = {
+    "exclude_category": [{"value": "Sports", "checked": True},
+                         {"value": "Economics", "checked": False}],
+    "exclude_tag": [{"value": "Health · Covid", "checked": True}],
+}
+# A table's digest, as the Per-category k dropdown's "Yes" sends it
+_BAR_TABLE_DIGEST = "0123456789abcdef"
 
 
 def _run_js(tmp_path, program: str, name: str) -> dict:
@@ -3120,7 +3262,8 @@ def _run_js(tmp_path, program: str, name: str) -> dict:
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
-def _run_bar_script(tmp_path, steps, *, present: bool = True) -> dict:
+def _run_bar_script(tmp_path, steps, *, present: bool = True, controls: list | None = None,
+                    boxes: dict | None = None) -> dict:
     """
     Run the bar script, byte for byte, against the stand-in bar through a list of steps.
 
@@ -3128,12 +3271,18 @@ def _run_bar_script(tmp_path, steps, *, present: bool = True) -> dict:
         tmp_path (Path): Where to write the program.
         steps (list[list[str]]): The steps (see _BAR_HARNESS).
         present (bool): Whether the page has the bar.
+        controls (list | None): The dropdowns and hidden fields, in page
+            order (_BAR_CONTROLS by default).
+        boxes (dict | None): Each menu's check boxes (_BAR_BOXES by default);
+            a menu left out has none.
 
     Returns:
         dict: Each "snap" step's record, by its label.
     """
     program = (_BAR_HARNESS
-               .replace("__CONTROLS__", json.dumps(_BAR_CONTROLS))
+               .replace("__CONTROLS__", json.dumps(_BAR_CONTROLS if controls is None
+                                                   else controls))
+               .replace("__BOXES__", json.dumps(_BAR_BOXES if boxes is None else boxes))
                .replace("__PRESENT__", json.dumps(present))
                .replace("__STEPS__", json.dumps(steps))
                .replace("__SCRIPT__", defaults_server._BAR_JS))
@@ -3144,6 +3293,8 @@ class TestBarScript:
     """The bar script itself, run under node or jsc with a stand-in bar."""
 
     _START = {c["key"]: c["value"] for c in _BAR_CONTROLS}
+    _TICKED = {name: [b["value"] for b in boxes if b["checked"]]
+               for name, boxes in _BAR_BOXES.items()}
 
     def test_a_change_sends_the_bar_with_the_band_in_its_two_fields(self, tmp_path):
         out = _run_bar_script(tmp_path, [
@@ -3151,7 +3302,7 @@ class TestBarScript:
             ["snap", "sent"]])
         # It listens for each dropdown's change and the form's own submit, nothing else
         assert out["load"]["form"] == ["submit"]
-        assert out["load"]["selects"] == [["change"]] * 10
+        assert out["load"]["selects"] == [["change"]] * 11
         assert out["load"]["submitted"] == []
         [sent] = out["sent"]["submitted"]
         assert sent == {**self._START, "tb-band": "0.25|0.9", "spread_min": "0.25",
@@ -3211,9 +3362,97 @@ class TestBarScript:
 
     def test_a_page_without_the_bar_does_nothing(self, tmp_path):
         out = _run_bar_script(tmp_path, [["snap", "s"]], present=False)
-        assert out["s"]["form"] == [] and out["s"]["selects"] == [[]] * 10
+        assert out["s"]["form"] == [] and out["s"]["selects"] == [[]] * 11
         assert out["s"]["values"] == self._START
+        assert out["s"]["ticked"] == self._TICKED
         assert out["s"]["inert"] is False
+
+    # What the bar sends once Per-category k reads a table's digest: every
+    # dropdown a table holds fixed at its fixed value, the band in its two
+    # fields; k, the size cap, Rebalance and Rebalance until as they were
+    _YES = {**_START, "category_k": _BAR_TABLE_DIGEST, "tb-band": "0.0|1.0",
+            "spread_min": "0.0", "spread_max": "1.0", "tier_floors": "off",
+            "buy_min_days_to_close": "off", "min_price_move": "off", "sell_at": "off",
+            "sell_min_days": "off"}
+
+    @pytest.mark.parametrize("boxes", [
+        {},
+        {"exclude_category": [{"value": "Sports", "checked": True}]},
+        {"exclude_tag": [{"value": "Health · Covid", "checked": True}]},
+        _BAR_BOXES,
+        {"exclude_category": [{"value": name, "checked": True}
+                              for name in ("Sports", "Economics", "Politics")],
+         "exclude_tag": [{"value": "Health · Covid", "checked": False},
+                         {"value": "Sports · Soccer", "checked": True}]},
+    ], ids=["no-box", "one-category-box", "one-tag-box", "a-list-and-one-box", "two-lists"])
+    def test_yes_holds_each_fixed_toggle_and_unticks_every_box(self, tmp_path, boxes):
+        # Picking a table sends the bar with every toggle the table holds fixed
+        # at its fixed value and nothing excluded, whether a menu has no box,
+        # one box (the form gives the box itself) or several (a list)
+        out = _run_bar_script(tmp_path, [
+            ["set", "category_k", _BAR_TABLE_DIGEST], ["change", "category_k"], ["snap", "s"]],
+            boxes=boxes)
+        assert out["s"]["submitted"] == [self._YES]
+        assert out["s"]["ticked_at_submit"] == [{name: [] for name in boxes}]
+        assert out["s"]["inert_at_submit"] == [True]
+
+    def test_apply_with_yes_holds_them_too(self, tmp_path):
+        # A menu's Apply sends the form itself: the script holds the same
+        # toggles and unticks every box first, a box ticked since included
+        out = _run_bar_script(tmp_path, [
+            ["set", "category_k", _BAR_TABLE_DIGEST], ["tick", "exclude_category", 1, True],
+            ["set", "sell_at", "0.9"], ["submit"], ["snap", "s"]])
+        assert out["s"]["submitted"] == []
+        assert out["s"]["values"] == self._YES
+        assert out["s"]["ticked"] == {"exclude_category": [], "exclude_tag": []}
+
+    def test_any_other_change_with_yes_keeps_the_held_values(self, tmp_path):
+        # On a Yes page every held dropdown already shows its fixed value; a
+        # change elsewhere (here Rebalance) keeps them, and turns its own
+        # minimum and limit off as with No
+        controls = [{**c, "value": self._YES[c["key"]]} for c in _BAR_CONTROLS]
+        out = _run_bar_script(tmp_path, [
+            ["set", "rebalance", "off"], ["change", "rebalance"], ["snap", "s"]],
+            controls=controls, boxes={})
+        assert out["s"]["submitted"] == [{**self._YES, "rebalance": "off",
+                                          "rebalance_min_days_to_maturity": "0"}]
+
+    def test_no_leaves_the_boxes_and_the_other_toggles_alone(self, tmp_path):
+        # With per-category k off, a change sends the ticks and toggles as shown
+        out = _run_bar_script(tmp_path, [
+            ["tick", "exclude_category", 1, True], ["set", "k", "0.9"], ["change", "k"],
+            ["snap", "s"]])
+        assert out["s"]["submitted"] == [{**self._START, "k": "0.9"}]
+        assert out["s"]["ticked_at_submit"] == [{"exclude_category": ["Sports", "Economics"],
+                                                 "exclude_tag": ["Health · Covid"]}]
+        # Picking No on a Yes page sends the held values as they stand
+        controls = [{**c, "value": self._YES[c["key"]]} for c in _BAR_CONTROLS]
+        out = _run_bar_script(tmp_path, [
+            ["set", "category_k", "off"], ["change", "category_k"], ["snap", "s"]],
+            controls=controls, boxes={})
+        assert out["s"]["submitted"] == [{**self._YES, "category_k": "off"}]
+
+    def test_the_held_values_are_config_s_written_in_as_json(self):
+        # Each toggle a table holds fixed is held by the script, at its fixed
+        # value as the query spells it, the two lists of names aside (their
+        # boxes are unticked)
+        held = defaults_server._HELD_FIELDS
+        assert held == {"tb-band": "0.0|1.0", "tier_floors": "off",
+                        "buy_min_days_to_close": "off", "min_price_move": "off",
+                        "sell_at": "off", "sell_min_days": "off"}
+        assert set(config.CATEGORY_K_FIXED_TOGGLES) == (
+            set(held) - {"tb-band"} | {"spread_band", "exclude_categories", "exclude_tags"})
+        assert held["tb-band"] == "|".join(
+            defaults_server._query_value(name, end) for name, end in zip(
+                ("spread_min", "spread_max"), config.CATEGORY_K_FIXED_TOGGLES["spread_band"],
+                strict=True))
+        assert all(held[name] == defaults_server._query_value(name, value)
+                   for name, value in config.CATEGORY_K_FIXED_TOGGLES.items() if name in held)
+        assert json.dumps(held) in defaults_server._BAR_JS
+        assert "__HELD__" not in defaults_server._BAR_JS
+        # It unticks both menus' boxes
+        for name in ("exclude_category", "exclude_tag"):
+            assert f"untick('{name}');" in defaults_server._BAR_JS
 
 
 # A stand-in for the browser pieces the notifier touches: the window (its
@@ -4188,7 +4427,7 @@ class TestOutdatedFile:
         assert page.cells["per-trade cap"][2] == "15%"
         assert page.cells["rebalance"][2] == "yes"
         assert page.cells["min price movement"][2] == "10c"
-        assert "12 of 12 settings change." in response.body
+        assert "14 of 14 settings change." in response.body
 
     def test_a_link_that_leaves_the_limit_out_keeps_the_old_file_s(self):
         # The old file's values in their new form carry no limit, so "maturity"
@@ -4228,7 +4467,7 @@ class TestOutdatedFile:
         # ... and every page reads it as the defaults in force
         assert _get(app, "/saved").status == 200
         home = _get(app, "/confirm")
-        assert home.status == 200 and "0 of 12 settings change." in home.body
+        assert home.status == 200 and "0 of 14 settings change." in home.body
         assert "saved before Rebalance" not in _get(app, "/").body
 
     def test_the_saved_page_refuses_with_the_notice_and_the_link(self):
@@ -4752,11 +4991,13 @@ class TestOutdatedFile:
 
 
 # Settings that differ from tests/test_config.py's _SAME_TITLE_CAP_ERA_PROPOSAL
-# in every toggle, saved where a test needs other defaults in force
+# in every toggle but per-category k, off in both (a table holds eight of the
+# others at fixed values, three of which the proposal has too), saved where a
+# test needs other defaults in force
 _UNLIKE_THE_CAP_ERA = LiveSettings(
     tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, size_cap=0.2,
     exclude_categories=("Sports",), exclude_tags=("Basketball",), rebalance=False,
-    sell_at=0.9, sell_min_days=5, buy_min_days_to_close=3)
+    rebalance_wait_days=2, sell_at=0.9, sell_min_days=5, buy_min_days_to_close=3)
 
 
 class TestSameTitleCapFile:
@@ -4842,17 +5083,19 @@ class TestSameTitleCapFile:
         from .test_config import _SAME_TITLE_CAP_ERA_PROPOSAL
         _, link = self._write()
         params = defaults_server._params(link.split("?", 1)[1])
+        # Per-category k first, off: a file an older version saved never holds a table
         assert params == {
+            "category_k": ["off"],
             "tier_floors": ["off"], "spread_min": ["0.2"], "spread_max": ["0.8"], "k": ["0.85"],
             "size_cap": ["0.1"], "rebalance": ["on"], "min_price_move": ["0.1"],
-            "rebalance_min_days_to_maturity": ["7"], "sell_at": ["off"], "sell_min_days": ["off"],
-            "buy_min_days_to_close": ["7"],
+            "rebalance_min_days_to_maturity": ["7"], "rebalance_wait_days": ["7"],
+            "sell_at": ["off"], "sell_min_days": ["off"], "buy_min_days_to_close": ["7"],
             "exclude_tag": ["Climate and Weather · Ski Resorts", "Entertainment · General"]}
         # It proposes exactly them, whatever is saved
         for saved in (None, _UNLIKE_THE_CAP_ERA, config.LIVE_DEFAULTS_SEED):
             assert defaults_server._proposal(params, saved) == (_SAME_TITLE_CAP_ERA_PROPOSAL, "")
 
-    def test_the_confirmation_page_shows_the_banner_and_twelve_rows(self):
+    def test_the_confirmation_page_shows_the_banner_and_fourteen_rows(self):
         from .test_config import _SAME_TITLE_CAP_ERA_PROPOSAL
         _, link = self._write()
         response = _get(_app(), link)
@@ -4864,7 +5107,7 @@ class TestSameTitleCapFile:
         assert ("Live defaults in force: none — the saved file was saved before the same-title "
                 "cap was removed, and live runs refuse it until it is saved again") in response.body
         page = _parse(response.body)
-        assert list(page.rows) == LABELS and len(page.rows) == 12
+        assert list(page.rows) == LABELS and len(page.rows) == 14
         assert "same-title cap" not in page.rows
         # The file leaves "Skip if closing within" out, so it reads, and is
         # offered, as 7 days
@@ -4876,7 +5119,7 @@ class TestSameTitleCapFile:
             new for _, _, new, _ in config.live_settings_changes(None, _SAME_TITLE_CAP_ERA_PROPOSAL)]
         assert page.cells["exclude tags"][2] == (
             "Climate and Weather · Ski Resorts, Entertainment · General")
-        assert "12 of 12 settings change." in response.body
+        assert "14 of 14 settings change." in response.body
         # These settings warn of nothing, and the save sells nothing more
         assert config.live_rule_warnings(_SAME_TITLE_CAP_ERA_PROPOSAL) == []
         assert 'class="warn"' not in response.body
@@ -4951,7 +5194,7 @@ class TestSameTitleCapFile:
     def test_the_account_s_file_is_saved_again_in_one_confirm_and_runs_read_it(self, capsys):
         # End to end, from the file exactly as the account has it saved: every
         # live run refuses it; the home page (/) links to its values; that page
-        # shows them in twelve rows; one Confirm and save writes them with no
+        # shows them in fourteen rows; one Confirm and save writes them with no
         # same-title cap; and live runs then read the new file
         from kalshi_betting import main
 
@@ -4977,7 +5220,7 @@ class TestSameTitleCapFile:
         assert self._BANNER in confirm.body
         page = _parse(confirm.body)
         assert list(page.rows) == LABELS and "same-title cap" not in page.rows
-        assert "12 of 12 settings change." in confirm.body
+        assert "14 of 14 settings change." in confirm.body
         # Confirm and save, through the page's own form
         posted = _post(app, _click(confirm.body, "confirm"))
         assert posted.status == 303 and posted.location == "/saved"
@@ -5035,12 +5278,1184 @@ class TestSameTitleCapFile:
         assert (args.mode, args.dry_run, args.result_file) == (
             "prod", False, folder / "result.json")
         assert all(getattr(_UNLIKE_THE_CAP_ERA, name) != getattr(proposal, name)
-                   for name in config.LIVE_TOGGLE_FIELDS)
+                   for name in config.LIVE_TOGGLE_FIELDS if name != "category_k")
+        assert _UNLIKE_THE_CAP_ERA.category_k is None and proposal.category_k is None
         config.save_live_defaults(_UNLIKE_THE_CAP_ERA, source="")
         settings, _ = main._resolve_live_settings(args, parser)
         assert settings == proposal
         for name in config.LIVE_TOGGLE_FIELDS:
             assert getattr(settings, name) == getattr(proposal, name), name
+
+
+# Live defaults with per-category k on (a "Yes" file): the seed's free toggles
+# (k 0.8, a 10% cap, rebalancing on) and every toggle a table holds fixed at its
+# fixed value
+_YES_SETTINGS = replace(config.LIVE_DEFAULTS_SEED, category_k=make_k_table(),
+                        **config.CATEGORY_K_FIXED_TOGGLES)
+# The backtest's latest table when a newer backtest measured other k's than the
+# saved table's: what its table file holds, which the Trading tab offers as
+# "Yes (new table)"
+_NEW_TABLE = make_k_table(0.7, built_from="a newer backtest")
+# "Yes" proposed with the backtest's latest table over defaults that hold none
+# (_NEW_TABLE), every toggle it holds fixed at its fixed value
+_NEW_YES = replace(_YES_SETTINGS, category_k=_NEW_TABLE)
+# The words a link that does not name per-category k gets when it moves a
+# toggle the saved table holds fixed
+_PICK_NO = ("per-category k is on: pick No on the Trading tab first, or reopen this page "
+            "from the Trading tab")
+# The words a digest that names no table the server can find gets
+_NOT_LATEST = "this table is no longer the backtest's latest; reload the page"
+# The confirmation page's red line for a proposal that turns the saved table
+# off and keeps every value it held fixed, each as the bar above shows it, in
+# the bar's order
+_OFF_HELD_ALL = (
+    "Warning: per-category k goes off, but these settings keep the values it held fixed "
+    "(Spread band: none; Tier floors: off; Skip if closing within: off; Min. price movement: "
+    "any; Sell: off; Min. days to maturity: any; Exclude categories: none; Exclude tags: "
+    "none). They stay until you change them on the bar above.")
+# ... and for one that turns a table on with Rebalance yes over saved defaults
+# whose minimum price move is 10c
+_ON_MOVE_10C = (
+    "Warning: Min. price movement goes from 10c to any (per-category k holds it there), so "
+    "with Rebalance yes, held pairs it was holding back can be trimmed at the next run.")
+
+
+def _yes_query(settings: LiveSettings = _YES_SETTINGS, **changes) -> str:
+    """
+    Build a trading page's query proposing these settings' fields, with changes.
+
+    The query names the table by its digest (category_k), as the trading
+    page's own form does; a change of None leaves a field out, as a link
+    made without the option (a backtest page's, or one made by hand) does.
+
+    Args:
+        settings (LiveSettings): The settings proposed (_YES_SETTINGS by default).
+        **changes: Fields to replace, each given as its one value, or None to
+            leave the field out.
+
+    Returns:
+        str: The query string.
+    """
+    params = defaults_server._params(defaults_server._settings_query(settings))
+    for name, value in changes.items():
+        if value is None:
+            params.pop(name, None)
+        else:
+            params[name] = [value]
+    return urlencode([(name, value) for name, values in params.items() for value in values])
+
+
+def _table_file(table: config.KTable) -> Path:
+    """
+    Write the backtest's table file as the backtest page writes it: the table's compact text.
+
+    Args:
+        table (config.KTable): The table.
+
+    Returns:
+        Path: The file (config.K_TABLE_FILE, this test's own under conftest).
+    """
+    config.K_TABLE_FILE.write_text(config.k_table_text(table), encoding="utf-8", newline="")
+    return config.K_TABLE_FILE
+
+
+class TestPerCategoryKFile:
+    """Live defaults saved with per-category k on: every tab reads them as the defaults in
+    force, a save from the trading page keeps the table, a link that moves a toggle the table
+    holds fixed is refused (with its own words when it does not name the option), and the
+    fingerprint that tells an open page the defaults changed covers the table, so a page
+    whose table was replaced is shown again against the defaults in force."""
+
+    def test_the_trading_and_scheduler_tabs_open(self):
+        saved = _save(_YES_SETTINGS)
+        assert saved.category_k == make_k_table()
+        app = _app(start_process=_Starter())
+        response = _get(app, "/confirm")
+        assert response.status == 200, response.body[:400]
+        scheduler = _get(app, "/scheduler")
+        assert scheduler.status == 200, scheduler.body[:400]
+        assert 'id="start-scheduler"' in _get(
+            _app(start_process=TestScheduler._starter([])), "/scheduler").body
+        assert _get(app, "/saved").status == 200
+        assert _get(app, "/").status == 200
+        # The page's form proposes the saved file, table and all: its
+        # category_k field names the saved table by its digest
+        fields = {}
+        for name, value in _parse(response.body).hidden:
+            if name in defaults_server._FIELDS:
+                fields.setdefault(name, []).append(value)
+        assert fields["category_k"] == [saved.category_k.digest]
+        assert defaults_server._proposal(fields, saved) == (saved, "")
+
+    def test_a_save_from_the_trading_tab_writes_nothing_new(self):
+        _save(_YES_SETTINGS)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        app = _app(start_process=_Starter())
+        response = _post(app, _home_form(app, "confirm"))
+        assert response.status == 303 and response.location == "/saved?unchanged=1"
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+
+    @pytest.mark.parametrize("named", [True, False], ids=["naming-the-table", "without-it"])
+    def test_a_save_with_free_toggles_changed_keeps_the_table(self, named):
+        # Whether the link names the saved table or leaves the option out
+        _save(_YES_SETTINGS)
+        app = _app()
+        category_k = make_k_table().digest if named else None
+        posted = _post(app, _page_form(app, _yes_query(
+            category_k=category_k, k="0.75", size_cap="0.2", rebalance="off")))
+        assert posted.status == 303 and posted.location == "/saved", posted.body[:400]
+        saved = config.read_saved_live_defaults()
+        assert saved == replace(_YES_SETTINGS, interval_discount=0.75, size_cap=0.2,
+                                rebalance=False)
+        assert saved.category_k == make_k_table()
+
+    # One change to each kind of toggle a table holds fixed (sell_min_days is
+    # left out: alone it is refused for having no sell level)
+    _MOVES = [{"spread_max": "0.5"}, {"spread_min": "0.2"}, {"tier_floors": "on"},
+              {"buy_min_days_to_close": "7"}, {"sell_at": "0.85"}, {"min_price_move": "0.1"},
+              {"exclude_category": "Sports"}, {"exclude_tag": "Sports · Basketball"}]
+
+    @pytest.mark.parametrize("changes", _MOVES)
+    def test_a_link_naming_the_table_that_moves_a_held_toggle_is_refused(self, changes):
+        # The link asks for per-category k and a value it holds fixed:
+        # LiveSettings refuses it, naming every fixed value and the one moved
+        _save(_YES_SETTINGS)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        response = _get(_app(), "/confirm?" + _yes_query(**changes))
+        assert response.status == 400
+        body = html.unescape(response.body)
+        assert "per-category k needs" in body and _PICK_NO not in body
+        [name] = changes
+        moved = {"spread_max": "spread_band", "spread_min": "spread_band",
+                 "exclude_category": "exclude_categories", "exclude_tag": "exclude_tags"}
+        assert f"got {moved.get(name, name)} " in body
+        assert "<form" not in response.body
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+
+    @pytest.mark.parametrize("changes", _MOVES)
+    def test_a_link_without_the_option_that_moves_a_held_toggle_is_refused(self, changes):
+        # A link that does not name per-category k (a backtest page's, or one
+        # made by hand) never turns it off: it is told to pick No first
+        _save(_YES_SETTINGS)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        response = _get(_app(), "/confirm?" + _yes_query(category_k=None, **changes))
+        assert response.status == 400
+        body = html.unescape(response.body)
+        assert _PICK_NO in body and "per-category k needs" not in body
+        [name] = changes
+        moved = {"spread_max": "spread_band", "spread_min": "spread_band",
+                 "exclude_category": "exclude_categories", "exclude_tag": "exclude_tags"}
+        assert f"(this link sets {moved.get(name, name)} " in body
+        assert "<form" not in response.body
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+
+    def test_a_link_without_the_option_that_moves_two_held_toggles_names_both(self):
+        _save(_YES_SETTINGS)
+        params = defaults_server._params(_yes_query(category_k=None, spread_max="0.5",
+                                                    buy_min_days_to_close="7"))
+        with pytest.raises(ValueError) as err:
+            defaults_server._proposal(params, config.read_saved_live_defaults())
+        assert str(err.value) == (f"{_PICK_NO} (this link sets spread_band (0.0, 0.5), "
+                                  "buy_min_days_to_close 7)")
+        assert not isinstance(err.value, defaults_server._TableGone)
+
+    def test_a_link_without_the_option_at_the_fixed_values_keeps_the_table(self):
+        # Every held toggle at its fixed value, written as a link may write it
+        # ("Skip if closing within" 0 is off, the band's ends as whole numbers):
+        # accepted, and the saved table kept
+        saved = _save(_YES_SETTINGS)
+        app = _app()
+        query = _yes_query(category_k=None, spread_min="0", spread_max="1",
+                           buy_min_days_to_close="0", k="0.75")
+        response = _get(app, f"/confirm?{query}")
+        assert response.status == 200, response.body[:400]
+        proposal, source = defaults_server._proposal(defaults_server._params(query), saved)
+        assert proposal == replace(_YES_SETTINGS, interval_discount=0.75) and source == ""
+        assert proposal.category_k == saved.category_k
+        posted = _post(app, _click(response.body, "confirm"))
+        assert posted.status == 303 and posted.location == "/saved", posted.body[:400]
+        assert config.read_saved_live_defaults() == proposal
+
+    @pytest.mark.parametrize("saved", [None, _BASE_SETTINGS, replace(_YES_SETTINGS,
+                                                                       category_k=None)],
+                             ids=["nothing-saved", "no-saved", "no-at-the-fixed-values"])
+    def test_a_link_without_the_option_works_as_before_with_no_saved(self, saved):
+        # With no table saved, a link that leaves the option out keeps it off,
+        # whatever else it moves
+        if saved is not None:
+            _save(saved)
+        query = _query(spread_min="0.2", spread_max="0.8", tier_floors="on",
+                       exclude_category="Sports")
+        response = _get(_app(), f"/confirm?{query}")
+        assert response.status == 200, response.body[:400]
+        proposal, _ = defaults_server._proposal(defaults_server._params(query),
+                                                config.read_saved_live_defaults())
+        assert proposal.category_k is None
+        assert proposal.spread_band == (0.2, 0.8) and proposal.exclude_categories == ("Sports",)
+
+    def test_the_seed_s_note_keeps_the_seed_s_off_over_a_saved_table(self):
+        # A link with the seed's note proposes exactly the seed, table off,
+        # whatever is saved, as it always has
+        _save(_YES_SETTINGS)
+        params = defaults_server._params(defaults_server._seed_query())
+        params.pop("category_k")
+        assert defaults_server._proposal(params, config.read_saved_live_defaults()) == (
+            config.LIVE_DEFAULTS_SEED, config.LIVE_DEFAULTS_SEED_SOURCE)
+
+    def test_the_fingerprint_changes_when_only_the_table_changes(self):
+        a = replace(_YES_SETTINGS, origin="live_defaults.json, saved 2026-09-27T21:05:13Z")
+        # An equal table built again is the same fingerprint
+        assert defaults_server._fingerprint(a) == defaults_server._fingerprint(
+            replace(a, category_k=make_k_table()))
+        # Another k, another line it was built from, another category, or the
+        # table turned off, with every other toggle and the origin as they were
+        for table in (make_k_table(0.7), make_k_table(built_from="another test table"),
+                      make_k_table(categories=("Politics", "Sports")), None):
+            assert defaults_server._fingerprint(replace(a, category_k=table)) != \
+                defaults_server._fingerprint(a), table
+
+    def test_a_page_goes_stale_when_only_the_table_is_replaced(self, monkeypatch):
+        from .test_config import _FrozenDatetime
+
+        # Both saves are stamped with one time, so the origin cannot tell them apart
+        monkeypatch.setattr(config, "datetime", _FrozenDatetime)
+        _save(_YES_SETTINGS)
+        app = _app()
+        first = _home_form(app, "confirm")
+        # Another save puts a different table in place, every other toggle the
+        # same; the table the page named is now neither saved nor the backtest's
+        replaced = _save(replace(_YES_SETTINGS, category_k=make_k_table(0.7)))
+        assert config.read_saved_live_defaults() == replaced
+        assert replaced.origin == "live_defaults.json, saved 2026-09-27T21:05:13Z"
+        assert not config.K_TABLE_FILE.exists()
+        now = config.LIVE_DEFAULTS_FILE.read_bytes()
+        response = _post(app, first)
+        assert response.status == 409
+        assert html.escape(defaults_server._STALE_BANNER) in response.body
+        assert (f"The per-category k table asked for (category_k {make_k_table().digest})"
+                in html.unescape(response.body))
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == now
+        # The page shown again proposes the defaults in force, naming the table
+        # now saved, so its own button saves nothing new
+        again = _parse(response.body)
+        assert ("category_k", replaced.category_k.digest) in again.hidden
+        assert ("category_k", make_k_table().digest) not in again.hidden
+        posted = _post(app, _click(again, "confirm"))
+        assert posted.status == 303 and posted.location == "/saved?unchanged=1", (
+            posted.body[:400])
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == now
+
+    def test_a_page_whose_table_was_turned_off_since_is_shown_again_at_no(self):
+        # Another tab saved "No" (the held values kept) over the table this
+        # page named: the page is stale, and is shown again with per-category k
+        # off, as the defaults in force hold it
+        _save(_YES_SETTINGS)
+        app = _app()
+        first = _home_form(app, "confirm")
+        off = _save(replace(_YES_SETTINGS, category_k=None))
+        now = config.LIVE_DEFAULTS_FILE.read_bytes()
+        response = _post(app, first)
+        assert response.status == 409
+        assert html.escape(defaults_server._STALE_BANNER) in response.body
+        assert ("category_k", "off") in _parse(response.body).hidden
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == now
+        assert config.read_saved_live_defaults() == off
+
+    def test_a_stale_page_whose_table_is_gone_shows_the_defaults_in_force_as_they_are(self):
+        # A page proposes the backtest's latest table; another tab then saves
+        # an ordinary No (a band, tier floors, exclusions, a minimum price move
+        # and a sell level), and a new backtest replaces the table file. The
+        # page's button shows the defaults in force exactly as they are, never
+        # the page's held values with per-category k switched off under them
+        _save(config.LIVE_DEFAULTS_SEED)
+        _table_file(_NEW_TABLE)
+        starter = _Starter()
+        app = _app(start_process=starter)
+        for button in ("confirm", "confirm-trade"):
+            form = _page_form(app, _yes_query(_NEW_YES), button)
+            other = _save(_FULL_BASE)
+            _table_file(make_k_table(0.6, built_from="the newest backtest"))
+            now = config.LIVE_DEFAULTS_FILE.read_bytes()
+            response = _post(app, form)
+            assert response.status == 409, response.body[:400]
+            assert html.escape(defaults_server._STALE_BANNER) in response.body
+            assert (f"The per-category k table asked for (category_k {_NEW_TABLE.digest})"
+                    in html.unescape(response.body))
+            assert "0 of 14 settings change." in response.body
+            again = _parse(response.body)
+            fields = {}
+            for name, value in again.hidden:
+                if name in defaults_server._FIELDS:
+                    fields.setdefault(name, []).append(value)
+            assert fields == defaults_server._params(defaults_server._home_query(other, None))
+            assert config.LIVE_DEFAULTS_FILE.read_bytes() == now
+            # Its own button saves nothing new
+            posted = _post(app, _click(again, "confirm"))
+            assert posted.status == 303 and posted.location == "/saved?unchanged=1", (
+                posted.body[:400])
+            assert config.LIVE_DEFAULTS_FILE.read_bytes() == now
+            assert config.read_saved_live_defaults() == other
+            # The next round starts from the seed and the newer table again
+            _save(config.LIVE_DEFAULTS_SEED)
+            _table_file(_NEW_TABLE)
+        assert starter.calls == []
+
+    def test_a_stale_page_with_another_refusal_is_still_refused(self):
+        # Only the missing table waits for the staleness check: a form that is
+        # stale, names a table no longer found and breaks another rule (k 1.5;
+        # signed as a page would sign it) is refused for that rule, as before
+        _save(_YES_SETTINGS)
+        app = _app(start_process=_Starter())
+        params = defaults_server._params(_yes_query(category_k=make_k_table(0.6).digest,
+                                                    k="1.5"))
+        # Built while nothing was saved, so stale now
+        fingerprint, nonce = defaults_server._fingerprint(None), "1" * 32
+        form = [(name, value) for name, values in params.items() for value in values]
+        form += [("fingerprint", fingerprint), ("nonce", nonce),
+                 ("token", app._token("confirm", fingerprint, nonce, params)),
+                 ("action", "save")]
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        response = _post(app, form)
+        assert response.status == 400, response.body[:400]
+        body = html.unescape(response.body)
+        assert "These settings cannot be saved" in body and _NOT_LATEST not in body
+        assert "1.5" in body
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+        assert app._start_process.calls == []
+
+
+class TestCategoryKLink:
+    """The category_k field: off, or a table's digest, which _proposal turns back into the
+    saved table or the backtest's latest (its table file, read when the link arrives), and
+    refuses when neither holds it."""
+
+    def test_the_query_spells_off_or_the_table_s_digest_and_reads_back(self):
+        table = make_k_table()
+        assert defaults_server._query_value("category_k", None) == "off"
+        assert defaults_server._query_value("category_k", table) == table.digest
+        assert defaults_server._settings_query(_YES_SETTINGS).startswith(
+            f"category_k={table.digest}&")
+        assert defaults_server._settings_query(config.LIVE_DEFAULTS_SEED).startswith(
+            "category_k=off&")
+        # Every proposal reads back exactly from its own query, the saved table
+        # from the saved defaults and a new one from the backtest's table file
+        saved = _save(_YES_SETTINGS)
+        for proposal in (saved, config.LIVE_DEFAULTS_SEED, replace(_YES_SETTINGS,
+                                                                    category_k=None)):
+            params = defaults_server._params(defaults_server._settings_query(proposal))
+            assert defaults_server._proposal(params, saved) == (proposal, "")
+        _table_file(_NEW_TABLE)
+        params = defaults_server._params(defaults_server._settings_query(_NEW_YES))
+        assert defaults_server._proposal(params, saved) == (_NEW_YES, "")
+        assert defaults_server._proposal(params, None) == (_NEW_YES, "")
+
+    def test_off_turns_the_option_off_and_keeps_the_values_it_held(self):
+        saved = _save(_YES_SETTINGS)
+        query = _yes_query(category_k="off")
+        response = _get(_app(), f"/confirm?{query}")
+        assert response.status == 200, response.body[:400]
+        assert ("category_k", "off") in _parse(response.body).hidden
+        proposal, _ = defaults_server._proposal(defaults_server._params(query), saved)
+        assert proposal == replace(_YES_SETTINGS, category_k=None)
+        # ... and, off, every toggle may move again
+        moved, _ = defaults_server._proposal(defaults_server._params(_yes_query(
+            category_k="off", spread_max="0.5", tier_floors="on")), saved)
+        assert moved.category_k is None and moved.spread_band == (0.0, 0.5) and moved.tier_floors
+
+    def test_the_saved_digest_proposes_the_saved_table_whatever_the_file_holds(self):
+        saved = _save(_YES_SETTINGS)
+        _table_file(_NEW_TABLE)
+        proposal, _ = defaults_server._proposal(defaults_server._params(_yes_query()), saved)
+        assert proposal == saved and proposal.category_k != _NEW_TABLE
+
+    @pytest.mark.parametrize("saved", [None, config.LIVE_DEFAULTS_SEED, _YES_SETTINGS],
+                             ids=["nothing-saved", "no-saved", "another-table-saved"])
+    def test_the_file_s_digest_proposes_the_backtest_s_latest_table(self, saved):
+        if saved is not None:
+            saved = _save(saved)
+        app = _app()
+        # Written after the server started: the file is read when the link arrives
+        _table_file(_NEW_TABLE)
+        query = _yes_query(_NEW_YES)
+        response = _get(app, f"/confirm?{query}")
+        assert response.status == 200, response.body[:400]
+        assert ("category_k", _NEW_TABLE.digest) in _parse(response.body).hidden
+        proposal, _ = defaults_server._proposal(defaults_server._params(query), saved)
+        assert proposal == _NEW_YES and proposal.category_k == _NEW_TABLE
+
+    @pytest.mark.parametrize("file", ["none", "another", "damaged"])
+    def test_a_digest_no_table_has_shows_the_saved_values_instead(self, file):
+        # Neither the saved table nor the backtest's latest has it (no file,
+        # a file with another table, or a file that cannot be used): the link
+        # is refused (_TableGone), and the page shows the saved live defaults
+        # as they are, with a banner naming the table, in place of a refusal
+        saved = _save(_YES_SETTINGS)
+        if file == "another":
+            _table_file(_NEW_TABLE)
+        elif file == "damaged":
+            config.K_TABLE_FILE.write_text("{", encoding="utf-8")
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        gone = make_k_table(0.6).digest
+        # The link's other values differ from the saved ones (k 0.75), and are
+        # not proposed
+        query = _yes_query(category_k=gone, k="0.75")
+        with pytest.raises(defaults_server._TableGone) as err:
+            defaults_server._proposal(defaults_server._params(query), saved)
+        assert str(err.value).startswith(f"{_NOT_LATEST} (category_k {gone}")
+        app = _app()
+        response = _get(app, f"/confirm?{query}")
+        assert response.status == 409
+        body = html.unescape(response.body)
+        assert defaults_server._TABLE_GONE_BANNER.format(detail=err.value.detail) in body
+        assert f"The per-category k table asked for (category_k {gone}" in body
+        assert "These settings cannot be saved" not in body
+        # A file that cannot be used is named, with why
+        assert (str(config.K_TABLE_FILE) in body) == (file == "damaged")
+        # The page is the one the trading page shows with no address fields:
+        # its form proposes the saved values, nothing changes, and it tells the
+        # dashboard's Trading tab their query, which that tab asks for next
+        page = _parse(response.body)
+        fields = {}
+        for name, value in page.hidden:
+            if name in defaults_server._FIELDS:
+                fields.setdefault(name, []).append(value)
+        assert fields == defaults_server._params(defaults_server._home_query(saved, None))
+        assert "0 of 14 settings change." in response.body
+        message = json.loads(page.body["data-dashboard-message"])
+        assert message["query"] == defaults_server._home_query(saved, None)
+        assert _get(app, "/confirm?" + message["query"]).status == 200
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+
+    def test_a_gone_table_with_another_fault_is_refused_for_that_fault(self):
+        # A link naming a table no longer found that breaks another rule (k
+        # 1.5) is refused for that rule, as any link is: the gone table is
+        # raised only once every other rule has passed
+        saved = _save(_YES_SETTINGS)
+        query = _yes_query(category_k=make_k_table(0.6).digest, k="1.5")
+        response = _get(_app(), f"/confirm?{query}")
+        assert response.status == 400
+        body = html.unescape(response.body)
+        assert "These settings cannot be saved" in body and "1.5" in body
+        assert _NOT_LATEST not in body and "asked for" not in body
+        assert "<form" not in response.body
+        with pytest.raises(ValueError) as err:
+            defaults_server._proposal(defaults_server._params(query), saved)
+        assert not isinstance(err.value, defaults_server._TableGone)
+
+    @pytest.mark.parametrize("value", ["on", "Yes", "ABCDEF0123456789", "1.0", " off",
+                                       "0123456789abcdef ", "0", "abc", "0123456789abcde",
+                                       "0123456789abcdef0"])
+    def test_a_value_that_is_neither_off_nor_a_digest_is_refused(self, value):
+        response = _get(_app(), "/confirm?" + _yes_query(category_k=value))
+        assert response.status == 400
+        assert ("category_k must be off or a per-category k table's digest, "
+                f"got {value!r}") in html.unescape(response.body)
+
+    def test_a_blank_or_repeated_field_is_refused(self):
+        app = _app()
+        blank = _get(app, "/confirm?" + _yes_query(category_k=""))
+        assert blank.status == 400 and "category_k is blank" in blank.body
+        twice = _get(app, "/confirm?" + _yes_query() + "&category_k=off")
+        assert twice.status == 400 and "category_k is given 2 times" in twice.body
+
+
+class TestCategoryKSaveAndRun:
+    """Saving and running each per-category k choice: off, the saved table and the
+    backtest's latest table each save and read back exactly; a table file replaced between a
+    page and its save is refused; a dry run of an unsaved table runs exactly the page's
+    proposal; and every page loads after a save of either."""
+
+    @pytest.mark.parametrize("choice", ["no", "yes", "yes-new-table"])
+    def test_every_choice_is_proposed_signed_saved_and_read_back(self, choice):
+        _save(_YES_SETTINGS)
+        _table_file(_NEW_TABLE)
+        proposal = {"no": replace(_YES_SETTINGS, category_k=None, interval_discount=0.75),
+                    "yes": replace(_YES_SETTINGS, interval_discount=0.75),
+                    "yes-new-table": _NEW_YES}[choice]
+        query = defaults_server._settings_query(proposal)
+        app = _app()
+        posted = _post(app, _page_form(app, query))
+        assert posted.status == 303 and posted.location == "/saved", posted.body[:400]
+        saved = config.read_saved_live_defaults()
+        assert saved == proposal
+        for name in config.LIVE_TOGGLE_FIELDS:
+            assert getattr(saved, name) == getattr(proposal, name), name
+        # The file holds the table itself, so it reads back with no table file
+        config.K_TABLE_FILE.unlink()
+        assert config.read_saved_live_defaults() == proposal
+        assert _get(app, "/confirm").status == 200
+
+    @pytest.mark.parametrize("change", ["replaced", "removed"])
+    def test_a_table_file_changed_between_the_page_and_its_save_is_refused(self, change):
+        # The page proposes the backtest's latest table; before its button is
+        # pressed a new backtest replaces (or removes) the file. The saved
+        # defaults did not change, so the page is not stale: refused
+        _save(config.LIVE_DEFAULTS_SEED)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        _table_file(_NEW_TABLE)
+        starter = _Starter()
+        app = _app(start_process=starter)
+        for button in ("confirm", "confirm-dry-run", "confirm-trade"):
+            form = _page_form(app, _yes_query(_NEW_YES), button)
+            if change == "replaced":
+                _table_file(make_k_table(0.6, built_from="the newest backtest"))
+            else:
+                config.K_TABLE_FILE.unlink()
+            response = _post(app, form)
+            assert response.status == 400, response.body[:400]
+            assert _NOT_LATEST in html.unescape(response.body)
+            assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+            _table_file(_NEW_TABLE)
+        assert starter.calls == []
+
+    def test_a_dry_run_of_an_unsaved_table_runs_exactly_the_page_s_proposal(self):
+        from kalshi_betting import main
+
+        _save(config.LIVE_DEFAULTS_SEED)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        _table_file(_NEW_TABLE)
+        starter = _Starter()
+        app = _app(start_process=starter)
+        run_id = _run_id(_post(app, _page_form(app, _yes_query(_NEW_YES), "confirm-dry-run")))
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+        [(argv, _)] = starter.calls
+        assert argv == [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
+                        *config.live_settings_argv(_NEW_YES), "--result-file",
+                        str(_run_folder(run_id) / "result.json"), "--dry-run"]
+        # The table goes by value, as its compact text
+        assert f"--category-k={config.k_table_text(_NEW_TABLE)}" in argv
+        [record] = starter.run_json
+        assert record["dry_run"] is True
+        assert record["settings"] == config.describe_live_settings(_NEW_YES)
+        # The Run page describes the run by those settings, naming the table
+        # by its digest
+        run_page = _get(app, f"/runs/{run_id}")
+        assert run_page.status == 200, run_page.body[:400]
+        assert (f"<p>Settings: {html.escape(config.describe_live_settings(_NEW_YES))}</p>"
+                in run_page.body)
+        assert f"per-category k on (table {_NEW_TABLE.digest}, " in html.unescape(run_page.body)
+        # main.py reads the command as exactly the page's proposal, table and
+        # all, over the saved defaults (which hold none)
+        parser = main._build_parser()
+        settings, _ = main._resolve_live_settings(parser.parse_args(argv[3:]), parser)
+        assert settings == _NEW_YES and settings.category_k == _NEW_TABLE
+
+    def test_confirm_and_trade_saves_the_table_then_runs_it_and_every_page_loads(self):
+        _save(config.LIVE_DEFAULTS_SEED)
+        _table_file(_NEW_TABLE)
+        starter = _Starter()
+        # What the live defaults file holds at the moment the run starts
+        at_start = []
+
+        def start(argv, **kwargs):
+            """
+            Note the saved defaults as the run starts, then start it as the stand-in does.
+
+            Args:
+                argv (list[str]): The command line.
+                **kwargs: Popen's keyword arguments.
+
+            Returns:
+                _FakeProcess: The stand-in process.
+            """
+            at_start.append(config.read_saved_live_defaults())
+            return starter(argv, **kwargs)
+
+        app = _app(start_process=start)
+        run_id = _run_id(_post(app, _page_form(app, _yes_query(_NEW_YES), "confirm-trade")))
+        saved = config.read_saved_live_defaults()
+        assert saved == _NEW_YES
+        # Saved first: the run starts on the table already in the file
+        assert at_start == [saved]
+        [(argv, _)] = starter.calls
+        assert argv == [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
+                        *config.live_settings_argv(saved), "--result-file",
+                        str(_run_folder(run_id) / "result.json")]
+        # The same flags a dry run of the page's proposal passes, the table
+        # by value among them
+        assert config.live_settings_argv(saved) == config.live_settings_argv(_NEW_YES)
+        assert f"--category-k={config.k_table_text(_NEW_TABLE)}" in argv
+        # After the save, the Trading, Run and Scheduler pages load, and the
+        # trading page proposes the saved table by its digest
+        trading = _get(app, "/confirm")
+        assert trading.status == 200, trading.body[:400]
+        assert ("category_k", _NEW_TABLE.digest) in _parse(trading.body).hidden
+        assert _get(app, f"/runs/{run_id}").status == 200
+        assert _get(app, "/scheduler").status == 200
+        assert _get(app, "/saved").status == 200
+
+    def test_a_later_save_of_no_works_and_every_page_still_loads(self):
+        _save(_YES_SETTINGS)
+        app = _app(start_process=_Starter())
+        # Off, with the values the table held still held, then a band of 0.2-0.8
+        for query in (_yes_query(category_k="off"),
+                      _yes_query(category_k="off", spread_min="0.2", spread_max="0.8")):
+            # Only the first turns the saved table off: its page says in red
+            # that the values it held stay; the second's saved defaults hold none
+            page = _get(app, f"/confirm?{query}")
+            assert page.status == 200, page.body[:400]
+            assert (html.escape(_OFF_HELD_ALL) in page.body) == (
+                config.read_saved_live_defaults().category_k is not None)
+            posted = _post(app, _page_form(app, query))
+            assert posted.status == 303 and posted.location == "/saved", posted.body[:400]
+            assert config.read_saved_live_defaults().category_k is None
+            for page in ("/confirm", "/scheduler", "/saved", "/"):
+                assert _get(app, page).status == 200, page
+        assert config.read_saved_live_defaults().spread_band == (0.2, 0.8)
+
+
+def _own(count: int, k: float) -> config.KCell:
+    """
+    Build a cell of a per-category k table that uses its own measured k.
+
+    Args:
+        count (int): How many pairs it measured (1 or more).
+        k (float): Its measured k, from 0 to 1.
+
+    Returns:
+        config.KCell: The cell.
+    """
+    return config.KCell(count=count, measured=k, k=k, source="own")
+
+
+def _borrowed(count: int, k: float, source: str = "band") -> config.KCell:
+    """
+    Build a cell of a per-category k table that uses its band's k (or the overall k).
+
+    Args:
+        count (int): How many pairs it measured (0 or more).
+        k (float): The k it borrows.
+        source (str): "band" (default) or "overall".
+
+    Returns:
+        config.KCell: The cell; its own measurement 0.3 when it measured any.
+    """
+    return config.KCell(count=count, measured=None if count == 0 else 0.3, k=k, source=source)
+
+
+# A table whose cells come from all three places (their own k, their band's,
+# the overall k), with a min_count that is a fraction, and a category name and
+# a built-from line that a page must escape
+_MIXED_BANDS = (_own(100, 0.8), _own(80, 0.7), _own(60, 0.6), _borrowed(0, 0.75, "overall"),
+                _own(5, 0.95))
+_ODD_NAME = 'Science & "Tech" <Lab>'
+_MIXED_TABLE = config.KTable(
+    cells=(("Politics", (_own(40, 0.8), _borrowed(3, 0.7), _own(40, 0.6), _borrowed(0, 0.75),
+                         _borrowed(1, 0.95))),
+           (_ODD_NAME, (_own(12, 0.5), _own(30, 0.65), _borrowed(2, 0.6), _borrowed(0, 0.75),
+                        _own(5, 0.9)))),
+    bands=_MIXED_BANDS, overall=_own(245, 0.75), min_count=4.5,
+    built_from='backtest <2025-01-06 to 2026-12-07> & "co"')
+# How the confirmation page shows it: each row's cells, every text unescaped,
+# a line break as " | "
+_MIXED_GRID = [
+    ["Category", "Mid spread ($)"],
+    ["0-0.2", "0.2-0.4", "0.4-0.6", "0.6-0.8", "0.8-1"],
+    ["Politics", "0.80 | 40 pairs, own k", "0.70 | 3 pairs, band k", "0.60 | 40 pairs, own k",
+     "0.75 | 0 pairs, band k", "0.95 | 1 pair, band k"],
+    [_ODD_NAME, "0.50 | 12 pairs, own k", "0.65 | 30 pairs, own k", "0.60 | 2 pairs, band k",
+     "0.75 | 0 pairs, band k", "0.90 | 5 pairs, own k"],
+    ["All categories", "0.80 | 100 pairs, own k", "0.70 | 80 pairs, own k",
+     "0.60 | 60 pairs, own k", "0.75 | 0 pairs, overall k", "0.95 | 5 pairs, own k"]]
+
+
+def _k_table_grid(body: str) -> list[list[str]] | None:
+    """
+    Read the confirmation page's per-category k table as rows of cell texts.
+
+    Args:
+        body (str): The page.
+
+    Returns:
+        list[list[str]] | None: Each row's header or data cells, tags
+            dropped, a line break read as " | " and every text unescaped;
+            None when the page shows no such table.
+    """
+    found = re.findall(r'<table id="k-table">(.*?)</table>', body, re.S)
+    if not found:
+        return None
+    [table] = found
+    return [[html.unescape(re.sub(r"<[^>]+>", "", cell.replace("<br>", " | ")))
+             for cell in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row)]
+            for row in re.findall(r"<tr>(.*?)</tr>", table)]
+
+
+def _warnings(body: str) -> list[str]:
+    """
+    List a page's red lines, unescaped.
+
+    Args:
+        body (str): The page.
+
+    Returns:
+        list[str]: Each <p class="warn"> line's text, in page order.
+    """
+    return [html.unescape(line) for line in re.findall(r'<p class="warn">(.*?)</p>', body)]
+
+
+class TestCategoryKConfirmation:
+    """The confirmation page and per-category k: a proposal that turns it on, or changes its
+    table, shows the table whole, every name escaped; one that turns it off while keeping the
+    values it held fixed says so in red, naming them; and one that turns it on with Rebalance
+    yes over a minimum price move says in red that the minimum goes, which
+    config.rebalance_change_warnings does not say."""
+
+    @pytest.mark.parametrize("saved", [None, config.LIVE_DEFAULTS_SEED],
+                             ids=["nothing-saved", "no-saved"])
+    def test_turning_it_on_shows_the_whole_table(self, saved):
+        if saved is not None:
+            _save(saved)
+        _table_file(_MIXED_TABLE)
+        response = _get(_app(), "/confirm?" + _yes_query(
+            replace(_YES_SETTINGS, category_k=_MIXED_TABLE)))
+        assert response.status == 200, response.body[:400]
+        body = response.body
+        assert _k_table_grid(body) == _MIXED_GRID
+        text = html.unescape(body)
+        assert (f"<h2>Per-category k table</h2>\n<p>These settings turn per-category k on with "
+                f"table {_MIXED_TABLE.digest}. Each time-series pair is sized, added to and "
+                "trimmed at the k in its Kalshi category's row and the column of its mid "
+                "spread") in text
+        assert ("own k: the k the backtest measured in that cell; a category's cell uses it "
+                "only when at least 5 pairs were measured there (the table's min_count is "
+                "4.5). band k: fewer were, so it uses its band's k (the All categories row). "
+                "overall k: none were measured in that band, so it uses the overall k.") in text
+        assert ('Overall k: 0.75, measured on 245 pairs. Built from: backtest <2025-01-06 to '
+                f'2026-12-07> & "co". Table {_MIXED_TABLE.digest}.') in text
+        # Every name and line from the table is escaped on the page
+        assert f"<td>{html.escape(_ODD_NAME)}</td>" in body
+        assert "<Lab>" not in body and "<2025-01-06" not in body
+        # Under the settings table, which names it in short
+        assert body.index("<table>") < body.index('<table id="k-table">')
+        assert f"on (table {_MIXED_TABLE.digest}, 2 categories, k 0.50-0.95)" in text
+
+    def test_every_source_a_cell_may_have_has_a_mark(self):
+        # The page marks each cell with where its k comes from: config's list
+        # of those sources and the page's marks for them name the same ones,
+        # so no table config accepts can lack a mark on the page
+        assert set(defaults_server._K_SOURCE_MARKS) == set(config._K_CELL_SOURCES)
+        for source, mark in defaults_server._K_SOURCE_MARKS.items():
+            assert mark == f"{source} k"
+            assert f"{mark}: " in defaults_server._K_TABLE_LEGEND
+
+    def test_changing_the_saved_table_shows_the_new_one_naming_both(self):
+        _save(_YES_SETTINGS)
+        _table_file(_MIXED_TABLE)
+        response = _get(_app(), "/confirm?" + _yes_query(
+            replace(_YES_SETTINGS, category_k=_MIXED_TABLE)))
+        assert response.status == 200, response.body[:400]
+        assert _k_table_grid(response.body) == _MIXED_GRID
+        assert (f"These settings replace the saved per-category k table "
+                f"{make_k_table().digest} with table {_MIXED_TABLE.digest}."
+                in html.unescape(response.body))
+        # The saved table is named, not shown
+        assert response.body.count('<table id="k-table">') == 1
+
+    @pytest.mark.parametrize("saved, query", [
+        (_YES_SETTINGS, None),
+        (_YES_SETTINGS, {"k": "0.75", "size_cap": "0.2"}),
+        (_YES_SETTINGS, {"category_k": None, "rebalance": "off"}),
+        (_YES_SETTINGS, {"category_k": "off"}),
+        (config.LIVE_DEFAULTS_SEED, {"category_k": "off", "spread_max": "0.5"}),
+    ], ids=["the-saved-defaults", "the-saved-table-free-toggles-moved",
+            "the-saved-table-left-out", "turned-off", "off-to-off"])
+    def test_a_proposal_that_keeps_or_turns_off_the_table_shows_none(self, saved, query):
+        _save(saved)
+        _table_file(_MIXED_TABLE)
+        target = "/confirm" if query is None else "/confirm?" + _yes_query(**query)
+        response = _get(_app(), target)
+        assert response.status == 200, response.body[:400]
+        assert _k_table_grid(response.body) is None
+        assert "Per-category k table" not in response.body
+
+    def test_turning_it_off_with_every_held_value_kept_names_them_all_in_red(self):
+        _save(_YES_SETTINGS)
+        response = _get(_app(), "/confirm?" + _yes_query(category_k="off"))
+        assert response.status == 200, response.body[:400]
+        warnings = _warnings(response.body)
+        assert _OFF_HELD_ALL in warnings
+        # Each value is named as the bar above shows it: a dropdown's label
+        # and its selected choice's words, or a menu's label
+        listed = _OFF_HELD_ALL.split("(", 1)[1].split(")", 1)[0].split("; ")
+        assert len(listed) == len(config.CATEGORY_K_FIXED_TOGGLES)
+        for item in listed:
+            label, value = item.split(": ")
+            if label in dict(defaults_server._BAR_MENU_LABELS).values():
+                assert f"{html.escape(label)}:" in response.body and value == "none", item
+                continue
+            select = re.search(rf"<label>{re.escape(html.escape(label))}: <select[^>]*>"
+                               r"(.*?)</select>", response.body, re.S)
+            assert select is not None, item
+            assert f" selected>{html.escape(value)}</option>" in select.group(1), item
+        # Beside the sell warning, which names the pairs with no listed
+        # category that a single k can trim again
+        assert any("pairs whose series Kalshi's category listing lacks" in line
+                   for line in warnings)
+
+    @pytest.mark.parametrize("moved, kept", [
+        ({"spread_min": "0.2", "spread_max": "0.8", "tier_floors": "on"},
+         "Skip if closing within: off; Min. price movement: any; Sell: off; Min. days to "
+         "maturity: any; Exclude categories: none; Exclude tags: none"),
+        ({"spread_min": "0.2", "spread_max": "0.8", "tier_floors": "on",
+          "exclude_category": "Sports", "exclude_tag": "Sports · Soccer",
+          "min_price_move": "0.1", "sell_at": "0.85", "sell_min_days": "3"},
+         "Skip if closing within: off"),
+    ], ids=["some-moved", "all-but-one-moved"])
+    def test_turning_it_off_names_only_the_held_values_still_kept(self, moved, kept):
+        _save(_YES_SETTINGS)
+        response = _get(_app(), "/confirm?" + _yes_query(category_k="off", **moved))
+        assert response.status == 200, response.body[:400]
+        [line] = [w for w in _warnings(response.body) if "per-category k goes off" in w]
+        assert line == ("Warning: per-category k goes off, but these settings keep the values "
+                        f"it held fixed ({kept}). They stay until you change them on the bar "
+                        "above.")
+
+    @pytest.mark.parametrize("saved, query", [
+        (_YES_SETTINGS, {"category_k": "off", "spread_min": "0.2", "spread_max": "0.8",
+                         "tier_floors": "on", "exclude_category": "Sports",
+                         "exclude_tag": "Sports · Soccer", "min_price_move": "0.1",
+                         "sell_at": "0.85", "sell_min_days": "3",
+                         "buy_min_days_to_close": "7"}),
+        (replace(_YES_SETTINGS, category_k=None), None),
+        (replace(_YES_SETTINGS, category_k=None), {"category_k": "off"}),
+    ], ids=["every-held-value-moved", "no-saved-at-the-fixed-values",
+            "no-to-no-at-the-fixed-values"])
+    def test_no_red_line_when_nothing_is_turned_off_or_kept(self, saved, query):
+        _save(saved)
+        target = "/confirm" if query is None else "/confirm?" + _yes_query(**query)
+        response = _get(_app(), target)
+        assert response.status == 200, response.body[:400]
+        assert not any("per-category k goes off" in line for line in _warnings(response.body))
+
+    def test_turning_it_on_over_a_minimum_price_move_says_the_minimum_goes(self):
+        # Saved: rebalancing on with a 10c minimum, k 0.85. The table's k
+        # (0.7 everywhere) is lower than 0.85 in every cell and the cap is the
+        # same, so the sell warning is silent: this red line is the only one
+        saved = _save(_FULL_BASE)
+        assert saved.min_price_move == 0.1 and saved.rebalance
+        _table_file(_NEW_TABLE)
+        proposal = replace(_FULL_BASE, category_k=_NEW_TABLE, **config.CATEGORY_K_FIXED_TOGGLES)
+        assert config.rebalance_change_warnings(saved, proposal) == []
+        assert config.live_rule_warnings(proposal) == []
+        response = _get(_app(), "/confirm?" + defaults_server._settings_query(proposal))
+        assert response.status == 200, response.body[:400]
+        assert _warnings(response.body) == [_ON_MOVE_10C]
+        # ... with the table it turns on shown whole
+        assert _k_table_grid(response.body) is not None
+
+    @pytest.mark.parametrize("saved, rebalance", [
+        (_FULL_BASE, False),
+        (replace(_FULL_BASE, min_price_move=None), True),
+    ], ids=["rebalance-no", "no-minimum-saved"])
+    def test_no_minimum_line_without_rebalancing_or_a_saved_minimum(self, saved, rebalance):
+        _save(saved)
+        _table_file(_NEW_TABLE)
+        proposal = replace(_FULL_BASE, category_k=_NEW_TABLE, rebalance=rebalance,
+                           rebalance_min_days_to_maturity=7 if rebalance else None,
+                           **config.CATEGORY_K_FIXED_TOGGLES)
+        response = _get(_app(), "/confirm?" + defaults_server._settings_query(proposal))
+        assert response.status == 200, response.body[:400]
+        assert not any("Min. price movement goes from" in line
+                       for line in _warnings(response.body))
+
+    def test_the_minimum_is_worded_as_config_writes_it(self):
+        # The line's words come from config's own text for each value and the
+        # bar's own label: a 15c minimum reads as config writes it. Neither
+        # line applies with nothing saved, or with the same table on both sides
+        on = replace(_FULL_BASE, category_k=_NEW_TABLE, **config.CATEGORY_K_FIXED_TOGGLES)
+        [line] = defaults_server._category_k_warnings(replace(_FULL_BASE, min_price_move=0.15),
+                                                      on)
+        assert line.startswith("Min. price movement goes from 15c to any ")
+        assert defaults_server._category_k_warnings(None, on) == []
+        assert defaults_server._category_k_warnings(on, on) == []
+
+
+def _harness_bar(page: _PageParser) -> tuple[list, dict]:
+    """
+    Turn a parsed trading page's dropdown bar into the bar script stand-in's controls and boxes.
+
+    Args:
+        page (_PageParser): The parsed trading page.
+
+    Returns:
+        tuple[list, dict]: The dropdowns (each at its selected option) and
+            hidden fields in page order, as _BAR_CONTROLS lists them, and each
+            menu's check boxes, as _BAR_BOXES lists them.
+    """
+    controls, boxes = [], {}
+    for control in page.bar_controls:
+        if control["tag"] == "select":
+            selected = [o["value"] for o in control["options"] if o["selected"]]
+            controls.append({"key": control.get("name") or control["id"],
+                             "value": (selected or [control["options"][0]["value"]])[0],
+                             "select": True})
+        elif control.get("type") == "hidden":
+            controls.append({"key": control["name"], "value": control["value"],
+                             "select": False})
+        elif control.get("type") == "checkbox":
+            boxes.setdefault(control["name"], []).append(
+                {"value": control["value"], "checked": "checked" in control})
+    return controls, boxes
+
+
+class TestCategoryKMenu:
+    """The trading page's Per-category k menu: which tables it offers as Yes and Yes (new
+    table), the grey note when one is not offered, the page it draws while a table is on, and
+    a pick of Yes in the bar script that sends nothing excluded and opens that page."""
+
+    @pytest.fixture(autouse=True)
+    def _names(self):
+        """
+        Write the backtest page's names file, so the only notes are the Per-category k menu's.
+
+        Yields:
+            None
+        """
+        _names_file(categories=("Sports", "Economics", "Politics"),
+                    tags=("Health · Covid", "Sports · Soccer"))
+        yield
+
+    @staticmethod
+    def _menu(page: _PageParser) -> list[tuple[str, str]]:
+        """
+        List the Per-category k menu's options.
+
+        Args:
+            page (_PageParser): The parsed trading page.
+
+        Returns:
+            list[tuple[str, str]]: Each option's value and words, in page order.
+        """
+        return [(o["value"], o["text"]) for o in page.bar_select("category_k")["options"]]
+
+    @staticmethod
+    def _chosen(page: _PageParser) -> list[str]:
+        """
+        List the Per-category k menu's selected values.
+
+        Args:
+            page (_PageParser): The parsed trading page.
+
+        Returns:
+            list[str]: The selected options' values (one on every page).
+        """
+        return [o["value"] for o in page.bar_select("category_k")["options"] if o["selected"]]
+
+    def test_a_table_file_offers_yes_on_a_page_with_a_band_and_exclusions(self):
+        # Saved defaults with per-category k off, a 0.2-0.8 band, tier floors,
+        # a sell level and three names excluded: the backtest's table is still
+        # offered, since the bar script sets what the table needs before it sends
+        _save(_FULL_BASE)
+        _table_file(_NEW_TABLE)
+        page = _parse(_get(_app(), "/confirm").body)
+        assert self._menu(page) == [("off", "No"), (_NEW_TABLE.digest, "Yes")]
+        assert self._chosen(page) == ["off"]
+        assert page.bar_notes == []
+        # Per-category k off: every other dropdown offers its grid, and the menus their names
+        assert len(page.bar_select("tb-band")["options"]) == len(
+            config.DEFAULTS_SERVER_SPREAD_BANDS)
+        assert [b["value"] for b in page.bar_boxes("exclude_category")][:2] == [
+            "Sports", "Economics"]
+
+    def test_one_request_reads_the_table_file_once(self, monkeypatch):
+        # The proposal's digest and the bar's menu see one read of the file per
+        # request: were it read again for the menu after a new backtest
+        # replaced it, the menu would offer two tables as Yes (new table)
+        saved = _save(_YES_SETTINGS)
+        newest = make_k_table(0.6, built_from="the newest backtest")
+        calls = []
+        # What the file holds at the next read: the newer table, and from the
+        # second read on the newest backtest's
+        held = [_NEW_TABLE]
+
+        def read() -> config.KTable:
+            """
+            Stand in for config's reader: the newer table once, then the newest backtest's.
+
+            Returns:
+                config.KTable: _NEW_TABLE on the first call, newest after it.
+            """
+            calls.append(None)
+            table, held[0] = held[0], newest
+            return table
+
+        monkeypatch.setattr(defaults_server, "read_k_table_file", read)
+        app = _app()
+        response = _get(app, "/confirm?" + _yes_query(_NEW_YES))
+        assert response.status == 200, response.body[:400]
+        assert len(calls) == 1
+        page = _parse(response.body)
+        assert self._menu(page) == [("off", "No"), (saved.category_k.digest, "Yes"),
+                                    (_NEW_TABLE.digest, "Yes (new table)")]
+        assert self._chosen(page) == [_NEW_TABLE.digest]
+        # A press reads it once more, for its own request: the newest table
+        # has replaced the page's by then, so the save is refused
+        posted = _post(app, _click(response.body, "confirm"))
+        assert posted.status == 400 and _NOT_LATEST in html.unescape(posted.body)
+        assert len(calls) == 2
+        assert config.read_saved_live_defaults() == saved
+
+    def test_a_saved_table_is_yes_without_a_table_file(self):
+        saved = _save(_YES_SETTINGS)
+        page = _parse(_get(_app(), "/confirm").body)
+        assert self._menu(page) == [("off", "No"), (saved.category_k.digest, "Yes")]
+        assert self._chosen(page) == [saved.category_k.digest]
+        assert page.bar_notes == [defaults_server._CATEGORY_K_HELD_NOTE]
+
+    def test_a_saved_table_and_a_newer_file_offer_yes_and_yes_new_table(self):
+        saved = _save(_YES_SETTINGS)
+        _table_file(_NEW_TABLE)
+        both = [("off", "No"), (saved.category_k.digest, "Yes"),
+                (_NEW_TABLE.digest, "Yes (new table)")]
+        app = _app()
+        # On the saved defaults' page, on a page that proposes the newer
+        # table, and on one that proposes No: the same three, each selected in turn
+        for query, chosen in (("", saved.category_k.digest),
+                              (_yes_query(_NEW_YES), _NEW_TABLE.digest),
+                              (_yes_query(category_k="off"), "off")):
+            response = _get(app, "/confirm" + (f"?{query}" if query else ""))
+            assert response.status == 200, response.body[:400]
+            page = _parse(response.body)
+            assert self._menu(page) == both, query
+            assert self._chosen(page) == [chosen], query
+        # A file holding the saved table itself offers it once, as Yes
+        _table_file(make_k_table())
+        page = _parse(_get(app, "/confirm").body)
+        assert self._menu(page) == [("off", "No"), (saved.category_k.digest, "Yes")]
+
+    def test_a_link_proposing_the_file_s_table_over_no_saved_table_shows_it_as_yes(self):
+        _save(config.LIVE_DEFAULTS_SEED)
+        _table_file(_NEW_TABLE)
+        page = _parse(_get(_app(), "/confirm?" + _yes_query(_NEW_YES)).body)
+        assert self._menu(page) == [("off", "No"), (_NEW_TABLE.digest, "Yes")]
+        assert self._chosen(page) == [_NEW_TABLE.digest]
+
+    def test_with_no_table_anywhere_only_no_is_offered_and_a_note_says_why(self):
+        _save(_FULL_BASE)
+        response = _get(_app(), "/confirm")
+        assert response.status == 200
+        page = _parse(response.body)
+        assert self._menu(page) == [("off", "No")]
+        assert page.bar_notes == [_NO_TABLE_NOTE]
+
+    @pytest.mark.parametrize("saved_table", [False, True], ids=["none-saved", "one-saved"])
+    @pytest.mark.parametrize("held", ["{not a table", "x" * (config.K_TABLE_MAX_BYTES + 1)],
+                             ids=["not-json", "too-large"])
+    def test_a_refused_table_file_is_named_in_the_note(self, saved_table, held):
+        saved = _save(_YES_SETTINGS if saved_table else _FULL_BASE)
+        config.K_TABLE_FILE.write_text(held, encoding="utf-8")
+        with pytest.raises(ValueError) as refusal:
+            config.read_k_table_file()
+        response = _get(_app(), "/confirm")
+        assert response.status == 200, response.body[:400]
+        page = _parse(response.body)
+        assert self._menu(page) == [("off", "No"), *(
+            [(saved.category_k.digest, "Yes")] if saved_table else [])]
+        # The choice the file would have given, and the file's own refusal
+        note = (f"Per-category k: {'Yes (new table)' if saved_table else 'Yes'} is not "
+                f"offered: the backtest's table file cannot be used "
+                f"({defaults_server._log_safe(str(refusal.value))}).")
+        assert page.bar_notes == [note, *(
+            [defaults_server._CATEGORY_K_HELD_NOTE] if saved_table else [])]
+
+    def test_a_table_too_large_for_the_saved_file_is_not_offered_and_nothing_is_written(
+            self, monkeypatch):
+        _save(_FULL_BASE)
+        _table_file(_NEW_TABLE)
+        folder = config.LIVE_DEFAULTS_FILE.parent
+        files = {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+        table_bytes = config.K_TABLE_FILE.read_bytes()
+        # Room for the saved file, but not for it with the table's text
+        limit = len(config.LIVE_DEFAULTS_FILE.read_bytes()) + len(
+            config.k_table_text(_NEW_TABLE)) // 2
+        monkeypatch.setattr(config, "LIVE_DEFAULTS_MAX_BYTES", limit)
+        assert config.read_saved_live_defaults() == _FULL_BASE
+        with pytest.raises(config.LiveDefaultsError, match=f"over {limit} bytes"):
+            config.stage_live_defaults(replace(_FULL_BASE, category_k=_NEW_TABLE,
+                                               **config.CATEGORY_K_FIXED_TOGGLES), source="")
+        response = _get(_app(), "/confirm")
+        assert response.status == 200, response.body[:400]
+        page = _parse(response.body)
+        assert self._menu(page) == [("off", "No")]
+        [note] = page.bar_notes
+        assert note.startswith("Per-category k: Yes is not offered: the live defaults could "
+                               "not be saved with it (")
+        assert f"over {limit} bytes" in note
+        # The check wrote nothing: the folder and the table file are as they were
+        assert {path.name: path.read_bytes() for path in folder.iterdir()
+                if path.is_file()} == files
+        assert config.K_TABLE_FILE.read_bytes() == table_bytes
+
+    def test_the_yes_page_offers_each_held_toggle_its_one_value_and_lists_no_name(self):
+        saved = _save(_YES_SETTINGS)
+        response = _get(_app(), "/confirm")
+        page = _parse(response.body)
+        offered = {name: [o["value"] for o in page.bar_select(name)["options"]]
+                   for name in ("tb-band", "tier_floors", "buy_min_days_to_close",
+                                "min_price_move", "sell_at", "sell_min_days", "k", "size_cap",
+                                "rebalance_wait_days")}
+        assert offered == {
+            "tb-band": ["0.0|1.0"], "tier_floors": ["off"], "buy_min_days_to_close": ["off"],
+            "min_price_move": ["off"], "sell_at": ["off"], "sell_min_days": ["off"],
+            "k": [defaults_server._query_value("k", saved.interval_discount)],
+            "size_cap": [defaults_server._query_value("size_cap", saved.size_cap)],
+            "rebalance_wait_days": [str(saved.rebalance_wait_days)]}
+        # Rebalance and Rebalance until stay free
+        assert saved.rebalance
+        assert len(page.bar_select("rebalance")["options"]) == 2
+        assert len(page.bar_select("rebalance_min_days_to_maturity")["options"]) == len(
+            config.REBALANCE_MATURITY_DAYS)
+        # Both menus list no name, say why, and keep their Apply buttons
+        assert page.bar_boxes("exclude_category") == [] == page.bar_boxes("exclude_tag")
+        assert response.body.count(defaults_server._CATEGORY_K_NOTHING_EXCLUDED) == 2
+        assert [b.get("type") for b in page.bar_buttons] == ["submit", "submit"]
+        assert page.bar_notes == [defaults_server._CATEGORY_K_HELD_NOTE]
+        assert "held while per-category k is on" in defaults_server._CATEGORY_K_HELD_NOTE
+
+    def test_picking_yes_sends_no_exclusion_and_opens_the_yes_page(self, tmp_path):
+        # A page with per-category k off, a 0.2-0.8 band, tier floors, a sell
+        # level and three names excluded. The bar script, run byte for byte on
+        # its bar, picks the backtest's table
+        _save(_FULL_BASE)
+        _table_file(_NEW_TABLE)
+        app = _app()
+        page = _parse(_get(app, "/confirm").body)
+        controls, boxes = _harness_bar(page)
+        assert sum(box["checked"] for menu in boxes.values() for box in menu) == 3
+        out = _run_bar_script(tmp_path, [
+            ["set", "category_k", _NEW_TABLE.digest], ["change", "category_k"], ["snap", "s"]],
+            controls=controls, boxes=boxes)
+        [values] = out["s"]["submitted"]
+        [ticked] = out["s"]["ticked_at_submit"]
+        assert ticked == {"exclude_category": [], "exclude_tag": []}
+        # Each value it set is one its dropdown offers (a browser would
+        # select nothing otherwise)
+        for control in page.bar_controls:
+            if control["tag"] == "select":
+                key = control.get("name") or control["id"]
+                assert values[key] in [o["value"] for o in control["options"]], key
+        # The form as a browser sends it: no exclusion, and the same query
+        # the tests' model of the script (_bar_query) builds
+        pairs = []
+        for control in page.bar_controls:
+            name = control.get("name")
+            if (control["tag"] == "select" and name) or control.get("type") == "hidden":
+                pairs.append((name, values[name]))
+            elif control.get("type") == "checkbox" and control["value"] in ticked[name]:
+                pairs.append((name, control["value"]))
+        assert not any(name.startswith("exclude_") for name, _ in pairs)
+        assert pairs == parse_qsl(_bar_query(page, {"category_k": _NEW_TABLE.digest}))
+        # The server opens the Yes page: the table, every toggle it holds
+        # fixed, nothing excluded and no box
+        response = _get(app, "/confirm?" + urlencode(pairs))
+        assert response.status == 200, response.body[:400]
+        yes = _parse(response.body)
+        expected = replace(_FULL_BASE, category_k=_NEW_TABLE, **config.CATEGORY_K_FIXED_TOGGLES)
+        assert json.loads(yes.body["data-dashboard-message"])["query"] == (
+            defaults_server._settings_query(expected))
+        assert self._chosen(yes) == [_NEW_TABLE.digest]
+        assert yes.bar_boxes("exclude_category") == [] == yes.bar_boxes("exclude_tag")
+        assert yes.bar_notes == [defaults_server._CATEGORY_K_HELD_NOTE]
 
 
 class TestSave:
@@ -5386,12 +6801,14 @@ class TestSeed:
         assert params["rebalance"] == ["on"] and params["min_price_move"] == ["off"]
         assert config.LIVE_DEFAULTS_SEED.rebalance is True
         assert config.LIVE_DEFAULTS_SEED.min_price_move is None
-        # Every field the seed sets, in the server's field order, then its note;
-        # no same-title cap, which the server refuses on a link
-        assert list(params) == ["tier_floors", "spread_min", "spread_max", "k", "size_cap",
-                                "rebalance", "min_price_move",
-                                "rebalance_min_days_to_maturity", "sell_at", "sell_min_days",
-                                "buy_min_days_to_close", "source"]
+        # Every field the seed sets, in the server's field order (per-category k
+        # first, off), then its note; no same-title cap, which the server
+        # refuses on a link
+        assert list(params) == ["category_k", "tier_floors", "spread_min", "spread_max", "k",
+                                "size_cap", "rebalance", "min_price_move",
+                                "rebalance_min_days_to_maturity", "rebalance_wait_days",
+                                "sell_at", "sell_min_days", "buy_min_days_to_close", "source"]
+        assert params["category_k"] == ["off"] and config.LIVE_DEFAULTS_SEED.category_k is None
         assert defaults_server._proposal(params, None) == (
             config.LIVE_DEFAULTS_SEED, config.LIVE_DEFAULTS_SEED_SOURCE)
 
@@ -5413,7 +6830,7 @@ class TestSeed:
         page = _parse(response.body)
         assert [label for label, css in page.rows.items() if css == "changed"] == [row]
         assert page.cells[row][1:3] == cells
-        assert "1 of 12 settings change." in response.body
+        assert "1 of 14 settings change." in response.body
 
     def test_the_seed_page_proposes_the_seed_s_rebalance_until(self):
         # Over saved defaults that stop short of maturity, the seed link changes
@@ -5428,7 +6845,7 @@ class TestSeed:
             assert [label for label, css in page.rows.items() if css == "changed"] == [
                 "rebalance until"]
             assert page.cells["rebalance until"][1:3] == ["7 days before maturity", "maturity"]
-            assert "1 of 12 settings change." in response.body
+            assert "1 of 14 settings change." in response.body
             assert defaults_server._proposal(
                 defaults_server._params(query), config.read_saved_live_defaults()) == (
                 config.LIVE_DEFAULTS_SEED, config.LIVE_DEFAULTS_SEED_SOURCE)
@@ -5451,7 +6868,8 @@ class TestSeed:
         _save(saved)
         stale = "&".join(part for part in defaults_server._seed_query().split("&")
                          if not part.startswith(("rebalance=", "min_price_move=",
-                                                 "rebalance_min_days_to_maturity=")))
+                                                 "rebalance_min_days_to_maturity=",
+                                                 "rebalance_wait_days=")))
         assert "rebalance" not in stale and "source=" in stale
         params = defaults_server._params(stale)
         assert defaults_server._proposal(params, config.read_saved_live_defaults()) == (
@@ -5476,7 +6894,7 @@ class TestSeed:
         page = _parse(response.body)
         assert [label for label, css in page.rows.items() if css == "changed"] == [
             "sell at", "min days to maturity"]
-        assert "2 of 12 settings change." in response.body
+        assert "2 of 14 settings change." in response.body
 
     def test_a_seed_link_that_leaves_selling_out_still_proposes_the_seed(self):
         # A seed link from before selling existed (no sell fields), opened over
@@ -5549,7 +6967,12 @@ class TestHelpers:
     def test_the_fields_hold_the_limit_once_and_in_the_queries_order(self):
         assert defaults_server._FIELDS.count("rebalance_min_days_to_maturity") == 1
         assert "rebalance_min_days_to_maturity" not in defaults_server._REPEATABLE
-        assert len(defaults_server._FIELDS) == 14
+        assert len(defaults_server._FIELDS) == 16
+        # Per-category k first, as its menu comes first in the dropdown bar;
+        # given once, and never one of the five fields a link must carry
+        assert defaults_server._FIELDS[0] == "category_k"
+        assert defaults_server._FIELDS.count("category_k") == 1
+        assert "category_k" not in defaults_server._REPEATABLE + defaults_server._REQUIRED
         names = list(defaults_server._params(defaults_server._settings_query(
             replace(config.LIVE_DEFAULTS_SEED, exclude_categories=("A",), exclude_tags=("B",)),
             source=config.LIVE_DEFAULTS_SEED_SOURCE)))
@@ -5557,11 +6980,11 @@ class TestHelpers:
 
     def test_the_same_title_cap_is_a_retired_field_and_no_proposal_field(self):
         # A link may not set it (it is refused), and no page or run names it:
-        # the twelve toggles are LiveSettings' own, the cap no longer among them
+        # the fourteen toggles are LiveSettings' own, the cap no longer among them
         assert "same_title_size_cap" not in defaults_server._FIELDS
         assert defaults_server._RETIRED_FIELDS[-1] == "same_title_size_cap"
         assert "same_title_size_cap" not in config.LIVE_TOGGLE_FIELDS
-        assert len(config.LIVE_TOGGLE_FIELDS) == 12
+        assert len(config.LIVE_TOGGLE_FIELDS) == 14
         # The notice reads the Rebalance retirement from config's one list
         assert defaults_server._REBALANCE_RETIREMENTS == config._RETIREMENTS[0][0] == (
             "add_to_held_pairs", "trim_to_kelly", "trim_min_rise")
@@ -5845,7 +7268,7 @@ class TestRenderStates:
         self._state(app, state, monkeypatch)
         response = _get(app, "/confirm")
         assert response.status == 200
-        assert "0 of 12 settings change." in response.body
+        assert "0 of 14 settings change." in response.body
         page = self._check(response.body, _CONFIRM_LABELS, defaults_server._CONFIRM_ACTIONS)
         ids = [b.get("id") for b in page.buttons]
         assert (ids[0] == "confirm-dry-run") is (state != "own")
@@ -6053,13 +7476,14 @@ class TestActions:
         # "Skip if closing within" (the seed's 7 days, which the link left out)
         text = config.LIVE_DEFAULTS_FILE.read_text()
         assert text.rstrip().endswith('"rebalance": true,\n    "min_price_move": 0.1,\n'
+                                      '    "rebalance_wait_days": 7,\n'
                                       '    "buy_min_days_to_close": 7\n  }\n}')
         [(argv, _)] = starter.calls
         assert argv[5:-2] == config.live_settings_argv(saved)
         assert "--rebalance" in argv and "--min-price-move=10" in argv
         assert "--no-rebalance" not in argv and "--no-min-price-move" not in argv
         record = json.loads((_run_folder(run_id) / "run.json").read_text())
-        assert ("rebalance yes | min price movement 10c | rebalance until maturity | sell at off"
+        assert ("rebalance yes | min price movement 10c | rebalance until maturity | wait after a trade 7 days | sell at off"
                 in record["settings"])
 
     def test_confirming_a_rebalance_until_saves_it_and_a_run_is_started_with_its_flag(self):
@@ -6099,9 +7523,11 @@ class TestActions:
         assert "--no-rebalance" in argv and "--no-min-price-move" in argv
         assert "--rebalance" not in argv
         assert not any(arg.startswith("--min-price-move") for arg in argv)
-        # ... and the saved file, with rebalancing off, names neither key
+        # ... and the saved file, with rebalancing off, names neither key (the
+        # wait after a trade, which has no off, is always written)
         text = config.LIVE_DEFAULTS_FILE.read_text()
-        assert "rebalance" not in text and "min_price_move" not in text
+        assert '"rebalance"' not in text and "min_price_move" not in text
+        assert '"rebalance_wait_days": 7' in text
 
     def test_trade_saves_then_starts_exactly_the_page_s_settings(self):
         starter = _Starter()

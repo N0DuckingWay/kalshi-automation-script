@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import threading
 from concurrent.futures import Future
-from datetime import datetime
+from datetime import date, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
@@ -1220,7 +1220,11 @@ class TestInventory:
 
 def _obs(event, gap, implied, hit, category="Other"):
     from kalshi_betting import backtester
-    return backtester.CalibrationObservation(gap, implied, hit, event, category)
+    # Entered on Monday 2026-01-05 and settled by 2026-02-14 (the k view
+    # reads neither date)
+    return backtester.CalibrationObservation(gap, implied, hit, event, category,
+                                             known_on=date(2026, 2, 14),
+                                             entry_on=date(2026, 1, 5))
 
 
 def _sweep(observations, k=0.8):

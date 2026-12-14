@@ -6948,6 +6948,45 @@ class TestLoadSeriesCategories:
         assert calls == [{}, {"cursor": "c1"}]
 
 
+class TestListedCategory:
+    """listed_category: the category per-category k files a pair by, read from Kalshi's
+    /series listing alone, never guessed from the ticker prefix."""
+
+    LISTING = {"KXRAIN": ("Climate and Weather", ("Rain",)),
+               "KXNOCAT": ("", ()),
+               "KXBLANK": ("  ", ("Tag",))}
+
+    def test_a_listed_series_reads_its_category(self):
+        assert historical.listed_category("KXRAIN-26OCT01", self.LISTING) == (
+            "Climate and Weather")
+        # ... the category series_labels files it under
+        assert historical.series_labels("KXRAIN-26OCT01", "Other", self.LISTING)[0] == (
+            "Climate and Weather")
+
+    def test_no_category_and_a_blank_one_both_read_uncategorised(self):
+        # A k table holds no row for "" or a blank name, so a pair is never
+        # filed under one: it reads the "Uncategorised" row, as the page files it
+        for event in ("KXNOCAT-26OCT01", "KXBLANK-26OCT01"):
+            assert historical.listed_category(event, self.LISTING) == "Uncategorised", event
+        assert historical.series_labels("KXNOCAT-26OCT01", "Other", self.LISTING)[0] == (
+            "Uncategorised")
+
+    def test_a_series_the_listing_lacks_has_no_category_and_no_guess(self):
+        # series_labels falls back on the ticker-prefix guess; this never does
+        assert historical.series_labels("KXNBAGAME-26OCT01", "Sports", self.LISTING)[0] == (
+            "Sports")
+        assert historical.listed_category("KXNBAGAME-26OCT01", self.LISTING) is None
+
+    @pytest.mark.parametrize("event", ["", "   ", None, 7, "-26OCT01"])
+    def test_a_ticker_that_is_blank_or_not_text_has_no_category(self, event):
+        listing = {**self.LISTING, "": ("Sports", ())}
+        assert historical.listed_category(event, listing) is None
+
+    @pytest.mark.parametrize("listing", [None, {}])
+    def test_no_listing_files_nothing(self, listing):
+        assert historical.listed_category("KXRAIN-26OCT01", listing) is None
+
+
 class TestLoadSeriesFeeMultipliers:
     """The fee settings the /series listing carries (fee_type and fee_multiplier):
     kept in a "fees" block of the same cache file as the categories, read by

@@ -17,7 +17,7 @@ import time
 import weakref
 from array import array
 from collections import Counter, defaultdict
-from dataclasses import astuple, fields
+from dataclasses import MISSING, astuple, fields
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -82,7 +82,7 @@ from kalshi_betting.scanner import CandidatePair, HeldPair, pair_held
 from kalshi_betting.strategy import compute_trade
 
 from . import claude_docs
-from .conftest import apply_pre_toggle_defaults, save_config_live_defaults
+from .conftest import apply_pre_toggle_defaults, make_k_table, save_config_live_defaults
 from .test_scheduler import _host_zone
 
 
@@ -7213,27 +7213,36 @@ class TestRunBacktestSameDateLegOrder:
 
 
 def _cal_entry(gap_days, pA, pB, result_a, result_b, pair_type="time_series",
-               event_ticker=None, *, nA=None, nB=None):
+               event_ticker=None, *, nA=None, nB=None, settled_a=None, settled_b=None,
+               entry_date=date(2026, 1, 5)):
     """Build one _prepare_entries record shaped as _interval_calibration reads it.
 
     event_ticker, when given, is market A's event ticker; by default mA carries
     no event_ticker key at all, the shape every older fixture here uses. nA and
     nB are the NO asks; by default each is 1 minus its YES ask (a book with no
-    width), so the mid spread the calibration reads is the YES-ask gap."""
+    width), so the mid spread the calibration reads is the YES-ask gap.
+    settled_a and settled_b, when given, are the two markets' "settlement_ts"
+    values, written as given (any value, a non-string included); by default
+    neither market carries the key, so its observation has no known_on.
+    entry_date is the first qualifying Monday (2026-01-05 by default)."""
     mA = {"ticker": "A", "result": result_a}
+    mB = {"ticker": "B", "result": result_b}
     if event_ticker is not None:
         mA["event_ticker"] = event_ticker
+    for market, settled in ((mA, settled_a), (mB, settled_b)):
+        if settled is not None:
+            market["settlement_ts"] = settled
     return {
         "pair_type": pair_type,
         "canon": "canon",
         "group_key": "group",
         "entry": {
-            "entry_date": date(2026, 1, 5),
+            "entry_date": entry_date,
             "pA": pA, "pB": pB,
             "nA": 1.0 - pA if nA is None else nA,
             "nB": 1.0 - pB if nB is None else nB,
             "mA": mA,
-            "mB": {"ticker": "B", "result": result_b},
+            "mB": mB,
             "gap_days": gap_days,
         },
     }
@@ -7553,13 +7562,24 @@ class TestCalibrationObservationsAreCarried:
             assert (t.event_ticker, t.category) in observed
 
     def test_the_carrier_is_immutable_and_hand_built_calibrations_still_build(self):
-        obs = backtester.CalibrationObservation(3, 0.5, True, "KX-1", "Other")
+        obs = backtester.CalibrationObservation(3, 0.5, True, "KX-1", "Other",
+                                                date(2026, 2, 14), date(2026, 1, 5))
         with pytest.raises(AttributeError):
             obs.implied = 0.1  # frozen
         # event_ticker and category are required (DR-71's reasoning): a
         # construction that forgot them must fail, not file under ""
         with pytest.raises(TypeError):
             backtester.CalibrationObservation(3, 0.5, True)
+        # ... and so are the two dates: one that forgot them must fail, not
+        # put the observation on no day
+        with pytest.raises(TypeError):
+            backtester.CalibrationObservation(3, 0.5, True, "KX-1", "Other")
+        # The shape: seven fields in this order, none with a default
+        assert [f.name for f in fields(backtester.CalibrationObservation)] == [
+            "gap_days", "implied", "in_between", "event_ticker", "category",
+            "known_on", "entry_on"]
+        assert all(f.default is MISSING and f.default_factory is MISSING
+                   for f in fields(backtester.CalibrationObservation))
         bucket = backtester.IntervalCalibrationBucket("POOLED", 0.0, 1, 0.0, 0.5, 0.0)
         # observations is appended with a default, so "not carried" is told
         # from "no candidate" by len(observations) != pooled.n
@@ -7567,6 +7587,766 @@ class TestCalibrationObservationsAreCarried:
         assert hand_built.observations == ()
         assert len(hand_built.observations) != hand_built.pooled.n
         assert isinstance(_interval_calibration(self._mixed_entries()).observations, tuple)
+
+
+class TestCalibrationObservationDates:
+    """Each k-hat observation's two dates: known_on, the UTC date by which
+    both of its markets had settled, and entry_on, its first qualifying
+    Monday. The backtest's per-category k tables read known_on:
+    _table_observations keeps the observations with a mid-spread band and a
+    known_on, and _DayTables counts, for each day, only those known before
+    it, so known_on must never come early (TestDayTables checks the
+    counting). entry_on is the Monday that priced the candidate:
+    _category_k_results scores the table's forecast of each candidate with
+    that Monday's table (_DayTables.walk_forward_on and table_on at its
+    entry_on), and _table_order sorts by it as one key of the fixed order a
+    table adds its observations up in. Carrying them changes no figure of
+    the calibration report."""
+
+    # Monday 2026-03-02, whose 09:00 Pacific checkpoint is 17:00 UTC
+    _MONDAY = date(2026, 3, 2)
+
+    @staticmethod
+    def _one(**kwargs) -> backtester.CalibrationObservation:
+        """The one observation of one in-between entry built with these
+        _cal_entry keywords."""
+        (obs,) = _interval_calibration([_cal_entry(3, 0.10, 0.70, "no", "yes",
+                                                   **kwargs)]).observations
+        return obs
+
+    @pytest.mark.parametrize("settled_a, settled_b, known_on", [
+        ("2026-02-01T12:00:00Z", "2026-02-14T12:00:00Z", date(2026, 2, 14)),
+        ("2026-02-20T12:00:00Z", "2026-02-14T12:00:00Z", date(2026, 2, 20)),
+        ("2026-02-14T01:00:00Z", "2026-02-14T23:00:00Z", date(2026, 2, 14)),
+    ], ids=["the later market settled last", "the earlier market settled last",
+            "both on one day"])
+    def test_known_on_is_the_later_settlement_date(self, settled_a, settled_b, known_on):
+        assert self._one(settled_a=settled_a, settled_b=settled_b).known_on == known_on
+
+    @pytest.mark.parametrize("settled_a, settled_b", [
+        (None, "2026-02-14T12:00:00Z"),
+        ("2026-02-01T12:00:00Z", None),
+        ("", "2026-02-14T12:00:00Z"),
+        ("2026-02-01T12:00:00Z", "soon"),
+        ("2026-02-01T12:00:00Z", 1771070400),
+    ], ids=["the earlier market has none", "the later market has none", "empty",
+            "cannot be read", "not a string"])
+    def test_with_either_settlement_time_unreadable_it_has_no_known_on_but_still_counts(
+            self, settled_a, settled_b):
+        # None (_cal_entry writes no settlement_ts key at all) means missing
+        other = _cal_entry(20, 0.30, 0.80, "no", "no", settled_a="2026-02-01T12:00:00Z",
+                           settled_b="2026-02-21T12:00:00Z")
+        unreadable = _interval_calibration([
+            _cal_entry(3, 0.10, 0.70, "no", "yes", settled_a=settled_a, settled_b=settled_b),
+            other])
+        readable = _interval_calibration([
+            _cal_entry(3, 0.10, 0.70, "no", "yes", settled_a="2026-02-01T12:00:00Z",
+                       settled_b="2026-02-14T12:00:00Z"),
+            other])
+        assert [o.known_on for o in unreadable.observations] == [None, date(2026, 2, 21)]
+        # It counts in every k-hat figure of the calibration report as if both
+        # times could be read (though in no per-category k table: TestDayTables)
+        assert unreadable.pooled == readable.pooled
+        assert unreadable.buckets == readable.buckets
+        assert unreadable.pooled.n == 2
+        assert (unreadable.pooled.realised_rate, unreadable.pooled.empirical_k) == (
+            0.5, pytest.approx(0.5 / 0.55))
+
+    def test_a_sunday_evening_pacific_settlement_is_known_on_the_monday(self):
+        # 02:00 UTC on Monday 2026-03-02 is 18:00 on Sunday 2026-03-01 Pacific
+        # time, before that Monday's 09:00 Pacific checkpoint. Read in UTC it
+        # is known on the Monday itself, so a table for that Monday (counting
+        # only known_on before the day) will not count it: late, never early.
+        # Written with the Pacific offset, the same moment gives the same date
+        utc, pacific = "2026-03-02T02:00:00Z", "2026-03-01T18:00:00-08:00"
+        assert datetime.fromisoformat(utc) == datetime.fromisoformat(pacific)
+        assert datetime.fromisoformat(utc) < backtester._checkpoint_datetime(self._MONDAY)
+        for settled in (utc, pacific):
+            obs = self._one(settled_a="2026-02-27T12:00:00Z", settled_b=settled)
+            assert obs.known_on == self._MONDAY
+            assert not obs.known_on < self._MONDAY
+        assert self._MONDAY.weekday() == 0
+
+    def test_entry_on_is_the_entry_s_first_qualifying_monday(self):
+        assert self._one().entry_on == date(2026, 1, 5)
+        assert self._one(entry_date=date(2026, 1, 12)).entry_on == date(2026, 1, 12)
+
+    def test_the_notes_spell_every_field_in_order(self):
+        # The notes (CLAUDE.md and docs/claude/) write out the observation's
+        # fields, so a new field must be added there too
+        spelled = re.findall(r"`CalibrationObservation\((\w+(?:, \w+)*)\)`",
+                             claude_docs.notes_text())
+        assert spelled, "the notes no longer write out CalibrationObservation's fields"
+        names = [f.name for f in fields(backtester.CalibrationObservation)]
+        assert all(fields_spelled.split(", ") == names for fields_spelled in spelled)
+
+    def test_on_kalshi_s_utc_times_known_on_is_the_exit_date_the_trade_reads(self,
+                                                                              monkeypatch):
+        # The golden fixture with its settlement times written as Kalshi
+        # writes them (UTC, ending in "Z"), through the real entry pass: each
+        # traded candidate's known_on is the exit date the simulation reads
+        # with _parse_iso_date, and each observation's entry_on is the first
+        # qualifying Monday _find_entry found for its record
+        golden = TestPrepareEntriesGolden()
+        markets = [{**m, "settlement_ts": m["settlement_ts"].replace("+00:00", "Z")}
+                   for m in golden._markets()]
+        assert all(m["settlement_ts"].endswith("Z") for m in markets)
+        monkeypatch.setattr(backtester, "fetch_all_settled_markets", lambda *a, **k: markets)
+        monkeypatch.setattr(backtester, "fetch_candlesticks",
+                            lambda _c, ticker, *a, **k: golden._CANDLES[ticker])
+        entries, _ = backtester._prepare_entries(
+            MagicMock(), MagicMock(), golden._START, True, None, same_event_ladders=True)
+        observations = _interval_calibration(entries).observations
+        first_monday = {r["entry"]["mA"]["event_ticker"]: r["entry"]["entry_date"]
+                        for r in entries}
+        assert [(o.event_ticker, o.entry_on) for o in observations] == [
+            ("EVA", date(2026, 1, 5)), ("KXSTARSHIP-14", date(2026, 1, 12))]
+        assert all(o.entry_on == first_monday[o.event_ticker] for o in observations)
+        point = backtester._simulate_at_discount(entries, golden._START, 10_000.0)
+        assert [(t.event_ticker, t.exit_date) for t in point.trades] == [
+            ("EVA", date(2026, 2, 14)), ("KXSTARSHIP-14", date(2026, 3, 20))]
+        known = {o.event_ticker: o.known_on for o in observations}
+        assert all(known[t.event_ticker] == t.exit_date for t in point.trades)
+
+    @pytest.mark.parametrize("value", [
+        "2026-03-01T23:59:59Z", "2026-03-02T00:00:00Z", "2026-03-02T02:00:00Z",
+        "2026-03-02T17:30:00.123456Z", "2026-03-02T02:00:00+00:00"])
+    def test_on_utc_times_it_agrees_with_the_exit_date_reader(self, value):
+        assert backtester._settled_utc_date(value) == _parse_iso_date(value)
+
+    @pytest.mark.parametrize("value, utc_date, own_date", [
+        # 05:00 on Monday at +14:00 is 15:00 on Sunday in UTC
+        ("2026-03-02T05:00:00+14:00", date(2026, 3, 1), date(2026, 3, 2)),
+        # 20:00 on Sunday at -08:00 (Pacific standard time) is 04:00 on Monday in UTC
+        ("2026-03-01T20:00:00-08:00", date(2026, 3, 2), date(2026, 3, 1)),
+        # 23:00 on Sunday at -23:59 is 22:59 on Monday in UTC
+        ("2026-03-01T23:00:00-23:59", date(2026, 3, 2), date(2026, 3, 1)),
+    ], ids=["+14:00", "-08:00", "-23:59"])
+    def test_a_time_written_with_an_offset_is_read_in_utc(self, value, utc_date, own_date):
+        assert backtester._settled_utc_date(value) == utc_date
+        # The exit date reader takes the date in the time's own offset
+        assert _parse_iso_date(value) == own_date
+
+    def test_reading_the_time_s_own_offset_could_count_an_outcome_early(self):
+        # 23:00 on Sunday at -23:59 is 22:59 on Monday in UTC, after that
+        # Monday's checkpoint. Its own offset names the Sunday, which a table
+        # for that Monday would count before the outcome was known; its UTC
+        # date is the Monday, which that table will not count
+        value = "2026-03-01T23:00:00-23:59"
+        assert datetime.fromisoformat(value) > backtester._checkpoint_datetime(self._MONDAY)
+        assert _parse_iso_date(value) < self._MONDAY
+        assert backtester._settled_utc_date(value) == self._MONDAY
+
+    def test_a_time_written_with_no_offset_is_read_as_utc(self):
+        assert backtester._settled_utc_date("2026-03-02T02:00:00") == date(2026, 3, 2)
+        assert backtester._settled_utc_date("2026-03-01T23:59:59") == date(2026, 3, 1)
+        assert backtester._settled_utc_date("2026-03-02") == date(2026, 3, 2)
+
+    @pytest.mark.parametrize("value", [
+        None, "", "soon", "2026-13-01T00:00:00Z", 1771070400, 20260302.0,
+        b"2026-03-02T02:00:00Z",
+        # Moved to UTC, each would pass the first or last date Python can hold
+        "0001-01-01T00:00:00+01:00", "9999-12-31T23:00:00-05:00"])
+    def test_a_value_that_is_not_a_readable_time_gives_no_date(self, value):
+        # Never an exception: a record a hand-edited cache spoiled must not
+        # end the sweep
+        assert backtester._settled_utc_date(value) is None
+
+    def test_the_calibration_reads_the_event_ticker_through_one_helper(self):
+        # Market A's event ticker; missing or not a string reads as ""
+        assert backtester._record_event_ticker({"mA": {"event_ticker": "KXFED-26"}}) == \
+            "KXFED-26"
+        assert backtester._record_event_ticker({"mA": {}}) == ""
+        assert backtester._record_event_ticker({"mA": {"event_ticker": 12345}}) == ""
+        assert backtester._record_event_ticker({"mA": {"event_ticker": None}}) == ""
+        # The calibration reads it only there: it never reads the key itself
+        source = textwrap.dedent(inspect.getsource(backtester._interval_calibration))
+        calls = {node.func.id for node in ast.walk(ast.parse(source))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        assert "_record_event_ticker" in calls
+        assert "event_ticker" not in {node.value for node in ast.walk(ast.parse(source))
+                                      if isinstance(node, ast.Constant)}
+
+    def test_the_report_is_unchanged_but_for_the_two_dates(self, monkeypatch):
+        # Carrying the dates changes no figure of the calibration report: no
+        # k-hat, bucket, count or order.
+        # The figures are literals, the report these two fixtures gave with
+        # no dates carried, never re-derived from the code under test:
+        # TestCalibrationObservationsAreCarried's mixed population (two gap
+        # bands, a premise violation, an unsettled pair, a record of another
+        # pair type and a pair with no gap) and the golden fixture through
+        # the real entry pass (a cross-event pair and a ladder)
+        def without_dates(calib):
+            return (calib.pooled, calib.buckets, calib.excluded_premise_violations,
+                    [(o.gap_days, o.implied, o.in_between, o.event_ticker, o.category)
+                     for o in calib.observations])
+
+        bucket = backtester.IntervalCalibrationBucket
+        mixed = _interval_calibration(TestCalibrationObservationsAreCarried()._mixed_entries(),
+                                      spread_min=0.30)
+        assert without_dates(mixed) == (
+            bucket("POOLED", 0.0, 4, 0.5, 0.525, 0.9523809523809523),
+            [bucket("0-7d", min_price_diff_for_gap(7, spread_min=0.30), 2, 0.5, 0.5, 1.0),
+             bucket("16-30d", min_price_diff_for_gap(MAX_DEADLINE_GAP_DAYS, spread_min=0.30),
+                    1, 0.0, 0.5, 0.0)],
+            1,
+            [(3, 0.6, True, "KXSPACEX-14", historical.infer_category("KXSPACEX-14")),
+             (5, 0.39999999999999997, False, "KXFED-26", historical.infer_category("KXFED-26")),
+             (20, 0.5, False, "KXFED-27", historical.infer_category("KXFED-27")),
+             (None, 0.6, True, "KXNOGAP-1", historical.infer_category("KXNOGAP-1"))])
+        # Its records carry no settlement time, and all share one first Monday
+        assert [(o.known_on, o.entry_on) for o in mixed.observations] == [
+            (None, date(2026, 1, 5))] * 4
+
+        entries, _ = TestPrepareEntriesGolden()._prepare(monkeypatch, True)
+        golden = _interval_calibration(entries)
+        assert without_dates(golden) == (
+            bucket("POOLED", 0.0, 2, 0.5, 0.35, 1.4285714285714286),
+            [bucket("8-15d", min_price_diff_for_gap(15), 1, 0.0, 0.3, 0.0),
+             bucket("16-30d", min_price_diff_for_gap(MAX_DEADLINE_GAP_DAYS), 1, 1.0,
+                    0.39999999999999997, 2.5)],
+            0,
+            [(13, 0.3, False, "EVA", historical.infer_category("EVA")),
+             (19, 0.39999999999999997, True, "KXSTARSHIP-14",
+              historical.infer_category("KXSTARSHIP-14"))])
+        assert [(o.known_on, o.entry_on) for o in golden.observations] == [
+            (date(2026, 2, 14), date(2026, 1, 5)), (date(2026, 3, 20), date(2026, 1, 12))]
+
+
+# Kalshi's /series listing for the per-category k table tests, in the shape
+# historical.load_series_categories gives: series ticker -> (listed category,
+# tags). KXNOPE, used below, is a series it lacks
+_K_LISTING = {"KXPOL": ("Politics", ()), "KXSPO": ("Sports", ()),
+              "KXECO": ("Economics", ())}
+
+
+def _k_obs(implied: float, between: bool, ticker: str = "KXPOL-1", *,
+           known_on: date | None = date(2026, 2, 2), entry_on: date = date(2025, 12, 1),
+           gap_days: int | None = 7) -> backtester.CalibrationObservation:
+    """
+    Build one k-hat observation for the per-category k table tests.
+
+    Args:
+        implied (float): The mid spread at its first qualifying Monday, in
+            dollars (its band: 0.1 is band 0, 0.3 band 1, 0.5 band 2).
+        between (bool): Whether the event happened between the deadlines.
+        ticker (str): Market A's event ticker, which files it (_K_LISTING).
+        known_on (date | None): The UTC date both markets had settled by.
+        entry_on (date): Its first qualifying Monday.
+        gap_days (int | None): The deadline gap, in days.
+
+    Returns:
+        backtester.CalibrationObservation: The observation.
+    """
+    return backtester.CalibrationObservation(gap_days, implied, between, ticker, "Other",
+                                             known_on, entry_on)
+
+
+def _k_run(count: int, *, start: date = date(2026, 1, 1),
+           seed: int = 0) -> list[backtester.CalibrationObservation]:
+    """
+    Build count k-hat observations, the i-th settling on day start + i.
+
+    Spread over the listing's three series and one it lacks (KXNOPE), over
+    the four lower bands, about a third of them in between.
+
+    Args:
+        count (int): How many to build.
+        start (date): The first one's known_on.
+        seed (int): The random seed that picks each one's band, series and
+            outcome.
+
+    Returns:
+        list[backtester.CalibrationObservation]: The observations, in
+            known_on order.
+    """
+    rng = random.Random(seed)
+    return [_k_obs(rng.choice((0.1, 0.3, 0.5, 0.7)), rng.random() < 0.35,
+                   f"{rng.choice(('KXPOL', 'KXSPO', 'KXECO', 'KXNOPE'))}-{i}",
+                   known_on=start + timedelta(days=i))
+            for i in range(count)]
+
+
+def _cell(cell: config.KCell) -> tuple:
+    """
+    Give a table cell as a plain tuple, which pytest.approx can be compared with.
+
+    Args:
+        cell (config.KCell): The cell.
+
+    Returns:
+        tuple: (count, measured, k, source).
+    """
+    return (cell.count, cell.measured, cell.k, cell.source)
+
+
+def _warnings(caplog) -> list[str]:
+    """
+    List the WARNING messages the per-category k tables logged.
+
+    Args:
+        caplog: pytest's log capture.
+
+    Returns:
+        list[str]: Each WARNING's message that starts "Per-category k".
+    """
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and r.getMessage().startswith("Per-category k")]
+
+
+class TestCategoryKTable:
+    """backtester._category_k_table: the per-category k table (DR-81) built
+    from k-hat observations. Each candidate is filed by
+    historical.listed_category, the rule live runs file a pair by; every
+    k-hat comes from _calibration_bucket; a cell with fewer candidates than
+    the 30th percentile of the category cells' counts reads its band's k,
+    and a band with none reads the overall k."""
+
+    @staticmethod
+    def _hand_worked() -> list[backtester.CalibrationObservation]:
+        """
+        Build the observations of the hand-worked table (test_the_hand_worked_table).
+
+        Returns:
+            list[backtester.CalibrationObservation]: 15 observations.
+        """
+        return [
+            # Politics, band 0 (mid spread 0.1): 1 of 2 in between
+            _k_obs(0.1, True, "KXPOL-1"), _k_obs(0.1, False, "KXPOL-2"),
+            # Politics, band 1 (mid spread 0.3): 0 of 1
+            _k_obs(0.3, False, "KXPOL-3"),
+            # Sports, band 0: 0 of 2
+            _k_obs(0.1, False, "KXSPO-1"), _k_obs(0.1, False, "KXSPO-2"),
+            # Sports, band 1: 1 of 1
+            _k_obs(0.3, True, "KXSPO-3"),
+            # Economics, band 0: 1 of 2
+            _k_obs(0.1, True, "KXECO-1"), _k_obs(0.1, False, "KXECO-2"),
+            # A series the listing lacks, band 1: 0 of 7
+            *[_k_obs(0.3, False, f"KXNOPE-{i}") for i in range(7)],
+        ]
+
+    def test_the_hand_worked_table(self):
+        table = backtester._category_k_table(self._hand_worked(), _K_LISTING,
+                                             built_from="hand-worked")
+        # The series the listing lacks forms no row
+        assert [name for name, _ in table.cells] == ["Economics", "Politics", "Sports"]
+        rows = dict(table.cells)
+        # The category cells holding any: Politics 2 and 1, Sports 2 and 1,
+        # Economics 2. Sorted 1, 1, 2, 2, 2: the 30th percentile sits at
+        # position 0.3 x (5 - 1) = 1.2, so 1 + 0.2 x (2 - 1) = 1.2
+        assert table.min_count == pytest.approx(1.2)
+        # Every candidate, the unlisted ones included: 15, 3 in between, mid
+        # spreads summing to 0.6 + 2.7 = 3.3; k-hat = (3 / 15) / (3.3 / 15)
+        # = 0.909...
+        assert table.overall.count == 15
+        assert table.overall.measured == pytest.approx(3 / 3.3)
+        assert table.overall.k == table.overall.measured
+        # Band 0: 6, 2 in between, mid spreads summing to 0.6: k-hat 3.33,
+        # held at 1. Band 1: 9 (7 of them unlisted), 1 in between, summing to
+        # 2.7: k-hat 0.370...
+        assert [c.count for c in table.bands] == [6, 9, 0, 0, 0]
+        assert table.bands[0].measured == pytest.approx(2 / 0.6)
+        assert table.bands[0].k == 1.0
+        assert table.bands[1].measured == pytest.approx(1 / 2.7)
+        assert table.bands[1].k == table.bands[1].measured
+        # A band with no candidate reads the overall k
+        for band in (2, 3, 4):
+            assert _cell(table.bands[band]) == (0, None, table.overall.k, "overall")
+        # Politics, band 0: 2 >= 1.2, its own k-hat (1 / 2) / 0.1 = 5, held at 1
+        assert _cell(rows["Politics"][0]) == (2, pytest.approx(5.0), 1.0, "own")
+        # Sports, band 0: 2, k-hat 0, kept as its own k of 0
+        assert _cell(rows["Sports"][0]) == (2, 0.0, 0.0, "own")
+        # Economics, band 0: as Politics
+        assert _cell(rows["Economics"][0]) == (2, pytest.approx(5.0), 1.0, "own")
+        # Politics and Sports in band 1: 1 < 1.2, so each reads band 1's k,
+        # though they measured 0 and 1 / 0.3 = 3.33
+        assert _cell(rows["Politics"][1]) == (1, 0.0, table.bands[1].k, "band")
+        assert _cell(rows["Sports"][1]) == (1, pytest.approx(1 / 0.3), table.bands[1].k,
+                                            "band")
+        # A cell with no candidate reads its band's k (the overall k in bands 2-4)
+        assert _cell(rows["Economics"][1]) == (0, None, table.bands[1].k, "band")
+        for name in rows:
+            for band in (2, 3, 4):
+                assert _cell(rows[name][band]) == (0, None, table.overall.k, "band")
+        # A category the table lacks reads its band's cell, and in a band with
+        # no candidate that cell is at the overall k
+        assert table.lookup("Weather", 0.3) == table.bands[1]
+        assert table.lookup("Weather", 0.5) == table.bands[2]
+        assert table.lookup("Weather", 0.5).k == table.overall.k
+        assert table.built_from == "hand-worked"
+
+    def test_a_cell_at_the_30th_percentile_uses_its_own_k_hat(self):
+        def cell(implied, count, ticker):
+            """count observations of one series in one band, the first in between."""
+            return [_k_obs(implied, i == 0, f"{ticker}-{i}") for i in range(count)]
+
+        obs = [*cell(0.1, 4, "KXPOL"), *cell(0.3, 3, "KXPOL"), *cell(0.5, 2, "KXPOL"),
+               *cell(0.1, 4, "KXSPO"), *cell(0.3, 3, "KXSPO"), *cell(0.1, 4, "KXECO"),
+               # A series the listing lacks: in band 2's count, in no cell's
+               *[_k_obs(0.5, False, f"KXNOPE-{i}") for i in range(3)]]
+        table = backtester._category_k_table(obs, _K_LISTING, built_from="test")
+        rows = dict(table.cells)
+        # Counts 2, 3, 3, 4, 4, 4: position 0.3 x (6 - 1) = 1.5, between two
+        # 3s, so the 30th percentile is exactly 3
+        assert table.min_count == 3.0
+        # A cell of exactly 3 uses its own k-hat: (1 / 3) / 0.3 = 1.11, held at 1
+        assert rows["Politics"][1].source == "own"
+        assert rows["Politics"][1].measured == pytest.approx(1 / 0.9)
+        assert rows["Politics"][1].k == 1.0
+        assert rows["Sports"][1].source == "own"
+        # ... and one of 2, below it, reads its band's k: it measured
+        # (1 / 2) / 0.5 = 1, and band 2 (its 2 and the 3 unlisted, 1 in
+        # between) measured (1 / 5) / 0.5 = 0.4
+        assert table.bands[2].count == 5
+        assert table.bands[2].k == pytest.approx(0.4)
+        assert _cell(rows["Politics"][2]) == (2, pytest.approx(1.0), table.bands[2].k, "band")
+
+    def test_a_spread_a_float_below_an_edge_counts_in_the_band_above(self):
+        # 0.6 - 0.4 is 0.19999999999999998 in floats: a spread of cent prices
+        # right on the edge of bands 0 and 1. The table bands it as a live
+        # lookup does (config.category_k_band moves it up), in band 1
+        edge = 0.6 - 0.4
+        assert edge < 0.2
+        obs = [_k_obs(edge, True, "KXPOL-1"), _k_obs(0.1, False, "KXPOL-2")]
+        table = backtester._category_k_table(obs, _K_LISTING, built_from="test")
+        assert [c.count for c in table.bands] == [1, 1, 0, 0, 0]
+        politics = dict(table.cells)["Politics"]
+        assert [c.count for c in politics] == [1, 1, 0, 0, 0]
+        # ... so it counts in the cell a live pair at that spread reads its k from
+        assert table.lookup("Politics", edge) == politics[1]
+        assert politics[1].measured == pytest.approx(1 / edge)
+
+    def test_candidates_are_filed_by_the_rule_live_runs_file_pairs_by(self):
+        listing = {**_K_LISTING, "KXBLANK": ("", ())}
+        obs = [_k_obs(0.1, True, "KXPOL-1"), _k_obs(0.1, False, "KXBLANK-1"),
+               _k_obs(0.1, False, "KXNOPE-1"), _k_obs(0.1, True, "")]
+        filed = [backtester._observation_category(o, listing) for o in obs]
+        # historical.listed_category, the rule a live run files a pair by: a
+        # series listed with a blank category is "Uncategorised", and one the
+        # listing lacks (or a blank ticker) has none
+        assert filed == [historical.listed_category(o.event_ticker, listing) for o in obs]
+        assert filed == ["Politics", "Uncategorised", None, None]
+        table = backtester._category_k_table(obs, listing, built_from="test")
+        assert [name for name, _ in table.cells] == ["Politics", "Uncategorised"]
+        # The two with no category count toward their band's and the overall k only
+        assert table.bands[0].count == table.overall.count == 4
+        assert sum(row[0].count for _, row in table.cells) == 2
+        # A live pair of a series reads the row its backtest candidates counted in
+        assert table.lookup(historical.listed_category("KXPOL-26", listing), 0.1) == \
+            dict(table.cells)["Politics"][0]
+        assert table.lookup(historical.listed_category("KXNOPE-26", listing), 0.1) is None
+
+    @pytest.mark.parametrize("name", ["Politics ", " Politics", "Sports  Betting",
+                                      "Pol\titics"])
+    def test_a_listed_name_no_row_can_hold_reads_its_band(self, caplog, name):
+        listing = {**_K_LISTING, "KXODD": (name, ())}
+        obs = [_k_obs(0.1, True, "KXPOL-1"), _k_obs(0.1, False, "KXPOL-2"),
+               _k_obs(0.1, False, "KXODD-1"), _k_obs(0.3, True, "KXODD-2")]
+        with caplog.at_level(logging.DEBUG):
+            table = backtester._category_k_table(obs, listing, built_from="test")
+        # No row of that name, nor of the name with its spaces cut, and no
+        # exception: the table is built
+        assert [n for n, _ in table.cells] == ["Politics"]
+        # Its candidates count toward their band's and the overall k ...
+        assert [c.count for c in table.bands] == [3, 1, 0, 0, 0]
+        assert table.overall.count == 4
+        # ... but in no category cell: the 30th percentile behind min_count is
+        # taken over the Politics row's one cell holding any (2) alone, never
+        # over that name's two cells (1 each, which would make it 1)
+        assert table.min_count == 2.0
+        # ... and a pair filed under that name reads its band's k, as in live runs
+        assert table.lookup(name, 0.1) == table.bands[0]
+        assert table.lookup(name, 0.3) == table.bands[1]
+        [warning] = _warnings(caplog)
+        assert f"{name!r} (2 candidates)" in warning
+        assert "formed no row of the table built from test" in warning
+
+    def test_a_blank_category_forms_no_row(self, caplog, monkeypatch):
+        # Through listed_category a series listed with a blank category files
+        # as "Uncategorised" (the test above); the builder still leaves a
+        # blank name out of the rows, should the filing ever give one
+        monkeypatch.setattr(backtester, "_observation_category",
+                            lambda o, listing: "  " if "ODD" in o.event_ticker else "Politics")
+        obs = [_k_obs(0.1, True, "KXPOL-1"), _k_obs(0.1, False, "KXODD-1")]
+        with caplog.at_level(logging.WARNING):
+            table = backtester._category_k_table(obs, _K_LISTING, built_from="test")
+        assert [n for n, _ in table.cells] == ["Politics"]
+        assert table.bands[0].count == 2
+        [warning] = _warnings(caplog)
+        assert "'  ' (1 candidate)" in warning
+
+    def test_a_table_too_large_to_keep_is_not_built(self, caplog, monkeypatch):
+        obs = self._hand_worked()
+        size = len(config.k_table_text(
+            backtester._category_k_table(obs, _K_LISTING, built_from="test")))
+        # At the limit the table is kept (KTable reads config's limit when built)
+        monkeypatch.setattr(config, "K_TABLE_MAX_BYTES", size)
+        assert backtester._category_k_table(obs, _K_LISTING, built_from="test") is not None
+        # One byte over it there is no table, one WARNING naming its size and
+        # the limit, and no exception
+        monkeypatch.setattr(config, "K_TABLE_MAX_BYTES", size - 1)
+        with caplog.at_level(logging.WARNING):
+            assert backtester._category_k_table(obs, _K_LISTING, built_from="test") is None
+        [warning] = _warnings(caplog)
+        assert f"{size} bytes" in warning
+        assert f"over the {size - 1}-byte limit" in warning
+
+    def test_any_other_refusal_is_raised(self):
+        # Only the size refusal is caught: a built_from that is not one
+        # printable line is the caller's mistake, never a table too large
+        with pytest.raises(ValueError, match="built_from"):
+            backtester._category_k_table(self._hand_worked(), _K_LISTING,
+                                         built_from="two\nlines")
+
+    @pytest.mark.parametrize("listing", [None, {}])
+    def test_no_listing_gives_no_table(self, caplog, listing):
+        # Filed by guesses, a table would not match what live runs look up;
+        # neither the builder nor _DayTables logs anything for it: the run's
+        # one WARNING for it is _category_k_results' (TestCategoryKResults)
+        with caplog.at_level(logging.DEBUG):
+            assert backtester._category_k_table(self._hand_worked(), listing,
+                                                built_from="test") is None
+            days = backtester._DayTables(_k_run(120), listing, built_from="test")
+            assert days.all_time is None
+            assert days.table_on(date(2026, 3, 1)) is None
+            assert days.table_on(date(2027, 1, 1)) is None
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_no_observation_kept_gives_no_table(self):
+        assert backtester._category_k_table([], _K_LISTING, built_from="test") is None
+        # A mid spread of 0 has no band, and one with no known_on is on no day
+        none_kept = [_k_obs(0.0, True), _k_obs(1e-7, True), _k_obs(float("nan"), True),
+                     _k_obs(0.3, True, known_on=None)]
+        assert backtester._table_observations(none_kept) == []
+        assert backtester._category_k_table(none_kept, _K_LISTING, built_from="test") is None
+
+    def test_every_k_hat_is_the_one_k_hat_definition(self):
+        rng = random.Random(11)
+        obs = [_k_obs(rng.uniform(0.01, 0.99), rng.random() < 0.4,
+                      f"{rng.choice(('KXPOL', 'KXSPO', 'KXECO', 'KXNOPE'))}-{i}",
+                      known_on=date(2026, 1, 1) + timedelta(days=rng.randrange(60)))
+               for i in range(300)]
+        table = backtester._category_k_table(obs, _K_LISTING, built_from="test")
+        kept = backtester._table_observations(obs)
+        canonical = sorted(kept, key=backtester._table_order)
+
+        def khat(group):
+            """_calibration_bucket's k-hat of a group, reduced in the order given."""
+            return backtester._calibration_bucket("test", 0.0, group).empirical_k
+
+        # Exactly _calibration_bucket's k-hat over the same observations in the
+        # one order: the whole table, each band and each cell
+        assert table.overall.count == len(kept)
+        assert table.overall.measured == khat(canonical)
+        for band in range(config.CATEGORY_K_BAND_COUNT):
+            group = [o for o in canonical if config.category_k_band(o.implied) == band]
+            assert table.bands[band].measured == (khat(group) if group else None)
+            for name, row in table.cells:
+                cell = [o for o in group
+                        if historical.listed_category(o.event_ticker, _K_LISTING) == name]
+                assert row[band].count == len(cell)
+                assert row[band].measured == (khat(cell) if cell else None)
+        # ... and to float rounding in any other order
+        rng.shuffle(kept)
+        assert table.overall.measured == pytest.approx(khat(kept), rel=1e-12)
+
+    def test_the_same_observations_in_any_order_give_the_same_table(self):
+        rng = random.Random(5)
+        # Mid spreads whose sums change in their last digits with the order
+        # they are added in, and outcomes known on few days, so many tie
+        obs = [_k_obs(rng.uniform(0.01, 0.99), rng.random() < 0.4,
+                      f"{rng.choice(('KXPOL', 'KXSPO', 'KXECO', 'KXNOPE'))}-{i % 40}",
+                      known_on=date(2026, 1, 1) + timedelta(days=rng.randrange(5)),
+                      gap_days=rng.choice((None, 3, 10)))
+               for i in range(400)]
+        first = backtester._category_k_table(obs, _K_LISTING, built_from="test")
+        for seed in range(5):
+            shuffled = list(obs)
+            random.Random(seed).shuffle(shuffled)
+            again = backtester._category_k_table(shuffled, _K_LISTING, built_from="test")
+            # The same table, bit for bit
+            assert config.k_table_text(again) == config.k_table_text(first)
+            assert again.digest == first.digest
+
+
+class TestDayTables:
+    """backtester._DayTables: the per-category k table each day reads. A
+    day counts the candidates known before it (known_on < day); from 100
+    (CATEGORY_K_MIN_TABLE_CANDIDATES) on it reads the table built from
+    exactly those, and before that the all-time table, built from every
+    candidate."""
+
+    _START = date(2026, 1, 1)
+
+    def _day(self, offset: int) -> date:
+        """
+        Name the day offset days after _START.
+
+        Args:
+            offset (int): Days after _START (negative for before it).
+
+        Returns:
+            date: The day.
+        """
+        return self._START + timedelta(days=offset)
+
+    def test_the_start_is_100_candidates(self):
+        # The tests below count to it
+        assert backtester.CATEGORY_K_MIN_TABLE_CANDIDATES == \
+            config.CATEGORY_K_MIN_TABLE_CANDIDATES == 100
+
+    def test_99_known_reads_the_all_time_table_every_day(self):
+        days = backtester._DayTables(_k_run(99, start=self._START), _K_LISTING,
+                                     built_from="test")
+        assert days.candidate_count == 99
+        assert days.all_time.overall.count == 99
+        assert days.first_walk_forward_day is None
+        for offset in (-1, 0, 98, 99, 100, 1_000):
+            assert days.table_on(self._day(offset)) is days.all_time
+            assert not days.walk_forward_on(self._day(offset))
+
+    def test_from_the_day_after_the_100th_known_on_a_day_reads_those_known_before_it(self):
+        obs = _k_run(130, start=self._START)
+        days = backtester._DayTables(obs, _K_LISTING, built_from="test")
+        # The 100th settled on day 99, so day 100 is the first with 100 known before it
+        assert days.first_walk_forward_day == self._day(100)
+        assert days.table_on(self._day(99)) is days.all_time
+        table = days.table_on(self._day(100))
+        assert table is not days.all_time
+        assert table.built_from == ("test; walk-forward: the 100 candidates settled by "
+                                    f"{self._day(99).isoformat()}")
+        # Built from exactly those 100
+        expected = backtester._category_k_table(obs[:100], _K_LISTING,
+                                                built_from=table.built_from)
+        assert config.k_table_text(table) == config.k_table_text(expected)
+        # Each later day: every candidate known before it
+        for offset, count in ((101, 101), (115, 115), (129, 129), (130, 130), (400, 130)):
+            assert days.table_on(self._day(offset)).overall.count == count
+
+    def test_ties_on_the_100th_known_on_all_count_from_the_day_after(self):
+        # 97 settle one a day (days 0-96); the 98th to the 101st on day 97
+        obs = [*_k_run(97, start=self._START),
+               *[_k_obs(0.3, i == 0, f"KXSPO-T{i}", known_on=self._day(97)) for i in range(4)],
+               _k_obs(0.5, True, "KXECO-L", known_on=self._day(120))]
+        days = backtester._DayTables(obs, _K_LISTING, built_from="test")
+        assert days.first_walk_forward_day == self._day(98)
+        # On day 97 only the 97 settled before it count
+        assert days.table_on(self._day(97)) is days.all_time
+        # From day 98, all four that settled on day 97
+        assert days.table_on(self._day(98)).overall.count == 101
+        assert days.table_on(self._day(121)).overall.count == 102
+
+    def test_an_observation_with_no_band_or_no_known_on_counts_toward_nothing(self):
+        obs = _k_run(99, start=self._START)
+        unused = [_k_obs(0.0, True, "KXPOL-X1", known_on=self._day(0)),
+                  _k_obs(1e-7, True, "KXSPO-X2", known_on=self._day(1)),
+                  _k_obs(0.3, True, "KXECO-X3", known_on=None)]
+        days = backtester._DayTables([*unused, *obs], _K_LISTING, built_from="test")
+        # Not toward the 100 ...
+        assert days.candidate_count == 99
+        assert days.first_walk_forward_day is None
+        # ... nor toward any table, the all-time one included
+        assert config.k_table_text(days.all_time) == config.k_table_text(
+            backtester._category_k_table(obs, _K_LISTING, built_from="test"))
+        assert backtester._table_observations([*unused, *obs]) == obs
+
+    def test_walk_forward_on_agrees_with_table_on(self):
+        days = backtester._DayTables(_k_run(110, start=self._START), _K_LISTING,
+                                     built_from="test")
+        first = days.first_walk_forward_day
+        for offset in range(-3, 4):
+            day = first + timedelta(days=offset)
+            assert days.walk_forward_on(day) == (offset >= 0)
+            assert days.walk_forward_on(day) == (days.table_on(day) is not days.all_time)
+
+    def test_no_outcome_known_on_the_day_or_after_changes_its_table(self):
+        before = _k_run(120, start=self._START)
+        day = self._day(120)
+        later = [_k_obs(0.1, True, "KXPOL-L1", known_on=day),
+                 _k_obs(0.3, True, "KXSPO-L2", known_on=day + timedelta(days=1)),
+                 _k_obs(0.5, False, "KXECO-L3", known_on=day + timedelta(days=30))]
+        flipped = [dc_replace(o, in_between=not o.in_between) for o in later]
+        tables = [backtester._DayTables(obs, _K_LISTING, built_from="test")
+                  for obs in (before, before + later, flipped + before)]
+        texts = {config.k_table_text(t.table_on(day)) for t in tables}
+        assert len(texts) == 1
+        # ... while the all-time tables, which count every outcome, differ
+        assert len({config.k_table_text(t.all_time) for t in tables}) == 3
+
+    def test_on_the_day_after_the_last_known_on_it_is_the_all_time_table(self):
+        obs = _k_run(150, start=self._START)
+        days = backtester._DayTables(obs, _K_LISTING, built_from="test")
+        last = max(o.known_on for o in obs)
+        table = days.table_on(last + timedelta(days=1))
+        assert table is not days.all_time
+        everything = days.all_time
+        assert (table.cells, table.bands, table.overall, table.min_count) == (
+            everything.cells, everything.bands, everything.overall, everything.min_count)
+        assert table.built_from != everything.built_from
+
+    def test_the_same_observations_in_any_order_give_the_same_tables(self):
+        obs = [*_k_run(130, start=self._START),
+               *_k_run(30, start=self._day(100), seed=1)]
+        shuffled = list(obs)
+        random.Random(3).shuffle(shuffled)
+        first = backtester._DayTables(obs, _K_LISTING, built_from="test")
+        again = backtester._DayTables(shuffled, _K_LISTING, built_from="test")
+        for offset in (50, 100, 101, 110, 129, 131, 200):
+            assert config.k_table_text(first.table_on(self._day(offset))) == \
+                config.k_table_text(again.table_on(self._day(offset)))
+
+    def test_each_count_s_table_is_built_once(self, monkeypatch):
+        built = []
+        real = backtester._category_k_table
+
+        def spy(observations, series_categories, **kwargs):
+            """Record each build's built_from line, then build."""
+            built.append(kwargs["built_from"])
+            return real(observations, series_categories, **kwargs)
+
+        # Patched before _DayTables is made: it binds its builder then
+        monkeypatch.setattr(backtester, "_category_k_table", spy)
+        # 100 settle on days 0-99, then one on day 110
+        obs = [*_k_run(100, start=self._START),
+               _k_obs(0.3, True, "KXPOL-G", known_on=self._day(110))]
+        days = backtester._DayTables(obs, _K_LISTING, built_from="test")
+        assert built == ["test"]
+        # Days 100-110 all count 100: one table, built once, named by the
+        # count and the last day it counted, never the day asked
+        hundred = days.table_on(self._day(100))
+        for offset in (105, 110, 100):
+            assert days.table_on(self._day(offset)) is hundred
+        assert days.table_on(self._day(50)) is days.all_time
+        # From day 111, 101
+        assert days.table_on(self._day(111)) is days.table_on(self._day(500))
+        assert built == [
+            "test",
+            f"test; walk-forward: the 100 candidates settled by {self._day(99).isoformat()}",
+            f"test; walk-forward: the 101 candidates settled by {self._day(110).isoformat()}"]
+
+    def test_a_run_logs_each_kind_of_warning_once(self, caplog, monkeypatch):
+        listing = {**_K_LISTING, "KXODD": ("Politics ", ())}
+        obs = [*_k_run(120, start=self._START),
+               *[_k_obs(0.1, True, f"KXODD-{i}", known_on=self._day(i)) for i in range(5)]]
+        with caplog.at_level(logging.DEBUG):
+            days = backtester._DayTables(obs, listing, built_from="test")
+            for offset in range(95, 140):
+                assert days.table_on(self._day(offset)) is not None
+        [warning] = _warnings(caplog)
+        assert "'Politics '" in warning
+        # Each later build's note goes to the DEBUG log
+        assert sum(r.levelno == logging.DEBUG and "formed no row" in r.getMessage()
+                   for r in caplog.records) >= 2
+
+        caplog.clear()
+        # A limit no table fits under: no table on any day, one WARNING
+        monkeypatch.setattr(config, "K_TABLE_MAX_BYTES", 100)
+        with caplog.at_level(logging.DEBUG):
+            days = backtester._DayTables(obs, listing, built_from="test")
+            for offset in range(95, 140):
+                assert days.table_on(self._day(offset)) is None
+        [warning] = _warnings(caplog)
+        assert "over the 100-byte limit" in warning
 
 
 class TestLogIntervalCalibration:
@@ -10882,7 +11662,8 @@ class TestAddToHeldCapParity:
             point = backtester.SweepPoint(k=0.6, equity_df=pd.DataFrame(), trades=trades,
                                           add_to_held=flag)
             backtester._ex_top_event(point, entries, date(2026, 1, 1), 100.0, (0.3, 0.6))
-        base = {"k": 0.6, "spread_band": (0.3, 0.6)}
+        # Each names no /series listing (series_categories=None: single-k)
+        base = {"k": 0.6, "spread_band": (0.3, 0.6), "series_categories": None}
         assert seen == [{**base, "population": "all/H1", "add_to_held": True},
                         {**base, "population": "all/H2", "add_to_held": True},
                         {**base, "population": "all/ex-top", "add_to_held": True},
@@ -10989,8 +11770,8 @@ class TestTheBacktestFindsNoSameTitlePair:
     takes: they close at one instant, their series are filed alike (with no
     /series listing both fall back to their ticker prefix, "Other ·
     General"), neither event names a competition, and their YES asks are 30
-    cents apart. No event's competition is read, and no entry point is
-    handed the /series listing."""
+    cents apart. No event's competition is read, and no pair-finding step is
+    handed the /series listing: only per-category k's tables take it."""
 
     _TITLE = "Will the album top the chart?"
 
@@ -11058,12 +11839,27 @@ class TestTheBacktestFindsNoSameTitlePair:
         assert [(t.pair_type, t.ticker_a, t.ticker_b) for t in trades] == [
             ("time_series", "SA", "SB")]
 
-    def test_no_entry_point_takes_a_series_listing(self):
-        # No backtester step files a market by its /series category and tag,
-        # so no entry point is handed the listing
+    def test_no_pair_finding_step_takes_a_series_listing(self):
+        # No step that finds or prepares pairs files a market by its /series
+        # category and tag, so none is handed the listing
         for func in (backtester._prepare_candidates, backtester._prepare_entries,
-                     run_backtest, run_backtest_sweep):
+                     run_backtest):
             assert "series_categories" not in inspect.signature(func).parameters, func.__name__
+        # The sweep takes it for per-category k alone: run_backtest_sweep hands
+        # it only to _sweep_from_candidates, which hands it only to
+        # _category_k_results, after every entry pass
+        for name, callee in (("run_backtest_sweep", "_sweep_from_candidates"),
+                             ("_sweep_from_candidates", "_category_k_results")):
+            func = ast.parse(textwrap.dedent(inspect.getsource(getattr(backtester, name))))
+            param = inspect.signature(getattr(backtester, name)).parameters["series_categories"]
+            assert param.default is None and param.kind is param.KEYWORD_ONLY, name
+            handed_to = [node.func.id for node in ast.walk(func) if isinstance(node, ast.Call)
+                         for kw in node.keywords
+                         if kw.arg == "series_categories"
+                         and isinstance(kw.value, ast.Name) and kw.value.id == "series_categories"]
+            loads = [node for node in ast.walk(func) if isinstance(node, ast.Name)
+                     and node.id == "series_categories" and isinstance(node.ctx, ast.Load)]
+            assert handed_to == [callee] and len(loads) == 1, name
 
 
 # ─── SS-1: key every eligible record, materialize only the groupable subset ──
@@ -11857,7 +12653,8 @@ class TestEntriesForBand:
             (["ca"], ["cb"], "time_series", date(2026, 3, 2),
              {"max_horizon_days": 21, "same_event_ladders": ladders,
               "spread_band": (0.3, 0.6), "tier_floors": True,
-              "min_days_to_close": None, "_skips": None, "_closes": {}})
+              "min_days_to_close": None, "_skips": None, "_closes": {},
+              "daily": False})
         ]
 
     @pytest.mark.parametrize("days", [None, 3, 14])
@@ -12321,15 +13118,19 @@ def golden_band_sweep(tmp_path_factory):
 
         # A FIXED six-parameter spy: this sweep runs with the tier-floors-off
         # family off, so under _sim_options' convention no call may carry
-        # tier_floors (or any other option) — a stray keyword raises TypeError
+        # tier_floors (or any other option) — a stray keyword raises TypeError.
+        # Its one keyword besides: the /series listing a sweep call names
+        # by hand, always None (no listing: every point is single-k)
         def simulate_spy(raw_entries, start_date, initial_balance, k=None,
-                         spread_band=None, population="all"):
+                         spread_band=None, population="all", *, series_categories=None):
+            assert series_categories is None
             # Were the candles and the pair list already released when this
             # simulation ran?
             released = all(not hasattr(c, "candles_by_ticker") and not hasattr(c, "all_pairs")
                            for c in calls["candidates"])
             point = real_simulate(raw_entries, start_date, initial_balance, k=k,
-                                  spread_band=spread_band, population=population)
+                                  spread_band=spread_band, population=population,
+                                  series_categories=series_categories)
             calls["simulate"].append({"entries": list(raw_entries), "band": spread_band,
                                       "population": population, "k": k,
                                       "tier_floors": True,
@@ -12939,17 +13740,20 @@ class TestSweepHelpers:
         # E2's 4 + 3 beats E1's 5; the event-less 50 is ignored
         assert top == "E2"
         assert ret == pytest.approx(-0.10)
-        # ONE re-simulation, of every entry not on E2, at the point's k and band;
-        # a tier-on call forwards no tier_floors keyword at all (_sim_options
-        # forwards only a value that differs from the default)
+        # ONE re-simulation, of every entry not on E2, at the point's k and band
+        # with no /series listing; a tier-on call forwards no tier_floors
+        # keyword at all (_sim_options forwards only a value that differs from
+        # the default)
         assert seen == [(["E1", ""], {"k": 0.6, "spread_band": (0.3, 0.6),
-                                      "population": "all/ex-top"})]
+                                      "population": "all/ex-top",
+                                      "series_categories": None})]
         # ...while a tier-off point's re-simulation is named a tier-off run
         seen.clear()
         backtester._ex_top_event(point, entries, date(2026, 1, 1), 100.0, (0.3, 0.6),
                                  tier_floors=False)
         assert seen == [(["E1", ""], {"k": 0.6, "spread_band": (0.3, 0.6),
-                                      "population": "all/ex-top", "tier_floors": False})]
+                                      "population": "all/ex-top", "series_categories": None,
+                                      "tier_floors": False})]
 
     def test_ex_top_event_ties_go_to_the_first_ticker_and_losses_count(self, monkeypatch):
         monkeypatch.setattr(
@@ -13020,7 +13824,9 @@ class TestForecastScores:
 
     @staticmethod
     def _obs(implied: float, between: bool) -> backtester.CalibrationObservation:
-        return backtester.CalibrationObservation(7, implied, between, "KX-1", "Other")
+        return backtester.CalibrationObservation(7, implied, between, "KX-1", "Other",
+                                                 known_on=date(2026, 2, 14),
+                                                 entry_on=date(2026, 1, 5))
 
     def test_the_scores_by_hand(self):
         obs = [self._obs(0.10, True), self._obs(0.20, False), self._obs(0.40, False)]
@@ -13132,7 +13938,8 @@ class TestBandSweepSplitAndPopulationWiring:
         sims: list = []
 
         def fake_simulate(raw_entries, start_date, initial_balance, k=None,
-                          spread_band=None, population="all"):
+                          spread_band=None, population="all", *, series_categories=None):
+            assert series_categories is None
             point = backtester.SweepPoint(
                 k=backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT if k is None else k, trades=[],
                 equity_df=pd.DataFrame({"portfolio_value": [initial_balance]}),
@@ -13331,7 +14138,8 @@ class TestBandSweepPhaseOneSubset:
             return out
 
         def fake_simulate(raw_entries, start_date, initial_balance, k=None,
-                          spread_band=None, population="all"):
+                          spread_band=None, population="all", *, series_categories=None):
+            assert series_categories is None
             return backtester.SweepPoint(
                 k=backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT if k is None else k, trades=[],
                 equity_df=pd.DataFrame({"portfolio_value": [initial_balance]}),
@@ -13408,7 +14216,9 @@ class TestBandSweepPhaseOneSubset:
             return out
 
         def fake_simulate(raw_entries, start_date, initial_balance, k=None,
-                          spread_band=None, population="all", *, tier_floors=True):
+                          spread_band=None, population="all", *, tier_floors=True,
+                          series_categories=None):
+            assert series_categories is None
             return backtester.SweepPoint(
                 k=backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT if k is None else k, trades=[],
                 equity_df=pd.DataFrame({"portfolio_value": [initial_balance]}),
@@ -13548,7 +14358,9 @@ class TestBandSweepPhaseOneSubset:
             return out
 
         def fake_simulate(raw_entries, start_date, initial_balance, k=None,
-                          spread_band=None, population="all", *, tier_floors=True):
+                          spread_band=None, population="all", *, tier_floors=True,
+                          series_categories=None):
+            assert series_categories is None
             return backtester.SweepPoint(
                 k=backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT if k is None else k, trades=[],
                 equity_df=pd.DataFrame({"portfolio_value": [initial_balance]}),
@@ -14181,7 +14993,8 @@ class TestTimeSeriesPopulation:
             return list(ts)
 
         def fake_simulate(raw_entries, start_date, initial_balance, k=None,
-                          spread_band=None, population="all"):
+                          spread_band=None, population="all", *, series_categories=None):
+            assert series_categories is None
             sims.append((population, list(raw_entries)))
             return backtester.SweepPoint(
                 k=backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT if k is None else k, trades=[],
@@ -14686,7 +15499,8 @@ class TestSizeCap:
                                       size_cap=0.35, tier_floors=False)
         backtester._ex_top_event(point, entries, date(2026, 1, 1), 100.0, (0.3, 0.6),
                                  tier_floors=False)
-        base = {"k": 0.6, "spread_band": (0.3, 0.6), "population": "all/ex-top"}
+        base = {"k": 0.6, "spread_band": (0.3, 0.6), "population": "all/ex-top",
+                "series_categories": None}
         assert seen == [{**base, "size_cap": 0.35, "quiet": True},
                         {**base, "size_cap": 1.0},
                         {**base, "quiet": True},
@@ -14716,7 +15530,8 @@ def cap_sweep_run():
     bands x 3 k = 12 cells, small enough to check every cap of every cell
     against a fresh simulation. The same run with cap_sweep=False, and a
     band_sweep=False cap sweep, beside it. Every simulation DURING the runs
-    goes through a FIXED six-parameter spy, so a default-cap call that
+    goes through a FIXED six-parameter spy (and the /series listing every
+    sweep call names, always None), so a default-cap call that
     forwarded size_cap or quiet would raise TypeError; the spy is undone
     before any cell is read, so the cells run the real function. Pins
     apply_pre_toggle_defaults on its own MonkeyPatch (see that helper's mp)."""
@@ -14733,10 +15548,12 @@ def cap_sweep_run():
         real = backtester._simulate_at_discount
 
         def simulate_spy(raw_entries, start_date, initial_balance, k=None,
-                         spread_band=None, population="all"):
+                         spread_band=None, population="all", *, series_categories=None):
+            assert series_categories is None
             sims.append((spread_band, k, population, len(raw_entries)))
             return real(raw_entries, start_date, initial_balance, k=k,
-                        spread_band=spread_band, population=population)
+                        spread_band=spread_band, population=population,
+                        series_categories=series_categories)
 
         mp.setattr(backtester, "_simulate_at_discount", simulate_spy)
 
@@ -14996,7 +15813,8 @@ class TestCapSweepSeeding:
 
         def fake_simulate(raw_entries, start_date, initial_balance, k=None,
                           spread_band=None, population="all", *, size_cap=None,
-                          quiet=False):
+                          quiet=False, series_categories=None):
+            assert series_categories is None
             simulated.append((size_cap, quiet))
             return backtester.SweepPoint(
                 k=k, trades=[], equity_df=pd.DataFrame({"portfolio_value": [100.0]}),
@@ -15119,7 +15937,8 @@ class TestCapSweepEndDate:
 
         def fake_simulate(raw_entries, start_date, initial_balance, k=None,
                           spread_band=None, population="all", *, size_cap=None,
-                          quiet=False, end_date=None):
+                          quiet=False, end_date=None, series_categories=None):
+            assert series_categories is None
             seen.append((population, end_date))
             return backtester.SweepPoint(
                 k=k, trades=[TestSweepHelpers._trade("E1", 5.0)],
@@ -15258,11 +16077,15 @@ class TestLiveRuleLine:
     @staticmethod
     def _live(monkeypatch, tier_floors, band, categories=None, tags=None, *,
               rebalance=False, min_price_move=None, sell_at=None, sell_min_days=None,
-              rebalance_min_days_to_maturity=None):
+              rebalance_min_days_to_maturity=None, rebalance_wait_days=7):
         """Save config.py's toggles with this rule and filter as the live
         defaults. Rebalancing and selling stay off unless asked for, so their
-        notes appear only in the tests that name them."""
+        notes appear only in the tests that name them; the wait after a
+        trade is config.py's (7 days) unless one is given."""
         from kalshi_betting import config
+        # config's binding, which live_settings() reads; backtester's own
+        # binding (the backtest's wait) is left as it is
+        monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_SINCE_TRADE", rebalance_wait_days)
         monkeypatch.setattr(config, "TIME_SERIES_TIER_FLOORS", tier_floors)
         monkeypatch.setattr(config, "TIME_SERIES_SPREAD_BAND", band)
         monkeypatch.setattr(config, "TRADE_EXCLUDE_CATEGORIES", categories)
@@ -15314,12 +16137,13 @@ class TestLiveRuleLine:
         assert messages[-1].startswith(self._PREFIX)
         assert any(m.startswith("Size-cap sweep:") for m in messages[:-1])
 
-    # The thirteen fields a saved-defaults read records, all or none
+    # The fifteen fields a saved-defaults read records, all or none
     _LIVE_FIELDS = ("live_tier_floors", "live_spread_band", "live_exclude_categories", "live_exclude_tags",
                     "live_origin", "live_interval_discount", "live_size_cap",
                     "live_rebalance", "live_min_price_move",
-                    "live_rebalance_min_days_to_maturity", "live_sell_at", "live_sell_min_days",
-                    "live_buy_min_days_to_close")
+                    "live_rebalance_min_days_to_maturity", "live_rebalance_wait_days",
+                    "live_sell_at", "live_sell_min_days", "live_buy_min_days_to_close",
+                    "live_category_k")
 
     @pytest.mark.parametrize("feasible", [False, True])
     def test_a_refused_file_records_none_and_warns_once(self, monkeypatch, caplog, feasible):
@@ -15374,7 +16198,7 @@ class TestLiveRuleLine:
             "when this run started, and live runs refuse to start without them")
         assert bool(res.calibrations_by_band) is feasible
 
-    def test_the_thirteen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
+    def test_the_fifteen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
         from kalshi_betting import config
         saved = config.save_live_defaults(
             config.LiveSettings(tier_floors=False, spread_band=(0.1, 0.8), interval_discount=0.6,
@@ -15382,7 +16206,7 @@ class TestLiveRuleLine:
                                 exclude_categories=("Economics",), exclude_tags=("Fed",),
                                 rebalance=True, min_price_move=0.10,
                                 rebalance_min_days_to_maturity=7, sell_at=0.85, sell_min_days=3,
-                                buy_min_days_to_close=14),
+                                buy_min_days_to_close=14, rebalance_wait_days=2),
             source="a note")
         reads: list = []
         real = config.read_saved_live_defaults
@@ -15409,15 +16233,30 @@ class TestLiveRuleLine:
             "live_rebalance": True, "live_min_price_move": 0.10,
             "live_rebalance_min_days_to_maturity": 7,
             "live_sell_at": 0.85, "live_sell_min_days": 3,
-            "live_buy_min_days_to_close": 14}
+            "live_buy_min_days_to_close": 14, "live_rebalance_wait_days": 2,
+            "live_category_k": None}
         # There is no same-title cap to save or record
         assert not hasattr(res, "live_same_title_size_cap")
 
-    def test_the_live_rule_fields_are_thirteen_keys_or_none(self):
+    def test_a_per_category_k_table_is_recorded_from_the_same_read(self, monkeypatch, caplog):
+        # Saved with per-category k on: the table is recorded beside the toggles
+        # it holds at their fixed values, from the run's one read
+        from kalshi_betting import config
+        table = make_k_table(0.7, categories=("Economics", "Politics"))
+        saved = config.save_live_defaults(
+            dc_replace(config.LIVE_DEFAULTS_SEED, category_k=table,
+                       **config.CATEGORY_K_FIXED_TOGGLES), source="a note")
+        res = self._infeasible(monkeypatch, caplog)
+        assert res.live_category_k == table
+        assert res.live_origin == saved.origin
+        assert (res.live_tier_floors, res.live_spread_band, res.live_buy_min_days_to_close) == (
+            False, (0.0, 1.0), None)
+
+    def test_the_live_rule_fields_are_fifteen_keys_or_none(self):
         from kalshi_betting import config
         assert backtester._live_rule_fields(None) == {}
         fields = backtester._live_rule_fields(config.LIVE_DEFAULTS_SEED)
-        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 13
+        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 15
         # One per live toggle, and where the defaults were read
         assert len(fields) == len(config.LIVE_TOGGLE_FIELDS) + 1
         # Each is a BacktestSweep field, so it can be passed straight to the sweep
@@ -15441,6 +16280,11 @@ class TestLiveRuleLine:
             True, 7)
         # The seed sells nothing; defaults that do record the level and the minimum
         assert fields["live_sell_at"] is None and fields["live_sell_min_days"] is None
+        # The seed waits 7 days after a trade; defaults with another wait record it
+        assert fields["live_rebalance_wait_days"] == 7
+        waiting = backtester._live_rule_fields(dc_replace(config.LIVE_DEFAULTS_SEED,
+                                                          rebalance_wait_days=2))
+        assert waiting["live_rebalance_wait_days"] == 2
         selling = backtester._live_rule_fields(dc_replace(
             config.LIVE_DEFAULTS_SEED, sell_at=0.85, sell_min_days=3))
         assert (selling["live_sell_at"], selling["live_sell_min_days"]) == (0.85, 3)
@@ -15453,6 +16297,12 @@ class TestLiveRuleLine:
         off = backtester._live_rule_fields(dc_replace(config.LIVE_DEFAULTS_SEED,
                                                       buy_min_days_to_close=None))
         assert off["live_buy_min_days_to_close"] is None
+        # The seed has per-category k off; defaults with a table record the table
+        assert fields["live_category_k"] is None
+        table = make_k_table()
+        on = backtester._live_rule_fields(dc_replace(
+            config.LIVE_DEFAULTS_SEED, category_k=table, **config.CATEGORY_K_FIXED_TOGGLES))
+        assert on["live_category_k"] == table
 
     def test_claude_md_spells_every_backtest_sweep_field(self):
         # The notes (CLAUDE.md and docs/claude/) list BacktestSweep's fields in order,
@@ -15683,6 +16533,38 @@ class TestLiveRuleLine:
                         {"primary": dc_replace(point, size_cap=None)}):
             assert backtester._live_sizing_note(dc_replace(sweep, **changes)) == ""
 
+    def test_the_sizing_note_names_a_saved_table_and_never_its_k(self):
+        from kalshi_betting import config
+        # Saved defaults with per-category k on: a live run sizes each pair
+        # at its cell's k, so the saved k (0.8, the seed's) is never named,
+        # whatever k the run's primary sized at
+        table = make_k_table(0.4)
+        point = backtester._simulate_at_discount([], date(2026, 1, 5), 1000.0, k=0.55)
+        saved = dc_replace(config.LIVE_DEFAULTS_SEED, category_k=table,
+                           **config.CATEGORY_K_FIXED_TOGGLES)
+        sweep = backtester.BacktestSweep(primary=point, points=[point], calibration=None,
+                                         **backtester._live_rule_fields(saved))
+        named = (f"; live runs size each pair from the saved per-category table "
+                 f"{table.digest}; its k is unused")
+        # The seed's 10% per-trade cap against the primary's own cap
+        assert point.size_cap != 0.10
+        assert backtester._live_sizing_note(sweep) == (
+            f"{named}, and the live defaults cap each trade at 10%, where this run's "
+            f"primary capped it at {config._cap_text(point.size_cap, 'no cap')}")
+        assert "k 0.8" not in backtester._live_sizing_note(sweep)
+        # The saved k is never read, so leaving it unrecorded changes nothing
+        assert backtester._live_sizing_note(dc_replace(sweep, live_interval_discount=None)) \
+            == backtester._live_sizing_note(sweep)
+        # The same cap, or a cap either side did not record: the table alone
+        for changes in ({"primary": dc_replace(point, size_cap=0.10)},
+                        {"primary": dc_replace(point, size_cap=None)},
+                        {"live_size_cap": None}):
+            assert backtester._live_sizing_note(dc_replace(sweep, **changes)) == named
+        # The same saved k and cap with the option off: the k is named again
+        off = dc_replace(sweep, live_category_k=None)
+        assert backtester._live_sizing_note(off).startswith(
+            "; the live defaults size at k 0.8 and per-trade cap 10%")
+
     # ── Rebalancing ─────────────────────────────────────────────────────────
 
     # A live run holds back its add-ons and its trims alike until the minimum
@@ -15733,6 +16615,31 @@ class TestLiveRuleLine:
             assert self._line(caplog).endswith(
                 f"scenario applies it; the live defaults rebalance held pairs{words}, which "
                 "this run's primary does not"), (move, days)
+
+    def test_the_rebalance_note_names_a_wait_other_than_the_backtest_s(self, monkeypatch,
+                                                                       caplog):
+        # The saved wait after a trade, last, unless it is the backtest's own
+        # (7 days, the Rebalance view's plain runs')
+        for move, wait, words in (
+                (None, 7, ""),
+                (None, 1, " (waiting 1 day after a trade)"),
+                (0.10, 3, " (only after a 10c price move, until 7 days before maturity, "
+                          "waiting 3 days after a trade)")):
+            self._live(monkeypatch, True, (0.0, 1.0), rebalance=True, min_price_move=move,
+                       rebalance_min_days_to_maturity=7 if move else None,
+                       rebalance_wait_days=wait)
+            res = self._infeasible(monkeypatch, caplog)
+            assert res.live_rebalance_wait_days == wait
+            assert self._line(caplog).endswith(
+                f"scenario applies it; the live defaults rebalance held pairs{words}, which "
+                "this run's primary does not"), (move, wait)
+        # The backtest's own wait follows this module's binding
+        monkeypatch.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 3)
+        self._live(monkeypatch, True, (0.0, 1.0), rebalance=True, rebalance_wait_days=7)
+        self._infeasible(monkeypatch, caplog)
+        assert self._line(caplog).endswith(
+            "the live defaults rebalance held pairs (waiting 7 days after a trade), which "
+            "this run's primary does not")
 
     def test_no_rebalance_note_when_the_saved_defaults_do_not_rebalance(
             self, monkeypatch, caplog):
@@ -17058,7 +17965,7 @@ class TestCapSweepTierSetting:
         cs, cell, seen = self._run(monkeypatch, tier_floors=False,
                                    caps=(0.1, backtester.BUDGET_FRACTION, 1.0), sim_peak=0.95)
         assert [kw for _pop, kw in seen] == [
-            {"size_cap": cap, "quiet": True, "tier_floors": False}
+            {"size_cap": cap, "series_categories": None, "quiet": True, "tier_floors": False}
             for cap in (0.1, backtester.BUDGET_FRACTION, 1.0)]
 
 
@@ -20934,6 +21841,14 @@ def _held_trade(n: int, a: backtester.LegQuotes, b: backtester.LegQuotes,
                       marks=(a, b))
 
 
+def _trim_k(k: float, cap: float) -> LiveSettings:
+    """The settings a direct backtester._kelly_trim call hands it: a
+    single-k run at k (the pair's k, since no per-category k table is in
+    them) and the size cap cap, otherwise as the simulation builds them."""
+    return LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=k,
+                        size_cap=cap)
+
+
 class TestPositionSaleValueWalksTheLadder:
     """_position_sale_value totals a position's contracts per market and side
     held, and sells each market down its modeled bid ladder from the fresh
@@ -21324,7 +22239,7 @@ class TestTrimHelpers:
     def test_a_position_that_is_not_one_exact_pair_is_left_alone(self):
         first = self._pair(5000)
         mixed = [first, dc_replace(first, ticker_b="QC")]
-        assert backtester._kelly_trim(mixed, _LADDER_M2, 100.0, 0.75, 0.05) \
+        assert backtester._kelly_trim(mixed, _LADDER_M2, 100.0, _trim_k(0.75, 0.05), 0.05) \
             == (backtester._NO_TRIM, None)
 
     def test_a_paid_out_market_that_leaves_no_lone_leg_is_left_alone(self):
@@ -21349,7 +22264,7 @@ class TestTrimHelpers:
         for why, trade in cases.items():
             assert backtester._lone_leg(trade, day) is False, why
             assert backtester._fresh_bids(trade, day) is None, why
-            assert backtester._kelly_trim([trade], day, 100.0, 0.75, 0.05) == (
+            assert backtester._kelly_trim([trade], day, 100.0, _trim_k(0.75, 0.05), 0.05) == (
                 backtester._NO_TRIM, None), why
         # Neither paid out: a pair, judged as one
         assert backtester._lone_leg(_held_trade(5000, open_a, open_b), day) is None
@@ -21363,7 +22278,7 @@ class TestTrimHelpers:
         # YES on QA (bid 0.40), NO on QB (bid 0.55); asks are 1 - the other side's bid
         trade = self._pair(5000)
         decision, (sold, per_trade) = backtester._kelly_trim(
-            [trade], _LADDER_M2, 10_000.0, 0.75, 0.20)
+            [trade], _LADDER_M2, 10_000.0, _trim_k(0.75, 0.20), 0.20)
         win = config.held_pair_win_prob("time_series", 1 - 0.58, 1 - 0.40, 1 - 0.55, 1 - 0.44,
                                         0.75)
         top = 0.40 + 0.55 - fee_per_pair_approx(0.40, 0.55)
@@ -21385,7 +22300,8 @@ class TestTrimHelpers:
         top = 0.40 + 0.55 - fee_per_pair_approx(0.40, 0.55)
         sells = {}
         for k in (0.75, 0.5):
-            decision, _sale = backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, k, 1.0)
+            decision, _sale = backtester._kelly_trim([trade], _LADDER_M2, 10_000.0,
+                                                     _trim_k(k, 1.0), 1.0)
             win = config.held_pair_win_prob("time_series", 1 - 0.58, 1 - 0.40, 1 - 0.55,
                                             1 - 0.44, k)
             assert config.kelly_hold_fraction(win, top) < 0.9   # below the position's share
@@ -21397,14 +22313,15 @@ class TestTrimHelpers:
 
     def test_a_time_series_pair_is_capped_by_the_size_cap_alone(self):
         trade = self._pair(5000)
-        loose, _ = backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, 0.75, 1.0)
-        tight, _ = backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, 0.75, 0.10)
+        loose, _ = backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, _trim_k(0.75, 1.0), 1.0)
+        tight, _ = backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, _trim_k(0.75, 0.10),
+                                          0.10)
         assert tight.sell > loose.sell
 
     def test_a_thin_ladder_sells_no_more_than_it_holds(self):
         model = _ladder_model(((0.0, 100.0), (0.01, 200.0)))
         decision, (sold, _per_trade) = backtester._kelly_trim(
-            [self._pair(5000, model)], _LADDER_M2, 10_000.0, 0.75, 0.05)
+            [self._pair(5000, model)], _LADDER_M2, 10_000.0, _trim_k(0.75, 0.05), 0.05)
         # The modeled bids hold 300 contracts a market
         assert decision.sell == 300 and sold == [300]
 
@@ -23632,7 +24549,7 @@ class TestLoneLegTrim:
                           volume_ahead_checkpoints=[1_000.0], volume_share=_SHARE)
         assert (paid.volume_cap_at(day), open_b.volume_cap_at(day)) == (0, 100)
         decision, (sold, ((_value, fees, prices),)) = backtester._kelly_trim(
-            [_held_trade(3000, paid, open_b)], day, 10_000.0, 0.75, 0.20)
+            [_held_trade(3000, paid, open_b)], day, 10_000.0, _trim_k(0.75, 0.20), 0.20)
         assert decision.sell == 100 and sold == [100]
         assert prices == (None, 0.75) and fees == fee_leg_exact(100, 0.75)
 
@@ -23667,7 +24584,7 @@ class TestLoneLegTrim:
             3000, 10_000.0, win, 0.20, top,
             lambda count: _sale_value(count, ("paid", 0.0), ("bid", 0.75))).sell == 286
         decision, (sold, ((value, fees, prices),)) = backtester._kelly_trim(
-            [trade], day, 10_000.0, 0.75, 0.20)
+            [trade], day, 10_000.0, _trim_k(0.75, 0.20), 0.20)
         assert decision.sell == 192 and sold == [192]
         average = _walk_average(0.75, 192, levels)
         assert average == pytest.approx(139.40 / 192, abs=1e-12)
@@ -24516,6 +25433,1495 @@ class TestRebalanceUntil:
         assert calls == [7]
 
 
+# ─── Per-category k in the simulation (DR-81) ────────────────────────────────
+
+
+def _filed_under(records: list[dict], category: str = "Economics") -> dict:
+    """
+    Build a /series listing that files every record's series under one category.
+
+    In the shape historical.load_series_categories gives (series ticker ->
+    (listed category, tags)), keyed by the series of each record's market A,
+    the market a pair is filed by (backtester._record_category).
+
+    Args:
+        records (list[dict]): Prepared records (_ladder_record's shape).
+        category (str): The category every series is listed under.
+
+    Returns:
+        dict: The listing.
+    """
+    return {historical.series_ticker(rec["entry"]["mA"]["event_ticker"]): (category, ())
+            for rec in records}
+
+
+def _tables(table_on, all_time: config.KTable) -> SimpleNamespace:
+    """
+    Build a stand-in for _simulate_at_discount's day_tables.
+
+    The simulation reads only table_on(day) and all_time, so any object with
+    the two will do (backtester._DayTables is the package's own).
+
+    Args:
+        table_on (Callable[[date], config.KTable | None]): The table each day reads.
+        all_time (config.KTable): The table the run is named by.
+
+    Returns:
+        SimpleNamespace: The stand-in.
+    """
+    return SimpleNamespace(table_on=table_on, all_time=all_time)
+
+
+class TestPerCategoryKSimulation:
+    """_simulate_at_discount(day_tables=...): per-category k in the
+    backtest's simulation (DR-81). Each pair is bought, added to and trimmed
+    at its own k: the cell of the day's table (day_tables.table_on) for its
+    Kalshi category in the band of its mid spread
+    (config.pair_interval_discount), never the run's k. Each record is filed
+    once, by the listing handed in (series_categories, _record_category). A
+    day with no table still pays out, but buys, adds to and trims nothing. A
+    run given tables takes only entries found under the rules per-category k
+    holds fixed.
+
+    The fixtures are the trim's and the add-on's own: TestTrimToKelly's pair
+    (YES SA / NO SB), whose bids rise on Mondays 2 and 3, so it is trimmed
+    there, and TestAddOnWaitsForAMove's pair (YES PA / NO PB), added to on
+    Mondays 2 and 3. Every run is at the rules per-category k holds: tier
+    floors off, band 0-1, no "Skip if closing within", no selling, any price
+    move."""
+
+    _START = date(2026, 1, 1)
+    _END = date(2026, 4, 1)
+    _BALANCE = 10_000.0
+
+    @staticmethod
+    def _rebalanced() -> list[dict]:
+        """
+        Build TestTrimToKelly's pair, quoted on Mondays 1-3, and TestAddOnWaitsForAMove's pair.
+
+        Each pair's later market is given a scheduled close
+        (TestRebalanceUntil._matures), which changes no price and no payout,
+        so each "Rebalance until" choice holds back something else: SB
+        closes 01-20 (8 days after Monday 2, 1 day after Monday 3) and PB
+        01-19 (7 days after Monday 2, 0 after Monday 3); SA and PA close
+        01-15, before them.
+
+        Returns:
+            list[dict]: The two records, quoted.
+        """
+        records = [*TestTrimToKelly()._records((_LADDER_M1, _LADDER_M2, _LADDER_M3)),
+                   *TestAddOnWaitsForAMove._pair(TestAddOnWaitsForAMove._MONDAYS)]
+        return TestRebalanceUntil._matures(records, SA="2026-01-15", SB="2026-01-20",
+                                           PA="2026-01-15", PB="2026-01-19")
+
+    @staticmethod
+    def _bought_and_later() -> list[dict]:
+        """
+        Build TestTrimToKelly's pair, quoted on Monday 1 alone, and a second pair on Monday 3.
+
+        The first (YES SA / NO SB) is bought on Monday 1 and, with no cap,
+        trimmed on later Mondays as its bids move (Monday 2 0.28 / 0.55,
+        Monday 3 0.29 / 0.62, Monday 4 0.23 / 0.50). The second (YES OA /
+        NO OB) qualifies on Monday 3 only. Monday 4 (01-26) has no
+        candidate and comes after the last purchase.
+
+        Returns:
+            list[dict]: The two records, quoted.
+        """
+        suite = TestTrimToKelly._SUITE
+        other = _ladder_record(_ladder_market("OA", "EVO-1", "2026-02-10"),
+                               _ladder_market("OB", "EVO-2", "2026-03-20"), "other",
+                               (_LADDER_M3,))
+        candles = dict(suite._candles(), OA=[_candle(_ck(_LADDER_M3), 0.20, 0.82)],
+                       OB=[_candle(_ck(_LADDER_M3), 0.60, 0.42)])
+        return _quoted([suite._record(), other], candles)
+
+    def _sim(self, records, *, cap: float = 0.20, **kw):
+        """
+        Simulate at the rules per-category k holds, from 2026-01-01 with $10,000.
+
+        Args:
+            records (list[dict]): The prepared records.
+            cap (float): The size cap, as a fraction of the portfolio value.
+            **kw: Every other keyword of _simulate_at_discount (k,
+                day_tables, series_categories, rebalancing).
+
+        Returns:
+            backtester.SweepPoint: The run.
+        """
+        return backtester._simulate_at_discount(
+            records, self._START, self._BALANCE, size_cap=cap, end_date=self._END,
+            tier_floors=False, spread_band=(0.0, 1.0), **kw)
+
+    @staticmethod
+    def _trimmed(point) -> list[date]:
+        """
+        List the day of each part a Kelly trim sold (these runs never sell otherwise).
+
+        Args:
+            point (backtester.SweepPoint): The run.
+
+        Returns:
+            list[date]: Each sold part's exit date, in the run's order.
+        """
+        return [t.exit_date for t in point.trades if t.sold]
+
+    @staticmethod
+    def _added(point) -> list[date]:
+        """
+        List the day of each add-on.
+
+        Args:
+            point (backtester.SweepPoint): The run.
+
+        Returns:
+            list[date]: Each add-on's entry date, in the run's order.
+        """
+        return [t.entry_date for t in point.trades if t.add_on]
+
+    @staticmethod
+    def _label(point_cap: float, rest: str = "") -> str:
+        """
+        Name a run as its completion line does, by the run's table and its cap.
+
+        Args:
+            point_cap (float): The run's size cap; backtester.BUDGET_FRACTION is not named.
+            rest (str): What follows the cap (", rebalancing", ...).
+
+        Returns:
+            str: The label after "per-category k (table <digest>)".
+        """
+        named = ("" if point_cap == backtester.BUDGET_FRACTION
+                 else f", {backtester._cap_label(point_cap)}")
+        return f", band 0-1 with the tier floors off, all{named}{rest}"
+
+    @staticmethod
+    def _k_of(table: config.KTable, trade) -> float:
+        """
+        Read the k a table gives a trade at its entry quotes.
+
+        Args:
+            table (config.KTable): The table.
+            trade (backtester.BacktestTrade): The trade, filed under its kalshi_category.
+
+        Returns:
+            float: The cell's k for the trade's category, in the band of its
+                entry Monday's mid spread.
+        """
+        spread = time_series_mid_spread(trade.entry_pA, trade.entry_nA, trade.entry_pB,
+                                        trade.entry_nB)
+        return table.lookup(trade.kalshi_category, spread).k
+
+    # ── A constant table is the single k at its k ──
+
+    @pytest.mark.parametrize("rebalance, until, trimmed_on, added_on", [
+        # Rebalancing off: bought and held
+        (False, None, [], []),
+        # Until maturity: SA/SB trimmed and PA/PB added to on Mondays 2 and 3
+        (True, None, [_LADDER_M2, _LADDER_M3], [_LADDER_M2, _LADDER_M3]),
+        # Until 1 day: PB's 0 days on Monday 3 hold that add-on back
+        (True, 1, [_LADDER_M2, _LADDER_M3], [_LADDER_M2]),
+        # Until 7 days: SB's 1 day on Monday 3 holds that trim back too
+        (True, 7, [_LADDER_M2], [_LADDER_M2]),
+    ], ids=["rebalance no", "until maturity", "until 1 day", "until 7 days"])
+    def test_a_constant_table_is_the_single_k_at_its_k(self, caplog, rebalance, until,
+                                                       trimmed_on, added_on):
+        # Every day reads one table whose every cell is 0.55, in a run whose
+        # own k is 0.80: it is the single-k run at 0.55 in every trade and
+        # every day of its curve. Since 0.80 is not 0.55, any step still
+        # reading the run's k would show here. At a 50% cap what the trims
+        # and add-ons come to depends on k, not on the cap alone (at 20% the
+        # cap decides every trim, whatever k a trim reads)
+        table = make_k_table(0.55, categories=("Economics",))
+        listing = _filed_under(self._rebalanced())
+        options = ({"add_to_held": True, "trim_to_kelly": True,
+                    "rebalance_min_days_to_maturity": until} if rebalance else {})
+        with caplog.at_level(logging.INFO):
+            point = self._sim(self._rebalanced(), cap=0.50, k=0.80,
+                              day_tables=_tables(lambda day: table, table),
+                              series_categories=listing, **options)
+        single = self._sim(self._rebalanced(), cap=0.50, k=0.55, series_categories=listing,
+                           **options)
+        # Add-ons and trims really happened, each where its choice allows
+        assert self._trimmed(point) == trimmed_on
+        assert self._added(point) == added_on
+        assert {t.ticker_a for t in point.trades} == {"SA", "PA"}
+        TestRebalanceUntil._same(dc_replace(point, k=single.k, category_k_digest=None), single)
+        # Each trade was sized at the cell's k and filed under the listing's category
+        assert {(t.interval_discount, t.kalshi_category) for t in point.trades} == {
+            (0.55, "Economics")}
+        # The run's own k is kept on the point, and the run is named by its table
+        assert (point.k, single.k) == (0.80, 0.55)
+        assert (point.category_k_digest, single.category_k_digest) == (table.digest, None)
+        rest = ", rebalancing" + ("" if until is None else backtester._until_label(until)) \
+            if rebalance else ""
+        assert (f"Backtest complete at per-category k (table {table.digest})"
+                f"{self._label(0.50, rest)}:") in caplog.text
+        assert "k=0.800" not in caplog.text
+        # At the run's own k the run is another one
+        own = self._sim(self._rebalanced(), cap=0.50, k=0.80, series_categories=listing,
+                        **options)
+        assert [astuple(t) for t in own.trades] != [astuple(t) for t in point.trades]
+
+    # ── Walk-forward tables: each day reads its own ──
+
+    def test_each_trade_is_sized_at_its_entry_monday_s_table_and_trimmed_at_the_day_s(
+            self, caplog):
+        # k 0.3 before Monday 2 and 0.9 from it, with no cap: SA/SB is bought
+        # on Monday 1 at 0.3 and OA/OB on Monday 3 at 0.9; the all-time table
+        # (0.6) names the run and sizes nothing
+        low = make_k_table(0.3, categories=("Economics",), built_from="before Monday 2")
+        high = make_k_table(0.9, categories=("Economics",), built_from="from Monday 2")
+        every = make_k_table(0.6, categories=("Economics",), built_from="all time")
+        listing = _filed_under(self._bought_and_later())
+
+        def from_monday_2(day: date) -> config.KTable:
+            """0.3 before Monday 2, 0.9 from it."""
+            return low if day < _LADDER_M2 else high
+
+        with caplog.at_level(logging.INFO):
+            point = self._sim(self._bought_and_later(), cap=1.0, k=0.80, trim_to_kelly=True,
+                              day_tables=_tables(from_monday_2, every),
+                              series_categories=listing)
+        bought = [(t.ticker_a, t.entry_date, t.interval_discount)
+                  for t in point.trades if not t.sold]
+        assert bought == [("SA", _LADDER_M1, 0.3), ("OA", _LADDER_M3, 0.9)]
+        # Every trade, each part a trim sold included, at its entry Monday's cell
+        for trade in point.trades:
+            assert trade.interval_discount == self._k_of(from_monday_2(trade.entry_date), trade)
+        assert point.category_k_digest == every.digest
+        assert (f"Backtest complete at per-category k (table {every.digest})"
+                f"{self._label(1.0, ', trimming to Kelly')}:") in caplog.text
+
+        # Monday 4 has no candidate and comes after the last purchase. Back at
+        # 0.3 from Monday 4 alone, the run is the same up to it and trims
+        # another count there: Monday 4's trim read Monday 4's table
+        def back_to_low(day: date) -> config.KTable:
+            """0.9 from Monday 2 to Monday 3, 0.3 before and after."""
+            return high if _LADDER_M2 <= day < _M4 else low
+
+        other = self._sim(self._bought_and_later(), cap=1.0, k=0.80, trim_to_kelly=True,
+                          day_tables=_tables(back_to_low, every), series_categories=listing)
+        assert not any(t.entry_date == _M4 for t in point.trades)
+        assert max(t.entry_date for t in point.trades) == _LADDER_M3
+
+        def before_monday_4(run) -> tuple:
+            """The run's purchases and every part it sold before Monday 4."""
+            return (sum(t.n for t in run.trades if t.ticker_a == "SA"),
+                    [astuple(t) for t in run.trades
+                     if t.ticker_a == "OA" or (t.sold and t.exit_date < _M4)])
+
+        assert before_monday_4(point) == before_monday_4(other)
+        assert self._trimmed(point).count(_LADDER_M2) == 1
+        sold_on_m4 = [sum(t.n for t in run.trades if t.sold and t.exit_date == _M4)
+                      for run in (point, other)]
+        assert sold_on_m4[0] > 0 and sold_on_m4[0] != sold_on_m4[1]
+
+    def test_before_100_candidates_have_settled_a_monday_reads_the_all_time_table(self):
+        # A real _DayTables. 100 candidates settle one a day up to 01-08 (10
+        # of them in between: k-hat 0.1 / 0.5 = 0.2), and 50 more from 02-01
+        # (20 in between): the all-time table reads 30 / 150 / 0.5 = 0.4.
+        # Monday 1 (01-05) knows 96 and reads the all-time table; Monday 3
+        # (01-19) knows the 100 and reads the walk-forward one
+        start, later = date(2025, 10, 1), date(2026, 2, 1)
+        observations = [
+            *(_k_obs(0.5, i % 10 == 0, f"KXECO-{i}", known_on=start + timedelta(days=i))
+              for i in range(100)),
+            *(_k_obs(0.5, i % 5 < 2, f"KXECO-L{i}", known_on=later + timedelta(days=i))
+              for i in range(50))]
+        listing = {**_K_LISTING, **_filed_under(self._bought_and_later())}
+        days = backtester._DayTables(observations, listing, built_from="test")
+        assert days.first_walk_forward_day == date(2026, 1, 9)
+        assert not days.walk_forward_on(_LADDER_M1) and days.walk_forward_on(_LADDER_M3)
+        asked = []
+        real_table_on = days.table_on
+
+        def table_on(day: date) -> config.KTable | None:
+            """The real table_on, recording each day the simulation asks for."""
+            asked.append(day)
+            return real_table_on(day)
+
+        days.table_on = table_on
+        point = self._sim(self._bought_and_later(), k=0.80, day_tables=days,
+                          series_categories=listing)
+        first, second = point.trades
+        assert (first.ticker_a, first.entry_date, second.ticker_a, second.entry_date) == (
+            "SA", _LADDER_M1, "OA", _LADDER_M3)
+        assert {_LADDER_M1, _LADDER_M3} <= set(asked)
+        all_time_k = self._k_of(days.all_time, first)
+        walk_forward_k = self._k_of(real_table_on(_LADDER_M3), second)
+        assert (all_time_k, walk_forward_k) == (pytest.approx(0.4), pytest.approx(0.2))
+        assert (first.interval_discount, second.interval_discount) == (all_time_k,
+                                                                         walk_forward_k)
+        # ... where the all-time table would have given the second another k
+        assert self._k_of(days.all_time, second) != walk_forward_k
+        assert point.category_k_digest == days.all_time.digest
+
+    def test_cap_free_from_reads_the_smallest_k_of_every_table_the_run_read(self):
+        # A pair that walks a modeled book on Monday 1 (TestWalkedTradeParity's
+        # quotes) and is quoted again on Monday 2, where it does not pass. With
+        # a walked book the live search stops moving at round(1 - k, 12)
+        # (config.max_kelly_fraction), which with a table reads its smallest k
+        def walked() -> list[dict]:
+            """OA/OB on Monday 1 (0.20 / 0.60 / 0.40) and Monday 2 (0.20 / 0.25 / 0.80)."""
+            rec = _ladder_record(_ladder_market("OA", "EVO-1", "2026-03-20"),
+                                 _ladder_market("OB", "EVO-2", "2026-03-20"), "o",
+                                 [(_LADDER_M1, 0.20, 0.60, 0.40),
+                                  (_LADDER_M2, 0.20, 0.25, 0.80)])
+            candles = {"OA": [_vol_candle(day, 0.20, 0.80) for day in (_LADDER_M1, _LADDER_M2)],
+                       "OB": [_vol_candle(_LADDER_M1, 0.60, 0.40),
+                              _vol_candle(_LADDER_M2, 0.25, 0.80)]}
+            return _walked([rec], candles, _walk_model())
+
+        listing = _filed_under(walked())
+        table = make_k_table(0.55, categories=("Economics",))
+        lower = make_k_table(0.30, categories=("Economics",), built_from="from Monday 2")
+        single = self._sim(walked(), k=0.55, series_categories=listing)
+        point = self._sim(walked(), k=0.80, day_tables=_tables(lambda day: table, table),
+                          series_categories=listing)
+        assert [t.book_walked for t in point.trades] == [True]
+        # One table at 0.55: the single k's own figure at 0.55, never the run's 0.80
+        assert point.cap_free_from == single.cap_free_from == 0.45 > point.peak_kelly_fraction
+        assert self._sim(walked(), k=0.80, series_categories=listing).cap_free_from == 0.2
+        # Monday 2's table, read by the Kelly gate though the pair does not
+        # pass there, is the smallest the run read
+        both = self._sim(walked(), k=0.80, series_categories=listing,
+                         day_tables=_tables(lambda day: table if day < _LADDER_M2 else lower,
+                                            table))
+        assert [astuple(t) for t in both.trades] == [astuple(t) for t in point.trades]
+        assert both.cap_free_from == 0.7
+
+    # ── A day with no table ──
+
+    @staticmethod
+    def _with_a_payout_and_a_late_pair() -> list[dict]:
+        """
+        Build TestTrimToKelly's pair, a pair that pays out on Monday 2, a pair on Mondays 2-3, and TestAddOnWaitsForAMove's pair.
+
+        SA/SB is bought on Monday 1 and trimmed past a 20% cap; EA/EB is
+        bought on Monday 1 and both its markets pay out on 01-12 (Monday 2);
+        XA/XB qualifies on Mondays 2 and 3; PA/PB is bought on Monday 1 and
+        wants more on Mondays 2 and 3.
+
+        Returns:
+            list[dict]: The four records, quoted.
+        """
+        suite = TestTrimToKelly._SUITE
+        early = _ladder_record(_ladder_market("EA", "EVE-1", "2026-01-12"),
+                               _ladder_market("EB", "EVE-2", "2026-01-12"), "early",
+                               (_LADDER_M1,))
+        late = _ladder_record(_ladder_market("XA", "EVX-1", "2026-02-10"),
+                              _ladder_market("XB", "EVX-2", "2026-03-20"), "late",
+                              (_LADDER_M2, _LADDER_M3))
+        candles = dict(suite._candles(), EA=[_candle(_ck(_LADDER_M1), 0.20, 0.82)],
+                       EB=[_candle(_ck(_LADDER_M1), 0.60, 0.42)],
+                       XA=[_candle(_ck(day), 0.20, 0.82) for day in (_LADDER_M2, _LADDER_M3)],
+                       XB=[_candle(_ck(day), 0.60, 0.42) for day in (_LADDER_M2, _LADDER_M3)])
+        return [*_quoted([suite._record(), early, late], candles),
+                *TestAddOnWaitsForAMove._pair(TestAddOnWaitsForAMove._MONDAYS)]
+
+    def test_a_day_with_no_table_buys_adds_and_trims_nothing_but_still_pays_out(self):
+        table = make_k_table(0.55, categories=("Economics",))
+        listing = _filed_under(self._with_a_payout_and_a_late_pair())
+        runs = {}
+        for name, table_on in (("every day", lambda day: table),
+                               ("none on Monday 2",
+                                lambda day: None if day == _LADDER_M2 else table)):
+            runs[name] = self._sim(self._with_a_payout_and_a_late_pair(), k=0.80,
+                                   add_to_held=True, trim_to_kelly=True,
+                                   day_tables=_tables(table_on, table),
+                                   series_categories=listing)
+        every, gap = runs["every day"], runs["none on Monday 2"]
+        # With a table every day, Monday 2 buys XA/XB, adds to PA/PB and trims SA/SB
+        assert ("XA", _LADDER_M2) in [(t.ticker_a, t.entry_date) for t in every.trades]
+        assert _LADDER_M2 in self._added(every) and _LADDER_M2 in self._trimmed(every)
+        # With none that Monday it does none of the three ...
+        assert not any(t.entry_date == _LADDER_M2 for t in gap.trades)
+        assert _LADDER_M2 not in self._trimmed(gap)
+        # ... while EA/EB still pays out there in full
+        (paid,) = [t for t in gap.trades if t.ticker_a == "EA"]
+        assert paid.exit_date == _LADDER_M2 and paid.actual_payoff == paid.n
+        # XA/XB, refused on Monday 2, is bought on its next passing Monday
+        # (DR-75), and Monday 3 adds to PA/PB and trims SA/SB
+        assert [(t.ticker_a, t.entry_date) for t in gap.trades if t.ticker_a == "XA"] == [
+            ("XA", _LADDER_M3)]
+        assert self._added(gap) == [_LADDER_M3] and self._trimmed(gap) == [_LADDER_M3]
+
+    def test_a_checkpoint_with_no_candidate_and_no_table_trims_nothing(self):
+        # SA/SB alone, bought on Monday 1: Mondays 2 and 3 have no candidate
+        table = make_k_table(0.55, categories=("Economics",))
+        listing = _filed_under(TestTrimToKelly()._records())
+        trims = {}
+        for name, table_on in (("every day", lambda day: table),
+                               ("none on Monday 2",
+                                lambda day: None if day == _LADDER_M2 else table)):
+            trims[name] = self._trimmed(self._sim(
+                TestTrimToKelly()._records(), k=0.80, trim_to_kelly=True,
+                day_tables=_tables(table_on, table), series_categories=listing))
+        assert trims == {"every day": [_LADDER_M2, _LADDER_M3],
+                         "none on Monday 2": [_LADDER_M3]}
+
+    def test_a_table_gone_by_the_time_the_walk_reaches_its_day_buys_nothing(self):
+        # The Kelly gate passed SA/SB on Monday 1 at that day's table; when
+        # the walk reaches Monday 1 the day reads none (a table_on that
+        # answers each day once): nothing is sized or bought
+        table = make_k_table(0.55, categories=("Economics",))
+        records = TestTrimToKelly()._records()
+        asked: set[date] = set()
+
+        def once(day: date) -> config.KTable | None:
+            """The table the first time a day is asked for, None after."""
+            first = day not in asked
+            asked.add(day)
+            return table if first else None
+
+        point = self._sim(records, k=0.80, day_tables=_tables(once, table),
+                          series_categories=_filed_under(records))
+        assert point.trades == []
+        assert set(point.equity_df["portfolio_value"]) == {self._BALANCE}
+        # The same run with the table every day buys the pair
+        assert self._sim(TestTrimToKelly()._records(), k=0.80,
+                         day_tables=_tables(lambda day: table, table),
+                         series_categories=_filed_under(records)).trades
+
+    def test_with_no_table_on_any_day_nothing_is_bought(self):
+        table = make_k_table(0.55, categories=("Economics",))
+        records = self._rebalanced()
+        point = self._sim(records, k=0.80, add_to_held=True, trim_to_kelly=True,
+                          day_tables=_tables(lambda day: None, table),
+                          series_categories=_filed_under(records))
+        assert point.trades == []
+        assert set(point.equity_df["portfolio_value"]) == {self._BALANCE}
+
+    # ── A pair with no Kalshi category ──
+
+    def test_a_pair_with_no_category_is_bought_only_at_a_single_k(self):
+        # The listing files SA/SB's series and lacks PA/PB's
+        table = make_k_table(0.55, categories=("Economics",))
+        records = self._rebalanced()
+        listing = _filed_under(records[:1])
+        assert historical.listed_category("EVA-1", listing) is None
+        options = {"add_to_held": True, "trim_to_kelly": True}
+        point = self._sim(self._rebalanced(), k=0.80, day_tables=_tables(lambda day: table,
+                                                                          table),
+                          series_categories=listing, **options)
+        single = self._sim(self._rebalanced(), k=0.55, series_categories=listing, **options)
+        # With the tables, PA/PB is never bought, so never added to or
+        # trimmed; SA/SB still is
+        assert {t.ticker_a for t in point.trades} == {"SA"}
+        assert self._trimmed(point)
+        # At a single k it is bought and added to, recorded with no category
+        unlisted = [t for t in single.trades if t.ticker_a == "PA"]
+        assert unlisted and any(t.add_on for t in unlisted)
+        assert {t.kalshi_category for t in unlisted} == {None}
+        assert {t.kalshi_category for t in single.trades if t.ticker_a == "SA"} == {"Economics"}
+        # With no listing at all, a run with tables buys nothing
+        for none in (None, {}):
+            assert self._sim(self._rebalanced(), k=0.80, series_categories=none,
+                             day_tables=_tables(lambda day: table, table), **options).trades == []
+
+    def test_a_held_pair_with_no_category_is_never_trimmed_with_a_table(self):
+        # TestTrimHelpers' pair, which a single-k trim at 0.75 and a 20% cap
+        # sells part of
+        trade = TestTrimHelpers()._pair(5000)
+        table = make_k_table(0.75, categories=("Economics",))
+        settings = LiveSettings(**config.CATEGORY_K_FIXED_TOGGLES, interval_discount=0.5,
+                                size_cap=0.20, rebalance=True, category_k=table)
+        single = backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, _trim_k(0.75, 0.20),
+                                        0.20)
+        assert single[1] is not None
+        # Filed under a category (the table's own row, or one it lacks, which
+        # reads its band's cell), it sells what the single k sells
+        for category in ("Economics", "Sports"):
+            assert backtester._kelly_trim([dc_replace(trade, kalshi_category=category)],
+                                          _LADDER_M2, 10_000.0, settings, 0.20) == single
+        # With none, the table gives it no k: nothing is sold
+        assert backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, settings, 0.20) == (
+            backtester._NO_TRIM, None)
+        # ... while a single-k run trims it whatever its category
+        assert backtester._kelly_trim([trade], _LADDER_M2, 10_000.0,
+                                      dc_replace(settings, category_k=None), 0.20) \
+            == backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, _trim_k(0.5, 0.20), 0.20)
+
+    def test_a_trim_takes_the_day_s_settings_never_a_bare_k(self):
+        trade = TestTrimHelpers()._pair(5000)
+        for bare in (0.75, None, "0.75"):
+            with pytest.raises(TypeError, match="LiveSettings"):
+                backtester._kelly_trim([trade], _LADDER_M2, 10_000.0, bare, 0.20)
+
+    # ── The rules a run with tables takes ──
+
+    @pytest.mark.parametrize("changes, named", [
+        ({"tier_floors": True}, ["tier_floors must be False, got True"]),
+        ({"spread_band": (0.0, 0.5)}, ["spread_band must be (0.0, 1.0), got (0.0, 0.5)"]),
+        ({"buy_min_days_to_close": 7}, ["buy_min_days_to_close must be None, got 7"]),
+        ({"buy_min_days_to_close": 0}, ["buy_min_days_to_close must be None, got 0"]),
+        ({"sell_at": 0.5}, ["sell_at must be None, got 0.5"]),
+        ({"sell_at": 0.5, "sell_min_days": 3},
+         ["sell_at must be None, got 0.5", "sell_min_days must be None, got 3"]),
+        ({"trim_to_kelly": True, "min_move": 0.05}, ["min_move must be None, got 0.05"]),
+        ({"tier_floors": True, "spread_band": (0.2, 1.0)},
+         ["tier_floors must be False, got True",
+          "spread_band must be (0.0, 1.0), got (0.2, 1.0)"]),
+    ], ids=["tier floors on", "a band", "skip 7 days", "skip 0 days", "a sell level",
+            "sell days", "a price move", "two at once"])
+    def test_a_run_with_tables_refuses_entries_found_under_other_rules(self, changes, named):
+        table = make_k_table(0.55, categories=("Economics",))
+
+        def never(day: date) -> config.KTable:
+            """A table_on the refusal must come before."""
+            raise AssertionError(f"a table was read for {day}")
+
+        records = TestTrimToKelly()._records()
+        options = {"tier_floors": False, "spread_band": (0.0, 1.0), **changes}
+        with pytest.raises(ValueError) as refused:
+            backtester._simulate_at_discount(
+                records, self._START, self._BALANCE, k=0.80, end_date=self._END,
+                day_tables=_tables(never, table), series_categories=_filed_under(records),
+                **options)
+        message = str(refused.value)
+        assert message.startswith("per-category k (day_tables) takes entries found under "
+                                  "its own rules only: ")
+        assert message.split(": ", 1)[1].split("; ") == named
+        # The same entries at a single k are not refused
+        backtester._simulate_at_discount(records, self._START, self._BALANCE, k=0.80,
+                                         end_date=self._END, **options)
+
+    def test_a_run_with_tables_needs_an_all_time_table(self):
+        table = make_k_table(0.55, categories=("Economics",))
+        records = TestTrimToKelly()._records()
+        with pytest.raises(ValueError, match="day_tables.all_time must be a table, got None"):
+            self._sim(records, k=0.80, day_tables=_tables(lambda day: table, None),
+                      series_categories=_filed_under(records))
+
+    # ── One filing rule for a candidate and its observation ──
+
+    def test_a_record_and_its_k_hat_observation_are_filed_in_the_same_row(self):
+        # Every record of the calibration's mixed population, the ladder
+        # fixtures here and records with a blank, missing or non-text event
+        # ticker or a series listed with a blank category: each record that
+        # makes an observation is filed where its observation is, under any
+        # listing
+        records = [*TestCalibrationObservationsAreCarried()._mixed_entries(),
+                   *self._rebalanced(), *self._with_a_payout_and_a_late_pair(),
+                   _cal_entry(3, 0.10, 0.70, "no", "yes"),
+                   _cal_entry(3, 0.10, 0.70, "no", "yes", event_ticker=12345),
+                   _cal_entry(3, 0.10, 0.70, "no", "yes", event_ticker=""),
+                   _cal_entry(3, 0.10, 0.70, "no", "yes", event_ticker="KXBLANK-1")]
+        listing = {"KXSPACEX": ("Science and Technology", ()), "KXFED": ("Economics", ()),
+                   "EVS": ("Economics", ()), "EVE": ("Financials", ()),
+                   "KXBLANK": ("", ())}
+        filed = []
+        for series_categories in (listing, None, {}):
+            for rec in records:
+                calibration = _interval_calibration([rec])
+                if calibration is None or not calibration.observations:
+                    continue
+                (observation,) = calibration.observations
+                category = backtester._record_category(rec["entry"], series_categories)
+                assert category == backtester._observation_category(observation,
+                                                                    series_categories)
+                filed.append(category)
+        # Listed, blank-listed, unlisted and unreadable tickers all came up
+        assert {"Science and Technology", "Economics", "Financials", "Uncategorised",
+                None} <= set(filed)
+        assert len(filed) >= 3 * 12
+
+    # ── Each day's settings are the simulation's own ──
+
+    def test_every_sizing_and_trim_is_handed_the_simulation_s_own_settings(self, monkeypatch):
+        handed: dict[str, list] = {"_size_trade": [], "_kelly_trim": []}
+        for name in handed:
+            real = getattr(backtester, name)
+
+            def spy(*args, _real=real, _name=name, **kwargs):
+                """Record the settings handed to the real function, then call it."""
+                bound = inspect.signature(_real).bind(*args, **kwargs)
+                handed[_name].append(bound.arguments["settings"])
+                return _real(*args, **kwargs)
+
+            monkeypatch.setattr(backtester, name, spy)
+        rebalance = {"add_to_held": True, "trim_to_kelly": True}
+        # The settings the simulation builds from its own arguments
+        own = LiveSettings(tier_floors=False, spread_band=(0.0, 1.0), interval_discount=0.80,
+                           size_cap=0.20, rebalance=True)
+
+        # A single-k run hands every step that one object
+        self._sim(self._rebalanced(), k=0.80, series_categories=None, **rebalance)
+        assert handed["_size_trade"] and handed["_kelly_trim"]
+        every = handed["_size_trade"] + handed["_kelly_trim"]
+        assert len({id(settings) for settings in every}) == 1
+        assert every[0] == own and type(every[0]) is LiveSettings
+
+        # With tables, each is a copy of it holding that day's table, one
+        # copy per table, never settings built elsewhere
+        for spied in handed.values():
+            spied.clear()
+        low = make_k_table(0.55, categories=("Economics",), built_from="before Monday 2")
+        high = make_k_table(0.6, categories=("Economics",), built_from="from Monday 2")
+        self._sim(self._rebalanced(), k=0.80, series_categories=_filed_under(self._rebalanced()),
+                  day_tables=_tables(lambda day: low if day < _LADDER_M2 else high, low),
+                  **rebalance)
+        assert handed["_size_trade"] and handed["_kelly_trim"]
+        every = handed["_size_trade"] + handed["_kelly_trim"]
+        for settings in every:
+            assert type(settings) is LiveSettings
+            for f in fields(LiveSettings):
+                if f.name != "category_k":
+                    assert getattr(settings, f.name) == getattr(own, f.name), f.name
+        assert {id(settings.category_k) for settings in every} == {id(low), id(high)}
+        assert len({id(settings) for settings in every}) == 2
+        # Monday 1 buys at the first table; every trim (Mondays 2 and 3) reads the second
+        assert {id(settings.category_k) for settings in handed["_kelly_trim"]} == {id(high)}
+
+
+# ─── Per-category k's results: its tables, four runs and scores (DR-81) ─────
+
+
+class TestCategoryKResults:
+    """backtester._category_k_results and its place in _sweep_from_candidates
+    (category_k_sweep): per-category k (DR-81) measured on the backtest's own
+    candidates. Its entries are those found under the rules per-category k
+    holds fixed (tier floors off, band 0-1, "Skip if closing within" off),
+    taken from the first source that already holds them (the close family's
+    tier-off entries at "off", else the tier-off family's when the run's own
+    choice is off), else from one scan of its own, and each carries its
+    quotes into Phase 2. From their k-hat observations the run's one
+    _DayTables builds the all-time table and the walk-forward tables. Once
+    100 candidates have settled before the run's last Monday, four runs
+    (Rebalance no, and Rebalance yes until maturity, 1 day and 7 days before
+    it) size, add to and trim each pair at its own k, at the saved live
+    defaults' cap or else the run's own, and the table's forecast is scored
+    against the run's single k over one set of candidates. Before that,
+    nothing is run or scored; without Kalshi's category listing nothing is
+    built at all."""
+
+    _START = date(2026, 1, 1)
+    # A Wednesday: the run's last Monday checkpoint is 03-30
+    _END = date(2026, 4, 1)
+    _LAST_MONDAY = date(2026, 3, 30)
+    _BALANCE = 10_000.0
+    # What every walk-forward and all-time table of a run from _START to _END
+    # says it was built from
+    _BUILT_FROM = ("backtest candidates from 2026-01-01 to 2026-04-01, tier floors off, "
+                   "spread band 0-1, Skip if closing within off")
+
+    @staticmethod
+    def _table(politics: float, sports: float, built_from: str) -> config.KTable:
+        """
+        Build a table whose Politics and Sports cells each read one k of their own in every band.
+
+        Every band's cell (what a category the table lacks, such as
+        Economics, reads) and the overall cell read 0.5.
+
+        Args:
+            politics (float): Every Politics cell's k.
+            sports (float): Every Sports cell's k.
+            built_from (str): The table's built_from line.
+
+        Returns:
+            config.KTable: The table.
+        """
+        def cell(k: float, count: int) -> config.KCell:
+            """One cell measured on count candidates, using its own k."""
+            return config.KCell(count=count, measured=k, k=k, source="own")
+
+        band_count = config.CATEGORY_K_BAND_COUNT
+        return config.KTable(
+            cells=(("Politics", (cell(politics, 40),) * band_count),
+                   ("Sports", (cell(sports, 40),) * band_count)),
+            bands=(cell(0.5, 100),) * band_count, overall=cell(0.5, 500), min_count=12.0,
+            built_from=built_from)
+
+    @staticmethod
+    def _stand_in(observations, **days) -> SimpleNamespace:
+        """
+        Build a stand-in for _DayTables over chosen observations, whose days read chosen tables.
+
+        Its counts follow the real _DayTables' rule: it counts the
+        observations _table_observations keeps (a band and a known_on), in
+        known_on order, and known_before(day) counts those known before the
+        day.
+
+        Args:
+            observations (list[backtester.CalibrationObservation]): The
+                observations the run's tables are built from.
+            **days: all_time, first_walk_forward_day, walk_forward_on and
+                table_on, as _DayTables gives them.
+
+        Returns:
+            SimpleNamespace: The stand-in.
+        """
+        kept = tuple(sorted(backtester._table_observations(observations),
+                            key=lambda o: o.known_on))
+        return SimpleNamespace(candidate_count=len(kept), observations=kept,
+                               known_before=lambda day: sum(1 for o in kept if o.known_on < day),
+                               **days)
+
+    def _results(self, monkeypatch, observations, *, tables=None, live_cap=None,
+                 live_wait: int | None = None, run_cap: float = 0.20, listing=_K_LISTING, calls: list | None = None,
+                 made: list | None = None):
+        """
+        Run _category_k_results over chosen observations, each simulation stubbed.
+
+        _interval_calibration gives the observations; each run is a stub
+        whose curve gains 1% more than the last one's (+1% for Rebalance no,
+        then +2%, +3% and +4%), recorded in calls. With tables, _DayTables is
+        that stand-in, and what it was built from goes into made.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): The test's patcher.
+            observations (list[backtester.CalibrationObservation]): The
+                k-hat observations of the run's entries.
+            tables: A stand-in for the run's _DayTables; None builds the real one.
+            live_cap (float | None): The saved live defaults' per-trade cap.
+            live_wait (int | None): The saved live defaults' wait after a trade, in days.
+            run_cap (float): The run's own per-trade cap.
+            listing (dict | None): Kalshi's /series listing.
+            calls (list | None): Collects each run's (entries, start, balance, keywords).
+            made (list | None): Collects what the stand-in tables were built from.
+
+        Returns:
+            backtester.CategoryKResults | None: The results.
+        """
+        entries = [{"entry": "stand-in"}]
+        calls = [] if calls is None else calls
+
+        def calibration(raw_entries, *, tier_floors=True, **kw):
+            """The chosen observations, for the entries the builder was handed."""
+            assert raw_entries is entries and tier_floors is False and not kw
+            return SimpleNamespace(observations=tuple(observations))
+
+        def simulate(raw_entries, start_date, initial_balance, **kw):
+            """Record one run and give it a curve 1% above the last run's."""
+            calls.append((raw_entries, start_date, initial_balance, kw))
+            end = initial_balance * (1 + 0.01 * len(calls))
+            return backtester.SweepPoint(kw["k"], [], pd.DataFrame(
+                {"portfolio_value": [initial_balance, end]}), size_cap=kw["size_cap"])
+
+        monkeypatch.setattr(backtester, "_interval_calibration", calibration)
+        monkeypatch.setattr(backtester, "_simulate_at_discount", simulate)
+        if tables is not None:
+            def stand_in(handed, series_categories, *, built_from):
+                """The chosen tables, recording what they were built from."""
+                if made is not None:
+                    made.append((tuple(handed), series_categories, built_from))
+                return tables
+
+            monkeypatch.setattr(backtester, "_DayTables", stand_in)
+        return backtester._category_k_results(
+            entries, start_date=self._START, initial_balance=self._BALANCE,
+            end_date=self._END, series_categories=listing, live_cap=live_cap,
+            live_wait=live_wait, run_cap=run_cap, single_k=0.8)
+
+    @staticmethod
+    def _lines(caplog) -> list[tuple[int, str]]:
+        """
+        List every per-category k log record, with its level.
+
+        Args:
+            caplog: pytest's log capture.
+
+        Returns:
+            list[tuple[int, str]]: (level, message) of each record whose
+                message starts "Per-category k".
+        """
+        return [(r.levelno, r.getMessage()) for r in caplog.records
+                if r.getMessage().startswith("Per-category k")]
+
+    # ── No listing, no candidate: nothing is built ──
+
+    @pytest.mark.parametrize("listing", [None, {}], ids=["no listing", "empty listing"])
+    def test_without_kalshi_s_listing_nothing_is_built_and_one_warning_says_so(
+            self, monkeypatch, caplog, listing):
+        # Filed by guesses, a table would not match the category a live pair
+        # reads its k by: nothing is measured, run or scored
+        monkeypatch.setattr(backtester, "_interval_calibration",
+                            lambda *a, **k: pytest.fail("measured without a listing"))
+        monkeypatch.setattr(backtester, "_simulate_at_discount",
+                            lambda *a, **k: pytest.fail("ran without a listing"))
+        with caplog.at_level(logging.INFO):
+            assert backtester._category_k_results(
+                [{}], start_date=self._START, initial_balance=self._BALANCE,
+                end_date=self._END, series_categories=listing, live_cap=None,
+                live_wait=None, run_cap=0.2, single_k=0.8) is None
+        assert self._lines(caplog) == [(
+            logging.WARNING, "Per-category k: no table was built because Kalshi's category "
+                             "listing could not be read; the option is not run")]
+
+    def test_with_no_candidate_a_table_can_count_nothing_is_built(self, monkeypatch, caplog):
+        # A mid spread of 0 has no band, and one with no known_on is on no
+        # day: neither is counted, so there is no table and nothing is run
+        observations = [_k_obs(0.0, True), _k_obs(0.3, False, known_on=None)]
+        with caplog.at_level(logging.INFO):
+            assert self._results(monkeypatch, observations) is None
+        assert self._lines(caplog) == [(
+            logging.INFO, "Per-category k: no table was built: none of the 2 candidates has "
+                          "a mid-spread band and a settlement day the backtest can read")]
+
+    def test_with_no_candidate_at_all_nothing_is_built(self, monkeypatch, caplog):
+        # The option's rules found no candidate whose outcome can be measured
+        with caplog.at_level(logging.INFO):
+            assert self._results(monkeypatch, []) is None
+        assert self._lines(caplog) == [(
+            logging.INFO, "Per-category k: no table was built: its rules found no candidate "
+                          "whose outcome can be measured")]
+
+    def test_a_table_too_large_to_keep_is_not_run_and_one_line_says_why(
+            self, monkeypatch, caplog):
+        # A limit no table fits under (KTable reads config's limit when it is
+        # built): _category_k_table's one WARNING names the size and the
+        # limit, then one line says the option is not run; nothing is run or
+        # scored, and there are no results to keep
+        monkeypatch.setattr(config, "K_TABLE_MAX_BYTES", 100)
+        calls: list = []
+        with caplog.at_level(logging.INFO):
+            assert self._results(monkeypatch, _k_run(120, start=date(2025, 6, 1)),
+                                 calls=calls) is None
+        assert calls == []
+        [(warning_level, warning), line] = self._lines(caplog)
+        assert warning_level == logging.WARNING and "over the 100-byte limit" in warning
+        assert line == (logging.INFO, "Per-category k: not run: the table built from 120 "
+                                      "candidates is too large to keep")
+
+    def test_a_count_is_written_with_its_noun(self):
+        assert backtester._counted(1, "cell", "cells") == "1 cell"
+        assert backtester._counted(0, "cell", "cells") == "0 cells"
+        assert backtester._counted(4812, "candidate", "candidates") == "4,812 candidates"
+
+    # ── 100 settled before the last Monday: the runs and the scores wait for it ──
+
+    @pytest.mark.parametrize("settled", [99, 100])
+    def test_nothing_is_run_or_scored_until_100_settled_before_the_last_monday(
+            self, monkeypatch, caplog, settled):
+        # 99 candidates settle from 2025-12-01 on, one a day; the 100th
+        # settles on the last Monday itself (counted only after it) or the
+        # day before; a 101st, priced on the last Monday, settles after the
+        # run. The real _DayTables counts them
+        observations = [*_k_run(99, start=date(2025, 12, 1)),
+                        _k_obs(0.3, False, "KXPOL-100",
+                               known_on=self._LAST_MONDAY - timedelta(days=settled - 99)),
+                        _k_obs(0.3, True, "KXSPO-101", known_on=date(2026, 4, 20),
+                               entry_on=self._LAST_MONDAY)]
+        calls: list = []
+        with caplog.at_level(logging.INFO):
+            results = self._results(monkeypatch, observations, calls=calls)
+        assert type(results) is backtester.CategoryKResults
+        assert results.table.built_from == self._BUILT_FROM
+        assert (results.candidates, results.table_candidates) == (101, 101)
+        assert (results.last_monday, results.settled_before_last_monday) == (
+            self._LAST_MONDAY, settled)
+        # The walk-forward tables start the day after the 100th settled
+        first = self._LAST_MONDAY + timedelta(days=100 - settled)
+        assert results.first_walk_forward_day == first
+        # The run's 13 Mondays, 01-05 to 03-30: all of them read the all-time
+        # table with 99 settled, all but the last with 100
+        assert results.all_time_mondays == (13 if settled == 99 else 12)
+        assert (results.size_cap, results.cap_source) == (0.20, "the run's own")
+        [(level, line)] = self._lines(caplog)
+        assert level == logging.INFO
+        if settled == 99:
+            # The walk-forward table would never start: every figure would
+            # rest on outcomes that came later, so none is made
+            assert calls == []
+            assert results.runs is None
+            assert (results.table_score_sums, results.single_k_score_sums) == (None, None)
+            assert (results.table_scores, results.single_k_scores) == (None, None)
+            assert results.scored == 0
+            assert line == (
+                "Per-category k: not run: 99 candidates settled before the last Monday, and "
+                f"the walk-forward table needs 100; {backtester._category_k_table_text(results)}"
+                " is kept, with no run and no score")
+        else:
+            assert len(calls) == 4 and list(results.runs) == ["no", "maturity", "1", "7"]
+            # The 101st alone was priced by a walk-forward table
+            assert (results.scored, results.left_all_time) == (1, 100)
+            assert results.table_score_sums is not None
+            assert line.startswith(f"Per-category k: {backtester._category_k_table_text(results)}"
+                                   "; ")
+            assert "walk-forward tables from 2026-03-30, once 100 had settled (12 Mondays " \
+                   "used the all-time table)" in line
+
+    # ── The scores: one scored set, one forecast definition ──
+
+    def test_the_scores_are_the_hand_worked_ones(self, monkeypatch, caplog):
+        d0, d1, d2, d3 = date(2026, 1, 5), date(2026, 2, 2), date(2026, 3, 2), date(2026, 3, 16)
+        # Two walk-forward tables, the first read from 02-02 and the second
+        # from 03-02, and none on 03-16; the all-time table, read before
+        # 02-02, has Politics at k 0 and Sports at k 1
+        before = self._table(0.3, 0.6, "before 03-02")
+        after = self._table(0.9, 0.4, "from 03-02")
+        every = self._table(0.0, 1.0, self._BUILT_FROM)
+
+        def table_on(day: date) -> config.KTable | None:
+            """The table each day reads: none on 03-16."""
+            return None if day == d3 else before if day < d2 else after
+
+        # The scored set; each one's forecast is k x its mid spread. The first
+        # is labelled "Sports" by its ticker, a guess no table files by: the
+        # listing files KXPOL under Politics
+        scored = [
+            # Politics before 03-02: k 0.3, forecast 0.15, happened
+            dc_replace(_k_obs(0.5, True, "KXPOL-1", entry_on=d1), category="Sports"),
+            # Sports before 03-02: k 0.6, forecast 0.30, did not happen
+            _k_obs(0.5, False, "KXSPO-2", entry_on=d1),
+            # Politics from 03-02: k 0.9, forecast 0.27, did not happen
+            _k_obs(0.3, False, "KXPOL-3", entry_on=d2),
+            # Economics, which neither table names, reads band 2's 0.5:
+            # forecast 0.25, happened
+            _k_obs(0.5, True, "KXECO-4", entry_on=d2),
+        ]
+        # One of each kind left out, each failing that one test alone
+        left = [
+            # Priced on 01-05, by the all-time table, which counts its own outcome
+            _k_obs(0.5, True, "KXPOL-5", entry_on=d0),
+            # A series Kalshi's listing lacks
+            _k_obs(0.5, False, "KXNOPE-6", entry_on=d2),
+            # A mid spread of 0, in no band (and so in no table either)
+            _k_obs(0.0, True, "KXSPO-7", entry_on=d2),
+            # Priced on 03-16, which has no table
+            _k_obs(0.5, False, "KXSPO-8", entry_on=d3),
+        ]
+        # Left out for two reasons each: counted under the first that
+        # applies, in the order no band, all-time table, no listed category,
+        # no table that day
+        twice = [
+            # No band, priced on 01-05: no band
+            _k_obs(0.0, False, "KXPOL-9", entry_on=d0),
+            # Priced on 01-05, in a series the listing lacks: the all-time table
+            _k_obs(0.5, False, "KXNOPE-10", entry_on=d0),
+            # A series the listing lacks, priced on 03-16: no listed category
+            _k_obs(0.5, True, "KXNOPE-11", entry_on=d3),
+        ]
+        every_observation = [*scored, *left, *twice]
+        tables = self._stand_in(every_observation, all_time=every, first_walk_forward_day=d1,
+                                walk_forward_on=lambda day: day >= d1, table_on=table_on)
+        # The results read the tables' own counts, never a second count of their own
+        monkeypatch.setattr(backtester, "_table_observations",
+                            lambda *a, **k: pytest.fail("counted a second time"))
+        sums_called: list = []
+        real_sums = backtester._forecast_score_sums
+
+        def spy(group, k):
+            """Record each group and its k, then add it up for real."""
+            sums_called.append(([o.event_ticker for o in group], k))
+            return real_sums(group, k)
+
+        monkeypatch.setattr(backtester, "_forecast_score_sums", spy)
+        made: list = []
+        with caplog.at_level(logging.INFO):
+            results = self._results(monkeypatch, every_observation, tables=tables,
+                                    live_cap=0.10, live_wait=3, made=made)
+        # The run's one set of tables, built from every observation and the listing
+        assert made == [(tuple(every_observation), _K_LISTING, self._BUILT_FROM)]
+        # Each k's group is added up once, no None group, then the single k
+        # 0.8 over exactly the same four
+        assert sorted(sums_called[:-1], key=lambda c: c[1]) == [
+            (["KXPOL-1"], 0.3), (["KXECO-4"], 0.5), (["KXSPO-2"], 0.6), (["KXPOL-3"], 0.9)]
+        assert sums_called[-1] == (["KXPOL-1", "KXSPO-2", "KXPOL-3", "KXECO-4"], 0.8)
+        # Table: squared errors 0.85^2 + 0.30^2 + 0.27^2 + 0.75^2 = 0.7225 +
+        # 0.09 + 0.0729 + 0.5625 = 1.4479; log losses -ln 0.15 - ln 0.70 -
+        # ln 0.73 - ln 0.25 = 1.897120 + 0.356675 + 0.314711 + 1.386294 = 3.954800
+        assert results.table_score_sums == pytest.approx((1.4479, 3.954800), abs=1e-6)
+        # Single k 0.8: forecasts 0.40, 0.40, 0.24, 0.40; squared errors 0.36
+        # + 0.16 + 0.0576 + 0.36 = 0.9376; log losses -ln 0.40 - ln 0.60 -
+        # ln 0.76 - ln 0.40 = 0.916291 + 0.510826 + 0.274437 + 0.916291 = 2.617844
+        assert results.single_k_score_sums == pytest.approx((0.9376, 2.617844), abs=1e-6)
+        # One count divides both
+        assert results.scored == 4
+        assert results.table_scores == pytest.approx((1.4479 / 4, 3.954800 / 4), abs=1e-6)
+        assert results.single_k_scores == pytest.approx((0.9376 / 4, 2.617844 / 4), abs=1e-6)
+        # Each left-out kind counted once alone and once more first of two
+        # (the one with no table that day alone)
+        assert (results.left_all_time, results.left_no_category, results.left_no_band,
+                results.left_no_table) == (2, 2, 2, 1)
+        # The table's counts: 11 candidates, 9 with a band and a settlement
+        # day (the tables' own count), 3 of those in no listed category; 4
+        # Mondays (01-05 to 01-26) read the all-time table, whose 5 Politics
+        # cells are at k 0 and 5 Sports cells at k 1
+        assert (results.candidates, results.table_candidates, results.no_category) == (11, 9, 3)
+        # All 9 settled on 02-02, before the last Monday
+        assert results.settled_before_last_monday == 9
+        assert (results.first_walk_forward_day, results.all_time_mondays) == (d1, 4)
+        assert (results.cells_at_zero, results.cells_at_one) == (5, 5)
+        assert results.table is every
+        assert (results.size_cap, results.rebalance_wait_days, results.cap_source,
+                results.single_k) == (0.10, 3, "saved live defaults", 0.8)
+        assert self._lines(caplog) == [(logging.INFO, (
+            f"Per-category k: table {every.digest} from 9 candidates in 2 categories (3 with no "
+            "listed category); 10 of 10 cells use their own k; 5 cells at k = 0 and 5 at k = 1; "
+            "walk-forward tables from 2026-02-02, once 100 had settled (4 Mondays used the "
+            "all-time table); size cap 10% and wait after a trade 3 days (saved live "
+            "defaults); Rebalance no +1.0%, Rebalance until maturity +2.0%, until 1 day "
+            "before maturity +3.0%, until 7 days before maturity +4.0%; forecast over 4 candidates: Brier score 0.3620 and log "
+            "loss 0.9887, against 0.2344 and 0.6545 at the single k 0.8; left out: 2 priced by "
+            "the all-time table, 2 with no listed category, 2 with no band, 1 with no table "
+            "that day"))]
+
+    # ── The four runs ──
+
+    @pytest.mark.parametrize("live_cap, live_wait, cap, wait, source", [
+        (0.10, 2, 0.10, 2, "saved live defaults"),
+        (None, None, 0.20, 7, "the run's own"),
+    ], ids=["saved defaults", "no saved defaults"])
+    def test_the_four_runs_hold_every_rule_but_rebalancing_fixed(
+            self, monkeypatch, live_cap, live_wait, cap, wait, source):
+        table = make_k_table(0.55)
+        observations = [_k_obs(0.3, False)]
+        tables = self._stand_in(observations, all_time=table, first_walk_forward_day=self._START,
+                                walk_forward_on=lambda day: True, table_on=lambda day: table)
+        calls: list = []
+        results = self._results(monkeypatch, observations, tables=tables,
+                                live_cap=live_cap, live_wait=live_wait, calls=calls)
+        assert (results.size_cap, results.rebalance_wait_days, results.cap_source) == (
+            cap, wait, source)
+        # Each run is handed the entries, the run's start and balance, the
+        # tables and the listing; the tier floors off, band 0-1 and every
+        # pair ("all"); no selling, no minimum price move and no "Skip if
+        # closing within" (none is named, or named as off); the run's own k,
+        # which sizes no pair; the cap the results name; and the saved wait
+        # after a trade, named to the runs that rebalance alone (none names
+        # none, and a simulation handed none waits the backtest's own 7 days)
+        common = {"k": 0.8, "spread_band": (0.0, 1.0), "population": "all",
+                  "tier_floors": False, "size_cap": cap, "quiet": True, "end_date": self._END,
+                  "series_categories": _K_LISTING, "buy_min_days_to_close": None}
+        handed = []
+        for raw_entries, start, balance, kw in calls:
+            assert (raw_entries, start, balance) == ([{"entry": "stand-in"}], self._START,
+                                                     self._BALANCE)
+            assert kw.pop("day_tables") is tables
+            handed.append(kw)
+        assert handed == [
+            dict(common, add_to_held=False, trim_to_kelly=False,
+                 rebalance_min_days_to_maturity=None, rebalance_wait_days=None),
+            dict(common, add_to_held=True, trim_to_kelly=True,
+                 rebalance_min_days_to_maturity=None, rebalance_wait_days=live_wait),
+            dict(common, add_to_held=True, trim_to_kelly=True, rebalance_min_days_to_maturity=1,
+                 rebalance_wait_days=live_wait),
+            dict(common, add_to_held=True, trim_to_kelly=True, rebalance_min_days_to_maturity=7,
+                 rebalance_wait_days=live_wait),
+        ]
+        assert list(results.runs) == ["no", "maturity", "1", "7"]
+        # The "Rebalance until" choices are read from config.REBALANCE_MATURITY_DAYS
+        assert backtester._resolve_maturity_days() == (1, 7)
+
+    @classmethod
+    def _economics(cls, table: config.KTable, observations) -> SimpleNamespace:
+        """
+        Build a stand-in for _DayTables whose every day reads one table, from 2026-01-01 on.
+
+        Args:
+            table (config.KTable): The table every day reads.
+            observations (list[backtester.CalibrationObservation]): The
+                observations the run's tables are built from.
+
+        Returns:
+            SimpleNamespace: The stand-in.
+        """
+        return cls._stand_in(observations, all_time=table,
+                             first_walk_forward_day=date(2026, 1, 1),
+                             walk_forward_on=lambda day: day >= date(2026, 1, 1),
+                             table_on=lambda day: table)
+
+    def _rebalanced_results(self, monkeypatch, handed: list | None = None):
+        """
+        Run _category_k_results' four real runs over TestPerCategoryKSimulation's two pairs.
+
+        Every day reads one table whose every Economics cell is 0.55, under
+        which the listing files both pairs; the saved defaults' cap is 50%.
+        With handed, each run's start and each settings object handed to
+        _size_trade and _kelly_trim are recorded there in order.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): The test's patcher.
+            handed (list | None): Collects ("run", keywords), ("_size_trade",
+                settings) and ("_kelly_trim", settings).
+
+        Returns:
+            tuple: (the results, the table, the listing).
+        """
+        table = make_k_table(0.55, categories=("Economics",))
+        records = TestPerCategoryKSimulation._rebalanced()
+        listing = _filed_under(records)
+        with monkeypatch.context() as m:
+            m.setattr(backtester, "_DayTables",
+                      lambda observations, *a, **k: self._economics(table, observations))
+            if handed is not None:
+                real_sim = backtester._simulate_at_discount
+
+                def sim(*args, **kwargs):
+                    """Mark where each run starts, then run it."""
+                    handed.append(("run", kwargs))
+                    return real_sim(*args, **kwargs)
+
+                m.setattr(backtester, "_simulate_at_discount", sim)
+                for name in ("_size_trade", "_kelly_trim"):
+                    real = getattr(backtester, name)
+
+                    def spy(*args, _real=real, _name=name, **kwargs):
+                        """Record the settings handed to the real function, then call it."""
+                        bound = inspect.signature(_real).bind(*args, **kwargs)
+                        handed.append((_name, bound.arguments["settings"]))
+                        return _real(*args, **kwargs)
+
+                    m.setattr(backtester, name, spy)
+            results = backtester._category_k_results(
+                records, start_date=self._START, initial_balance=self._BALANCE,
+                end_date=self._END, series_categories=listing, live_cap=0.50,
+                live_wait=None, run_cap=0.20, single_k=0.80)
+        return results, table, listing
+
+    def test_rebalance_yes_trims_and_adds_to_pairs_grown_past_their_kelly_share(
+            self, monkeypatch):
+        # TestPerCategoryKSimulation's pairs, whose prices move so that SA/SB
+        # grows past its Kelly share and PA/PB qualifies again: each run is
+        # the single-k run at the table's 0.55 with its own options
+        handed: list = []
+        results, table, listing = self._rebalanced_results(monkeypatch, handed)
+        sim = TestPerCategoryKSimulation()
+        expected = {
+            # key: (options, trimmed on, added to on)
+            "no": ({}, [], []),
+            "maturity": ({"add_to_held": True, "trim_to_kelly": True},
+                         [_LADDER_M2, _LADDER_M3], [_LADDER_M2, _LADDER_M3]),
+            # PB's 0 days left on Monday 3 hold that add-on back
+            "1": ({"add_to_held": True, "trim_to_kelly": True,
+                   "rebalance_min_days_to_maturity": 1},
+                  [_LADDER_M2, _LADDER_M3], [_LADDER_M2]),
+            # SB's 1 day left on Monday 3 holds that trim back too
+            "7": ({"add_to_held": True, "trim_to_kelly": True,
+                   "rebalance_min_days_to_maturity": 7}, [_LADDER_M2], [_LADDER_M2]),
+        }
+        assert list(results.runs) == list(expected)
+        for key, (options, trimmed_on, added_on) in expected.items():
+            point = results.runs[key]
+            assert sim._trimmed(point) == trimmed_on, key
+            assert sim._added(point) == added_on, key
+            assert {(t.interval_discount, t.kalshi_category) for t in point.trades} == {
+                (0.55, "Economics")}
+            assert (point.k, point.category_k_digest, point.size_cap) == (0.80, table.digest,
+                                                                          0.50)
+            single = sim._sim(TestPerCategoryKSimulation._rebalanced(), cap=0.50, k=0.55,
+                              series_categories=listing, **options)
+            TestRebalanceUntil._same(dc_replace(point, k=single.k, category_k_digest=None),
+                                     single)
+
+        # Every settings object each run hands its sizing and its trims is
+        # that run's own in every field but category_k, which is the day's table
+        starts = [i for i, (what, _kw) in enumerate(handed) if what == "run"]
+        assert len(starts) == 4
+        for key, start, stop in zip(expected, starts, [*starts[1:], len(handed)], strict=True):
+            own = LiveSettings(tier_floors=False, spread_band=(0.0, 1.0), interval_discount=0.80,
+                               size_cap=0.50, rebalance=key != "no")
+            steps = handed[start + 1:stop]
+            assert any(what == "_size_trade" for what, _s in steps), key
+            assert any(what == "_kelly_trim" for what, _s in steps) == (key != "no"), key
+            for _what, settings in steps:
+                assert type(settings) is LiveSettings
+                for f in fields(LiveSettings):
+                    if f.name != "category_k":
+                        assert getattr(settings, f.name) == getattr(own, f.name), (key, f.name)
+                assert settings.category_k is table
+
+    def test_a_sweep_holding_the_results_pickles_and_loads(self, monkeypatch):
+        # The saved sweep (BACKTEST_SWEEP_FORMAT v11) carries the results,
+        # the four runs included
+        results, _table, _listing = self._rebalanced_results(monkeypatch)
+        point = results.runs["no"]
+        sweep = backtester.BacktestSweep(primary=point, points=[point], calibration=None,
+                                         category_k=results)
+        loaded = pickle.loads(pickle.dumps(sweep, protocol=pickle.HIGHEST_PROTOCOL))
+        assert type(loaded.category_k) is backtester.CategoryKResults
+        for f in fields(backtester.CategoryKResults):
+            if f.name != "runs":
+                assert getattr(loaded.category_k, f.name) == getattr(results, f.name), f.name
+        assert list(loaded.category_k.runs) == list(results.runs)
+        for key, run in results.runs.items():
+            TestRebalanceUntil._same(loaded.category_k.runs[key], run)
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v11"
+
+    # ── In the sweep: the entries' three sources ──
+
+    _NO_BAND = (0.0, 1.0)
+
+    @staticmethod
+    def _close_listing() -> dict:
+        """Kalshi's listing for TestBandSweepPhaseOneSubset's close fixture: every series listed."""
+        return dict.fromkeys(("ICEA", "ICEB", "DEWA", "DEWB", "MISTA", "MISTB", "FOGA", "FOGB"),
+                             ("Science and Technology", ()))
+
+    def _sweep(self, monkeypatch, own: int, *, band_sweep: bool, close_sweep: bool,
+               live=None, log: list | None = None, candles: dict | None = None,
+               level: int = logging.INFO, **kw):
+        """
+        Sweep the close fixture with every simulation stubbed, spying on the entry passes.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): The test's patcher.
+            own (int): The run's own "Skip if closing within" choice (0: off).
+            band_sweep (bool): Whether the band sweep and the tier-off family run.
+            close_sweep (bool): Whether the other closing choices run.
+            live: The saved live defaults the sweep is handed.
+            log (list | None): Collects the sweep's lines at level and above.
+            candles (dict | None): Replaces the fixture's candles.
+            level (int): The lowest level of the lines log collects.
+            **kw: category_k_sweep and series_categories.
+
+        Returns:
+            tuple: (the sweep, every entry pass as (band, tier_floors,
+                _pairs, _close_days, entries), each _category_k_results
+                call's (entries, keywords)).
+        """
+        candidates = TestBandSweepPhaseOneSubset()._close_candidates(monkeypatch, own, candles)
+        real = backtester._entries_for_band
+        passes: list = []
+        built: list = []
+
+        def spy(c, spread_band=None, **pass_kw):
+            """Record each entry pass and its entries."""
+            out = real(c, spread_band, **pass_kw)
+            passes.append((spread_band, pass_kw.get("tier_floors", True), pass_kw.get("_pairs"),
+                           pass_kw.get("_close_days"), out))
+            return out
+
+        def fake_simulate(raw_entries, start_date, initial_balance, k=None, spread_band=None,
+                          population="all", **sim_kw):
+            """A run with no trade, at the run's own cap."""
+            return backtester.SweepPoint(
+                k=backtester.TIME_SERIES_INTERVAL_PROB_DISCOUNT if k is None else k, trades=[],
+                equity_df=pd.DataFrame({"portfolio_value": [initial_balance]}),
+                spread_band=spread_band, population=population, size_cap=0.2,
+                tier_floors=sim_kw.get("tier_floors", True) is not False)
+
+        def builder(entries, **builder_kw):
+            """Record what per-category k is handed."""
+            built.append((entries, builder_kw))
+
+        handler = _LogCapture()
+        handler.setLevel(level)
+        root = logging.getLogger()
+        old_level = root.level
+        root.addHandler(handler)
+        root.setLevel(level)
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(backtester, "_entries_for_band", spy)
+                m.setattr(backtester, "_simulate_at_discount", fake_simulate)
+                m.setattr(backtester, "_interval_calibration", lambda *a, **k: None)
+                m.setattr(backtester, "_category_k_results", builder)
+                sweep = backtester._sweep_from_candidates(
+                    candidates, 10_000.0, interval_discount=None, sweep=False, spread_band=None,
+                    band_sweep=band_sweep, tier_off_sweep=band_sweep, close_sweep=close_sweep,
+                    live=live, **kw)
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(old_level)
+        if log is not None:
+            log.extend(handler.messages)
+        return sweep, passes, built
+
+    _SCANNING = ("Per-category k: scanning every time-series pair at 0-1 with the tier floors "
+                 "off and \"Skip if closing within\" off")
+
+    @pytest.mark.parametrize("own, band_sweep, close_sweep, source", [
+        # Skip on, with the close and tier-off families: the close family's
+        # tier-off no-band entries at "off"
+        (7, True, True, "close family"),
+        # Skip off, with the tier-off family: its no-band entries, found at
+        # the run's own "off"
+        (0, True, True, "tier-off family"),
+        (0, True, False, "tier-off family"),
+        # Skip on with no close family, a single band (no tier-off family,
+        # and the other choices at the primary band, tier floors on, alone)
+        # or Skip off with no tier-off family: a scan of its own
+        (7, True, False, "scan"),
+        (7, False, True, "scan"),
+        (7, False, False, "scan"),
+        (0, False, False, "scan"),
+    ])
+    def test_the_entries_come_from_the_first_source_that_holds_them(
+            self, monkeypatch, own, band_sweep, close_sweep, source):
+        log: list = []
+        listing = self._close_listing()
+        sweep, passes, built = self._sweep(monkeypatch, own, band_sweep=band_sweep,
+                                           close_sweep=close_sweep, log=log,
+                                           category_k_sweep=True, series_categories=listing)
+        [(entries, handed)] = built
+        no_band = [(tier_floors, pairs, days, out) for band, tier_floors, pairs, days, out
+                   in passes if band == self._NO_BAND and tier_floors is False]
+        if source == "close family":
+            [out] = [out for _tf, _pairs, days, out in no_band if days == 0]
+        elif source == "tier-off family":
+            [out] = [out for _tf, pairs, days, out in no_band if days is None and pairs is None]
+            # The family's pass at the run's own choice: no pass names "off"
+            assert not [days for _tf, _pairs, days, _out in no_band if days == 0]
+        else:
+            # The one pass of its own, over every pair, at "off"
+            [out] = [out for _tf, pairs, days, out in no_band if days == 0]
+            assert passes[-1][:4] == (self._NO_BAND, False, None, 0)
+        assert entries is out
+        assert (self._SCANNING in log) == (source == "scan")
+        # Found under the fixed rules: with "Skip if closing within" off,
+        # DEW, 5.3 days from its close when it qualifies, enters too
+        assert sorted(TestBandSweepPhaseOneSubset._entered(entries)) == [
+            "DEW", "FOG", "ICE", "MIST"]
+        # Every record carries both markets' quotes from the candles, kept
+        # past the step that releases them
+        for rec in entries:
+            assert set(rec["leg_quotes"]) == {rec["entry"]["mA"]["ticker"],
+                                              rec["entry"]["mB"]["ticker"]}
+            assert all(isinstance(q, backtester.LegQuotes) for q in rec["leg_quotes"].values())
+            # One checkpoint a day, and the days between Mondays listed, as
+            # the runs that rebalance read them, though this sweep simulates
+            # no Rebalance family
+            assert {q.checkpoint_days for q in rec["leg_quotes"].values()} == {1}
+            assert "rebalance_days" in rec["entry"]
+        # The run's dates, balance, listing, cap and k
+        assert handed == {
+            "start_date": self._START, "initial_balance": 10_000.0,
+            "end_date": backtester._curve_end_date(sweep.primary),
+            "series_categories": listing, "live_cap": None, "live_wait": None,
+            "run_cap": sweep.primary.size_cap, "single_k": sweep.primary.k}
+        assert handed["series_categories"] is listing
+
+    def test_its_own_scan_leaves_the_quotes_step_s_report_lines_as_they_were(
+            self, monkeypatch):
+        # Per-category k's own scan enters DEW, which the run's own 7-day
+        # choice does not: its records get quotes from the one quotes step,
+        # but the step's two report lines (markets with no readable volume
+        # ahead, at INFO; legs valued on a stale quote, at DEBUG) count only
+        # the run's own records' markets, so they read as in a run without
+        # the option. The suite turns the volume cap off (conftest); this
+        # test turns it on
+        monkeypatch.setattr(backtester, "BACKTEST_MAX_VOLUME_SHARE", 0.1)
+        # One more candle with no volume, 18:00 UTC on each pair's first
+        # Monday, an hour after its checkpoint, on DEW (which only the scan
+        # enters) and MIST (which the run's own choice enters too). Same
+        # prices, so no entry changes
+        candles = {ticker: list(c)
+                   for ticker, c in TestBandSweepPhaseOneSubset._CLOSE_CANDLES.items()}
+        for ticker in ("DEW-A", "DEW-B", "MIST-A", "MIST-B"):
+            first = candles[ticker][0]
+            candles[ticker].append({**first, "ts": first["ts"] + 9 * 3_600})
+
+        def report(messages):
+            return [m for m in messages if m.startswith(("Markets with no readable volume",
+                                                         "Legs valued on a quote"))]
+
+        for level in (logging.INFO, logging.DEBUG):
+            off_log: list = []
+            self._sweep(monkeypatch, 7, band_sweep=False, close_sweep=False, log=off_log,
+                        candles=candles, level=level)
+            on_log: list = []
+            _sweep, _passes, built = self._sweep(
+                monkeypatch, 7, band_sweep=False, close_sweep=False, log=on_log,
+                candles=candles, level=level, category_k_sweep=True,
+                series_categories=self._close_listing())
+            [(entries, _handed)] = built
+            # Not vacuous: the scan's DEW records got quotes whose volume
+            # ahead cannot be read
+            dew = [rec for rec in entries if rec["entry"]["mA"]["ticker"] == "DEW-A"]
+            assert dew and all(np.isnan(rec["leg_quotes"][t].volume_ahead_checkpoints).any()
+                               for rec in dew for t in ("DEW-A", "DEW-B"))
+            # The run's own counts: MIST's two markets, not DEW's
+            assert "Markets with no readable volume ahead, not capped: 2" in report(off_log)
+            assert report(on_log) == report(off_log), level
+            if level == logging.DEBUG:
+                assert any(m.startswith("Legs valued on a quote") for m in off_log)
+
+    @pytest.mark.parametrize("live, cap, wait", [(None, None, None), ("seed", 0.10, 2)],
+                             ids=["no saved defaults", "saved defaults"])
+    def test_the_sweep_hands_on_the_saved_cap_and_wait_only_when_it_read_saved_defaults(
+            self, monkeypatch, live, cap, wait):
+        # A saved wait of 2 days, not the 7 a run with no saved defaults uses
+        saved = (dc_replace(config.LIVE_DEFAULTS_SEED, rebalance_wait_days=2)
+                 if live == "seed" else None)
+        _sweep, _passes, built = self._sweep(monkeypatch, 7, band_sweep=False,
+                                             close_sweep=False, live=saved,
+                                             category_k_sweep=True,
+                                             series_categories=self._close_listing())
+        [(_entries, handed)] = built
+        assert (handed["live_cap"], handed["live_wait"], handed["run_cap"]) == (cap, wait, 0.2)
+
+    def test_off_by_default_nothing_is_found_or_built(self, monkeypatch):
+        for kw in ({}, {"category_k_sweep": False, "series_categories": self._close_listing()}):
+            log: list = []
+            sweep, passes, built = self._sweep(monkeypatch, 7, band_sweep=False,
+                                               close_sweep=False, log=log, **kw)
+            assert sweep.category_k is None and built == []
+            assert not [p for p in passes if p[3] is not None]
+            assert not [m for m in log if m.startswith("Per-category k")]
+        # Like every family's switch: off unless asked for, by keyword only
+        for name, default in (("category_k_sweep", False), ("series_categories", None)):
+            for func in (backtester._sweep_from_candidates, backtester.run_backtest_sweep):
+                param = inspect.signature(func).parameters[name]
+                assert param.default is default and param.kind is param.KEYWORD_ONLY
+
+    def test_on_changes_nothing_else_of_the_sweep(self, monkeypatch):
+        # Real simulations over the close fixture (a single band: per-category
+        # k scans on its own). Its 4 candidates are too few to run anything,
+        # so the results hold the all-time table alone
+        def unquoted(point):
+            """The point with no trade carrying its quotes: the option's runs
+            that rebalance read one checkpoint a day, so every trade's quotes
+            are then sampled daily, which changes no figure."""
+            return dc_replace(point, trades=[dc_replace(t, marks=None) for t in point.trades])
+
+        listing = self._close_listing()
+        runs = {}
+        for name, kw in (("off", {}),
+                         ("on", {"category_k_sweep": True, "series_categories": listing}),
+                         ("no listing", {"category_k_sweep": True, "series_categories": None})):
+            candidates = TestBandSweepPhaseOneSubset()._close_candidates(monkeypatch, 7)
+            handler = _LogCapture()
+            root = logging.getLogger()
+            old_level = root.level
+            root.addHandler(handler)
+            root.setLevel(logging.INFO)
+            try:
+                sweep = backtester._sweep_from_candidates(
+                    candidates, 10_000.0, interval_discount=None, sweep=False, spread_band=None,
+                    band_sweep=False, live=None, **kw)
+            finally:
+                root.removeHandler(handler)
+                root.setLevel(old_level)
+            runs[name] = (sweep, handler.messages)
+        (off, off_log), (on, on_log) = runs["off"], runs["on"]
+        assert off.category_k is None
+        assert type(on.category_k) is backtester.CategoryKResults
+        assert on.category_k.runs is None and on.category_k.candidates == 4
+        assert on.primary.trades, "the run's own primary traded nothing"
+        for sweep in (on, runs["no listing"][0]):
+            for f in fields(backtester.BacktestSweep):
+                mine, theirs = getattr(sweep, f.name), getattr(off, f.name)
+                if f.name == "category_k":
+                    continue
+                if isinstance(mine, backtester.SweepPoint):
+                    TestRebalanceUntil._same(unquoted(mine), unquoted(theirs))
+                elif isinstance(mine, list) and any(isinstance(p, backtester.SweepPoint)
+                                                    for p in mine):
+                    assert len(mine) == len(theirs), f.name
+                    for a, b in zip(mine, theirs, strict=True):
+                        TestRebalanceUntil._same(unquoted(a), unquoted(b))
+                else:
+                    assert mine == theirs, f.name
+        # The same log, per-category k's own lines aside (the scan's, and the
+        # one saying why nothing was run, or the WARNING for no listing)
+        mine = [m for m in on_log if not m.startswith(("Per-category k", "Peak RSS"))]
+        assert mine == [m for m in off_log if not m.startswith("Peak RSS")]
+        assert [m for m in on_log if m.startswith("Per-category k")] == [
+            self._SCANNING,
+            "Per-category k: not run: 4 candidates settled before the last Monday, and the "
+            "walk-forward table needs 100; "
+            f"{backtester._category_k_table_text(on.category_k)} is kept, with no run and no "
+            "score"]
+        assert runs["no listing"][0].category_k is None
+        assert [m for m in runs["no listing"][1] if m.startswith("Per-category k")] == [
+            self._SCANNING,
+            "Per-category k: no table was built because Kalshi's category listing could not "
+            "be read; the option is not run"]
+
+
 class TestMaturityGrid:
     """RebalanceSweep.maturity_grid reads one (band, k) cell at every
     "Rebalance until" choice (1 and 7 days) and every minimum price movement
@@ -25091,13 +27497,14 @@ def rebalance_run():
         move, sims_move, msgs_move = run(rebalance_sweep=True, move_sweep=True, **every)
         maturity, sims_maturity, msgs_maturity = run(rebalance_sweep=True, maturity_sweep=True,
                                                      **every)
+        wait, sims_wait, msgs_wait = run(rebalance_sweep=True, wait_sweep=True, **every)
         mp.undo()
         yield SimpleNamespace(
             on=on, off=off, default=default, no_cap=no_cap, single=single, move=move,
-            maturity=maturity, sims_on=sims_on, sims_off=sims_off,
+            maturity=maturity, wait=wait, sims_on=sims_on, sims_off=sims_off,
             sims_default=sims_default, sims_move=sims_move, sims_maturity=sims_maturity,
-            msgs_on=msgs_on, msgs_off=msgs_off, msgs_move=msgs_move,
-            msgs_maturity=msgs_maturity, start=golden._START)
+            sims_wait=sims_wait, msgs_on=msgs_on, msgs_off=msgs_off, msgs_move=msgs_move,
+            msgs_maturity=msgs_maturity, msgs_wait=msgs_wait, start=golden._START)
     finally:
         mp.undo()
         toggles.undo()
@@ -25120,16 +27527,21 @@ class TestRebalanceSweep:
     simulation at that minimum."""
 
     _REBALANCING = "Rebalancing"
-    _SETTING_ON = (f"{_REBALANCING} (backtest): on — a held pair is added to or trimmed only "
-                   "when at least 7 days have passed since the last trade on it "
-                   "(config.REBALANCE_MIN_DAYS_SINCE_TRADE); the dashboard's Rebalance select "
+    _SETTING_ON = (f"{_REBALANCING} (backtest): on — a held pair is checked every day and added "
+                   "to or trimmed only when at least 7 days have passed since the last trade on "
+                   "it (config.REBALANCE_MIN_DAYS_SINCE_TRADE); the dashboard's Rebalance select "
                    "is simulated when the dashboard is built")
     _SETTING_OFF = (f"{_REBALANCING} (backtest): off — the dashboard's Rebalance select stays "
                     "disabled")
     _MOVES_OFF = (f"{_REBALANCING} (backtest): minimum price movements off — the dashboard's "
                   "Min. price movement select stays disabled")
+    _WAITS_OFF = (f"{_REBALANCING} (backtest): waits after a trade off — the dashboard's Wait "
+                  "after a trade select offers the run's own wait alone")
+    _WAITS_ON = (f"{_REBALANCING} (backtest): waits after a trade on — the dashboard's Wait "
+                 "after a trade select (1 day, 2 days, 3 days besides the run's own, "
+                 "config.REBALANCE_WAIT_DAYS_CHOICES) is simulated when the dashboard is built")
     _SUMMARY = (f"{_REBALANCING}: 20 size cap(s) x 4 band(s) (2 with the tier floors off) x 3 k, "
-                "each simulated when the dashboard reads it")
+                "checked every day, each simulated when the dashboard reads it")
 
     @staticmethod
     def _eager(points) -> dict:
@@ -25138,7 +27550,16 @@ class TestRebalanceSweep:
 
     @staticmethod
     def _trades(point) -> list:
-        return [astuple(t) for t in point.trades]
+        """Every field of every trade but its quotes, which a run with the
+        family builds with a checkpoint every day (they read the same on
+        every Monday: TestDailyQuotes); _grids says which grid they are on."""
+        return [tuple(getattr(t, f.name) for f in fields(t) if f.name != "marks")
+                for t in point.trades]
+
+    @staticmethod
+    def _grids(point) -> set:
+        """The checkpoint grids (7 weekly, 1 daily) of a run's trades' quotes."""
+        return {quotes.checkpoint_days for t in point.trades if t.marks for quotes in t.marks}
 
     @classmethod
     def _others(cls, messages) -> list:
@@ -25172,6 +27593,8 @@ class TestRebalanceSweep:
         assert rebalance_run.sims_on == rebalance_run.sims_off == rebalance_run.sims_default
         on, off = rebalance_run.on, rebalance_run.off
         assert self._trades(on.primary) == self._trades(off.primary)
+        # The family's run reads daily quotes, its twin weekly ones
+        assert (self._grids(on.primary), self._grids(off.primary)) == ({1}, {7})
         pd.testing.assert_frame_equal(on.primary.equity_df, off.primary.equity_df)
         for mine, theirs in ((on.points, off.points), (on.scenarios, off.scenarios),
                              (on.tier_off_scenarios, off.tier_off_scenarios)):
@@ -25182,10 +27605,11 @@ class TestRebalanceSweep:
 
     def test_on_adds_no_info_line_but_its_own(self, rebalance_run):
         rebalancing = [m for m in rebalance_run.msgs_on if m.startswith(self._REBALANCING)]
-        assert rebalancing == [self._SETTING_ON, self._MOVES_OFF, self._SUMMARY]
-        # The second setting line comes right after the first
+        assert rebalancing == [self._SETTING_ON, self._MOVES_OFF, self._WAITS_OFF,
+                               self._SUMMARY]
+        # The other setting lines come right after the first
         first = rebalance_run.msgs_on.index(self._SETTING_ON)
-        assert rebalance_run.msgs_on[first + 1] == self._MOVES_OFF
+        assert rebalance_run.msgs_on[first + 1:first + 3] == [self._MOVES_OFF, self._WAITS_OFF]
         assert self._others(rebalance_run.msgs_on) == self._others(rebalance_run.msgs_off)
         assert len(self._others(rebalance_run.msgs_on)) > 20
         # A run without the family says nothing about its minimum price movements
@@ -25213,7 +27637,7 @@ class TestRebalanceSweep:
             assert messages[cap + 2].startswith("Selling early (backtest):")
             assert messages[cap + 3] == (self._SETTING_ON if flag else self._SETTING_OFF)
             if flag:
-                assert messages[cap + 4] == self._MOVES_OFF
+                assert messages[cap + 4:cap + 6] == [self._MOVES_OFF, self._WAITS_OFF]
 
     def test_the_family_s_axes_are_the_grid_s(self, rebalance_run):
         on = rebalance_run.on
@@ -25457,6 +27881,7 @@ class TestRebalanceSweep:
             f"{self._REBALANCING} (backtest): minimum price movements on — the dashboard's "
             "Min. price movement select (5c to 95c, config.MIN_PRICE_MOVES) is simulated "
             "when the dashboard is built",
+            self._WAITS_OFF,
             self._SUMMARY]
         assert self._others(rebalance_run.msgs_move) == self._others(rebalance_run.msgs_off)
 
@@ -25495,9 +27920,9 @@ class TestRebalanceSweep:
                                    start_date=date(2026, 1, 1))
             assert [r.getMessage() for r in caplog.records
                     if r.getMessage().startswith(f"{self._REBALANCING} (backtest): o")] == [
-                f"{self._REBALANCING} (backtest): on — a held pair is added to or trimmed "
-                f"{words} (config.REBALANCE_MIN_DAYS_SINCE_TRADE); the dashboard's Rebalance "
-                "select is simulated when the dashboard is built",
+                f"{self._REBALANCING} (backtest): on — a held pair is checked every day and "
+                f"added to or trimmed {words} (config.REBALANCE_MIN_DAYS_SINCE_TRADE); the "
+                "dashboard's Rebalance select is simulated when the dashboard is built",
                 self._SETTING_OFF]
 
     @pytest.mark.parametrize("entry", ["run_backtest_sweep", "_sweep_from_candidates"])
@@ -25642,8 +28067,68 @@ class TestRebalanceSweep:
         pd.testing.assert_frame_equal(maturity.primary.equity_df, off.primary.equity_df)
         # The family's lines are those of a run without the choices
         assert [m for m in rebalance_run.msgs_maturity if m.startswith(self._REBALANCING)] == [
-            self._SETTING_ON, self._MOVES_OFF, self._SUMMARY]
+            self._SETTING_ON, self._MOVES_OFF, self._WAITS_OFF, self._SUMMARY]
         assert self._others(rebalance_run.msgs_maturity) == self._others(rebalance_run.msgs_off)
+
+    def test_with_the_waits_the_run_adds_no_simulation_or_figure_and_one_line(
+            self, rebalance_run):
+        assert rebalance_run.sims_wait == rebalance_run.sims_off
+        wait, off = rebalance_run.wait, rebalance_run.off
+        assert self._trades(wait.primary) == self._trades(off.primary)
+        pd.testing.assert_frame_equal(wait.primary.equity_df, off.primary.equity_df)
+        assert [m for m in rebalance_run.msgs_wait if m.startswith(self._REBALANCING)] == [
+            self._SETTING_ON, self._MOVES_OFF, self._WAITS_ON, self._SUMMARY]
+        assert self._others(rebalance_run.msgs_wait) == self._others(rebalance_run.msgs_off)
+
+    def test_with_the_waits_the_family_carries_the_menu_less_its_own(self, rebalance_run):
+        family = rebalance_run.wait.rebalance_sweep
+        assert family.wait_days == backtester._resolve_wait_days() == (1, 2, 3)
+        assert family.base_wait == 7
+        # Every other axis is the family's without them
+        assert dc_replace(family, wait_days=()) == rebalance_run.on.rebalance_sweep
+        assert rebalance_run.on.rebalance_sweep.wait_days == ()
+        for tier in (True, False):
+            cs = family.sweep(tier_floors=tier, rebalance_wait_days=2)
+            assert (cs.add_to_held, cs.trim_to_kelly, cs.rebalance_wait_days, cs.tier_floors,
+                    cs.caps) == (True, True, 2, tier, family.caps)
+        # A wait the family does not carry is refused
+        with pytest.raises(ValueError, match=r"a wait of 2 day\(s\) after a trade is not one of"):
+            rebalance_run.on.rebalance_sweep.sweep(rebalance_wait_days=2)
+
+    def test_the_family_s_entries_list_the_days_between_mondays(self, rebalance_run):
+        # A run with the family finds every entry with the days between
+        # Mondays and builds daily quotes; a run without it neither
+        for res, daily in ((rebalance_run.on, True), (rebalance_run.off, False)):
+            records = [rec for entries in res.cap_sweep.entries_by_band.values()
+                       for rec in entries]
+            assert records
+            assert all(("rebalance_days" in rec["entry"]) is daily for rec in records)
+            grids = {q.checkpoint_days for rec in records
+                     for q in rec.get("leg_quotes", {}).values()}
+            assert grids == ({1} if daily else {7})
+        # Not vacuous: some pair passes on a day between Mondays
+        assert any(backtester._rebalance_days(rec["entry"])
+                   for entries in rebalance_run.on.cap_sweep.entries_by_band.values()
+                   for rec in entries)
+
+    @pytest.mark.parametrize("entry", ["run_backtest_sweep", "_sweep_from_candidates"])
+    def test_the_waits_need_the_family(self, monkeypatch, caplog, entry):
+        monkeypatch.setattr(backtester, "_prepare_candidates",
+                            lambda *a, **k: pytest.fail("fetched"))
+        # A wait that would be refused is not even read: the pairing is checked first
+        monkeypatch.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 99)
+        with caplog.at_level(logging.INFO), pytest.raises(
+                ValueError, match="wait_sweep needs rebalance_sweep"):
+            if entry == "run_backtest_sweep":
+                run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
+                                   start_date=date(2026, 1, 1), wait_sweep=True)
+            else:
+                # Refused before the candidates are touched (None has none to read)
+                backtester._sweep_from_candidates(
+                    None, 10_000.0, interval_discount=None, sweep=False, spread_band=None,
+                    band_sweep=False, wait_sweep=True)
+        # Refused before the run's first line
+        assert not caplog.records
 
     def test_with_the_rebalance_until_choices_the_family_carries_config_s_less_maturity(
             self, rebalance_run):
@@ -27940,3 +30425,668 @@ class TestRunBacktestSkipClosing:
                                  start_date=self._START, initial_balance=1000.0, sweep=False)
         assert len(res.primary.trades) == trades
         assert res.buy_min_days_to_close == 7
+
+
+# ── Daily rebalancing ────────────────────────────────────────────────────────
+
+# The Wednesday and Thursday after Monday 1 (2026-01-05)
+_WED, _THU = _LADDER_M1 + timedelta(days=2), _LADDER_M1 + timedelta(days=3)
+
+
+def _daily_candles(prices_from: dict) -> dict:
+    """
+    SA's and SB's candles at Monday 1's checkpoint and at each of the 35 days' after it.
+
+    Each day reads the quotes of the latest day of `prices_from` (day ->
+    (SA's (YES ask, NO ask), SB's)) at or before it, and Monday 1's (SA
+    0.20 / 0.82, SB 0.60 / 0.42) before the first. A candle at every
+    checkpoint keeps each day's bids fresh, as a live order book is: a sale
+    or a trim reads a bid only from a candle within an hour of its checkpoint.
+
+    Args:
+        prices_from (dict): date -> ((SA YES ask, SA NO ask), (SB YES ask, SB NO ask)).
+
+    Returns:
+        dict: ticker -> candles, for _attach_leg_quotes.
+    """
+    out: dict = {"SA": [], "SB": []}
+    quotes = ((0.20, 0.82), (0.60, 0.42))
+    for offset in range(36):
+        day = _LADDER_M1 + timedelta(days=offset)
+        quotes = prices_from.get(day, quotes)
+        out["SA"].append(_candle(_ck(day), *quotes[0]))
+        out["SB"].append(_candle(_ck(day), *quotes[1]))
+    return out
+
+
+class TestDailyQuotes:
+    """A run that rebalances held pairs every day builds its quotes with a
+    checkpoint each day (LegQuotes.checkpoint_days 1, _attach_leg_quotes'
+    daily); every other run keeps one a week (7). Every Monday of the
+    daily grid holds what the weekly grid holds there, so a walk that reads
+    Mondays alone reads the same prices on either."""
+
+    _START = date(2026, 1, 1)
+    # From Wednesday 1 the sides held are 6c dearer (TestTrimWait's Monday 2)
+    _RISE = {_WED: ((0.24, 0.78), (0.54, 0.48))}
+
+    @classmethod
+    def _both(cls) -> tuple[dict, dict]:
+        """SA's and SB's quotes, weekly and daily, from the same candles."""
+        weekly, daily = ([TestSellAtShareOfPotentialProfit._record()] for _ in range(2))
+        backtester._attach_leg_quotes(weekly, _daily_candles(cls._RISE), cls._START)
+        backtester._attach_leg_quotes(daily, _daily_candles(cls._RISE), cls._START, daily=True)
+        return weekly[0]["leg_quotes"], daily[0]["leg_quotes"]
+
+    def test_every_monday_of_the_daily_grid_holds_the_weekly_values(self):
+        weekly, daily = self._both()
+        for ticker in ("SA", "SB"):
+            w, d = weekly[ticker], daily[ticker]
+            assert (w.checkpoint_days, d.checkpoint_days) == (7, 1)
+            assert w.first_checkpoint == _LADDER_M1 and d.first_checkpoint == d.first_day
+            for week in range(5):
+                monday = _LADDER_M1 + timedelta(weeks=week)
+                for side in ("yes", "no"):
+                    assert d.at_checkpoint(monday, side, 0.5) == w.at_checkpoint(monday, side, 0.5)
+                    for back in range(3):
+                        assert _same_float(d.bid_at_checkpoint(monday, side, back),
+                                           w.bid_at_checkpoint(monday, side, back))
+                assert d.paid_at_checkpoint(monday) == w.paid_at_checkpoint(monday)
+                assert d.quote_age_at(monday) == w.quote_age_at(monday)
+                assert d.volume_cap_at(monday) == w.volume_cap_at(monday)
+
+    def test_a_day_between_mondays_is_on_the_daily_grid_alone(self):
+        weekly, daily = self._both()
+        # Wednesday's own candle, 6c dearer than Monday's
+        assert daily["SA"].at_checkpoint(_WED, "yes", 0.5) == pytest.approx(0.24)
+        assert daily["SA"].bid_at_checkpoint(_WED, "no", 0) == pytest.approx(1 - 0.24)
+        with pytest.raises(ValueError, match="weekly"):
+            weekly["SA"].at_checkpoint(_WED, "yes", 0.5)
+        # Not a checkpoint on the weekly grid, so never fresh there
+        assert daily["SA"]._grid_index(_WED) is not None
+        assert weekly["SA"]._grid_index(_WED) is None
+
+    def test_the_grid_is_checked_kept_by_a_pickle_and_compared(self):
+        weekly, daily = self._both()
+        quotes = daily["SA"]
+        copy_ = pickle.loads(pickle.dumps(quotes))
+        assert copy_ == quotes and copy_.checkpoint_days == 1
+        assert copy_.fingerprint == quotes.fingerprint
+        # A weekly quote's fingerprint reads as it did before daily grids
+        # existed; a daily one names its grid, so the two never share one
+        assert weekly["SA"].fingerprint != quotes.fingerprint
+        assert weekly["SA"] != quotes
+        rebuilt = quotes.__reduce__()
+        assert rebuilt[1][-1] == 1
+        for bad in (2, 0, True, 7.0, None):
+            args = list(rebuilt[1])
+            args[-1] = bad
+            with pytest.raises(ValueError, match="checkpoint_days"):
+                backtester.LegQuotes(*args)
+
+
+def _same_float(a: float, b: float) -> bool:
+    """Equal, or both NaN (no bid)."""
+    return (a != a and b != b) or a == b
+
+
+class TestFindEntryDaily:
+    """_find_entry(daily=True) scans every day of its window, not only the
+    Mondays: the entry, "later" and the None return read as they do without
+    it, and each other day that passes every test goes under
+    "rebalance_days", read through _rebalance_days. Those days may only add
+    to a pair already held (a daily walk); nothing is bought there."""
+
+    @staticmethod
+    def _found(daily: bool) -> dict:
+        mA, mB = TestFindEntryDirection()._markets()
+        # Qualifies on Monday 1; Wednesday's earlier contract costs 0.55,
+        # closing the gap; Thursday's costs 0.25, opening it again
+        early = [_candle(_ck(_LADDER_M1), 0.30, 0.70), _candle(_ck(_WED), 0.55, 0.45),
+                 _candle(_ck(_THU), 0.25, 0.75)]
+        late = [_candle(_ck(_LADDER_M1), 0.60, 0.40)]
+        return _find_entry(early, late, mA, mB, "time_series", date(2026, 1, 1), daily=daily)
+
+    def test_the_days_between_mondays_are_listed_apart(self):
+        weekly, daily = self._found(False), self._found(True)
+        assert "rebalance_days" not in weekly
+        assert backtester._rebalance_days(weekly) == ()
+        # The Mondays alike
+        assert {k: v for k, v in daily.items() if k != "rebalance_days"} == weekly
+        days = backtester._rebalance_days(daily)
+        dates = [d["entry_date"] for d in days]
+        # Tuesday at Monday's quote, never Wednesday (the gap closed), then
+        # every day from Thursday to the day before mA closes (02-01), no Monday
+        assert dates[:3] == [_LADDER_M1 + timedelta(days=1), _THU, _THU + timedelta(days=1)]
+        assert _WED not in dates and dates[-1] == date(2026, 1, 31)
+        assert all(day.weekday() != 0 for day in dates) and dates == sorted(dates)
+        assert days[0]["pA"] == pytest.approx(0.30) and days[1]["pA"] == pytest.approx(0.25)
+        assert set(days[1]) == set(TestFindEntryRecordsEveryQualifyingMonday._KEYS)
+
+    def test_every_golden_pair_s_mondays_are_those_of_a_weekly_scan(self, monkeypatch):
+        c = TestBandSweepPhaseOneSubset._fresh(monkeypatch)
+        listed = 0
+        for (mA, mB, _canon, _group_key), pair_type in c.all_pairs:
+            for band in (None, (0.10, 0.80)):
+                kw = {"max_horizon_days": c.max_horizon_days,
+                      "same_event_ladders": c.same_event_ladders, "spread_band": band}
+                args = (c.candles_by_ticker[mA["ticker"]], c.candles_by_ticker[mB["ticker"]],
+                        mA, mB, pair_type, c.start_date)
+                weekly = _find_entry(*args, **kw)
+                daily = _find_entry(*args, daily=True, **kw)
+                if weekly is None:
+                    assert daily is None
+                    continue
+                assert {k: v for k, v in daily.items() if k != "rebalance_days"} == weekly
+                dates = [d["entry_date"] for d in backtester._rebalance_days(daily)]
+                assert all(day.weekday() != 0 for day in dates) and dates == sorted(dates)
+                listed += len(dates)
+        # Not vacuous
+        assert listed > 0
+
+    def test_a_pass_lists_them_only_for_a_run_that_rebalances_daily(self, monkeypatch):
+        c = TestBandSweepPhaseOneSubset._fresh(monkeypatch)
+        assert c.daily_rebalance is False
+        weekly = backtester._entries_for_band(c, None)
+        c.daily_rebalance = True
+        daily = backtester._entries_for_band(c, None)
+        assert all("rebalance_days" not in rec["entry"] for rec in weekly)
+        assert all("rebalance_days" in rec["entry"] for rec in daily)
+        assert [(rec["canon"], rec["entry"]["entry_date"]) for rec in daily] == [
+            (rec["canon"], rec["entry"]["entry_date"]) for rec in weekly]
+
+
+class TestDailyRebalancingWalk:
+    """A walk that adds to or trims held pairs over daily quotes visits every
+    day, as a live run checks held pairs at every scheduled run: a Kelly trim
+    or an add-on comes on the first day it passes its tests, the wait after a
+    trade among them (rebalance_wait_days: 1, 2, 3 or 7 days). A new pair is
+    still bought on a Monday alone, and a take-profit sale still made on a
+    Monday alone. Over weekly quotes the same walk stays weekly, and a
+    simulation that does not rebalance reads daily quotes on Mondays alone.
+
+    The pair is TestTrimWait's (YES on SA, NO on SB, bought on Monday 1 at a
+    10% cap), its sides 6c dearer from Wednesday on (_RISE) or 5c cheaper on
+    Wednesday alone (_DIP, where an adding run buys more)."""
+
+    _START = TestTrimWait._START
+    _END = TestTrimWait._END
+    _RISE = TestDailyQuotes._RISE
+    _DIP = {_WED: ((0.15, 0.87), (0.65, 0.37)), _THU: ((0.20, 0.82), (0.60, 0.42))}
+
+    def _records(self, prices_from, *, daily=True, mondays=(_LADDER_M1,), between=()) -> list:
+        rec = TestSellAtShareOfPotentialProfit._record(mondays)
+        if between:
+            entry = rec["entry"]
+            entry["rebalance_days"] = tuple(
+                {"entry_date": day, "pA": pA, "pB": pB, "nA": round(1 - pA, 4), "nB": nB,
+                 "mA": entry["mA"], "mB": entry["mB"], "gap_days": 10}
+                for day, pA, pB, nB in between)
+        records = [rec]
+        backtester._attach_leg_quotes(records, _daily_candles(prices_from), self._START,
+                                      daily=daily)
+        return records
+
+    def _sim(self, records, **kw):
+        kw.setdefault("quiet", True)
+        return backtester._simulate_at_discount(
+            records, self._START, 10_000.0, k=0.75, size_cap=0.10, end_date=self._END, **kw)
+
+    @staticmethod
+    def _trimmed(point) -> list[date]:
+        return sorted({t.exit_date for t in point.trades if t.sold})
+
+    @staticmethod
+    def _fields(trade) -> tuple:
+        return tuple(getattr(trade, f.name) for f in fields(trade) if f.name != "marks")
+
+    @pytest.mark.parametrize("wait, day, days", [(1, _WED, 2), (2, _WED, 2), (3, _THU, 3),
+                                                 (7, _LADDER_M2, 7)])
+    def test_a_trim_comes_on_the_first_day_its_wait_allows(self, wait, day, days):
+        point = self._sim(self._records(self._RISE), trim_to_kelly=True,
+                          rebalance_wait_days=wait)
+        assert point.daily_rebalance is True and point.rebalance_wait_days == wait
+        assert self._trimmed(point) == [day]
+        # The days since the last trade, recorded for each trim
+        assert point.rebalance_waits == (days,)
+        assert point.moves == pytest.approx((0.10,), abs=1e-12)
+
+    def test_over_weekly_quotes_the_walk_stays_weekly(self):
+        for wait in (1, 7):
+            point = self._sim(self._records(self._RISE, daily=False), trim_to_kelly=True,
+                              rebalance_wait_days=wait)
+            assert point.daily_rebalance is False
+            assert self._trimmed(point) == [_LADDER_M2]
+            assert point.rebalance_waits == (7,)
+
+    @pytest.mark.parametrize("wait, added", [(1, True), (2, True), (3, False), (7, False)])
+    def test_an_add_on_comes_on_a_day_between_mondays(self, wait, added):
+        between = ((_WED, 0.15, 0.65, 0.35),)
+        point = self._sim(self._records(self._DIP, between=between), add_to_held=True,
+                          rebalance_wait_days=wait)
+        add_ons = [t for t in point.trades if t.add_on]
+        assert [t.entry_date for t in add_ons] == ([_WED] if added else [])
+        assert point.rebalance_waits == ((2,) if added else ())
+        # The same records over weekly quotes never read the day between Mondays
+        weekly = self._sim(self._records(self._DIP, daily=False, between=between),
+                           add_to_held=True, rebalance_wait_days=wait)
+        assert not any(t.add_on for t in weekly.trades)
+
+    def test_a_new_pair_is_bought_on_a_monday_alone(self):
+        # The pair's first Monday is Monday 2; the Wednesday before it passes
+        # too, but a day between Mondays only adds to a pair already held
+        between = ((_WED, 0.20, 0.60, 0.40),)
+        point = self._sim(self._records({}, mondays=(_LADDER_M2,), between=between),
+                          add_to_held=True, trim_to_kelly=True, rebalance_wait_days=1)
+        assert [(t.entry_date, t.add_on) for t in point.trades] == [(_LADDER_M2, False)]
+
+    def test_a_take_profit_sale_waits_for_a_monday(self):
+        hold = backtester._resolve_hold_days()
+        point = self._sim(self._records(self._RISE), add_to_held=True, rebalance_wait_days=1,
+                          sell_at=0.05)
+        assert point.daily_rebalance is True
+        (trade,) = point.trades
+        assert trade.sold and trade.exit_date == _LADDER_M2
+        # Not vacuous: the rule was met from the Friday on, after Wednesday's
+        # rise had held for the rule's three days
+        assert hold == 3
+        friday = _WED + timedelta(days=2)
+        assert backtester._position_sells(0.05, [trade], friday, hold)
+
+    def test_a_run_that_does_not_rebalance_reads_daily_quotes_as_weekly_ones(self):
+        weekly, daily = self._records(self._RISE, daily=False), self._records(self._RISE)
+        for kw in ({}, {"sell_at": 0.05}, {"sell_at": 0.50, "sell_min_days": 3}):
+            a, b = self._sim(weekly, **kw), self._sim(daily, **kw)
+            assert b.daily_rebalance is False
+            # Every field but the quotes the trades carry (their grids differ)
+            assert [self._fields(t) for t in a.trades] == [self._fields(t) for t in b.trades]
+            pd.testing.assert_frame_equal(a.equity_df, b.equity_df, check_exact=True)
+
+    def test_one_walk_reads_one_grid(self):
+        mixed = self._records(self._RISE) + TestTrimWait._three_pairs((_LADDER_M1,))[1:]
+        with pytest.raises(ValueError, match="mix a daily and a weekly checkpoint grid"):
+            self._sim(mixed, trim_to_kelly=True)
+
+    def test_a_wait_other_than_the_module_s_is_named_on_the_run_s_line(self, caplog):
+        records = self._records(self._RISE)
+        with caplog.at_level(logging.INFO):
+            self._sim(records, trim_to_kelly=True, rebalance_wait_days=2, quiet=False)
+            self._sim(records, trim_to_kelly=True, rebalance_wait_days=7, quiet=False)
+        done = [m for m in caplog.messages if m.startswith("Backtest complete at ")]
+        assert len(done) == 2
+        assert ", trimming to Kelly, waiting 2 days after a trade: " in done[0]
+        # The module's own wait (7) is the family's plain run, named as before
+        assert "waiting" not in done[1]
+
+    # ── Per-category k: a day between Mondays reads that day's own table ──
+
+    _TABLE = make_k_table(0.55, categories=("Economics",))
+
+    def _by_tables(self, records, on_wednesday=_TABLE, **kw):
+        """The walk at per-category k, at the rules it holds (tier floors off,
+        band 0-1): every day's table has k 0.55 in every cell but Wednesday's,
+        which is `on_wednesday` (None: no table that day)."""
+        return self._at_the_held_rules(
+            records, k=0.80, day_tables=_tables(
+                lambda day: on_wednesday if day == _WED else self._TABLE, self._TABLE), **kw)
+
+    def _at_the_held_rules(self, records, *, size_cap: float = 0.10, **kw):
+        """One walk, at a 10% cap unless told otherwise, with the tier floors
+        off and band 0-1."""
+        return backtester._simulate_at_discount(
+            records, self._START, 10_000.0, size_cap=size_cap, end_date=self._END, quiet=True,
+            tier_floors=False, spread_band=(0.0, 1.0),
+            series_categories=_filed_under(records), **kw)
+
+    @pytest.mark.parametrize("wait, days", [(2, [_WED]), (3, [])])
+    def test_per_category_k_adds_between_mondays_at_that_day_s_table(self, wait, days):
+        between = ((_WED, 0.15, 0.65, 0.35),)
+
+        def run(**kw):
+            """The adding walk over fresh records, after `wait` days."""
+            return self._by_tables(self._records(self._DIP, between=between), add_to_held=True,
+                                   rebalance_wait_days=wait, **kw)
+
+        def added(point) -> list[date]:
+            """The day of each add-on."""
+            return [t.entry_date for t in point.trades if t.add_on]
+
+        point = run()
+        assert point.daily_rebalance is True and added(point) == days
+        # One k in every table is the single k at it, in every trade and day
+        single = self._at_the_held_rules(self._records(self._DIP, between=between), k=0.55,
+                                         add_to_held=True, rebalance_wait_days=wait)
+        TestRebalanceUntil._same(dc_replace(point, k=single.k, category_k_digest=None), single)
+        # Wednesday's own table decides Wednesday's add-on: at k = 1.00 the
+        # pair is never worth buying, and with no table nothing is added
+        assert added(run(on_wednesday=make_k_table(1.0, categories=("Economics",)))) == []
+        assert added(run(on_wednesday=None)) == []
+
+    def test_per_category_k_trims_between_mondays_at_that_day_s_table(self):
+        def run(**kw):
+            """The trimming walk over fresh records, a day after the last trade."""
+            return self._by_tables(self._records(self._RISE), trim_to_kelly=True,
+                                   rebalance_wait_days=1, **kw)
+
+        point = run()
+        assert self._trimmed(point) == [_WED]
+        single = self._at_the_held_rules(self._records(self._RISE), k=0.55, trim_to_kelly=True,
+                                         rebalance_wait_days=1)
+        TestRebalanceUntil._same(dc_replace(point, k=single.k, category_k_digest=None), single)
+        # With no table on Wednesday nothing is trimmed until Thursday's
+        assert self._trimmed(run(on_wednesday=None)) == [_THU]
+        # At a 50% cap k decides, not the cap: at k 0.55 the pair stays within
+        # its Kelly size, and at k = 1.00 on Wednesday alone it is sold down then
+        assert self._trimmed(run(size_cap=0.50)) == []
+        assert self._trimmed(run(size_cap=0.50, on_wednesday=make_k_table(
+            1.0, categories=("Economics",)))) == [_WED]
+
+
+class TestResolveRebalanceWait:
+    """_resolve_rebalance_wait checks a simulation's wait after a trade: one of
+    config.REBALANCE_WAIT_DAYS_CHOICES (1, 2, 3 or 7 days), set only on a run
+    that adds to or trims held pairs; None reads this module's
+    REBALANCE_MIN_DAYS_SINCE_TRADE on such a run, 0 on any other."""
+
+    def test_a_choice_or_the_module_s_wait(self, monkeypatch):
+        resolve = backtester._resolve_rebalance_wait
+        for days in config.REBALANCE_WAIT_DAYS_CHOICES:
+            assert resolve(days, True) == days
+        assert resolve(None, True) == backtester.REBALANCE_MIN_DAYS_SINCE_TRADE == 7
+        assert resolve(None, False) == 0
+        monkeypatch.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 2)
+        assert resolve(None, True) == 2
+
+    @pytest.mark.parametrize("bad", [0, 4, 14, True, 7.0, "7"])
+    def test_anything_else_is_refused(self, bad):
+        with pytest.raises(ValueError, match="rebalance_wait_days must be 1, 2, 3 or 7"):
+            backtester._resolve_rebalance_wait(bad, True)
+
+    def test_a_wait_needs_a_run_that_rebalances(self):
+        with pytest.raises(ValueError, match="rebalance_wait_days"):
+            backtester._resolve_rebalance_wait(2, False)
+        records = TestTrimWait._records()
+        with pytest.raises(ValueError, match="rebalance_wait_days"):
+            backtester._simulate_at_discount(records, date(2026, 1, 1), 10_000.0, k=0.75,
+                                             rebalance_wait_days=2)
+
+    def test_the_other_waits_are_the_menu_less_the_module_s(self, monkeypatch):
+        assert backtester._resolve_wait_days() == (1, 2, 3)
+        monkeypatch.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 2)
+        assert backtester._resolve_wait_days() == (1, 3, 7)
+        monkeypatch.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 0)
+        assert backtester._resolve_wait_days() == (1, 2, 3, 7)
+        monkeypatch.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 31)
+        with pytest.raises(ValueError):
+            backtester._resolve_wait_days()
+
+
+class TestSplitHalvesCutsTheDaysBetweenMondays:
+    """_split_halves cuts a first-half pair's days between Mondays at the split
+    date, as it cuts its later Mondays, on a new record: the shared one keeps
+    them all."""
+
+    def test_the_days_on_or_after_the_split_go(self):
+        rec = TestSellAtShareOfPotentialProfit._record((_LADDER_M1, _LADDER_M2, _LADDER_M3))
+        entry = rec["entry"]
+        days = tuple({**entry, "entry_date": _LADDER_M1 + timedelta(days=offset)}
+                     for offset in (2, 9, 16))
+        entry["rebalance_days"] = days
+        plain = TestSellAtShareOfPotentialProfit._record((_LADDER_M1, _LADDER_M2))
+        first, second = backtester._split_halves([rec, plain], _LADDER_M2 + timedelta(days=1))
+        assert second == []
+        cut, kept = first
+        # 01-07 is before the split (01-13); 01-14 and 01-21 are after it
+        assert [d["entry_date"] for d in backtester._rebalance_days(cut["entry"])] == [
+            _LADDER_M1 + timedelta(days=2)]
+        assert [m["entry_date"] for m in cut["entry"]["later"]] == [_LADDER_M2]
+        # The shared record keeps every day; one that loses nothing is itself
+        assert entry["rebalance_days"] is days and len(entry["later"]) == 2
+        assert kept is plain and "rebalance_days" not in kept["entry"]
+        # A cut record without the key gets none
+        first, _ = backtester._split_halves([plain], _LADDER_M2)
+        assert "rebalance_days" not in first[0]["entry"]
+
+
+class TestWaitGrid:
+    """RebalanceSweep.wait_grid reads one (band, k) cell at every other wait
+    after a trade (wait_days: 1, 2 and 3 days on the shipped menu), every
+    "Rebalance until" choice and every minimum price movement, simulating
+    only the runs that differ. A cell that still lets through every add-on
+    and every trim a run no stricter made (each one's days since the last
+    trade pass the cell's wait, config.rested_days_reached; its move the
+    cell's minimum; its days left the cell's choice) is that run, yielded as
+    a SameWait naming it; every other one is simulated and yielded as a
+    point. The gate: every (wait, choice, minimum, cap) equals a fresh
+    rebalancing _simulate_at_discount there on trades and equity, a SameWait
+    through the point it names, always one already yielded for that cap.
+
+    Two fixtures over daily quotes. TestDailyRebalancingWalk's rise: the
+    pair is trimmed on Wednesday (2 days after its purchase) at a wait of 1
+    or 2 days and on Thursday at 3, after a 10c move. Its dip: added to on
+    Wednesday at a wait of 1 or 2 days, never at 3."""
+
+    _BAND = (0.0, 1.0)
+    _START = TestDailyRebalancingWalk._START
+    _END = TestDailyRebalancingWalk._END
+    _CAPS = (0.05, 0.10, 0.30)
+
+    @staticmethod
+    def _rise() -> list[dict]:
+        return TestDailyRebalancingWalk()._records(TestDailyRebalancingWalk._RISE)
+
+    @staticmethod
+    def _dip() -> list[dict]:
+        walk = TestDailyRebalancingWalk()
+        return walk._records(walk._DIP, between=((_WED, 0.15, 0.65, 0.35),))
+
+    def _family(self, entries, *, caps=_CAPS, ks=(0.75,), wait_days=(1, 2, 3),
+                min_moves=(0.05, 0.15), maturity_days=(1, 7)):
+        return backtester.RebalanceSweep(
+            caps=tuple(caps), primary_cap=caps[0], bands=(self._BAND,), off_bands=(),
+            ks=tuple(ks), primary_k=ks[0], start_date=self._START,
+            initial_balance=10_000.0, entries_by_band={self._BAND: entries},
+            off_entries_by_band={},
+            end_dates={(self._BAND, k, "all"): self._END for k in ks},
+            off_end_dates={}, min_moves=tuple(min_moves), maturity_days=tuple(maturity_days),
+            wait_days=tuple(wait_days))
+
+    def _fresh(self, entries, k, cap, wait, min_days, min_move):
+        """A fresh rebalancing simulation: adding and trimming, as every grid run does."""
+        return backtester._simulate_at_discount(
+            entries, self._START, 10_000.0, k=k, spread_band=self._BAND, size_cap=cap,
+            quiet=True, end_date=self._END, add_to_held=True, trim_to_kelly=True,
+            min_move=min_move, rebalance_min_days_to_maturity=min_days,
+            rebalance_wait_days=wait)
+
+    @staticmethod
+    def _trades(point) -> list:
+        return [astuple(t) for t in point.trades]
+
+    @classmethod
+    def _same_run(cls, point, other) -> None:
+        assert cls._trades(point) == cls._trades(other)
+        pd.testing.assert_frame_equal(point.equity_df, other.equity_df, check_exact=True)
+
+    @staticmethod
+    def _record(point) -> tuple:
+        """What wait_grid keeps of a run: its moves, days left and waits."""
+        return point.moves, point.rebalance_days_left, point.rebalance_waits
+
+    def _parity(self, family, entries, k, *, caps=None) -> Counter:
+        """Read every (wait, choice, minimum, cap) of wait_grid and check each
+        cell against a fresh simulation there. A point is that simulation, and
+        differs from every point the grid had for its cap no stricter in all
+        three directions (so it had to be simulated). A SameWait names a point
+        already yielded for its cap, no stricter in any direction, and the
+        fresh run equals it. Returns how many cells of each kind were read."""
+        chosen = family.caps if caps is None else tuple(sorted(caps))
+        waits = family.wait_days
+        untils = (None, *family.maturity_days)
+        minimums = (None, *family.min_moves)
+
+        def place(wait, until, minimum) -> tuple:
+            return waits.index(wait), untils.index(until), minimums.index(minimum)
+
+        known: dict = {cap: {} for cap in chosen}
+        kinds: Counter = Counter()
+        order = []
+        for wait, until, minimum, by_cap in family.wait_grid(self._BAND, k, caps=caps):
+            order.append((wait, until, minimum))
+            here = place(wait, until, minimum)
+            assert tuple(by_cap) == chosen
+            for cap, cell in by_cap.items():
+                fresh = self._fresh(entries, k, cap, wait, until, minimum)
+                if isinstance(cell, backtester.SameWait):
+                    named = (cell.wait_days, cell.min_days, cell.min_move)
+                    assert named in known[cap], (wait, until, minimum, cap, cell)
+                    at = place(*named)
+                    assert at != here and all(a <= b for a, b in zip(at, here, strict=True))
+                    self._same_run(fresh, known[cap][named])
+                    kinds["same"] += 1
+                    kinds["same across waits" if at[0] < here[0] else "same in a layer"] += 1
+                else:
+                    assert isinstance(cell, backtester.SweepPoint)
+                    assert (cell.rebalance_wait_days, cell.rebalance_min_days_to_maturity,
+                            cell.min_move, cell.size_cap, cell.add_to_held,
+                            cell.trim_to_kelly, cell.daily_rebalance) == (
+                        wait, until, minimum, cap, True, True, True)
+                    self._same_run(fresh, cell)
+                    assert self._record(cell) == self._record(fresh)
+                    for named, run in known[cap].items():
+                        if all(a <= b for a, b in zip(place(*named), here, strict=True)):
+                            assert self._trades(cell) != self._trades(run), (named, here)
+                    known[cap][wait, until, minimum] = cell
+                    kinds["point"] += 1
+                    kinds[f"point at {wait}"] += 1
+        assert order == [(w, u, m) for w in waits for u in untils for m in minimums]
+        return kinds
+
+    def test_the_fixtures_rebalance_on_a_day_their_waits_decide(self):
+        rise = [self._fresh(self._rise(), 0.75, 0.10, wait, None, None) for wait in (1, 2, 3)]
+        assert [p.rebalance_waits for p in rise] == [(2,), (2,), (3,)]
+        assert self._trades(rise[0]) == self._trades(rise[1]) != self._trades(rise[2])
+        dip = [self._fresh(self._dip(), 0.75, 0.10, wait, None, None) for wait in (1, 2, 3)]
+        assert [[t.entry_date for t in p.trades if t.add_on] for p in dip] == [
+            [_WED], [_WED], []]
+
+    @pytest.mark.parametrize("fixture", ["_rise", "_dip"])
+    def test_every_wait_choice_minimum_and_cap_equals_a_fresh_simulation(self, fixture):
+        entries = getattr(self, fixture)()
+        family = self._family(entries)
+        kinds = self._parity(family, entries, 0.75)
+        assert kinds["point"] + kinds["same"] == 3 * 3 * 3 * len(self._CAPS)
+        # Not vacuous: points at the first and the last wait, and runs named
+        # across waits (2 days is 1 day's run) and inside one wait's layer
+        for kind in ("point at 1", "point at 3", "same across waits", "same in a layer"):
+            assert kinds[kind] > 0, (kind, kinds)
+
+    def test_the_cover_reads_each_run_s_waits(self, monkeypatch):
+        # A grid that let every wait stand for the one before (the wait test
+        # dropped) names 3 days by 2 days' run; the parity check refuses it
+        entries = self._rise()
+        family = self._family(entries, caps=(0.10,), min_moves=(), maturity_days=())
+        grid = {wait: by_cap[0.10] for wait, _u, _m, by_cap
+                in family.wait_grid(self._BAND, 0.75)}
+        assert isinstance(grid[1], backtester.SweepPoint)
+        assert grid[2] == backtester.SameWait(1, None, None)
+        assert isinstance(grid[3], backtester.SweepPoint)
+        monkeypatch.setattr(backtester, "rested_days_reached", lambda days, wait: True)
+        mutant = {wait: by_cap[0.10] for wait, _u, _m, by_cap
+                  in family.wait_grid(self._BAND, 0.75)}
+        assert mutant[3] == backtester.SameWait(1, None, None)
+        with pytest.raises(AssertionError):
+            self._parity(family, entries, 0.75)
+
+    def test_only_the_cells_yielded_as_points_are_simulated(self, monkeypatch):
+        entries = self._rise()
+        family = self._family(entries)
+        real = backtester._simulate_at_discount
+        calls: list = []
+
+        def spy(raw_entries, start_date, initial_balance, **kw):
+            assert kw["trim_to_kelly"] is True and kw["add_to_held"] is True
+            calls.append((kw.get("rebalance_wait_days"), kw.get("rebalance_min_days_to_maturity"),
+                          kw.get("min_move")))
+            return real(raw_entries, start_date, initial_balance, **kw)
+
+        monkeypatch.setattr(backtester, "_simulate_at_discount", spy)
+        stats: dict = {}
+        points = set()
+        for wait, until, minimum, by_cap in family.wait_grid(self._BAND, 0.75, stats=stats):
+            if any(isinstance(cell, backtester.SweepPoint) for cell in by_cap.values()):
+                points.add((wait, until, minimum))
+            else:
+                assert (wait, until, minimum) not in calls
+        assert set(calls) == points
+        assert stats["simulated"] == len(calls) and stats["same"] > 0
+        assert stats["simulated"] + stats["reused"] + stats["same"] == 27 * len(self._CAPS)
+
+    def test_a_family_without_waits_yields_nothing_and_a_bad_cell_is_refused(self):
+        entries = self._rise()
+        assert list(self._family(entries, wait_days=()).wait_grid(self._BAND, 0.75)) == []
+        family = self._family(entries)
+        with pytest.raises(KeyError):
+            next(family.wait_grid((0.1, 0.9), 0.75))
+        with pytest.raises(ValueError, match="k 0.5 is not one of"):
+            next(family.wait_grid(self._BAND, 0.5))
+
+    @pytest.mark.parametrize("bad", [(3, 1), (1, 1), (4,), (0,), (True,), (2.0,)])
+    def test_the_family_takes_only_menu_waits_ascending(self, bad):
+        with pytest.raises(ValueError, match="wait_days"):
+            self._family(self._rise(), wait_days=bad)
+
+    def test_the_family_s_base_wait_is_the_module_s(self, monkeypatch):
+        family = self._family(self._rise())
+        assert family.base_wait == 7
+        monkeypatch.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 2)
+        assert family.base_wait == 2
+        # Its plain runs are simulated with no wait handed over, so they read it
+        assert family.sweep().rebalance_wait_days is None
+
+
+class TestCapSweepWait:
+    """CapSweep.rebalance_wait_days hands one wait after a trade to every
+    simulation of a rebalancing size-cap sweep; it is checked when the sweep
+    is built, and refused on one that neither adds nor trims."""
+
+    def _sweep(self, **kw):
+        return backtester.CapSweep(
+            caps=(0.10, 0.30), primary_cap=0.10, bands=((0.0, 1.0),), ks=(0.75,),
+            primary_k=0.75, start_date=TestWaitGrid._START, initial_balance=10_000.0,
+            split_date=None, checks=False, entries_by_band={(0.0, 1.0): TestWaitGrid._rise()},
+            eager={}, end_dates={((0.0, 1.0), 0.75, "all"): TestWaitGrid._END}, **kw)
+
+    def test_each_cap_is_a_fresh_simulation_at_that_wait(self):
+        cs = self._sweep(add_to_held=True, trim_to_kelly=True, rebalance_wait_days=3)
+        cell = cs.cell((0.0, 1.0), 0.75)
+        for cap in cs.caps:
+            fresh = TestWaitGrid()._fresh(TestWaitGrid._rise(), 0.75, cap, 3, None, None)
+            TestWaitGrid._same_run(cell[cap]["all"], fresh)
+            assert cell[cap]["all"].rebalance_wait_days == 3
+
+    @pytest.mark.parametrize("kw", [{"rebalance_wait_days": 2},
+                                    {"rebalance_wait_days": 4, "trim_to_kelly": True},
+                                    {"rebalance_wait_days": True, "add_to_held": True}])
+    def test_a_bad_wait_is_refused_when_the_sweep_is_built(self, kw):
+        with pytest.raises(ValueError, match="rebalance_wait_days"):
+            self._sweep(**kw)
+
+
+class TestRestedDaysReached:
+    """config.rested_days_reached is the wait rule's one comparison: the live
+    and backtest walks reach it through config.rebalance_rested, and
+    RebalanceSweep.wait_grid asks it of the waits a run recorded."""
+
+    def test_the_days_must_reach_the_wait(self):
+        assert config.rested_days_reached(2, 2) and config.rested_days_reached(3, 2)
+        assert not config.rested_days_reached(1, 2)
+        assert config.rested_days_reached(0, 0)
+        with pytest.raises(ValueError):
+            config.rested_days_reached(5, 99)
+
+    def test_rebalance_rested_and_the_grid_ask_it(self):
+        source = inspect.getsource(config.rebalance_rested)
+        assert "rested_days_reached((day - last_trade).days, min_days)" in source
+        assert "rested_days_reached(days, wait_days)" in inspect.getsource(
+            backtester.RebalanceSweep.wait_grid)

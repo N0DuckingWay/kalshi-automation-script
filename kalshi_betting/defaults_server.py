@@ -29,11 +29,16 @@ Purpose:
         the seed values, config.LIVE_DEFAULTS_SEED); with fields in its
         address (from a link, --seed, or its own dropdown bar) it proposes
         those. At its top, a bar of dropdowns (the backtest page's filter
-        bar's twelve controls, in that bar's order and words) shows the
+        bar's fourteen controls, in that bar's order and words) shows the
         proposal; choosing another value shows the page again proposing it,
         and nothing is written on the way. Under the bar it shows the live
         defaults in force beside the proposed ones with every change
-        highlighted, and offers three buttons, always in this order: Dry run
+        highlighted, in red what the change can sell or leave in place
+        (turning per-category k off keeps the values its table held fixed;
+        turning it on with Rebalance yes lifts a minimum price move), and,
+        when the proposal turns per-category k on or changes its table, that
+        table whole: a k for each Kalshi category in each band of mid
+        spread. It offers three buttons, always in this order: Dry run
         (runs the live bot with the proposed settings but sends no orders,
         and saves nothing), Confirm and save (writes the proposal, or, when
         nothing changes, writes nothing), and, last and set apart, Confirm
@@ -77,7 +82,7 @@ Purpose:
     or press its buttons.
 
     Each run is its own `python -m kalshi_betting.main --mode prod` process,
-    started with all twelve toggles as explicit flags (config.live_settings_argv)
+    started with all fourteen toggles as explicit flags (config.live_settings_argv)
     so it trades exactly what its page showed, in a new session (so Ctrl-C on
     this server, or closing its terminal, never reaches it), from
     config.PROJECT_ROOT, writing everything it prints to its own folder under
@@ -87,24 +92,34 @@ Purpose:
 
 Dependencies:
     Imports config and run_lock only (besides the standard library). From
-    config: LiveSettings, LIVE_TOGGLE_FIELDS (the twelve toggle names the
-    fingerprint reads), LiveDefaultsError (a refused saved file),
+    config: LiveSettings, live_toggle_values (each toggle's value as the
+    saved file writes it, which the fingerprint hashes), LiveDefaultsError
+    (a refused saved file),
     LiveDefaultsOutdated (a file an older version saved, which carries what
     it reads as now, offered here for one more save), _RETIREMENTS (the old
     settings each change retired; the notice about such a file reads which
     ones Rebalance replaced) and the saved-defaults helpers
     (read_saved_live_defaults, save_live_defaults, live_settings_changes,
     describe_live_settings, live_rule_warnings, rebalance_change_warnings,
-    live_defaults_source), live_settings_argv (a run's
-    flags), live_setting_text (the dropdown bar words each choice as the
-    table does), check_filter_name and filter_name_refusal (the names a
+    live_defaults_source), the per-category k table's pieces (KTable,
+    whose digest names a table in a link; KCell, one of its cells, and
+    k_band_label, a band's label, with which the confirmation page shows a
+    table whole; read_k_table_file, the one read of the backtest's latest
+    table, and K_TABLE_FILENAME, its name, which a bar note gives;
+    CATEGORY_K_FIXED_TOGGLES, the toggles a table holds fixed; and
+    stage_live_defaults, the save's own check run alone, which the bar's
+    Per-category k menu asks before it offers a table),
+    live_settings_argv (a run's flags), live_setting_text (the dropdown bar
+    words each choice as the table does, and a red line names each value a
+    turned-off table held fixed in those words), check_filter_name and
+    filter_name_refusal (the names a
     link may exclude, and the names the bar may list), the seed values and
     their source note, the source-note pattern, the exit codes, the run
     result's format tag, the DEFAULTS_SERVER_* and SCHEDULER_* constants,
     the dropdown bar's choices (DEFAULTS_SERVER_SPREAD_BANDS,
     DEFAULTS_SERVER_SIZE_CAPS, INTERVAL_DISCOUNT_SWEEP,
     BUY_MIN_DAYS_TO_CLOSE_CHOICES, MIN_PRICE_MOVES, REBALANCE_MATURITY_DAYS,
-    TAKE_PROFIT_LEVELS, TAKE_PROFIT_MIN_DAYS), the
+    REBALANCE_WAIT_DAYS_CHOICES, TAKE_PROFIT_LEVELS, TAKE_PROFIT_MIN_DAYS), the
     backtest page's names file (BACKTEST_FILTER_NAMES_*),
     LIVE_DASHBOARD_ORIGINS (the only pages that may frame this server's),
     count_text (a run page writes an add-on's held count exactly) and
@@ -113,7 +128,8 @@ Dependencies:
     trading run holds the machine's lock.
     It reads config.LIVE_DEFAULTS_FILE, config.PROJECT_ROOT,
     config.LIVE_RUNS_DIR and config.LIVE_RUN_LOCK_FILE through the module at
-    call time, so the tests' redirects reach it. Nothing imports this module:
+    call time, so the tests' redirects reach it; read_k_table_file reads
+    config.K_TABLE_FILE the same way. Nothing imports this module:
     it is a tool a person runs, and tests/test_defaults_server.py checks that
     no other module of the package imports it, and that it imports nothing
     of the package but config and run_lock.
@@ -165,7 +181,25 @@ Notes:
     click. The source note a page proposes must be
     one of the two shapes config.LIVE_DEFAULTS_SOURCE_PATTERN allows, or be
     left out, and the seed's note may label only the seed values, so a
-    crafted link cannot choose the note's words. A link may name several
+    crafted link cannot choose the note's words. A link names per-category k
+    (its category_k field) as off or by a table's digest, never as the
+    table itself: the page proposes the saved table, or else the backtest's
+    latest (config.K_TABLE_FILE, k_table.json beside the backtest page, read
+    when the link arrives), whichever has that digest. A digest neither has
+    proposes nothing: the page shows the saved live defaults as they are
+    instead, with a banner naming the table (and a POST from a page that is
+    not stale is refused). A link that leaves the field out keeps the saved
+    choice, and with a table saved it may not move a toggle the table holds
+    fixed (config.CATEGORY_K_FIXED_TOGGLES). The dropdown bar's
+    Per-category k menu offers No, Yes (the saved table, or with none saved
+    the proposal's own or else the backtest's latest) and Yes (new table)
+    (the backtest's latest, where it differs from the saved one), each table
+    only when a save of it would be taken, but for the proposal's own table,
+    which is always offered and selected, as every dropdown's own value is;
+    picking a table makes the bar script set every toggle the table
+    holds fixed to its fixed value and untick every excluded name, and the
+    page for it offers each of those toggles that value alone, and k, the
+    size cap and the wait after a trade their own. A link may name several
     categories and several tags to exclude (an exclude_category or
     exclude_tag field given more than once, at most
     config.DEFAULTS_SERVER_MAX_FILTER_NAMES of each, no name twice; a second
@@ -239,6 +273,7 @@ import webbrowser
 from base64 import b64encode
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import replace as dc_replace
 from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -252,6 +287,7 @@ from .config import (
     BACKTEST_FILTER_NAMES_FORMAT,
     BACKTEST_FILTER_NAMES_MAX_BYTES,
     BUY_MIN_DAYS_TO_CLOSE_CHOICES,
+    CATEGORY_K_FIXED_TOGGLES,
     DEFAULTS_SERVER_CHECKOUT_MAX_BYTES,
     DEFAULTS_SERVER_CHECKOUT_TIMEOUT_SECONDS,
     DEFAULTS_SERVER_CONFIRM_ARM_MS,
@@ -275,14 +311,16 @@ from .config import (
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
     INTERVAL_DISCOUNT_SWEEP,
+    K_TABLE_DIGEST_HEX_DIGITS,
+    K_TABLE_FILENAME,
     LIVE_DASHBOARD_ORIGINS,
     LIVE_DEFAULTS_SEED,
     LIVE_DEFAULTS_SEED_SOURCE,
     LIVE_DEFAULTS_SOURCE_PATTERN,
     LIVE_RUN_RESULT_FORMAT,
-    LIVE_TOGGLE_FIELDS,
     MIN_PRICE_MOVES,
     REBALANCE_MATURITY_DAYS,
+    REBALANCE_WAIT_DAYS_CHOICES,
     SALE_KIND_KELLY_TRIM,
     SCHEDULED_RUNS_DIRNAME,
     SCHEDULER_JOB_TIMEOUT_SECONDS,
@@ -291,6 +329,8 @@ from .config import (
     TAG_SCOPE_SEPARATOR,
     TAKE_PROFIT_LEVELS,
     TAKE_PROFIT_MIN_DAYS,
+    KCell,
+    KTable,
     LiveDefaultsError,
     LiveDefaultsOutdated,
     LiveSettings,
@@ -298,21 +338,29 @@ from .config import (
     count_text,
     describe_live_settings,
     filter_name_refusal,
+    k_band_label,
     live_defaults_source,
     live_rule_warnings,
     live_setting_text,
     live_settings_argv,
     live_settings_changes,
+    live_toggle_values,
+    read_k_table_file,
     read_saved_live_defaults,
     rebalance_change_warnings,
     save_live_defaults,
+    stage_live_defaults,
 )
 
 # The fields a confirmation request carries, in the GET query and repeated in
-# the POST body; the signed text is built from exactly these, as raw strings
-_FIELDS = ("tier_floors", "spread_min", "spread_max", "k", "size_cap", "rebalance",
-           "min_price_move", "rebalance_min_days_to_maturity", "sell_at", "sell_min_days",
-           "buy_min_days_to_close", "exclude_category", "exclude_tag", "source")
+# the POST body; the signed text is built from exactly these, as raw strings.
+# category_k (per-category k) comes first, as its menu does in the dropdown
+# bar: "off", or the digest of the per-category k table to use
+# (config.KTable.digest), which _proposal turns back into that table
+_FIELDS = ("category_k", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
+           "rebalance", "min_price_move", "rebalance_min_days_to_maturity",
+           "rebalance_wait_days", "sell_at", "sell_min_days", "buy_min_days_to_close",
+           "exclude_category", "exclude_tag", "source")
 # The fields a link built by an older version could carry, in the order the
 # changes came: add_to_held_pairs, trim_to_kelly and trim_min_rise, which
 # rebalance and min_price_move replaced; category (a category to trade), which
@@ -326,9 +374,11 @@ _RETIRED_FIELDS = ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise", "categ
 _REQUIRED = ("tier_floors", "spread_min", "spread_max", "k", "size_cap")
 # The fields a request may give more than once: one per excluded category or tag named
 _REPEATABLE = ("exclude_category", "exclude_tag")
-# The largest number of fields a query or form may hold: its fourteen fields, the
-# fingerprint, nonce, token, action and acknowledgement (with room to spare),
-# plus the most categories and tags a link may name; more is refused unread
+# The largest number of fields a query or form may hold: the fourteen of its
+# sixteen fields given once (the two name lists, exclude_category and
+# exclude_tag, are counted below), the fingerprint, nonce, token, action and
+# acknowledgement, with one to spare, plus the most categories and tags a link
+# may name; more is refused unread
 _MAX_FIELDS = 20 + 2 * DEFAULTS_SERVER_MAX_FILTER_NAMES
 # A plain decimal number in ASCII digits: no underscores, spaces, digits of
 # other scripts, "nan" or "inf"
@@ -337,6 +387,9 @@ _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", re.ASCII)
 _WHOLE_NUMBER = re.compile(r"\d{1,6}", re.ASCII)
 # A token or fingerprint: 64 lower-case hex digits (a SHA-256 hex digest)
 _HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
+# A per-category k table's digest as the category_k field spells it: exactly
+# as many lower-case hex digits as config.KTable.digest gives
+_TABLE_DIGEST = re.compile(rf"[0-9a-f]{{{K_TABLE_DIGEST_HEX_DIGITS}}}", re.ASCII)
 # A page's one-time nonce: 32 lower-case hex digits
 _HEX32 = re.compile(r"[0-9a-f]{32}", re.ASCII)
 # A run's id: 16 lower-case hex digits
@@ -471,26 +524,110 @@ _CONFIRM_JS = """
     "__ORIGINS__", json.dumps(list(LIVE_DASHBOARD_ORIGINS))).replace(
     "ARM_MS", str(DEFAULTS_SERVER_CONFIRM_ARM_MS))
 
+def _query_value(name: str, value: object) -> str:
+    """
+    Spell one proposal field's value as a confirmation query names it.
+
+    The one spelling, which _settings_query and the dropdown bar's choices
+    share, and which _proposal reads back as the same value: a switch as on or
+    off, a days-to-maturity limit as its days with "maturity" (None) as 0, an
+    unset minimum price movement, sell level, minimum of days or "Skip if
+    closing within" days as off, a minimum of days, "Skip if closing within"
+    days and the wait after a trade as their digits, per-category k as off or
+    its table's digest (config.KTable.digest, which _proposal turns back into
+    the table), and every other number as its repr (the exact float).
+
+    Args:
+        name (str): A proposal field's name (one of _FIELDS, but for
+            exclude_category, exclude_tag and source).
+        value (object): Its value, as LiveSettings holds it (spread_min and
+            spread_max are the band's two ends, k is interval_discount,
+            category_k is a KTable or None).
+
+    Returns:
+        str: The field's value in the query.
+    """
+    if name in ("tier_floors", "rebalance"):
+        return "on" if value else "off"
+    if name == "rebalance_min_days_to_maturity":
+        return str(value or 0)
+    if value is None:
+        return "off"
+    if name == "category_k":
+        return value.digest
+    if name in ("sell_min_days", "buy_min_days_to_close", "rebalance_wait_days"):
+        return str(value)
+    return repr(value)
+
+
+def _band_value(band: tuple[float, float]) -> str:
+    """
+    Spell a spread band as the dropdown bar's Spread band choice spells it: its two ends.
+
+    The band dropdown sends no field of its own: the bar script copies its
+    choice, "<spread_min>|<spread_max>", into the two hidden fields the
+    server reads, each end spelled as the query spells it (_query_value).
+
+    Args:
+        band (tuple[float, float]): The band's lower and upper mid-spread ends.
+
+    Returns:
+        str: The two ends, joined by "|".
+    """
+    return f"{_query_value('spread_min', band[0])}|{_query_value('spread_max', band[1])}"
+
+
+# The dropdowns a per-category k table holds fixed (config.CATEGORY_K_FIXED_TOGGLES,
+# the two lists of excluded names aside: the bar script unticks their boxes),
+# by the name the bar gives each (the Spread band by its id), with the fixed
+# value as the query spells it. The bar script sets each to this value
+# whenever its Per-category k menu reads anything but No, so the bar never
+# asks for a table with any other value, which the server would refuse
+_HELD_FIELDS = {
+    "tb-band": _band_value(CATEGORY_K_FIXED_TOGGLES["spread_band"]),
+    **{name: _query_value(name, value) for name, value in CATEGORY_K_FIXED_TOGGLES.items()
+       if name not in ("spread_band", "exclude_categories", "exclude_tags")},
+}
+
 # The bar script, the trading page's too: it sends the dropdown bar (the form
 # tb-form, which asks for the trading page again by GET and never posts) as
 # soon as one of its dropdowns changes; a menu's Apply button sends it too.
 # Either way the whole bar goes, every menu's ticks included. Before the bar is
-# sent it copies the spread band choice into the two fields the server reads,
-# and turns off a minimum or limit the other choices do not allow (any minimum
-# price movement or days limit with Rebalance no, any minimum of days with no
-# sell level), so the bar never asks for a proposal the server refuses. Then it
-# makes the whole page inert (the body's inert switch: nothing on it can be
-# clicked, focused or typed into) until the page for the new choice replaces
-# it. While that page is on its way, a button armed on this one would still
-# send this page's proposal, which the bar no longer shows. If no page
-# arrives, this one stays inert until it is reloaded. It reads and writes the
-# bar's own fields and the body's inert switch, nothing else
+# sent, while its Per-category k menu reads anything but No (a table's
+# digest), it sets each dropdown a table holds fixed to its fixed value
+# (_HELD_FIELDS, written into the script as JSON) and unticks every box of
+# the two Exclude menus (a menu may hold no box, one, or several, which the
+# form's elements give as undefined, the box itself, or a list), since a table
+# excludes nothing. Then it copies the spread band choice into the two fields
+# the server reads, and turns off a minimum or limit the other choices do not
+# allow (any minimum price movement or days limit with Rebalance no, any
+# minimum of days with no sell level), so the bar never asks for a proposal
+# the server refuses. Then it makes the whole page inert (the body's inert
+# switch: nothing on it can be clicked, focused or typed into) until the page
+# for the new choice replaces it. While that page is on its way, a button armed
+# on this one would still send this page's proposal, which the bar no longer
+# shows. If no page arrives, this one stays inert until it is reloaded. It
+# reads and writes the bar's own fields and the body's inert switch, nothing
+# else
 _BAR_JS = """
 (function () {
   var form = document.getElementById('tb-form');
   if (!form) { return; }
   var f = form.elements;
+  var HELD = __HELD__;
+  function untick(name) {
+    var boxes = f[name];
+    if (!boxes) { return; }
+    if (boxes.length === undefined) { boxes = [boxes]; }
+    for (var i = 0; i < boxes.length; i++) { boxes[i].checked = false; }
+  }
   function settle() {
+    var table = f['category_k'];
+    if (table && table.value !== 'off') {
+      Object.keys(HELD).forEach(function (name) { f[name].value = HELD[name]; });
+      untick('exclude_category');
+      untick('exclude_tag');
+    }
     var band = f['tb-band'].value.split('|');
     f['spread_min'].value = band[0];
     f['spread_max'].value = band[1];
@@ -510,7 +647,7 @@ _BAR_JS = """
     selects[i].addEventListener('change', function () { send(); form.submit(); });
   }
 })();
-"""
+""".replace("__HELD__", json.dumps(_HELD_FIELDS))
 
 # The notifier, the trading page's and every run page's: when the page is
 # shown in a frame, it sends the page's message (its body's
@@ -601,6 +738,15 @@ _STALE_BANNER = ("The live defaults changed after this page was shown, so nothin
                  "saved or traded. The page below is built on the defaults in force now; "
                  "use it again only if you still want to.")
 
+# The banner shown in place of a proposal whose per-category k table is gone:
+# {detail} is _TableGone.detail (the field, its digest and any refusal of the
+# backtest's table file). The page under it proposes what the trading page
+# proposes with no address fields: the saved live defaults as they are
+_TABLE_GONE_BANNER = ("The per-category k table asked for ({detail}) is no longer saved, "
+                      "nor the backtest's latest: another save or a new backtest replaced it. "
+                      "The page below proposes the saved live defaults as they are instead "
+                      "(the seed values when none are saved).")
+
 # The banner shown when Confirm and trade is pressed without ticking the
 # acknowledgement the last run's attention banner asks for
 _ACK_BANNER = ("Nothing was saved or traded: tick “I have read the last run's result and "
@@ -621,11 +767,13 @@ _SAVE_FIRST = "A dry run needs saved defaults — save these first"
 # The dropdown bar's words: each dropdown's label, in the backtest page's
 # filter bar's order and words (dashboard._filter_bar_html), then the two
 # check-box menus' labels (dashboard._MENU_CAT_LABEL and _MENU_TAG_LABEL)
+_BAR_CATEGORY_K_LABEL = "Per-category k"
 _BAR_BAND_LABEL = "Spread band"
 _BAR_SELECT_LABELS = (("tier_floors", "Tier floors"), ("k", "k"), ("size_cap", "Size cap"),
                       ("buy_min_days_to_close", "Skip if closing within"),
                       ("rebalance", "Rebalance"), ("min_price_move", "Min. price movement"),
                       ("rebalance_min_days_to_maturity", "Rebalance until"),
+                      ("rebalance_wait_days", "Wait after a trade"),
                       ("sell_at", "Sell"), ("sell_min_days", "Min. days to maturity"))
 _BAR_MENU_LABELS = (("exclude_category", "Exclude categories"),
                     ("exclude_tag", "Exclude tags"))
@@ -642,6 +790,73 @@ _BAR_APPLY_NOTE = ("Ticks count once you press Apply. Until then Dry run, Confir
 _NAMES_NOTE = ("The Exclude menus list only the names excluded here: {why}. Build the "
                "backtest dashboard (python3 -m kalshi_betting.backtest) to list every "
                "category and tag it shows.")
+# What an Exclude menu with no names to list says in place of its boxes
+_BAR_NO_NAMES = "No names to list."
+# The Per-category k menu's three choices: per-category k off; on, with the
+# saved table (with none saved, the backtest's latest); and on, with the
+# backtest's latest table where it differs from the saved one. Each table is a
+# list of k's, one per Kalshi category and mid-spread band, that the backtest
+# measured; with one, each pair is sized, added to and trimmed at its own k
+_CATEGORY_K_NO = "No"
+_CATEGORY_K_YES = "Yes"
+_CATEGORY_K_NEW = "Yes (new table)"
+# The grey note beside the Per-category k menu when a choice is not offered
+# ({choice}), and why ({why}): one of the three reasons below
+_CATEGORY_K_NOT_OFFERED = "Per-category k: {choice} is not offered: {why}."
+_CATEGORY_K_NO_TABLE = (f"no backtest table yet (a backtest writes {K_TABLE_FILENAME} beside "
+                        "its page when it runs per-category k)")
+_CATEGORY_K_FILE_REFUSED = "the backtest's table file cannot be used ({refusal})"
+_CATEGORY_K_SAVE_REFUSED = "the live defaults could not be saved with it ({refusal})"
+# The grey note beside the Per-category k menu while it is on: which menus it
+# holds and why (each held one offers its one value), and that it excludes nothing
+_CATEGORY_K_HELD_NOTE = (
+    "Spread band, Tier floors, Skip if closing within, Min. price movement, Sell and "
+    "Min. days to maturity are held while per-category k is on, at the values its table "
+    "needs, and nothing is excluded. k is kept but not used: each pair gets its own k from "
+    "the table. Size cap still caps each trade, and Wait after a trade still applies, each at "
+    "the value picked before. Rebalance and Rebalance until stay free. "
+    "Pick No to change the others.")
+# What each Exclude menu says in place of its boxes while per-category k is on
+_CATEGORY_K_NOTHING_EXCLUDED = "Nothing is excluded while per-category k is on."
+
+# The confirmation page's view of a per-category k table that a proposal turns
+# on, or puts in place of the saved one (_k_table_html): its heading, the line
+# before it ({digest} is the table's, {old} the saved table's), what the table
+# is, the header over its band columns, its last row's name, and the marks
+# under each k saying where that k comes from
+_K_TABLE_HEADING = "Per-category k table"
+_K_TABLE_ON = "These settings turn per-category k on with table {digest}."
+_K_TABLE_REPLACES = ("These settings replace the saved per-category k table {old} with "
+                     "table {digest}.")
+_K_TABLE_ABOUT = ("Each time-series pair is sized, added to and trimmed at the k in its "
+                  "Kalshi category's row and the column of its mid spread (the later "
+                  "market's mid price minus the earlier one's, in dollars), in place of the "
+                  "single k. Under each k: how many pairs the backtest measured there, and "
+                  "where the k comes from.")
+_K_TABLE_BANDS = "Mid spread ($)"
+_K_TABLE_ALL = "All categories"
+_K_SOURCE_MARKS = {"own": "own k", "band": "band k", "overall": "overall k"}
+# The lines under the table: what each mark means ({needed}: the fewest pairs a
+# category's cell needs to use its own k; {min_count}: the table's own figure),
+# then the overall k, what the table was built from and its digest
+_K_TABLE_LEGEND = ("own k: the k the backtest measured in that cell; a category's cell uses "
+                   "it only when at least {needed} were measured there (the table's "
+                   "min_count is {min_count}). band k: fewer were, so it uses its band's k "
+                   "(the {all} row). overall k: none were measured in that band, so it uses "
+                   "the overall k.")
+_K_TABLE_FACTS = ("Overall k: {k}, measured on {count}. Built from: {built_from}. "
+                  "Table {digest}.")
+# The red line when a proposal turns per-category k off but keeps values the
+# table held fixed ({held}: each as the bar above shows it, "label: value",
+# in the bar's order)
+_K_OFF_HELD = ("per-category k goes off, but these settings keep the values it held fixed "
+               "({held}). They stay until you change them on the bar above")
+# The red line when a proposal turns per-category k on with Rebalance yes over
+# settings with a minimum price move ({label}: the bar's word for it; {before}
+# and {after}: the table's words for the two values)
+_K_ON_MOVE = ("{label} goes from {before} to {after} (per-category k holds it there), so "
+              "with Rebalance yes, held pairs it was holding back can be trimmed at the "
+              "next run")
 
 # The notes that follow the buttons
 _DRY_RUN_NOTE = ("Dry run runs the same search and sizing but sends no orders and leaves "
@@ -937,6 +1152,60 @@ class _FilterNames:
     note: str | None
 
 
+@dataclass(frozen=True)
+class _TableFile:
+    """
+    What the backtest's per-category k table file holds, for the trading page.
+
+    The file is config.K_TABLE_FILE (k_table.json beside the backtest page),
+    which the backtest writes with the table its page shows; the trading page
+    offers that table on its Per-category k menu.
+
+    Attributes:
+        table (KTable | None): The table the file holds; None when there is
+            no file or it cannot be used.
+        refusal (str | None): Why the file cannot be used (config's message,
+            which names the file), as plain text; None when the table was
+            read or there is no file at all.
+    """
+    table: KTable | None
+    refusal: str | None
+
+
+class _TableGone(ValueError):
+    """
+    _proposal's refusal of a category_k digest that names no table it can find.
+
+    Neither the saved live defaults nor the backtest's table file
+    (config.K_TABLE_FILE) holds a table with that digest any more: another
+    save, or a new backtest, replaced it after the page that sent it was
+    built. _proposal raises it only once every other rule has passed, so a
+    proposal that breaks another rule is refused for that rule. The request
+    handlers tell it from the other refusals: a trading page asked for with
+    such a digest (_App._get_confirm), or posted from a page built on live
+    defaults that have since changed (_App._post_confirm), shows the saved
+    live defaults as they are instead, saying why (_TABLE_GONE_BANNER).
+
+    Attributes:
+        detail (str): The field and its value ("category_k <digest>"), then,
+            when the table file could not be used, why, after "; ".
+    """
+
+    def __init__(self, digest: str, refusal: str | None) -> None:
+        """
+        Word the refusal for a digest and, when there is one, the table file's refusal.
+
+        Args:
+            digest (str): The category_k value no table has.
+            refusal (str | None): Why the backtest's table file could not be
+                used (_TableFile.refusal, already plain text); None when it
+                was read or there is none.
+        """
+        self.detail = f"category_k {digest}" + ("" if refusal is None else f"; {refusal}")
+        super().__init__(f"this table is no longer the backtest's latest; reload the page "
+                         f"({self.detail})")
+
+
 def _response_headers(response: _Response) -> list[tuple[str, str]]:
     """
     List the headers a response is sent with (Content-Length aside).
@@ -1177,8 +1446,74 @@ def _kept_base(current: LiveSettings | None,
     return None if outdated is None else outdated.proposal
 
 
-def _proposal(params: dict[str, list[str]],
-              current: LiveSettings | None) -> tuple[LiveSettings, str]:
+def _backtest_table() -> _TableFile:
+    """
+    Read the backtest's latest per-category k table: this server's one read of its file; never raises.
+
+    The file (config.K_TABLE_FILE, k_table.json beside the backtest page) is
+    read afresh on every call, through config's strict reader, so a page
+    offers the table the backtest wrote last, and a proposal naming a table
+    by its digest is checked against the file as it is when the proposal
+    arrives, not as it was when its page was built.
+
+    Returns:
+        _TableFile: The table, or no table with the file's refusal (or with
+            none when there is no file).
+    """
+    try:
+        # Cross-module: config's one reader of the file (open without waiting,
+        # regular files only, a bounded read, load_k_table_json's strict parse)
+        table = read_k_table_file()
+    except ValueError as exc:
+        return _TableFile(None, _log_safe(str(exc)))
+    return _TableFile(table, None)
+
+
+def _table_named(text: str, current: LiveSettings | None,
+                 table_file: _TableFile | None) -> KTable | None:
+    """
+    Turn a request's category_k field back into the per-category k table it names.
+
+    "off" is no table (per-category k off). Any other value must be a table's
+    digest (config.KTable.digest, config.K_TABLE_DIGEST_HEX_DIGITS lower-case
+    hex digits): the saved table's, when the saved live defaults hold one
+    with that digest; otherwise the backtest's latest table's, from its file
+    as read for this request (or read now), when that one has it. A digest
+    neither holds is refused, since the table it named has been replaced
+    since the page that sent it was built.
+
+    Args:
+        text (str): The field's value.
+        current (LiveSettings | None): The saved values (_kept_base), whose
+            table is the saved one; None when none are saved.
+        table_file (_TableFile | None): The backtest's latest table file as
+            the request handler read it (_backtest_table), so the proposal
+            and the page's Per-category k menu see the same file; None reads
+            it now.
+
+    Returns:
+        KTable | None: The table, or None for "off".
+
+    Raises:
+        ValueError: If the value is neither "off" nor a table's digest.
+        _TableGone: If no table the server can find has that digest.
+    """
+    if text == "off":
+        return None
+    if not _TABLE_DIGEST.fullmatch(text):
+        raise ValueError(f"category_k must be off or a per-category k table's digest, "
+                         f"got {text!r}")
+    saved = None if current is None else current.category_k
+    if saved is not None and saved.digest == text:
+        return saved
+    latest = table_file if table_file is not None else _backtest_table()
+    if latest.table is not None and latest.table.digest == text:
+        return latest.table
+    raise _TableGone(text, latest.refusal)
+
+
+def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
+              table_file: _TableFile | None = None) -> tuple[LiveSettings, str]:
     """
     Turn a confirmation request's fields into the proposed live defaults.
 
@@ -1186,11 +1521,13 @@ def _proposal(params: dict[str, list[str]],
     size_cap (a fraction, e.g. 0.2). Optional: rebalance ("on"/"off"),
     min_price_move ("off" or dollars, e.g. 0.1 for 10c),
     rebalance_min_days_to_maturity (0, 1 or 7 days; 0 is "maturity", always
-    rebalance), sell_at ("off" or a share in (0, 1]), sell_min_days ("off"
-    or whole days) and buy_min_days_to_close ("Skip if closing within":
-    "off" or 0 for off, else 3, 7 or 14 days). One left out keeps the saved
-    value (for a file an older version saved, its value in the new form; a
-    saved file that leaves buy_min_days_to_close out reads it as 7 days), or
+    rebalance), rebalance_wait_days ("Wait after a trade": 1, 2, 3 or 7
+    days; it has no off), sell_at ("off" or a share in (0, 1]),
+    sell_min_days ("off" or whole days) and buy_min_days_to_close ("Skip if
+    closing within": "off" or 0 for off, else 3, 7 or 14 days). One left
+    out keeps the saved value (for a file an older version saved, its value
+    in the new form; a saved file that leaves buy_min_days_to_close or
+    rebalance_wait_days out reads it as 7 days), or
     takes the seed's when none is saved or when the link carries the seed's
     note, so a link with the seed's note that leaves some out still proposes
     exactly the seed, whatever is saved. The one exception: a link that names rebalance=off and
@@ -1200,7 +1537,8 @@ def _proposal(params: dict[str, list[str]],
     tab while its Rebalance is no and the Trading tab's proposal is not yet
     known, or a link made by hand) is not refused over a saved limit.
     LiveSettings refuses a minimum price movement or a days-to-maturity limit
-    with rebalancing off, as it refuses a minimum of days with no sell level.
+    with rebalancing off, as it refuses a minimum of days with no sell level;
+    the wait after a trade has no off, so rebalance=off leaves it as it is.
     A link that names one of _RETIRED_FIELDS (built before rebalance and
     min_price_move replaced the first three, before exclude_category replaced
     category, before exclude_tag replaced tag, or before the same-title cap,
@@ -1220,12 +1558,33 @@ def _proposal(params: dict[str, list[str]],
     the two shapes config.LIVE_DEFAULTS_SOURCE_PATTERN allows (ASCII digits
     only); the seed's note may label only the seed values.
 
+    category_k (per-category k) is "off" or the digest of a per-category k
+    table (_table_named): the saved table when the saved defaults hold one
+    with that digest, otherwise the backtest's latest table, from its file
+    (table_file), when that one has it; a digest neither holds is refused
+    (_TableGone), naming the field, but only once every other rule has
+    passed (checked with per-category k off), so a proposal that breaks
+    another one is refused for that rule. A table turns per-category k on, and
+    LiveSettings then refuses any value but the fixed one of each toggle a
+    table holds fixed (config.CATEGORY_K_FIXED_TOGGLES), naming each. Left
+    out, the proposal keeps the saved choice, or the seed's (off) when none
+    is saved or the link carries the seed's note. With a table kept that
+    way, a link that moves any toggle the table holds fixed is refused with
+    a message of its own (pick No on the Trading tab first), before
+    LiveSettings' own check, so a link made without the option (a backtest
+    page's, or one made by hand) never turns it off, nor is turned into
+    something it did not say.
+
     Args:
         params (dict[str, list[str]]): The request's fields (_params).
         current (LiveSettings | None): The saved values a left-out field
             keeps (_kept_base: the live defaults in force or, for a file an
             older version saved, its values in their new form), or None when
             none are saved.
+        table_file (_TableFile | None): Keyword-only. The backtest's latest
+            per-category k table file, as the request handler read it for
+            this request (_backtest_table); None (default) reads it when a
+            digest needs it.
 
     Returns:
         tuple[LiveSettings, str]: The proposed defaults and the source note.
@@ -1235,8 +1594,12 @@ def _proposal(params: dict[str, list[str]],
             unknown, blank or missing field; a field given more than once (a category
             or tag only past the cap); a malformed value (two spaces in a row
             included); the same category or tag twice; a source of another
-            shape; anything LiveSettings refuses; or the seed's note on other
-            values.
+            shape; a link without category_k that moves a toggle the saved
+            table holds fixed; anything LiveSettings refuses; or the seed's
+            note on other values.
+        _TableGone: If category_k is a digest no table the server can find
+            has (a ValueError, raised only when no other rule refuses the
+            proposal).
     """
     retired = [field_name for field_name in _RETIRED_FIELDS if field_name in params]
     # The same-title cap was the last of these changes, and a page built before
@@ -1310,6 +1673,14 @@ def _proposal(params: dict[str, list[str]],
         rebalance_until = None
     else:
         rebalance_until = _kept("rebalance_min_days_to_maturity", current, source)
+    # "Wait after a trade": whole days, one of config.REBALANCE_WAIT_DAYS_CHOICES
+    # (LiveSettings refuses any other). It has no off, so a link that leaves it
+    # out keeps the saved value, rebalancing on or off
+    if "rebalance_wait_days" in value:
+        rebalance_wait_days = _whole_number(value["rebalance_wait_days"],
+                                            "rebalance_wait_days")
+    else:
+        rebalance_wait_days = _kept("rebalance_wait_days", current, source)
     # "off" means never selling, or no minimum of days
     if "sell_at" in value:
         sell_at = None if value["sell_at"] == "off" else _number(value["sell_at"], "sell_at")
@@ -1341,74 +1712,77 @@ def _proposal(params: dict[str, list[str]],
     # applies them
     if live_defaults_source(source) != source:
         raise ValueError(f"source must have no spaces around it, got {source!r}")
+    # Every toggle but per-category k, as LiveSettings takes them
+    toggles = {
+        "tier_floors": value["tier_floors"] == "on",
+        "spread_band": (_number(value["spread_min"], "spread_min"),
+                        _number(value["spread_max"], "spread_max")),
+        "interval_discount": _number(value["k"], "k"),
+        "size_cap": _number(value["size_cap"], "size_cap"),
+        "exclude_categories": exclude_categories,
+        "exclude_tags": exclude_tags,
+        "rebalance": rebalance,
+        "min_price_move": min_price_move,
+        "rebalance_min_days_to_maturity": rebalance_until,
+        "rebalance_wait_days": rebalance_wait_days,
+        "sell_at": sell_at,
+        "sell_min_days": sell_min_days,
+        "buy_min_days_to_close": buy_min_days_to_close,
+    }
+    # A digest no table has, held back until every other rule has passed
+    gone = None
+    if "category_k" in value:
+        try:
+            # "off", or a table's digest: the saved table, or the backtest's latest
+            category_k = _table_named(value["category_k"], current, table_file)
+        except _TableGone as exc:
+            # The other rules are checked with per-category k off, so a
+            # proposal that breaks one is refused for it, not for the table
+            category_k, gone = None, exc
+    else:
+        # Left out: the saved choice (or the seed's off) is kept
+        category_k = _kept("category_k", current, source)
+        if category_k is not None:
+            # A link that does not name the option may not move what the kept
+            # table holds fixed: checked on the values LiveSettings reads every
+            # other rule into first (a 0 for "Skip if closing within" is off),
+            # before its own refusal, whose words assume the option was asked for
+            held = LiveSettings(**toggles)
+            moved = [f"{name} {getattr(held, name)!r}"
+                     for name, fixed in CATEGORY_K_FIXED_TOGGLES.items()
+                     if getattr(held, name) != fixed]
+            if moved:
+                raise ValueError("per-category k is on: pick No on the Trading tab first, or "
+                                 "reopen this page from the Trading tab (this link sets "
+                                 f"{', '.join(moved)})")
     # LiveSettings checks every value (the band, k, the cap on its grid, the
-    # names and a tied tag's two halves, a minimum without its switch) and names
-    # the field it refuses
-    settings = LiveSettings(
-        tier_floors=value["tier_floors"] == "on",
-        spread_band=(_number(value["spread_min"], "spread_min"),
-                     _number(value["spread_max"], "spread_max")),
-        interval_discount=_number(value["k"], "k"),
-        size_cap=_number(value["size_cap"], "size_cap"),
-        exclude_categories=exclude_categories,
-        exclude_tags=exclude_tags,
-        rebalance=rebalance,
-        min_price_move=min_price_move,
-        rebalance_min_days_to_maturity=rebalance_until,
-        sell_at=sell_at,
-        sell_min_days=sell_min_days,
-        buy_min_days_to_close=buy_min_days_to_close,
-    )
+    # names and a tied tag's two halves, a minimum without its switch, the
+    # values a per-category k table holds fixed) and names the field it refuses
+    settings = LiveSettings(**toggles, category_k=category_k)
     # The seed's note names the seed values, so it may label nothing else
     if source == LIVE_DEFAULTS_SEED_SOURCE and settings != LIVE_DEFAULTS_SEED:
         raise ValueError("the seed values' note may label only the seed values "
                          "(config.LIVE_DEFAULTS_SEED)")
+    if gone is not None:
+        raise gone
     return settings, source
-
-
-def _query_value(name: str, value: object) -> str:
-    """
-    Spell one proposal field's value as a confirmation query names it.
-
-    The one spelling, which _settings_query and the dropdown bar's choices
-    share, and which _proposal reads back as the same value: a switch as on or
-    off, a days-to-maturity limit as its days with "maturity" (None) as 0, an
-    unset minimum price movement, sell level, minimum of days or "Skip if
-    closing within" days as off, a minimum of days and "Skip if closing
-    within" days as their digits, and every other number as its repr (the
-    exact float).
-
-    Args:
-        name (str): A proposal field's name (one of _FIELDS, but for
-            exclude_category, exclude_tag and source).
-        value (object): Its value, as LiveSettings holds it (spread_min and
-            spread_max are the band's two ends, k is interval_discount).
-
-    Returns:
-        str: The field's value in the query.
-    """
-    if name in ("tier_floors", "rebalance"):
-        return "on" if value else "off"
-    if name == "rebalance_min_days_to_maturity":
-        return str(value or 0)
-    if value is None:
-        return "off"
-    if name in ("sell_min_days", "buy_min_days_to_close"):
-        return str(value)
-    return repr(value)
 
 
 def _settings_query(values: LiveSettings, *, source: str = "") -> str:
     """
     Build a trading page's query that proposes exactly these settings.
 
-    The fields come in _FIELDS order. Numbers are written as their repr (the
-    exact float, which _proposal reads back as the same number), switches as
-    on or off, an unset minimum price movement, sell level, minimum of days or
-    "Skip if closing within" days as off, an unset days-to-maturity limit
-    ("maturity") as 0, and each excluded category and each excluded tag as a
-    field of its own, in the values' order. Every field is named, so the page proposes these
-    settings whatever is saved.
+    The fields come in _FIELDS order. Per-category k (category_k) is written
+    first, as off or its table's digest (config.KTable.digest), which
+    _proposal turns back into the saved table or the backtest's latest one.
+    Numbers are written as their repr (the exact float, which _proposal reads
+    back as the same number), switches as on or off, an unset minimum price
+    movement, sell level, minimum of days or "Skip if closing within" days as
+    off, an unset days-to-maturity limit ("maturity") as 0, the wait after a
+    trade as its days, and each excluded
+    category and each excluded tag as a field of its own, in the values'
+    order. Every field is named, so the page proposes these settings whatever
+    is saved, as long as the table it names is still one _proposal can find.
 
     Args:
         values (LiveSettings): The settings to propose.
@@ -1419,6 +1793,7 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
     """
     # Each field's value as the dropdown bar's choices spell it too
     pairs = [(name, _query_value(name, value)) for name, value in (
+        ("category_k", values.category_k),
         ("tier_floors", values.tier_floors),
         ("spread_min", values.spread_band[0]),
         ("spread_max", values.spread_band[1]),
@@ -1427,6 +1802,7 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
         ("rebalance", values.rebalance),
         ("min_price_move", values.min_price_move),
         ("rebalance_min_days_to_maturity", values.rebalance_min_days_to_maturity),
+        ("rebalance_wait_days", values.rebalance_wait_days),
         ("sell_at", values.sell_at),
         ("sell_min_days", values.sell_min_days),
         ("buy_min_days_to_close", values.buy_min_days_to_close),
@@ -1533,20 +1909,22 @@ def _fingerprint(current: LiveSettings | None,
 
     Returns:
         str: The SHA-256 hex digest of "none", of the outdated file's
-            refusal, or of the origin and the twelve toggles as JSON.
+            refusal, or of the origin and the fourteen toggles as JSON, each
+            toggle as the saved file writes it (config.live_toggle_values: a
+            per-category k table as its JSON object), so a change to the
+            table alone changes the fingerprint.
     """
     if outdated is not None:
         proposal = outdated.proposal
+        # Each toggle in the form the saved file holds it, which JSON can write
         text = "outdated\n" + str(outdated) + "\n" + (
             "none" if proposal is None else json.dumps(
-                {"origin": proposal.origin,
-                 **{name: getattr(proposal, name) for name in LIVE_TOGGLE_FIELDS}},
-                sort_keys=True))
+                {"origin": proposal.origin, **live_toggle_values(proposal)}, sort_keys=True))
     elif current is None:
         text = "none"
     else:
-        text = json.dumps({"origin": current.origin,
-                           **{name: getattr(current, name) for name in LIVE_TOGGLE_FIELDS}},
+        # Each toggle in the form the saved file holds it, which JSON can write
+        text = json.dumps({"origin": current.origin, **live_toggle_values(current)},
                           sort_keys=True)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -2265,7 +2643,7 @@ def _bar_select(label: str, name: str, values: list, shown: object, field: str,
             str: Its spelling.
         """
         if field == "spread_band":
-            return f"{_query_value('spread_min', value[0])}|{_query_value('spread_max', value[1])}"
+            return _band_value(value)
         return _query_value(name, value)
 
     chosen = spelling(shown)
@@ -2282,7 +2660,7 @@ def _bar_select(label: str, name: str, values: list, shown: object, field: str,
 
 
 def _bar_menu(label: str, name: str, listed: tuple[str, ...],
-              excluded: tuple[str, ...] | None) -> str:
+              excluded: tuple[str, ...] | None, *, empty: str = _BAR_NO_NAMES) -> str:
     """
     Render one check-box menu of the bar: a box per name, the excluded ones ticked, and Apply.
 
@@ -2293,7 +2671,8 @@ def _bar_menu(label: str, name: str, listed: tuple[str, ...],
     bar as it stands. Until then the table and the form below show the page's
     own exclusions, so a tick turns the page's buttons off for good (the
     arming script, _CONFIRM_JS), and a grey line under Apply says so. Each
-    box sends the name as the query field name.
+    box sends the name as the query field name. A menu with no names to list
+    says so (empty) in place of its boxes, and keeps its Apply button.
 
     Args:
         label (str): The menu's label, as the backtest page's bar words it.
@@ -2302,6 +2681,9 @@ def _bar_menu(label: str, name: str, listed: tuple[str, ...],
         listed (tuple[str, ...]): The names to list, the excluded ones first
             in the proposal's order (so the ticks are sent in that order).
         excluded (tuple[str, ...] | None): The names the proposal excludes.
+        empty (str): Keyword-only. What the menu says when it lists no name
+            (_BAR_NO_NAMES, default; _CATEGORY_K_NOTHING_EXCLUDED while
+            per-category k is on).
 
     Returns:
         str: The menu, every name escaped.
@@ -2313,7 +2695,7 @@ def _bar_menu(label: str, name: str, listed: tuple[str, ...],
         f"{html.escape(entry)}</label>"
         for entry in listed)
     if not boxes:
-        boxes = "<span class=\"note empty\">No names to list.</span>"
+        boxes = f"<span class=\"note empty\">{html.escape(empty)}</span>"
     summary = "none" if not excluded else f"{len(excluded)} excluded"
     return (f"<span class=\"menu\">{html.escape(label)}: <details><summary>{summary}</summary>"
             f"<div class=\"names\">{boxes}<button type=\"submit\">{html.escape(_BAR_APPLY)}"
@@ -2346,34 +2728,171 @@ def _listed(excluded: tuple[str, ...] | None, names: tuple[str, ...]) -> tuple[s
     return tuple(listed)
 
 
-def _bar_html(settings: LiveSettings, source: str, names: _FilterNames) -> str:
+def _yes_refusal(settings: LiveSettings, table: KTable, source: str) -> str | None:
+    """
+    Say why a save of per-category k on with this table would be refused; None when it would not.
+
+    The bar's Per-category k menu offers a table other than the proposal's
+    own only when Confirm and save would take it (the proposal's own is
+    always offered, as every dropdown's own value is, and Confirm and save
+    runs the same check when it is pressed). What a "Yes" of this proposal
+    saves is not the proposal as it stands: the bar script sets every toggle
+    a table holds fixed to its fixed value and unticks every excluded name
+    before it sends the bar, so the save is this proposal with the table and
+    those values (config.CATEGORY_K_FIXED_TOGGLES), its k, size cap, Rebalance,
+    Rebalance until and wait after a trade as they are. That save goes through
+    the very check Confirm and save runs (config.stage_live_defaults), which
+    writes nothing.
+
+    Args:
+        settings (LiveSettings): The proposal the page shows.
+        table (KTable): The table the choice would turn on.
+        source (str): The source note a save from the bar would keep ("" for
+            none: the bar never keeps the seed's).
+
+    Returns:
+        str | None: Why the save would be refused, as plain text; None when
+            it would be taken.
+    """
+    try:
+        # The proposal as the bar sends it once this table is picked. It keeps
+        # the name settings, since tests/test_strategy.py checks that every
+        # settings argument of the package is passed by that name
+        settings = dc_replace(settings, category_k=table, **CATEGORY_K_FIXED_TOGGLES)
+        # Cross-module: save_live_defaults' own check, run alone (it builds and
+        # reads back the file a save would write, and writes nothing)
+        stage_live_defaults(settings, source=source)
+    except ValueError as exc:
+        # A LiveDefaultsError, or LiveSettings' own refusal, is a ValueError
+        return _log_safe(str(exc) or type(exc).__name__)
+    return None
+
+
+def _category_k_menu(settings: LiveSettings, source: str, saved: KTable | None,
+                     latest: _TableFile) -> str:
+    """
+    Render the bar's Per-category k menu (No, Yes, Yes (new table)) and why a choice is missing.
+
+    Per-category k on means each pair is sized, added to and trimmed at its
+    own k, read from a table of k's by Kalshi category and mid-spread band
+    that a backtest measured. "No" turns it off. "Yes" turns it on with the
+    saved table, or, with none saved, the proposal's own (when it has one)
+    or else the backtest's latest (the table file beside the backtest page,
+    latest). "Yes (new table)" turns it on with any other table the proposal
+    or the backtest's latest names: in practice the backtest's latest, where
+    it differs from the saved one, so a new backtest never changes the live
+    defaults until it is picked and saved. Each value is "off" or the
+    table's digest, as the query spells it (_query_value), which _proposal
+    turns back into the table.
+
+    A table is offered only when a "Yes" save of this proposal with it would
+    be taken (_yes_refusal); the proposal's own choice is always offered, as
+    every dropdown's is, and selected. A grey note says why a choice is not
+    offered: no backtest table yet, the table file's refusal, or the save's.
+    Its words are written here rather than through config.live_setting_text,
+    which words a table by its digest and cannot tell "Yes" from "Yes (new
+    table)"; its markup is the one _bar_select writes for every other
+    dropdown.
+
+    Args:
+        settings (LiveSettings): The proposal the page shows.
+        source (str): The page's source note ("" for none).
+        saved (KTable | None): The saved live defaults' table; None when none
+            is saved or they hold none.
+        latest (_TableFile): The backtest's latest table file, as read for
+            this page (_backtest_table).
+
+    Returns:
+        str: The label and its select, then any note, every text escaped.
+    """
+    shown = settings.category_k
+    # "Yes": the saved table; with none saved, the proposal's own, else the
+    # backtest's latest
+    yes = saved if saved is not None else (shown if shown is not None else latest.table)
+    tables = [] if yes is None else [(yes, _CATEGORY_K_YES)]
+    # Every other table the proposal or the backtest's latest names, once
+    for table in (shown, latest.table):
+        if table is not None and all(table.digest != other.digest for other, _ in tables):
+            tables.append((table, _CATEGORY_K_NEW))
+    # The source note a save from the bar keeps: never the seed's
+    kept = "" if source == LIVE_DEFAULTS_SEED_SOURCE else source
+    choices = [(_query_value("category_k", None), _CATEGORY_K_NO)]
+    notes = []
+    for table, words in tables:
+        own = shown is not None and table.digest == shown.digest
+        refusal = None if own else _yes_refusal(settings, table, kept)
+        if refusal is None:
+            choices.append((_query_value("category_k", table), words))
+        else:
+            notes.append(_CATEGORY_K_NOT_OFFERED.format(
+                choice=words, why=_CATEGORY_K_SAVE_REFUSED.format(refusal=refusal)))
+    if latest.refusal is not None:
+        notes.append(_CATEGORY_K_NOT_OFFERED.format(
+            choice=_CATEGORY_K_YES if yes is None else _CATEGORY_K_NEW,
+            why=_CATEGORY_K_FILE_REFUSED.format(refusal=latest.refusal)))
+    elif yes is None:
+        notes.append(_CATEGORY_K_NOT_OFFERED.format(choice=_CATEGORY_K_YES,
+                                                    why=_CATEGORY_K_NO_TABLE))
+    chosen = _query_value("category_k", shown)
+    options = "".join(
+        f"<option value=\"{html.escape(value)}\"{' selected' if value == chosen else ''}>"
+        f"{html.escape(words)}</option>"
+        for value, words in choices)
+    return (f"<label>{html.escape(_BAR_CATEGORY_K_LABEL)}: <select name=\"category_k\" "
+            f"autocomplete=\"off\">{options}</select></label>"
+            + "".join(f"<span class=\"note\">{html.escape(note)}</span>" for note in notes))
+
+
+def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
+              saved_table: KTable | None, latest: _TableFile) -> str:
     """
     Build the trading page's dropdown bar: a GET form back to /confirm showing the proposal.
 
-    The twelve controls, in the backtest page's filter bar's order and words:
-    Spread band, Tier floors, k, Size cap, Skip if closing within,
-    Rebalance, Min. price movement, Rebalance until, Sell, Min. days to
-    maturity, then the Exclude categories and Exclude tags menus. Each
-    dropdown offers config's grid (DEFAULTS_SERVER_SPREAD_BANDS,
-    INTERVAL_DISCOUNT_SWEEP, DEFAULTS_SERVER_SIZE_CAPS,
-    BUY_MIN_DAYS_TO_CLOSE_CHOICES, MIN_PRICE_MOVES, REBALANCE_MATURITY_DAYS,
+    The fourteen controls, in the backtest page's filter bar's order and
+    words: Per-category k, Spread band, Tier floors, k, Size cap, Skip if
+    closing within, Rebalance, Min. price movement, Rebalance until, Wait
+    after a trade, Sell, Min. days to maturity, then the Exclude categories
+    and Exclude tags menus. Per-category k offers No, Yes and Yes (new table)
+    (_category_k_menu). With it off, each other dropdown offers config's
+    grid (DEFAULTS_SERVER_SPREAD_BANDS, INTERVAL_DISCOUNT_SWEEP,
+    DEFAULTS_SERVER_SIZE_CAPS, BUY_MIN_DAYS_TO_CLOSE_CHOICES,
+    MIN_PRICE_MOVES, REBALANCE_MATURITY_DAYS, REBALANCE_WAIT_DAYS_CHOICES,
     TAKE_PROFIT_LEVELS, TAKE_PROFIT_MIN_DAYS) plus the proposal's own value
-    when it is off the grid, that value selected. Choices that do not apply
-    are not offered: with Rebalance no, Min. price movement offers only "any"
-    and Rebalance until only "maturity"; with Sell off, Min. days to
-    maturity offers only "any". "Skip if closing within" (the bot buys no
-    pair, and adds to none, whose markets stop trading within that many
-    days) depends on no other setting, so it always offers every choice of
-    BUY_MIN_DAYS_TO_CLOSE_CHOICES, its 0 as "off". The spread band dropdown
-    has no name: two hidden fields, spread_min and spread_max, carry it (the
-    bar script copies a choice into them). Each menu lists the names the
-    proposal excludes, ticked, then the names
-    file's others (_listed), and a grey note says when that file could not
-    be used. A hidden source field keeps the page's source note, but never
-    the seed's, which may label only the seed values. So the form, sent as a
-    browser sends a GET form, names every field, and asks for exactly the
-    proposal the bar shows when it is sent (the page's own, with the choices
-    made on the bar since).
+    when it is off the
+    grid, that value selected. Choices that do not apply are not offered:
+    with Rebalance no, Min. price movement offers only "any" and Rebalance
+    until only "maturity"; with Sell off, Min. days to maturity offers only
+    "any". "Skip if closing within" (the bot buys no pair, and adds to none,
+    whose markets stop trading within that many days) depends on no other
+    setting, so it always offers every choice of
+    BUY_MIN_DAYS_TO_CLOSE_CHOICES, its 0 as "off". "Wait after a trade" has
+    no off and is saved with Rebalance no as well (it then changes nothing),
+    so it too always offers every choice. Every grid a per-category k
+    table holds a value from holds that fixed value
+    (config.CATEGORY_K_FIXED_TOGGLES), so the bar script can set each to it
+    when Yes is picked.
+
+    With per-category k on (the proposal has a table), the page draws what
+    the table holds: each dropdown it holds fixed (Spread band, Tier floors,
+    Skip if closing within, Min. price movement, Sell, Min. days to
+    maturity) offers its fixed value alone, and k, Size cap and Wait after a
+    trade the proposal's own value alone (k is kept but unused; the cap
+    still caps each trade, and the wait still holds back each rebalance),
+    and both menus list no name, each saying nothing is excluded; a grey
+    note beside the Per-category k menu says why (_CATEGORY_K_HELD_NOTE).
+    Rebalance and Rebalance until stay free. Picking No asks for the page
+    again, which offers every choice once more, the held dropdowns at their
+    fixed values until they are changed.
+
+    The spread band dropdown has no name: two hidden fields, spread_min and
+    spread_max, carry it (the bar script copies a choice into them). With
+    per-category k off, each menu lists the names the proposal excludes,
+    ticked, then the names file's others (_listed), and a grey note says
+    when that file could not be used. A hidden source field keeps the page's
+    source note, but never the seed's, which may label only the seed values.
+    So the form, sent as a browser sends a GET form, names every field, and
+    asks for exactly the proposal the bar shows when it is sent (the page's
+    own, with the choices made on the bar since).
 
     It is a form of its own, outside the form that posts: it only asks for
     the page again, never saves or runs anything, and has no button named
@@ -2384,47 +2903,71 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames) -> str:
         settings (LiveSettings): The proposal the page shows.
         source (str): The page's source note ("" for none).
         names (_FilterNames): The names file's categories and tags.
+        saved_table (KTable | None): Keyword-only. The saved live defaults'
+            per-category k table; None when none is saved or they hold none.
+        latest (_TableFile): Keyword-only. The backtest's latest table file,
+            as read for this page (_backtest_table).
 
     Returns:
         str: The bar's HTML, every name escaped.
     """
     band = settings.spread_band
     until = settings.rebalance_min_days_to_maturity
+    # With per-category k on, each dropdown a table holds fixed offers its
+    # fixed value alone, and k, Size cap and Wait after a trade their own alone
+    held = settings.category_k is not None
+    fixed = CATEGORY_K_FIXED_TOGGLES
+    bands = (fixed["spread_band"],) if held else DEFAULTS_SERVER_SPREAD_BANDS
     parts = ["<form id=\"tb-form\" method=\"get\" action=\"/confirm\" autocomplete=\"off\">",
-             _bar_select(_BAR_BAND_LABEL, "", _bar_choices(DEFAULTS_SERVER_SPREAD_BANDS, band),
-                         band, "spread_band", select_id="tb-band"),
-             f"<input type=\"hidden\" name=\"spread_min\" "
-             f"value=\"{_query_value('spread_min', band[0])}\">"
-             f"<input type=\"hidden\" name=\"spread_max\" "
-             f"value=\"{_query_value('spread_max', band[1])}\">"]
+             _category_k_menu(settings, source, saved_table, latest)]
+    if held:
+        parts.append(f"<span class=\"note\">{html.escape(_CATEGORY_K_HELD_NOTE)}</span>")
+    parts += [_bar_select(_BAR_BAND_LABEL, "", _bar_choices(bands, band), band, "spread_band",
+                          select_id="tb-band"),
+              f"<input type=\"hidden\" name=\"spread_min\" "
+              f"value=\"{_query_value('spread_min', band[0])}\">"
+              f"<input type=\"hidden\" name=\"spread_max\" "
+              f"value=\"{_query_value('spread_max', band[1])}\">"]
     # Each dropdown's values, as LiveSettings holds them; "maturity" (0 days)
     # and "Skip if closing within" off (0 days) are None there, and a choice
     # that does not apply is not offered
     skip_days = settings.buy_min_days_to_close
     values = {
-        "tier_floors": (_bar_choices((True, False), settings.tier_floors, ordered=False),
+        "tier_floors": (_bar_choices((fixed["tier_floors"],) if held else (True, False),
+                                     settings.tier_floors, ordered=False),
                         settings.tier_floors, "tier_floors"),
-        "k": (_bar_choices(INTERVAL_DISCOUNT_SWEEP, settings.interval_discount),
+        "k": (_bar_choices(() if held else INTERVAL_DISCOUNT_SWEEP, settings.interval_discount),
               settings.interval_discount, "interval_discount"),
-        "size_cap": (_bar_choices(DEFAULTS_SERVER_SIZE_CAPS, settings.size_cap),
+        "size_cap": (_bar_choices(() if held else DEFAULTS_SERVER_SIZE_CAPS, settings.size_cap),
                      settings.size_cap, "size_cap"),
         # Every choice always applies: the rule reads no other setting
         "buy_min_days_to_close": (
-            _bar_choices(tuple(days or None for days in BUY_MIN_DAYS_TO_CLOSE_CHOICES),
+            _bar_choices((fixed["buy_min_days_to_close"],) if held
+                         else tuple(days or None for days in BUY_MIN_DAYS_TO_CLOSE_CHOICES),
                          skip_days),
             skip_days, "buy_min_days_to_close"),
         "rebalance": (_bar_choices((False, True), settings.rebalance, ordered=False),
                       settings.rebalance, "rebalance"),
-        "min_price_move": (_bar_choices((None, *MIN_PRICE_MOVES) if settings.rebalance
+        "min_price_move": (_bar_choices((fixed["min_price_move"],) if held
+                                        else (None, *MIN_PRICE_MOVES) if settings.rebalance
                                         else (None,), settings.min_price_move),
                            settings.min_price_move, "min_price_move"),
         "rebalance_min_days_to_maturity": (
             _bar_choices(tuple(days or None for days in REBALANCE_MATURITY_DAYS)
                          if settings.rebalance else (None,), until),
             until, "rebalance_min_days_to_maturity"),
-        "sell_at": (_bar_choices((None, *TAKE_PROFIT_LEVELS), settings.sell_at),
+        # The wait has no off, and is kept with rebalancing off for when it is
+        # turned on, so every choice always applies; with per-category k on, the
+        # proposal's own alone, which still applies
+        "rebalance_wait_days": (
+            _bar_choices(() if held else REBALANCE_WAIT_DAYS_CHOICES,
+                         settings.rebalance_wait_days),
+            settings.rebalance_wait_days, "rebalance_wait_days"),
+        "sell_at": (_bar_choices((fixed["sell_at"],) if held else (None, *TAKE_PROFIT_LEVELS),
+                                 settings.sell_at),
                     settings.sell_at, "sell_at"),
-        "sell_min_days": (_bar_choices((None, *TAKE_PROFIT_MIN_DAYS)
+        "sell_min_days": (_bar_choices((fixed["sell_min_days"],) if held
+                                       else (None, *TAKE_PROFIT_MIN_DAYS)
                                        if settings.sell_at is not None else (None,),
                                        settings.sell_min_days),
                           settings.sell_min_days, "sell_min_days"),
@@ -2437,33 +2980,196 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames) -> str:
     listed = {"exclude_category": _listed(settings.exclude_categories, names.categories),
               "exclude_tag": _listed(settings.exclude_tags, names.tags)}
     for name, label in _BAR_MENU_LABELS:
-        parts.append(_bar_menu(label, name, listed[name], excluded[name]))
+        if held:
+            # A table excludes nothing: no box to tick
+            parts.append(_bar_menu(label, name, (), None, empty=_CATEGORY_K_NOTHING_EXCLUDED))
+        else:
+            parts.append(_bar_menu(label, name, listed[name], excluded[name]))
     if source and source != LIVE_DEFAULTS_SEED_SOURCE:
         parts.append(f"<input type=\"hidden\" name=\"source\" value=\"{html.escape(source)}\">")
-    if names.note is not None:
+    # The names file matters only while the menus list its names
+    if names.note is not None and not held:
         parts.append(f"<span class=\"note\">{html.escape(names.note)}</span>")
     parts.append("</form>")
     return "\n".join(parts)
 
 
+def _k_cell_html(cell: KCell) -> str:
+    """
+    Render one cell of a per-category k table for the confirmation page: its k, its count and its mark.
+
+    Args:
+        cell (KCell): The cell.
+
+    Returns:
+        str: One <td>: the k to two decimals (as the "Live settings:" line
+            writes a table's range), then, in grey, how many pairs the
+            backtest measured in the cell and where its k comes from
+            (_K_SOURCE_MARKS).
+    """
+    count = f"{cell.count:,} pair{'' if cell.count == 1 else 's'}"
+    return (f"<td>{cell.k:.2f}<br><span class=\"note\">{count}, "
+            f"{html.escape(_K_SOURCE_MARKS[cell.source])}</span></td>")
+
+
+def _k_table_html(table: KTable, saved: KTable | None) -> str:
+    """
+    Show a per-category k table whole, for a proposal that turns per-category k on or changes its table.
+
+    Per-category k on sizes, adds to and trims each time-series pair at the k
+    a backtest measured in its Kalshi category and band of mid spread, so
+    the table is what a save puts in charge of every live trade. The
+    settings table above names it only in short (its digest, how many
+    categories, the range of its k), so the confirmation page shows it
+    whole before it is saved or run: a line saying it turns the option on
+    or replaces the saved table (by both digests); one row per category, by
+    name, with a column per band of mid spread (config.k_band_label, the
+    labels the backtest page's table uses), each cell's k, how many pairs
+    the backtest measured there and where its k comes from (its own, its
+    band's or the overall k); the band row (every category together); then
+    what the marks mean with the table's min_count, the overall k, what the
+    table was built from and its digest. Every name and line that came
+    from the table (the category names, built_from) is escaped.
+
+    Args:
+        table (KTable): The table the proposal turns on.
+        saved (KTable | None): The table the saved settings hold, which this
+            one replaces; None when they hold none.
+
+    Returns:
+        str: A heading, the lines before and after, and the table.
+    """
+    digest = html.escape(table.digest)
+    intro = (_K_TABLE_ON.format(digest=digest) if saved is None
+             else _K_TABLE_REPLACES.format(old=html.escape(saved.digest), digest=digest))
+    # Cross-module: config's one label for each band, so this page's columns
+    # read as the backtest page's and the live log lines do
+    bands = [k_band_label(band) for band, _ in enumerate(table.bands)]
+    head = ("<tr><th rowspan=\"2\">Category</th>"
+            f"<th colspan=\"{len(bands)}\">{html.escape(_K_TABLE_BANDS)}</th></tr><tr>"
+            + "".join(f"<th>{html.escape(label)}</th>" for label in bands) + "</tr>")
+    rows = "".join(f"<tr><td>{html.escape(name)}</td>"
+                   + "".join(_k_cell_html(cell) for cell in row) + "</tr>"
+                   for name, row in table.cells)
+    band_row = (f"<tr><td><b>{html.escape(_K_TABLE_ALL)}</b></td>"
+                + "".join(_k_cell_html(cell) for cell in table.bands) + "</tr>")
+    # A category's cell uses its own k with at least one pair measured and at
+    # least min_count (a percentile, often a fraction): as a whole count, the
+    # next whole number up from min_count, and 1 at least
+    needed = max(1, math.ceil(table.min_count))
+    min_count = f"{table.min_count:g}"
+    if float(min_count) != table.min_count:
+        # Six significant digits would hide a sliver above a whole number
+        min_count = repr(table.min_count)
+    legend = _K_TABLE_LEGEND.format(needed=f"{needed:,} pair{'' if needed == 1 else 's'}",
+                                    min_count=min_count, all=_K_TABLE_ALL)
+    overall = table.overall
+    facts = _K_TABLE_FACTS.format(
+        k=f"{overall.k:.2f}",
+        count=f"{overall.count:,} pair{'' if overall.count == 1 else 's'}",
+        built_from=table.built_from, digest=table.digest)
+    return "\n".join([
+        f"<h2>{html.escape(_K_TABLE_HEADING)}</h2>",
+        f"<p>{intro} {html.escape(_K_TABLE_ABOUT)}</p>",
+        f"<table id=\"k-table\">{head}{rows}{band_row}</table>",
+        f"<p class=\"note\">{html.escape(legend)}</p>",
+        f"<p class=\"note\">{html.escape(facts)}</p>"])
+
+
+def _category_k_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> list[str]:
+    """
+    Say what turning per-category k off or on leaves in place that a reader may not expect.
+
+    Two lines, each shown in red on the confirmation page beside
+    config.rebalance_change_warnings (which compares the k's cell by cell and
+    names neither):
+      - turning it off: the toggles the table held fixed
+        (config.CATEGORY_K_FIXED_TOGGLES) are not put back, so a proposal
+        that turns it off still holds each one it has not moved. The line
+        names every one still at its fixed value as the bar above shows it,
+        in the bar's order: the bar's label, then the value in the words its
+        dropdowns use (config.live_setting_text), so each is easy to find
+        there.
+      - turning it on with Rebalance yes over settings with a minimum price
+        move: the table holds Min. price movement at "any", so the minimum
+        that held trims back is gone, and held pairs it was holding back can
+        be trimmed at the next run. The line names the minimum it replaces.
+        Settings with a minimum hold no table (LiveSettings refuses one with
+        the other), so such a proposal always turns per-category k on.
+
+    Args:
+        replaced (LiveSettings | None): What a save replaces: the defaults in
+            force, or for a file an older version saved its values in their
+            new form; None when neither exists, so nothing is turned off and
+            no minimum is lifted.
+        settings (LiveSettings): The proposal.
+
+    Returns:
+        list[str]: The lines, without the "Warning: " the page puts first or
+            a closing period; empty when neither applies.
+    """
+    if replaced is None:
+        return []
+    lines = []
+    if replaced.category_k is not None and settings.category_k is None:
+        # The bar's label for each toggle, in the bar's order: the band, the
+        # dropdowns, then the two Exclude menus (LiveSettings' names for them)
+        menus = dict(_BAR_MENU_LABELS)
+        labels = [("spread_band", _BAR_BAND_LABEL), *_BAR_SELECT_LABELS,
+                  ("exclude_categories", menus["exclude_category"]),
+                  ("exclude_tags", menus["exclude_tag"])]
+        # Each toggle the table held fixed that the proposal still holds
+        # there. Cross-module: config's words for each value, which the bar's
+        # dropdowns show too
+        held = [f"{label}: {live_setting_text(name, getattr(settings, name))}"
+                for name, label in labels
+                if name in CATEGORY_K_FIXED_TOGGLES
+                and getattr(settings, name) == CATEGORY_K_FIXED_TOGGLES[name]]
+        if held:
+            lines.append(_K_OFF_HELD.format(held="; ".join(held)))
+    if (settings.category_k is not None and settings.rebalance
+            and replaced.min_price_move is not None and settings.min_price_move is None):
+        lines.append(_K_ON_MOVE.format(
+            label=dict(_BAR_SELECT_LABELS)["min_price_move"],
+            # Cross-module: the settings table's words for each minimum ("10c", "any")
+            before=live_setting_text("min_price_move", replaced.min_price_move),
+            after=live_setting_text("min_price_move", settings.min_price_move)))
+    return lines
+
+
 def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: str,
                   params: dict[str, list[str]], controls: _Controls,
                   banner: str | None, outdated: LiveDefaultsOutdated | None = None,
-                  names: _FilterNames | None = None) -> str:
+                  names: _FilterNames | None = None,
+                  table_file: _TableFile | None = None) -> str:
     """
     Build the trading page: the dropdown bar, then the defaults in force beside the proposed ones.
 
     At the top, the dropdown bar (_bar_html), a GET form of its own showing
     the proposal, whose choices ask for this page again proposing another
-    value. Under it: every changed row is highlighted, the new value in bold
-    with a "changed" tag. In red: any live_rule_warnings sentence, and
+    value; its Per-category k menu's "Yes" names the saved table (the
+    defaults in force, or for a file an older version saved its values in
+    their new form), or, with none saved, the proposal's own or else the
+    backtest's latest, and its "Yes (new table)" any other table the
+    proposal or the backtest's latest names (_category_k_menu). Under
+    it: every changed row is highlighted, the new value in bold with a
+    "changed" tag. In red: any live_rule_warnings sentence;
     rebalance_change_warnings' against the settings a save replaces (with
-    rebalancing on, a lower size cap or a higher k sells more of the held
-    pairs at the next run): the defaults in force or, for a file an older
-    version saved, that file's values in their new form (outdated.proposal);
-    with neither, none. With a file an older version saved at the path
-    (outdated), nothing counts as in force, so every row is compared with
-    nothing, and a red notice above the table says so
+    rebalancing on, a lower size cap or a higher k, cell by cell where
+    either side has a per-category k table, sells more of the held pairs
+    at the next run, and a shorter wait after a trade sells them sooner);
+    and _category_k_warnings' against the same settings
+    (per-category k turned off while the proposal keeps values its table
+    held fixed, naming them, or turned on with Rebalance yes over a minimum
+    price move, which the table lifts). The settings a save replaces are
+    the defaults in force or, for a file an older version saved, that
+    file's values in their new form (outdated.proposal); with neither,
+    none. When the proposal turns per-category k on, or puts another table
+    in place of the saved one, the table is shown whole under those lines
+    (_k_table_html), with what it was built from and its digest, since the
+    settings table names it only in short. With a file an older version
+    saved at the path (outdated), nothing counts as in force, so every row
+    is compared with nothing, and a red notice above the table says so
     (_outdated_confirm_html). With nothing changed, a sentence says the
     buttons act on the defaults in force as they are. The form that posts
     carries back every proposal field as the request gave it, with the
@@ -2487,6 +3193,11 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
         names (_FilterNames | None): The names the bar's Exclude menus list;
             None (default) reads the backtest page's names file
             (_filter_names).
+        table_file (_TableFile | None): The backtest's latest per-category k
+            table file, which the bar's Per-category k menu offers, as the
+            request handler read it for the request (the one _proposal
+            turned a digest back into a table from); None (default) reads it
+            (_backtest_table).
 
     Returns:
         str: The HTML page.
@@ -2500,8 +3211,13 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
         title = "Save the live trading defaults again?"
     else:
         title = "Save the first live trading defaults?"
+    # The saved table the bar's "Yes" names: a field a link leaves out keeps
+    # the saved value (_kept_base), the table included
+    base = _kept_base(current, outdated)
     # The dropdown bar: a choice shows this page again proposing it
-    parts = [_bar_html(settings, source, names if names is not None else _filter_names())]
+    parts = [_bar_html(settings, source, names if names is not None else _filter_names(),
+                       saved_table=None if base is None else base.category_k,
+                       latest=table_file if table_file is not None else _backtest_table())]
     if banner is not None:
         parts.append(f"<p class=\"banner\">{html.escape(banner)}</p>")
     if controls.attention is not None:
@@ -2542,6 +3258,15 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
         # Changes that would sell more of the held pairs with rebalancing on
         for warning in rebalance_change_warnings(replaced, settings):
             parts.append(f"<p class=\"warn\">Warning: {html.escape(warning)}.</p>")
+    # Per-category k turned off with the values it held fixed still held, or
+    # turned on over a minimum price move, which the table lifts
+    for warning in _category_k_warnings(replaced, settings):
+        parts.append(f"<p class=\"warn\">Warning: {html.escape(warning)}.</p>")
+    # A table the proposal turns on, or puts in place of the saved one, shown
+    # whole before it is saved or run
+    old_table = None if replaced is None else replaced.category_k
+    if settings.category_k is not None and settings.category_k != old_table:
+        parts.append(_k_table_html(settings.category_k, old_table))
     if not changes:
         parts.append("<p>These are already the live defaults: Confirm and save writes "
                      "nothing, and Dry run and Confirm and trade run them as they are.</p>")
@@ -4151,7 +4876,8 @@ class _App:
 
     def _render_confirm(self, current: LiveSettings | None, *, settings: LiveSettings,
                         source: str, params: dict[str, list[str]], banner: str | None,
-                        outdated: LiveDefaultsOutdated | None) -> str:
+                        outdated: LiveDefaultsOutdated | None,
+                        table_file: _TableFile) -> str:
         """
         Build the trading page for a proposal, against the defaults in force.
 
@@ -4164,39 +4890,102 @@ class _App:
             outdated (LiveDefaultsOutdated | None): The refusal of a file an
                 older version saved, when that is at the path (current is
                 then None); None otherwise.
+            table_file (_TableFile): The backtest's latest per-category k
+                table file, as read for this request (_backtest_table), which
+                the bar's Per-category k menu offers.
 
         Returns:
             str: The HTML page.
         """
         controls = self._controls(fingerprint=_fingerprint(current, outdated),
                                   params=params, current=current)
-        return _confirm_html(current, settings, source, params, controls, banner, outdated)
+        return _confirm_html(current, settings, source, params, controls, banner, outdated,
+                             table_file=table_file)
+
+    def _home_page(self, status: int, current: LiveSettings | None,
+                   outdated: LiveDefaultsOutdated | None, *, banner: str | None,
+                   table_file: _TableFile) -> _Response:
+        """
+        Show the trading page as it opens with no address fields: the saved values as they are.
+
+        The page proposes the defaults in force (_home_query: every field
+        named, so the form carries them all), or, for a file an older
+        version saved, its values in their new form, or, with none saved, the
+        seed values. The saved values are read back through the rules a
+        link's fields are held to (_proposal), and must come back exactly as
+        saved: LiveSettings, and so every live run, takes a few names a link
+        cannot carry (two spaces in a row, a character that does not print,
+        the same name twice or in two letter cases, more than
+        DEFAULTS_SERVER_MAX_FILTER_NAMES of them), and a page whose buttons
+        would act on anything but the saved values is not shown
+        (_uncarried_file says why instead).
+
+        Args:
+            status (int): The status of the page when it is shown: 200 for
+                the page itself, 409 when it stands in for a proposal that
+                cannot be shown.
+            current (LiveSettings | None): The live defaults in force, or None.
+            outdated (LiveDefaultsOutdated | None): The refusal of a file an
+                older version saved, when that is at the path (current is
+                then None); None otherwise.
+            banner (str | None): Keyword-only. A notice to show above
+                everything else, or None.
+            table_file (_TableFile): Keyword-only. The backtest's latest
+                per-category k table file, as read for this request.
+
+        Returns:
+            _Response: The page with that status; 409 when the saved values
+                cannot be carried as they are; 400 if the seed values
+                themselves were refused.
+        """
+        # What a left-out field keeps: the defaults in force, an outdated
+        # file's values in their new form, or None (the seed's)
+        base = _kept_base(current, outdated)
+        try:
+            params = _params(_home_query(current, outdated))
+            settings, source = _proposal(params, base, table_file=table_file)
+        except ValueError as exc:
+            if base is not None:
+                # The saved values themselves hold something a link cannot carry
+                return self._uncarried_file(outdated, str(exc))
+            return self._refuse(400, "These settings cannot be saved", str(exc))
+        if base is not None and settings != base:
+            # Read through a link's rules, the saved values come back different,
+            # so the page's buttons would act on other settings
+            differ = "; ".join(f"{label} would read {new} here, not {old}" for label, old, new,
+                               changed in live_settings_changes(base, settings) if changed)
+            return self._uncarried_file(outdated, differ)
+        return _Response(status, self._render_confirm(current, settings=settings, source=source,
+                                                      params=params, banner=banner,
+                                                      outdated=outdated, table_file=table_file))
 
     def _get_confirm(self, query: str) -> _Response:
         """
         Show the trading page for the proposal in a query string, or for the defaults in force.
 
-        With no query, the page proposes the defaults in force exactly as
-        they are (_home_query: every field named, so the form carries them
-        all), or, for a file an older version saved, its values in their new
-        form, or, with none saved, the seed values. The saved values are read
-        back through the rules a link's fields are held to (_proposal), and
-        must come back exactly as saved: LiveSettings, and so every live run,
-        takes a few names a link cannot carry (two spaces in a row, a
-        character that does not print, the same name twice or in two letter
-        cases, more than DEFAULTS_SERVER_MAX_FILTER_NAMES of them), and a page
-        whose buttons would act on anything but the saved values is not
-        shown (_uncarried_file says why instead).
+        With no query, the page proposes the saved values exactly as they
+        are (_home_page): the defaults in force, or, for a file an older
+        version saved, its values in their new form, or, with none saved,
+        the seed values. A query whose only fault is a per-category k table
+        no longer saved nor the backtest's latest (_TableGone: another save,
+        or a new backtest, replaced it since the page that sent the query was
+        shown) gets that same page, with a banner naming the table
+        (_TABLE_GONE_BANNER), rather than a refusal: the dashboard's Trading
+        tab asks again with the query the trading page last told it, so a
+        refusal there would show on every visit until the browser reloads
+        the dashboard, while this page tells the tab its own query.
 
         Args:
             query (str): The query string (after "?"); "" for none.
 
         Returns:
             _Response: 200 with the page; 400 when the query's proposal is
-                refused; 409 when the saved file is refused, or, with no
-                query, when its values cannot be carried as they are. A file
-                an older version saved counts as nothing in force, so the
-                page can be shown and a save replaces it.
+                refused; 409 when the saved file is refused, when the query
+                names a table that is gone (the saved values' page), or,
+                with no query or such a table, when the saved values cannot
+                be carried as they are. A file an older version saved counts
+                as nothing in force, so the page can be shown and a save
+                replaces it.
         """
         outdated = None
         try:
@@ -4206,29 +4995,33 @@ class _App:
             current, outdated = None, exc
         except LiveDefaultsError as exc:
             return self._refused_file(exc)
-        # What a left-out field keeps: the defaults in force, an outdated
-        # file's values in their new form, or None (the seed's)
-        base = _kept_base(current, outdated)
+        # The backtest's latest per-category k table, read once for this
+        # request, so the proposal's digest and the bar's menu see one file
+        latest = _backtest_table()
+        if not query:
+            # The defaults in force proposed as they are (an older file's
+            # values in their new form, or the seed's with none saved), so
+            # every button acts on them
+            return self._home_page(200, current, outdated, banner=None, table_file=latest)
         try:
-            # No query: the defaults in force proposed as they are (an older
-            # file's values in their new form, or the seed's with none saved),
-            # so every button acts on them
-            params = _params(query if query else _home_query(current, outdated))
-            settings, source = _proposal(params, base)
+            params = _params(query)
+            # A left-out field keeps the saved value, an outdated file's included
+            settings, source = _proposal(params, _kept_base(current, outdated),
+                                         table_file=latest)
+        except _TableGone as exc:
+            # The table the query names was replaced since its page was shown:
+            # the saved values' page, saying so, which tells the dashboard's
+            # Trading tab a query it can ask for again
+            logging.warning("Showing the saved live defaults in place of a proposal whose "
+                            "per-category k table is gone: %s", _log_safe(str(exc)))
+            return self._home_page(409, current, outdated,
+                                   banner=_TABLE_GONE_BANNER.format(detail=exc.detail),
+                                   table_file=latest)
         except ValueError as exc:
-            if not query and base is not None:
-                # The saved values themselves hold something a link cannot carry
-                return self._uncarried_file(outdated, str(exc))
             return self._refuse(400, "These settings cannot be saved", str(exc))
-        if not query and base is not None and settings != base:
-            # Read through a link's rules, the saved values come back different,
-            # so the page's buttons would act on other settings
-            differ = "; ".join(f"{label} would read {new} here, not {old}" for label, old, new,
-                               changed in live_settings_changes(base, settings) if changed)
-            return self._uncarried_file(outdated, differ)
         return _Response(200, self._render_confirm(current, settings=settings, source=source,
                                                    params=params, banner=None,
-                                                   outdated=outdated))
+                                                   outdated=outdated, table_file=latest))
 
     def _get_saved(self, query: str) -> _Response:
         """
@@ -4583,7 +5376,16 @@ class _App:
         so a save replaces it); the proposal must be valid (a field it leaves
         out keeps the saved value, _kept_base); the defaults in force must
         still be the ones the page was built on (else the page is shown again
-        against them). Then, for "trade" and "dry_run": refused while a run is
+        against them). One refusal waits for that last check: a per-category k
+        table the page names by its digest that neither the saved defaults nor
+        the backtest's table file holds any more (_TableGone, raised only when
+        no other rule refuses the proposal). When the defaults changed since
+        the page was built (another save replaced the table it named), the
+        page cannot be shown again as it was, so the trading page shows the
+        saved values as they are (_home_page), with the stale banner and one
+        naming the table; otherwise it is refused (400), as a table file
+        replaced by a new backtest since the page was built is.
+        Then, for "trade" and "dry_run": refused while a run is
         blocked, "dry_run" while no defaults are saved, and "trade" while the
         last real-money run needs attention and its box is not ticked — every
         one of these before anything is saved. Only then is the nonce marked
@@ -4623,17 +5425,38 @@ class _App:
             current, outdated = None, exc
         except LiveDefaultsError as exc:
             return self._refused_file(exc)
+        base = _kept_base(current, outdated)
+        stale = _fingerprint(current, outdated) != posted_fingerprint
+        # The backtest's latest per-category k table, read once for this
+        # request, so the proposal's digest and any page shown again see one file
+        latest = _backtest_table()
         try:
             # A left-out field keeps the saved value, an outdated file's included
-            settings, source = _proposal(form, _kept_base(current, outdated))
+            settings, source = _proposal(form, base, table_file=latest)
+        except _TableGone as exc:
+            # The page named a per-category k table no longer saved nor the
+            # backtest's latest, and broke no other rule
+            if not stale:
+                return self._refuse(400, "These settings cannot be saved", str(exc))
+            # Another save replaced the defaults (and the table) the page was
+            # built on, so it cannot be shown again as it was: the trading
+            # page shows the defaults in force as they are, saying why, never
+            # the page's other values with per-category k switched under them
+            logging.warning("Refused a POST from a page built on other live defaults whose "
+                            "per-category k table is gone; showing the defaults in force: %s",
+                            _log_safe(str(exc)))
+            return self._home_page(
+                409, current, outdated,
+                banner=f"{_STALE_BANNER} {_TABLE_GONE_BANNER.format(detail=exc.detail)}",
+                table_file=latest)
         except ValueError as exc:
             return self._refuse(400, "These settings cannot be saved", str(exc))
-        if _fingerprint(current, outdated) != posted_fingerprint:
+        if stale:
             logging.warning("Refused a POST from a page built on other live defaults; "
                             "showing it again against the defaults in force")
             return _Response(409, self._render_confirm(current, settings=settings, source=source,
                                                        params=form, banner=_STALE_BANNER,
-                                                       outdated=outdated))
+                                                       outdated=outdated, table_file=latest))
         # Whether any toggle differs from the defaults in force (with none in
         # force, every one does)
         changes = any(changed for *_, changed in live_settings_changes(current, settings))
@@ -4652,7 +5475,7 @@ class _App:
                                 "attention and its box was not ticked")
                 return _Response(409, self._render_confirm(
                     current, settings=settings, source=source, params=form,
-                    banner=_ACK_BANNER, outdated=outdated))
+                    banner=_ACK_BANNER, outdated=outdated, table_file=latest))
         # Every check has passed: from here this page's button counts as used
         use = _NonceUse(None, "the request did not finish")
         self._used_nonces[nonce] = use
@@ -4732,7 +5555,7 @@ class _App:
         The one place the server starts a process. It makes the run's folder
         under config.LIVE_RUNS_DIR, writes run.json (what the run is) before
         anything starts, locks output.log and starts
-        `python -m kalshi_betting.main --mode prod` with all twelve toggles as
+        `python -m kalshi_betting.main --mode prod` with all fourteen toggles as
         flags (config.live_settings_argv), --result-file in the folder and,
         for a dry run, --dry-run, from config.PROJECT_ROOT, its output going
         to output.log. The process inherits the lock through its output, so
@@ -4762,7 +5585,7 @@ class _App:
         started = datetime.now(UTC)
         folder = config.LIVE_RUNS_DIR / f"{started.strftime(_FOLDER_TIME)}-{run_id}"
         folder.mkdir(parents=True)
-        # All twelve toggles as flags, so the run trades exactly these settings
+        # All fourteen toggles as flags, so the run trades exactly these settings
         argv = [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
                 *live_settings_argv(settings), "--result-file", str(folder / _RESULT_NAME)]
         if dry_run:

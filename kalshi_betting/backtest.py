@@ -13,8 +13,8 @@ Purpose:
     --buy-min-days-to-close / --no-buy-min-days-to-close,
     --spread-min, --spread-max, --no-band-sweep,
     --no-cap-sweep, --no-sell-sweep, --sell-workers, --no-rebalance-sweep,
-    --no-move-sweep, --no-maturity-sweep, --no-close-sweep, --no-eda,
-    --dashboard-only,
+    --no-move-sweep, --no-maturity-sweep, --no-wait-sweep, --no-close-sweep,
+    --no-category-k-sweep, --no-eda, --dashboard-only,
     --accept-changed-simulator), configures logging to kalshi_backtest.log, constructs the necessary API
     clients, works out the starting balance (--balance, or else what the Kalshi
     account is worth when the run starts), fits the depth model from the saved
@@ -25,8 +25,11 @@ Purpose:
     dashboard.generate_dashboard() to produce the interactive HTML report and
     the folder of chunk files beside it (config.DASHBOARD_FILES_DIRNAME, which
     must be kept with it): every scenario's chunk but the run's own, and, when
-    the sell family is on, the Sell select's. With --dashboard-only it runs no
-    backtest: it rebuilds the
+    the sell family is on, the Sell select's. Beside the page it also writes
+    the names the filter bar's Exclude menus list
+    (config.BACKTEST_FILTER_NAMES_FILENAME) and, when the run ran per-category
+    k's four runs, the table the page shows (config.K_TABLE_FILENAME).
+    With --dashboard-only it runs no backtest: it rebuilds the
     page from the inputs the last full run saved, and then the Data page from
     the saved sweep and listing too, unless --no-eda. A full run likewise
     rebuilds the Data page (eda.build_eda_page, the live dashboard's Data tab)
@@ -42,7 +45,8 @@ Dependencies:
     Imports run_backtest_sweep and BacktestSweep from backtester.py,
     generate_dashboard from dashboard.py, build_historical_client /
     build_prod_live_client / load_series_categories (Kalshi's /series
-    listing, read once and handed to the dashboard's returns-by-category
+    listing, read once and handed to the sweep, which files each candidate
+    of the per-category k tables by it, the dashboard's returns-by-category
     labels and the Data page) / load_series_fee_multipliers (each series'
     fee multiplier from
     the same listing, handed to the sweep and carried, not yet used) from
@@ -68,6 +72,10 @@ Dependencies:
     MIN_BALANCE_CENTS (the low starting-balance WARNING),
     BUY_MIN_DAYS_TO_CLOSE_DEFAULT and BUY_MIN_DAYS_TO_CLOSE_CHOICES (the
     "Skip if closing within" flags' check, help text and pre-fetch echo),
+    CATEGORY_K_MIN_TABLE_CANDIDATES (the candidates per-category k's
+    walk-forward tables need, named in --no-category-k-sweep's help text),
+    K_TABLE_FILENAME (the per-category k table file the page writes beside
+    itself, named in the same help text),
     TIME_SERIES_INTERVAL_PROB_DISCOUNT and TIME_SERIES_SAME_EVENT_LADDERS
     (the pre-fetch echo and the flag's help text), the deadline-gap tier constants
     MIN_PRICE_DIFF_SHORT_GAP, MIN_PRICE_DIFF_LONG_GAP, SHORT_DEADLINE_GAP_DAYS,
@@ -243,7 +251,7 @@ Notes:
     The "Rebalance" family is ON by default too (rebalance_sweep=True): the
     result carries a lazy RebalanceSweep (BacktestSweep.rebalance_sweep)
     that simulates, when the dashboard is built, every scenario again with
-    held pairs rebalanced at each weekly checkpoint — topped up to their
+    held pairs rebalanced every day — topped up to their
     Kelly size when they have room and sold down to it when they have
     grown past it, the two together (the dashboard's Rebalance select). It
     simulates nothing during the run; --no-rebalance-sweep skips it,
@@ -271,15 +279,63 @@ Notes:
     --no-maturity-sweep skips them (that select then stays shut) and still
     builds Rebalance itself; --no-rebalance-sweep skips them too.
 
+    So are the family's other waits after a trade (wait_sweep=True): the
+    RebalanceSweep also carries every choice of
+    config.REBALANCE_WAIT_DAYS_CHOICES besides the run's own
+    (config.REBALANCE_MIN_DAYS_SINCE_TRADE; RebalanceSweep.wait_days), where
+    a held pair is added to or trimmed only once that many days have passed
+    since its last trade, at every "Rebalance until" choice and minimum
+    price movement too. A run with the family checks held pairs every day
+    (new pairs are still bought on Mondays alone), so a shorter wait can
+    rebalance sooner. They are simulated only when a report reads them
+    (RebalanceSweep.wait_grid); the dashboard reads every one as it is
+    built, for its "Wait after a trade" select. --no-wait-sweep skips them
+    (that select then offers the run's own wait alone) and still builds
+    Rebalance itself; --no-rebalance-sweep skips them too.
+
     The other "Skip if closing within" choices are ON by default too
     (close_sweep=True): the result carries a lazy CloseSweep
     (BacktestSweep.close_sweep) holding, for every choice of
     config.BUY_MIN_DAYS_TO_CLOSE_CHOICES besides the run's own, the pairs
     that choice would buy (found during the run, after the run's own, in a
     few more entry passes) and every scenario of the grid at it, simulated
-    only when a report reads it. No page reads them yet. --no-close-sweep
-    skips them. A live run applies its own saved "Skip if closing within"
-    choice (main.py --buy-min-days-to-close for one run).
+    only when a report reads it. The backtest page's "Skip if closing
+    within" select shows them: the page's one grid walk simulates each of
+    them as the page is built. --no-close-sweep skips them (that select
+    then offers the run's own choice alone). A live run applies its own
+    saved "Skip if closing within" choice (main.py --buy-min-days-to-close
+    for one run).
+
+    The per-category k option is ON by default too (category_k_sweep=True).
+    Per-category k sizes, adds to and trims each time-series pair at the k
+    measured on its own Kalshi category's candidates in the band of its mid
+    spread, rather than at one k for every pair. The result carries what
+    the run found for it (BacktestSweep.category_k, a
+    backtester.CategoryKResults): the table built from the run's own
+    candidates, each filed under its category by the /series listing main()
+    reads once and hands the sweep; and, once
+    config.CATEGORY_K_MIN_TABLE_CANDIDATES (100) candidates have settled
+    before the run's last Monday, four runs with it (Rebalance no, and
+    Rebalance yes until maturity, 1 day and 7 days before maturity) and its
+    forecast scored against the run's single k. Unlike the lazy families,
+    the four runs are simulated during the run, and one log line says what
+    they found. The backtest page's Per-category k Table section shows the
+    table, its counts, its forecast scores and the runs' cap and wait, and its filter
+    bar's Per-category k menu shows the four runs' results at "Yes" on a
+    page that can show every setting they held fixed (spread band 0-1, the
+    tier floors off, "Skip if closing within" off, their size cap and wait
+    after a trade, and the Rebalance and "Rebalance until" choices that pick
+    them). When the four
+    runs exist, the page also writes the table beside itself
+    (config.K_TABLE_FILENAME, the table's compact JSON); a full run
+    without them removes an earlier run's file, and --dashboard-only never
+    removes it. --no-category-k-sweep skips the table and the four runs.
+    Nothing here reaches live trading: a live run sizes from the table
+    saved with its live defaults, if they hold one (main.py --category-k
+    for one run), and never reads that file. The defaults server's Trading
+    tab offers that file's table on its Per-category k menu
+    (config.read_k_table_file), and only a save there puts it in the live
+    defaults.
 
     Every full run saves what it hands generate_dashboard, right after the
     sweep and before the page is built, in config.BACKTEST_SWEEP_FILENAME in
@@ -300,9 +356,10 @@ Notes:
     --sell-workers. The flags that shape a run (--start-date, --balance,
     --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the
     ladder flags, --spread-min/--spread-max, --no-band-sweep) are refused with
-    it; the other --no-*-sweep flags drop their lazy family from the loaded
-    sweep (_without_families), giving the page a run with those flags would
-    have built, and without the size-cap sweep the families that stay are
+    it; the other --no-*-sweep flags drop their lazy family (or, for
+    --no-category-k-sweep, per-category k's results) from the loaded sweep
+    (_without_families), giving the page a run with those flags would have
+    built, and without the size-cap sweep the lazy families that stay are
     kept at the run's own cap, as such a run builds them. The fingerprint
     (_simulator_fingerprint_parts) is a SHA-256 per simulator module over its
     parsed code with docstrings left out, plus one over the config.py
@@ -360,8 +417,10 @@ from .config import (
     BACKTEST_SWEEP_HEADER_MAX_BYTES,
     BUY_MIN_DAYS_TO_CLOSE_CHOICES,
     BUY_MIN_DAYS_TO_CLOSE_DEFAULT,
+    CATEGORY_K_MIN_TABLE_CANDIDATES,
     DASHBOARD_SELL_MAX_WORKERS,
     EDA_MAX_WORKERS,
+    K_TABLE_FILENAME,
     MAX_DEADLINE_GAP_DAYS,
     MIN_BALANCE_CENTS,
     MIN_PRICE_DIFF_LONG_GAP,
@@ -560,7 +619,8 @@ def _fills_echo(depth_model: DepthModel | None) -> str:
             f"{ladders} ladder{'' if ladders == 1 else 's'})")
 
 
-def _rebalance_echo(rebalance_sweep: bool, move_sweep: bool, maturity_sweep: bool) -> str:
+def _rebalance_echo(rebalance_sweep: bool, move_sweep: bool, maturity_sweep: bool,
+                    wait_sweep: bool = True) -> str:
     """
     Say which parts of the Rebalance family the run builds, for the pre-fetch config line.
 
@@ -568,16 +628,19 @@ def _rebalance_echo(rebalance_sweep: bool, move_sweep: bool, maturity_sweep: boo
         rebalance_sweep (bool): Whether the family is built at all.
         move_sweep (bool): Whether it carries the minimum price movements.
         maturity_sweep (bool): Whether it carries the "Rebalance until" choices.
+        wait_sweep (bool): Whether it carries the other waits after a trade.
+            True (default).
 
     Returns:
         str: "off" without the family; "on" with every part; otherwise "on
             (no ...)" naming each part left out, e.g. "on (no minimum price
-            movements, no Rebalance until)".
+            movements, no Rebalance until, no other waits after a trade)".
     """
     if not rebalance_sweep:
         return "off"
     missing = [words for words, built in (("no minimum price movements", move_sweep),
-                                          ("no Rebalance until", maturity_sweep))
+                                          ("no Rebalance until", maturity_sweep),
+                                          ("no other waits after a trade", wait_sweep))
                if not built]
     return f"on ({', '.join(missing)})" if missing else "on"
 
@@ -916,28 +979,42 @@ def _dashboard_inputs(sweep: BacktestSweep, start_date: date, start: StartingBal
     }
 
 
-def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, sell_workers: int) -> Path:
+def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
+                     remove_stale_k_table: bool = False) -> Path:
     """
     Write the dashboard from a run's inputs: the one call a full run and a rebuild share.
+
+    It writes the page and its folder of chunk files, and beside them the
+    names its filter bar's Exclude menus list
+    (config.BACKTEST_FILTER_NAMES_FILENAME) and, when the sweep holds
+    per-category k's four runs, the table its Per-category k Table section
+    shows (config.K_TABLE_FILENAME).
 
     Args:
         inputs (Mapping[str, Any]): _dashboard_inputs' result, or a saved copy of it.
         risk_free: treasury.load_risk_free_rates' bill yields.
         sell_workers (int): The most worker processes the Sell select is built in.
+        remove_stale_k_table (bool): Keyword-only. Whether an earlier run's
+            per-category k table file is removed when this sweep holds no
+            four runs to write in its place: True for a full run, False for
+            a --dashboard-only rebuild. False (default) never removes it.
 
     Returns:
         Path: The page written.
     """
     sweep = inputs["sweep"]
     # balance_source: the header says where the starting balance came from;
-    # period_end: the window's last day, the run's own even on a later rebuild
+    # period_end: the window's last day, the run's own even on a later rebuild;
+    # remove_stale_k_table: whether this path may remove an earlier run's
+    # per-category k table file (a full run may, a rebuild may not)
     return generate_dashboard(sweep.primary.trades, sweep.primary.equity_df,
                               inputs["start_date"], inputs["initial_balance"],
                               sweep=sweep, interval_discount=inputs["interval_discount"],
                               series_categories=inputs["series_categories"],
                               risk_free=risk_free, sell_workers=sell_workers,
                               balance_source=inputs["balance_source"],
-                              period_end=inputs["period_end"])
+                              period_end=inputs["period_end"],
+                              remove_stale_k_table=remove_stale_k_table)
 
 
 def _build_data_page(inputs: Mapping[str, Any], *, sell_workers: int) -> None:
@@ -977,17 +1054,29 @@ def _build_data_page(inputs: Mapping[str, Any], *, sell_workers: int) -> None:
 
 
 def _build_pages(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
-                 data_page: bool) -> None:
+                 data_page: bool, remove_stale_k_table: bool = False) -> None:
     """
     Write the backtest page and then, unless told not to, the Data page: what a full run and a rebuild both end on.
+
+    The backtest page is written with the files beside it (_build_dashboard),
+    the per-category k table file among them when the sweep holds that
+    option's four runs.
 
     Args:
         inputs (Mapping[str, Any]): _dashboard_inputs' result, or a saved copy of it.
         risk_free: treasury.load_risk_free_rates' bill yields.
         sell_workers (int): The most worker processes the Sell select is built in.
         data_page (bool): False (--no-eda) skips the Data page.
+        remove_stale_k_table (bool): Keyword-only. Whether an earlier run's
+            per-category k table file (config.K_TABLE_FILENAME) is removed
+            when this sweep holds no four runs to write in its place: main()
+            passes True for a full run, _rebuild_dashboard False. False
+            (default) never removes it.
     """
-    _build_dashboard(inputs, risk_free=risk_free, sell_workers=sell_workers)
+    # The page and the files beside it; only a full run may remove an
+    # earlier run's per-category k table file
+    _build_dashboard(inputs, risk_free=risk_free, sell_workers=sell_workers,
+                     remove_stale_k_table=remove_stale_k_table)
     if data_page:
         # After the backtest page, so a Data page that fails costs nothing above
         _build_data_page(inputs, sell_workers=sell_workers)
@@ -1145,22 +1234,30 @@ def _load_saved_inputs(path: Path) -> dict[str, Any]:
 
 def _without_families(sweep: BacktestSweep, *, cap_sweep: bool, sell_sweep: bool,
                       rebalance_sweep: bool, move_sweep: bool,
-                      maturity_sweep: bool,
-                      close_sweep: bool) -> tuple[BacktestSweep, list[str]]:
+                      maturity_sweep: bool, close_sweep: bool,
+                      category_k_sweep: bool,
+                      wait_sweep: bool = True) -> tuple[BacktestSweep, list[str]]:
     """
-    Drop lazy families from a loaded sweep, as a run given the matching --no-*-sweep flags builds it.
+    Drop families from a loaded sweep, as a run given the matching --no-*-sweep flags builds it.
 
     Each flag that is False drops its family, so the rebuilt page leaves its
     select disabled and skips its simulations: a quick page for checking a
     change. Without the size-cap sweep, a run builds the Sell, Rebalance
     and close families at its own cap alone, so those that stay are narrowed
     to it too. Without the minimum price movements, the Rebalance family
-    stays and carries none; without the "Rebalance until" choices, likewise.
+    stays and carries none; without the "Rebalance until" choices, or the
+    other waits after a trade, likewise.
+    Per-category k's results (BacktestSweep.category_k) are not a lazy
+    family: the run simulated their four runs already, at the saved live
+    defaults' cap and wait after a trade or else its own, whatever the
+    size-cap sweep or the other waits, so only their own flag drops them.
 
     Args:
         sweep (BacktestSweep): The loaded sweep; left as it is.
         cap_sweep, sell_sweep, rebalance_sweep, move_sweep, maturity_sweep,
-            close_sweep (bool): Whether each family stays.
+            close_sweep, category_k_sweep (bool): Whether each family stays.
+        wait_sweep (bool): Keyword-only. Whether the Rebalance family keeps
+            its other waits after a trade. True (default).
 
     Returns:
         tuple[BacktestSweep, list[str]]: The sweep the page is built from
@@ -1193,11 +1290,18 @@ def _without_families(sweep: BacktestSweep, *, cap_sweep: bool, sell_sweep: bool
             family = changes["rebalance_sweep"] = replace(family, min_moves=())
             dropped.append("Min. price movement (--no-move-sweep)")
         if not maturity_sweep and family.maturity_days:
-            changes["rebalance_sweep"] = replace(family, maturity_days=())
+            family = changes["rebalance_sweep"] = replace(family, maturity_days=())
             dropped.append("Rebalance until (--no-maturity-sweep)")
+        # getattr: a family saved before the waits existed has none to drop
+        if not wait_sweep and getattr(family, "wait_days", ()):
+            changes["rebalance_sweep"] = replace(family, wait_days=())
+            dropped.append("Wait after a trade (--no-wait-sweep)")
     if not close_sweep and sweep.close_sweep is not None:
         changes["close_sweep"] = None
         dropped.append("the other \"Skip if closing within\" choices (--no-close-sweep)")
+    if not category_k_sweep and sweep.category_k is not None:
+        changes["category_k"] = None
+        dropped.append("per-category k (--no-category-k-sweep)")
     return (replace(sweep, **changes) if changes else sweep), dropped
 
 
@@ -1272,7 +1376,13 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     generate_dashboard as the run did, with this command's --sell-workers,
     then rebuilds the Data page from the saved sweep and listing unless
     --no-eda (_build_pages, as a full run ends).
-    Each --no-*-sweep flag drops its lazy family first (_without_families).
+    Each --no-*-sweep flag drops its lazy family, or for
+    --no-category-k-sweep per-category k's results, first (_without_families).
+    When the saved results hold per-category k's four runs (and
+    --no-category-k-sweep is not given), the page writes their table beside
+    itself again (config.K_TABLE_FILENAME); a rebuild never removes that
+    file, so with --no-category-k-sweep the page shows no table and the file
+    is left as it was.
 
     The lazy families simulate their cells while the page is built, with the
     code as it is then, so after a change to the simulator (the modules of
@@ -1348,14 +1458,18 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     sweep, dropped = _without_families(
         inputs["sweep"], cap_sweep=not args.no_cap_sweep, sell_sweep=not args.no_sell_sweep,
         rebalance_sweep=not args.no_rebalance_sweep, move_sweep=not args.no_move_sweep,
-        maturity_sweep=not args.no_maturity_sweep, close_sweep=not args.no_close_sweep)
+        maturity_sweep=not args.no_maturity_sweep, close_sweep=not args.no_close_sweep,
+        category_k_sweep=not args.no_category_k_sweep, wait_sweep=not args.no_wait_sweep)
     if dropped:
         logging.info("Dashboard rebuilt without: %s", "; ".join(dropped))
     # The T-bill yields, read again: never raises (see the full run's read)
     risk_free = load_risk_free_rates()
-    # The backtest page, then the Data page (unless --no-eda), as a full run ends
+    # The backtest page, then the Data page (unless --no-eda), as a full run
+    # ends. A rebuild rewrites the per-category k table file from the saved
+    # sweep's results when they hold the four runs, and never removes it
     _build_pages({**inputs, "sweep": sweep}, risk_free=risk_free,
-                 sell_workers=_sell_workers(args.sell_workers), data_page=not args.no_eda)
+                 sell_workers=_sell_workers(args.sell_workers), data_page=not args.no_eda,
+                 remove_stale_k_table=False)
     _log_how_to_open()
 
 
@@ -1535,11 +1649,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-rebalance-sweep", action="store_true",
         help="Skip the dashboard's Rebalance select and its Min. price movement select "
-             "(at each weekly checkpoint, top a held pair up to its Kelly share of the "
+             "(every day, top a held pair up to its Kelly share of the "
              "portfolio when it has room and sell it down to it when it has grown past "
              "it): their simulations run only while the dashboard is built, so skipping "
              "them makes that step faster and leaves both selects disabled. It skips the "
-             "family's \"Rebalance until\" choices too. Backtest "
+             "family's \"Rebalance until\" choices and its other waits after a trade too. "
+             "Backtest "
              "only — a live run adds to and trims held pairs by its own saved settings, "
              "which the dashboard's Trading tab can set to the choice shown "
              "here",
@@ -1567,13 +1682,46 @@ def _build_parser() -> argparse.ArgumentParser:
              "--rebalance-min-days-to-maturity for one run)",
     )
     parser.add_argument(
+        "--no-wait-sweep", action="store_true",
+        help="Skip the Rebalance family's other waits after a trade (with Rebalance yes, "
+             "add to or trim a held pair only once a chosen number of days, "
+             "config.REBALANCE_WAIT_DAYS_CHOICES, have passed since its last trade); "
+             "Rebalance itself is still built, at the run's own wait "
+             "(config.REBALANCE_MIN_DAYS_SINCE_TRADE). Their simulations would run only "
+             "while the dashboard is built; skipping them leaves the page's \"Wait after a "
+             "trade\" select at the run's own wait. Backtest only — a live run waits by its "
+             "own saved rebalance_wait_days (main.py --rebalance-wait-days for one run)",
+    )
+    parser.add_argument(
         "--no-close-sweep", action="store_true",
         help="Skip the other \"Skip if closing within\" choices (every one of "
              "config.BUY_MIN_DAYS_TO_CLOSE_CHOICES but this run's own): which pairs each "
              "would buy is found during the run, in a few more entry passes, and each "
-             "scenario at it is simulated only when a report reads it. No page shows them "
-             "yet. Backtest only — a live run applies its own saved buy_min_days_to_close "
+             "scenario at it is simulated only when a report reads it. The backtest "
+             "page's \"Skip if closing within\" select shows them; skipping them leaves "
+             "that select on this run's own choice alone. Backtest only — a live run "
+             "applies its own saved buy_min_days_to_close "
              "(main.py --buy-min-days-to-close for one run)",
+    )
+    parser.add_argument(
+        "--no-category-k-sweep", action="store_true",
+        help="Skip the per-category k option's table and its four runs (per-category k "
+             "sizes, adds to and trims each time-series pair at the k measured on its own "
+             "Kalshi category's candidates in the band of its mid spread). By default the "
+             "run builds that table from its own candidates and, once "
+             f"{CATEGORY_K_MIN_TABLE_CANDIDATES} of them (config."
+             "CATEGORY_K_MIN_TABLE_CANDIDATES) have settled before its last Monday, "
+             "simulates Rebalance no and Rebalance yes until maturity and until each other "
+             "choice of config.REBALANCE_MATURITY_DAYS with it, during the run, and scores "
+             "its forecast against the run's single k. The backtest page's Per-category k "
+             "Table section shows that table and those scores, and once the four runs "
+             f"exist the table is written beside the page ({K_TABLE_FILENAME}, "
+             "config.K_TABLE_FILENAME), which the defaults server's Trading tab offers on "
+             "its Per-category k menu. Skipping it leaves that section out; a full run "
+             "then removes an earlier run's table file, and with --dashboard-only that "
+             "file is left as it was. Backtest only — a live run sizes from the "
+             "per-category table saved with its live defaults, if they hold one (main.py "
+             "--category-k for one run)",
     )
     parser.add_argument(
         "--sell-workers", type=int, default=None, metavar="N",
@@ -1622,8 +1770,9 @@ def main() -> None:
     --max-volume-share / --no-volume-cap, --buy-min-days-to-close /
     --no-buy-min-days-to-close, --spread-min,
     --spread-max, --no-band-sweep, --no-cap-sweep, --no-sell-sweep,
-    --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-close-sweep,
-    --sell-workers, --no-eda, --dashboard-only, --accept-changed-simulator); with
+    --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-wait-sweep,
+    --no-close-sweep, --no-category-k-sweep, --sell-workers, --no-eda, --dashboard-only,
+    --accept-changed-simulator); with
     --dashboard-only it
     hands over to _rebuild_dashboard, which rebuilds the page from the saved
     inputs and runs nothing below. Otherwise it configures
@@ -1634,8 +1783,10 @@ def main() -> None:
     fetch), runs the full backtest simulation via run_backtest_sweep(), saves
     what the dashboard is handed (_save_dashboard_inputs, for a later
     --dashboard-only), and generates
-    an interactive HTML dashboard via generate_dashboard(), then the Data
-    page (eda.build_eda_page) unless --no-eda. Logs a summary
+    an interactive HTML dashboard via generate_dashboard() (with the files
+    it writes beside the page, an earlier run's per-category k table file
+    removed when this run holds no four runs whose table replaces it), then
+    the Data page (eda.build_eda_page) unless --no-eda. Logs a summary
     table of key metrics to
     kalshi_backtest.log on completion (this module installs only a
     RotatingFileHandler, no console handler, so nothing reaches stdout).
@@ -1654,10 +1805,18 @@ def main() -> None:
     by the dashboard, which reads every cell as the page is built (its filter
     bar, Interval Discount section and scenario explorer); the lazily
     simulated sell family (result.sell_sweep) and Rebalance family
-    (result.rebalance_sweep, with its minimum price movements and its
-    "Rebalance until" choices) are read the same way. The lazily simulated
-    other "Skip if closing within" choices (result.close_sweep) are saved
-    with the rest, and no page reads them yet.
+    (result.rebalance_sweep, with its minimum price movements, its
+    "Rebalance until" choices and its other waits after a trade) are read
+    the same way, and so are the lazily
+    simulated other "Skip if closing within" choices (result.close_sweep).
+    Per-category k's results (result.category_k, its table, four runs and
+    forecast scores, simulated during the run from the /series listing read
+    here once) are saved with the rest; the dashboard's Per-category k Table
+    section shows the table, its counts, its forecast scores and the runs'
+    cap and wait, its filter bar's Per-category k menu shows the four runs'
+    results at "Yes" from trade lists packed beside the page's other chunks,
+    and, when the four runs exist, the table is written beside the page
+    (config.K_TABLE_FILENAME).
     """
     parser = _build_parser()
     args = parser.parse_args()
@@ -1828,9 +1987,15 @@ def main() -> None:
     move_sweep = rebalance_sweep and not args.no_move_sweep
     # ... and its "Rebalance until" choices, the same way
     maturity_sweep = rebalance_sweep and not args.no_maturity_sweep
+    # ... and its other waits after a trade, the same way
+    wait_sweep = rebalance_sweep and not args.no_wait_sweep
     # ... and the other "Skip if closing within" choices: a few more entry
     # passes during the run, and nothing simulated until a report reads them
     close_sweep = not args.no_close_sweep
+    # ... and the per-category k option: its table, built from this run's
+    # candidates, and, once enough have settled, its four runs, simulated
+    # during the run (not lazily), so the opt-out saves run time
+    category_k_sweep = not args.no_category_k_sweep
     # The dashboard simulates the Sell select in worker processes: one less
     # than the CPUs (the main process waits on them), within the config bound
     sell_workers = _sell_workers(args.sell_workers)
@@ -1894,8 +2059,8 @@ def main() -> None:
         f"on ({sell_workers} worker process{'' if sell_workers == 1 else 'es'})"
         if sell_sweep else "off",
         # A default run reads "on"; the family without its minimum price
-        # movements or its "Rebalance until" choices says so
-        _rebalance_echo(rebalance_sweep, move_sweep, maturity_sweep),
+        # movements, its "Rebalance until" choices or its other waits says so
+        _rebalance_echo(rebalance_sweep, move_sweep, maturity_sweep, wait_sweep),
         live_rule_echo, _fills_echo(depth_model),
     )
     # Warn on a ceiling that empties a tier. config.time_series_spread_band's
@@ -1947,9 +2112,13 @@ def main() -> None:
 
     # Kalshi's /series listing, fetched again every backtest so a series
     # Kalshi added since the last read is filed by its real labels: the
-    # dashboard files each trade under its series' category and tags. One
-    # read-only GET of /series, which never raises (it falls back to the saved
-    # copy or to {}); its fetch also rewrites the fee multipliers read just below
+    # sweep files each candidate of the per-category k tables under its
+    # series' category, as a live run files a pair, and the dashboard files
+    # each trade under its series' category and tags. Read once, before the
+    # sweep, and handed to both. One read-only GET of /series, which never
+    # raises (it falls back to the saved copy or to {}, with which the sweep
+    # builds no per-category k table); its fetch also rewrites the fee
+    # multipliers read just below
     series_categories = load_series_categories(live_client)
     # ... and each series' fee multiplier from the same cache file (the line
     # above's fetch writes both; upgrade=True makes one more fetch only when
@@ -1990,13 +2159,19 @@ def main() -> None:
         move_sweep=move_sweep,
         # ... and its "Rebalance until" choices (simulated only when read)
         maturity_sweep=maturity_sweep,
+        # ... and its other waits after a trade (simulated only when read)
+        wait_sweep=wait_sweep,
         # The other "Skip if closing within" choices (simulated only when read)
         close_sweep=close_sweep,
+        # Per-category k's table, four runs and forecast scores (simulated now)
+        category_k_sweep=category_k_sweep,
+        # ... each candidate of its tables filed by the listing read above
+        series_categories=series_categories,
         # Every trade's order book is built from this table (None: top of book)
         depth_model=depth_model,
         # Each series' fee multiplier (carried only)
         fee_multipliers=fee_multipliers,
-    )  # returns BacktestSweep — primary point, one point per swept k and the calibration, plus the band-sweep payload (scenarios, calibrations_by_band) and the tier-floors-off family (tier_off_scenarios, tier_off_calibrations_by_band) unless --no-band-sweep, the lazy size-cap sweeps (cap_sweep, and tier_off_cap_sweep with the band sweep) unless --no-cap-sweep, the lazy sell and Rebalance families (sell_sweep, rebalance_sweep) unless --no-sell-sweep / --no-rebalance-sweep, and the lazy other "Skip if closing within" choices (close_sweep) unless --no-close-sweep
+    )  # returns BacktestSweep — primary point, one point per swept k and the calibration, plus the band-sweep payload (scenarios, calibrations_by_band) and the tier-floors-off family (tier_off_scenarios, tier_off_calibrations_by_band) unless --no-band-sweep, the lazy size-cap sweeps (cap_sweep, and tier_off_cap_sweep with the band sweep) unless --no-cap-sweep, the lazy sell and Rebalance families (sell_sweep, rebalance_sweep) unless --no-sell-sweep / --no-rebalance-sweep, the lazy other "Skip if closing within" choices (close_sweep) unless --no-close-sweep, and per-category k's results (category_k) unless --no-category-k-sweep or no table could be built
     # What the dashboard is handed, saved before the page is built, so
     # --dashboard-only can rebuild the page (or finish a build that stopped)
     # without running the backtest again. period_end is the window's last day,
@@ -2019,7 +2194,11 @@ def main() -> None:
     # and scenario explorer). The sell and Rebalance families
     # (result.sell_sweep and result.rebalance_sweep) are lazy the same way,
     # and so are the other "Skip if closing within" choices
-    # (result.close_sweep), which no page reads yet.
+    # (result.close_sweep). Per-category k's results (result.category_k)
+    # were simulated during the run: the page's Per-category k Table section
+    # shows the table and its forecast scores, and the page packs the four
+    # runs' trade lists as chunks, which its filter bar's Per-category k menu
+    # shows at "Yes".
     trades, equity_df = result.primary.trades, result.primary.equity_df
 
     if not trades:
@@ -2057,7 +2236,12 @@ def main() -> None:
     # sell and Rebalance families (sell_sweep and rebalance_sweep, None under
     # --no-sell-sweep and --no-rebalance-sweep) and the header's run-settings
     # line (it also carries close_sweep, the other "Skip if closing within"
-    # choices, None under --no-close-sweep, which the page does not read yet);
+    # choices, None under --no-close-sweep, whose cells the same walk reads,
+    # and category_k, per-category k's results, None under
+    # --no-category-k-sweep, whose table the page's Per-category k Table
+    # section shows and, when the four runs exist, writes beside the page,
+    # and whose four runs' trade lists the page packs as chunks for its
+    # filter bar's Per-category k menu);
     # interval_discount is the resolved k these trades were sized at, which
     # the Risk section's Kelly scatter must price on
     #
@@ -2070,9 +2254,11 @@ def main() -> None:
     # unresponsive single-address host can cost about 4 minutes first
     risk_free = load_risk_free_rates()
     # The one call a rebuild from the saved inputs makes too: the backtest
-    # page, then the Data page with this run's sweep and listing (--no-eda skips it)
+    # page, then the Data page with this run's sweep and listing (--no-eda
+    # skips it). A full run removes an earlier run's per-category k table
+    # file when it holds no four runs whose table it writes in its place
     _build_pages(inputs, risk_free=risk_free, sell_workers=sell_workers,
-                 data_page=not args.no_eda)
+                 data_page=not args.no_eda, remove_stale_k_table=True)
     _log_how_to_open()
 
 

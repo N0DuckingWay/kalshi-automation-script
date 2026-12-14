@@ -4,12 +4,12 @@ Author: Zachary Hoffman
 Last edited by: Zachary Hoffman
 
 Purpose:
-    Suite-wide pytest fixtures and two helpers. Fifteen autouse guards
+    Suite-wide pytest fixtures and three helpers. Sixteen autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
     _isolate_live_defaults_for_the_session, _isolate_live_defaults,
-    _isolate_live_runs, _isolate_live_dashboard,
+    _isolate_k_table_file, _isolate_live_runs, _isolate_live_dashboard,
     _offline_market_details_for_the_session, _isolate_market_details,
     _stale_quote_check_off_for_the_session,
     _volume_cap_off_for_the_session,
@@ -34,7 +34,11 @@ Purpose:
     (config.LIVE_DEFAULTS_FILE) away from the repo's live_defaults.json — at
     an empty session directory for the whole run, so class-scoped fixtures
     never see the real file, and at each test's own tmp_path, so a test that
-    saves defaults never leaks them into the next; and one points the
+    saves defaults never leaks them into the next; one points the backtest's
+    per-category k table file the defaults server reads
+    (config.K_TABLE_FILE, k_table.json) at each test's own tmp_path, so no
+    test reads the table a real backtest wrote into the checkout, or leaves
+    one for the next test; and one points the
     live-run lock (config.LIVE_RUN_LOCK_FILE) at each test's own tmp_path and
     shortens its waits, so no test takes or waits on the machine's real lock
     in the home folder, and points the defaults server's run folders
@@ -73,7 +77,9 @@ Purpose:
     arithmetic, not config.py's policy); its helper, apply_pre_toggle_defaults,
     also serves class-scoped fixtures. save_config_live_defaults (and the
     saved_live_defaults fixture that calls it) saves config.py's toggles as
-    the live defaults, for a test that needs a saved file.
+    the live defaults, for a test that needs a saved file. make_k_table
+    builds a valid per-category k table (config.KTable) with one k in every
+    cell, for a test that turns per-category k on.
 
 Dependencies:
     Imports kalshi_betting.historical (its cache paths, and
@@ -85,7 +91,9 @@ Dependencies:
     _V2_NO_MAPPING_DISPROVEN, _V2_UNCHECKED_NO_LEGS and
     _V2_UNCHECKED_BASELINES), config (the toggle
     constants, the order-write rate and burst, LIVE_DEFAULTS_FILE,
-    live_settings and save_live_defaults, the live-run lock's
+    K_TABLE_FILE and K_TABLE_FILENAME (the backtest's table file),
+    live_settings and save_live_defaults, KCell and KTable (the per-category
+    k table make_k_table builds), the live-run lock's
     LIVE_RUN_LOCK_FILE, LIVE_RUN_LOCK_WAIT_SECONDS and
     LIVE_RUN_LOCK_POLL_SECONDS, the defaults server's LIVE_RUNS_DIR, and the
     live dashboard's LIVE_PORTFOLIO_LOG_FILE, LIVE_MARKS_CACHE_DIR and
@@ -93,7 +101,7 @@ Dependencies:
     _LOCK_PATH, the trade log the live dashboard reads), and
     backtester, backtest and main (the
     by-value copies they bind). Imported by pytest, and by test modules for
-    apply_pre_toggle_defaults and save_config_live_defaults.
+    apply_pre_toggle_defaults, save_config_live_defaults and make_k_table.
 
 Notes:
     Before DR-51 four tests in test_historical.py (TestFetchAllSettledMarkets'
@@ -379,19 +387,20 @@ def _isolate_event_title_accumulator(tmp_path, monkeypatch):
 
 def apply_pre_toggle_defaults(mp) -> None:
     """
-    Pin every binding of the twelve live toggles to fixed values.
+    Pin every binding of the fourteen live toggles to fixed values.
 
     Tier floors on, no spread band, k 0.75, a 20% per-trade cap, no category
-    or tag filter, no rebalancing (no adding to held pairs, no trimming), no
-    selling and no "Skip if closing within". A file saved from these values
-    holds the six required toggles and "buy_min_days_to_close": null, since
-    the writer leaves the other five optional ones out while they are off
-    and always writes that one (a file that leaves it out reads it as 7
-    days). Patches
+    or tag filter, no rebalancing (no adding to held pairs, no trimming), a
+    7-day wait after a trade, no selling, no "Skip if closing within" and no
+    per-category k. A file saved from these values holds the six required
+    toggles, "rebalance_wait_days": 7 and "buy_min_days_to_close": null,
+    since the writer leaves the other six optional ones out while they are
+    off and always writes those two (a file that leaves either out reads it
+    as 7 days). Patches
     config's constants, read at call time, AND the by-value copies backtester
-    (k and the per-trade cap) and backtest (k) bind at import, or a test would
-    price with one value and size with another; no other module binds one by
-    value (pinned by test_config.py's TestPreToggleDefaults).
+    (k, the per-trade cap and the wait) and backtest (k) bind at import, or a
+    test would price with one value and size with another; no other module
+    binds one by value (pinned by test_config.py's TestPreToggleDefaults).
 
     Args:
         mp (pytest.MonkeyPatch): The patcher; a class-scoped fixture passes its
@@ -407,11 +416,14 @@ def apply_pre_toggle_defaults(mp) -> None:
     mp.setattr(config, "REBALANCE", False)
     mp.setattr(config, "MIN_PRICE_MOVE", None)
     mp.setattr(config, "REBALANCE_MIN_DAYS_TO_MATURITY", None)
+    mp.setattr(config, "REBALANCE_MIN_DAYS_SINCE_TRADE", 7)
     mp.setattr(config, "SELL_AT", None)
     mp.setattr(config, "SELL_MIN_DAYS", None)
     mp.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", None)
+    mp.setattr(config, "CATEGORY_K", None)
     mp.setattr(backtester, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 0.75)
     mp.setattr(backtester, "BUDGET_FRACTION", 0.20)
+    mp.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 7)
     mp.setattr(backtest, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 0.75)
 
 
@@ -535,6 +547,26 @@ def _isolate_live_defaults(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_k_table_file(tmp_path, monkeypatch):
+    """
+    Point the backtest's per-category k table file at this test's tmp_path.
+
+    config.read_k_table_file, the defaults server's one read of the file,
+    looks at config.K_TABLE_FILE when it is called, so no test reads the
+    k_table.json a real backtest wrote into the checkout (the table the
+    Trading tab offers), and a test that writes one there never leaves it
+    for the next. The file is the one a test's own backtest page would write
+    when its page sits in tmp_path, and the one the defaults server's tests
+    find when they point config.PROJECT_ROOT at tmp_path.
+
+    Args:
+        tmp_path (Path): pytest's per-test temporary directory.
+        monkeypatch (pytest.MonkeyPatch): Restores the real path afterwards.
+    """
+    monkeypatch.setattr(config, "K_TABLE_FILE", tmp_path / config.K_TABLE_FILENAME)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_live_runs(tmp_path, monkeypatch):
     """
     Point the live-run lock and the defaults server's run folders at this test's tmp_path.
@@ -584,6 +616,41 @@ def _isolate_live_dashboard(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LIVE_DASHBOARD_LOG_FILE", tmp_path / "kalshi_live_dashboard.log")
     monkeypatch.setattr(reporter, "PROD_LOG_PATH", tmp_path / "trade_log.xlsx")
     monkeypatch.setattr(reporter, "_LOCK_PATH", tmp_path / "trade_log.xlsx.lock")
+
+
+def make_k_table(k: float = 0.8, *, categories: tuple[str, ...] = ("Politics",),
+                 built_from: str = "test table") -> config.KTable:
+    """
+    Build a valid per-category k table with every cell at one k, for tests.
+
+    Each category's cell in each band measured k on 40 candidates, so each
+    uses its own k (min_count is 12); each band measured k on 100 candidates
+    and the whole table on 500.
+
+    Args:
+        k (float): The k of every cell, in [0, 1].
+        categories (tuple[str, ...]): The categories the table names.
+        built_from (str): The line saying what it was measured on.
+
+    Returns:
+        config.KTable: The table.
+    """
+    def cell(count: int) -> config.KCell:
+        """
+        Build one cell that measured k on count candidates.
+
+        Args:
+            count (int): How many candidates it measured.
+
+        Returns:
+            config.KCell: The cell, using its own k.
+        """
+        return config.KCell(count=count, measured=k, k=k, source="own")
+
+    return config.KTable(
+        cells=tuple((name, (cell(40),) * config.CATEGORY_K_BAND_COUNT) for name in categories),
+        bands=(cell(100),) * config.CATEGORY_K_BAND_COUNT, overall=cell(500), min_count=12.0,
+        built_from=built_from)
 
 
 def save_config_live_defaults() -> None:

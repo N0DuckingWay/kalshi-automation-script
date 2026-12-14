@@ -565,14 +565,20 @@ function __snapshot() {
 // unpacked; the explorer's Tier floors select only on a page that renders
 // it, which it enables with the others). The bar's Tier floors select
 // (flt-tier) is not among them: a run with no tier-floors-off view keeps it
-// disabled by design, and waiting on it would stall every such run.
+// disabled by design, and waiting on it would stall every such run. Nor are
+// they at Per-category k "Yes" (flt-catk reading "yes"), which shuts every
+// one of them on purpose: the wait then lasts until flt-catk and Rebalance
+// (flt-rebalance), which stay open there, are enabled.
 var __BAR = ['flt-band', 'flt-k', 'flt-cap', 'flt-cat', 'flt-tag'];
+var __BAR_CATK = ['flt-catk', 'flt-rebalance'];
 var __EXPLORER = ['scn-band-select', 'scn-k-select', 'scn-cap-select', 'scn-metric',
                   'scn-tier-select'];
 var __WAIT_EXPLORER = false;
 
 function __barEnabled() {
-  var bar = __BAR.every(function(id) {
+  var catk = document.getElementById('flt-catk');
+  var held = !!catk && catk.value === 'yes';
+  var bar = (held ? __BAR_CATK : __BAR).every(function(id) {
     var el = document.getElementById(id);
     return !el || !el.disabled;
   });

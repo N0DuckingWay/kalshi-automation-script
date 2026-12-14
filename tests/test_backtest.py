@@ -30,7 +30,13 @@ for the Rebalance family (rebalance_sweep), named after that, and the old
 --no-move-sweep leaves that family on without its minimum price movements
 (move_sweep=False), and changes only the echo's rebalance clause;
 --no-maturity-sweep does the same for its "Rebalance until" choices
-(maturity_sweep=False).
+(maturity_sweep=False), and --no-wait-sweep for its other waits after a
+trade (wait_sweep=False).
+
+And --no-category-k-sweep: per-category k's table, four runs and forecast
+scores are on by default (category_k_sweep=True), the flag threads
+category_k_sweep=False and moves nothing else, and the sweep is handed the
+/series listing main() reads once, before it, whichever the flag says.
 
 And the echo's "live rule=" clause: the saved live defaults' rule (with their
 origin), "none saved" with no file, "not recorded" with a refused one — a read
@@ -64,8 +70,8 @@ and a file from other simulator code (exit 2, unless
 --accept-changed-simulator); its --no-*-sweep flags drop their family as a run
 given them builds it; the fingerprint counts code, never comments,
 docstrings or config the simulator does not read; and, on the backtester's
-selling golden fixture with every lazy family on, the rebuilt page and its
-sidecar files are byte for byte the run's.
+selling golden fixture with every lazy family and per-category k's four runs
+on, the rebuilt page and its sidecar files are byte for byte the run's.
 
 And the Data page: after the backtest page, a run and a --dashboard-only
 rebuild each build it (eda.build_eda_page) from the run's sweep and listing,
@@ -81,11 +87,14 @@ write into the repo root nor leak a handler onto the root logger for the rest
 of the session.
 """
 import ast
+import base64
 import dataclasses
 import gzip
+import io
 import json
 import logging
 import pickle
+import re
 import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -1051,12 +1060,72 @@ class TestMaturitySweepArgument:
             "on (no minimum price movements, no Rebalance until)")
 
     def test_the_help_names_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-maturity-sweep", "--no-close-sweep")
+        text = _option_help(monkeypatch, capsys, "--no-maturity-sweep", "--no-wait-sweep")
         assert text.startswith("Skip the Rebalance family's \"Rebalance until\" choices")
         assert "Rebalance itself is still built" in text
         assert "skipping them leaves the page's \"Rebalance until\" select shut" in text
         assert text.endswith("its own saved rebalance_min_days_to_maturity (main.py "
                              "--rebalance-min-days-to-maturity for one run)")
+        assert "sweep_kwargs" not in cli
+
+
+class TestWaitSweepArgument:
+    """--no-wait-sweep: the Rebalance family's other waits after a trade
+    (RebalanceSweep.wait_days) are ON with the family by default; the flag
+    threads wait_sweep=False into run_backtest_sweep and leaves the family
+    itself, its minimum price movements and its "Rebalance until" choices
+    on; --no-rebalance-sweep turns them off too. The echo's rebalance clause
+    names each part left out."""
+
+    _echo = staticmethod(TestMoveSweepArgument._echo)
+
+    def test_the_waits_are_on_with_the_family_by_default(self, cli, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        kwargs = cli["sweep_kwargs"]
+        assert (kwargs["rebalance_sweep"], kwargs["maturity_sweep"],
+                kwargs["wait_sweep"]) == (True, True, True)
+        assert ") | rebalance sweep=on | live rule=" in self._echo(caplog)
+
+    def test_no_wait_sweep_turns_only_them_off(self, cli, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        default_kwargs, default_echo = cli["sweep_kwargs"], self._echo(caplog)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--no-wait-sweep")
+        kwargs = cli["sweep_kwargs"]
+        assert (kwargs["wait_sweep"], kwargs["maturity_sweep"], kwargs["move_sweep"],
+                kwargs["rebalance_sweep"]) == (False, True, True, True)
+        skipped = {"wait_sweep", "hist_client"}
+        assert set(kwargs) == set(default_kwargs)
+        assert ({key: value for key, value in kwargs.items() if key not in skipped}
+                == {key: value for key, value in default_kwargs.items()
+                    if key not in skipped})
+        assert self._echo(caplog) == default_echo.replace(
+            "| rebalance sweep=on | live rule=",
+            "| rebalance sweep=on (no other waits after a trade) | live rule=")
+
+    def test_no_rebalance_sweep_turns_them_off(self, cli, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--no-rebalance-sweep")
+        kwargs = cli["sweep_kwargs"]
+        assert (kwargs["rebalance_sweep"], kwargs["wait_sweep"]) == (False, False)
+
+    def test_the_echo_names_them_last(self):
+        assert backtest._rebalance_echo(True, True, True, False) == (
+            "on (no other waits after a trade)")
+        assert backtest._rebalance_echo(True, False, False, False) == (
+            "on (no minimum price movements, no Rebalance until, no other waits after a "
+            "trade)")
+        assert backtest._rebalance_echo(False, True, True, False) == "off"
+
+    def test_the_help_names_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
+        text = _option_help(monkeypatch, capsys, "--no-wait-sweep", "--no-close-sweep")
+        assert text.startswith("Skip the Rebalance family's other waits after a trade")
+        assert "Rebalance itself is still built" in text
+        assert text.endswith("a live run waits by its own saved rebalance_wait_days (main.py "
+                             "--rebalance-wait-days for one run)")
         assert "sweep_kwargs" not in cli
 
 
@@ -1090,11 +1159,69 @@ class TestCloseSweepArgument:
         assert TestMoveSweepArgument._echo(caplog) == default_echo
 
     def test_the_help_says_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-close-sweep", "--sell-workers")
+        text = _option_help(monkeypatch, capsys, "--no-close-sweep", "--no-category-k-sweep")
         assert text.startswith("Skip the other \"Skip if closing within\" choices")
-        assert "No page shows them yet" in text
+        # The page's select that shows them, and what skipping them leaves it
+        assert ("The backtest page's \"Skip if closing within\" select shows them; skipping "
+                "them leaves that select on this run's own choice alone.") in text
         assert text.endswith("a live run applies its own saved buy_min_days_to_close "
                              "(main.py --buy-min-days-to-close for one run)")
+        assert "sweep_kwargs" not in cli
+
+
+class TestCategoryKSweepArgument:
+    """--no-category-k-sweep: per-category k's table, four runs and forecast
+    scores (BacktestSweep.category_k) are ON by default, like the families,
+    and the flag threads category_k_sweep=False into run_backtest_sweep and
+    moves nothing else: the /series listing is still handed to the sweep, and
+    the run's settings line is the same."""
+
+    def test_the_option_is_on_by_default_with_the_listing(self, cli, monkeypatch):
+        _run(monkeypatch)
+        kwargs = cli["sweep_kwargs"]
+        assert kwargs["category_k_sweep"] is True
+        # The listing the run read once, the same object the dashboard is handed
+        assert kwargs["series_categories"] is cli["series_categories"]
+        assert cli["dashboard"][1]["series_categories"] is cli["series_categories"]
+
+    def test_no_category_k_sweep_turns_only_it_off(self, cli, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        default_kwargs = cli["sweep_kwargs"]
+        default_echo = TestMoveSweepArgument._echo(caplog)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--no-category-k-sweep")
+        kwargs = cli["sweep_kwargs"]
+        assert kwargs["category_k_sweep"] is False
+        # No other keyword moves (each run builds a client of its own), the
+        # listing included, and the run's settings line is the same
+        skipped = {"category_k_sweep", "hist_client"}
+        assert set(kwargs) == set(default_kwargs)
+        assert ({key: value for key, value in kwargs.items() if key not in skipped}
+                == {key: value for key, value in default_kwargs.items()
+                    if key not in skipped})
+        assert kwargs["series_categories"] is cli["series_categories"]
+        assert TestMoveSweepArgument._echo(caplog) == default_echo
+
+    def test_the_help_says_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
+        text = _option_help(monkeypatch, capsys, "--no-category-k-sweep", "--sell-workers")
+        assert text.startswith("Skip the per-category k option's table and its four runs")
+        # The walk-forward start reads config's own count, never a typed one
+        assert (f"once {config.CATEGORY_K_MIN_TABLE_CANDIDATES} of them "
+                "(config.CATEGORY_K_MIN_TABLE_CANDIDATES) have settled before its last "
+                "Monday") in text
+        # The page's section that shows the table, the file written beside
+        # the page (named from config, never typed), and what skipping it does
+        assert ("The backtest page's Per-category k Table section shows that table and "
+                "those scores, and once the four runs exist the table is written beside the "
+                f"page ({config.K_TABLE_FILENAME}, config.K_TABLE_FILENAME), which the "
+                "defaults server's Trading tab offers on its Per-category k menu. Skipping it "
+                "leaves that section out; a full run then removes an earlier run's table "
+                "file, and with --dashboard-only that file is left as it was.") in text
+        assert text.endswith("a live run sizes from the per-category table saved with its "
+                             "live defaults, if they hold one (main.py --category-k for one "
+                             "run)")
         assert "sweep_kwargs" not in cli
 
 
@@ -1531,10 +1658,14 @@ class TestDashboardHandoff:
         # re-derived from the CLI flag, so the two can never disagree
         assert kwargs["interval_discount"] == result.primary.k
 
-    def test_the_series_categories_are_passed_through(self, cli, monkeypatch):
+    @pytest.mark.parametrize("flags", [(), ("--no-category-k-sweep",)],
+                             ids=["per-category k on", "per-category k off"])
+    def test_the_series_categories_are_passed_through(self, cli, monkeypatch, flags):
         # One read of the listing, before the sweep (its fetch also
-        # rewrites the fee multipliers the sweep is handed): the dashboard files
-        # each trade by it, and the sweep is not handed it
+        # rewrites the fee multipliers the sweep is handed): the sweep files
+        # each candidate of the per-category k tables by it and the dashboard
+        # each trade, both handed that same object, whether or not the
+        # per-category k option runs
         reads: list = []
 
         def load(client):
@@ -1543,10 +1674,10 @@ class TestDashboardHandoff:
             return cli["series_categories"]
 
         monkeypatch.setattr(backtest, "load_series_categories", load)
-        _run(monkeypatch)
+        _run(monkeypatch, *flags)
         _, kwargs = cli["dashboard"]
         assert kwargs["series_categories"] is cli["series_categories"]
-        assert "series_categories" not in cli["sweep_kwargs"]
+        assert cli["sweep_kwargs"]["series_categories"] is cli["series_categories"]
         assert reads == [cli["live_client"]]
         assert cli["order"].index("load_series_categories") < cli["order"].index(
             "run_backtest_sweep")
@@ -1570,6 +1701,17 @@ class TestDashboardHandoff:
         _run(monkeypatch)
         _, kwargs = cli["dashboard"]
         assert kwargs["risk_free"] is cli["risk_free"]
+
+    @pytest.mark.parametrize("flags", [(), ("--no-category-k-sweep",)],
+                             ids=["per-category k on", "per-category k off"])
+    def test_a_full_run_lets_the_page_remove_an_earlier_table_file(self, cli, monkeypatch,
+                                                                    flags):
+        # Whether or not the option runs: a run whose sweep holds no four runs
+        # leaves no earlier run's per-category k table beside its page (with
+        # them, the page writes their table in its place)
+        _run(monkeypatch, *flags)
+        _, kwargs = cli["dashboard"]
+        assert kwargs["remove_stale_k_table"] is True
 
     def test_the_run_closes_with_how_to_save_the_live_defaults(self, cli, monkeypatch, caplog):
         # After pointing at the page, the run says how its filter bar's
@@ -2206,16 +2348,30 @@ class TestDashboardOnly:
         pd.testing.assert_frame_equal(args[1], full_args[1])
         assert args[0] is kwargs["sweep"].primary.trades
         assert set(kwargs) == set(full_kwargs)
-        for key in set(kwargs) - {"sweep", "risk_free", "sell_workers"}:
+        for key in set(kwargs) - {"sweep", "risk_free", "sell_workers", "remove_stale_k_table"}:
             assert kwargs[key] == full_kwargs[key], key
         assert kwargs["sweep"].primary.k == full_kwargs["sweep"].primary.k
         assert kwargs["risk_free"] is rebuild["risk_free"]
         assert kwargs["sell_workers"] == 3
+        # A full run may remove an earlier run's per-category k table file;
+        # a rebuild never does
+        assert full_kwargs["remove_stale_k_table"] is True
+        assert kwargs["remove_stale_k_table"] is False
 
     def test_the_default_workers_are_the_full_runs(self, rebuild, monkeypatch):
         _run(monkeypatch, "--dashboard-only")
         assert (rebuild["dashboard"][1]["sell_workers"]
                 == rebuild["full_dashboard"][1]["sell_workers"])
+
+    @pytest.mark.parametrize("flags", [(), ("--no-category-k-sweep",)],
+                             ids=["per-category k kept", "per-category k dropped"])
+    def test_a_rebuild_never_lets_the_page_remove_the_table_file(self, rebuild, monkeypatch,
+                                                                  flags):
+        # With per-category k's results the page writes their table again;
+        # without them (dropped, or never run) an earlier run's file is left
+        _run(monkeypatch, "--dashboard-only", *flags)
+        _, kwargs = rebuild["dashboard"]
+        assert kwargs["remove_stale_k_table"] is False
 
     def test_the_rebuild_says_what_it_read(self, rebuild, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
@@ -2239,7 +2395,9 @@ class TestDashboardOnly:
                                         "before rebalance until", "before until choices",
                                         "before the same-title removal",
                                         "before skip if closing within",
-                                        "before the other closing choices", "no fingerprint"])
+                                        "before the other closing choices",
+                                        "before daily rebalancing", "before per-category k",
+                                        "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
         if damage == "not gzip":
@@ -2279,6 +2437,18 @@ class TestDashboardOnly:
             # The format a run saved before BacktestSweep held close_sweep, the
             # other "Skip if closing within" choices
             _rewrite_header(path, format="backtest-sweep-v8")
+        elif damage == "before per-category k":
+            # The format a run saved before the per-category k fields:
+            # BacktestSweep had no live_category_k or category_k, its
+            # observations no known_on or entry_on, its trades no
+            # kalshi_category or interval_discount and its points no
+            # category_k_digest
+            _rewrite_header(path, format="backtest-sweep-v10")
+        elif damage == "before daily rebalancing":
+            # The format a run saved before the backtest rebalanced every day:
+            # its quotes held weekly checkpoints alone and nothing held the
+            # wait after a trade
+            _rewrite_header(path, format="backtest-sweep-v9")
         else:
             _rewrite_header(path, fingerprint_parts=None)
         with pytest.raises(SystemExit) as exc:
@@ -2289,15 +2459,18 @@ class TestDashboardOnly:
         assert exc.value.code.endswith("run the backtest again to save a new one")
         if damage in ("other format", "before tag exclusions", "before rebalance until",
                       "before until choices", "before the same-title removal",
-                      "before skip if closing within", "before the other closing choices"):
+                      "before skip if closing within", "before the other closing choices",
+                      "before daily rebalancing", "before per-category k"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
                    "before skip if closing within": "v7",
-                   "before the other closing choices": "v8"}[damage]
+                   "before the other closing choices": "v8",
+                   "before daily rebalancing": "v9",
+                   "before per-category k": "v10"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v9"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v11"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])
@@ -2380,7 +2553,8 @@ class TestDashboardOnly:
         run_only = {dest for dest, _ in backtest._RUN_ONLY_FLAGS}
         rebuild = {"dashboard_only", "accept_changed_simulator", "sell_workers",
                    "no_cap_sweep", "no_sell_sweep", "no_rebalance_sweep", "no_move_sweep",
-                   "no_maturity_sweep", "no_close_sweep", "no_eda"}
+                   "no_maturity_sweep", "no_wait_sweep", "no_close_sweep", "no_category_k_sweep",
+                   "no_eda"}
         assert run_only | rebuild == dests
         assert not run_only & rebuild
 
@@ -2393,18 +2567,69 @@ class TestDashboardOnly:
         # The saved sweep carries a stand-in for every family each flag drops
         cli["result"] = dataclasses.replace(
             _sweep(), sell_sweep=SimpleNamespace(), rebalance_sweep=SimpleNamespace(),
-            close_sweep=SimpleNamespace())
+            close_sweep=SimpleNamespace(), category_k=SimpleNamespace())
         _run(monkeypatch)
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--dashboard-only", "--no-sell-sweep", "--no-rebalance-sweep",
-                 "--no-close-sweep")
+                 "--no-close-sweep", "--no-category-k-sweep")
         sweep = cli["dashboard"][1]["sweep"]
-        assert (sweep.sell_sweep, sweep.rebalance_sweep, sweep.close_sweep) == (None,) * 3
+        assert (sweep.sell_sweep, sweep.rebalance_sweep, sweep.close_sweep,
+                sweep.category_k) == (None,) * 4
         assert any(r.getMessage() == (
             "Dashboard rebuilt without: Sell (--no-sell-sweep); "
             "Rebalance (--no-rebalance-sweep); "
-            "the other \"Skip if closing within\" choices (--no-close-sweep)")
+            "the other \"Skip if closing within\" choices (--no-close-sweep); "
+            "per-category k (--no-category-k-sweep)")
             for r in caplog.records)
+
+    @pytest.mark.parametrize("flags", [(), ("--no-category-k-sweep",)],
+                             ids=["kept", "dropped"])
+    def test_per_category_k_s_results_survive_the_saved_file(self, cli, monkeypatch, caplog,
+                                                              tmp_path, flags):
+        # A real CategoryKResults, its all-time table and one run, saved by a
+        # full run and read back by a rebuild: equal to the run's, unless
+        # --no-category-k-sweep drops them (and the log says so)
+        results = _category_k_results()
+        cli["result"] = dataclasses.replace(_sweep(), category_k=results)
+        _run(monkeypatch)
+        # The file names only the backtest's own classes, plain data, and from
+        # config.py only the table's two data classes: no client or credential
+        named: set[tuple[str, str]] = set()
+
+        class Recording(pickle.Unpickler):
+            def find_class(self, module, name):
+                named.add((module, name))
+                return super().find_class(module, name)
+
+        with gzip.open(tmp_path / config.BACKTEST_SWEEP_FILENAME, "rb") as handle:
+            handle.readline()
+            Recording(handle).load()
+        assert {name for module, name in named if module == "kalshi_betting.config"} == {
+            "KTable", "KCell"}
+        assert ("kalshi_betting.backtester", "CategoryKResults") in named
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--dashboard-only", *flags)
+        loaded = cli["dashboard"][1]["sweep"].category_k
+        notes = [r.getMessage() for r in caplog.records
+                 if r.getMessage().startswith("Dashboard rebuilt without: ")]
+        if flags:
+            assert loaded is None
+            assert notes == ["Dashboard rebuilt without: per-category k (--no-category-k-sweep)"]
+        else:
+            assert loaded is not results and notes == []
+            # Every field read back as saved; the run is compared field by
+            # field, since its curve is a DataFrame
+            for field in dataclasses.fields(results):
+                if field.name != "runs":
+                    assert getattr(loaded, field.name) == getattr(results, field.name), field.name
+            assert loaded.table.digest == results.table.digest
+            assert loaded.table_scores == results.table_scores
+            assert list(loaded.runs) == ["no"]
+            run, saved = loaded.runs["no"], results.runs["no"]
+            assert ((run.k, run.size_cap, run.category_k_digest)
+                    == (saved.k, saved.size_cap, saved.category_k_digest)
+                    == (0.8, 0.1, results.table.digest))
+            pd.testing.assert_frame_equal(run.equity_df, saved.equity_df)
 
 
 def _families() -> dict:
@@ -2420,7 +2645,8 @@ def _families() -> dict:
         "sell_sweep": SellSweep(levels=(0.5,), min_days=(1,), caps=(0.1, 0.2), bands=band,
                                 **lists, **common),
         "rebalance_sweep": RebalanceSweep(caps=(0.1, 0.2), bands=band, min_moves=(0.05, 0.1),
-                                          maturity_days=(1, 7), **lists, **common),
+                                          maturity_days=(1, 7), wait_days=(1, 2, 3), **lists,
+                                          **common),
         "close_sweep": CloseSweep(days=(0, 3, 14), own_days=7, caps=(0.1, 0.2), bands=band,
                                   off_bands=(), entries_by_days={0: {}, 3: {}, 14: {}},
                                   off_entries_by_days={}, end_dates={}, off_end_dates={},
@@ -2428,19 +2654,51 @@ def _families() -> dict:
     }
 
 
+def _category_k_results() -> backtester.CategoryKResults:
+    """
+    A small real CategoryKResults: a hand-made all-time table and one run sized from it.
+
+    The table is test_backtester's (TestCategoryKResults._table: Politics at
+    k 0.4 and Sports at k 0.6 in every band, every other cell 0.5). The one
+    run, "no" (Rebalance no), is a two-day curve at a 10% cap and the run's
+    single k of 0.8, stamped with the table's digest as a run sized from it
+    is. The counts are made up but add up: of 160 candidates, 100 are scored
+    and 60 left out (10 with no band, 46 priced by the all-time table, 4 with
+    no listed category).
+
+    Returns:
+        backtester.CategoryKResults: The results, as a run with the option on saves them.
+    """
+    table = _tb.TestCategoryKResults._table(
+        0.4, 0.6, "backtest candidates from 2026-01-01 to 2026-04-01, tier floors off, "
+                  "spread band 0-1, Skip if closing within off")
+    run = SweepPoint(k=0.8, trades=[], equity_df=_equity(), size_cap=0.1,
+                     category_k_digest=table.digest)
+    return backtester.CategoryKResults(
+        table=table, runs={"no": run}, first_walk_forward_day=date(2026, 2, 3),
+        last_monday=date(2026, 3, 30), all_time_mondays=5, candidates=160,
+        table_candidates=150, no_category=4, settled_before_last_monday=120,
+        cells_at_zero=0, cells_at_one=0, size_cap=0.1, rebalance_wait_days=7,
+        cap_source="saved live defaults", single_k=0.8, table_score_sums=(12.5, 40.0),
+        single_k_score_sums=(13.0, 42.0), scored=100, left_no_band=10, left_all_time=46, left_no_category=4, left_no_table=0)
+
+
 class TestWithoutFamilies:
     """_without_families drops each family its flag names and, without the
-    size-cap sweep, keeps the others at the run's own cap, as a run given the
-    same flags builds them; the loaded sweep itself is left as it was."""
+    size-cap sweep, keeps the lazy ones at the run's own cap, as a run given
+    the same flags builds them; per-category k's results, simulated during
+    the run, go only with their own flag. The loaded sweep itself is left as
+    it was."""
 
     @staticmethod
     def _sweep():
-        return dataclasses.replace(_sweep(), **_families())
+        return dataclasses.replace(_sweep(), **_families(), category_k=_category_k_results())
 
     @staticmethod
     def _call(sweep, **off):
         flags = {"cap_sweep": True, "sell_sweep": True, "rebalance_sweep": True,
-                 "move_sweep": True, "maturity_sweep": True, "close_sweep": True}
+                 "move_sweep": True, "maturity_sweep": True, "close_sweep": True,
+                 "wait_sweep": True, "category_k_sweep": True}
         flags.update(dict.fromkeys(off, False))
         return backtest._without_families(sweep, **flags)
 
@@ -2455,6 +2713,9 @@ class TestWithoutFamilies:
         assert out.cap_sweep is None and out.tier_off_cap_sweep is None
         for name in ("sell_sweep", "rebalance_sweep", "close_sweep"):
             assert getattr(out, name) == dataclasses.replace(getattr(sweep, name), caps=(0.2,))
+        # Per-category k's runs were simulated at one cap during the run,
+        # whatever the size-cap sweep, so they stay as saved
+        assert out.category_k is sweep.category_k
         assert notes == ["the size caps (--no-cap-sweep)"]
         # The loaded sweep is left as it was
         assert sweep.cap_sweep.caps == (0.1, 0.2) and sweep.sell_sweep.caps == (0.1, 0.2)
@@ -2465,11 +2726,17 @@ class TestWithoutFamilies:
         ("rebalance_sweep", ("rebalance_sweep",), "Rebalance (--no-rebalance-sweep)"),
         ("close_sweep", ("close_sweep",),
          "the other \"Skip if closing within\" choices (--no-close-sweep)"),
+        ("category_k_sweep", ("category_k",), "per-category k (--no-category-k-sweep)"),
     ])
     def test_each_flag_drops_its_family(self, flag, names, note):
-        out, notes = self._call(self._sweep(), **{flag: False})
+        sweep = self._sweep()
+        out, notes = self._call(sweep, **{flag: False})
         assert all(getattr(out, name) is None for name in names)
         assert notes == [note]
+        # ... and only its family: every other stays as saved
+        for name in ("cap_sweep", "sell_sweep", "rebalance_sweep", "close_sweep", "category_k"):
+            if name not in names:
+                assert getattr(out, name) is getattr(sweep, name), name
 
     def test_without_the_minimum_price_movements_rebalancing_stays(self):
         sweep = self._sweep()
@@ -2508,9 +2775,30 @@ class TestWithoutFamilies:
             sweep.rebalance_sweep, maturity_days=()))
         assert self._call(plain, maturity_sweep=False) == (plain, [])
 
+    def test_without_the_waits_rebalancing_stays(self):
+        sweep = self._sweep()
+        out, notes = self._call(sweep, wait_sweep=False)
+        assert out.rebalance_sweep == dataclasses.replace(sweep.rebalance_sweep, wait_days=())
+        assert notes == ["Wait after a trade (--no-wait-sweep)"]
+        # With the choices dropped too, both go, each named
+        out, notes = self._call(sweep, maturity_sweep=False, wait_sweep=False)
+        assert out.rebalance_sweep == dataclasses.replace(sweep.rebalance_sweep,
+                                                          maturity_days=(), wait_days=())
+        assert notes == ["Rebalance until (--no-maturity-sweep)",
+                         "Wait after a trade (--no-wait-sweep)"]
+        # Dropping the family drops its waits with it, named once
+        out, notes = self._call(sweep, rebalance_sweep=False, wait_sweep=False)
+        assert out.rebalance_sweep is None and notes == ["Rebalance (--no-rebalance-sweep)"]
+        assert sweep.rebalance_sweep.wait_days == (1, 2, 3)
+        # A family that carries no waits is not named
+        plain = dataclasses.replace(sweep, rebalance_sweep=dataclasses.replace(
+            sweep.rebalance_sweep, wait_days=()))
+        assert self._call(plain, wait_sweep=False) == (plain, [])
+
     def test_a_family_the_run_did_not_build_is_not_named(self):
         out, notes = self._call(_sweep(), cap_sweep=False, sell_sweep=False,
-                                rebalance_sweep=False, close_sweep=False)
+                                rebalance_sweep=False, close_sweep=False,
+                                category_k_sweep=False)
         assert notes == []
 
 
@@ -2617,6 +2905,19 @@ class TestSimulatorFingerprint:
                         name, node.lineno)
 
 
+# A /series listing for the selling golden fixture's series (each event
+# ticker's part before its first hyphen), so per-category k files every
+# candidate under a Kalshi category, as a run that read Kalshi's listing does
+_GOLDEN_LISTING = {
+    "EVA": ("Politics", ("Elections",)), "EVB": ("Politics", ("Elections",)),
+    "KXSTARSHIP": ("Science and Technology", ("Space",)),
+    "SERA": ("Sports", ("Soccer",)), "SERB": ("Sports", ("Soccer",)),
+    "RAINA": ("Climate and Weather", ("Rain",)), "RAINB": ("Climate and Weather", ("Rain",)),
+    "SNOWA": ("Climate and Weather", ("Snow",)), "SNOWB": ("Climate and Weather", ("Snow",)),
+    "HAILA": ("Climate and Weather", ()), "HAILB": ("Climate and Weather", ()),
+}
+
+
 @pytest.fixture(scope="class")
 def saved_golden_run(tmp_path_factory):
     """The backtester's selling golden fixture through run_backtest_sweep with every
@@ -2624,6 +2925,13 @@ def saved_golden_run(tmp_path_factory):
     minimum-days options, three minimum price movements), saved by the full run's own
     save and loaded back by the rebuild's own load, then paged twice: once from the
     run's inputs as a full run pages them, once from the loaded copy.
+
+    Per-category k is on too, with a listing for every series (_GOLDEN_LISTING),
+    handed to the run and saved with its inputs as a full run does. The fixture
+    has far fewer than 100 candidates, so backtester's own binding of
+    CATEGORY_K_MIN_TABLE_CANDIDATES is 1 here (config's stays 100): the
+    walk-forward tables start after the first settlement, and the sweep
+    carries the option's four runs and its all-time table.
 
     The patches stay on until the class is done, so a test can run the fixture again
     with other flags. Each page is written in a folder of its own, with its Sell
@@ -2643,6 +2951,8 @@ def saved_golden_run(tmp_path_factory):
         mp.setattr(backtester, "TAKE_PROFIT_LEVELS", (0.05, 0.25, 0.5, 1.0))
         mp.setattr(backtester, "TAKE_PROFIT_MIN_DAYS", (1, 14, 30))
         mp.setattr(backtester, "MIN_PRICE_MOVES", (0.05, 0.1, 0.3))
+        # Per-category k's four runs on the fixture's few candidates
+        mp.setattr(backtester, "CATEGORY_K_MIN_TABLE_CANDIDATES", 1)
         # One clock for every run of the class, so their curves end on one day
         mp.setattr(backtester, "datetime", type(
             "Clock", (_tb.TestCapSweepEndDate._Clock,),
@@ -2660,7 +2970,8 @@ def saved_golden_run(tmp_path_factory):
         def run(**flags):
             options = {"band_sweep": True, "tier_off_sweep": True, "cap_sweep": True,
                        "sell_sweep": True, "rebalance_sweep": True, "move_sweep": True,
-                       "maturity_sweep": True, "close_sweep": True}
+                       "maturity_sweep": True, "close_sweep": True,
+                       "category_k_sweep": True}
             options.update(flags)
             # As backtest.py sets them: the minimum price movements and the
             # "Rebalance until" choices go with their family
@@ -2668,12 +2979,12 @@ def saved_golden_run(tmp_path_factory):
                 options[part] = options[part] and options["rebalance_sweep"]
             return backtester.run_backtest_sweep(
                 MagicMock(), MagicMock(), golden._START, 10_000.0, same_event_ladders=True,
-                interval_discount=0.5, **options)
+                interval_discount=0.5, series_categories=_GOLDEN_LISTING, **options)
 
         def inputs_of(sweep):
             return backtest._dashboard_inputs(
                 sweep, golden._START, backtest.StartingBalance(10_000.0, "set by --balance"),
-                {}, date(2026, 9, 26))
+                dict(_GOLDEN_LISTING), date(2026, 9, 26))
 
         def page(inputs, label):
             folder = tmp_path_factory.mktemp(label)
@@ -2700,6 +3011,13 @@ def _page_and_sidecars(page) -> tuple[bytes, dict]:
     files = {str(f.relative_to(folder)): f.read_bytes()
              for f in (folder / config.DASHBOARD_FILES_DIRNAME).rglob("*.js")}
     return html.read_bytes(), files
+
+
+def _page_data(html: bytes) -> dict:
+    """A page's base block (its "dash-data" script, gzipped and base64-encoded), decoded."""
+    body = re.search(rb'id="dash-data" data-encoding="gzip\+base64">([^<]*)</script>',
+                     html).group(1)
+    return json.loads(gzip.decompress(base64.b64decode(body, validate=True)))
 
 
 @pytest.mark.usefixtures("saved_golden_run")
@@ -2730,50 +3048,123 @@ class TestRebuildFromTheSavedSweep:
             for cap, by_pop in mine.items():
                 assert ([dataclasses.astuple(t) for t in by_pop["all"].trades]
                         == [dataclasses.astuple(t) for t in theirs[cap]["all"].trades])
+        # Per-category k's four runs and its table, read back whole
+        assert list(swept.category_k.runs) == list(loaded.category_k.runs) == [
+            "no", "maturity", "1", "7"]
+        assert loaded.category_k.table == swept.category_k.table
+        for key, run in swept.category_k.runs.items():
+            assert run.trades and ([dataclasses.astuple(t) for t in run.trades]
+                                   == [dataclasses.astuple(t)
+                                       for t in loaded.category_k.runs[key].trades])
 
     def test_the_rebuilt_page_is_byte_identical(self, saved_golden_run):
         live = _page_and_sidecars(saved_golden_run.live_page)
         rebuilt = _page_and_sidecars(saved_golden_run.loaded_page)
-        # Not vacuous: the Sell select wrote its chunk files
+        # Not vacuous: the Sell select wrote its chunk files, and the page
+        # names per-category k's four runs' chunks
         assert live[1]
+        data = _page_data(live[0])
+        assert list(data["grid_catk"]) == ["no", "maturity", "1", "7"]
+        assert data["catk_digest"] == saved_golden_run.swept.category_k.table.digest
         assert rebuilt == live
+        # Beside each page, the table its section shows, as its one compact text
+        text = config.k_table_text(saved_golden_run.swept.category_k.table)
+        for _page, folder in (saved_golden_run.live_page, saved_golden_run.loaded_page):
+            assert (folder / config.K_TABLE_FILENAME).read_text(encoding="ascii") == text
 
     @pytest.mark.parametrize("off", [
         ("cap_sweep", "move_sweep", "maturity_sweep"),
         ("sell_sweep", "rebalance_sweep"),
         ("close_sweep",),
+        ("category_k_sweep",),
     ])
     def test_the_skip_flags_build_the_page_a_run_with_them_builds(self, saved_golden_run, off):
         flags = dict.fromkeys(off, False)
         ran = saved_golden_run.run(**flags)
-        expected = _page_and_sidecars(saved_golden_run.page(saved_golden_run.inputs_of(ran),
-                                                            "run-with-flags"))
+        expected_page = saved_golden_run.page(saved_golden_run.inputs_of(ran), "run-with-flags")
+        expected = _page_and_sidecars(expected_page)
         kept = {"cap_sweep": True, "sell_sweep": True, "rebalance_sweep": True,
-                "move_sweep": True, "maturity_sweep": True, "close_sweep": True}
+                "move_sweep": True, "maturity_sweep": True, "close_sweep": True,
+                "category_k_sweep": True}
         kept.update(flags)
         loaded = saved_golden_run.loaded
         sweep, dropped = backtest._without_families(loaded["sweep"], **kept)
         assert dropped
-        rebuilt = _page_and_sidecars(saved_golden_run.page({**loaded, "sweep": sweep},
-                                                           "rebuilt-with-flags"))
+        rebuilt_page = saved_golden_run.page({**loaded, "sweep": sweep}, "rebuilt-with-flags")
+        rebuilt = _page_and_sidecars(rebuilt_page)
         assert rebuilt == expected
+        # The per-category k table file beside both pages exactly when the
+        # page holds the option's four runs
+        for _page, folder in (expected_page, rebuilt_page):
+            assert (folder / config.K_TABLE_FILENAME).exists() is ("category_k_sweep" not in off)
+        # Not vacuous: each flag changes the page; without per-category k the
+        # base block names none of its four runs, nor its table
+        assert expected != _page_and_sidecars(saved_golden_run.live_page)
+        if "category_k_sweep" in off:
+            assert not {"grid_catk", "catk_cap", "catk_digest"} & set(_page_data(expected[0]))
+            # ... and the page has no Per-category k Table section, which
+            # the run's own page has
+            title = dashboard._CATEGORY_K_TITLE.encode()
+            assert title not in expected[0]
+            assert title in _page_and_sidecars(saved_golden_run.live_page)[0]
+
+    @pytest.mark.parametrize("remove", [True, False], ids=["full run", "rebuild"])
+    def test_without_the_runs_only_a_full_run_removes_an_earlier_table_file(
+            self, saved_golden_run, monkeypatch, tmp_path, remove):
+        # The saved run without per-category k's results (as
+        # --no-category-k-sweep drops them; the lazy families dropped too, for
+        # a quick page), built through the chain a full run (remove) and a
+        # rebuild (keep) share: only the full run's page removes an earlier
+        # run's table file
+        loaded = saved_golden_run.loaded
+        sweep, _ = backtest._without_families(
+            loaded["sweep"], cap_sweep=False, sell_sweep=False, rebalance_sweep=False,
+            move_sweep=False, maturity_sweep=False, close_sweep=False, category_k_sweep=False)
+        assert sweep.category_k is None
+        older = tmp_path / config.K_TABLE_FILENAME
+        older.write_text("an earlier run's table", encoding="utf-8")
+        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
+        backtest._build_pages({**loaded, "sweep": sweep}, risk_free=None, sell_workers=1,
+                              data_page=False, remove_stale_k_table=remove)
+        assert (tmp_path / config.DASHBOARD_FILENAME).exists()
+        assert older.exists() is not remove
 
     def test_the_file_holds_only_the_backtests_data(self, saved_golden_run):
         # No client, credential or other live object is pickled: every class
-        # the file names is the backtest's own, or plain data
-        named: set[str] = set()
+        # the file names is the backtest's own, or plain data — from config.py
+        # only the per-category k table's two data classes, by name
+        def names_in(handle) -> set[tuple[str, str]]:
+            named: set[tuple[str, str]] = set()
 
-        class Recording(pickle.Unpickler):
-            def find_class(self, module, name):
-                named.add(module)
-                return super().find_class(module, name)
+            class Recording(pickle.Unpickler):
+                def find_class(self, module, name):
+                    named.add((module, name))
+                    return super().find_class(module, name)
+
+            Recording(handle).load()
+            return named
+
+        allowed_modules = ("kalshi_betting.backtester", "kalshi_betting.depth_model",
+                           "kalshi_betting.historical", "builtins", "datetime", "numpy",
+                           "pandas", "copyreg", "collections", "_codecs")
+        allowed_names = {("kalshi_betting.config", "KTable"), ("kalshi_betting.config", "KCell")}
+
+        def allowed(module: str, name: str) -> bool:
+            return ((module, name) in allowed_names
+                    or any(module == prefix or module.startswith(prefix + ".")
+                           for prefix in allowed_modules))
 
         with gzip.open(saved_golden_run.path, "rb") as handle:
             handle.readline()
-            Recording(handle).load()
-        allowed = ("kalshi_betting.backtester", "kalshi_betting.depth_model",
-                   "kalshi_betting.historical", "builtins", "datetime", "numpy", "pandas",
-                   "copyreg", "collections", "_codecs")
-        assert "kalshi_betting.backtester" in named
-        assert all(any(module == prefix or module.startswith(prefix + ".") for prefix in allowed)
-                   for module in named), sorted(named)
+            named = names_in(handle)
+        assert "kalshi_betting.backtester" in {module for module, _name in named}
+        # Not vacuous: the saved sweep holds per-category k's table
+        assert allowed_names <= named
+        assert all(allowed(module, name) for module, name in named), sorted(named)
+        # ... and nothing else of config.py: the live defaults' own class
+        # (LiveSettings, which can hold such a table) is refused, as is a
+        # table's class name under any other module of the bot
+        seed = names_in(io.BytesIO(pickle.dumps(config.LIVE_DEFAULTS_SEED)))
+        assert ("kalshi_betting.config", "LiveSettings") in seed
+        assert not allowed("kalshi_betting.config", "LiveSettings")
+        assert not allowed("kalshi_betting.trader", "KTable")

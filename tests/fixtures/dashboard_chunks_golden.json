@@ -12,7 +12,7 @@
   },
   "cases": {
     "size_cap_sweep": {
-      "page": "85aaed4321fe3eb2ecfd356a45b0581d66f6e9e867dfd97b9d1c43bb3899a63f",
+      "page": "d45faa40565e62246ddb092e58d4d7859a36dd25115f9a3d74cb81b673faf6ad",
       "entries": [
         ".lock",
         "build",
@@ -30,7 +30,7 @@
       }
     },
     "tier_floors_off": {
-      "page": "9bd46a8b3ef3c7439918a6f18db9f0fcec374da09b621e4ea49a90fc77d78e07",
+      "page": "9f19670ef0abd96f3f944ea53b99314175a0db53478587b8909964ba758cf0d0",
       "entries": [
         ".lock",
         "build",
@@ -52,7 +52,7 @@
       }
     },
     "tier_floors_off_every_cap": {
-      "page": "cc1d9653f41f3b92889e8c686298859a0d8b5ce9ca8611c882a2aaf6678c68d6",
+      "page": "0ab2b27105fd78ce133897ff2a2b9b1dc75f39cf1be0a78dd835a6b8fff03ab0",
       "entries": [
         ".lock",
         "build",
@@ -78,7 +78,7 @@
       }
     },
     "rebalance": {
-      "page": "92ed344dffb22dfb935d809aa92aa34c0ebccd97eb135df52ad318960f0526ca",
+      "page": "3ec60f8f41199d258d695b4dc7d52b9a2db6fc2c149ba8d002ff036866cb3503",
       "entries": [
         ".lock",
         "build",
@@ -110,7 +110,7 @@
       }
     },
     "price_movement": {
-      "page": "b7e2439e482b7af11a8fdd6beea4c802915b5d3207f11a812ac61c251be4a0d1",
+      "page": "38428628e0380e91eead2ab8ab86cd4f4ecd7555c8cd74f0bac6b9238bc52a1d",
       "entries": [
         ".lock",
         "build",
@@ -146,7 +146,7 @@
       }
     },
     "rebalance_until": {
-      "page": "0eb0315c64c157d48176dae78f8134b710adf7ce59805ab9878e64f789167af2",
+      "page": "fea9c8b4c749bec74b835f640c6ad1b56522e8813a6eb83afddca27f458afa79",
       "entries": [
         ".lock",
         "build",
@@ -186,7 +186,7 @@
       }
     },
     "sell": {
-      "page": "b793d59b9b10c5625633aaba50de8dbc8ec02e79c7cbbde51a23a3b618a27a6f",
+      "page": "caf59b6ecb352aa905c16b28af9551c26c1bb904568023d6b25f56e94325c60a",
       "entries": [
         ".lock",
         "build",
@@ -216,7 +216,7 @@
       }
     },
     "sell_and_every_view": {
-      "page": "018093f5e80ec37256cca4820aef76eec403e4c7ace5d1f512b1ea3e56c34464",
+      "page": "930ea5f491ff1d6f045b35347a51b385ad65c147810af5918c9234e1e22426cf",
       "entries": [
         ".lock",
         "build",
@@ -270,7 +270,7 @@
       }
     },
     "rebalance_cell_raises": {
-      "page": "37ac8911468890934355b2fcd9b602da62c6e1e5e93ce2983265dfec0190685f",
+      "page": "64e783a680ed247907fdc64b6876171ee6b0bcf10fc40d36737507266d649f50",
       "entries": [
         ".lock",
         "build",
@@ -292,7 +292,7 @@
       }
     },
     "price_movement_cell_raises": {
-      "page": "4cdbd9823ffa6180b356b31a26ff505777a797ad51173ea591d192f86f338fa3",
+      "page": "e8fa593b1c8756cc573c622d69fca051ebbcfc25b57d20d03555fe5ad45929b9",
       "entries": [
         ".lock",
         "build",
@@ -324,7 +324,7 @@
       }
     },
     "rebalance_until_cell_raises": {
-      "page": "88e26cb12a512c7bc76fa6dae3b850ff51a18af198766bc777703f95695fa942",
+      "page": "993e3e46c325233e52ac3ef5de181d9933f8af6fd569fe39a4e20ede201387f4",
       "entries": [
         ".lock",
         "build",
@@ -360,7 +360,7 @@
       }
     },
     "tier_floors_off_fallback": {
-      "page": "0d11b569dc218505087d3e58eb4675f357ea007437edc875e8d3bfa52f3cfbf0",
+      "page": "533b805747ad0db011c0fee9bd6ad20fc5894b881635ebf01e35748d5465ed3e",
       "entries": [
         ".lock",
         "build",
@@ -382,7 +382,7 @@
       }
     },
     "size_cap_fallback": {
-      "page": "82a22425faac7138f7e91f75915d3d0ca04e9fb60b03977f1e0ad61d5cb88d8e",
+      "page": "e74c959510e2e4bb681d1df894b791b5f72f94d1d6c4db6d13f9518e2c64cbf3",
       "entries": [
         ".lock",
         "build",
@@ -396,7 +396,7 @@
       }
     },
     "off_cell_fails_without_fallback": {
-      "page": "3880dfa781afaab2f374a47bff5bd41a79545c57886401ca0ce2a920972eef72",
+      "page": "f175e62159c7f849b8d28734f536dcfa3944038eeba86f07d3367ec0b0b16866",
       "entries": [
         ".lock",
         "build",
@@ -414,22 +414,22 @@
       }
     },
     "chunk_cannot_be_built": {
-      "page": "8190840fe5d54e54c1e58dfc25e1a4d2aa615a60d338730fa651e38b8a3416b5",
+      "page": "91cf8cd1072c4cb27091df771b8f11a2d725731b383434b1e34d880eeeb8d6e4",
       "entries": null,
       "files": {}
     },
     "primary_not_the_first_chunk": {
-      "page": "8190840fe5d54e54c1e58dfc25e1a4d2aa615a60d338730fa651e38b8a3416b5",
+      "page": "91cf8cd1072c4cb27091df771b8f11a2d725731b383434b1e34d880eeeb8d6e4",
       "entries": null,
       "files": {}
     },
     "folder_cannot_be_made": {
-      "page": "8aa01f90a7dce4b5d339dc8874e3cb8eed56452622ebc5663beaad1af674a54e",
+      "page": "e127df7876be7ed70a2023e37d07cf3691e91785c238193dfa24d935f73fc808",
       "entries": null,
       "files": {}
     },
     "sell_build_fails": {
-      "page": "66778fe597cbbaa44ecef084f3c24554803af4bb1023c694a6a87d016790850b",
+      "page": "a74cced87c1770936f9f00d391ab9aeb52d717fcb01e5384b464d0ef9d07a982",
       "entries": [
         ".lock",
         "build",
@@ -447,7 +447,7 @@
       }
     },
     "sell_view_only": {
-      "page": "3f84a7231668e3d0f7103bd3763aa1686fe674472e09a745285952a02d2b920a",
+      "page": "325a6f18051db021ad672ec20cf466fa009daa896fae4b6ab60ede7d4ed3319f",
       "entries": [
         ".lock",
         "build",
@@ -469,7 +469,7 @@
       }
     },
     "one_chunk": {
-      "page": "3648dd600a4d83ac8415d2b9078d0c62109fe0afbb8a2de7a77651a6bac0378c",
+      "page": "c2d740596759d9252018a318bca0da1ca52f77f757ca952ef1715472c25ef016",
       "entries": null,
       "files": {}
     }
@@ -610,6 +610,229 @@
         "tier_floors_off": "940245fd24f996b815a91384274e032fefce7d7b134b2671cae6f30a91ec9b70",
         "tier_floors_off_every_cap": "427161f96590a7e4d382cd5c4ee3570fe023bfb03fb20014ebcbe5742a5c9c57",
         "tier_floors_off_fallback": "9a99cc90f13faf8210446513a768a7be0dc190cb684c6ea62110138df4b12cf7"
+      }
+    },
+    {
+      "cases": [
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "The backtest page's filter bar gained its first menu, \"Per-category k\", which on this page offers \"No\" alone, rendered shut, and which the page script never names. In each of these cases only the page's own digest moved (every file digest and the folder's entries are unchanged), and the page differs from the one before only by that menu's label and select, inserted once at the start of the filter bar: removing it gives the page before byte for byte, checked case by case (a build by the branch's tree just before the menu, whose digests matched these, against a build with it). The other two cases have no filter bar and did not move. Amended by hand: each page digest replaced by the one the same module computes for the tree with the menu; source_sha, source_tree, rendering_env and everything else are unchanged.",
+      "previous_page": {
+        "folder_cannot_be_made": "8aa01f90a7dce4b5d339dc8874e3cb8eed56452622ebc5663beaad1af674a54e",
+        "off_cell_fails_without_fallback": "3880dfa781afaab2f374a47bff5bd41a79545c57886401ca0ce2a920972eef72",
+        "one_chunk": "3648dd600a4d83ac8415d2b9078d0c62109fe0afbb8a2de7a77651a6bac0378c",
+        "price_movement": "b7e2439e482b7af11a8fdd6beea4c802915b5d3207f11a812ac61c251be4a0d1",
+        "price_movement_cell_raises": "4cdbd9823ffa6180b356b31a26ff505777a797ad51173ea591d192f86f338fa3",
+        "rebalance": "92ed344dffb22dfb935d809aa92aa34c0ebccd97eb135df52ad318960f0526ca",
+        "rebalance_cell_raises": "37ac8911468890934355b2fcd9b602da62c6e1e5e93ce2983265dfec0190685f",
+        "rebalance_until": "0eb0315c64c157d48176dae78f8134b710adf7ce59805ab9878e64f789167af2",
+        "rebalance_until_cell_raises": "88e26cb12a512c7bc76fa6dae3b850ff51a18af198766bc777703f95695fa942",
+        "sell": "b793d59b9b10c5625633aaba50de8dbc8ec02e79c7cbbde51a23a3b618a27a6f",
+        "sell_and_every_view": "018093f5e80ec37256cca4820aef76eec403e4c7ace5d1f512b1ea3e56c34464",
+        "sell_build_fails": "66778fe597cbbaa44ecef084f3c24554803af4bb1023c694a6a87d016790850b",
+        "sell_view_only": "3f84a7231668e3d0f7103bd3763aa1686fe674472e09a745285952a02d2b920a",
+        "size_cap_fallback": "82a22425faac7138f7e91f75915d3d0ca04e9fb60b03977f1e0ad61d5cb88d8e",
+        "size_cap_sweep": "85aaed4321fe3eb2ecfd356a45b0581d66f6e9e867dfd97b9d1c43bb3899a63f",
+        "tier_floors_off": "9bd46a8b3ef3c7439918a6f18db9f0fcec374da09b621e4ea49a90fc77d78e07",
+        "tier_floors_off_every_cap": "cc1d9653f41f3b92889e8c686298859a0d8b5ce9ca8611c882a2aaf6678c68d6",
+        "tier_floors_off_fallback": "0d11b569dc218505087d3e58eb4675f357ea007437edc875e8d3bfa52f3cfbf0"
+      }
+    },
+    {
+      "cases": [
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "The backtest page's Per-category k menu became a real one: it offers \"Yes\" beside \"No\" on a page that can show per-category k's four runs, and on any other page a grey note after the select names what the page lacks; the select gained its hover text. The page also gained, hidden, the single-k figures beside the performance cards and a note in each of the sections the menu cannot move (the k-hat cards, the interval-discount section, the k-hat breakdown and the scenario explorer), and its base data block gained \"catk_offer\", \"catk_why\" and \"catk_band\" and, in its text, the red note's words for the menu (sync_fields' \"catk\", sync_catk_yes and sync_catk_earlier). The page script gained what the menu does: at \"Yes\" it draws per-category k's runs, holds every other select but Rebalance and \"Rebalance until\" on the values those runs held, fills and shows the single-k figures and the section notes, and tells the Trading tab the runs' table; at \"No\" it opens every select again. None of these cases carries per-category k's runs, so on each the menu offers \"No\" alone with the note \"(Yes is not offered: this backtest did not run per-category k)\", and the shared row table (\"rows\") is unchanged. In each of these cases only the page's own digest moved (every file digest and the folder's entries are unchanged), and the page differs from the one before only by those elements, the select's hover text, the base block's new keys and the script: every other packed block decodes equal and the rest of the page is the same, checked case by case (a build by the branch's tree just before, whose digests matched these, against a build with the menu; and a build of this tree with the script just before, whose digests matched that build's, against one with the new script, the pages differing in the script alone). The other two cases have no filter bar and did not move. Amended by hand: each page digest replaced by the one the same module computes for the tree with the menu; source_sha, source_tree, rendering_env and everything else are unchanged.",
+      "previous_page": {
+        "folder_cannot_be_made": "febf4fcc182fee9b7eb8dbda3340e14a6ac7b1c174a2e8f2b4fcd0a4747e7828",
+        "off_cell_fails_without_fallback": "d21fd776ad7f2a348bdcd3770a61d9afe69fa2c535cef81c88ca4f86ef692989",
+        "one_chunk": "0c13c04c08f9471011700db79cebbb0cca02a10a29ac51c3a77c5ae423b54c9d",
+        "price_movement": "0626690ac8b51b7e6fb7e3854d10c35506f2fda9f295f8e5ffb8ad6dbebff754",
+        "price_movement_cell_raises": "9dad33b5d7f41398fd4e95449997cc80bc2744314bda7f48620002f8d8a2d6f7",
+        "rebalance": "3157f289ed365e8b4fb50cd734080a966a6a88d370ef6fb93fe925ce4bf5d9ec",
+        "rebalance_cell_raises": "ad8a93c56a4e0a6a8fb511dbfe0980d77c0fe633f0bb85090c5da37dff1321a6",
+        "rebalance_until": "a2636940a6421c87818227512457b17a3ad38cefc8694a8fd5907ebf35e3e3b5",
+        "rebalance_until_cell_raises": "5ebb827f7af8f16e8709e9768083c2adb233cf9ea117420e5e3ab132af034c98",
+        "sell": "ff0f56f57d7ef4ea75cf5995922d250c79afe143f04955b9d9b136108c2682a6",
+        "sell_and_every_view": "deac6cc3ae3097bef07840c2e048f8c0a705b88bbafa90fe05a282f5eb43d4d4",
+        "sell_build_fails": "4297366b6582545fed13157272c0f00faa00b3d5b588eec2be18449891f3592d",
+        "sell_view_only": "7805d7846f74101de94e646f4548b6531baeed1417e902f104f9ae8d8a872e31",
+        "size_cap_fallback": "e7205050258cf0425a2682ea7c0d364e280abc8be80faee262439eab17b5ed9c",
+        "size_cap_sweep": "862c25962df0c84ece7fc27ae893cc539eacb82751e938fc18fb88915083312e",
+        "tier_floors_off": "d6fd68267ecc430912104d022c29a6e88c4a571ab333b3f57a0bcfbf92cc6961",
+        "tier_floors_off_every_cap": "67367ced81712a5ea0a463e3b5ff628e230936dc5e649be6fd053558b5019d58",
+        "tier_floors_off_fallback": "2fb273260c81d21bcd0adf15b9bfbf96a4505bd6fd18baf5cfcb4be617561f4b"
+      }
+    },
+    {
+      "cases": [
+        "chunk_cannot_be_built",
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "primary_not_the_first_chunk",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "The glossary gained the term \"Per-category k\", just before \"Spread band\" on the backtest page (the bar's first menu: each pair sized at the k of its own Kalshi category and mid-spread band, every other setting but Rebalance and Rebalance until held while Yes), and its \"k\" and \"k\u0302 \u2212 k\" entries now call k the single k, kept but unused while Per-category k is Yes. Every case's page carries the Terms section, so every page digest moved, and only it: every file digest and the folder's entries are unchanged, and each page differs from the one before only inside its Terms table, checked case by case (a build of this tree with the glossary's terms as they were, whose digests matched these, against a build with the new terms, the pages cut at the Terms table and compared outside it). Amended by hand: each page digest replaced by the one the same module computes for the tree with the new terms; source_sha, source_tree, rendering_env and everything else are unchanged.",
+      "previous_page": {
+        "chunk_cannot_be_built": "8190840fe5d54e54c1e58dfc25e1a4d2aa615a60d338730fa651e38b8a3416b5",
+        "folder_cannot_be_made": "09aac425d5762a923d873ace0657288484ca20d42fd29807ae520181985516f7",
+        "off_cell_fails_without_fallback": "8b95af66c8e5a78c9b3c93bd9d8b107a0dc56839c683fe450b19e49da64cd861",
+        "one_chunk": "430f000aebff637ec4ff38586d3aa1475194b461b08782d1080171b3af9b354a",
+        "price_movement": "a3d852d2a30b61c3aa515bc963d31202600a4870ee0ae19f1639508b4a17d33c",
+        "price_movement_cell_raises": "e36c4ecc87038b46b781a39e1ee43d89fc32c0b728f4678f0b19f87373762b0a",
+        "primary_not_the_first_chunk": "8190840fe5d54e54c1e58dfc25e1a4d2aa615a60d338730fa651e38b8a3416b5",
+        "rebalance": "00ad74051097f3b368ed6896302a091ea2147794e47a19aec38cf634438e9b3f",
+        "rebalance_cell_raises": "de39aa133d55dbb16ae783529e17aaf00d6d2822ef9bfe2ee4b20ccc52617a08",
+        "rebalance_until": "9ac5b35869709650defdb52d25d594264a71992641b696707eec4d0135b11d5f",
+        "rebalance_until_cell_raises": "2361162d83957760eac1460211f96cfc8e6bfcaa5ba97e97c41ba67eb8e26d75",
+        "sell": "3864721b8227a09df89dd6d1c891b1108946e76cb117b63f085ff1fc9c891e46",
+        "sell_and_every_view": "d078131f203936ad3e2a47aff9bcc473ad44590f331f5d7bc1e4b92660d32ba9",
+        "sell_build_fails": "92ec87adfa1a49a7c6f1e82c3b7a0acc09b2a43deca66e381d2f703b50ae1ac4",
+        "sell_view_only": "ceeb38776a1f116feb3b5601bb8241a5eb27ab16be906a46e81c9a071273fa4e",
+        "size_cap_fallback": "0a67dbe2ab64a281645a69302eeffb9c122412d1b7a302a26a9cb756eba7724b",
+        "size_cap_sweep": "f5a413287a02e3dc376e9445b8483384b89806a9a50759895eeceb43a7e645f8",
+        "tier_floors_off": "a3884a98e0eb8c4aee35bad82b8c83b6b5915145498c7c6cd082f1aecc0a1149",
+        "tier_floors_off_every_cap": "a783ae5d831bf30641d5e3a1294553b30842018a5544c3e34302c86bf6b937dd",
+        "tier_floors_off_fallback": "4169624f3950fe06a48fe66e716fa7350326b3a535b0acbe39c54777fddc4b4d"
+      }
+    },
+    {
+      "cases": [
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "At Per-category k \"Yes\" the backtest page's filter bar now names, in its red note, a Trading-tab size cap other than the cap its four per-category k runs used (the page's text gained \"sync_catk_cap\", and the bar's script reads the proposal's size cap at Yes), since live runs at Yes still cap each trade at the Trading tab's cap and a save keeps it; and the script keeps the single-k figures it shows beside the cards at Yes by chunk id (CATK_KPI), so a redraw comparing with the same run does not load its chunk again. Every case whose page carries the bar's script and text moved, and only by those: every file digest and the folder's entries are unchanged, and each page, its packed blocks unpacked, differs from the one before only by the new text entry and those script lines, checked case by case (a build of the tree before, whose page digests are the previous_page ones, against a build of this one). The two cases whose page carries no bar script (chunk_cannot_be_built, primary_not_the_first_chunk) did not move. Amended by hand: each page digest replaced by the one the same module computes for this tree; source_sha, source_tree, rendering_env and everything else are unchanged.",
+      "previous_page": {
+        "folder_cannot_be_made": "a05c3bc83060cbc48a620d2bf05c48ab365b57553051c2dfcd5accdb5a46daeb",
+        "off_cell_fails_without_fallback": "58f374794ae364ee23c47cc5717764797c0195ed94908e5aab1a06e02d4dba62",
+        "one_chunk": "361de2317b328af5598cf9d27d51a49bf8ff170ad12337a938ea9fd6b6d113f0",
+        "price_movement": "1743f4bf4d358899dc7f6e24cbf22bd11dd66f6d3114da6d844af559cef1a093",
+        "price_movement_cell_raises": "f82d1a4fee6cafa137bcf7af15b30162c2a998e3357186977b87a4c67251bb41",
+        "rebalance": "ce822b69e8be3ca8273cf4a0b3aab637037d6f80ef2235692833275e5fb005c1",
+        "rebalance_cell_raises": "cc8e6b638829a0ed3ce660e3225ce95312d78b36a70bd3d7b5e2916677a9b4b4",
+        "rebalance_until": "624ca4740d1a8c423be197a699b59794d42aab4296c6a4fa62f711e7de8a753f",
+        "rebalance_until_cell_raises": "cad5520f8b4df5ccb7dc8966e9c28c330d518f47b6e08095034bb4d47450cf16",
+        "sell": "ef12ef7f795ebd1a379e09d1b462f504da4d0b307c77a830bae3a219e8bcf876",
+        "sell_and_every_view": "a7bab7e336a704804bc4436d52394dc2508bf9b83ff927af339832a8d160f0da",
+        "sell_build_fails": "e301e6a5caa9243106fddb9319b21fe1eccdfea2234581e2554f8a2e59fbfcaf",
+        "sell_view_only": "42e1d958dc94da420a815b64c1b1d027535919b759f951458a40a1826598905b",
+        "size_cap_fallback": "af234d0a328e9fed61e488697a465a688ff7de07628987480eba38872f43c094",
+        "size_cap_sweep": "fe2acd31f99f091ca6a96363bf4c2946f0946f4a53b1788d56c700fb92989e24",
+        "tier_floors_off": "fc8021ea5e9107d2b02cdaaa671c45263161dddb1b8498eba60599881949f350",
+        "tier_floors_off_every_cap": "17f5e30821c4a602acec0300473a8e6366a796b9fd678de17c752e0851f4fb4b",
+        "tier_floors_off_fallback": "dacdce665100ff42a3a225afb7261876cc99fa1c589578bb60d8d5768a2c92d0"
+      }
+    },
+    {
+      "cases": [
+        "chunk_cannot_be_built",
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "primary_not_the_first_chunk",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "The backtest page's filter bar gained its \"Wait after a trade\" menu, after \"Rebalance until\" (main's #174, whose commit moved these pages and left the digests as they were, since the test skips in an environment other than rendering_env), merged with the Per-category k menu: the menu's label and select (on the pages with a Rebalance view, a grey note that only the run's own wait was simulated), the page script's reading of it, and, at Per-category k \"Yes\", the wait held at the one its runs used, sent to the Trading tab as that tab has it and named in the red note when it differs. The base data block gained \"waits\", \"base_wait\", \"wait_state\", \"grid_wait\", \"grid_wait_off\", the sync block's \"live_rebalance_wait\" and the menu's texts. The Rebalance menu's hover text and the glossary's \"Rebalance\" entry now say held pairs are checked every day, and the Per-category k menu's hover text and entry that the wait still applies (the hover text also that the table is read each day). In every case only the page's own digest moved: every file digest and the folder's entries are unchanged. The two cases whose page carries no filter bar (chunk_cannot_be_built, primary_not_the_first_chunk) moved by the two glossary entries alone. Checked case by case: a build of the tree before the merge (c4d2767), whose digests matched these, against a build of the merged tree, its packed blocks unpacked, every differing line read. Amended by hand: each page digest replaced by the one the same module computes for the merged tree; source_sha, source_tree, rendering_env and everything else are unchanged.",
+      "previous_page": {
+        "size_cap_sweep": "112dc25e320ac8784a746b1f9f75569ac57f00fbce0f6c2acc2a4968c33b2823",
+        "tier_floors_off": "62a43b8f2702389b5481f6caf125bd9d1952ad801f9bc6cd37bcd4092fe848e3",
+        "tier_floors_off_every_cap": "d387f1ceedb5da76c0aa7fde3511e48c5aa0327f0fbfa2d820840bae936deb4d",
+        "rebalance": "befb2582e67c361dea0d5bc16ef3c7f807dcdf87db09a316b854f41e4afe2b43",
+        "price_movement": "4ec9dbd9b3e153eeb09a11e589fa98272791abdc7f177c4c224ac174eea00dd1",
+        "rebalance_until": "84daf310b67fada51dd45fefa782e72acd2161ddd28d70e0c84eb96b8055198f",
+        "sell": "e0ee0ee1572f472d4407464badb4efec3d4b3e12415d53ef4af33f666de735e4",
+        "sell_and_every_view": "ce42ef3370d86bc6efcf52de3373c26419e41c12c20e7015cd48ff7f42d904af",
+        "rebalance_cell_raises": "405e0bdb57617738b650978b533659ac247fb428b9ad3a6f4a9f20a953e4454d",
+        "price_movement_cell_raises": "c786608965283a4e72e74262f8285036988c52b99b8315dbe58c60af35f08f78",
+        "rebalance_until_cell_raises": "10f5246599965b951b5d9f9dfb52d3a6a76d884c1eeb83755f91bb43b687e9d5",
+        "tier_floors_off_fallback": "db29962385b127ba7de41ccd21ee2890ee363a2337d2443915be68e00287042e",
+        "size_cap_fallback": "c42e688479775e582ba917aa0b966a7c17bec4db8cca90a48fc559fd707deba2",
+        "off_cell_fails_without_fallback": "89059a1c255314a4d9fb1f549228a1694f3dffb857b74065a4b44481168b287d",
+        "chunk_cannot_be_built": "7ea5546e4a2504bc0b4c239fcdab11f365b100fdd69e59011f8e2c18b0833357",
+        "primary_not_the_first_chunk": "7ea5546e4a2504bc0b4c239fcdab11f365b100fdd69e59011f8e2c18b0833357",
+        "folder_cannot_be_made": "46e17d8865063dcbf66f54ec9f11c4213f92737890df3207a3aa7283756a5719",
+        "sell_build_fails": "a1a0935da4b0428355ab2b26191f3b891642b24ecb9aeee95518fa60ffb6c03c",
+        "sell_view_only": "964158d8b4a4f1555b79c14fdd4b1a520578e19b07030689deca917e2cde81b2",
+        "one_chunk": "841d6709792c7304d48b7db09b77774cea9f930409b8a38a6f1a7db76c5cce98"
       }
     }
   ]

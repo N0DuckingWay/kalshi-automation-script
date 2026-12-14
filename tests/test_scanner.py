@@ -83,6 +83,8 @@ from kalshi_betting.scanner import (
     validate_pair_price,
 )
 
+from .conftest import make_k_table
+
 # Balance handed to enrich_with_orderbook_prices. Deliberately far larger than
 # any fixture book: the affordability cap is min(book depth, what the budget
 # buys), so an ample balance makes it never bind and these tests keep exercising
@@ -4815,6 +4817,37 @@ class TestEnrichmentSpreadRule:
         [line] = self._lines(caplog, "No affordable contract pairs")
         assert ("the budget affords 0; the per-trade bound is 0 (k = 1.00: time-series "
                 "Kelly cannot be positive); skipping") in line.getMessage()
+
+    def test_a_table_whose_every_k_is_one_names_the_table(self, caplog):
+        # With per-category k on, the bound reads the smallest k the run's
+        # table gives any pair: every k 1.00 makes it 0 whatever the run's
+        # own k (0.75 here), and the line names the table, not the run's k
+        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.62, nB=0.50)
+
+        def enrich(table, run_k):
+            """Price the pair under a table and a run k, the held toggles at their fixed values."""
+            settings = config.LiveSettings(**config.CATEGORY_K_FIXED_TOGGLES,
+                                           interval_discount=run_k, size_cap=1.0,
+                                           category_k=table)
+            [enriched] = enrich_with_orderbook_prices(
+                _ts_orderbook_client(pA_fill=0.30, nB_fill=0.50, pB_ref=0.62), [pair],
+                _AMPLE_BALANCE_CENTS, settings=settings)
+            return enriched
+
+        with caplog.at_level(logging.INFO):
+            enriched = enrich(make_k_table(1.0), 0.75)
+        assert enriched.tradeable is False
+        [line] = self._lines(caplog, "No affordable contract pairs")
+        assert ("the budget affords 0; the per-trade bound is 0 (every k in the per-category "
+                "k table is 1.00: time-series Kelly cannot be positive); skipping"
+                ) in line.getMessage()
+        assert "k = " not in line.getMessage()
+        # Control: a table with a k under 1 prices the pair, even at a run k of 1
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            priced = enrich(make_k_table(0.8), 1.0)
+        assert priced.tradeable is True and priced.max_contracts > 0
+        assert self._lines(caplog, "No affordable contract pairs") == []
 
     def test_the_bound_is_max_kelly_fraction_exactly(self):
         # $10,000 at a best level of 0.80: 0.20 affords 2500 pairs, the unrounded
