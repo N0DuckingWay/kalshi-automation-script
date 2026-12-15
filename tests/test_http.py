@@ -14,30 +14,47 @@ Purpose:
     contract both public helpers carry: a 2xx body is handed back exactly as the
     JSON parser produced it, object or not (DR-05). The error readers are
     checked to give one line with Kalshi's error code and message and no
-    response headers.
+    response headers. SW-14: a read whose connection could not be opened (a
+    DNS failure, a refused connection or an unreachable network, a connect
+    timeout, a failed TLS handshake) is tried again, and so is a read Kalshi
+    refused because its signature had expired, once per api_call_with_retry
+    call (one page of a paginated read); any other 401 is not.
 
 Dependencies:
     Imports api_call_with_retry, api_error_payload, api_error_summary,
-    fetch_json_page, signed_request_json, and _is_transient_network_error from
-    kalshi_betting._http. Uses unittest.mock
-    to stand in for SDK calls — no network access.
+    fetch_json_page, signed_request_json, TLSHandshakeError and
+    _is_transient_network_error from kalshi_betting._http, and reads the
+    expired-signature status, error code and retry count from
+    kalshi_betting.config. Builds urllib3's connect errors and MaxRetryError
+    by hand. Uses unittest.mock to stand in for SDK calls — no network access.
 
 Notes:
     time.sleep is patched out in every retry test so the suite doesn't actually
     wait the 2s/4s/8s backoff schedule.
 """
+import errno
 import inspect
 import json
+import socket
+import ssl
 from http.client import IncompleteRead
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from kalshi_python_sync.exceptions import ApiException
-from urllib3.exceptions import ProtocolError, ReadTimeoutError
+from urllib3.exceptions import (
+    ConnectTimeoutError,
+    MaxRetryError,
+    NameResolutionError,
+    NewConnectionError,
+    ProtocolError,
+    ReadTimeoutError,
+)
 
-from kalshi_betting import _http
+from kalshi_betting import _http, config
 from kalshi_betting._http import (
+    TLSHandshakeError,
     _is_transient_network_error,
     api_call_with_retry,
     api_error_payload,
@@ -634,3 +651,202 @@ class TestApiErrorPayload:
 
     def test_an_exception_with_no_body_is_none(self):
         assert api_error_payload(TimeoutError("timeout")) is None
+
+
+def _raised_from(error: BaseException, cause: BaseException | None) -> BaseException:
+    """
+    Raise an error from the one behind it, as urllib3 does, and return it with its cause set.
+
+    Args:
+        error (BaseException): The error urllib3 raises.
+        cause (BaseException | None): The error behind it, or None for none.
+
+    Returns:
+        BaseException: The error, with __cause__ (and __context__) as raising set them.
+    """
+    try:
+        if cause is None:
+            raise error
+        try:
+            raise cause
+        except BaseException as behind:
+            raise error from behind
+    except BaseException as raised:
+        return raised
+
+
+def _gave_up(reason: BaseException) -> MaxRetryError:
+    """
+    Make the MaxRetryError urllib3 raises once its reconnects are used up, raised from the last failure.
+
+    Args:
+        reason (BaseException): The last connection's error.
+
+    Returns:
+        MaxRetryError: The error a read raises to api_call_with_retry.
+    """
+    return _raised_from(MaxRetryError(None, "/trade-api/v2/portfolio/balance", reason), reason)
+
+
+def _dns_failure() -> BaseException:
+    """
+    Make urllib3's error for an address it could not look up.
+
+    Returns:
+        NameResolutionError: Raised from socket.gaierror, as urllib3 raises it.
+    """
+    lookup = socket.gaierror(socket.EAI_NONAME, "nodename nor servname provided, or not known")
+    return _raised_from(NameResolutionError("api.elections.kalshi.com", None, lookup), lookup)
+
+
+def _unreachable() -> BaseException:
+    """
+    Make urllib3's error for a network with no route to Kalshi.
+
+    Returns:
+        NewConnectionError: Raised from a plain OSError, as urllib3 raises it.
+    """
+    behind = OSError(errno.ENETUNREACH, "Network is unreachable")
+    return _raised_from(NewConnectionError(None, f"Failed to establish a new connection: {behind}"), behind)
+
+
+def _handshake_failed() -> BaseException:
+    """
+    Make the error auth's connections raise for a TLS handshake that failed.
+
+    Returns:
+        TLSHandshakeError: Raised from the TLS layer's own error.
+    """
+    behind = ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+    return _raised_from(TLSHandshakeError(None, f"TLS handshake failed: {behind}"), behind)
+
+
+class TestAReadThatCouldNotConnectIsTriedAgain:
+    """
+    SW-14: once urllib3 has used its reconnects, a read whose connection could
+    not be opened raises a MaxRetryError raised from the connect error. Every
+    such error is a urllib3 ConnectTimeoutError, which api_call_with_retry
+    tries again after a pause, whatever the error behind it.
+    """
+
+    _CONNECT_ERRORS = [
+        pytest.param(_dns_failure, id="DNS failure"),
+        pytest.param(_unreachable, id="unreachable network"),
+        pytest.param(lambda: ConnectTimeoutError(None, "Connection timed out. (connect timeout=10)"),
+                     id="plain connect timeout"),
+        pytest.param(_handshake_failed, id="failed TLS handshake"),
+    ]
+
+    @pytest.mark.parametrize("connect_error", _CONNECT_ERRORS)
+    def test_the_cause_chain_walk_finds_it_inside_max_retry_error(self, connect_error):
+        """urllib3's own wrapper hides the connect error one level down, where the walk looks."""
+        assert _is_transient_network_error(_gave_up(connect_error()))
+
+    @pytest.mark.parametrize("connect_error", _CONNECT_ERRORS)
+    def test_the_read_succeeds_on_the_next_try(self, connect_error):
+        """The first try could not connect; after one pause the next try succeeds."""
+        fn = MagicMock(side_effect=[_gave_up(connect_error()), {"ok": True}])
+        with patch.object(_http.time, "sleep") as sleep:
+            assert api_call_with_retry(fn) == {"ok": True}
+        assert fn.call_count == 2
+        sleep.assert_called_once_with(_http._INITIAL_DELAY)
+
+
+def _expired(status: int | None = None, code: str | None = None) -> ApiException:
+    """
+    Make the error a read raises when Kalshi refuses it, as _check_and_parse raises it.
+
+    Args:
+        status (int | None): The HTTP status; None for the expired-signature status.
+        code (str | None): The error code in the body; None for the expired-signature code.
+
+    Returns:
+        ApiException: The error, with Kalshi's JSON error body.
+    """
+    status = config.KALSHI_EXPIRED_SIGNATURE_HTTP_STATUS if status is None else status
+    code = config.KALSHI_EXPIRED_SIGNATURE_ERROR_CODE if code is None else code
+    body = json.dumps({"error": {"code": code, "message": "header timestamp expired"}})
+    return _raised_by_the_sdk(status, "Unauthorized", body.encode("utf-8"))
+
+
+class TestAnExpiredSignatureIsSignedAnew:
+    """
+    SW-14: urllib3 sends a read again, at once, with its first signature after
+    a kept-open connection turns out dead, and Kalshi refuses a signature that
+    is too old with an HTTP 401 that names it. api_call_with_retry tries such
+    a read again, at most config.KALSHI_EXPIRED_SIGNATURE_RETRIES times per
+    call (one page of a paginated read), and every try calls the function
+    anew, which signs anew. Any other 401 is never tried again.
+    """
+
+    def test_one_try_again_is_allowed(self):
+        """The allowance the notes and the code comments describe: one try per call."""
+        assert config.KALSHI_EXPIRED_SIGNATURE_RETRIES == 1
+
+    def test_the_constants_are_the_observed_response(self):
+        """The wire values Kalshi sent for an expired signature; config is the one place they live."""
+        assert config.KALSHI_EXPIRED_SIGNATURE_HTTP_STATUS == 401
+        assert config.KALSHI_EXPIRED_SIGNATURE_ERROR_CODE == "header_timestamp_expired"
+
+    def test_an_expired_signature_is_tried_again_and_succeeds(self, caplog):
+        """The refused read is tried once more after the usual pause, and that try succeeds."""
+        fn = MagicMock(side_effect=[_expired(), {"ok": True}])
+        with patch.object(_http.time, "sleep") as sleep, caplog.at_level("WARNING"):
+            assert api_call_with_retry(fn) == {"ok": True}
+        assert fn.call_count == 2
+        sleep.assert_called_once_with(_http._INITIAL_DELAY)
+        # The log names the reason, not only the status
+        assert config.KALSHI_EXPIRED_SIGNATURE_ERROR_CODE in caplog.text
+
+    def test_a_second_expiry_in_the_same_call_raises_after_one_try_again(self):
+        """A fresh signature that is refused too is raised (most often a wrong clock): no more tries."""
+        fn = MagicMock(side_effect=[_expired(), _expired(), {"ok": True}])
+        with patch.object(_http.time, "sleep") as sleep:
+            with pytest.raises(ApiException) as error:
+                api_call_with_retry(fn)
+        assert error.value.status == config.KALSHI_EXPIRED_SIGNATURE_HTTP_STATUS
+        assert fn.call_count == 1 + config.KALSHI_EXPIRED_SIGNATURE_RETRIES
+        assert sleep.call_count == config.KALSHI_EXPIRED_SIGNATURE_RETRIES
+
+    def test_a_passing_failure_before_an_expiry_leaves_its_allowance(self):
+        """Only expiries count against the allowance: a dropped connection first does not use it."""
+        fn = MagicMock(side_effect=[ProtocolError("Connection broken"), _expired(), {"ok": True}])
+        with patch.object(_http.time, "sleep"):
+            assert api_call_with_retry(fn) == {"ok": True}
+        assert fn.call_count == 3
+
+    def test_the_allowance_counts_expiries_in_one_call_whatever_comes_between(self):
+        """A passing failure between two expiries does not give the second one a try."""
+        fn = MagicMock(side_effect=[_expired(), ProtocolError("Connection broken"), _expired(),
+                                    {"ok": True}])
+        with patch.object(_http.time, "sleep"):
+            with pytest.raises(ApiException):
+                api_call_with_retry(fn)
+        assert fn.call_count == 3
+
+    def test_each_call_has_its_own_allowance(self):
+        """The count starts again for the next read."""
+        fn = MagicMock(side_effect=[_expired(), {"ok": 1}, _expired(), {"ok": 2}])
+        with patch.object(_http.time, "sleep"):
+            assert api_call_with_retry(fn) == {"ok": 1}
+            assert api_call_with_retry(fn) == {"ok": 2}
+        assert fn.call_count == 4
+
+    @pytest.mark.parametrize("refusal", [
+        pytest.param(lambda: _expired(code="authentication_error"), id="another 401 code"),
+        pytest.param(lambda: _raised_by_the_sdk(
+            config.KALSHI_EXPIRED_SIGNATURE_HTTP_STATUS, "Unauthorized", b"not json"),
+            id="a 401 whose body is not Kalshi's error"),
+        pytest.param(lambda: _raised_by_the_sdk(
+            config.KALSHI_EXPIRED_SIGNATURE_HTTP_STATUS, "Unauthorized", b'{"error": "unauthorized"}'),
+            id="a 401 with no error code"),
+        pytest.param(lambda: _expired(status=403), id="the code on another status"),
+    ])
+    def test_any_other_refusal_is_not_tried_again(self, refusal):
+        """Only the expired-signature 401 is tried again; anything else raises at once."""
+        fn = MagicMock(side_effect=[refusal(), {"ok": True}])
+        with patch.object(_http.time, "sleep") as sleep:
+            with pytest.raises(ApiException):
+                api_call_with_retry(fn)
+        fn.assert_called_once()
+        sleep.assert_not_called()

@@ -12,10 +12,10 @@ Purpose:
     (backtest.py, backtester.py) import from this file.
 
 Dependencies:
-    No project imports. Imported by auth.py, scanner.py, strategy.py, trader.py,
-    reporter.py, historical.py, backtester.py, dashboard.py, backtest.py, seller.py,
-    scheduler.py, treasury.py, run_lock.py, depth_model.py, live_portfolio.py
-    and main.py — plus three standalone, human-run tools kept deliberately
+    No project imports. Imported by _http.py, auth.py, scanner.py, strategy.py,
+    trader.py, reporter.py, historical.py, backtester.py, dashboard.py,
+    backtest.py, seller.py, scheduler.py, treasury.py, run_lock.py,
+    depth_model.py, live_portfolio.py and main.py — plus three standalone, human-run tools kept deliberately
     outside the pipeline's import graph: the verification CLI (see
     CLAUDE.md's pipeline-isolation rule), defaults_server.py, the local pages
     that save the live defaults and start live trading runs with them, and
@@ -92,6 +92,60 @@ PROD_URL    = "https://api.elections.kalshi.com/trade-api/v2"
 # Kalshi sandbox API — requires a SEPARATE account at demo.kalshi.co.
 # The production API key is NOT accepted here; it will return 401.
 SANDBOX_URL = "https://demo-api.kalshi.co/trade-api/v2"
+
+# ── Connection retries and time limits under the Kalshi client ──────────────
+
+# How many times the Kalshi client's connection library (urllib3) opens a new
+# connection after one it could not open: refused, a DNS failure, a connect
+# timeout or a failed TLS handshake (auth.build_client). Nothing of the request
+# has been sent by then, so an order may be sent on the next connection; when
+# the last of these fails too, the request fails without ever being sent.
+KALSHI_CONNECT_RETRIES = 3
+
+# How many times the connection library sends a GET again, at once and with no
+# pause, after its connection dropped or its reply timed out (most often a
+# kept-open connection Kalshi closed just as the request went out). It covers
+# the single-shot position re-read, which has no retry of its own. A POST (an
+# order, a sale or a transfer) is never sent again, whatever this is.
+KALSHI_GET_RESENDS = 1
+
+# The longest every request to Kalshi waits, in seconds: (to open the
+# connection, TLS handshake included; for the reply). auth.build_client gives
+# every request the client sends these unless its caller sets its own.
+# Without a limit the connection library waits forever, so a connection that
+# dies without being closed (a Wi-Fi change, a dropped route) could block the
+# run for good: a filled NO leg would stay unhedged, and the live-run lock
+# held, until the scheduler's kill for a run it started, and with no end for
+# one started by hand or from the Trading tab. These limits are assumed to
+# count only time the Mac is awake, so a run on a sleeping Mac still stops
+# while it sleeps. The reply limit is the longest wait between two pieces of
+# the reply, not for the whole reply, so a large page that keeps arriving is
+# never cut off. A buy leg whose reply times out is an order whose outcome is
+# unknown: it is judged by the change in the position, like any other, and
+# never sent again. The live dashboard's own client passes its own limits,
+# LIVE_KALSHI_TIMEOUT_SECONDS, which are kept.
+KALSHI_REQUEST_TIMEOUT_SECONDS = (10, 60)
+
+# How many times _http.api_call_with_retry tries a read again, per call of it
+# (one page of a paginated read is one call), after Kalshi refused the read
+# because its signature had expired (the reply below). Each request is signed
+# with the time it is built, and Kalshi refuses one that reaches it too long
+# after that: for example a read the connection library sends again,
+# unchanged, after its kept-open connection turned out dead while the
+# computer slept. The next try is signed anew, so one try is enough; a second
+# expiry in the same call is raised (most often a wrong clock). Any other
+# refusal (a wrong key, a bad signature) is never tried again. Orders, sales
+# and transfers never go through api_call_with_retry, so none of them is ever
+# sent again.
+KALSHI_EXPIRED_SIGNATURE_RETRIES = 1
+
+# What Kalshi sends back for a request whose signed time is too old: an HTTP
+# 401 whose JSON body reads
+# {"error": {"code": KALSHI_EXPIRED_SIGNATURE_ERROR_CODE, "message": ...}}
+# (logged on 2026-12-13 as "HTTP 401 Unauthorized — header_timestamp_expired:
+# header timestamp expired").
+KALSHI_EXPIRED_SIGNATURE_HTTP_STATUS = 401
+KALSHI_EXPIRED_SIGNATURE_ERROR_CODE  = "header_timestamp_expired"
 
 # ── Filesystem paths ──────────────────────────────────────────────────────────
 
@@ -1723,10 +1777,11 @@ V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS = (1.0, 2.0, 4.0)
 # While the V2 NO-leg mapping is neither confirmed nor disproven in a process,
 # trader.execute_trades runs pairs one at a time, so a wrong mapping costs one
 # wrong-side position rather than one per pair already in flight. A pair can
-# finish without a verdict (its NO leg killed or ambiguous, or the check
-# unable to read the account), and when position reads keep failing every
-# pair would do so behind about two minutes of retried reads, so the phase is
-# bounded in TIME: once it has lasted this many seconds, the pair still
+# finish without a verdict (its NO leg killed or ambiguous, a starting
+# position unread so nothing was sent, or the check unable to read the
+# account), and when position reads keep failing every pair would do so
+# behind about a minute of retried reads (its NO leg's starting read), so the
+# phase is bounded in TIME: once it has lasted this many seconds, the pair still
 # running is no longer waited for and the rest start together, each still
 # checking its own fill (operator decision, 2026-09-28). A time bound rather
 # than a count of pairs without a verdict, because killed NO legs cost one
@@ -1740,13 +1795,16 @@ V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS = (1.0, 2.0, 4.0)
 # 2026-09-28). Three hundred seconds covers a first pair behind such reads
 # (~105 s to a verdict) plus two or three killed legs at that speed, and
 # dozens of killed legs at normal speed (operator decision, 2026-09-28). When
-# every position read fails, pairs take ~2 min each, so about 3 run alone
-# before the rest start: 7 pairs take ~10-13 min instead of ~2, and 30
-# pairs ~15 min, inside the scheduler's four-hour
+# every position read fails at once, each pair is refused after its NO leg's
+# starting read, about 1 min, so about 5 run alone before the rest start,
+# TRADER_MAX_WORKERS (8) at a time: 7 pairs take about 6 min instead of ~2,
+# and 30 pairs about 9 min, inside the scheduler's four-hour
 # SCHEDULER_JOB_TIMEOUT_SECONDS even after the longest market fetch (about
-# 2 hours 30 minutes). A stuck order POST holds the other pairs back for at
-# most this long; execute_trades itself still returns only when that POST
-# does, since order POSTs carry no request timeout.
+# 2 hours 30 minutes). When every reply stalls instead, each retried read
+# takes about 13 minutes (KALSHI_REQUEST_TIMEOUT_SECONDS), so the first pair
+# alone outlasts this budget. A stalled order POST raises at the client's
+# time limit (KALSHI_REQUEST_TIMEOUT_SECONDS), and holds the other pairs
+# back for at most that or this budget, whichever is shorter.
 V2_MAPPING_CHECK_SERIAL_BUDGET_SECONDS = 300.0
 
 # How often, in seconds, trader.execute_trades looks at whether the pair
@@ -2229,8 +2287,9 @@ EXIT_TRADES_NEED_ATTENTION    = 20
 # not name — scanner.fetch_shard_statuses is fail-soft and returns None on ANY
 # internal failure, which makes the all-halted test unevaluable exactly when
 # something has gone wrong (VI-02). Distinct from EXIT_OK's "scanned
-# everything, found no edge": scheduler.run_job maps this to a WARNING, never
-# counts the slot as satisfied, and retries it.
+# everything, found no edge": the scheduler never counts the slot as
+# satisfied, and with SCHEDULER_BLIND_MAX_RETRIES at 0 it logs an ERROR and
+# leaves the retry to the next hourly run (SCHEDULER_RUN_TIMES).
 EXIT_NO_TRADEABLE_SHARDS      = 30
 # No pair bought: a held market's ladder could not be identified, so the run
 # could not tell which ladders it already holds. It did scan the markets, so
@@ -2277,6 +2336,23 @@ SCHEDULER_LOCK_FILE = pathlib.Path.home() / ".kalshi_betting" / "scheduler.lock"
 # before it offers a real-money run), and far shorter than any run.
 LIVE_RUN_LOCK_WAIT_SECONDS = 2.0
 LIVE_RUN_LOCK_POLL_SECONDS = 0.1
+
+# ── Keeping the Mac from idling to sleep ──────────────────────────────────────
+
+# The command a real-money production run starts once it holds the live-run
+# lock (main.py adds "-w" and the run's own process id). macOS's caffeinate
+# with -i asks macOS to stop the Mac idling to sleep, and caffeinate exits
+# once that process does, however it exits, a kill included (man
+# caffeinate, -w): sleep between a pair's NO and YES orders would leave the
+# NO leg unhedged until the Mac woke. The request
+# (kIOPMAssertPreventUserIdleSystemSleep in Apple's IOKit header IOPMLib.h)
+# does not stop a sleep for a lid close, the Apple menu, low battery or any
+# other reason macOS sleeps, and does nothing during a dark wake (a wake
+# macOS makes while asleep, screen off, for background work): a run that
+# starts or goes on during one can still be paused mid-way when macOS sends
+# the Mac back to sleep, and the next wake resumes it. Where the command is
+# missing (not macOS), the run logs one WARNING and goes on.
+KEEP_AWAKE_COMMAND = ("/usr/bin/caffeinate", "-i")
 
 # ── Live run result ───────────────────────────────────────────────────────────
 

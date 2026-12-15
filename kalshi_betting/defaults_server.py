@@ -233,8 +233,8 @@ Notes:
     finished real-money run that says anything about the account (this
     server's or the scheduler's, each scheduled run read from its own record
     and result file; a dry run, a run still going, a run that stopped before
-    it could send an order, or a clean run that sent no order and sold
-    nothing, is passed over) ended needing attention (exit
+    it could send an order, or a clean run none of whose pairs or sales sent
+    an order, is passed over) ended needing attention (exit
     config.EXIT_TRADES_NEED_ATTENTION) or without a clean result. The server
     never stops a run: killing one while it sends orders could leave half of
     a pair open.
@@ -424,6 +424,9 @@ _SCHEDULED_RECORD = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{8}\.json", re.ASCII)
 _TRADE_VERBS = {"executed": "Bought", "simulated": "Would buy", "failed": "Not filled:",
                 "rolled_back": "Rolled back:", "rollback_failed": "ROLLBACK FAILED:",
                 "manual_review": "CHECK BY HAND:"}
+# What the line of a "failed" pair that sent no order starts with instead: it
+# was stopped before its first order, so no order of it could fill
+_NOT_SENT_VERB = "Not sent:"
 # What a run that traded nothing, or ended other than cleanly, says, by exit code
 _SCHEDULED_EXITS = {
     EXIT_SKIPPED_LOW_BALANCE: "Skipped: balance below the minimum",
@@ -930,8 +933,8 @@ _NO_ORDER_EXITS = frozenset({_USAGE_EXIT, EXIT_SKIPPED_LOW_BALANCE, EXIT_NO_TRAD
                              EXIT_RUN_IN_PROGRESS})
 
 # The exit codes of a real-money run that finished trading with nothing left
-# for a person to check: the newest such run that sent an order or a sale
-# clears the attention warning (_result_verdict)
+# for a person to check: the newest such run with a pair or a sale that sent
+# an order clears the attention warning (_result_verdict)
 _CLEAN_EXITS = frozenset({EXIT_OK, EXIT_TIME_SERIES_SKIPPED})
 
 # How the attention warning ends, after "The last real-money run (<which>)":
@@ -1105,7 +1108,8 @@ class _Result:
         record (dict): The file's fields, each type-checked; empty unless state is "ok":
             dry_run, exit_code, finished_at, message, error, submission_started,
             balance_before and balance_after (cash), portfolio_value_before (cash plus
-            open positions), trades, warnings and warnings_dropped.
+            open positions), trades and sales (each with sent: whether it sent an
+            order), cash_after_sales, warnings and warnings_dropped.
     """
     state: str
     record: dict
@@ -3458,6 +3462,27 @@ def _int(value) -> int | None:
     return value if type(value) is int else None
 
 
+def _sent(item: dict) -> bool:
+    """
+    Read whether a pair or a sale in a run result sent an order.
+
+    A run records true for a pair or a sale that sent an order and false for
+    one stopped before its first order (reporter.TradeRecord.sent,
+    SaleRecord.sent). A result with no sent field (one written by older
+    code) reads every pair and sale it lists as sent; a value that is not
+    true or false (a damaged file) reads as not sent.
+
+    Args:
+        item (dict): The recorded pair or sale.
+
+    Returns:
+        bool: True when it records true or has no sent field; False otherwise.
+    """
+    if "sent" not in item:
+        return True
+    return item["sent"] is True
+
+
 def _leg(value) -> dict | None:
     """
     Read one leg of a pair in a run result, each field checked for its type.
@@ -3502,8 +3527,9 @@ def _sale(value) -> dict | None:
 
     Returns:
         dict | None: title, status ("unknown" if unreadable), error, profit, kind
-            (None if not recorded: a take-profit sale) and legs (the readable
-            ones, each _sale_leg); None if not an object.
+            (None if not recorded: a take-profit sale), legs (the readable
+            ones, each _sale_leg) and sent (_sent: whether a sale order went
+            out); None if not an object.
     """
     if not isinstance(value, dict):
         return None
@@ -3513,7 +3539,8 @@ def _sale(value) -> dict | None:
             "error": _text(value.get("error")),
             "profit": _finite(value.get("profit")),
             "kind": _text(value.get("kind")),
-            "legs": [leg for leg in (_sale_leg(item) for item in legs) if leg is not None]}
+            "legs": [leg for leg in (_sale_leg(item) for item in legs) if leg is not None],
+            "sent": _sent(value)}
 
 
 def _read_result(folder: Path) -> _Result:
@@ -3538,6 +3565,9 @@ def _read_result_file(path: Path) -> _Result:
     Every other field is kept only when it has its type (a pair's fields
     too), so a hand-edited or damaged file never breaks a page.
     A sale's fields are read the same way; a result with no list of sales has none.
+    Each pair's and sale's sent says whether it sent an order (_sent: a
+    result with no sent field, one written by older code, reads as sent; a
+    value that is not true or false reads as not sent).
 
     Args:
         path (Path): The result file.
@@ -3569,7 +3599,8 @@ def _read_result_file(path: Path) -> _Result:
                        "profit_if_won": _finite(trade.get("profit_if_won")),
                        "adds_to_held": _finite(trade.get("adds_to_held")),
                        "category": _text(trade.get("category")),
-                       "tag": _text(trade.get("tag"))})
+                       "tag": _text(trade.get("tag")),
+                       "sent": _sent(trade)})
     listed = raw.get("sales") if isinstance(raw.get("sales"), list) else []
     sales = [sale for sale in (_sale(item) for item in listed) if sale is not None]
     warnings = raw.get("warnings") if isinstance(raw.get("warnings"), list) else []
@@ -3795,12 +3826,18 @@ def _result_verdict(result: _Result, code: int | None) -> tuple[str, str] | None
     EXIT_TRADES_NEED_ATTENTION, is "attention"; a run with no readable
     result, stopped by a signal, stopped by an error while or after sending
     orders, or ended with any other code but a clean one, is "unclean"; a
-    clean exit (_CLEAN_EXITS) of a run whose result shows an order or a sale
-    sent (submission_started, or a pair or a sale listed) is "clean". A run
-    that stopped before it could send an order (_NO_ORDER_EXITS, or an error
-    before its first order), and a clean run that sent no order and sold
-    nothing (most hourly runs find no pair), say nothing about the account,
-    so they neither raise the warning nor clear it.
+    clean exit (_CLEAN_EXITS) of a run with at least one pair or sale that
+    sent an order (its sent, _sent) is "clean". A run that stopped before it
+    could send an order (_NO_ORDER_EXITS, or an error before its first
+    order), and a clean run none of whose pairs or sales sent an order, say
+    nothing about the account, so they neither raise the warning nor clear
+    it. That clean run is most hourly runs, which find no pair, and also one
+    that lists pairs or sales but stopped each before its first order (a
+    position it could not read, an add-on that no longer matched its held
+    pair, a held market that no longer held what a sale was planned on). A
+    result with no sent field (one written by older code) reads every pair
+    and sale it lists as sent; a value that is not true or false (a damaged
+    file) reads as not sent (_sent).
 
     Args:
         result (_Result): The run's result file, as _read_result_file read it.
@@ -3811,7 +3848,7 @@ def _result_verdict(result: _Result, code: int | None) -> tuple[str, str] | None
     Returns:
         tuple[str, str] | None: (verdict, how it ended in words), or None when
             the run sent no order: it stopped before it could, or it ended
-            cleanly having sent none and sold nothing.
+            cleanly with no pair or sale that sent one.
     """
     record = result.record
     trades = record.get("trades", [])
@@ -3838,9 +3875,11 @@ def _result_verdict(result: _Result, code: int | None) -> tuple[str, str] | None
         return ("unclean", "an error stopped it after it began sending orders")
     # None for a code that says it stopped before it could send an order
     verdict = _exit_verdict(code)
-    if (verdict is not None and verdict[0] == "clean" and not record["submission_started"]
-            and not trades and not record.get("sales")):
-        return None  # a clean run that sent no order and sold nothing says nothing
+    if (verdict is not None and verdict[0] == "clean"
+            and not any(item["sent"] for item in (*trades, *record.get("sales", [])))):
+        # A clean run none of whose pairs or sales sent an order says nothing,
+        # however many it lists
+        return None
     return verdict
 
 
@@ -4105,8 +4144,9 @@ def _scheduled_last_run(*, scheduler_since: datetime | None) -> _LastRun | None:
 
     The runs are read from their records, newest first
     (_scheduled_record_last_run), and the first one that is not left out
-    decides: a dry run, a run still going and a run that stopped before it
-    could send an order are passed over, so an older run that needed
+    decides: a dry run, a run still going, a run that stopped before it
+    could send an order and a clean run none of whose pairs or sales sent an
+    order are passed over, so an older run that needed
     attention stays in force until a later run says something about the
     account. Only the newest record can be a run still going (the scheduler
     runs one at a time). The scheduler's state file is read instead when the
@@ -4766,13 +4806,16 @@ def _trade_line(trade: dict) -> tuple[str, str]:
         trade (dict): One pair of a run result (_read_result).
 
     Returns:
-        tuple[str, str]: The line, e.g. "Bought 88 × <name> — $66.19", and
-            the two markets in full with the trade's error, if any.
+        tuple[str, str]: The line, e.g. "Bought 88 × <name> — $66.19", or
+            "Not sent: 88 × <name>" for a failed pair stopped before its
+            first order, and the two markets in full with the trade's error,
+            if any.
     """
     counts = [leg["count"] for leg in (trade["a"], trade["b"])
               if leg is not None and leg["count"] is not None]
     count = f"{counts[0]} × " if counts else ""
-    verb = _TRADE_VERBS.get(trade["status"], f"{trade['status']}:")
+    verb = (_NOT_SENT_VERB if trade["status"] == "failed" and not trade["sent"]
+            else _TRADE_VERBS.get(trade["status"], f"{trade['status']}:"))
     cost = (f" — {_money(trade['cost_with_fees'])}"
             if trade["status"] in ("executed", "simulated") else "")
     tip = " | ".join(part for part in (_market_text(trade["a"]), _market_text(trade["b"]),
@@ -5169,14 +5212,16 @@ class _App:
         state file only when no record is there, and beside them only to
         raise the warning, for the last run the scheduler started). A dry
         run, a run still going, a run that stopped before it could send an
-        order and a clean run that sent no order and sold nothing are left
-        out, so they neither raise the warning nor clear it (_result_verdict);
+        order and a clean run none of whose pairs or sales sent an order
+        (even one that lists pairs it stopped before their first order) are
+        left out, so they neither raise the warning nor clear it
+        (_result_verdict);
         a scheduled run is still going when it is the newest, has neither a
         recorded end nor a result, started within SCHEDULER_JOB_TIMEOUT_SECONDS,
         and a scheduler of this checkout that was already running when it
         started still runs (_scheduler_since). Of the rest the newest decides:
-        a clean exit of a run that sent an order or a sale clears it; a run
-        that needed attention (exit
+        a clean exit of a run with a pair or a sale that sent an order clears
+        it; a run that needed attention (exit
         EXIT_TRADES_NEED_ATTENTION) or that ended without a clean result (no
         result, a signal, an error after it began sending orders, a scheduled
         run stopped at the time limit or ended without the scheduler

@@ -9,7 +9,7 @@ In this file:
 **Dependency order (no circular imports):**
 ```
 memory_use.py (standard library only) ─→ main.py, backtester.py
-config.py, _http.py
+config.py, _http.py (_http.py imports config.py only)
   └─ run_lock.py (config only) ─→ main.py, scheduler.py, defaults_server.py
   └─ auth.py, scanner.py
        └─ strategy.py

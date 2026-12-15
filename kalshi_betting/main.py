@@ -31,6 +31,11 @@ Purpose:
     lock (run_lock) before it builds a client and holds it until main() ends,
     so two such runs never trade at once; if another run holds it, this one
     exits 50 without making any request. Dry runs and dev runs skip the lock.
+    Once it holds the lock, such a run starts config.KEEP_AWAKE_COMMAND
+    (macOS's caffeinate) to keep the Mac from idling to sleep until the run's
+    process exits (_keep_mac_awake); a run on which it cannot start logs a
+    WARNING and goes on, and a run whose caffeinate ended early logs a
+    WARNING when it ends.
 
     With --result-file PATH (prod only) the run deletes any file at PATH, then
     writes a JSON summary there when it ends: its exit code, closing line,
@@ -173,6 +178,7 @@ import time
 from collections import Counter
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime
+from subprocess import DEVNULL, Popen
 
 from tabulate import tabulate
 
@@ -192,6 +198,7 @@ from .config import (
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
     K_TABLE_MAX_BYTES,
+    KEEP_AWAKE_COMMAND,
     LEAVE_OUT_UNBUYABLE_MARKETS,
     LIVE_DEFAULTS_FROM_CONFIG,
     LIVE_PEAK_RSS_WARN_MIB,
@@ -2860,9 +2867,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # "manual_review": the trader could not tell what a leg did (see
     # reporter.TradeResult) and sent no follow-up order. It needs a person as
     # urgently as a failed rollback, so both are counted in one alert. A
-    # pair stopped by a disproof of the V2 NO-leg mapping sent nothing and
-    # comes back "failed", so it is not counted here; the disproving pair's
-    # manual_review is what returns EXIT_TRADES_NEED_ATTENTION.
+    # pair stopped by a disproof of the V2 NO-leg mapping, or because a
+    # starting position could not be read, sent nothing and comes back
+    # "failed", so it is not counted here; a disproving pair's manual_review
+    # is what returns EXIT_TRADES_NEED_ATTENTION.
     n_unknown  = sum(1 for r in results if r.status == "manual_review")
     message = (f"Submitted {n_ok} of {len(results)} order pair(s) successfully. "
                f"{n_rolled} rolled back, {n_orphaned} rollback failure(s), "
@@ -2881,6 +2889,54 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
         return EXIT_TRADES_NEED_ATTENTION
 
     return clean_exit
+
+
+def _keep_mac_awake() -> Popen | None:
+    """
+    Keep the Mac from idling to sleep for as long as this process runs.
+
+    main() calls it once a real-money production run holds the live-run
+    lock, before the run builds its client or makes any request. It starts
+    config.KEEP_AWAKE_COMMAND (macOS's caffeinate, which asks macOS to stop
+    the Mac idling to sleep) with -w and this process's id: caffeinate exits
+    once this process does, however it exits, a kill included (man
+    caffeinate, -w). The run never waits for it and never stops it; main()
+    checks once, at the run's end, whether it ended early. Idle sleep
+    between a pair's NO and YES orders would leave the NO leg unhedged until
+    the Mac woke. The request does not stop a sleep for a lid close, the
+    Apple menu, low battery or any other reason macOS sleeps, and does
+    nothing during a dark wake (a wake macOS makes while asleep, screen off,
+    for background work): a run going on during one can still be paused
+    when macOS sends the Mac back to sleep, until the next wake.
+
+    Keeping the Mac from idling to sleep never stops a run: when the command
+    is missing (not macOS) or cannot start, one WARNING says the run can be
+    paused by sleep, and the run goes on. A WARNING rather than INFO, so it
+    reaches the run result: the bot runs on a Mac, where caffeinate is
+    always there, so a failure means this real-money run is not protected.
+
+    Returns:
+        Popen | None: The started command, or None when it could not start.
+    """
+    command = [*KEEP_AWAKE_COMMAND, "-w", str(os.getpid())]
+    try:
+        # Its own session (start_new_session): a Ctrl-C signals the
+        # terminal's foreground process group, which a process in a session
+        # of its own is never in, so the request lasts until the run's
+        # process has exited. After a Ctrl-C, the pairs already running in
+        # the order threads finish their orders and unwinds first (the pool
+        # waits for them); a sale or transfer the main thread was sending
+        # stops at once.
+        process = Popen(command, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL,
+                        close_fds=True, start_new_session=True)
+    except OSError as exc:
+        logging.warning("Could not keep the Mac from idling to sleep during this run "
+                        "(%s: %s): idle sleep can pause it, between a pair's two orders "
+                        "too, until the Mac wakes", type(exc).__name__, exc)
+        return None
+    logging.info("Keeping the Mac from idling to sleep while this run lasts (%s, pid %d)",
+                 command[0], process.pid)
+    return process
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -3168,7 +3224,7 @@ def _setup_logging(log_path: pathlib.Path) -> None:
     touch disk; the file is only created on the first emitted record.
 
     The file handler ROTATES (BS-25): a scheduler daemon runs this process
-    twice a day forever, and a plain FileHandler would grow kalshi_arb.log without
+    every hour, indefinitely, and a plain FileHandler would grow kalshi_arb.log without
     bound (see backtest.py's kalshi_backtest.log for the failure mode that
     motivated this). 5MB across 3 backups is logging infrastructure sized for
     this CLI's own verbosity, not a strategy constant, so it stays inline here
@@ -3229,7 +3285,12 @@ def main() -> None:
     holder and exits EXIT_RUN_IN_PROGRESS (50) without building a client or
     making any request. An error making or opening the lock file propagates
     (exit 1). Dry runs and dev runs send no orders, so they neither take the
-    lock nor wait for it.
+    lock nor wait for it. Once a run holds the lock, and before it builds the
+    client, it keeps the Mac from idling to sleep until its process exits
+    (_keep_mac_awake); a run that cannot do so logs a WARNING and goes on.
+    The run never waits for that caffeinate and never stops it; it checks
+    once, as it ends and before its result is written, whether caffeinate
+    has already exited, and logs a WARNING if it has.
 
     With --result-file PATH (--mode prod only: in dev it exits 2 right after
     the order-path check, before logging is configured, a client is built or
@@ -3295,6 +3356,9 @@ def main() -> None:
     # lock nor wait for it
     lock_fd = None
     code = None
+    # The caffeinate a real-money run starts (_keep_mac_awake); None for any
+    # other run, or when it could not start
+    keep_awake = None
     try:
         if args.mode == "dev" and args.dry_run:
             # _run_dev always calls execute_trades(dry_run=True) regardless of
@@ -3348,6 +3412,11 @@ def main() -> None:
                 if report is not None:
                     report.message = message
                 code = EXIT_RUN_IN_PROGRESS
+            else:
+                # Before any request: idle sleep must not pause a run that
+                # sends orders. The caffeinate it starts ends when this
+                # process does, so it is never stopped
+                keep_awake = _keep_mac_awake()
         if code is None:
             client = build_client(args.mode)  # returns KalshiClient authenticated via RSA key from secrets.json
 
@@ -3364,6 +3433,14 @@ def main() -> None:
             report.error = api_error_summary(exc)
         raise
     finally:
+        # caffeinate exits only once this process does, so one that has
+        # already exited ended early (it could not take its request, or
+        # someone stopped it) and the run was not protected after that.
+        # poll() never blocks; logged before the result is written, so the
+        # WARNING reaches it
+        if keep_awake is not None and keep_awake.poll() is not None:
+            logging.warning("caffeinate ended before this run did (exit code %s): idle "
+                            "sleep could pause the run after that", keep_awake.returncode)
         # The run's peak memory, whatever the outcome: logged first, so a
         # WARNING at LIVE_PEAK_RSS_WARN_MIB also reaches the run result. It
         # never raises, so it cannot replace an exception on its way out

@@ -4,7 +4,7 @@ Author: Zachary Hoffman
 Last edited by: Zachary Hoffman
 
 Purpose:
-    Suite-wide pytest fixtures and three helpers. Sixteen autouse guards
+    Suite-wide pytest fixtures and three helpers. Seventeen autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
@@ -13,14 +13,15 @@ Purpose:
     _offline_market_details_for_the_session, _isolate_market_details,
     _stale_quote_check_off_for_the_session,
     _volume_cap_off_for_the_session,
-    _skip_closing_off_for_the_session and
-    _peak_memory_warning_off_for_the_session, in the order described here): one
-    answers every per-event read the backtest makes (each pair market's
-    event fee override as none, its facts as no settlement source and no
-    mutually_exclusive flag) and points those reads' caches and Kalshi's
-    cached /series listing at an empty session directory, in force during
-    class setup too, so no test reaches Kalshi for an event's fee override
-    or facts and no class-scoped backtest reads the operator's listing; one points
+    _skip_closing_off_for_the_session,
+    _peak_memory_warning_off_for_the_session and _no_keep_awake_process, in
+    the order described here): one answers every per-event read the backtest
+    makes (each pair market's event fee override as none, its facts as no
+    settlement source and no mutually_exclusive flag) and points those reads'
+    caches and Kalshi's cached /series listing at an empty session directory,
+    in force during class setup too, so no test reaches Kalshi for an event's
+    fee override or facts and no class-scoped backtest reads the operator's
+    listing; one points
     the event-title accumulator, Kalshi's cached /series listing and the
     per-event caches at a
     per-test tmp_path, so no test can touch the operator's real event-title
@@ -71,7 +72,9 @@ Purpose:
     to None) for the whole session, since the test process's own memory, a
     high-water mark that grows as the suite runs, would otherwise turn a live
     run's last memory line into a WARNING partway through the suite; a test
-    of the warning turns it on itself.
+    of the warning turns it on itself; and one replaces main's Popen with a
+    stand-in that starts nothing, so no test that runs a real-money
+    production run through main.main() starts macOS's caffeinate.
     pre_toggle_defaults pins
     the live toggles for a test whose figures assume fixed values (they pin
     arithmetic, not config.py's policy); its helper, apply_pre_toggle_defaults,
@@ -99,8 +102,8 @@ Dependencies:
     live dashboard's LIVE_PORTFOLIO_LOG_FILE, LIVE_MARKS_CACHE_DIR and
     LIVE_DASHBOARD_LOG_FILE), kalshi_betting.reporter (PROD_LOG_PATH and
     _LOCK_PATH, the trade log the live dashboard reads), and
-    backtester, backtest and main (the
-    by-value copies they bind). Imported by pytest, and by test modules for
+    backtester, backtest and main (the by-value copies they bind, and
+    main's Popen). Imported by pytest, and by test modules for
     apply_pre_toggle_defaults, save_config_live_defaults and make_k_table.
 
 Notes:
@@ -127,6 +130,7 @@ Notes:
     it. The session stub returns once the test's monkeypatch is undone.
 """
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -616,6 +620,57 @@ def _isolate_live_dashboard(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LIVE_DASHBOARD_LOG_FILE", tmp_path / "kalshi_live_dashboard.log")
     monkeypatch.setattr(reporter, "PROD_LOG_PATH", tmp_path / "trade_log.xlsx")
     monkeypatch.setattr(reporter, "_LOCK_PATH", tmp_path / "trade_log.xlsx.lock")
+
+
+class _NoKeepAwakeProcess:
+    """
+    Stand-in for main's Popen: starts no process at all.
+
+    A real-money production run started by main.main() starts macOS's
+    caffeinate to keep the Mac from idling to sleep (main._keep_mac_awake);
+    in a test it gets this instead. It records nothing, has a pid and
+    answers poll() as a process still running, which is all main reads. The
+    pid is above any the system hands out, so a signal sent to it by mistake
+    fails harmlessly (os.kill on pid 0 would signal the whole process group).
+    """
+
+    pid = 99_999_999
+    returncode = None
+
+    def __init__(self, command: list[str], **kwargs: Any) -> None:
+        """
+        Take main's arguments and start nothing.
+
+        Args:
+            command (list[str]): The command main would start.
+            **kwargs (Any): Its streams and options.
+        """
+
+    def poll(self) -> None:
+        """
+        Answer as a process still running.
+
+        Returns:
+            None: Always, as Popen.poll does for a running process.
+        """
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _no_keep_awake_process(monkeypatch):
+    """
+    Replace main's Popen so no test starts caffeinate.
+
+    main.py imports Popen by name and starts nothing else, so this binding
+    covers every process main.main() could start; a test of the keep-awake
+    start puts its own mock there. The binding must exist (monkeypatch
+    refuses a missing one), so a main.py that stopped importing it fails
+    every test here rather than starting a real process.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Restores the real Popen afterwards.
+    """
+    monkeypatch.setattr(main, "Popen", _NoKeepAwakeProcess)
 
 
 def make_k_table(k: float = 0.8, *, categories: tuple[str, ...] = ("Politics",),
