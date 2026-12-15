@@ -16,8 +16,12 @@ Purpose:
     cash could not be counted.
 
 Dependencies:
-    Imports file paths, site addresses and DEFAULT_EXCHANGE_INDEX from config.py,
-    and api_call_with_retry and fetch_json_page from _http.py.
+    Imports file paths, site addresses, DEFAULT_EXCHANGE_INDEX and the two
+    connection retry counts (KALSHI_CONNECT_RETRIES, KALSHI_GET_RESENDS) from
+    config.py, api_call_with_retry, fetch_json_page and TLSHandshakeError from
+    _http.py, and from urllib3, the connection library under the Kalshi SDK,
+    its retry setting (Retry), its HTTPS connection and pool classes and its
+    host-name CertificateError.
     Used by main.py (build_client, read_account_balance), historical.py
     (build_client), trader.py (read_shard_balances), backtest.py
     (read_account_balance: a backtest's starting balance when --balance is
@@ -28,6 +32,19 @@ Dependencies:
 Notes:
     - Set the key ID and private key as attributes on the SDK's Configuration,
       never as KalshiClient arguments: the SDK looks for them there.
+    - The client's connection library (urllib3) reconnects up to 3 times when
+      it could not open the connection, the network connection or its TLS
+      handshake (refused, a DNS failure, a connect timeout, a failed, reset or
+      stalled handshake), before any byte of a request is sent. It sends a
+      GET once more at once, with no pause, if the connection drops or the
+      reply times out (most often a kept-open connection Kalshi closes just as
+      the request goes out; one it closed earlier is replaced before anything
+      is sent), and never sends an order, a sale or a transfer (a POST) again.
+      It never retries a TLS error in a reply. Its default would re-send even
+      an order after a TLS error while the reply's status line or headers
+      were read, so the order could fill twice. Any further retry of a read
+      is _http.api_call_with_retry's, which pauses between tries and signs
+      each one anew.
     - The sandbox needs its own account; the production key is refused there.
     - Read the balance from the raw reply, never the SDK's get_balance(), which
       fails whenever Kalshi leaves out a field it expects.
@@ -45,21 +62,86 @@ Notes:
 """
 import json
 import logging
+import ssl
 from dataclasses import dataclass
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 
 from kalshi_python_sync import KalshiClient
 from kalshi_python_sync.configuration import Configuration
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.util import Retry
+from urllib3.util.ssl_match_hostname import CertificateError
 
-from ._http import api_call_with_retry, fetch_json_page
+from ._http import TLSHandshakeError, api_call_with_retry, fetch_json_page
 from .config import (
     DEFAULT_EXCHANGE_INDEX,
     DEV_PEM_FILE,
+    KALSHI_CONNECT_RETRIES,
+    KALSHI_GET_RESENDS,
     PEM_FILE,
     PROD_URL,
     SANDBOX_URL,
     SECRETS_FILE,
 )
+
+
+class _HandshakeCheckedConnection(HTTPSConnection):
+    """
+    An HTTPS connection whose failed TLS handshake counts as a connection that could not be opened.
+
+    urllib3 files an error in the TLS handshake (a TLS error such as the
+    server closing the connection mid-handshake or a failed certificate
+    check, a reset, or a stall) with the errors that can come after a request
+    was sent, so under build_client's retry setting it would never open a new
+    connection for an order after one, though nothing of the order had been
+    sent. This connection raises such an error as _http.TLSHandshakeError, a
+    NewConnectionError, after which urllib3 opens a new connection for every
+    method, as it does after a refused connection.
+
+    That is safe for an order because, in urllib3 2.7.0:
+      - HTTPSConnection.connect (connection.py lines 724-850) opens the
+        network connection (_new_conn, line 759), a proxy tunnel this client
+        never uses (line 776) and the TLS handshake (line 796), and writes no
+        byte of a request.
+      - HTTPSConnectionPool._validate_conn connects a closed connection
+        (connectionpool.py lines 1105-1106), and _make_request calls it (line
+        464) before conn.request writes the request (line 493); http.client's
+        send also connects before it writes anything.
+      - _make_request raises a NewConnectionError on unchanged (lines
+        471-488), and urlopen hands it to Retry.increment (line 842).
+      - Retry._is_connection_error takes any ConnectTimeoutError, which
+        NewConnectionError is, and increment counts it against `connect`
+        with no check of the method (util/retry.py lines 389-395, 488-494).
+    An error opening the network connection itself (NewConnectionError,
+    NameResolutionError, ConnectTimeoutError) is not an OSError and passes
+    through unchanged.
+    """
+
+    def connect(self) -> None:
+        """
+        Open the network connection and its TLS handshake, as urllib3 does.
+
+        Raises:
+            TLSHandshakeError: The handshake failed (a TLS error, an OSError
+                such as a reset or a stall, or a certificate for another host
+                name); the connection is closed first.
+            NewConnectionError: The network connection could not be opened
+                (urllib3's own error, passed on unchanged).
+        """
+        try:
+            super().connect()
+        except (ssl.SSLError, OSError, CertificateError) as exc:
+            # Drop the half-open socket, so nothing is left to send on
+            self.close()
+            # A failure to open the connection, which urllib3 reconnects after
+            raise TLSHandshakeError(self, f"TLS handshake failed: {exc}") from exc
+
+
+class _HandshakeCheckedPool(HTTPSConnectionPool):
+    """urllib3's HTTPS connection pool, opening _HandshakeCheckedConnection connections."""
+
+    ConnectionCls = _HandshakeCheckedConnection
 
 
 def build_client(mode: str) -> KalshiClient:
@@ -73,6 +155,25 @@ def build_client(mode: str) -> KalshiClient:
     In dev mode, uses the "dev_api_key" from secrets.json if present, falling
     back to "Kalshi-api-key" otherwise. The sandbox API endpoint is used in dev
     mode; the production endpoint is used in prod mode.
+
+    The client sends an order, a sale or a transfer at most once. Its
+    connection library reconnects up to KALSHI_CONNECT_RETRIES (3) times when
+    it could not open the connection: the network connection (refused, a DNS
+    failure, a connect timeout) or its TLS handshake (a TLS error, a reset or
+    a stall, raised as _http.TLSHandshakeError by _HandshakeCheckedConnection),
+    before any byte of a request is sent. Once a request has gone out it sends
+    a GET once more (KALSHI_GET_RESENDS), at once, if the connection drops or
+    the reply times out, most often on a kept-open connection Kalshi closes
+    just as the request goes out (one it closed earlier is replaced before
+    anything is sent). It never sends a POST again, never retries a TLS error
+    in a reply, and follows no redirect. A request that fails raises urllib3's
+    error: most often a MaxRetryError raised from the error behind it, but the
+    error itself for a POST whose connection dropped or whose reply timed
+    out, and for any failure while a reply's body is read (cut short, a TLS
+    error or a timeout there), GET or POST. A redirect or a 429 comes back as
+    a reply with its status, which _http's status check raises as an
+    ApiException. Read-only callers retry further through
+    _http.api_call_with_retry.
 
     Args:
         mode (str): Operating mode — "prod" uses the live Kalshi API and the
@@ -121,8 +222,42 @@ def build_client(mode: str) -> KalshiClient:
     # KalshiAuth internally — they are NOT standard Configuration constructor params
     cfg.api_key_id      = key_id
     cfg.private_key_pem = pem_text
+    # urllib3, the connection library under the SDK, gets a retry setting
+    # under which an order, a sale or a transfer reaches Kalshi at most once.
+    # Its default would re-send even an order, with the same signature, after
+    # a TLS error while the reply's status line or headers were read.
+    #   connect: opens a new connection after one that could not be opened
+    #     (refused, a DNS failure, a connect timeout, or a failed TLS handshake
+    #     through _HandshakeCheckedConnection), which urllib3 raises before any
+    #     byte of the request is sent.
+    #   read with allowed_methods={"GET"}: the immediate re-send of a GET after
+    #     a dropped connection or a read timeout, most often on a kept-open
+    #     connection Kalshi closes just as the request goes out; urllib3 raises
+    #     such an error at once for any other method.
+    # The rest are safety rules, not settings to tune, and tests/test_auth.py
+    # pins them: allowed_methods never takes POST; other=0 retries no TLS error
+    # in a reply, because urllib3 retries its "other" errors without looking
+    # at the method, a POST's included; status=0 and redirect=False never
+    # answer a reply by sending again; and total=None keeps a 429 or 503 with
+    # a Retry-After header coming back as a reply. Reads are retried with
+    # pauses by _http.api_call_with_retry, which signs each try anew.
+    cfg.retries = Retry(
+        total=None, connect=KALSHI_CONNECT_RETRIES, read=KALSHI_GET_RESENDS,
+        other=0, status=0, redirect=False, allowed_methods=frozenset({"GET"}),
+    )
 
     client = KalshiClient(configuration=cfg)
+    # Every HTTPS connection the client opens reports a failed TLS handshake
+    # as a connection that could not be opened (_HandshakeCheckedConnection).
+    # urllib3's PoolManager looks its pool class up in its own attribute each
+    # time it makes a pool (poolmanager.py lines 227 and 259 in urllib3
+    # 2.7.0); a new table replaces it, leaving urllib3's shared one untouched,
+    # and clear() drops any pool made before the change.
+    pool_manager = client.rest_client.pool_manager
+    pool_manager.pool_classes_by_scheme = {
+        **pool_manager.pool_classes_by_scheme, "https": _HandshakeCheckedPool,
+    }
+    pool_manager.clear()
     logging.info("KalshiClient built for mode=%s  url=%s", mode, url)
     return client
 
@@ -391,9 +526,12 @@ def verify_auth(client: KalshiClient) -> dict[int, int]:
 
 def read_shard_balances(client: KalshiClient) -> dict[int, int]:
     """
-    Single-shot per-shard balance read — no retry, no backoff, and no logging
-    of its own (the shared _balance_cents_by_shard parse it calls may still
-    emit a WARNING on a malformed or unparseable balance_breakdown).
+    Single-shot per-shard balance read: one call with no retry backoff, and no
+    logging of its own (the shared _balance_cents_by_shard parse it calls may
+    still emit a WARNING on a malformed or unparseable balance_breakdown).
+    The client's connection library may send the call once more at once, with
+    no pause, if the connection drops or the reply times out (build_client),
+    but not after a TLS error in the reply, which fails the read at once.
 
     The bounded-poll variant of verify_auth(): trader._await_transfer_settlement
     re-reads the balance every TRANSFER_POLL_INTERVAL_SECONDS against a
@@ -416,8 +554,9 @@ def read_shard_balances(client: KalshiClient) -> dict[int, int]:
         ApiException: On a non-2xx status.
         ValueError: If the response body carries no parseable balance field.
         Exception: Any other exception raised by the underlying HTTP client
-            (e.g. a network error) — this function has no retry budget to
-            absorb one, so a transient failure surfaces immediately. The
+            (e.g. a network error) — this function adds no retry of its own
+            (the connection library may re-send it once at once), so a
+            failure surfaces with no pause. The
             caller (trader._await_transfer_settlement) catches bare
             Exception here and treats it as "nothing observed", never as
             success.

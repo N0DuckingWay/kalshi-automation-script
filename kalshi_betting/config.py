@@ -93,6 +93,22 @@ PROD_URL    = "https://api.elections.kalshi.com/trade-api/v2"
 # The production API key is NOT accepted here; it will return 401.
 SANDBOX_URL = "https://demo-api.kalshi.co/trade-api/v2"
 
+# ── Connection retries under the Kalshi client ───────────────────────────────
+
+# How many times the Kalshi client's connection library (urllib3) opens a new
+# connection after one it could not open: refused, a DNS failure, a connect
+# timeout or a failed TLS handshake (auth.build_client). Nothing of the request
+# has been sent by then, so an order may be sent on the next connection; when
+# the last of these fails too, the request fails without ever being sent.
+KALSHI_CONNECT_RETRIES = 3
+
+# How many times the connection library sends a GET again, at once and with no
+# pause, after its connection dropped or its reply timed out (most often a
+# kept-open connection Kalshi closed just as the request went out). It covers
+# the single-shot position re-read, which has no retry of its own. A POST (an
+# order, a sale or a transfer) is never sent again, whatever this is.
+KALSHI_GET_RESENDS = 1
+
 # ── Filesystem paths ──────────────────────────────────────────────────────────
 
 # Path to project root (where secrets.json and the PEM key live).

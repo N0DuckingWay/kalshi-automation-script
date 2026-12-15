@@ -15,26 +15,57 @@ Purpose:
     0 to 2**53 cents) and the breakdown entries whose cash was left out
     (cash_left_out; cash_complete is True when there are none).
 
+    TestClientSendsEachRequestOnce checks that the client build_client makes
+    sends an order at most once: urllib3 (the connection library under the
+    Kalshi SDK) reconnects up to 3 times when it could not open the
+    connection (the network connection, or its TLS handshake through
+    auth._HandshakeCheckedConnection), before any byte of a request is sent,
+    sends a GET once more at once after a dropped connection or a read
+    timeout, and never sends a POST again, nor retries a TLS error in a reply
+    or follows a redirect. So an order POST whose reply hits a TLS error,
+    drops or times out goes out once; one whose first connection is refused,
+    or whose first TLS handshake fails, goes out once on the next (an unwind
+    too, which then closes the position); a read on a kept-open connection
+    Kalshi closes just as the request goes out (the single-shot position
+    re-read included) still gets its reply; and a read that fails is still
+    tried again by _http.api_call_with_retry. It runs the real client, SDK,
+    urllib3 pool, handshake check and HTTP parsing against local socket
+    pairs, built from a throwaway RSA key made in the test, with every real
+    network connection refused.
+
 Dependencies:
-    Imports the kalshi_betting.auth and kalshi_betting._http modules
-    (build_client is called as auth.build_client; _http.time.sleep is
-    patched in the retry tests), the names verify_auth, read_account_balance,
-    AccountBalance, _balance_cents_by_shard, _positions_value_cents and
-    _dollar_str_to_cents from kalshi_betting.auth, and DEFAULT_EXCHANGE_INDEX
-    from kalshi_betting.config. Patches kalshi_betting.auth.SECRETS_FILE /
-    PEM_FILE / DEV_PEM_FILE (module-level names, imported directly from
-    config.py) with tmp_path fixture files, and patches
-    kalshi_betting.auth.KalshiClient with a MagicMock so no real client is
-    constructed. Uses unittest.mock / SimpleNamespace to stand in for the SDK
-    client and its RESTResponse — no network access.
+    Imports the kalshi_betting.auth, kalshi_betting._http,
+    kalshi_betting.config and kalshi_betting.trader modules (build_client is
+    called as auth.build_client, and its _HandshakeCheckedConnection and
+    _HandshakeCheckedPool are checked and built on; _http.time.sleep is
+    patched in the retry tests; the retry counts are read from config; the
+    position reads trader._position_count and _position_count_once and the
+    unwind trader._rollback_no_leg run on the scripted connections), the
+    names verify_auth, read_account_balance, AccountBalance,
+    _balance_cents_by_shard, _positions_value_cents and _dollar_str_to_cents
+    from kalshi_betting.auth, TLSHandshakeError from kalshi_betting._http,
+    and DEFAULT_EXCHANGE_INDEX, PROD_URL and V2_ORDER_PATH from
+    kalshi_betting.config. The request-once tests also use urllib3's pool
+    manager table, connection, pool, retry and error classes (and patch
+    urllib3.util.connection.create_connection, so no real network connection
+    is made) and the cryptography package (for the throwaway key). Patches
+    kalshi_betting.auth.SECRETS_FILE / PEM_FILE / DEV_PEM_FILE (module-level
+    names, imported directly from config.py) with tmp_path fixture files.
+    The client-construction tests patch kalshi_betting.auth.KalshiClient with
+    a MagicMock so no real client is constructed, and use unittest.mock /
+    SimpleNamespace to stand in for the SDK client and its RESTResponse;
+    TestClientSendsEachRequestOnce builds a real client whose every
+    connection is a local socket pair. No test makes a network connection.
 
 Notes:
     build_client() monkey-patches cfg.api_key_id / cfg.private_key_pem onto a
     real Configuration object (see the CLAUDE.md "KalshiClient monkey-patch
     pattern" gotcha) — that pattern is intentional and must NOT be "fixed";
-    these tests patch KalshiClient itself instead, so Configuration is still
-    built for real (proving cfg.api_key_id/cfg.private_key_pem get set) but
-    never handed to a live client.
+    the client-construction tests patch KalshiClient itself instead, so
+    Configuration is still built for real (proving
+    cfg.api_key_id/cfg.private_key_pem get set) but never handed to a live
+    client. TestClientSendsEachRequestOnce builds a real client from a
+    throwaway key, whose every connection is a local socket pair.
 
     The same-key-different-units trap is asserted explicitly: inside a
     balance_breakdown entry "balance" is a fixed-point DOLLAR STRING, while the
@@ -54,15 +85,34 @@ Notes:
     positions held".
 """
 import dataclasses
+import errno
+import http.client
 import json
 import logging
+import socket
+import ssl
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from kalshi_python_sync.exceptions import ApiException
+from urllib3 import poolmanager as urllib3_poolmanager
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.exceptions import (
+    MaxRetryError,
+    NewConnectionError,
+    ProtocolError,
+    ReadTimeoutError,
+)
+from urllib3.exceptions import SSLError as Urllib3SSLError
+from urllib3.util import Retry
+from urllib3.util import connection as urllib3_socket_connect
 
-from kalshi_betting import _http, auth
+from kalshi_betting import _http, auth, config, trader
+from kalshi_betting._http import TLSHandshakeError
 from kalshi_betting.auth import (
     AccountBalance,
     _balance_cents_by_shard,
@@ -71,7 +121,7 @@ from kalshi_betting.auth import (
     read_account_balance,
     verify_auth,
 )
-from kalshi_betting.config import DEFAULT_EXCHANGE_INDEX
+from kalshi_betting.config import DEFAULT_EXCHANGE_INDEX, PROD_URL, V2_ORDER_PATH
 
 
 def _write_secrets(tmp_path, payload: dict):
@@ -835,3 +885,639 @@ class TestReadAccountBalance:
     ])
     def test_an_unreadable_integer_field_is_none(self, payload):
         assert _positions_value_cents(payload) is None
+
+
+# ---------------------------------------------------------------------------
+# The client sends an order at most once (SW-01)
+# ---------------------------------------------------------------------------
+
+# A scripted step: the server closes its side of the connection without replying
+_DROP = "drop"
+# A scripted step: the connection is refused, so nothing is sent on it
+_REFUSE = "refuse"
+
+
+class _FailedHandshake:
+    """
+    A scripted step: the network connection opens, and its TLS handshake fails.
+
+    Attributes:
+        error (BaseException): What the TLS layer raises, inside the real
+            auth._HandshakeCheckedConnection.connect, before any byte of a
+            request is sent.
+    """
+
+    def __init__(self, error: BaseException) -> None:
+        """
+        Keep the error the handshake will raise.
+
+        Args:
+            error (BaseException): A fresh error for this one handshake.
+        """
+        self.error = error
+
+
+def _handshake_cut_off() -> ssl.SSLEOFError:
+    """
+    Make the error the TLS layer raises when the server closes the connection mid-handshake.
+
+    Returns:
+        ssl.SSLEOFError: A fresh error each call.
+    """
+    return ssl.SSLEOFError(8, "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol")
+
+
+def _handshake_reset() -> ConnectionResetError:
+    """
+    Make the error a socket raises when the server resets the connection mid-handshake.
+
+    Returns:
+        ConnectionResetError: A fresh error each call.
+    """
+    return ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+
+
+def _handshake_stalled() -> TimeoutError:
+    """
+    Make the error a socket raises when the server stops answering mid-handshake.
+
+    Returns:
+        TimeoutError: A fresh error each call (socket.timeout is the same class).
+    """
+    return TimeoutError("_ssl.c:1011: The handshake operation timed out")
+
+
+def _certificate_refused() -> ssl.SSLCertVerificationError:
+    """
+    Make the error the TLS layer raises when the server's certificate fails its check.
+
+    Returns:
+        ssl.SSLCertVerificationError: A fresh error each call.
+    """
+    return ssl.SSLCertVerificationError(
+        1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate")
+
+
+def _reply(status: str, body: dict, headers: dict | None = None) -> bytes:
+    """
+    Build the raw bytes of one HTTP/1.1 reply with a JSON body.
+
+    Args:
+        status (str): The status line's code and reason, e.g. "200 OK".
+        body (dict): The JSON body.
+        headers (dict | None): Extra headers, e.g. a redirect's Location.
+
+    Returns:
+        bytes: The reply exactly as a server would send it.
+    """
+    raw = json.dumps(body).encode("utf-8")
+    lines = [f"HTTP/1.1 {status}", "Content-Type: application/json",
+             f"Content-Length: {len(raw)}"]
+    lines += [f"{name}: {value}" for name, value in (headers or {}).items()]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + raw
+
+
+def _tls_error() -> ssl.SSLError:
+    """
+    Make the error the TLS layer raises when a reply arrives corrupted.
+
+    Returns:
+        ssl.SSLError: A fresh error each call, so no test re-raises another's.
+    """
+    return ssl.SSLError(1, "[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC] decryption failed or bad record mac")
+
+
+def _read_timeout() -> TimeoutError:
+    """
+    Make the error a socket raises when the reply does not come in time.
+
+    Returns:
+        TimeoutError: A fresh error each call (socket.timeout is the same class).
+    """
+    return TimeoutError("timed out")
+
+
+def _cut_short() -> bytes:
+    """
+    Make a reply whose body stops after 5 of the 100 bytes its header promises.
+
+    Returns:
+        bytes: The reply's raw bytes.
+    """
+    return b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"bal'
+
+
+def _cause_chain(exc: BaseException) -> list[BaseException]:
+    """
+    List an error and the errors behind it, as _http's transient-error check walks them.
+
+    Follows __cause__, else __context__, for at most _http._CAUSE_CHAIN_DEPTH
+    errors, which is as far as that check looks.
+
+    Args:
+        exc (BaseException): The error a request raised.
+
+    Returns:
+        list[BaseException]: The error first, then each one behind it.
+    """
+    chain: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and len(chain) < _http._CAUSE_CHAIN_DEPTH and not any(
+        current is seen for seen in chain
+    ):
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+class _Wire:
+    """
+    Kalshi's server, played over local sockets for one real client.
+
+    Every connection the client's urllib3 pool opens is one end of a fresh
+    local socket pair, and the far end plays the next scripted step, which
+    answers the one request sent on that connection:
+
+        bytes: the server's whole reply, after which it sends nothing more.
+        _DROP: the server closes its sending side without replying.
+        _REFUSE: the connection is refused. urllib3's own connect step runs
+            and raises what it raises for a closed port (the wire_for fixture
+            refuses every real socket connection), and no pair is opened.
+        _FailedHandshake: the pair opens, and the TLS handshake over it raises
+            the step's error, inside the real _HandshakeCheckedConnection.
+        an exception: the request really goes out on the socket, then reading
+            the reply raises it. A plain socket cannot make a TLS error, so
+            the error the TLS layer would raise is raised in its place.
+        a tuple of those: the server keeps the connection open, and each
+            request sent on it is answered by the tuple's next item. A tuple
+            ending in _DROP plays a kept-open connection that the server
+            closes as the next request arrives, after urllib3 has checked it
+            and found it open.
+
+    Only the network connection and the TLS handshake under
+    auth._HandshakeCheckedConnection are replaced: that connection class, the
+    SDK's request code, the urllib3 pool with the retry setting build_client
+    gave it, and the HTTP parsing all run for real. No socket ever leaves this process, and a
+    connection past the last step, or a request past a connection's last
+    answer, fails the test.
+
+    Attributes:
+        steps (list): The steps not yet played, one per connection.
+        server_ends (list[socket.socket]): The server's end of each pair.
+        connections (int): How many connections the client tried to open.
+        manager: The client's urllib3 pool manager the wire is installed in.
+    """
+
+    def __init__(self, client, steps: list) -> None:
+        """
+        Install the scripted connections in the client's pool manager.
+
+        Args:
+            client: A KalshiClient from auth.build_client that has sent nothing yet.
+            steps (list): The steps to play, in order.
+        """
+        self.steps = list(steps)
+        self.server_ends: list[socket.socket] = []
+        self.connections = 0
+        wire = self
+
+        class _ScriptedTransport(HTTPSConnection):
+            """What urllib3's own connect would do, played over a local socket pair."""
+
+            def connect(self) -> None:
+                """
+                Open a local socket pair in place of the network and take the next step.
+
+                Raises:
+                    AssertionError: If every step has been played already.
+                    NewConnectionError: On a _REFUSE step, from urllib3's own connect step.
+                    BaseException: On a _FailedHandshake step, its error.
+                """
+                assert wire.steps, "the client opened a connection the script did not expect"
+                step = wire.steps.pop(0)
+                wire.connections += 1
+                if step == _REFUSE:
+                    # urllib3's own connect step, whose socket connection the
+                    # wire_for fixture refuses: it raises NewConnectionError
+                    self._new_conn()
+                self.sock, self._server = socket.socketpair()
+                wire.server_ends.append(self._server)
+                if isinstance(step, _FailedHandshake):
+                    # The network connection opened; the TLS handshake over it fails
+                    raise step.error
+                # No TLS on a local pair; mark it checked so urllib3 does not warn
+                self.is_verified = True
+                # A tuple answers several requests on this connection; any other step one
+                self._answers = list(step) if isinstance(step, tuple) else [step]
+
+            def getresponse(self):
+                """
+                Play this connection's next answer, now that the request is out, and read it for real.
+
+                Returns:
+                    urllib3.response.HTTPResponse: The reply, parsed by http.client.
+
+                Raises:
+                    AssertionError: If the connection has no answer left for this request.
+                    BaseException: The answer's error, when the answer is one.
+                """
+                assert self._answers, "the client sent a request the script did not expect"
+                answer = self._answers.pop(0)
+                if isinstance(answer, BaseException):
+                    raise answer
+                if isinstance(answer, bytes):
+                    self._server.sendall(answer)
+                if not self._answers:
+                    # The server sends nothing more on this connection (on _DROP, not even a reply)
+                    self._server.shutdown(socket.SHUT_WR)
+                return super().getresponse()
+
+        class _ScriptedConnection(auth._HandshakeCheckedConnection, _ScriptedTransport):
+            """build_client's connection class, its own connect wrapping the scripted one."""
+
+        class _Pool(auth._HandshakeCheckedPool):
+            """build_client's HTTPS pool, opening scripted connections."""
+
+            ConnectionCls = _ScriptedConnection
+
+        self.manager = client.rest_client.pool_manager
+        # The pool build_client installed, which the scripted one stands in for
+        assert self.manager.pool_classes_by_scheme["https"] is auth._HandshakeCheckedPool
+        self.manager.clear()
+        # A new table on this one manager; urllib3's shared table is left alone
+        self.manager.pool_classes_by_scheme = {**self.manager.pool_classes_by_scheme, "https": _Pool}
+
+    def requests(self) -> list[str]:
+        """
+        List the requests the server received since the last call, in order.
+
+        Returns:
+            list[str]: Each request's method and path, e.g. "POST /trade-api/v2/portfolio/events/orders".
+        """
+        seen: list[str] = []
+        for server in self.server_ends:
+            server.setblocking(False)
+            data = b""
+            try:
+                while chunk := server.recv(65536):
+                    data += chunk
+            except BlockingIOError:
+                pass
+            server.setblocking(True)
+            seen += [line.split(b" HTTP/1.1")[0].decode("ascii")
+                     for line in data.split(b"\r\n") if line.endswith(b" HTTP/1.1")]
+        return seen
+
+    def close(self) -> None:
+        """Close the client's pooled connections and the server's end of every pair."""
+        self.manager.clear()
+        for server in self.server_ends:
+            server.close()
+
+
+@pytest.fixture(scope="module")
+def throwaway_pem() -> str:
+    """
+    Make an RSA private key for these tests alone, as PEM text.
+
+    Returns:
+        str: The key; it signs requests that never leave the process.
+    """
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption()).decode("ascii")
+
+
+@pytest.fixture
+def built_client(tmp_path, monkeypatch, throwaway_pem):
+    """
+    Build a real production client with auth.build_client from fake credentials.
+
+    secrets.json and the key file are written to tmp_path, so the real ones
+    are never read.
+
+    Returns:
+        KalshiClient: The client, which has sent nothing.
+    """
+    _write_secrets(tmp_path, {"Kalshi-api-key": "test-key-id"})
+    pem = tmp_path / "test_private_key.pem"
+    pem.write_text(throwaway_pem)
+    monkeypatch.setattr(auth, "SECRETS_FILE", tmp_path / "secrets.json")
+    monkeypatch.setattr(auth, "PEM_FILE", pem)
+    monkeypatch.setattr(auth, "DEV_PEM_FILE", tmp_path / "absent.pem")
+    return auth.build_client("prod")
+
+
+@pytest.fixture
+def wire_for(monkeypatch):
+    """
+    Give a test a way to script the server under a client; close every socket after it.
+
+    Every real network connection urllib3 tries during the test is refused,
+    the way a closed port refuses it, so nothing can leave the process and a
+    _REFUSE step fails exactly as a refused connection does.
+
+    Returns:
+        Callable: wire_for(client, steps) installs a _Wire and returns it.
+    """
+    def refuse(address, *args, **kwargs):
+        """
+        Refuse a network connection, as a closed port does.
+
+        Args:
+            address (tuple): The (host, port) urllib3 tried to connect to.
+
+        Raises:
+            ConnectionRefusedError: Always.
+        """
+        raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+
+    monkeypatch.setattr(urllib3_socket_connect, "create_connection", refuse)
+    wires: list[_Wire] = []
+
+    def make(client, steps: list) -> _Wire:
+        """
+        Install a _Wire playing these steps under this client.
+
+        Args:
+            client: A client from auth.build_client that has sent nothing yet.
+            steps (list): The steps to play, one per connection.
+
+        Returns:
+            _Wire: The installed wire.
+        """
+        wire = _Wire(client, steps)
+        wires.append(wire)
+        return wire
+
+    yield make
+    for wire in wires:
+        wire.close()
+
+
+class TestClientSendsEachRequestOnce:
+    """
+    SW-01: urllib3's default retry setting re-sent a POST whose reply's status
+    line or headers hit a TLS error, an order or a transfer included, up to 3
+    more times with the same signature. build_client lets it reconnect up to
+    3 times when it could not open the connection (the network connection or
+    its TLS handshake), before any byte of a request is sent, and send a GET
+    once more at once after a dropped connection or a read timeout, but never
+    send a POST again or retry a TLS error in a reply; further retries of a
+    read are _http.api_call_with_retry's, which pauses and signs each try anew.
+    """
+
+    _BALANCE = "GET /trade-api/v2/portfolio/balance"
+    _POSITIONS = "GET /trade-api/v2/portfolio/positions?ticker=TEST-TICKER"
+
+    def test_the_pool_reconnects_and_sends_only_a_get_again_once(self, built_client):
+        """The retry setting and the handshake-checked pool reach urllib3 for Kalshi's address."""
+        manager = built_client.rest_client.pool_manager
+        retries = manager.connection_pool_kw["retries"]
+        assert isinstance(retries, Retry)
+        # Reconnects when the connection could not be opened, for any method
+        assert retries.connect == config.KALSHI_CONNECT_RETRIES == 3
+        # One immediate re-send after a dropped connection or a read timeout, for a GET only
+        assert retries.read == config.KALSHI_GET_RESENDS == 1
+        assert retries.allowed_methods == frozenset({"GET"})
+        # Nothing else is ever sent again
+        assert retries.total is None
+        assert retries.other == 0
+        assert retries.status == 0
+        assert retries.redirect == 0 and retries.raise_on_redirect is False
+        # The pool urllib3 makes for the live site carries both (no connection is opened)
+        pool = manager.connection_from_url(PROD_URL)
+        assert pool.retries is retries
+        assert type(pool) is auth._HandshakeCheckedPool
+        assert pool.ConnectionCls is auth._HandshakeCheckedConnection
+        # urllib3's own table, which every other pool manager reads, is untouched
+        assert urllib3_poolmanager.pool_classes_by_scheme["https"] is HTTPSConnectionPool
+
+    def test_an_order_whose_first_connection_is_refused_is_sent_once_on_the_next(
+        self, built_client, wire_for,
+    ):
+        """A refused connection sent nothing, so urllib3 reconnects and the order goes out once."""
+        wire = wire_for(built_client, [_REFUSE, _reply("200 OK", {"order": {"fill_count": "1"}})])
+        reply = _http.signed_request_json(built_client, "POST", V2_ORDER_PATH,
+                                          body={"ticker": "TEST-TICKER", "count": "1"})
+        assert reply == {"order": {"fill_count": "1"}}
+        assert wire.connections == 2
+        assert wire.requests() == [f"POST {V2_ORDER_PATH}"]
+
+    def test_an_order_whose_connection_is_refused_4_times_is_never_sent(
+        self, built_client, wire_for,
+    ):
+        """After 3 reconnects urllib3 gives up, having sent nothing."""
+        spare = _reply("200 OK", {"order": {}})
+        wire = wire_for(built_client, [_REFUSE] * 4 + [spare])
+        with pytest.raises(MaxRetryError) as error:
+            _http.signed_request_json(built_client, "POST", V2_ORDER_PATH, body={"count": "1"})
+        # urllib3's own error passes through the handshake check unchanged
+        assert type(error.value.reason) is NewConnectionError
+        assert isinstance(error.value.reason.__cause__, ConnectionRefusedError)
+        assert wire.connections == 4
+        assert wire.steps == [spare]
+        assert wire.requests() == []
+
+    @pytest.mark.parametrize("handshake_error", [
+        pytest.param(_handshake_cut_off, id="server closes the connection mid-handshake"),
+        pytest.param(_handshake_reset, id="handshake reset"),
+        pytest.param(_handshake_stalled, id="handshake stalls"),
+    ])
+    def test_an_order_whose_first_handshake_fails_is_sent_once_on_the_next(
+        self, built_client, wire_for, handshake_error,
+    ):
+        """A failed TLS handshake sent nothing, so urllib3 reconnects and the order goes out once."""
+        wire = wire_for(built_client, [_FailedHandshake(handshake_error()),
+                                       _reply("200 OK", {"order": {"fill_count": "1"}})])
+        reply = _http.signed_request_json(built_client, "POST", V2_ORDER_PATH,
+                                          body={"ticker": "TEST-TICKER", "count": "1"})
+        assert reply == {"order": {"fill_count": "1"}}
+        assert wire.connections == 2
+        assert wire.requests() == [f"POST {V2_ORDER_PATH}"]
+
+    @pytest.mark.parametrize("handshake_error, cause", [
+        pytest.param(_handshake_cut_off, ssl.SSLEOFError, id="server closes the connection mid-handshake"),
+        pytest.param(_handshake_reset, ConnectionResetError, id="handshake reset"),
+        pytest.param(_handshake_stalled, TimeoutError, id="handshake stalls"),
+        pytest.param(_certificate_refused, ssl.SSLCertVerificationError, id="certificate fails its check"),
+    ])
+    def test_an_order_whose_handshake_fails_4_times_is_never_sent(
+        self, built_client, wire_for, handshake_error, cause,
+    ):
+        """After 3 reconnects urllib3 gives up, having sent nothing, and a read would try again."""
+        spare = _reply("200 OK", {"order": {}})
+        wire = wire_for(built_client, [_FailedHandshake(handshake_error()) for _ in range(4)] + [spare])
+        with pytest.raises(MaxRetryError) as error:
+            _http.signed_request_json(built_client, "POST", V2_ORDER_PATH, body={"count": "1"})
+        assert isinstance(error.value.reason, TLSHandshakeError)
+        assert isinstance(error.value.reason.__cause__, cause)
+        assert wire.connections == 4
+        assert wire.steps == [spare]
+        assert wire.requests() == []
+        assert _http._is_transient_network_error(error.value)
+
+    def test_an_unwind_whose_first_handshake_is_cut_off_still_closes_the_position(
+        self, built_client, wire_for,
+    ):
+        """The unwind goes out once, on the next connection, and the pair is rolled back."""
+        no_leg = trader._Leg(
+            market=SimpleNamespace(ticker="TEST-TICKER", title="Test market", price_level_structure="",
+                                   price_ranges=None, exchange_index=DEFAULT_EXCHANGE_INDEX),
+            side="no", price_dollars=0.40, count=5, label="NO on Test market",
+        )
+        spec = SimpleNamespace(pair=SimpleNamespace(canonical_title="test pair"))
+        # The exchange closed all 5 contracts (a reply that names no client_order_id)
+        closed = _reply("201 Created", {"order": {"order_id": "ord-1", "fill_count": 5,
+                                                  "remaining_count": 0, "ts_ms": 1_700_000_000_000}})
+        wire = wire_for(built_client, [_FailedHandshake(_handshake_cut_off()), closed])
+        result = trader._rollback_no_leg(built_client, spec, no_leg, "the YES leg did not fill")
+        assert result.status == "rolled_back"
+        assert wire.connections == 2
+        assert wire.requests() == [f"POST {V2_ORDER_PATH}"]
+
+    @pytest.mark.parametrize("failure, raised", [
+        pytest.param(_tls_error, MaxRetryError, id="TLS error while the reply is read"),
+        pytest.param(lambda: _DROP, ProtocolError, id="server closes with no reply"),
+        pytest.param(_read_timeout, ReadTimeoutError, id="reply times out"),
+    ])
+    def test_an_order_post_that_fails_is_sent_exactly_once(
+        self, built_client, wire_for, failure, raised,
+    ):
+        """An order POST goes out once and raises, whatever breaks its reply."""
+        # Had the client sent it again, the next connection's reply would have succeeded
+        wire = wire_for(built_client, [failure()] + [_reply("200 OK", {"order": {}})] * 3)
+        with pytest.raises(raised) as error:
+            _http.signed_request_json(built_client, "POST", V2_ORDER_PATH,
+                                      body={"ticker": "TEST-TICKER", "count": "1"})
+        assert wire.requests() == [f"POST {V2_ORDER_PATH}"]
+        assert wire.connections == 1
+        if raised is MaxRetryError:
+            # urllib3 gave up at once, on the TLS error itself
+            assert isinstance(error.value.reason, Urllib3SSLError)
+
+    def test_an_order_on_a_kept_open_connection_the_server_closed_is_not_sent_again(
+        self, built_client, wire_for,
+    ):
+        """The case a GET is sent again for raises at once for an order, which goes out once."""
+        spare = _reply("200 OK", {"order": {}})
+        wire = wire_for(built_client, [(_reply("200 OK", {"balance": 1}), _DROP), spare])
+        # A read leaves its connection open in the pool, and the order is sent on it
+        _http.fetch_json_page(built_client.get_balance_without_preload_content)
+        assert wire.requests() == [self._BALANCE]
+        with pytest.raises(ProtocolError):
+            _http.signed_request_json(built_client, "POST", V2_ORDER_PATH,
+                                      body={"ticker": "TEST-TICKER", "count": "1"})
+        assert wire.requests() == [f"POST {V2_ORDER_PATH}"]
+        assert wire.connections == 1
+        assert wire.steps == [spare]
+
+    def test_a_redirect_is_never_followed(self, built_client, wire_for):
+        """A redirect reply comes back to the status check, and nothing is sent again."""
+        moved = _reply("307 Temporary Redirect", {},
+                       headers={"Location": f"{PROD_URL}/portfolio/events/orders/elsewhere"})
+        wire = wire_for(built_client, [moved, _reply("200 OK", {"order": {}})])
+        with pytest.raises(ApiException) as error:
+            _http.signed_request_json(built_client, "POST", V2_ORDER_PATH, body={"count": "1"})
+        assert error.value.status == 307
+        assert wire.requests() == [f"POST {V2_ORDER_PATH}"]
+
+    def test_a_429_with_retry_after_comes_back_as_a_reply(self, built_client, wire_for):
+        """urllib3 does not wait out Retry-After and send the read again; the 429 reaches the caller."""
+        slow_down = _reply("429 Too Many Requests", {"error": {"code": "too_many_requests"}},
+                           headers={"Retry-After": "1"})
+        wire = wire_for(built_client, [slow_down, _reply("200 OK", {"balance": 1})])
+        with pytest.raises(ApiException) as error:
+            _http.fetch_json_page(built_client.get_balance_without_preload_content)
+        assert error.value.status == 429
+        assert wire.requests() == [self._BALANCE]
+
+    @pytest.mark.parametrize("first_connection, warm_up", [
+        pytest.param(lambda: _DROP, False, id="server closes with no reply"),
+        pytest.param(_read_timeout, False, id="reply times out"),
+        pytest.param(lambda: (_reply("200 OK", {"balance": 1}), _DROP), True,
+                     id="kept-open connection closed as the request goes out"),
+    ])
+    def test_a_get_whose_connection_drops_is_sent_once_more_at_once(
+        self, built_client, wire_for, first_connection, warm_up,
+    ):
+        """urllib3 sends the read again on a new connection, with no pause, and it succeeds."""
+        wire = wire_for(built_client, [first_connection(), _reply("200 OK", {"balance": 4242})])
+        if warm_up:
+            # An earlier read leaves the first connection open in the pool
+            _http.fetch_json_page(built_client.get_balance_without_preload_content)
+            assert wire.requests() == [self._BALANCE]
+        with patch.object(_http.time, "sleep") as slept:
+            balance = read_account_balance(built_client)
+        assert balance.shard_cash_cents == {DEFAULT_EXCHANGE_INDEX: 4242}
+        assert wire.requests() == [self._BALANCE] * 2
+        assert wire.connections == 2
+        # The second send was urllib3's, not api_call_with_retry's, which would have paused
+        slept.assert_not_called()
+
+    def test_the_ledger_re_read_gets_its_value_after_its_kept_open_connection_drops(
+        self, built_client, wire_for,
+    ):
+        """The single-shot position re-read survives a kept-open connection closed as the request goes out."""
+        def positions(count: str) -> bytes:
+            """
+            Build a positions reply holding count contracts of the test market.
+
+            Args:
+                count (str): The signed contract count, as the API sends it.
+
+            Returns:
+                bytes: The reply's raw bytes.
+            """
+            return _reply("200 OK", {"market_positions": [
+                {"ticker": "TEST-TICKER", "position_fp": count}]})
+
+        wire = wire_for(built_client, [(positions("0"), _DROP), positions("-5")])
+        with patch.object(_http.time, "sleep") as slept:
+            # The read before the order, which leaves its connection open in the pool
+            before = trader._position_count(built_client, "TEST-TICKER")
+            # The re-read after the order raised, sent first on that connection
+            after = trader._position_count_once(built_client, "TEST-TICKER")
+        assert (before, after) == (0.0, -5.0)
+        assert wire.requests() == [self._POSITIONS] * 3
+        assert wire.connections == 2
+        slept.assert_not_called()
+
+    @pytest.mark.parametrize("failure, sends, raised, found", [
+        pytest.param(lambda: _DROP, 2, MaxRetryError, ProtocolError,
+                     id="server closes with no reply, twice"),
+        pytest.param(_read_timeout, 2, MaxRetryError, ReadTimeoutError, id="reply times out, twice"),
+        pytest.param(_cut_short, 1, ProtocolError, http.client.IncompleteRead, id="reply cut short"),
+        pytest.param(_tls_error, 1, MaxRetryError, Urllib3SSLError, id="TLS error while the reply is read"),
+    ])
+    def test_a_read_that_fails_is_still_found_transient(
+        self, built_client, wire_for, failure, sends, raised, found,
+    ):
+        """urllib3 gives up on a read after its one re-send, or at once, and the retry check sees why."""
+        spare = _reply("200 OK", {"balance": 1})
+        wire = wire_for(built_client, [failure() for _ in range(sends)] + [spare])
+        with pytest.raises(raised) as error:
+            _http.fetch_json_page(built_client.get_balance_without_preload_content)
+        assert wire.requests() == [self._BALANCE] * sends
+        assert wire.steps == [spare]
+        assert any(isinstance(cause, found) for cause in _cause_chain(error.value))
+        assert _http._is_transient_network_error(error.value)
+
+    @pytest.mark.parametrize("failure, sends_per_try", [
+        pytest.param(lambda: _DROP, 2, id="server closes with no reply"),
+        pytest.param(_read_timeout, 2, id="reply times out"),
+        pytest.param(_tls_error, 1, id="TLS error while the reply is read"),
+    ])
+    def test_a_read_that_fails_is_retried_after_a_pause_and_then_succeeds(
+        self, built_client, wire_for, failure, sends_per_try,
+    ):
+        """The balance read's first try fails, and api_call_with_retry's second succeeds."""
+        steps = [failure() for _ in range(sends_per_try)] + [_reply("200 OK", {"balance": 4242})]
+        wire = wire_for(built_client, steps)
+        with patch.object(_http.time, "sleep") as slept:
+            balance = read_account_balance(built_client)
+        assert balance.shard_cash_cents == {DEFAULT_EXCHANGE_INDEX: 4242}
+        # The first try's sends (urllib3 sends a dropped or timed-out GET twice), then the second try's one
+        assert wire.requests() == [self._BALANCE] * (sends_per_try + 1)
+        # The second try came from api_call_with_retry, after its first pause
+        slept.assert_called_once_with(_http._INITIAL_DELAY)

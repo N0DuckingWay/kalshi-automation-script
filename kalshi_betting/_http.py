@@ -26,7 +26,9 @@ Dependencies:
     CLAUDE.md's pipeline-isolation rule). Imports ApiException from the
     kalshi_python_sync SDK to re-raise raw-response HTTP errors with the same
     exception types the modeled calls used, and (optionally) urllib3's
-    exception types to recognize transport-level drops.
+    exception types to recognize transport-level drops. Defines
+    TLSHandshakeError, which auth.py's connections raise when a TLS handshake
+    fails.
 
 Notes:
     The Kalshi SDK's ApiException exposes .status; requests-based errors expose
@@ -44,9 +46,12 @@ Notes:
     trader.py sends every order to the V2 order endpoint
     /portfolio/events/orders through it, and the collateral transfer to
     config.TRANSFER_PATH. It shares fetch_json_page's status check and JSON
-    parse (_check_and_parse). It never retries: a resent order can fill twice
-    and a resent transfer moves the money twice. Read-only callers wrap it in
-    api_call_with_retry themselves.
+    parse (_check_and_parse). It never retries, and the client's connection
+    library never sends a POST again (it reconnects, up to 3 times, only when
+    it could not open the connection, the network connection or its TLS
+    handshake, before any byte of the request is sent; auth.build_client sets
+    this): a resent order can fill twice and a resent transfer moves the money
+    twice. Read-only callers wrap it in api_call_with_retry themselves.
 
     Neither helper checks the type of a 2xx body, so both return `Any`: a
     body of `"accepted"`, `[]`, `123`, `true` or `null` (None) reaches the
@@ -84,16 +89,42 @@ except ImportError:
 _RETRYABLE_STATUS: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
 # Connection failures that carry no HTTP status but are as temporary as a 503:
-# the connection dropped before or while the response body arrived.
-# api_call_with_retry retries them. That is safe because every caller of it is
-# a read-only GET; orders never go through it (see trader._submit_order_v2).
+# the connection could not be opened, dropped, timed out or hit a TLS error
+# (urllib3's SSLError) before or while the reply arrived. api_call_with_retry
+# retries them, with pauses. Below it, the Kalshi client's connection library
+# reconnects up to 3 times when it could not open the connection (the network
+# connection, or its TLS handshake: TLSHandshakeError below), before any byte
+# of a request is sent, and sends a GET once more at once after a dropped
+# connection or a read timeout; it never retries a TLS error in a reply and
+# never sends a POST again (auth.build_client). A GET that drops or times out
+# twice reaches this check as a MaxRetryError raised from the second failure.
+# Retrying here is safe because every caller of api_call_with_retry is a
+# read-only GET; orders never go through it (see trader._submit_order_v2). A
+# certificate that fails its check is a TLS error too, so it is also tried
+# again: a read whose TLS handshake always fails gives up only after about 62
+# seconds of pauses (24 handshakes, 4 on each of the 6 tries), not at once.
 _urllib3_transient: tuple[type[BaseException], ...]
 try:
     # urllib3 ships as a dependency of the Kalshi SDK's rest client, but guard
     # the import so this leaf module stays importable if that ever changes.
-    from urllib3.exceptions import ProtocolError, ReadTimeoutError
+    from urllib3.exceptions import (
+        NewConnectionError,
+        ProtocolError,
+        ReadTimeoutError,
+        SSLError,
+    )
 
-    _urllib3_transient = (ProtocolError, ReadTimeoutError)
+    class TLSHandshakeError(NewConnectionError):
+        """
+        The TLS handshake of a new connection failed, so nothing of the request was sent.
+
+        auth.build_client's connections raise it in place of the handshake's
+        own error (a TLS error, a reset or a stall). As a NewConnectionError it
+        is a failure to open the connection, which urllib3 reconnects after
+        for every method, an order included, just as for a refused connection.
+        """
+
+    _urllib3_transient = (ProtocolError, ReadTimeoutError, SSLError, TLSHandshakeError)
 except ImportError:  # pragma: no cover - urllib3 is always present in practice
     _urllib3_transient = ()
 
@@ -105,9 +136,13 @@ _TRANSIENT_NETWORK_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 # How far up an exception's __cause__/__context__ chain to look for a transient
-# transport error. urllib3 wraps IncompleteRead in ProtocolError, and callers
-# may wrap further; a shallow bounded walk catches those without risking a
-# pathological loop on a deeply chained exception.
+# transport error. urllib3 raises most failed requests as a MaxRetryError
+# from the error behind it (a ProtocolError, ReadTimeoutError or SSLError, a
+# connection error raised from the operating system's own, or a
+# TLSHandshakeError raised from the handshake's own error), wraps
+# IncompleteRead in ProtocolError, and callers may wrap further; a shallow
+# bounded walk catches those without risking a pathological loop on a deeply
+# chained exception.
 _CAUSE_CHAIN_DEPTH = 5
 
 # Retry policy: 6 attempts total (1 initial + 5 retries), backoff doubling
@@ -483,9 +518,15 @@ def api_call_with_retry(fn: Callable, *args, **kwargs):
 
     Retryable = HTTP 429 or 5xx as reported by the exception, OR a transient
     transport-level failure with no status at all (connection reset, truncated
-    body, read timeout — see _is_transient_network_error). Any other exception
-    is re-raised on the first occurrence. On the final attempt, even a retryable
-    error is re-raised so callers see a real failure rather than an infinite loop.
+    body, read timeout, TLS error — see _is_transient_network_error). Below
+    it, the client's connection library reconnects up to 3 times when it
+    could not open the connection (the network connection or its TLS
+    handshake), before any byte of the request is sent, and sends a GET once
+    more at once after a dropped connection or a read timeout
+    (auth.build_client); every other retry of a read is this one's, with its
+    pauses. Any other exception is re-raised on the first occurrence. On the
+    final attempt, even a retryable error is re-raised so callers see a real
+    failure rather than an infinite loop.
 
     Only read-only market-data calls go through this wrapper; order submission
     deliberately does not (retrying a fill-or-kill order could double-fill a

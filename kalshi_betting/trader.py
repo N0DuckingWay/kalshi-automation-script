@@ -132,7 +132,10 @@ Notes:
     429 raises like any other error reply. The one stated exception is the
     unwind's follow-up (_rollback_no_leg): a new order for the contracts the
     first unwind's reply says are still open, never a resend of the first,
-    sized only from that reply and sent at most once per pair.
+    sized only from that reply and sent at most once per pair. Nor loosen
+    auth.build_client's urllib3 retry setting or its TLS-handshake wrapper,
+    under which the connection library never sends a POST again
+    (tests/test_auth.py::TestClientSendsEachRequestOnce pins both).
 
     Position reads (_position_count) ARE retried, since a read cannot trade;
     do not make reads and submissions alike in either direction. Two reads
@@ -881,8 +884,10 @@ def _build_no_order_v2(leg: _Leg) -> dict:
     """
     return {
         "ticker": leg.market.ticker,
-        # Client-generated idempotency key — lets a human match a log line to
-        # an order in the account when a submission outcome is ambiguous
+        # A new id for each order, made here — lets a human match a log line
+        # to an order in the account when a submission outcome is ambiguous.
+        # Whether Kalshi refuses a second order with the same id is not known,
+        # so it does not make sending an order twice safe
         "client_order_id": str(uuid.uuid4()),
         "side": _V2_LEG_SIDE["buy_no"],
         "price": _format_price(_v2_limit_price("buy_no", leg.price_dollars, leg.market)),
@@ -928,7 +933,7 @@ def _build_yes_order_v2(leg: _Leg) -> dict:
     """
     return {
         "ticker": leg.market.ticker,
-        # Client-generated idempotency key — see _build_no_order_v2
+        # A new id for each order, made here — see _build_no_order_v2
         "client_order_id": str(uuid.uuid4()),
         "side": _V2_LEG_SIDE["buy_yes"],
         "price": _format_price(_v2_limit_price("buy_yes", leg.price_dollars, leg.market)),
@@ -982,7 +987,8 @@ def _build_rollback_order_v2(no_leg: _Leg, count: int) -> dict:
     """
     return {
         "ticker": no_leg.market.ticker,
-        # Client-generated idempotency key — see _build_no_order_v2
+        # A new id for each order, made here — see _build_no_order_v2; the
+        # unwind's reply is trusted only if it names this id or none
         "client_order_id": str(uuid.uuid4()),
         "side": _V2_LEG_SIDE["close_no"],
         # The top of THIS market's grid: the bid buys back from every seller,
@@ -1281,9 +1287,10 @@ def _read_position(client: Any, ticker: str) -> float:
 
     The single place the positions wire format is decoded, so the retried
     (_position_count) and single-shot (_position_count_once) readers can never
-    drift apart in how they interpret a page. This function performs exactly
-    ONE HTTP GET and does not swallow anything — its callers decide what a
-    failure means.
+    drift apart in how they interpret a page. This function makes ONE call
+    (an HTTP GET, which the client's connection library may send once more at
+    once if the connection drops or the reply times out; auth.build_client)
+    and does not swallow anything — its callers decide what a failure means.
 
     Uses the raw-response variant + JSON parsing because the pinned SDK's
     MarketPosition model requires legacy integer fields the API stopped
@@ -1320,13 +1327,20 @@ def _read_position(client: Any, ticker: str) -> float:
 
 def _position_count_once(client: Any, ticker: str) -> float | None:
     """
-    Single-shot, deliberately UNRETRIED signed position read for one ticker.
+    Single-shot signed position read for one ticker, never retried with backoff.
 
     Same parse as _position_count (both go through _read_position) but with no
-    backoff at all: exactly one request, then success or None. It exists for
-    callers whose latency budget is bounded by something other than the read —
-    the same reasoning _await_transfer_settlement uses for its single-shot
-    balance reads. Both callers run inside the window where the NO leg may be
+    backoff at all: one call, then success or None. The client's connection
+    library may send that call once more at once, with no pause, if the
+    connection drops or the reply times out (auth.build_client), most often on
+    a kept-open connection Kalshi closes just as the request goes out (one it
+    closed earlier is replaced before anything is sent). A TLS error in the
+    reply is never re-sent, nor is a 429 retried, so either fails the read at
+    once: the NO leg's re-read then reads unknown, and the pair ends in
+    manual_review with the NO leg possibly unhedged.
+    It exists for callers whose latency budget is bounded by something other
+    than the read — the same reasoning _await_transfer_settlement uses for its
+    single-shot balance reads. Both callers run inside the window where the NO leg may be
     filled and is certainly unhedged, because the YES leg has not been
     submitted yet: _confirm_v2_no_mapping's mapping check, and _execute_one's
     ledger-lag re-read on an ambiguous NO leg. api_call_with_retry can hold a
@@ -2721,8 +2735,8 @@ def _confirm_v2_no_mapping(
     sent. After one confirmation (_V2_NO_MAPPING_CONFIRMED) it does nothing
     for the rest of the process, for every market and pair, unless the
     mapping has been disproven (below). Its reads (_position_count_once) are
-    single-shot, never retried, because they happen while the NO position
-    is unhedged.
+    single-shot, never retried with backoff, because they happen while the NO
+    position is unhedged.
 
     Outcomes:
       * change of -no_leg.count: confirmed; remember it for the rest of the
