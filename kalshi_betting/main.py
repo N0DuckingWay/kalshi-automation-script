@@ -2860,9 +2860,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # "manual_review": the trader could not tell what a leg did (see
     # reporter.TradeResult) and sent no follow-up order. It needs a person as
     # urgently as a failed rollback, so both are counted in one alert. A
-    # pair stopped by a disproof of the V2 NO-leg mapping sent nothing and
-    # comes back "failed", so it is not counted here; the disproving pair's
-    # manual_review is what returns EXIT_TRADES_NEED_ATTENTION.
+    # pair stopped by a disproof of the V2 NO-leg mapping, or because a
+    # starting position could not be read, sent nothing and comes back
+    # "failed", so it is not counted here; a disproving pair's manual_review
+    # is what returns EXIT_TRADES_NEED_ATTENTION.
     n_unknown  = sum(1 for r in results if r.status == "manual_review")
     message = (f"Submitted {n_ok} of {len(results)} order pair(s) successfully. "
                f"{n_rolled} rolled back, {n_orphaned} rollback failure(s), "

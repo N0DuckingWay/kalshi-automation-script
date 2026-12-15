@@ -1777,10 +1777,11 @@ V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS = (1.0, 2.0, 4.0)
 # While the V2 NO-leg mapping is neither confirmed nor disproven in a process,
 # trader.execute_trades runs pairs one at a time, so a wrong mapping costs one
 # wrong-side position rather than one per pair already in flight. A pair can
-# finish without a verdict (its NO leg killed or ambiguous, or the check
-# unable to read the account), and when position reads keep failing every
-# pair would do so behind about two minutes of retried reads, so the phase is
-# bounded in TIME: once it has lasted this many seconds, the pair still
+# finish without a verdict (its NO leg killed or ambiguous, a starting
+# position unread so nothing was sent, or the check unable to read the
+# account), and when position reads keep failing every pair would do so
+# behind about a minute of retried reads (its NO leg's starting read), so the
+# phase is bounded in TIME: once it has lasted this many seconds, the pair still
 # running is no longer waited for and the rest start together, each still
 # checking its own fill (operator decision, 2026-09-28). A time bound rather
 # than a count of pairs without a verdict, because killed NO legs cost one
@@ -1794,9 +1795,10 @@ V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS = (1.0, 2.0, 4.0)
 # 2026-09-28). Three hundred seconds covers a first pair behind such reads
 # (~105 s to a verdict) plus two or three killed legs at that speed, and
 # dozens of killed legs at normal speed (operator decision, 2026-09-28). When
-# every position read fails at once, pairs take ~2 min each, so about 3 run
-# alone before the rest start: 7 pairs take ~10-13 min instead of ~2, and 30
-# pairs ~15 min, inside the scheduler's four-hour
+# every position read fails at once, each pair is refused after its NO leg's
+# starting read, about 1 min, so about 5 run alone before the rest start,
+# TRADER_MAX_WORKERS (8) at a time: 7 pairs take about 6 min instead of ~2,
+# and 30 pairs about 9 min, inside the scheduler's four-hour
 # SCHEDULER_JOB_TIMEOUT_SECONDS even after the longest market fetch (about
 # 2 hours 30 minutes). When every reply stalls instead, each retried read
 # takes about 13 minutes (KALSHI_REQUEST_TIMEOUT_SECONDS), so the first pair

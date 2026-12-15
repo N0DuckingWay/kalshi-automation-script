@@ -61,27 +61,29 @@ Purpose:
     an HTTP 409 error, which _submit_order_v2 returns as "canceled"
     (_is_fok_kill).
 
-    A pair can add to a pair the account already holds (scanner.pair_held:
-    the same two tickers, the same side on each). Just before its NO leg is
-    sent, the trader checks that each leg buys the side held on its market
-    and that both positions still read exactly the held count; otherwise (a
-    position that could not be read included) it sends nothing
-    (_add_on_mismatch). Every alert that has the position read before the
-    pair — the ORPHANED POSITION and "could NOT be attributed" CRITICALs,
-    both disproof CRITICALs and their list of earlier unchecked pairs — names
-    what the account held there when that was not zero, in plain words ("30
-    NO contracts", _held_words), and says to put the position back to it
-    rather than close it out (_pre_pair_note, _restore_remedy): closing it
-    out would close the older contracts too. The worker-crash CRITICAL in
-    execute_trades has no such reading; for an add-on it names the held
-    pair's count instead.
+    A pair can add to a pair the account already holds (scanner.pair_held: the
+    same two tickers, the same side on each). Just before its NO leg is sent,
+    the trader checks that each leg buys the side held on its market and that
+    both positions still read exactly the held count; otherwise it sends
+    nothing (_add_on_mismatch). A position that could not be read stops any
+    pair, an add-on included, just before that check. Every alert that has the
+    position read before the pair — the ORPHANED POSITION and "could NOT be
+    attributed" CRITICALs, both disproof CRITICALs and their list of earlier
+    unchecked pairs — names what the account held there when that was not
+    zero, in plain words ("30 NO contracts", _held_words), and says to put the
+    position back to it rather than close it out (_pre_pair_note,
+    _restore_remedy): closing it out would close the older contracts too. The
+    worker-crash CRITICAL in execute_trades has no such reading; for an add-on
+    it names the held pair's count instead.
 
     An exception from a submission does not prove the order failed (a
     timeout can arrive after the fill), so the outcome is then judged from
     the account's position: by how it CHANGED, never by what it holds. Both
     tickers' positions are read before either order is sent and compared
     with a reading taken after the exception, so an unrelated holding on the
-    same ticker is never mistaken for this order.
+    same ticker is never mistaken for this order. A pair whose starting
+    position on either market could not be read (or did not read as a
+    finite number) sends nothing.
 
     The write pacer adds no wait before the YES leg: a pair's NO leg waits for
     two free tokens and holds the second, so the YES leg is sent at once. An
@@ -400,7 +402,7 @@ _V2_NO_MAPPING_CONFIRMED = False
 # there before the pair — _restore_remedy), so the bot must not keep opening
 # positions on the same mapping for the rest of the run. Only a new process
 # clears it; like the confirmation latch it is never persisted, so the
-# next scheduled run (07:00 or 21:00 Pacific) starts clear.
+# next scheduled run (config.SCHEDULER_RUN_TIMES) starts clear.
 # Each run the defaults server's Confirm and trade starts is a new process too,
 # so both disproof CRITICALs (the mapping check's and the ambiguous NO leg's)
 # name every way a real-money run starts: the scheduler daemon, main.py by
@@ -1311,24 +1313,39 @@ def _read_position(client: Any, ticker: str) -> float:
 
     Returns:
         float: Signed contract count (0 when the account holds nothing in this
-            ticker; may be fractional because position_fp is float-parsed).
+            ticker; may be fractional because position_fp is float-parsed,
+            and not finite when the listing sends something like "nan").
 
     Raises:
-        Exception: Any transport, HTTP (ApiException on non-2xx) or parse
-            error. Callers translate this into "state unknown".
+        ValueError: When the listing names the ticker on more than one row, or
+            gives its count as a JSON true or false; neither tells the
+            position. The error is not a passing network failure, so
+            _position_count's retry gives up at once.
+        Exception: Any other transport, HTTP (ApiException on non-2xx) or
+            parse error. Callers translate this into "state unknown".
     """
     data = fetch_json_page(
         client.get_positions_without_preload_content, ticker=ticker
     )
-    for pos in data.get("market_positions") or []:
-        if pos.get("ticker") == ticker:
-            # position_fp is the signed contract count the API now sends;
-            # fall back to the legacy integer field if it ever reappears
-            raw = pos.get("position_fp")
-            if raw is None:
-                raw = pos.get("position")
-            return float(raw)
-    return 0.0
+    rows = [pos for pos in data.get("market_positions") or []
+            if pos.get("ticker") == ticker]
+    if not rows:
+        return 0.0
+    if len(rows) > 1:
+        # Which row is the position cannot be told (scanner.get_held_positions
+        # keeps such a market's count unknown too)
+        raise ValueError(f"the positions listing has {len(rows)} rows for {ticker}")
+    # position_fp is the signed contract count the API now sends; fall back
+    # to the legacy integer field if it ever reappears
+    raw = rows[0].get("position_fp")
+    if raw is None:
+        raw = rows[0].get("position")
+    if isinstance(raw, bool):
+        # float() would read a JSON true as 1 and false as 0, but neither is
+        # a count
+        raise ValueError(
+            f"the position on {ticker} is a JSON {'true' if raw else 'false'}, not a count")
+    return float(raw)
 
 
 def _position_count_once(client: Any, ticker: str) -> float | None:
@@ -1398,8 +1415,9 @@ def _position_count(client: Any, ticker: str) -> float | None:
     the project's no-retry rule covers order submission only, and retrying a
     GET cannot duplicate a trade. Without the retry a single transient 429 here
     reads as "state unknown" and escalates a recoverable ambiguity into a
-    rollback or manual_review. The single-shot sibling _position_count_once is
-    for the two callers that cannot afford the backoff (see its docstring).
+    rollback or manual_review and, before a pair, stops it unsent. The
+    single-shot sibling _position_count_once is for the two callers that
+    cannot afford the backoff (see its docstring).
 
     Args:
         client (Any): Authenticated KalshiClient from auth.build_client().
@@ -1449,14 +1467,34 @@ def _fill_delta(before: float | None, after: float | None) -> float | None:
     return after - before
 
 
+def _position_unread(position: float | None) -> bool:
+    """
+    Say whether a position reading is missing or not a usable number.
+
+    A read that failed gives None, and the positions listing can send
+    something like "nan", which parses to a number that is not finite. Both
+    count as unread: _execute_one sends no pair whose starting position on
+    either market is unread, and the remedy texts (_flat_before) word an
+    unread reading as they word a flat one.
+
+    Args:
+        position (float | None): A signed position as _position_count or
+            _position_count_once returned it.
+
+    Returns:
+        bool: True when the reading is None or not a finite number.
+    """
+    return position is None or not math.isfinite(position)
+
+
 def _flat_before(before: float | None) -> bool:
     """
     Say whether a market read flat before this pair, or could not be read.
 
     A reading that is not a finite number (the positions listing sent
-    something like "nan") counts as unread. The remedy texts treat an unread
-    reading like a flat one, so their words are exactly what they are for a
-    pair on a market the account did not hold.
+    something like "nan") counts as unread (_position_unread). The remedy
+    texts treat an unread reading like a flat one, so their words are
+    exactly what they are for a pair on a market the account did not hold.
 
     Args:
         before (float | None): The market's signed position read before this
@@ -1466,7 +1504,7 @@ def _flat_before(before: float | None) -> bool:
         bool: True when the reading is None, not a finite number, or within
             _DELTA_EPS of zero.
     """
-    return before is None or not math.isfinite(before) or abs(before) < _DELTA_EPS
+    return _position_unread(before) or abs(before) < _DELTA_EPS
 
 
 def _held_words(position: float | None) -> str:
@@ -1486,7 +1524,7 @@ def _held_words(position: float | None) -> str:
             contracts" ("1 NO contract" for one) otherwise; "an unreadable
             position" for None or a reading that is not a finite number.
     """
-    if position is None or not math.isfinite(position):
+    if _position_unread(position):
         return "an unreadable position"
     if abs(position) < _DELTA_EPS:
         return "nothing"
@@ -2718,7 +2756,9 @@ def _note_unchecked_no_leg(ticker: str, before_no: float | None) -> None:
     Args:
         ticker (str): The NO leg's market's ticker.
         before_no (float | None): That market's position read before the
-            pair's NO order, or None when the read failed.
+            pair's NO order. _execute_one never passes None now, since it
+            sends no pair whose starting position is unread; None (a failed
+            read) is still handled, as flat, for any other caller.
     """
     _V2_UNCHECKED_NO_LEGS.append(ticker)
     if not _flat_before(before_no):
@@ -2792,8 +2832,10 @@ def _confirm_v2_no_mapping(
         no_leg (_Leg): The NO leg from _ordered_legs: its market's ticker is
             read and no_leg.count is the expected change.
         before_no (float | None): The NO leg's market's position read before
-            the NO leg was sent, or None if that read failed (then no change
-            is knowable and the trade goes on without remembering a result).
+            the NO leg was sent. None (a failed read) makes no change
+            knowable, so the check goes on without remembering a result;
+            _execute_one never passes None, since it sends nothing when a
+            starting position is unread.
 
     Returns:
         TradeResult | None: None to go on to the YES leg (confirmed, already
@@ -2911,8 +2953,9 @@ def _add_on_mismatch(spec: TradeSpec, no_leg: _Leg, yes_leg: _Leg,
     +count on a YES market), read just before the NO leg is sent. Beside a
     lone leg, the other market is new and must still hold nothing. A
     position that could not be read, or that did not read as a finite number
-    (the positions listing sent something like "nan"), counts as changed. An
-    ordinary pair (pair_held is None) is never refused here.
+    (the positions listing sent something like "nan"), counts as changed
+    (_execute_one refuses such a pair before calling this). An ordinary pair
+    (pair_held is None) is never refused here.
 
     Args:
         spec (TradeSpec): The trade about to be sent; its pair says which held
@@ -2952,7 +2995,7 @@ def _add_on_mismatch(spec: TradeSpec, no_leg: _Leg, yes_leg: _Leg,
             expected = -held.count if leg.side == "no" else held.count
         else:
             expected = 0.0
-        if before is None or not math.isfinite(before):
+        if _position_unread(before):
             return f"the position on {leg.market.ticker} could not be read"
         if abs(before - expected) >= _DELTA_EPS:
             if leg.market.ticker not in held_sides:
@@ -2961,6 +3004,36 @@ def _add_on_mismatch(spec: TradeSpec, no_leg: _Leg, yes_leg: _Leg,
             return (f"{leg.market.ticker} now holds {_held_words(before)};"
                     f" the held pair had {_held_words(expected)}")
     return None
+
+
+def _unread_start_refusal(spec: TradeSpec, ticker: str) -> TradeResult:
+    """
+    End a pair, unsent, whose starting position on one market could not be read.
+
+    _execute_legs calls it when a starting read failed or did not give a
+    finite number (_position_unread), before anything is sent and before any
+    place on the write pacer is taken. It logs one WARNING, after the failed
+    read's own "Position lookup failed" WARNING when the read raised.
+
+    Args:
+        spec (TradeSpec): The pair that is not sent.
+        ticker (str): The market whose position could not be read.
+
+    Returns:
+        TradeResult: status "failed", error "not sent: the position on
+            <ticker> could not be read before the pair; nothing submitted".
+    """
+    logging.warning(
+        "Not sending '%s' (A=%s B=%s): the position on %s could not be read"
+        " before the pair. Nothing was sent.",
+        spec.pair.canonical_title, spec.pair.market_a.ticker,
+        spec.pair.market_b.ticker, ticker,
+    )
+    return TradeResult(
+        spec=spec, status="failed",
+        error=(f"not sent: the position on {ticker} could not be read before the"
+               " pair; nothing submitted"),
+    )
 
 
 def _execute_one(client: Any, spec: TradeSpec) -> TradeResult:
@@ -2986,6 +3059,15 @@ def _execute_one(client: Any, spec: TradeSpec) -> TradeResult:
     fill (DR-63/DR-64), and the second reading decides. The NO leg's re-read
     is single-shot (_position_count_once); the YES leg's is retried like the
     read beside it, since a failed re-read would leave the NO leg unhedged.
+
+    Both starting positions must be read: when either read fails or does not
+    give a finite number (_position_unread), nothing is sent and the pair is
+    "failed", "not sent: the position on KX-B could not be read before the
+    pair; nothing submitted" (_unread_start_refusal), since an unclear
+    outcome could then never be judged. The NO leg's market is read and
+    checked first, so when it is unread the YES leg's market is not read at
+    all. This comes before the add-on check below and before any place on
+    the write pacer is taken.
 
     A pair that adds to a held pair or a lone held leg (scanner.pair_held) is
     checked after those two reads and before anything is sent
@@ -3042,7 +3124,8 @@ def _execute_one(client: Any, spec: TradeSpec) -> TradeResult:
     Returns:
         TradeResult: status "executed", "failed" (including a pair stopped,
             with nothing sent, because the V2 NO-leg mapping was disproven
-            earlier in this process, or an add-on that no longer matched the
+            earlier in this process, because a starting position could not
+            be read, or because it is an add-on that no longer matched the
             held pair it adds to), "rolled_back", "rollback_failed" or
             "manual_review" (see reporter.TradeResult).
 
@@ -3106,13 +3189,22 @@ def _execute_legs(client: Any, spec: TradeSpec, writes: _PairWrites) -> TradeRes
     # unchanged) and the NO leg's re-read after a zero change (DR-64). The YES leg has no
     # pacer wait either: it uses the place the NO leg held for it (see
     # _PairWrites).
+    # Send nothing unless both starting positions were read: an unclear order
+    # outcome is judged by how the position changed from them, which an
+    # unread one would leave unknowable. Each is refused as soon as it is
+    # read, so an unread NO-leg start costs no YES-leg read (about a minute of
+    # retries in an outage). No pacer place has been taken yet.
     before_no = _position_count(client, no_leg.market.ticker)
+    if _position_unread(before_no):
+        return _unread_start_refusal(spec, no_leg.market.ticker)
     before_yes = _position_count(client, yes_leg.market.ticker)
+    if _position_unread(before_yes):
+        return _unread_start_refusal(spec, yes_leg.market.ticker)
 
     # An add-on buys only the pair it adds to: the NO leg on the market held
     # NO, the YES leg on the market held YES, and each market still holding
-    # what the run read at its start. Anything else sends nothing (a failed
-    # or unreadable read included); an ordinary pair is never refused here
+    # what the run read at its start. Anything else sends nothing; an
+    # ordinary pair is never refused here
     mismatch = _add_on_mismatch(spec, no_leg, yes_leg, before_no, before_yes)
     if mismatch is not None:
         logging.warning(
@@ -3418,11 +3510,13 @@ def execute_trades(client: Any, specs: list, dry_run: bool = False) -> list:
 
     A pair can also finish without a verdict: its NO leg killed, its NO POST
     raising (an uncertain leg the check never reaches, unless its position
-    moved in a way that disproves the mapping), its worker raising, or the
-    check unable to read the account; the next pair then runs alone in turn.
+    moved in a way that disproves the mapping), a starting position unread
+    (nothing sent), its worker raising, or the check unable to read the
+    account; the next pair then runs alone in turn.
     When position reads keep failing every pair would finish that way behind
-    about two minutes of retried reads when they fail at once (about 13
-    minutes each when every reply stalls), so the phase is bounded in time:
+    its NO leg's retried starting read: about a minute when the reads fail at
+    once, about 13 minutes when every reply stalls. So the phase is bounded
+    in time:
     once it has lasted config.V2_MAPPING_CHECK_SERIAL_BUDGET_SECONDS, the
     pair still running is no longer waited for, a WARNING is logged, and the
     rest start together, each still checking its own NO fill; a disproof
@@ -3454,8 +3548,9 @@ def execute_trades(client: Any, specs: list, dry_run: bool = False) -> list:
         list: List of TradeResult objects (from reporter.py), one per spec. Each
             result has status="executed" (both legs filled), "simulated" (dry
             run), "failed" (NO leg confirmed unfilled, or nothing sent — a
-            pair stopped after the V2 NO-leg mapping was disproven, or an
-            add-on that no longer matched the held pair it adds to),
+            pair stopped after the V2 NO-leg mapping was disproven, a pair
+            whose starting position could not be read, or an add-on that no
+            longer matched the held pair it adds to),
             "rolled_back" (YES leg
             confirmed unfilled, this pair's NO contracts sold back),
             "rollback_failed" (NO-leg unwind did not fill, or closed only
@@ -3828,7 +3923,7 @@ def _holding_problem(leg: Any, before: float | None) -> str | None:
     """
     holding = _plan_holding(leg)
     expected = holding if leg.side == "yes" else -holding
-    if before is None or not math.isfinite(before):
+    if _position_unread(before):
         return f"the position on {leg.ticker} could not be read"
     if abs(before - expected) >= _DELTA_EPS:
         return (f"{leg.ticker} now holds {_held_words(before)};"

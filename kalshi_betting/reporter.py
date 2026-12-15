@@ -195,7 +195,8 @@ class TradeResult:
             "simulated": dry run or dev mode; nothing was sent.
             "failed": the NO leg did not fill, or nothing was sent (a pair
                 stopped because the V2 NO-leg mapping was disproven earlier
-                in the run, or a pair adding to a held pair whose held
+                in the run, a pair whose position on either market could not
+                be read before it, or a pair adding to a held pair whose held
                 positions no longer matched it), so nothing of this pair is
                 open.
             "rolled_back": the NO leg filled, the YES leg did not, and this
@@ -211,7 +212,8 @@ class TradeResult:
                 pair's worker raised), so no
                 follow-up order was sent.
         error (Optional[str]): Error message when the leg(s) involved required
-            explanation, worded as "NO leg …"/"YES leg …" — every
+            explanation, worded as "NO leg …"/"YES leg …", or "not sent: …"
+            for a pair stopped before anything was sent — every
             non-"executed"/"simulated" status always sets this, and "executed"
             also sets it in the one case where the YES leg was ambiguous but
             its fill was confirmed by position delta (the error text says so).
