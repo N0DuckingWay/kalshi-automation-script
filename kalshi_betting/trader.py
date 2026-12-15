@@ -223,6 +223,7 @@ from ._http import (
 )
 from .auth import read_shard_balances
 from .config import (
+    ORDER_REPLY_REPR_MAX_CHARS,
     ORDER_WRITE_BURST,
     ORDER_WRITES_PER_SECOND,
     PRICE_EPSILON,
@@ -1081,11 +1082,16 @@ def _parse_fixed_point(payload: dict, key: str) -> Decimal | None:
     """
     Read a count field that may arrive as a fixed-point string or a raw number.
 
-    The V2 responses observed in the docs carry counts both ways — `fill_count`
-    as an integer and `fill_count_fp` as a fixed-point string (Get Orders shows
-    the _fp form) — and which one a given deployment sends is not yet verified
-    live. The _fp variant is preferred when present because it is the newer,
-    non-truncating representation. Decimal(str(v)) keeps float noise out.
+    Kalshi's V2 docs show counts both ways — `fill_count` as an integer and
+    `fill_count_fp` as a fixed-point string (Get Orders shows the _fp form) —
+    while the live order replies recorded so far carry `fill_count` only, as
+    a fixed-point string (see the Fill classification note in
+    docs/claude/known-gotchas/orders-and-v2.md). The _fp variant is preferred
+    when present because it is the newer, non-truncating representation.
+    Decimal(str(v)) keeps float noise out. This lenient reader classifies the
+    unwind (_v2_fill_status) and reads sales' replies (_sale_fill_count) and
+    those of the human-run order-path probe; the buy legs read both count
+    fields, which must agree, through _fill_count_fields.
 
     Args:
         payload (dict): The order object from a V2 response.
@@ -1107,77 +1113,312 @@ def _parse_fixed_point(payload: dict, key: str) -> Decimal | None:
     return None
 
 
+def _shown_reply_value(value: Any) -> str:
+    """
+    Show a value from Kalshi's order reply in a reason or a log line, capped.
+
+    The value is whatever Kalshi sent, so its repr() is cut at
+    config.ORDER_REPLY_REPR_MAX_CHARS characters and marked "…(truncated)";
+    any plausible count or status is shown whole, exactly as repr() shows it.
+
+    Args:
+        value (Any): A count field's or the status's value, as parsed from
+            the reply's JSON.
+
+    Returns:
+        str: repr(value), cut when it is longer than the cap. Never raises.
+    """
+    text = repr(value)
+    if len(text) > ORDER_REPLY_REPR_MAX_CHARS:
+        return text[:ORDER_REPLY_REPR_MAX_CHARS] + "…(truncated)"
+    return text
+
+
+def _fill_count_fields(order: dict) -> tuple[Decimal | None, tuple[str, ...]]:
+    """
+    Read the fill count an order reply's count fields agree on, and name any
+    of them that cannot be read.
+
+    A V2 order reply can carry the fill count twice: `fill_count` (a number,
+    or a fixed-point string such as "6.00"; the live replies recorded so far
+    carry this one only, see the Fill classification note in
+    docs/claude/known-gotchas/orders-and-v2.md) and `fill_count_fp` (a
+    fixed-point string). This reads each one present. It is the one place
+    the two fields are compared: the buy legs' reader (_v2_fill_status)
+    calls it for the count, and both that reader and the unwind's
+    (_unwind_reply_check) call it through _strict_fill_count for the doubt.
+
+    A field that parses to a number that is not finite (NaN, an infinity)
+    counts like two fields that disagree, since no real count reads that
+    way: the count is None, whatever the other field says. A field that
+    cannot be parsed at all (null, a bool, text, a list or a dict) is only
+    named, and the other field's count stands.
+
+    Args:
+        order (dict): The order object from the reply.
+
+    Returns:
+        tuple[Decimal | None, tuple[str, ...]]: The count the readable fields
+            give (the one readable field's, or the two's when they agree), or
+            None when no field present can be read as a finite number, two
+            readable fields disagree, or a field parses to a number that is
+            not finite; and the names of the fields present that cannot be
+            read as a finite number, in the order fill_count_fp, fill_count.
+            Never raises.
+    """
+    counts = []
+    unreadable = []
+    not_finite = False
+    for key in ("fill_count_fp", "fill_count"):
+        if key not in order:
+            continue
+        raw = order[key]
+        value = None
+        # A bool is not a count, though str(True) would not parse anyway
+        if raw is not None and not isinstance(raw, bool):
+            try:
+                value = Decimal(str(raw))
+            except (ArithmeticError, TypeError, ValueError):
+                value = None
+        if value is None:
+            unreadable.append(key)
+        elif not value.is_finite():
+            unreadable.append(key)
+            not_finite = True
+        else:
+            counts.append(value)
+    if not_finite or not counts or (len(counts) == 2 and counts[0] != counts[1]):
+        return None, tuple(unreadable)
+    return counts[0], tuple(unreadable)
+
+
+def _strict_fill_count(order: dict) -> tuple[Decimal | None, str | None]:
+    """
+    Read an order reply's fill count, refusing any doubt between its fields.
+
+    Here a count field that is present but cannot be read as a finite
+    number, or two readable fields that disagree (_fill_count_fields), means
+    the count is unknown. The unwind's reader (_unwind_reply_check) takes its
+    count from this, since the unwind's follow-up is sized from it. The buy
+    legs (_v2_fill_status) use its reason when they refuse a reply (see
+    there). Sales read the fields leniently (_sale_fill_count, through
+    _parse_fixed_point, which takes the first readable one).
+
+    Args:
+        order (dict): The order object from the reply.
+
+    Returns:
+        tuple[Decimal | None, str | None]: The fill count both fields agree
+            on (or the one that is present) and None; or None and a short
+            plain reason, when neither field is present, either one present
+            cannot be read as a finite number, or the two differ. Never
+            raises.
+    """
+    doubt = (
+        "its fill count is missing, unreadable or given twice with two"
+        f" values (fill_count_fp={_shown_reply_value(order.get('fill_count_fp'))},"
+        f" fill_count={_shown_reply_value(order.get('fill_count'))})"
+    )
+    # The count the readable fields agree on, and the fields that cannot be read
+    count, unreadable = _fill_count_fields(order)
+    if count is None or unreadable:
+        return None, doubt
+    return count, None
+
+
+def _status_doubt(order: dict, fill: Decimal, count: int) -> str | None:
+    """
+    Say why an order reply's status does not fit its fill count, if it does not.
+
+    Every order this check serves is finished the moment it is answered:
+    the buy legs are fill-or-kill and the unwind is immediate-or-cancel, so
+    none of them can rest on the book. When the reply's order object carries
+    a `status`, it should therefore be "executed" for a fill of the whole
+    count and "canceled" for anything less. Kalshi's order statuses are
+    "resting", "canceled" and "executed" (the pinned SDK's OrderStatus, and
+    scanner._ORDER_STATUSES); any other value, or the wrong one of those
+    two, means the reply is not what the bot understands. A reply with no
+    `status` passes (the live replies recorded so far had none; see the Fill
+    classification note in docs/claude/known-gotchas/orders-and-v2.md). The
+    unwind's reader (_unwind_reply_check) does not count a reply that fails
+    this; the buy legs (_v2_fill_status) refuse a zero fill that fails it
+    and only warn about a full fill that does (see there).
+
+    Args:
+        order (dict): The order object from the reply.
+        fill (Decimal): The finite fill count read from it
+            (_fill_count_fields; on the unwind, through _strict_fill_count).
+        count (int): How many contracts the order asked for. >= 1.
+
+    Returns:
+        str | None: A short plain reason the status does not fit, or None
+            when there is no `status` or it fits. Never raises.
+    """
+    if "status" not in order:
+        return None
+    expected = "executed" if fill == count else "canceled"
+    if order["status"] == expected:
+        return None
+    return (f"its status {_shown_reply_value(order['status'])} is not {expected!r}"
+            f" for a fill of {fill} of {count}")
+
+
 def _v2_fill_status(
     data: dict, requested_count: int, *, part_fill_ok: bool = False,
+    label: str | None = None,
 ) -> str:
     """
     Read a V2 order reply as "executed" (all filled) or "canceled" (none).
 
     _execute_one branches on these two, and the unwind's reader
     (_unwind_fill_count, through _send_unwind) checks them against the reply
-    itself. A 2xx reply with a
-    fill count of zero is "canceled"; so is Kalshi's HTTP 409 kill of a
-    fill-or-kill order, which _submit_order_v2 converts before this runs.
+    itself. A 2xx reply whose fill count is the whole count is "executed",
+    and one whose fill count is zero is "canceled"; so is Kalshi's HTTP 409
+    kill of a fill-or-kill order, which _submit_order_v2 converts before
+    this runs.
 
-    Anything else (a part fill, or no readable fill count) is raised, never
-    guessed. On a buy leg it is logged at CRITICAL, and the exception sends
-    _execute_one to check the account's position. On the unwind, where a
-    part fill is a normal outcome (it is immediate-or-cancel), the caller
-    passes part_fill_ok and a fill count strictly between zero and the count
-    is logged at WARNING instead; _send_unwind then reads that count, with
-    stricter checks of its own (_unwind_fill_count), from the reply
-    _submit_order_v2 hands it. A missing or
-    out-of-range count is still CRITICAL there. Never add a part-fill status
-    here: this reader also classifies the buy legs, where a part fill must
-    raise so the position change decides.
+    A buy leg (fill-or-kill, so it fills in full or not at all) is read by
+    the count its readable count fields give (_fill_count_fields), and its
+    reply is checked with the unwind reader's two checks: that no count
+    field is present but unreadable and the two fields do not disagree
+    (_strict_fill_count), and that a `status`, if the reply sends one, fits
+    the count, "canceled" for zero and "executed" for the whole count
+    (_status_doubt). What a failed check does depends on the count, because
+    a raise sends the leg to the position check, and what that costs
+    differs:
+    - Two readable count fields that disagree, or a field that parses to a
+      number that is not finite (NaN, an infinity), always raise: the reply
+      does not say which happened, and no real count reads that way.
+    - A zero fill raises on any doubt (a status other than "canceled", or a
+      count field that cannot be read). When the reply was honest, that
+      costs two position reads and a pause of about a second, since the
+      position check then reaches the same result; and a kill read wrongly
+      would unwind a NO leg whose YES leg had filled, or abandon a NO leg
+      that had filled.
+    - A full fill is trusted on its count, with one WARNING naming a status
+      other than "executed" or a count field that cannot be parsed at all
+      (null, a bool, text, a list or a dict). A raise there would, on the
+      NO leg, find the position moved by the whole count and unwind it, so
+      a drift in Kalshi's reply format (a status the bot does not know,
+      sent on every fill) would buy every pair's NO leg and sell it
+      straight back, so no pair would ever be completed.
+    A reply with no `status` is read on its count alone (the live replies
+    recorded so far had none; see the Fill classification note in
+    docs/claude/known-gotchas/orders-and-v2.md).
+
+    Anything else (a part fill, no readable fill count, or one of the
+    raises above) is raised, never guessed. On a buy leg it is logged at
+    CRITICAL, and the exception sends _execute_one to check the account's
+    position. On the unwind, where a part fill is a normal outcome (it is
+    immediate-or-cancel), the caller passes part_fill_ok: the count is read
+    from the first readable count field (_parse_fixed_point), and a fill
+    count strictly between zero and the count is logged at WARNING instead;
+    _send_unwind then reads that count, with the two checks above and
+    stricter ones of its own (_unwind_fill_count), from the reply
+    _submit_order_v2 hands it. A missing or out-of-range count is still
+    CRITICAL there. Never add a part-fill status here: this reader also
+    classifies the buy legs, where a part fill must raise so the position
+    change decides.
 
     Args:
         data (dict): The parsed V2 response body. The order object may be
             wrapped under an "order" key or sent flat; both are accepted.
         requested_count (int): Contract count the order asked for. >= 1.
         part_fill_ok (bool): Keyword-only. True only for the unwind
-            (_send_unwind, through _submit_order_v2): a finite fill count
+            (_send_unwind, through _submit_order_v2): the reply's two checks
+            are left to the unwind's own reader, and a finite fill count
             strictly between zero and requested_count is logged at WARNING
             rather than CRITICAL. It still raises.
+        label (str | None): Keyword-only. Which order the reply answers
+            (its ticker, side and client_order_id, from _submit_order_v2),
+            named in the CRITICAL line and in a buy leg's full-fill WARNING.
+            None names no order.
 
     Returns:
         str: "executed" when the full count filled, "canceled" when nothing did.
 
     Raises:
         ValueError: When the fill count is missing, unparseable, or is a
-            partial fill — deliberately routing a buy leg into the
-            position-lookup disambiguation path, and an unwind to
-            _send_unwind's reading of what it closed (_unwind_fill_count).
+            partial fill, or, on a buy leg, the two count fields disagree, a
+            field is not a finite number, or a zero fill comes with a status
+            other than "canceled" or a count field that cannot be read —
+            deliberately routing a buy leg into the position-lookup
+            disambiguation path, and an unwind to _send_unwind's reading of
+            what it closed (_unwind_fill_count).
     """
     inner = data.get("order")
     order = inner if isinstance(inner, dict) else data
+    # The first readable count field: the unwind is classified on it (its
+    # own reader then checks the same reply strictly), and the logs name it
     fill = _parse_fixed_point(order, "fill_count")
-    if fill is not None:
-        if fill == requested_count:
-            return "executed"
-        if fill == 0:
-            return "canceled"
-        # is_finite first: comparing a NaN Decimal with < raises
-        if part_fill_ok and fill.is_finite() and 0 < fill < requested_count:
-            logging.warning(
-                "V2 unwind closed part of its count (fill_count=%s, requested=%d):"
-                " an immediate-or-cancel order fills what is for sale and cancels"
-                " the rest",
-                fill, requested_count,
-            )
-            raise ValueError(
-                f"Unclassifiable V2 order response: fill_count={fill},"
-                f" requested={requested_count}"
-            )
+    # Which order the reply answers, for the log lines
+    named = f" for {label}" if label else ""
+    # Why a buy leg's reply is not taken at its word, when it is not
+    doubt = None
+    if part_fill_ok:
+        if fill is not None:
+            if fill == requested_count:
+                return "executed"
+            if fill == 0:
+                return "canceled"
+            # is_finite first: comparing a NaN Decimal with < raises
+            if fill.is_finite() and 0 < fill < requested_count:
+                logging.warning(
+                    "V2 unwind closed part of its count (fill_count=%s, requested=%d):"
+                    " an immediate-or-cancel order fills what is for sale and cancels"
+                    " the rest",
+                    fill, requested_count,
+                )
+                raise ValueError(
+                    f"Unclassifiable V2 order response: fill_count={fill},"
+                    f" requested={requested_count}"
+                )
+    else:
+        # The count the readable count fields give (None when two disagree,
+        # one is not a finite number, or none can be read), and the fields
+        # that cannot be read
+        count, unreadable = _fill_count_fields(order)
+        if count is not None and count in (0, requested_count):
+            # A status that does not fit the count, with its reason
+            status_doubt = _status_doubt(order, count, requested_count)
+            if count == requested_count:
+                # A full fill is trusted on its count: a raise would unwind a
+                # filled NO leg on every pair if the reply format drifted
+                doubts = [f"its {key} ({_shown_reply_value(order[key])}) cannot be"
+                          " read as a count" for key in unreadable]
+                if status_doubt is not None:
+                    doubts.append(status_doubt)
+                if doubts:
+                    logging.warning(
+                        "V2 order reply%s taken as a full fill on its readable fill"
+                        " count (fill_count=%s, requested=%d) although %s; this reply"
+                        " was not checked against the account's position",
+                        named, count, requested_count, " and ".join(doubts),
+                    )
+                return "executed"
+            # A zero fill is a kill only when nothing in the reply doubts it:
+            # when the reply was honest, the position check reaches the same
+            # result after two reads and a pause
+            if not unreadable and status_doubt is None:
+                return "canceled"
+            doubt = "; ".join(reason for reason in (
+                _strict_fill_count(order)[1] if unreadable else None, status_doubt,
+            ) if reason is not None)
+        elif count is None and ("fill_count_fp" in order or "fill_count" in order):
+            # Two readable count fields that disagree, a field that is not a
+            # finite number, or count fields none of which can be read
+            doubt = _strict_fill_count(order)[1]
+    because = f"; {doubt}" if doubt is not None else ""
     logging.critical(
-        "V2 order response could not be classified (fill_count=%s, requested=%d,"
-        " response keys=%s, order keys=%s) — raising: on a buy leg the account's"
+        "V2 order response%s could not be classified (fill_count=%s, requested=%d,"
+        " response keys=%s, order keys=%s%s) — raising: on a buy leg the account's"
         " position change decides the outcome; on the unwind the pair is"
         " reported rollback_failed.",
-        fill, requested_count, sorted(data.keys()), sorted(order.keys()),
+        named, fill, requested_count, sorted(data.keys()), sorted(order.keys()), because,
     )
     raise ValueError(
-        f"Unclassifiable V2 order response: fill_count={fill}, requested={requested_count}"
+        f"Unclassifiable V2 order response: fill_count={fill},"
+        f" requested={requested_count}{because}"
     )
 
 
@@ -1289,13 +1530,18 @@ def _submit_order_v2(
 
     Returns:
         str: "executed" (full fill) or "canceled" (killed with no fill — a 2xx
-            with a fill count of zero, or the exchange's kill response to a
-            fill_or_kill body).
+            with a fill count of zero (on a buy leg, only when the reply does
+            not contradict itself; see _v2_fill_status), or the exchange's
+            kill response to a fill_or_kill body).
 
     Raises:
         ApiException: On any other error reply, and on every error reply to
             the immediate_or_cancel unwind.
-        ValueError: A reply whose fill count is missing or partial, raised as
+        ValueError: A reply whose fill count is missing or partial, or a buy
+            leg's reply whose two count fields disagree, one of which is not
+            a finite number, or whose zero fill comes with a status other
+            than "canceled" or a count field that cannot be read (see
+            _v2_fill_status), raised as
             _UnclassifiableV2Response with the reply attached (_execute_one
             then checks the position on a buy leg; _send_unwind reads the
             count on the unwind, from reply_out). A 2xx reply that is not JSON raises
@@ -1337,7 +1583,12 @@ def _submit_order_v2(
             return "canceled"
         raise
     try:
-        return _v2_fill_status(data, requested, part_fill_ok=part_fill_ok)
+        # Classify the reply, naming the order in any line it logs
+        return _v2_fill_status(
+            data, requested, part_fill_ok=part_fill_ok,
+            label=(f"ticker={body['ticker']} side={body['side']}"
+                   f" client_order_id={body['client_order_id']}"),
+        )
     except ValueError as exc:
         # Re-raised with the same message, still a ValueError, carrying the
         # body: only the unwind's caller reads it, to count what a partial
@@ -1699,46 +1950,6 @@ def _restore_remedy(ticker: str, before: float | None) -> str:
             " account held there before this pair; do not close it to 0)")
 
 
-def _strict_unwind_fill(order: dict) -> Decimal | None:
-    """
-    Read an unwind reply's fill count, refusing any doubt between its fields.
-
-    A V2 order reply can carry the fill count twice: `fill_count` (a number,
-    or a fixed-point string such as "6.00" as on the live unwind reply of
-    2026-12-03) and `fill_count_fp` (a fixed-point string). The buy legs and
-    sales read them leniently (_parse_fixed_point takes the first readable
-    one). The unwind's follow-up is sized from this count, so here a field
-    that is present but unreadable, or two readable fields that disagree,
-    means the count is unknown. Only the unwind's reader
-    (_unwind_reply_fill) calls this.
-
-    Args:
-        order (dict): The order object from the unwind's reply.
-
-    Returns:
-        Decimal | None: The fill count both fields agree on (or the one that
-            is present), or None when neither is present, either one present
-            cannot be read as a number, or the two differ. Never raises.
-    """
-    values = []
-    for key in ("fill_count_fp", "fill_count"):
-        if key not in order:
-            continue
-        raw = order[key]
-        # A bool is not a count, though str(True) would not parse anyway
-        if raw is None or isinstance(raw, bool):
-            return None
-        try:
-            values.append(Decimal(str(raw)))
-        except (ArithmeticError, TypeError, ValueError):
-            return None
-    if not values or not all(v.is_finite() for v in values):
-        return None
-    if len(values) == 2 and values[0] != values[1]:
-        return None
-    return values[0]
-
-
 def _unwind_reply_check(
     outcome: str | BaseException, count: int, reply: Any, client_order_id: str | None,
 ) -> tuple[Decimal | None, str | None]:
@@ -1753,14 +1964,19 @@ def _unwind_reply_check(
     - a `client_order_id` in the reply must be the one this order was sent
       with;
     - the fill count must be readable, with its two fields agreeing
-      (_strict_unwind_fill), and from 0 up to `count`;
+      (_strict_fill_count), and from 0 up to `count`;
     - it must match what _submit_order_v2 made of the reply: the whole count
       for "executed", 0 for "canceled", and strictly between for the error
       it raises on a part fill (_UnclassifiableV2Response);
     - a `status` in the order object must be "executed" for a full fill and
-      "canceled" for anything less (immediate-or-cancel leaves nothing
-      resting, so "resting", "pending" or any other value means the reply
-      is not what this reader understands).
+      "canceled" for anything less (_status_doubt: immediate-or-cancel
+      leaves nothing resting, so "resting", "pending" or any other value
+      means the reply is not what this reader understands).
+    The buy legs' reader (_v2_fill_status) uses the same two checks,
+    through the same two functions: on a full fill it warns about a count
+    field that cannot be read, or a status that does not fit, but still
+    refuses two readable fields that disagree, or one that is not a finite
+    number (see there).
     `remaining_count` is not checked: what the exchange puts there after an
     immediate-or-cancel order cancels its rest is unverified.
 
@@ -1793,13 +2009,11 @@ def _unwind_reply_check(
                     f"its client_order_id {obj['client_order_id']!r} is not the"
                     f" one sent ({client_order_id})"
                 )
-        fill = _strict_unwind_fill(order)
+        # The fill count, only when its two fields do not disagree and every
+        # count field present is readable
+        fill, doubt = _strict_fill_count(order)
         if fill is None:
-            return None, (
-                "its fill count is missing, unreadable or given twice with two"
-                f" values (fill_count_fp={order.get('fill_count_fp')!r},"
-                f" fill_count={order.get('fill_count')!r})"
-            )
+            return None, doubt
         if not 0 <= fill <= count:
             return None, f"its fill count {fill} is outside 0 to {count}"
         # What _submit_order_v2 made of the same reply must agree
@@ -1810,14 +2024,10 @@ def _unwind_reply_check(
                       or (outcome == "canceled" and fill == 0))
         if not agrees:
             return None, f"its fill count {fill} does not match how the order was read"
-        # An order that is not finished is not counted
-        if "status" in order:
-            expected = "executed" if fill == count else "canceled"
-            if order["status"] != expected:
-                return None, (
-                    f"its status {order['status']!r} is not {expected!r} for a"
-                    f" fill of {fill} of {count}"
-                )
+        # An order whose status says it is not finished is not counted
+        doubt = _status_doubt(order, fill, count)
+        if doubt is not None:
+            return None, doubt
         return fill, None
     except Exception:
         return None, "the reply could not be read"

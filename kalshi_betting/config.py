@@ -1708,7 +1708,8 @@ V2_ORDER_PATH                 = "/trade-api/v2/portfolio/events/orders"
 # this account), and taker_at_cross leaves that order alone. What the endpoint
 # reports for the bot's cancelled order has not been observed; the trader
 # handles each shape through its existing paths. Nothing filled is an ordinary
-# non-fill. On a buy leg, part filled or an error response goes to the
+# non-fill (on a buy leg, when its reply does not contradict itself;
+# trader._v2_fill_status). On a buy leg, part filled or an error response goes to the
 # position-delta check (a part fill the account shows ends as manual_review).
 # On the unwind, a part fill its 2xx reply counts in whole contracts gets one
 # follow-up unwind for the rest, and an error response is rollback_failed.
@@ -1726,6 +1727,14 @@ V2_SELF_TRADE_PREVENTION_TYPE = "taker_at_cross"
 # bot cannot name is no proof that nothing filled.
 V2_FOK_KILL_HTTP_STATUS       = 409
 V2_FOK_KILL_ERROR_CODE        = "fill_or_kill_insufficient_resting_volume"
+
+# Most characters of a value from Kalshi's order reply (a count field or a
+# status, as repr() shows it) that the trader repeats in a reason or a log line
+# when it does not trust the reply (trader._shown_reply_value); a longer one is
+# cut and marked "…(truncated)". The value is whatever Kalshi sent, so without
+# a cap one odd reply could make a log line many KB long. 60 characters show
+# any plausible count or status whole.
+ORDER_REPLY_REPR_MAX_CHARS = 60
 
 # The price, as a dollar string, of the V2 reduce-only bid that unwinds a
 # filled NO leg (market_b of a time-series pair, the later contract — see

@@ -119,11 +119,11 @@ Notes:
     naming the counts, as it always has. Their REMEDIES still differ, and only
     the kill test is shared: that step's ask is meant to be unfillable, so it
     folds a complete fill into the same FAIL, and it reports the account from a
-    single un-refreshed read (a residual, below). All three are stricter than
-    trader._v2_fill_status, which reads only fill_count and so cannot see a
-    surprise confined to remaining_count. A 2xx body that is not a JSON
-    OBJECT at all (`"accepted"`, `[]`, `123`, `true`, `null`) is handled one
-    step earlier, by _non_object_body_fail: the fill readers would raise
+    single un-refreshed read (a residual, below). All three read
+    remaining_count, which trader._v2_fill_status never reads, so they see a
+    surprise confined to it that the live path cannot. A 2xx body that is not
+    a JSON OBJECT at all (`"accepted"`, `[]`, `123`, `true`, `null`) is
+    handled one step earlier, by _non_object_body_fail: the fill readers would raise
     AttributeError out of a real, possibly-filled submission, killing the probe
     before it could read the position or warn about it (DR-58). That guard
     restores the position read and the warning, NOT the reduce-only close —
@@ -561,8 +561,11 @@ def _fill_counts(data: dict) -> tuple:
     """
     Read a V2 response's fill_count and remaining_count as Decimals.
 
-    Mirrors the live path's parsing (trader._parse_fixed_point: prefer the _fp
-    string variant, Decimal never float, tolerate the "order"-wrapped shape).
+    Parses as trader._parse_fixed_point does (prefer the _fp string variant,
+    Decimal never float, tolerate the "order"-wrapped shape), as the live path
+    does for the unwind's classification and for sales. The live buy legs
+    read more strictly (trader._fill_count_fields: both fields, which must
+    agree, and the status on a zero fill), which the probe does not check.
     Unparseable or absent counts return None — the caller must treat that as
     "we cannot tell what happened", never as a non-fill, exactly as
     trader._v2_fill_status raises rather than guesses on the live path.
@@ -985,8 +988,8 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
          to collapse into "not filled" and, with a lagging ledger, print
          "killed unfilled and the account is still flat" and exit NEUTRAL
          while a real fraction of a contract was open (DR-20). Judging on
-         BOTH counts is deliberately stricter than trader._v2_fill_status,
-         which reads fill_count alone — see the comment at the test.
+         BOTH counts is deliberately stricter on remaining_count than
+         trader._v2_fill_status, which never reads it — see the comment at the test.
       4. Re-read the position. PASS half one iff it went NEGATIVE, which is
          Kalshi's unified-ledger convention for a NO position. A position of
          exactly 0 after a reported full fill is read ONCE more, after
@@ -1166,16 +1169,18 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
         # count still remaining. Anything else is an invariant violation and is
         # exactly what this probe exists to catch before real size flows.
         # ATTRIBUTION, precisely, because the FAIL below quotes it: trader's
-        # _v2_fill_status reads ONLY fill_count, so it raises — rather than
-        # guess a status — on a PARTIAL or an OVER-fill, where fill_count is
-        # neither the requested count nor zero. It never reads remaining_count
-        # at all, so a STALE REMAINDER (fill_count == count with a non-zero
-        # remaining_count) books as "executed" there, and a kill whose
-        # remaining_count is not the full count books as "canceled". This test
-        # reads BOTH counts, so the probe deliberately holds a STRICTER
-        # contract than the live reader on exactly those two shapes: an
-        # unexpected remaining_count is itself a finding on the one gate that
-        # decides whether the bot stays on V2, and the sibling
+        # _v2_fill_status reads the fill count (and, on a buy leg, the
+        # status, which it refuses only on a zero fill), so it raises —
+        # rather than guess a status — on a PARTIAL or an OVER-fill, where
+        # fill_count is neither the requested count nor zero. It never reads
+        # remaining_count at all, so a STALE REMAINDER (fill_count == count
+        # with a non-zero remaining_count) books as "executed" there, and a
+        # kill whose remaining_count is not the full count books as
+        # "canceled", unless the reply's status, or its two count fields,
+        # contradict that. This test reads BOTH counts, so the probe deliberately
+        # holds a STRICTER contract than the live reader on exactly those two
+        # shapes: an unexpected remaining_count is itself a finding on the one
+        # gate that decides whether the bot stays on V2, and the sibling
         # _step_unfillable_ask has tested both counts since it was written, so
         # the two steps agree about what a kill is.
         conforming = filled or (fill == 0 and remaining == PROBE_COUNT)

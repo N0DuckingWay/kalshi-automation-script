@@ -2171,6 +2171,374 @@ class TestV2FillStatus:
         assert _v2_fill_status({"fill_count": 10}, 10) == "executed"
 
 
+def _recorded_buy_reply(fill: str, remaining: str) -> dict:
+    """
+    A V2 order reply shaped like the live buy-leg reply, with dummy ids:
+    flat, with fill_count and remaining_count as strings, and no status or
+    fill_count_fp (the reply v2_probe printed for a fill-or-kill NO buy on
+    2026-09-28; see the Fill classification note in
+    docs/claude/known-gotchas/orders-and-v2.md).
+    """
+    return {"average_fee_paid": "0.0100", "average_fill_price": "0.4100",
+            "client_order_id": "cid-1", "fill_count": fill, "order_id": "ord-1",
+            "remaining_count": remaining, "ts_ms": 1_700_000_000_000}
+
+
+class TestABuyLegReplyThatContradictsItself:
+    """SW-07: a buy leg's reply is checked with the same two checks the
+    unwind's reader applies: its two count fields, fill_count_fp and
+    fill_count, must not disagree, and neither may be present but unreadable
+    (trader._strict_fill_count); and a status, if the reply sends one, must
+    fit the count, "canceled" for zero and "executed" for the whole count
+    (trader._status_doubt). Kalshi's order statuses are "resting",
+    "canceled" and "executed" (the pinned SDK's OrderStatus).
+
+    What a failed check does depends on the count. Two readable count fields
+    that disagree, or a field that is not a finite number, always raise. A
+    zero fill raises on any doubt, so _execute_one judges the leg by its
+    position change instead of unwinding the NO leg at once (a YES leg read
+    as killed) or walking away from it (a NO leg read as killed); when the
+    reply was honest, that costs two position reads and a pause. A full
+    fill is trusted on its count, with one WARNING naming the order and the
+    doubt: a raise there would unwind every filled NO leg if Kalshi's reply
+    format drifted. A reply with no status, like the live ones recorded,
+    reads on its count alone, and the unwind's classification is
+    unchanged."""
+
+    @pytest.fixture
+    def post(self, monkeypatch):
+        """Mock of signed_request_json as imported into trader's namespace."""
+        mock = MagicMock()
+        monkeypatch.setattr(trader, "signed_request_json", mock)
+        return mock
+
+    @pytest.fixture
+    def slept(self, monkeypatch):
+        """Every pause the trader takes, recorded instead of slept."""
+        pauses: list = []
+        monkeypatch.setattr(trader.time, "sleep", pauses.append)
+        return pauses
+
+    @staticmethod
+    def _criticals(caplog) -> list[str]:
+        """Every CRITICAL line logged."""
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
+
+    @staticmethod
+    def _bodies(post) -> list[dict]:
+        """The body of every order sent, in order."""
+        return [call.kwargs["body"] for call in post.call_args_list]
+
+    @pytest.mark.parametrize("fp, plain", [
+        ("0.00", 5), ("5.00", 0), ("5.00", 4), ("0", "5.00"),
+    ])
+    @pytest.mark.parametrize("wrapped", [True, False], ids=["wrapped", "flat"])
+    def test_count_fields_that_disagree_raise(self, caplog, fp, plain, wrapped):
+        order = {"fill_count_fp": fp, "fill_count": plain}
+        with caplog.at_level(logging.CRITICAL), pytest.raises(ValueError) as exc_info:
+            _v2_fill_status({"order": order} if wrapped else order, 5)
+        assert (f"given twice with two values (fill_count_fp={fp!r}, fill_count={plain!r})"
+                in str(exc_info.value))
+        (line,) = self._criticals(caplog)
+        assert "could not be classified" in line
+        assert f"fill_count_fp={fp!r}, fill_count={plain!r}" in line
+
+    @staticmethod
+    def _warnings(caplog) -> list[str]:
+        """Every WARNING line logged."""
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+    @pytest.mark.parametrize("order", [
+        pytest.param({"fill_count_fp": "junk", "fill_count": 0}, id="fp-unreadable"),
+        pytest.param({"fill_count_fp": None, "fill_count": 0}, id="fp-null"),
+        pytest.param({"fill_count_fp": "NaN", "fill_count": "0.00"}, id="fp-nan"),
+        pytest.param({"fill_count_fp": "Infinity", "fill_count": 0}, id="fp-infinity"),
+        pytest.param({"fill_count_fp": "sNaN", "fill_count": 0}, id="fp-snan"),
+        pytest.param({"fill_count_fp": "0.00", "fill_count": "x"}, id="plain-unreadable"),
+        pytest.param({"fill_count_fp": "0.00", "fill_count": True}, id="plain-bool"),
+        pytest.param({"fill_count_fp": "0.00", "fill_count": "-Infinity"},
+                     id="plain-minus-infinity"),
+        pytest.param({"fill_count_fp": "0.00", "fill_count": "sNaN"}, id="plain-snan"),
+        pytest.param({"fill_count": "junk"}, id="only-field-unreadable"),
+    ])
+    def test_a_count_field_that_cannot_be_read_beside_a_zero_raises(self, order):
+        # A zero fill is a kill only when nothing in the reply doubts it
+        with pytest.raises(ValueError, match="missing, unreadable or given twice"):
+            _v2_fill_status({"order": order}, 5)
+
+    @pytest.mark.parametrize("key, order", [
+        pytest.param("fill_count_fp", {"fill_count_fp": "junk", "fill_count": 5},
+                     id="fp-unreadable"),
+        pytest.param("fill_count_fp", {"fill_count_fp": None, "fill_count": 5}, id="fp-null"),
+        pytest.param("fill_count_fp", {"fill_count_fp": [], "fill_count": "5.00"},
+                     id="fp-list"),
+        pytest.param("fill_count", {"fill_count_fp": "5.00", "fill_count": "x"},
+                     id="plain-unreadable"),
+        pytest.param("fill_count", {"fill_count_fp": "5.00", "fill_count": True},
+                     id="plain-bool"),
+        pytest.param("fill_count", {"fill_count_fp": "5.00", "fill_count": {}}, id="plain-dict"),
+    ])
+    def test_a_count_field_that_cannot_be_parsed_beside_a_full_count_is_executed(
+        self, caplog, key, order,
+    ):
+        # A full fill is trusted on its readable count, with one WARNING that
+        # names the field it could not read
+        with caplog.at_level(logging.WARNING):
+            assert _v2_fill_status({"order": order}, 5) == "executed"
+        (warning,) = self._warnings(caplog)
+        assert "taken as a full fill on its readable fill count" in warning
+        assert f"its {key} ({order[key]!r}) cannot be read as a count" in warning
+        assert "missing, unreadable or given twice" not in warning
+        assert "this reply was not checked against the account's position" in warning
+        assert self._criticals(caplog) == []
+
+    @pytest.mark.parametrize("order", [
+        pytest.param({"fill_count_fp": raw, "fill_count": "5.00"}, id=f"fp-{raw}")
+        for raw in ("NaN", "nan", "Infinity", "-Infinity", "inf", "sNaN")
+    ] + [
+        pytest.param({"fill_count_fp": "5.00", "fill_count": raw}, id=f"plain-{raw}")
+        for raw in ("NaN", "Infinity", "-inf", "sNaN")
+    ])
+    def test_a_count_field_that_is_not_a_finite_number_beside_a_full_count_raises(
+        self, caplog, order,
+    ):
+        # No real count reads as NaN or an infinity, so such a field counts
+        # like a second count that disagrees: the position change decides
+        with caplog.at_level(logging.WARNING), pytest.raises(
+            ValueError, match="missing, unreadable or given twice",
+        ):
+            _v2_fill_status({"order": order}, 5)
+        assert self._warnings(caplog) == []
+        assert len(self._criticals(caplog)) == 1
+
+    @pytest.mark.parametrize("status", [
+        "resting", "executed", "pending", "open",
+        # Not Kalshi's spelling, which is "canceled"
+        "cancelled", "Canceled", "", None,
+    ])
+    @pytest.mark.parametrize("zero", [0, "0.00"])
+    def test_a_zero_fill_with_another_status_raises(self, caplog, status, zero):
+        reply = {"order": {"fill_count": zero, "status": status}}
+        with caplog.at_level(logging.CRITICAL), pytest.raises(ValueError) as exc_info:
+            _v2_fill_status(reply, 5)
+        assert f"its status {status!r} is not 'canceled' for a fill of {zero} of 5" in str(
+            exc_info.value)
+        assert len(self._criticals(caplog)) == 1
+
+    @pytest.mark.parametrize("order", [
+        {"fill_count": 0, "status": "canceled"},
+        {"fill_count_fp": "0.00", "fill_count": "0", "status": "canceled"},
+    ])
+    def test_a_zero_fill_that_says_canceled_is_canceled(self, order):
+        assert _v2_fill_status({"order": order}, 5) == "canceled"
+
+    @pytest.mark.parametrize("reply", [
+        pytest.param(_recorded_buy_reply("0.00", "5.00"), id="recorded-shape"),
+        pytest.param(v2_resp(0), id="wrapped"),
+        pytest.param({"order": {"fill_count_fp": "0.00"}}, id="fp-only"),
+    ])
+    def test_a_zero_fill_with_no_status_is_canceled(self, reply, caplog):
+        # The live replies recorded so far carry no status: such a reply
+        # reads on its count alone
+        with caplog.at_level(logging.CRITICAL):
+            assert _v2_fill_status(reply, 5) == "canceled"
+        assert self._criticals(caplog) == []
+
+    @pytest.mark.parametrize("reply", [
+        pytest.param(_recorded_buy_reply("5.00", "0.00"), id="recorded-shape"),
+        pytest.param({"order": {"fill_count_fp": "5.00", "fill_count": 5}}, id="both-agree"),
+        pytest.param({"order": {"fill_count_fp": "5", "fill_count": "5.00"}},
+                     id="both-agree-spelled-apart"),
+        pytest.param({"order": {"fill_count_fp": "5.00", "fill_count": 5,
+                                "status": "executed"}}, id="says-executed"),
+    ])
+    def test_a_full_fill_that_agrees_with_itself_is_executed(self, reply, caplog):
+        with caplog.at_level(logging.WARNING):
+            assert _v2_fill_status(reply, 5) == "executed"
+        assert self._warnings(caplog) == [] and self._criticals(caplog) == []
+
+    def test_the_recorded_buy_reply_shape_reads_as_before(self, caplog):
+        # The live buy-leg reply's shape: a full count is a fill and "0.00" a
+        # kill, with nothing logged above INFO
+        with caplog.at_level(logging.WARNING):
+            assert _v2_fill_status(_recorded_buy_reply("5.00", "0.00"), 5) == "executed"
+            assert _v2_fill_status(_recorded_buy_reply("0.00", "5.00"), 5) == "canceled"
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    @pytest.mark.parametrize("status", ["filled", "Executed", None, "resting", "canceled", "ok"])
+    def test_a_full_fill_with_another_status_is_executed_with_one_warning(
+        self, caplog, status,
+    ):
+        # A full fill is trusted on its count: were Kalshi to add a status
+        # to every reply, a raise here would unwind every filled NO leg. The
+        # WARNING names the order it is about
+        label = "ticker=TICK-B side=ask client_order_id=cid-9"
+        with caplog.at_level(logging.WARNING):
+            assert _v2_fill_status(
+                {"order": {"fill_count": 5, "status": status}}, 5, label=label,
+            ) == "executed"
+        (warning,) = self._warnings(caplog)
+        assert warning.startswith(f"V2 order reply for {label} taken as a full fill")
+        assert f"its status {status!r} is not 'executed' for a fill of 5 of 5" in warning
+        assert "this reply was not checked against the account's position" in warning
+        assert self._criticals(caplog) == []
+
+    def test_kalshi_text_in_a_reason_is_capped(self, caplog):
+        # A value Kalshi sent is shown as repr() shows it, cut at
+        # config.ORDER_REPLY_REPR_MAX_CHARS characters when it is longer
+        cap = config.ORDER_REPLY_REPR_MAX_CHARS
+        long_status = "z" * 500
+        with caplog.at_level(logging.WARNING):
+            _v2_fill_status({"order": {"fill_count": 5, "status": long_status}}, 5)
+        (warning,) = self._warnings(caplog)
+        assert f"its status {repr(long_status)[:cap]}…(truncated) is not 'executed'" in warning
+        assert long_status not in warning
+        long_count = "9" * 500
+        _, doubt = trader._strict_fill_count({"fill_count_fp": "5", "fill_count": long_count})
+        assert f"fill_count={repr(long_count)[:cap]}…(truncated))" in doubt
+        # A short value is shown whole
+        assert trader._status_doubt({"status": "resting"}, Decimal(0), 5) == (
+            "its status 'resting' is not 'canceled' for a fill of 0 of 5")
+
+    @pytest.mark.parametrize("reply, outcome", [
+        ({"order": {"fill_count_fp": "0.00", "fill_count": 5}}, "canceled"),
+        ({"order": {"fill_count": 0, "status": "resting"}}, "canceled"),
+        ({"order": {"fill_count": 5, "status": "resting"}}, "executed"),
+    ])
+    def test_the_unwinds_classification_is_unchanged(self, reply, outcome):
+        # The unwind passes part_fill_ok: this reader still classifies it on
+        # the first readable count field, and the unwind's own reader then
+        # refuses the same reply, so no follow-up is sized from it
+        assert _v2_fill_status(reply, 5, part_fill_ok=True) == outcome
+        assert trader._unwind_reply_check(outcome, 5, reply, "cid-1")[0] is None
+
+    def test_the_buy_legs_and_the_unwind_share_each_check(self):
+        # One definition of each check, called by both readers
+        def called(fn):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            return {node.func.id for node in ast.walk(tree)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+
+        for fn in (trader._v2_fill_status, trader._unwind_reply_check):
+            assert {"_strict_fill_count", "_status_doubt"} <= called(fn), fn.__name__
+
+    def test_a_yes_reply_of_zero_that_says_resting_is_unwound_only_after_the_check(
+        self, post, slept, v2_mapping_confirmed,
+    ):
+        # Not a kill: the YES leg's position is read, read again after the
+        # pause while unchanged, and only then is the NO leg unwound
+        post.side_effect = [v2_resp(5), {"order": {"fill_count": 0, "status": "resting"}},
+                            v2_resp(5)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-A", 0), ("TICK-A", 0),
+        ))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == "rolled_back"
+        assert client.get_positions_without_preload_content.call_count == 4
+        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        bodies = self._bodies(post)
+        assert [(b["ticker"], b.get("reduce_only", False)) for b in bodies] == [
+            ("TICK-B", False), ("TICK-A", False), ("TICK-B", True)]
+        assert "its status 'resting' is not 'canceled' for a fill of 0 of 5" in result.error
+
+    def test_a_yes_reply_of_zero_that_says_resting_is_executed_when_the_position_moved(
+        self, post, slept, v2_mapping_confirmed,
+    ):
+        # The YES leg had filled: the pair is complete, and nothing is unwound
+        post.side_effect = [v2_resp(5), {"order": {"fill_count": 0, "status": "resting"}}]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-A", 5),
+        ))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == "executed"
+        assert post.call_count == 2
+        assert slept == []
+
+    @pytest.mark.parametrize("counts", [
+        pytest.param({"fill_count_fp": "0.00", "fill_count": 5}, id="fp-says-none"),
+        pytest.param({"fill_count_fp": "5.00", "fill_count": 0}, id="fp-says-all"),
+    ])
+    def test_a_no_reply_whose_counts_disagree_is_unwound_when_the_position_moved(
+        self, post, slept, v2_mapping_confirmed, counts,
+    ):
+        # The NO leg had filled: it is unwound, and the YES leg is never sent
+        post.side_effect = [{"order": counts}, v2_resp(5)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-B", -5),
+        ))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == "rolled_back"
+        assert [(b["ticker"], b.get("reduce_only", False)) for b in self._bodies(post)] == [
+            ("TICK-B", False), ("TICK-B", True)]
+        assert "given twice with two values" in result.error
+
+    @pytest.mark.parametrize("counts", [
+        pytest.param({"fill_count_fp": "0.00", "fill_count": 5}, id="fp-says-none"),
+        pytest.param({"fill_count_fp": "5.00", "fill_count": 0}, id="fp-says-all"),
+    ])
+    def test_a_no_reply_whose_counts_disagree_fails_only_after_the_check(
+        self, post, slept, v2_mapping_confirmed, counts,
+    ):
+        # The NO leg had not filled: "failed" only once its position read
+        # unchanged twice, and nothing more is sent
+        post.side_effect = [{"order": counts}]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-B", 0), ("TICK-B", 0),
+        ))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == "failed"
+        assert "NO leg error" in result.error
+        assert client.get_positions_without_preload_content.call_count == 4
+        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert post.call_count == 1
+
+    def test_a_no_reply_of_a_full_fill_with_another_status_goes_on_to_the_yes_leg(
+        self, post, slept, caplog,
+    ):
+        # The NO leg's reply says it filled, under a status the bot does not
+        # know: it is taken as a fill (the first-fill mapping check then reads
+        # the NO position at -5), the YES leg goes out, and nothing is unwound
+        post.side_effect = [{"order": {"fill_count": 5, "status": "filled"}}, v2_resp(5)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-B", -5),
+        ))
+        with caplog.at_level(logging.WARNING):
+            result = _execute_one(client, make_spec(x=5))
+        assert result.status == "executed"
+        no_body, yes_body = self._bodies(post)
+        assert [(b["ticker"], b.get("reduce_only", False)) for b in (no_body, yes_body)] == [
+            ("TICK-B", False), ("TICK-A", False)]
+        assert self._criticals(caplog) == []
+        (warning,) = [w for w in self._warnings(caplog)
+                      if "taken as a full fill on its readable fill count" in w]
+        # It names the order the reply answers
+        assert (f"for ticker=TICK-B side={no_body['side']}"
+                f" client_order_id={no_body['client_order_id']} taken") in warning
+        assert slept == []
+
+    def test_a_no_reply_whose_full_count_disagrees_with_its_other_count_is_unwound(
+        self, post, slept, v2_mapping_confirmed, caplog,
+    ):
+        # The residual this rule keeps: two readable counts that disagree
+        # raise even when one is the full count, so a NO leg that had filled
+        # is judged by its position and unwound. Were Kalshi's two fields to
+        # disagree on every fill, every NO leg would be bought and sold back
+        post.side_effect = [{"order": {"fill_count_fp": "5.00", "fill_count": 4}}, v2_resp(5)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-B", -5),
+        ))
+        with caplog.at_level(logging.WARNING):
+            result = _execute_one(client, make_spec(x=5))
+        assert result.status == "rolled_back"
+        assert [(b["ticker"], b.get("reduce_only", False)) for b in self._bodies(post)] == [
+            ("TICK-B", False), ("TICK-B", True)]
+        (critical,) = self._criticals(caplog)
+        assert "could not be classified" in critical
+        assert "(fill_count_fp='5.00', fill_count=4)" in critical
+        # It names the order the reply answers
+        assert "V2 order response for ticker=TICK-B side=" in critical
+
+
 class TestIsFokKill:
     """_is_fok_kill recognises exactly one response: HTTP 409 whose JSON body
     carries the fill-or-kill kill code under ["error"]["code"]."""
@@ -3282,13 +3650,16 @@ class TestTheUnwindsOneFollowUp:
         assert result.status == "rolled_back"
         assert [b["count"] for b in self._unwinds(post)] == ["139.00", "133.00"]
 
-    def test_the_buy_legs_still_read_the_count_fields_leniently(self):
-        # Only the unwind is strict: the buy legs' reader still takes
-        # fill_count_fp first and skips a field it cannot read
-        assert _v2_fill_status({"order": {"fill_count_fp": "5.00", "fill_count": 4}}, 5) == (
-            "executed")
-        assert _v2_fill_status({"order": {"fill_count_fp": "junk", "fill_count": 0}}, 5) == (
-            "canceled")
+    def test_the_buy_legs_refuse_the_same_count_fields(self):
+        # The buy legs check the two count fields with the unwind's own
+        # reader (TestABuyLegReplyThatContradictsItself), so they refuse two
+        # fields that disagree, and a field that cannot be read beside a
+        # zero; the lenient reader the sales use still takes fill_count_fp
+        # first and skips a field it cannot read
+        for order in ({"fill_count_fp": "5.00", "fill_count": 4},
+                      {"fill_count_fp": "junk", "fill_count": 0}):
+            with pytest.raises(ValueError):
+                _v2_fill_status({"order": order}, 5)
         assert trader._parse_fixed_point(
             {"fill_count_fp": "1.00", "fill_count": 4}, "fill_count") == Decimal("1.00")
 
