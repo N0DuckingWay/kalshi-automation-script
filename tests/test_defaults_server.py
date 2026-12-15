@@ -8375,6 +8375,155 @@ class TestAttention:
                   result=_result(exit_code=exit_code, finished_at="2026-12-15T16:05:00Z"))
         assert _app()._attention().text == notice.text
 
+    # Pairs and sales a run lists, each saying whether it sent an order (sent)
+    _UNREAD = ("not sent: the position on RAIN-B could not be read before the pair;"
+               " nothing submitted")
+    _PAIR_REFUSED = _trade("failed", error=_UNREAD, sent=False)
+    # A unit case: a run whose pair is stopped by the disproof latch also has
+    # the disproving pair, which ends manual_review, so a real one is never
+    # clean. It stands here for any pair refused before its first order
+    _PAIR_STOPPED = _trade("failed", sent=False, error=(
+        "NO leg not sent: V2 NO-leg mapping disproven earlier in this run; nothing submitted"))
+    _SALE_REFUSED = {"title": "Pair", "status": "not_sold", "legs": [], "sent": False,
+                     "error": "not sent: KX-A now holds 3 YES contracts; the plan holds 5"
+                              " YES contracts"}
+    _SALE_UNFILLED = {"title": "Pair", "status": "not_sold", "legs": [], "sent": True,
+                      "error": "the sale order filled nothing"}
+
+    @staticmethod
+    def _newer_clean_run(started_by: str, exit_code: int, **changes) -> None:
+        """
+        Leave a real-money run that ended cleanly after the 2 PM run that needed attention.
+
+        Args:
+            started_by (str): "server" (a run folder, read by _folder_last_run)
+                or "scheduler" (a scheduled run's record and result, read by
+                _scheduled_record_last_run).
+            exit_code (int): Its clean exit code.
+            **changes: Fields of its result (see _result).
+        """
+        result = _result(exit_code=exit_code, submission_started=True, **changes)
+        if started_by == "scheduler":
+            _scheduled_run("20261214T230000Z", run_id="0000000b",
+                           finished="2026-12-14T23:05:00Z", exit_code=exit_code,
+                           result=result)
+        else:
+            _disk_run("bbbbbbbbbbbbbbbb", started="20261215T160000Z",
+                      result={**result, "finished_at": "2026-12-15T16:05:00Z"})
+
+    @pytest.mark.parametrize("started_by", ["server", "scheduler"])
+    @pytest.mark.parametrize("exit_code", [config.EXIT_OK, config.EXIT_TIME_SERIES_SKIPPED])
+    @pytest.mark.parametrize("listed", [
+        # It began sending, but stopped every pair before its first order
+        pytest.param({"trades": [_PAIR_REFUSED, _PAIR_STOPPED]}, id="every-pair-refused"),
+        # The same with sales: a held market no longer held what it was planned on
+        pytest.param({"sales": [_SALE_REFUSED]}, id="every-sale-refused"),
+        pytest.param({"trades": [_PAIR_REFUSED], "sales": [_SALE_REFUSED]},
+                     id="every-pair-and-sale-refused")])
+    def test_a_newer_clean_run_that_sent_nothing_it_listed_leaves_it_in_place(
+            self, started_by, exit_code, listed):
+        # A run that stopped every pair and sale it lists before its first
+        # order says nothing about the account
+        _scheduled_attention()
+        self._newer_clean_run(started_by, exit_code, **listed)
+        notice = _app()._attention()
+        assert notice is not None
+        assert notice.text == f"The last real-money run ({self._AT_2_PM}){self._NEEDS_ATTENTION}"
+
+    @pytest.mark.parametrize("started_by", ["server", "scheduler"])
+    @pytest.mark.parametrize("listed", [
+        pytest.param({"trades": [_trade("executed", sent=True), _PAIR_REFUSED]},
+                     id="one-pair-sent-one-refused"),
+        # A NO leg that was sent and did not fill was still sent
+        pytest.param({"trades": [_PAIR_REFUSED, _trade(
+            "failed", error="NO leg FoK not filled: status=canceled", sent=True)]},
+            id="one-pair-sent-unfilled"),
+        pytest.param({"sales": [_SALE_REFUSED, _SALE_UNFILLED]}, id="one-sale-sent-unfilled"),
+        pytest.param({"trades": [_PAIR_REFUSED], "sales": [
+            {"title": "Pair", "status": "sold", "legs": [], "error": None, "sent": True}]},
+            id="one-sale-sent-every-pair-refused")])
+    def test_a_newer_clean_run_with_one_order_sent_clears_it(self, started_by, listed):
+        _scheduled_attention()
+        self._newer_clean_run(started_by, config.EXIT_OK, **listed)
+        assert _app()._attention() is None
+
+    @pytest.mark.parametrize("started_by", ["server", "scheduler"])
+    @pytest.mark.parametrize("listed", [
+        pytest.param({"trades": [{k: v for k, v in _PAIR_STOPPED.items() if k != "sent"}]},
+                     id="pair"),
+        pytest.param({"sales": [{k: v for k, v in _SALE_REFUSED.items() if k != "sent"}]},
+                     id="sale")])
+    def test_a_result_with_no_sent_field_reads_every_pair_and_sale_as_sent(
+            self, started_by, listed):
+        # A result written by older code says nothing of what each pair or
+        # sale sent: each reads as sent, so a clean run that lists one clears
+        # the warning
+        _scheduled_attention()
+        self._newer_clean_run(started_by, config.EXIT_OK, **listed)
+        assert _app()._attention() is None
+
+    _MISSING = object()
+
+    @pytest.mark.parametrize("value, sent", [
+        (True, True), (False, False), (_MISSING, True), (None, False), (0, False),
+        (1, False), ("no", False), ("false", False), ("true", False), ([], False),
+        ({}, False)])
+    def test_a_missing_field_or_true_reads_as_sent_and_anything_else_as_not(
+            self, tmp_path, value, sent):
+        # No sent field (a result written by older code) reads as sent; a
+        # value that is not true or false (a damaged file) reads as not sent
+        record = _result(trades=[_trade("failed", sent=value)],
+                         sales=[{**self._SALE_REFUSED, "sent": value}])
+        if value is self._MISSING:
+            del record["trades"][0]["sent"], record["sales"][0]["sent"]
+        path = tmp_path / "result.json"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        result = defaults_server._read_result_file(path)
+        assert result.state == "ok"
+        assert result.record["trades"][0]["sent"] is sent
+        assert result.record["sales"][0]["sent"] is sent
+
+    @pytest.mark.parametrize("started_by", ["server", "scheduler"])
+    @pytest.mark.parametrize("value", [None, 1, "true", "yes"])
+    def test_a_newer_clean_run_whose_sent_is_damaged_leaves_it_in_place(
+            self, started_by, value):
+        # A pair or sale whose sent is neither true nor false reads as having
+        # sent nothing, so it never clears the warning
+        _scheduled_attention()
+        self._newer_clean_run(started_by, config.EXIT_OK,
+                              trades=[_trade("executed", sent=value)],
+                              sales=[{**self._SALE_UNFILLED, "sent": value}])
+        notice = _app()._attention()
+        assert notice is not None
+        assert notice.text == f"The last real-money run ({self._AT_2_PM}){self._NEEDS_ATTENTION}"
+
+    def test_what_a_run_writes_is_what_the_warning_reads(self):
+        # The result main.py writes through the reporter, read back here: a
+        # run whose one pair was stopped before its first order leaves the
+        # warning in place; the same run with a second pair that was sent
+        # clears it
+        reporter = importlib.import_module("kalshi_betting.reporter")
+
+        def pair(sent: bool):
+            return reporter.TradeRecord(
+                status="failed", error=self._UNREAD, pair_type="time_series",
+                title="Will it rain by Friday?", a=None, b=None, cost_with_fees=None,
+                profit_if_won=None, sent=sent)
+
+        _scheduled_attention()
+        record = _scheduled_run("20261214T230000Z", run_id="0000000b",
+                                finished="2026-12-14T23:05:00Z", exit_code=config.EXIT_OK)
+        report = reporter.RunReport(dry_run=False,
+                                    started_at=datetime(2026, 12, 14, 23, 0, tzinfo=UTC),
+                                    submission_started=True, trades=[pair(False)])
+        reporter.write_run_report(record.with_suffix(".result.json"), report, config.EXIT_OK)
+        notice = _app()._attention()
+        assert notice is not None
+        assert notice.text == f"The last real-money run ({self._AT_2_PM}){self._NEEDS_ATTENTION}"
+        report.trades.append(pair(True))
+        reporter.write_run_report(record.with_suffix(".result.json"), report, config.EXIT_OK)
+        assert _app()._attention() is None
+
     @pytest.mark.parametrize("result", [b"\x00garbage", None])
     def test_a_newer_run_whose_result_cannot_be_read_leaves_it_in_place(self, result):
         # An exit 0 run whose result is damaged or missing cannot show what it
@@ -10595,3 +10744,30 @@ class TestScheduler:
             "Bought 88 × Will &lt;X&gt; ship? (Before April / Before May) — $66.19",
             "Rolled back: 88 × Will &lt;X&gt; ship? (Before April / Before May)"]
         assert "Run failed (exit 1)" in rows[1][2]
+
+    def test_a_failed_pair_that_sent_nothing_says_not_sent(self):
+        # A pair stopped before its first order had no order to fill: its
+        # line says so. One whose NO leg was sent and did not fill, and one
+        # in a result with no sent field (written by older code), say "Not
+        # filled"
+        leg = {"ticker": "KX-A", "market": "Will X ship?: Will X ship — Before April",
+               "side": "yes", "count": 88, "price": 0.4}
+        trade = {"status": "failed", "a": leg,
+                 "b": {**leg, "ticker": "KX-B",
+                       "market": "Will X ship?: Will X ship — Before May", "side": "no"}}
+        _scheduled_run("20261204T200000Z", finished="2026-12-04T20:05:00Z", exit_code=0,
+                       result=_result(exit_code=0, submission_started=True, trades=[
+                           {**trade, "sent": False, "error": "not sent: the position on KX-B"
+                            " could not be read before the pair; nothing submitted"},
+                           {**trade, "sent": True,
+                            "error": "NO leg FoK not filled: status=canceled"},
+                           {**trade, "error": "NO leg FoK not filled: status=canceled"}]))
+        page = _get(_app(), "/scheduler").body
+        [row] = re.findall(r'<tr><td class="when">.*?</td><td class="when">.*?</td>'
+                           r'<td>(.*?)</td></tr>', page)
+        assert re.findall(r"<li[^>]*>(.*?)</li>", row) == [
+            "Not sent: 88 × Will X ship? (Before April / Before May)",
+            "Not filled: 88 × Will X ship? (Before April / Before May)",
+            "Not filled: 88 × Will X ship? (Before April / Before May)"]
+        # Its tooltip still gives the reason in full
+        assert "could not be read before the pair; nothing submitted" in row
