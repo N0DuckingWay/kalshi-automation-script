@@ -2167,10 +2167,12 @@ SCHEDULER_RUN_TIMES = DailyRuns(
     times=tuple((hour, 0) for hour in range(1, 24)), timezone=SCHEDULED_RUN.timezone)
 
 # Maximum seconds a run the scheduler starts may take before it is killed (4
-# hours), so a hung run (for example a network stall inside the SDK) cannot
-# block the scheduler daemon forever. The kill is a hard stop wherever
-# the run has got to, even in the middle of sending orders, where it can leave
-# a bought leg without its partner, so the limit must cover a slow but healthy
+# hours), so a hung run (for example one whose reply keeps trickling in) cannot
+# block the scheduler daemon forever. The count is of the computer's awake time
+# (the scheduler reads time.monotonic, which stops while the Mac sleeps), so on
+# the wall clock a run can last longer. The kill is a hard stop wherever the
+# run has got to, even in the middle of sending orders, where it can leave a
+# bought leg without its partner, so the limit must cover a slow but healthy
 # run: with INCLUDE_MVE_MARKETS on, reading up to SCANNER_MAX_PAGES (20,000)
 # pages of the combo events listing can take about 2 hours 30 minutes (with it
 # off, the default, a run reads its markets in about a minute), and trading 30
