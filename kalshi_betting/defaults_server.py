@@ -125,7 +125,12 @@ Dependencies:
     count_text (a run page writes an add-on's held count exactly) and
     SALE_KIND_KELLY_TRIM (a run page marks a Kelly trim). From run_lock:
     held() and holder(), to refuse a real-money run while another live
-    trading run holds the machine's lock.
+    trading run holds the machine's lock, and scheduler_held() and
+    scheduler_holder(), to tell whether a scheduler daemon is running, from
+    which checkout and since when (for the Scheduler tab, and for the
+    attention warning, which counts the newest scheduled run with no end as
+    still going only while a scheduler of this checkout that was already
+    running when it started still runs).
     It reads config.LIVE_DEFAULTS_FILE, config.PROJECT_ROOT,
     config.LIVE_RUNS_DIR and config.LIVE_RUN_LOCK_FILE through the module at
     call time, so the tests' redirects reach it; read_k_table_file reads
@@ -226,8 +231,10 @@ Notes:
     only while a run started from this checkout's server is still going.
     Confirm and trade is also refused, until a box is ticked, when the newest
     finished real-money run that says anything about the account (this
-    server's or the scheduler's; a dry run, or a run that stopped before it
-    could send an order, is passed over) ended needing attention (exit
+    server's or the scheduler's, each scheduled run read from its own record
+    and result file; a dry run, a run still going, a run that stopped before
+    it could send an order, or a clean run that sent no order and sold
+    nothing, is passed over) ended needing attention (exit
     config.EXIT_TRADES_NEED_ATTENTION) or without a clean result. The server
     never stops a run: killing one while it sends orders could leave half of
     a pair open.
@@ -274,7 +281,7 @@ from base64 import b64encode
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import replace as dc_replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -755,6 +762,12 @@ _ACK_BANNER = ("Nothing was saved or traded: tick “I have read the last run's 
 # The acknowledgement a real-money run needs while the attention banner shows
 _ACK_LABEL = "I have read the last run's result and want to place real orders anyway"
 
+# The line under the attention banner saying what takes it away, so a banner
+# that outlives several hourly runs is not a puzzle (_result_verdict's rule)
+_ATTENTION_CLEARS_NOTE = ("Only a newer real-money run that sends an order or a sale and "
+                          "ends cleanly takes this warning away. Runs since then that sent "
+                          "nothing (most hourly runs find no pair) leave it in place.")
+
 # How to start a server that can run trades: its own main() hands _App the
 # process starter; an _App built without one refuses every run
 _NOT_STARTED_TO_TRADE = ("This server was not started to run trades — start it with "
@@ -917,7 +930,8 @@ _NO_ORDER_EXITS = frozenset({_USAGE_EXIT, EXIT_SKIPPED_LOW_BALANCE, EXIT_NO_TRAD
                              EXIT_RUN_IN_PROGRESS})
 
 # The exit codes of a real-money run that finished trading with nothing left
-# for a person to check: the newest such run clears the attention warning
+# for a person to check: the newest such run that sent an order or a sale
+# clears the attention warning (_result_verdict)
 _CLEAN_EXITS = frozenset({EXIT_OK, EXIT_TIME_SERIES_SKIPPED})
 
 # How the attention warning ends, after "The last real-money run (<which>)":
@@ -1123,8 +1137,11 @@ class _LastRun:
             check), "attention" (a pair or sale needs a person) or "unclean" (it ended
             without a clean result, so orders may have been placed).
         why (str): How it ended, in words, e.g. "exit 20" or "it wrote no result".
-        where (str): Which run, as plain text; a scheduled run, which has no
-            page, also names the log its result is in.
+        where (str): Which run, as plain text. A scheduled run has no run
+            page: it is named by its start, as its row on the Scheduler tab
+            names it, with that tab and the log its result is also in (or,
+            read from the scheduler's state file alone, by its finish and
+            the log).
         where_html (str): The same, escaped, linking to its page when it has one.
     """
     finished: datetime
@@ -3221,7 +3238,8 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     if banner is not None:
         parts.append(f"<p class=\"banner\">{html.escape(banner)}</p>")
     if controls.attention is not None:
-        parts.append(f"<p class=\"banner\">{controls.attention.html}</p>")
+        parts.append(f"<p class=\"banner\">{controls.attention.html}</p>\n"
+                     f"<p class=\"note\">{html.escape(_ATTENTION_CLEARS_NOTE)}</p>")
     if outdated is not None:
         parts.append(_outdated_confirm_html(outdated, settings))
     parts.append(_where_html(saving=bool(changes), trading=True))
@@ -3765,18 +3783,75 @@ def _exit_verdict(code: int | None) -> tuple[str, str] | None:
     return "unclean", f"exit {code}"
 
 
+def _result_verdict(result: _Result, code: int | None) -> tuple[str, str] | None:
+    """
+    Say what a finished real-money run's result and exit code tell about the account.
+
+    The one judgement both kinds of run share, for the attention warning: a
+    run this server started (_folder_last_run) and a run the scheduler
+    started (_scheduled_record_last_run). Each caller first leaves out what
+    only it can tell apart (a dry run and a run still going; for a run this
+    server started, also one that never started). Then a pair (or a sale) left for a person, or exit
+    EXIT_TRADES_NEED_ATTENTION, is "attention"; a run with no readable
+    result, stopped by a signal, stopped by an error while or after sending
+    orders, or ended with any other code but a clean one, is "unclean"; a
+    clean exit (_CLEAN_EXITS) of a run whose result shows an order or a sale
+    sent (submission_started, or a pair or a sale listed) is "clean". A run
+    that stopped before it could send an order (_NO_ORDER_EXITS, or an error
+    before its first order), and a clean run that sent no order and sold
+    nothing (most hourly runs find no pair), say nothing about the account,
+    so they neither raise the warning nor clear it.
+
+    Args:
+        result (_Result): The run's result file, as _read_result_file read it.
+        code (int | None): The exit code to judge it by: its process's own
+            when that is known (it wins over the result's, as on the run
+            page), else the one its result records; None when neither is.
+
+    Returns:
+        tuple[str, str] | None: (verdict, how it ended in words), or None when
+            the run sent no order: it stopped before it could, or it ended
+            cleanly having sent none and sold nothing.
+    """
+    record = result.record
+    trades = record.get("trades", [])
+    sale_attention = any(s["status"] in _SALE_ATTENTION_STATUSES
+                         for s in record.get("sales", []))
+    if (any(t["status"] in _ATTENTION_STATUSES for t in trades) or sale_attention
+            or code == EXIT_TRADES_NEED_ATTENTION):
+        return ("attention", f"exit {code}" if code == EXIT_TRADES_NEED_ATTENTION
+                else "a sale was left for a person to check" if sale_attention
+                else "a pair was left for a person to check")
+    if result.state != "ok":
+        if code in _NO_ORDER_EXITS:
+            return None  # its exit code says it stopped before it could send an order
+        why = ("its result could not be read" if result.state == "unreadable"
+               else "it wrote no result")
+        return ("unclean", why if code is None else f"{why}, exit {code}")
+    if code is not None and code < 0:
+        return _exit_verdict(code)
+    if record["submission_started"] and not trades and record["error"] is not None:
+        return ("unclean", "it stopped while sending orders")
+    if code in (None, _ERROR_EXIT) and not record["submission_started"]:
+        return None  # an error before its first order: nothing was sent
+    if code is None:
+        return ("unclean", "an error stopped it after it began sending orders")
+    # None for a code that says it stopped before it could send an order
+    verdict = _exit_verdict(code)
+    if (verdict is not None and verdict[0] == "clean" and not record["submission_started"]
+            and not trades and not record.get("sales")):
+        return None  # a clean run that sent no order and sold nothing says nothing
+    return verdict
+
+
 def _folder_last_run(folder: Path, process: subprocess.Popen | None) -> _LastRun | None:
     """
     Read what one run folder tells about the account, for the attention warning.
 
     It follows the run page's own summary (_outcome). Left out: a dry run, a
-    run still going, one that could not be started, one its argument parser
-    refused, and one that stopped before it could send an order
-    (_NO_ORDER_EXITS, or an error before its first order). Of the rest, a pair
-    (or a sale) left for a person, or exit EXIT_TRADES_NEED_ATTENTION, is "attention"; a
-    run with no readable result, stopped by a signal, stopped by an error
-    while or after sending orders, or ended with any other code but a clean
-    one, is "unclean"; a clean exit (_CLEAN_EXITS) is "clean".
+    run still going, one that could not be started, and one its argument
+    parser refused. The rest is judged by _result_verdict, which also leaves
+    out a run that stopped before it could send an order.
 
     Args:
         folder (Path): The run's folder (named like a run's).
@@ -3804,36 +3879,13 @@ def _folder_last_run(folder: Path, process: subprocess.Popen | None) -> _LastRun
         return None
     elif process is None and result.state == "missing" and _run_alive(folder):
         return None  # still going: its process still holds output.log
-    trades = record.get("trades", [])
     refused = (code == _USAGE_EXIT
                or (process is None and code is None and _refused_to_start(_log_tail(folder))))
     if result.state == "missing" and refused:
         return None  # its argument parser refused it before it logged anything
-    sale_attention = any(s["status"] in _SALE_ATTENTION_STATUSES
-                         for s in record.get("sales", []))
-    if (any(t["status"] in _ATTENTION_STATUSES for t in trades) or sale_attention
-            or code == EXIT_TRADES_NEED_ATTENTION):
-        verdict = ("attention", f"exit {code}" if code == EXIT_TRADES_NEED_ATTENTION
-                   else "a sale was left for a person to check" if sale_attention
-                   else "a pair was left for a person to check")
-    elif result.state != "ok":
-        if code in _NO_ORDER_EXITS:
-            return None  # its exit code says it stopped before it could send an order
-        why = ("its result could not be read" if result.state == "unreadable"
-               else "it wrote no result")
-        verdict = ("unclean", why if code is None else f"{why}, exit {code}")
-    elif code is not None and code < 0:
-        verdict = _exit_verdict(code)
-    elif record["submission_started"] and not trades and record["error"] is not None:
-        verdict = ("unclean", "it stopped while sending orders")
-    elif code in (None, _ERROR_EXIT) and not record["submission_started"]:
-        return None  # an error before its first order: nothing was sent
-    elif code is None:
-        verdict = ("unclean", "an error stopped it after it began sending orders")
-    else:
-        verdict = _exit_verdict(code)
-        if verdict is None:
-            return None  # it stopped before it could send an order
+    verdict = _result_verdict(result, code)
+    if verdict is None:
+        return None  # it stopped before it could send an order
     finished = record.get("finished_at") or _output_time(folder) or run.started_at
     if finished is None:
         return None
@@ -3844,18 +3896,334 @@ def _folder_last_run(folder: Path, process: subprocess.Popen | None) -> _LastRun
                     f"of {html.escape(when)}")
 
 
-def _scheduled_last_run() -> _LastRun | None:
+def _scheduled_record_paths() -> list[Path]:
     """
-    Read what the scheduler's record of its last run tells about the account.
+    List the scheduler's run records, newest first.
 
+    The scheduler writes one record per run it starts into
+    config.PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME, named like _SCHEDULED_RECORD
+    (the run's UTC start time, then 8 hex digits), so sorting the names sorts
+    the runs by when they started. The run's result file beside each record
+    (<name>.result.json) is not listed.
+
+    Returns:
+        list[Path]: The records, newest first.
+
+    Raises:
+        OSError: When the folder cannot be listed (FileNotFoundError when it
+            does not exist); each caller decides what that means.
+    """
+    folder = config.PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME
+    return sorted((p for p in folder.iterdir() if _SCHEDULED_RECORD.fullmatch(p.name)),
+                  key=lambda p: p.name, reverse=True)
+
+
+def _scheduled_when(started: datetime) -> tuple[str, str]:
+    """
+    Say when a scheduled run started, as its row on the Scheduler tab says it.
+
+    The Scheduler tab's table and the attention warning both name a scheduled
+    run this way when its record's start time can be read, so the warning
+    names the same row a person looks for.
+
+    Args:
+        started (datetime): When it started, timezone-aware.
+
+    Returns:
+        tuple[str, str]: Its date and its time in config.SCHEDULER_RUN_TIMES'
+            zone, e.g. ("Mon Dec 14, 2026", "3:00 PM").
+    """
+    # The zone the scheduler's run times are set in, so a run reads as the hour it was due
+    local = started.astimezone(SCHEDULER_RUN_TIMES.zone())
+    return (f"{local:%a %b} {local.day}, {local.year}",
+            f"{local.hour % 12 or 12}:{local:%M %p}")
+
+
+def _scheduled_record(path: Path) -> dict:
+    """
+    Read one scheduled run's record, as the scheduler wrote it.
+
+    Args:
+        path (Path): The record, a file named like _SCHEDULED_RECORD.
+
+    Returns:
+        dict: Its contents; an empty dict when it cannot be read or is not a
+            JSON object.
+    """
+    record = _read_json_file(path)
+    return record if isinstance(record, dict) else {}
+
+
+def _scheduled_started(path: Path, record: dict) -> datetime | None:
+    """
+    Tell when a scheduled run started: its record's start time, else the one its name starts with.
+
+    Args:
+        path (Path): The record, a file named like _SCHEDULED_RECORD.
+        record (dict): Its contents (_scheduled_record).
+
+    Returns:
+        datetime | None: The start, in UTC; None when neither can be read.
+    """
+    started = _parse_utc(record.get("started_at"))
+    if started is not None:
+        return started
+    # The record's name starts with the run's UTC start time
+    try:
+        return datetime.strptime(path.name[:16], _FOLDER_TIME).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _now() -> datetime:
+    """
+    Tell the time now, in UTC, for the attention warning's time limit on a run still going.
+
+    One place reads the clock for it, so the tests can set it.
+
+    Returns:
+        datetime: The time now, timezone-aware.
+    """
+    return datetime.now(UTC)
+
+
+def _scheduler_since() -> datetime | None:
+    """
+    Tell since when a scheduler of this checkout has been running, for the attention warning.
+
+    A scheduler holds the machine's scheduler lock for as long as it runs,
+    this server's own included, and records in the lock file which checkout
+    it runs from and when it took the lock (run_lock). Only a scheduler of
+    this checkout, running since before a run started, can still be running
+    that run; any other answer makes the newest scheduled run with no end
+    count as ended, which can only raise the warning, never hide it.
+
+    Returns:
+        datetime | None: When it took the lock, in UTC; None when no
+            scheduler holds the lock, the one that does runs from another
+            checkout, or its record cannot be read.
+    """
+    # Whether any scheduler holds the machine's scheduler lock now (True when
+    # it cannot tell, which the checks below then narrow)
+    if not run_lock.scheduler_held():
+        return None
+    # Which checkout holds it and since when, as the holder wrote on taking it
+    holder = run_lock.scheduler_holder()
+    if holder.checkout != str(config.PROJECT_ROOT):
+        return None
+    return _parse_utc(holder.started_at)
+
+
+def _scheduled_record_last_run(path: Path, *,
+                               scheduler_since: datetime | None) -> _LastRun | None:
+    """
+    Read what one scheduled run tells about the account, for the attention warning.
+
+    The scheduler writes the run's record (path) when it starts the run and
+    again when the run ends: with its exit code, or with an error text and
+    no code when it stopped the run at its time limit or could not start it.
+    The run itself (main.py) writes its result file beside the record
+    (<name>.result.json) just before it exits. A recorded end is any finish
+    time the scheduler wrote, even one that cannot be read, as the Scheduler
+    tab reads it. Left out: a dry run, and a run still going: one with
+    neither a recorded end nor a readable result while a scheduler of this
+    checkout runs that was already running when the run started, and that
+    started no longer ago than SCHEDULER_JOB_TIMEOUT_SECONDS, the time limit
+    at which the scheduler stops a run and records its end. A run with
+    neither that is not still going ended without the scheduler recording
+    its end (its daemon was stopped, or the computer shut down, mid-run;
+    a run whose daemon alone was stopped may go on and write its result
+    later, which then decides), so it is "unclean". Every other run is judged
+    as a run this server started is (_result_verdict), by the exit code the
+    scheduler recorded, else the one its result records; a run with no
+    readable result adds the scheduler's error text, if any, to how it
+    ended. The run is named by its start, as its Scheduler tab row names it,
+    with the file its result (or, with no result, its record) is in.
+
+    Args:
+        path (Path): The record, a file named like _SCHEDULED_RECORD.
+        scheduler_since (datetime | None): Keyword-only. When the scheduler
+            of this checkout running now took its lock (_scheduler_since),
+            for the newest record only; None for every other record, and
+            when no scheduler of this checkout runs.
+
+    Returns:
+        _LastRun | None: What it tells, or None when it is left out (or has
+            no time to place it among the others).
+    """
+    record = _scheduled_record(path)
+    result_path = path.with_suffix(".result.json")
+    result = _read_result_file(result_path)
+    if result.state == "ok" and result.record["dry_run"]:
+        return None  # a dry run sends no order
+    started = _scheduled_started(path, record)
+    # Any finish the scheduler wrote, even one whose time cannot be read, means
+    # the run has ended, as the Scheduler tab reads it
+    ended = record.get("finished_at") is not None
+    if result.state != "ok" and not ended:
+        if (scheduler_since is not None and started is not None
+                and started >= scheduler_since
+                and _now() - started <= timedelta(seconds=SCHEDULER_JOB_TIMEOUT_SECONDS)):
+            return None  # still going: it neither raises the warning nor clears it
+        verdict = ("unclean", "it ended without a recorded end or result"
+                   if result.state == "missing"
+                   else "it ended without a recorded end, and its result could not be read")
+    else:
+        # The exit code the scheduler saw wins over the one the result records
+        code = _int(record.get("exit_code")) if ended else None
+        if code is None and result.state == "ok":
+            code = result.record["exit_code"]
+        verdict = _result_verdict(result, code)
+        if verdict is None:
+            return None  # it stopped before it could send an order
+        error = _text(record.get("error"))
+        if result.state != "ok" and error:
+            verdict = (verdict[0], f"{verdict[1]}: {error}")
+    finished = (_parse_utc(record.get("finished_at"))
+                or (result.record["finished_at"] if result.state == "ok" else None)
+                or started)
+    if finished is None:
+        return None
+    if started is None:
+        name = "the scheduled run"
+    else:
+        date_text, time_text = _scheduled_when(started)
+        name = f"the scheduled run of {date_text}, {time_text} {SCHEDULER_RUN_TIMES.timezone}"
+    # A scheduled run has no run page: the Scheduler tab lists what it did
+    # (its newest DEFAULTS_SERVER_SCHEDULED_ROWS runs), its result file keeps
+    # it however many runs follow, and its log lines, a disproof CRITICAL
+    # included, are in kalshi_arb.log
+    kept = path if result.state == "missing" else result_path
+    where = (f"{name}, on the Scheduler tab, in {SCHEDULED_RUNS_DIRNAME}/{kept.name} "
+             "and in kalshi_arb.log")
+    return _LastRun(finished, verdict[0], verdict[1], where, html.escape(where))
+
+
+def _scheduled_last_run(*, scheduler_since: datetime | None) -> _LastRun | None:
+    """
+    Read what the scheduler's newest run that says anything tells about the account.
+
+    The runs are read from their records, newest first
+    (_scheduled_record_last_run), and the first one that is not left out
+    decides: a dry run, a run still going and a run that stopped before it
+    could send an order are passed over, so an older run that needed
+    attention stays in force until a later run says something about the
+    account. Only the newest record can be a run still going (the scheduler
+    runs one at a time). The scheduler's state file is read instead when the
+    records folder holds no record at all (_state_file_last_run), and beside
+    them only to raise the warning, when the records do not, for the last run
+    the scheduler started (_state_file_raise).
+
+    Args:
+        scheduler_since (datetime | None): Keyword-only. When the scheduler
+            of this checkout running now took its lock (_scheduler_since);
+            None when none runs.
+
+    Returns:
+        _LastRun | None: What it tells, or None when no scheduled run says
+            anything about the account.
+
+    Raises:
+        OSError: When the records folder exists but cannot be listed; the
+            attention warning then fails closed.
+    """
+    try:
+        paths = _scheduled_record_paths()
+    except FileNotFoundError:
+        paths = []  # no folder: the scheduler has recorded no run here
+    if not paths:
+        return _state_file_last_run()
+    decided = None
+    for index, path in enumerate(paths):
+        decided = _scheduled_record_last_run(
+            path, scheduler_since=scheduler_since if index == 0 else None)
+        if decided is not None:
+            break
+    if decided is not None and decided.verdict != "clean":
+        return decided  # the records raise it, naming the run's own record
+    # The last run the scheduler started, when the state file alone shows it
+    # raises the warning (no record of its own, or one sorted out of order)
+    return _state_file_raise(paths[0]) or decided
+
+
+def _state_file_started() -> datetime | None:
+    """
+    Tell when the run the scheduler's state file describes started.
+
+    The scheduler stamps the state file with a run's start (naive local
+    time) as it claims the run's slot, before it writes the run's record.
+
+    Returns:
+        datetime | None: The start, timezone-aware; None when the file or
+            its start time cannot be read.
+    """
+    state = _read_json_file(config.PROJECT_ROOT / SCHEDULER_STATE_FILENAME)
+    if not isinstance(state, dict) or not isinstance(state.get("started_at"), str):
+        return None
+    try:
+        # A naive time is read in this computer's own zone, as it was written
+        return datetime.fromisoformat(state["started_at"]).astimezone()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _state_file_raise(newest: Path) -> _LastRun | None:
+    """
+    Read the scheduler's last run from its state file, when that alone shows it raises the warning.
+
+    The scheduler stamps its state file with each run's start as it claims
+    the run's slot, before it writes the run's record, and with the run's
+    exit code when it ends, so the state file always describes the last run
+    the scheduler started. That run may have no record (the scheduler only
+    logs a record it cannot write), or its record may sort before older ones
+    (records are named by the computer's clock, which can be set back). So
+    it raises the warning: when it needed attention (exit
+    EXIT_TRADES_NEED_ATTENTION, which its record, when it has one, says
+    too); and when it ended without a clean result and started at least a
+    second after the newest record (whose own run starts less than a second
+    after it in the state file, as the record's start is written to the
+    whole second), so it has no record. A clean run, or one that sent no
+    order, is never taken from the state file, so a state file misread (a
+    naive local time read after this computer's zone changed) can raise the
+    warning, never hide it.
+
+    Args:
+        newest (Path): The newest scheduled run's record.
+
+    Returns:
+        _LastRun | None: The state file's run, when it raises the warning as
+            above; otherwise None.
+    """
+    last = _state_file_last_run()
+    if last is None or last.verdict == "clean":
+        return None
+    if last.verdict == "attention":
+        return last
+    claimed = _state_file_started()
+    started = _scheduled_started(newest, _scheduled_record(newest))
+    if claimed is None or started is None or claimed - started < timedelta(seconds=1):
+        return None
+    return last
+
+
+def _state_file_last_run() -> _LastRun | None:
+    """
+    Read what the scheduler's state file says about its last run.
+
+    Read when the scheduler's records folder (SCHEDULED_RUNS_DIRNAME) holds
+    no record (a checkout whose scheduler keeps no record per run and writes
+    no result file for it, so its one state file is all there is), and for a
+    last run the scheduler started that raises the warning (_state_file_raise).
     The scheduler writes config.PROJECT_ROOT / SCHEDULER_STATE_FILENAME in
     naive local time. A run it has not finished, one whose finish time cannot
-    be read, and one that stopped before it could send an order
-    (_NO_ORDER_EXITS) are left out; a finished run with no readable exit code
+    be read, one that stopped before it could send an order (_NO_ORDER_EXITS),
+    and one that ended cleanly (the state file cannot show whether it sent
+    an order, which a run needs to clear the warning) are left out; a
+    finished run with no readable exit code
     (stopped at the scheduler's time limit, not started, or a damaged record)
     is "unclean".
     The run is named with its local finish time and kalshi_arb.log, where
-    its result is, since it writes no result file and has no run page.
+    its result is.
 
     Returns:
         _LastRun | None: What it tells, or None when it is left out.
@@ -3869,13 +4237,15 @@ def _scheduled_last_run() -> _LastRun | None:
         return None
     code = _int(state.get("exit_code"))
     verdict = _exit_verdict(code)
-    if verdict is None:
+    if verdict is None or verdict[0] == "clean":
+        # A clean exit alone cannot show the run sent an order or a sale,
+        # which a run needs to clear the warning (_result_verdict)
         return None
     why = verdict[1] if code is not None else (
         "the scheduler recorded no exit code: it was stopped at its time limit, could not "
         "be started, or its record is damaged")
-    # A scheduled run writes no result file and has no run page; its result,
-    # a disproof CRITICAL included, is in the log main.py writes
+    # The state file points at no result file, and a scheduled run has no run
+    # page; its result, a disproof CRITICAL included, is in the log main.py writes
     when = f"the scheduled run of {finished:%Y-%m-%d %H:%M}, logged in kalshi_arb.log"
     return _LastRun(finished, verdict[0], why, when, html.escape(when))
 
@@ -4494,12 +4864,9 @@ def _scheduled_table(*, alive: bool) -> str:
             config.SCHEDULER_RUN_TIMES' zone.
     """
     try:
-        paths = sorted((p for p in (config.PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME).iterdir()
-                        if _SCHEDULED_RECORD.fullmatch(p.name)),
-                       key=lambda p: p.name, reverse=True)
+        paths = _scheduled_record_paths()
     except OSError:
-        paths = []
-    zone = SCHEDULER_RUN_TIMES.zone()
+        paths = []  # a folder that is missing or cannot be read lists no run
     rows = []
     for index, path in enumerate(paths[:DEFAULTS_SERVER_SCHEDULED_ROWS]):
         record = _read_json_file(path)
@@ -4508,9 +4875,8 @@ def _scheduled_table(*, alive: bool) -> str:
         if started is None:
             date_text, time_text = path.name[:8], "?"
         else:
-            local = started.astimezone(zone)
-            date_text = f"{local:%a %b} {local.day}, {local.year}"
-            time_text = f"{local.hour % 12 or 12}:{local:%M %p}"
+            # The same words the attention warning names a scheduled run with
+            date_text, time_text = _scheduled_when(started)
         items = "".join(
             f"<li title=\"{html.escape(tip)}\">{html.escape(line)}</li>"
             for line, tip in _scheduled_lines(path, record, running=alive and index == 0))
@@ -4798,29 +5164,44 @@ class _App:
         Every finished real-money run of this checkout is read: each run
         folder under config.LIVE_RUNS_DIR (_folder_last_run, which uses the
         exit code this server collected for a run it started) and the
-        scheduler's record of its last run (_scheduled_last_run). A dry run,
-        a run still going and a run that stopped before it could send an
-        order are left out, so they neither raise the warning nor clear it.
-        Of the rest the newest decides: a clean exit clears it; a run that
-        needed attention (exit EXIT_TRADES_NEED_ATTENTION) or that ended
-        without a clean result (no result, a signal, an error after it began
-        sending orders, a scheduled run with no exit code) raises it. It
-        never raises: a record that cannot be read is left out, and anything
-        else going wrong fails closed, with a warning that the outcome could
-        not be read.
+        scheduler's newest run that says anything, from its record and result
+        file in SCHEDULED_RUNS_DIRNAME (_scheduled_last_run; the scheduler's
+        state file only when no record is there, and beside them only to
+        raise the warning, for the last run the scheduler started). A dry
+        run, a run still going, a run that stopped before it could send an
+        order and a clean run that sent no order and sold nothing are left
+        out, so they neither raise the warning nor clear it (_result_verdict);
+        a scheduled run is still going when it is the newest, has neither a
+        recorded end nor a result, started within SCHEDULER_JOB_TIMEOUT_SECONDS,
+        and a scheduler of this checkout that was already running when it
+        started still runs (_scheduler_since). Of the rest the newest decides:
+        a clean exit of a run that sent an order or a sale clears it; a run
+        that needed attention (exit
+        EXIT_TRADES_NEED_ATTENTION) or that ended without a clean result (no
+        result, a signal, an error after it began sending orders, a scheduled
+        run stopped at the time limit or ended without the scheduler
+        recording its end) raises it. It never raises: a scheduler state file
+        that cannot be read is left out (a scheduled run's record that cannot
+        be read counts as one with no recorded end), and anything else going
+        wrong, a records folder that cannot be listed included, fails closed,
+        with a warning that the outcome could not be read.
 
         Returns:
             _Notice | None: The warning, or None when the newest run that
                 decides ended cleanly, or there is none.
         """
         try:
+            # Since when a scheduler of this checkout has been running: the
+            # newest scheduled run with no end and no result, if it started
+            # since then, is still going
+            since = _scheduler_since()
             runs = []
             for folder in _runs_on_disk():
                 own = self._runs.get(_RUN_FOLDER.fullmatch(folder.name).group(1))
                 last = _folder_last_run(folder, None if own is None else own.process)
                 if last is not None:
                     runs.append(last)
-            scheduled = _scheduled_last_run()
+            scheduled = _scheduled_last_run(scheduler_since=since)
             if scheduled is not None:
                 runs.append(scheduled)
             # Ties go to the first listed: the newest run folder, then the scheduler
@@ -5161,9 +5542,10 @@ class _App:
             form.append(f"<p class=\"note\">{html.escape(_run_times_text())}. "
                         f"Saved defaults: {html.escape(describe_live_settings(settings))}</p>")
             if attention is not None:
-                form.append(f"<p class=\"banner\">{attention.html}</p>\n<p><label><input "
-                            "type=\"checkbox\" name=\"ack_attention\" value=\"1\"> "
-                            f"{html.escape(_ACK_LABEL)}</label></p>")
+                form.append(f"<p class=\"banner\">{attention.html}</p>\n"
+                            f"<p class=\"note\">{html.escape(_ATTENTION_CLEARS_NOTE)}</p>\n"
+                            "<p><label><input type=\"checkbox\" name=\"ack_attention\" "
+                            f"value=\"1\"> {html.escape(_ACK_LABEL)}</label></p>")
         form += [f"<p>{_slot_html(slot)}</p>", "</form>"]
         parts = ([f"<p class=\"banner\">{html.escape(banner)}</p>"] if banner else [])
         if outdated is not None:

@@ -56,8 +56,8 @@ Dependencies:
     config.LIVE_DEFAULTS_FILE at each test's own tmp_path, so every save here
     lands there, and config.LIVE_RUN_LOCK_FILE, config.LIVE_RUNS_DIR and
     config.K_TABLE_FILE (the backtest's per-category k table file) there too; an autouse fixture here also points config.PROJECT_ROOT
-    there, so the scheduler's state file the attention banner reads is the
-    test's own.
+    there, so the scheduler's run records and state file the attention
+    banner reads are the test's own.
 
 Notes:
     The socket tests bind 127.0.0.1 on a free port; under a sandbox that
@@ -68,6 +68,7 @@ Notes:
     skip when neither node nor jsc is present.
 """
 import ast
+import contextlib
 import dataclasses
 import errno
 import fcntl
@@ -148,9 +149,9 @@ def _checkout(tmp_path, monkeypatch):
     """
     Point config.PROJECT_ROOT at the test's tmp_path.
 
-    The attention banner reads the scheduler's state file from PROJECT_ROOT,
-    and a run starts from it: here both are the test's own, never the
-    checkout's.
+    The attention banner reads the scheduler's run records and state file
+    from PROJECT_ROOT, and a run starts from it: here all are the test's
+    own, never the checkout's.
 
     Args:
         tmp_path (Path): The test's directory.
@@ -669,6 +670,22 @@ def _trade(status: str, **changes) -> dict:
     return record
 
 
+def _traded(**changes) -> dict:
+    """
+    Build the result of a real-money run that sent an order and ended cleanly, with changes.
+
+    Only such a run clears the attention banner: a clean run that sent no
+    order and sold nothing is passed over.
+
+    Args:
+        **changes: Fields to set (see _result).
+
+    Returns:
+        dict: An exit 0 result with one pair bought, unless changed.
+    """
+    return _result(**{"submission_started": True, "trades": [_trade("executed")], **changes})
+
+
 def _disk_run(run_id: str = "0123456789abcdef", *, started: str = "20260929T160000Z",
               result=None, run_json: dict | None = None, dry_run: bool = False,
               output: str = "") -> Path:
@@ -756,6 +773,94 @@ def _attention_result() -> Path:
     return _disk_run("aaaaaaaaaaaaaaaa", result=_result(
         exit_code=config.EXIT_TRADES_NEED_ATTENTION,
         trades=[_trade("manual_review", error="NO leg: unknown fill")]))
+
+
+def _scheduled_run(started: str, *, finished: str | None = None, exit_code=None,
+                   error: str | None = None, result: dict | None = None,
+                   run_id: str = "0000000a") -> Path:
+    """
+    Write one scheduled run's record, and its result file, as the scheduler and main.py leave them.
+
+    Args:
+        started (str): Its UTC start, as the record's name starts with it,
+            e.g. "20261214T230000Z".
+        finished (str | None): The finish time the scheduler recorded; None
+            while it has recorded no end (a run still going, or one whose
+            daemon stopped mid-run).
+        exit_code: The exit code the scheduler recorded.
+        error (str | None): The scheduler's error text (a time limit, a failed start).
+        result (dict | None): The result file main.py writes beside the
+            record; None writes none.
+        run_id (str): The 8 hex digits after its start in the record's name.
+
+    Returns:
+        Path: The record.
+    """
+    folder = config.PROJECT_ROOT / config.SCHEDULED_RUNS_DIRNAME
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{started}-{run_id}.json"
+    begun = datetime.strptime(started, "%Y%m%dT%H%M%SZ").strftime("%Y-%m-%dT%H:%M:%SZ")
+    path.write_text(json.dumps({"started_at": begun, "finished_at": finished,
+                                "exit_code": exit_code, "error": error}), encoding="utf-8")
+    if result is not None:
+        path.with_suffix(".result.json").write_text(json.dumps(result), encoding="utf-8")
+    return path
+
+
+def _scheduled_attention() -> Path:
+    """
+    Leave a scheduled real-money run that needed attention (exit 20), started Mon Dec 14, 2026, 2:00 PM Pacific.
+
+    Returns:
+        Path: Its record.
+    """
+    return _scheduled_run("20261214T220000Z", finished="2026-12-14T22:05:00Z",
+                          exit_code=config.EXIT_TRADES_NEED_ATTENTION, result=_result(
+                              exit_code=config.EXIT_TRADES_NEED_ATTENTION,
+                              started_at="2026-12-14T22:00:00Z",
+                              finished_at="2026-12-14T22:05:00Z",
+                              trades=[_trade("manual_review", error="NO leg: unknown fill")]))
+
+
+def _scheduled_name(time_text: str, file_name: str) -> str:
+    """
+    Say how the attention banner names a scheduled run started Mon Dec 14, 2026.
+
+    Args:
+        time_text (str): Its start on the Scheduler tab, e.g. "3:00 PM".
+        file_name (str): The file in scheduled_runs/ the banner points at:
+            its result file, or its record when it wrote no result.
+
+    Returns:
+        str: The words between the banner's brackets.
+    """
+    return (f"the scheduled run of Mon Dec 14, 2026, {time_text} America/Los_Angeles, on the "
+            f"Scheduler tab, in scheduled_runs/{file_name} and in kalshi_arb.log")
+
+
+@contextlib.contextmanager
+def _scheduler_running(since: str, *, checkout: str | None = None):
+    """
+    Hold the machine's scheduler lock as a running scheduler daemon does, with its record.
+
+    Args:
+        since (str): When it took the lock, as UTC text, e.g. "2026-12-14T21:00:00Z".
+        checkout (str | None): Keyword-only. The checkout it runs from; None
+            (default) is this test's own (config.PROJECT_ROOT).
+
+    Yields:
+        None: While the lock is held.
+    """
+    fd = run_lock.acquire_scheduler()
+    try:
+        # The holder's record, as the daemon writes it on taking the lock, but
+        # with a start the test chooses
+        config.SCHEDULER_LOCK_FILE.write_text(json.dumps({
+            "pid": 4321, "checkout": str(config.PROJECT_ROOT) if checkout is None else checkout,
+            "started_at": since}), encoding="utf-8")
+        yield
+    finally:
+        os.close(fd)
 
 
 class TestHostCheck:
@@ -7861,6 +7966,16 @@ class TestBlockers:
 class TestAttention:
     """After a real-money run that needed attention, a trade needs the box ticked."""
 
+    @pytest.fixture(autouse=True)
+    def _clock(self, monkeypatch):
+        """
+        Set the attention warning's clock to 2026-12-14 23:30 UTC, half an hour after the 3 PM runs below.
+
+        Only the time limit on a scheduled run still going reads it.
+        """
+        monkeypatch.setattr(defaults_server, "_now",
+                            lambda: datetime(2026, 12, 14, 23, 30, tzinfo=UTC))
+
     def test_an_exit_20_result_raises_the_banner(self):
         _save(_BASE_SETTINGS)
         _attention_result()
@@ -7917,21 +8032,24 @@ class TestAttention:
         state = {"last_slot": "x", "finished_at": "2026-09-28T09:03:00", "exit_code": 20}
         path = config.PROJECT_ROOT / config.SCHEDULER_STATE_FILENAME
         path.write_text(json.dumps(state), encoding="utf-8")
-        _disk_run("bbbbbbbbbbbbbbbb", result=_result(finished_at="2099-01-01T00:00:00Z"))
+        _disk_run("bbbbbbbbbbbbbbbb", result=_traded(finished_at="2099-01-01T00:00:00Z"))
         assert _app()._attention() is None
-        # A server run that needed attention, then a newer clean scheduled run
+        # A server run that needed attention, then a newer scheduled exit 0 the
+        # state file alone records: it cannot show that run sent an order, so
+        # it does not clear the banner
         _attention_result()
         state.update(finished_at=later, exit_code=0)
         path.write_text(json.dumps(state), encoding="utf-8")
         shutil.rmtree(config.LIVE_RUNS_DIR / "20260929T160000Z-bbbbbbbbbbbbbbbb")
-        assert _app()._attention() is None
+        assert _app()._attention().text.startswith(
+            "The last real-money run (run aaaaaaaaaaaaaaaa of")
 
     @pytest.mark.parametrize("older, newer, banner", [(20, 0, False), (0, 20, True)])
     def test_the_newest_of_several_server_runs_decides(self, older, newer, banner):
         # Folders listed newest first by name; the finish time decides, not the order
-        _disk_run("1111111111111111", started="20261001T160000Z", result=_result(
+        _disk_run("1111111111111111", started="20261001T160000Z", result=_traded(
             exit_code=older, finished_at="2026-10-01T16:05:00Z"))
-        _disk_run("2222222222222222", started="20260901T160000Z", result=_result(
+        _disk_run("2222222222222222", started="20260901T160000Z", result=_traded(
             exit_code=newer, finished_at="2026-10-02T16:05:00Z"))
         notice = _app()._attention()
         assert (notice is not None) is banner
@@ -8121,12 +8239,12 @@ class TestAttention:
         assert _post(app, _home_form(app)).status == 409
         assert starter.calls == []
         _disk_run("bbbbbbbbbbbbbbbb", started="20990101T160000Z",
-                  result=_result(finished_at="2099-01-01T16:05:00Z"))
+                  result=_traded(finished_at="2099-01-01T16:05:00Z"))
         assert app._attention() is None
         _run_id(_post(app, _home_form(app)))
 
     def test_a_failure_to_read_the_records_fails_closed(self, monkeypatch, caplog):
-        def broken():
+        def broken(*, scheduler_since):
             raise RuntimeError("boom")
 
         monkeypatch.setattr(defaults_server, "_scheduled_last_run", broken)
@@ -8134,6 +8252,394 @@ class TestAttention:
             notice = _app()._attention()
         assert notice is not None and notice.text == defaults_server._OUTCOME_UNREADABLE
         assert "Could not read the last real-money run's outcome" in caplog.text
+        # The failure is the one raised here, not a call with the wrong arguments
+        assert "RuntimeError: boom" in caplog.text
+
+    # How the banner ends for a run that needed attention, after "(<which run>)"
+    _NEEDS_ATTENTION = defaults_server._ATTENTION_TAIL.format(
+        why=f"exit {config.EXIT_TRADES_NEED_ATTENTION}")
+    # How the banner names the run _scheduled_attention writes, as its row on
+    # the Scheduler tab names it, with its result file
+    _AT_2_PM = _scheduled_name("2:00 PM", "20261214T220000Z-0000000a.result.json")
+
+    def test_a_scheduled_run_that_needed_attention_is_named_as_its_scheduler_row(self):
+        _save(_BASE_SETTINGS)
+        _scheduled_attention()
+        app = _app(start_process=_Starter())
+        notice = app._attention()
+        assert notice is not None
+        # It has no run page: the banner names its row on the Scheduler tab and
+        # the log, and after a disproof every way a new real-money run starts
+        assert notice.text == (
+            "The last real-money run (the scheduled run of Mon Dec 14, 2026, 2:00 PM "
+            "America/Los_Angeles, on the Scheduler tab, in "
+            "scheduled_runs/20261214T220000Z-0000000a.result.json and in kalshi_arb.log) "
+            "ended needing manual attention (exit 20). Read its result first. If it reports a V2 "
+            "order-mapping disproof, stop trading (a new real-money run would open another "
+            "wrong-side position, so stop the scheduler daemon if it is running, do not run "
+            "main.py --mode prod, and do not press Confirm and trade), then undo by hand in "
+            "the Kalshi UI what its CRITICAL names: close out a market the account did not "
+            "hold before the run, and put one it did hold back to what it held.")
+        assert notice.html == html.escape(notice.text)
+        assert html.escape(notice.text) in _get(app, "/confirm").body
+        # The Scheduler tab's row for that run says the same date and time
+        page = _get(app, "/scheduler").body
+        assert ('<td class="when">Mon Dec 14, 2026</td><td class="when">2:00 PM</td>'
+                in page)
+
+    def test_a_scheduled_run_still_going_leaves_an_older_one_s_banner_in_place(self):
+        _save(_BASE_SETTINGS)
+        _scheduled_attention()
+        # The next hourly run has started: the scheduler has claimed its slot
+        # in its state file (no finish yet, stamped just before the record)
+        # and written its record, and the run has neither ended nor written
+        # its result
+        self._claimed(datetime(2026, 12, 14, 22, 59, 59, 500_000, tzinfo=UTC), None, None)
+        _scheduled_run("20261214T230000Z", run_id="0000000b")
+        # A scheduler of this checkout, running since before that run started,
+        # holds the machine's scheduler lock, so that run is still going
+        with _scheduler_running("2026-12-14T21:00:00Z"):
+            app = _app(start_process=_Starter())
+            notice = app._attention()
+            assert notice is not None
+            assert notice.text == f"The last real-money run ({self._AT_2_PM}){self._NEEDS_ATTENTION}"
+            # The box is still asked for before Confirm and trade
+            assert html.escape(defaults_server._ACK_LABEL) in _get(app, "/confirm").body
+            response = _post(app, _home_form(app))
+            assert response.status == 409
+            assert defaults_server._ACK_BANNER in html.unescape(response.body)
+        # No scheduler of this checkout that was running when it started can
+        # still be running it, so it ended without a recorded end or result:
+        # none running, this server's own process alone without the lock,
+        # another checkout's, and one that took the lock after the run started
+        # (a daemon restarted after the one running it stopped)
+        unclean = (f"The last real-money run ("
+                   f"{_scheduled_name('3:00 PM', '20261214T230000Z-0000000b.json')}) ended "
+                   "without a clean result (it ended without a recorded end or result).")
+        app = _app()
+        assert app._attention().text.startswith(unclean)
+        app._scheduler = _FakeScheduler()
+        assert app._attention().text.startswith(unclean)
+        with _scheduler_running("2026-12-14T21:00:00Z", checkout="/another/checkout"):
+            assert _app()._attention().text.startswith(unclean)
+        with _scheduler_running("2026-12-14T23:30:00Z"):
+            assert _app()._attention().text.startswith(unclean)
+        # A scheduler that took the lock in the same second the run started is running it
+        with _scheduler_running("2026-12-14T23:00:00Z"):
+            assert _app()._attention().text.startswith(
+                f"The last real-money run ({self._AT_2_PM})")
+
+    @pytest.mark.parametrize("exit_code, result", [
+        (2, None),
+        (config.EXIT_SKIPPED_LOW_BALANCE, _result(exit_code=config.EXIT_SKIPPED_LOW_BALANCE)),
+        (config.EXIT_NO_TRADEABLE_SHARDS, _result(exit_code=config.EXIT_NO_TRADEABLE_SHARDS)),
+        (config.EXIT_RUN_IN_PROGRESS, _result(exit_code=config.EXIT_RUN_IN_PROGRESS)),
+        # An error before its first order: nothing was sent
+        (1, _result(exit_code=None, error="ApiException: HTTP 401", submission_started=False))])
+    def test_a_newer_scheduled_run_that_sent_no_order_leaves_its_banner_in_place(
+            self, exit_code, result):
+        _scheduled_attention()
+        _scheduled_run("20261214T230000Z", run_id="0000000b", finished="2026-12-14T23:01:00Z",
+                       exit_code=exit_code, result=result)
+        notice = _app()._attention()
+        assert notice is not None
+        assert notice.text == f"The last real-money run ({self._AT_2_PM}){self._NEEDS_ATTENTION}"
+
+    @pytest.mark.parametrize("exit_code, result", [
+        # It bought a pair
+        (config.EXIT_OK, _traded()),
+        # It bought nothing (a held market could not be identified) but sold
+        (config.EXIT_TIME_SERIES_SKIPPED, _result(
+            exit_code=config.EXIT_TIME_SERIES_SKIPPED, submission_started=True,
+            sales=[{"title": "Pair", "status": "sold", "legs": [], "error": None}]))])
+    def test_a_newer_scheduled_run_that_sent_an_order_and_ended_cleanly_clears_it(
+            self, exit_code, result):
+        _scheduled_attention()
+        assert _app()._attention() is not None
+        _scheduled_run("20261214T230000Z", run_id="0000000b", finished="2026-12-14T23:05:00Z",
+                       exit_code=exit_code, result=result)
+        assert _app()._attention() is None
+
+    @pytest.mark.parametrize("exit_code", [config.EXIT_OK, config.EXIT_TIME_SERIES_SKIPPED])
+    def test_a_newer_clean_run_that_sent_nothing_leaves_it_in_place(self, exit_code):
+        # Most hourly runs find no pair: they exit 0 having sent no order and
+        # sold nothing, so they say nothing about the account
+        _scheduled_attention()
+        _scheduled_run("20261214T230000Z", run_id="0000000b", finished="2026-12-14T23:05:00Z",
+                       exit_code=exit_code, result=_result(exit_code=exit_code))
+        notice = _app()._attention()
+        assert notice is not None
+        assert notice.text == f"The last real-money run ({self._AT_2_PM}){self._NEEDS_ATTENTION}"
+        # A run this server started is judged by the same rule
+        _disk_run("bbbbbbbbbbbbbbbb", started="20261215T160000Z",
+                  result=_result(exit_code=exit_code, finished_at="2026-12-15T16:05:00Z"))
+        assert _app()._attention().text == notice.text
+
+    @pytest.mark.parametrize("result", [b"\x00garbage", None])
+    def test_a_newer_run_whose_result_cannot_be_read_leaves_it_in_place(self, result):
+        # An exit 0 run whose result is damaged or missing cannot show what it
+        # sent, so it never clears the banner: it raises it as unclean
+        _scheduled_attention()
+        record = _scheduled_run("20261214T230000Z", run_id="0000000b",
+                                finished="2026-12-14T23:05:00Z", exit_code=config.EXIT_OK)
+        if result is not None:
+            record.with_suffix(".result.json").write_bytes(result)
+        notice = _app()._attention()
+        assert notice is not None and "ended without a clean result" in notice.text
+
+    def test_the_banner_says_what_takes_it_away(self):
+        _save(_BASE_SETTINGS)
+        _scheduled_attention()
+        app = _app(start_process=_Starter())
+        note = html.escape(defaults_server._ATTENTION_CLEARS_NOTE)
+        assert note in _get(app, "/confirm").body
+        assert note in _get(app, "/scheduler").body
+        # No banner, no line
+        shutil.rmtree(config.PROJECT_ROOT / config.SCHEDULED_RUNS_DIRNAME)
+        assert note not in _get(app, "/confirm").body
+
+    def test_a_scheduled_run_whose_end_was_never_recorded_raises_it(self):
+        # A clean run, then one with no recorded end and no result while no
+        # scheduler is running: its daemon was stopped (or the Mac shut down)
+        # mid-run, so orders may have been placed
+        _scheduled_run("20261214T220000Z", finished="2026-12-14T22:05:00Z",
+                       exit_code=config.EXIT_OK, result=_result())
+        _scheduled_run("20261214T230000Z", run_id="0000000b")
+        notice = _app()._attention()
+        assert notice is not None
+        name = _scheduled_name("3:00 PM", "20261214T230000Z-0000000b.json")
+        assert notice.text == (
+            f"The last real-money run ({name}) ended without a clean result (it "
+            f"ended without a recorded end or result). {defaults_server._CHECK_POSITIONS}")
+
+    def test_only_the_newest_scheduled_run_can_be_still_going(self):
+        # An older run with no recorded end and no result, then a newer one
+        # that sent no order, while a scheduler of this checkout runs: the
+        # scheduler runs one at a time, so the older one has ended
+        _scheduled_run("20261214T220000Z")
+        _scheduled_run("20261214T230000Z", run_id="0000000b", finished="2026-12-14T23:01:00Z",
+                       exit_code=config.EXIT_SKIPPED_LOW_BALANCE,
+                       result=_result(exit_code=config.EXIT_SKIPPED_LOW_BALANCE))
+        with _scheduler_running("2026-12-14T21:00:00Z"):
+            notice = _app()._attention()
+        assert notice is not None
+        name = _scheduled_name("2:00 PM", "20261214T220000Z-0000000a.json")
+        assert notice.text.startswith(
+            f"The last real-money run ({name}) ended without a clean result (it ended "
+            "without a recorded end or result).")
+
+    def test_a_result_written_before_the_record_s_end_decides(self):
+        # The run has written its result (exit 20) but the scheduler has not
+        # yet recorded its end: the result decides, even while the scheduler runs
+        _scheduled_run("20261214T220000Z", finished="2026-12-14T22:05:00Z",
+                       exit_code=config.EXIT_OK, result=_result())
+        _scheduled_run("20261214T230000Z", run_id="0000000b", result=_result(
+            exit_code=config.EXIT_TRADES_NEED_ATTENTION,
+            trades=[_trade("manual_review", error="NO leg: unknown fill")]))
+        with _scheduler_running("2026-12-14T21:00:00Z"):
+            notice = _app()._attention()
+        assert notice is not None
+        name = _scheduled_name("3:00 PM", "20261214T230000Z-0000000b.result.json")
+        assert notice.text == f"The last real-money run ({name}){self._NEEDS_ATTENTION}"
+
+    def test_a_record_that_cannot_be_read_is_placed_by_its_name(self):
+        # A damaged record and no result, with no scheduler running: its name
+        # still says when it started, so it raises the banner
+        _scheduled_run("20261214T220000Z", finished="2026-12-14T22:05:00Z",
+                       exit_code=config.EXIT_OK, result=_result())
+        record = _scheduled_run("20261214T230000Z", run_id="0000000b")
+        record.write_bytes(b"\x00garbage")
+        notice = _app()._attention()
+        assert notice is not None
+        name = _scheduled_name("3:00 PM", "20261214T230000Z-0000000b.json")
+        assert notice.text.startswith(
+            f"The last real-money run ({name}) ended without a clean result (it ended "
+            "without a recorded end or result).")
+
+    def test_a_scheduled_run_stopped_at_the_time_limit_raises_it_naming_why(self):
+        _scheduled_run("20261214T230000Z", finished="2026-12-15T03:00:00Z",
+                       error="stopped at the scheduler's time limit")
+        notice = _app()._attention()
+        assert notice is not None
+        name = _scheduled_name("3:00 PM", "20261214T230000Z-0000000a.json")
+        assert notice.text == (
+            f"The last real-money run ({name}) ended without a clean result (it "
+            "wrote no result: stopped at the scheduler's time limit). "
+            f"{defaults_server._CHECK_POSITIONS}")
+
+    def test_a_scheduled_run_with_a_pair_left_for_a_person_raises_it(self):
+        # Exit 0, but its result lists a pair a person must check: the same
+        # rule as for a run this server started
+        _scheduled_run("20261214T230000Z", finished="2026-12-14T23:05:00Z",
+                       exit_code=config.EXIT_OK, result=_result(trades=[
+                           _trade("executed"), _trade("manual_review", error="unknown fill")]))
+        notice = _app()._attention()
+        assert notice is not None
+        name = _scheduled_name("3:00 PM", "20261214T230000Z-0000000a.result.json")
+        assert notice.text.startswith(
+            f"The last real-money run ({name}) ended needing manual attention "
+            "(a pair was left for a person to check).")
+
+    @pytest.mark.parametrize("exit_code", [None, 1, -9, config.EXIT_OK])
+    def test_the_scheduler_state_file_is_passed_over_while_records_exist(self, exit_code):
+        # The records say the last scheduled run was clean; a state file whose
+        # run started before that record (so the records hold it) is passed
+        # over, however it ended, but for exit 20 (which raises the warning
+        # whenever its run started)
+        _scheduled_run("20261214T230000Z", finished="2026-12-14T23:05:00Z",
+                       exit_code=config.EXIT_OK, result=_traded())
+        self._state("2099-01-01T09:03:00", exit_code)
+        assert _app()._attention() is None
+
+    @staticmethod
+    def _claimed(started: datetime, finished: datetime | None, exit_code) -> None:
+        """
+        Write the scheduler's state file as a run leaves it, in this computer's own zone.
+
+        Args:
+            started (datetime): The run's start, timezone-aware.
+            finished (datetime | None): Its finish, timezone-aware; None while
+                it is going.
+            exit_code: Its exit code, as recorded.
+        """
+        def local(when: datetime | None) -> str | None:
+            # The scheduler writes naive local time
+            return None if when is None else when.astimezone().replace(tzinfo=None).isoformat()
+
+        state = {"last_slot": local(started), "started_at": local(started),
+                 "finished_at": local(finished), "exit_code": exit_code, "retries": 0}
+        (config.PROJECT_ROOT / config.SCHEDULER_STATE_FILENAME).write_text(
+            json.dumps(state), encoding="utf-8")
+
+    def test_a_newer_run_known_only_to_the_state_file_raises_it(self):
+        # A clean recorded run, then a run whose record the scheduler could not
+        # write (it only logs that): the state file is all there is about it
+        _scheduled_run("20261214T220000Z", finished="2026-12-14T22:05:00Z",
+                       exit_code=config.EXIT_OK, result=_result())
+        started = datetime(2026, 12, 14, 23, 0, tzinfo=UTC)
+        self._claimed(started, started + timedelta(minutes=5),
+                      config.EXIT_TRADES_NEED_ATTENTION)
+        notice = _app()._attention()
+        assert notice is not None
+        finished = (started + timedelta(minutes=5)).astimezone()
+        assert notice.text == (
+            f"The last real-money run (the scheduled run of {finished:%Y-%m-%d %H:%M}, logged "
+            f"in kalshi_arb.log){self._NEEDS_ATTENTION}")
+        # The same run with no exit code (stopped at the time limit) raises it too
+        self._claimed(started, started + timedelta(hours=4), None)
+        assert "ended without a clean result" in _app()._attention().text
+        # While it is going, or once it ended without sending an order, the
+        # records decide
+        for finished_at, code in ((None, None), (started + timedelta(minutes=1),
+                                                 config.EXIT_SKIPPED_LOW_BALANCE)):
+            self._claimed(started, finished_at, code)
+            assert _app()._attention() is None
+
+    def test_a_clean_run_known_only_to_the_state_file_never_clears_it(self):
+        _scheduled_attention()
+        started = datetime(2026, 12, 14, 23, 0, tzinfo=UTC)
+        self._claimed(started, started + timedelta(minutes=5), config.EXIT_OK)
+        notice = _app()._attention()
+        assert notice is not None
+        assert notice.text == f"The last real-money run ({self._AT_2_PM}){self._NEEDS_ATTENTION}"
+
+    @pytest.mark.parametrize("later, read", [
+        (timedelta(microseconds=999_999), False), (timedelta(seconds=1), True)])
+    def test_the_state_file_s_run_is_new_only_a_full_second_after_the_newest_record(
+            self, later, read):
+        # The scheduler stamps the state file before it writes the record, and
+        # the record's start is to the whole second, so the newest record's own
+        # run starts less than a second after it in the state file. Its exit 1
+        # (here an error before the first order, which its result passes over)
+        # raises the warning from the state file only when that run is newer
+        _scheduled_run("20261214T230000Z", finished="2026-12-14T23:05:00Z",
+                       exit_code=1, result=_result(
+                           exit_code=None, error="ApiException: HTTP 401",
+                           submission_started=False))
+        started = datetime(2026, 12, 14, 23, 0, tzinfo=UTC) + later
+        self._claimed(started, started + timedelta(minutes=5), 1)
+        assert (_app()._attention() is not None) is read
+
+    def test_a_state_file_run_that_needed_attention_raises_it_whenever_it_started(self):
+        # The computer's clock was set back between two runs: the newer run
+        # (exit 20) is recorded under an earlier time, so its record sorts
+        # before a clean one. The state file, which always describes the last
+        # run the scheduler started, still raises the warning
+        _scheduled_run("20261214T220000Z", finished="2026-12-14T22:05:00Z",
+                       exit_code=config.EXIT_OK, result=_result(
+                           submission_started=True, trades=[_trade("executed")]))
+        _scheduled_run("20261214T204500Z", run_id="0000000b", finished="2026-12-14T20:50:00Z",
+                       exit_code=config.EXIT_TRADES_NEED_ATTENTION, result=_result(
+                           exit_code=config.EXIT_TRADES_NEED_ATTENTION))
+        started = datetime(2026, 12, 14, 20, 45, tzinfo=UTC)
+        self._claimed(started, started + timedelta(minutes=5),
+                      config.EXIT_TRADES_NEED_ATTENTION)
+        notice = _app()._attention()
+        assert notice is not None
+        assert "ended needing manual attention (exit 20)" in notice.text
+
+    def test_a_run_still_going_past_the_scheduler_s_time_limit_raises_it(self, monkeypatch):
+        # The newest run has no end and no result, and a scheduler of this
+        # checkout that was running when it started still runs; past the time
+        # limit at which the scheduler stops a run and records its end, it
+        # cannot still be going, so it ended without a recorded end or result
+        _scheduled_run("20261214T220000Z", finished="2026-12-14T22:05:00Z",
+                       exit_code=config.EXIT_OK, result=_result())
+        _scheduled_run("20261214T230000Z", run_id="0000000b")
+        limit = datetime(2026, 12, 14, 23, 0, tzinfo=UTC) + timedelta(
+            seconds=config.SCHEDULER_JOB_TIMEOUT_SECONDS)
+        with _scheduler_running("2026-12-14T21:00:00Z"):
+            monkeypatch.setattr(defaults_server, "_now", lambda: limit)
+            assert _app()._attention() is None
+            monkeypatch.setattr(defaults_server, "_now", lambda: limit + timedelta(seconds=1))
+            notice = _app()._attention()
+        assert notice is not None
+        assert "(it ended without a recorded end or result)" in notice.text
+
+    def test_a_finish_time_that_cannot_be_read_still_ends_the_run(self):
+        # The newest record has a finish the scheduler wrote, in a form that
+        # cannot be read, and no result: the run has ended (as the Scheduler
+        # tab reads it), so its exit 20 counts even while a scheduler runs
+        _scheduled_run("20261214T220000Z", finished="2026-12-14T22:05:00Z",
+                       exit_code=config.EXIT_OK, result=_result())
+        _scheduled_run("20261214T230000Z", run_id="0000000b", finished="2026-12-14 23:05",
+                       exit_code=config.EXIT_TRADES_NEED_ATTENTION)
+        with _scheduler_running("2026-12-14T21:00:00Z"):
+            notice = _app()._attention()
+            page = _get(_app(), "/scheduler").body
+        assert notice is not None
+        name = _scheduled_name("3:00 PM", "20261214T230000Z-0000000b.json")
+        assert notice.text == f"The last real-money run ({name}){self._NEEDS_ATTENTION}"
+        # The Scheduler tab, with that scheduler running, calls it ended too
+        assert "Running now" not in page and "Needs manual review" in page
+
+    def test_the_newest_of_a_scheduled_run_and_a_server_run_decides(self):
+        # A scheduled run that needed attention, then a newer clean server run
+        _scheduled_attention()
+        assert _app()._attention() is not None
+        folder = _disk_run("bbbbbbbbbbbbbbbb", started="20261215T160000Z",
+                           result=_traded(finished_at="2026-12-15T16:05:00Z"))
+        assert _app()._attention() is None
+        # A server run that needed attention, then a newer clean scheduled run
+        shutil.rmtree(folder)
+        shutil.rmtree(config.PROJECT_ROOT / config.SCHEDULED_RUNS_DIRNAME)
+        _disk_run("aaaaaaaaaaaaaaaa", started="20261214T160000Z", result=_result(
+            exit_code=config.EXIT_TRADES_NEED_ATTENTION, finished_at="2026-12-14T16:05:00Z"))
+        assert "run aaaaaaaaaaaaaaaa of 2026-12-14 16:05 UTC" in _app()._attention().text
+        _scheduled_run("20261214T230000Z", finished="2026-12-14T23:05:00Z",
+                       exit_code=config.EXIT_OK, result=_traded(
+                           finished_at="2026-12-14T23:05:00Z"))
+        assert _app()._attention() is None
+
+    def test_a_records_folder_that_cannot_be_listed_fails_closed(self):
+        # A file where the records folder should be: the banner cannot tell
+        # what the scheduled runs did, so it asks for the box
+        (config.PROJECT_ROOT / config.SCHEDULED_RUNS_DIRNAME).write_text(
+            "a file, not a folder", encoding="utf-8")
+        notice = _app()._attention()
+        assert notice is not None and notice.text == defaults_server._OUTCOME_UNREADABLE
+        # The Scheduler tab just lists no run, as before
+        assert "No scheduled run is recorded yet." in _get(_app(), "/scheduler").body
 
 
 class TestRunPage:
