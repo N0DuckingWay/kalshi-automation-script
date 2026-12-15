@@ -3007,11 +3007,13 @@ def _build_events(yes_leg_shard: int = 0, include_time_series: bool = False,
                   main_pair: bool = True) -> list:
     """The fixed market set described in the suite header, as the events page lists it.
 
-    Each pair's two markets are two events of ONE series (MAINEVT-EARLY /
-    MAINEVT-LATE, TICKEVT-EARLY / TICKEVT-LATE, ...), as a real
-    cumulative-deadline family is, and their titles differ only by the
-    deadline, so the time-series finder's one-series check (identical wording
-    on two events of one series) never refuses them.
+    Each pair's two markets are two events of two series (MAINEVT-EARLY /
+    MAINEVTB-LATE, TICKEVT-EARLY / TICKEVTB-LATE, ...), with one event title
+    and titles that differ only by the deadline. The time-series finder never
+    pairs two events of ONE series that share an event title (the one-series
+    rule, SW-03), so a pair on two events is the same question listed by two
+    series. A listing that files a pair's earlier series files its later one
+    the same way, so a market filter keeps or drops both legs together.
 
     Args:
         yes_leg_shard (int): exchange_index of the main pair's YES leg
@@ -3036,7 +3038,7 @@ def _build_events(yes_leg_shard: int = 0, include_time_series: bool = False,
             exchange_index=yes_leg_shard,
         )),
         _ev("Main Event", _mk_market(
-            _TICKER_MAIN_LATE, "MAINEVT-LATE", "Will X happen by December 11, 2026?",
+            _TICKER_MAIN_LATE, "MAINEVTB-LATE", "Will X happen by December 11, 2026?",
             "Outcome Main", "0.55", "0.45", price_level_structure="linear_cent",
             close_time=_CLOSE_LATE,
         )),
@@ -3048,7 +3050,7 @@ def _build_events(yes_leg_shard: int = 0, include_time_series: bool = False,
             price_ranges=_TICK_PRICE_RANGES,
         )),
         _ev("Tick Event", _mk_market(
-            _TICKER_TICK_B, "TICKEVT-LATE", "Will T happen by December 11, 2026?", "Outcome",
+            _TICKER_TICK_B, "TICKEVTB-LATE", "Will T happen by December 11, 2026?", "Outcome",
             "0.60", "0.69", close_time=_CLOSE_LATE,
         )),
         # The same: YES on SHARD1-A (shard 1) at 0.25 plus NO on SHARD1-B at 0.74
@@ -3057,7 +3059,7 @@ def _build_events(yes_leg_shard: int = 0, include_time_series: bool = False,
             "0.25", "0.75", exchange_index=1,
         )),
         _ev("Shard Event", _mk_market(
-            _TICKER_SHARD_B, "SHARDEVT-LATE", "Will Y happen by December 11, 2026?", "Outcome",
+            _TICKER_SHARD_B, "SHARDEVTB-LATE", "Will Y happen by December 11, 2026?", "Outcome",
             "0.55", "0.74", close_time=_CLOSE_LATE,
         )),
         # YES on HELD-A at 0.50 and NO on HELD-B at 0.15: priced to trade,
@@ -3068,7 +3070,7 @@ def _build_events(yes_leg_shard: int = 0, include_time_series: bool = False,
             "0.50", "0.50",
         )),
         _ev("Held Event", _mk_market(
-            _TICKER_HELD_B, "HELDEVT-LATE", "Will H happen by December 11, 2026?", "Outcome",
+            _TICKER_HELD_B, "HELDEVTB-LATE", "Will H happen by December 11, 2026?", "Outcome",
             "0.85", "0.15", close_time=_CLOSE_LATE,
         )),
     ]
@@ -3078,15 +3080,16 @@ def _build_events(yes_leg_shard: int = 0, include_time_series: bool = False,
         # The 2026-09 flow-through fixture: the LATER contract's YES ask (0.60)
         # sits 0.30 above the earlier's (0.30) — a short-tier gap (10 days,
         # threshold 15%) — so the bot buys YES on TS-EARLY at pA=0.30 and NO on
-        # TS-LATE at nB=0.40. Same event title, distinct event tickers of one
-        # series (EVT).
+        # TS-LATE at nB=0.40. Same event title, on two events of two series
+        # (EVT and EVTB), since two events of one series sharing an event
+        # title never pair.
         events.extend([
             _ev("TS Event", _mk_market(
                 _TICKER_TS_EARLY, "EVT-TS-EARLY", _TITLE_TS_EARLY, "Outcome",
                 "0.30", "0.70", price_level_structure="linear_cent",
             )),
             _ev("TS Event", _mk_market(
-                _TICKER_TS_LATE, "EVT-TS-LATE", _TITLE_TS_LATE, "Outcome",
+                _TICKER_TS_LATE, "EVTB-TS-LATE", _TITLE_TS_LATE, "Outcome",
                 "0.60", "0.40", price_level_structure="linear_cent",
                 close_time=_CLOSE_LATE,
             )),
@@ -4038,7 +4041,8 @@ class TestFeeMultipliersAreAttached:
         # The Held Event's series listed at half the fee, so the planner and the
         # finder can tell a market the attach has set (0.5) from one it has not
         # (ApiMarket's 1.0)
-        _seed_series_listing({"HELDEVT": ["Other", []]}, fees={"HELDEVT": 0.5})
+        _seed_series_listing({"HELDEVT": ["Other", []], "HELDEVTB": ["Other", []]},
+                             fees={"HELDEVT": 0.5, "HELDEVTB": 0.5})
         events = self._spy(monkeypatch)
         settings = dataclasses.replace(live_settings(), rebalance=True)
         with caplog.at_level(logging.INFO):
@@ -4070,7 +4074,8 @@ class TestFeeMultipliersAreAttached:
         client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD,
                                     include_time_series=True)
         # The Held Event's series listed at half the fee in the cached copy
-        _seed_series_listing({"HELDEVT": ["Other", []]}, fees={"HELDEVT": 0.5})
+        _seed_series_listing({"HELDEVT": ["Other", []], "HELDEVTB": ["Other", []]},
+                             fees={"HELDEVT": 0.5, "HELDEVTB": 0.5})
         _capture_dev_simulation(monkeypatch)
         events = self._spy(monkeypatch)
         with caplog.at_level(logging.INFO):
@@ -4152,11 +4157,12 @@ class TestFeeMultipliersAreAttached:
 
     def test_a_production_run_reads_the_multipliers_once_with_its_client(self, monkeypatch):
         client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD)
-        # The main pair's series lists a multiplier of 0.5; no other series is listed
+        # The main pair's two series list a multiplier of 0.5; no other series is listed
         historical._SERIES_CATEGORIES_CACHE.write_text(json.dumps(
             {"fetched_at": datetime.now(UTC).isoformat(),
-             "series": {"MAINEVT": ["Sports", ["Baseball"]]},
-             "fees": {"MAINEVT": ["quadratic", 0.5]}}))
+             "series": {"MAINEVT": ["Sports", ["Baseball"]],
+                        "MAINEVTB": ["Sports", ["Baseball"]]},
+             "fees": {"MAINEVT": ["quadratic", 0.5], "MAINEVTB": ["quadratic", 0.5]}}))
         reads = self._spy_multipliers(monkeypatch)
         seen: list = []
         real_ts = main.find_time_series_pairs
@@ -4733,14 +4739,18 @@ class TestLiveSettingsReachEverySite:
     _TABLE_FILED = {_TICKER_TS_EARLY: "Economics", _TICKER_MAIN_EARLY: "Politics",
                     _TICKER_TICK_A: "Sports", _TICKER_SHARD_A: None}
 
-    # The cached /series listing: the TS pair's series (EVT) and the main
-    # pair's (MAINEVT) under categories _SETTINGS keeps, the tick pair's under
-    # Sports, which it excludes. SHARDEVT and HELDEVT are unlisted, so while
-    # anything is excluded the filter leaves their pairs out too
+    # The cached /series listing: the TS pair's two series (EVT, EVTB) and
+    # the main pair's (MAINEVT, MAINEVTB) under categories _SETTINGS keeps,
+    # the tick pair's under Sports, which it excludes. SHARDEVT, HELDEVT and
+    # their later markets' series are unlisted, so while anything is excluded
+    # the filter leaves their pairs out too
     _LISTING = {
         "EVT": ["Economics", ["Inflation", "Fed"]],
+        "EVTB": ["Economics", ["Inflation", "Fed"]],
         "MAINEVT": ["Politics", ["Elections"]],
+        "MAINEVTB": ["Politics", ["Elections"]],
         "TICKEVT": ["Sports", ["Soccer"]],
+        "TICKEVTB": ["Sports", ["Soccer"]],
     }
 
     # (module, spied name) — the CONSUMING modules' own bindings, and
@@ -5182,8 +5192,10 @@ class TestLiveSettingsReachEverySite:
         assert call["settings"] is settings
         assert call["cash_cents"] == 1_024_900 and call["positions_value_cents"] == 150
         assert call["series_categories"] == {
-            "EVT": ("Economics", ("Inflation", "Fed")), "MAINEVT": ("Politics", ("Elections",)),
-            "TICKEVT": ("Sports", ("Soccer",))}
+            "EVT": ("Economics", ("Inflation", "Fed")),
+            "EVTB": ("Economics", ("Inflation", "Fed")),
+            "MAINEVT": ("Politics", ("Elections",)), "MAINEVTB": ("Politics", ("Elections",)),
+            "TICKEVT": ("Sports", ("Soccer",)), "TICKEVTB": ("Sports", ("Soccer",))}
         # No take-profit plan, so no pair is left out of the trim
         assert call["skip"] == frozenset()
         # HELD-A, held alone with no cost listed, is no pair: nothing is trimmed
@@ -5306,8 +5318,10 @@ class TestPerCategoryKInARun:
     _LISTING = {"KXPOL": ("Politics", ("Elections",)), "KXLATER": ("Sports", ()),
                 "KXBLANK": ("", ())}
     # The live-shape replay's listing with every tradeable pair's series in it
-    _RUN_LISTING = {"EVT": ["Economics", []], "MAINEVT": ["Politics", []],
-                    "TICKEVT": ["Sports", []]}
+    # (each pair's earlier and later markets' series alike)
+    _RUN_LISTING = {"EVT": ["Economics", []], "EVTB": ["Economics", []],
+                    "MAINEVT": ["Politics", []], "MAINEVTB": ["Politics", []],
+                    "TICKEVT": ["Sports", []], "TICKEVTB": ["Sports", []]}
     _NO_LISTING = ("Per-category k is on but Kalshi's category listing could not be read: no "
                    "pair is bought or added to this run")
     _NO_TRIM_LISTING = ("Not trimming any held pair this run: per-category k is on but "
@@ -5642,7 +5656,8 @@ class TestPerCategoryKInARun:
         # sized at Politics' own k, the TS pair at none
         client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD,
                                     include_time_series=True)
-        _seed_series_listing({"MAINEVT": ["Politics", []], "TICKEVT": ["Sports", []]})
+        _seed_series_listing({"MAINEVT": ["Politics", []], "MAINEVTB": ["Politics", []],
+                              "TICKEVT": ["Sports", []], "TICKEVTB": ["Sports", []]})
         if mode == "prod":
             code, seen = self._prod_dry_run(client, monkeypatch, caplog, self._on())
             [(_kwargs, results)] = seen["execute_trades"]
@@ -5676,7 +5691,8 @@ class TestPerCategoryKInARun:
 
         # EVT unlisted: the add-on is refused for want of a k, and the held
         # pair is not trimmed
-        traded, messages = run({"MAINEVT": ["Politics", []], "TICKEVT": ["Sports", []]})
+        traded, messages = run({"MAINEVT": ["Politics", []], "MAINEVTB": ["Politics", []],
+                                "TICKEVT": ["Sports", []], "TICKEVTB": ["Sports", []]})
         assert traded == {_TICKER_MAIN_EARLY: ("Politics", 0.5)}
         assert (f"Not adding to held pair '{self._TS_TITLE}': no k (category none, mid spread "
                 "0.300)") in messages
@@ -5708,7 +5724,9 @@ class TestPerCategoryKInARun:
             with monkeypatch.context() as patch:
                 exchange = _trim_exchange(patch, held_rows=_HELD_TS_PAIR_90,
                                           before=_TS90_BEFORE, include_time_series=True)
-                _seed_series_listing({"EVT": ["Economics", []], "MAINEVT": ["Politics", []]})
+                _seed_series_listing({"EVT": ["Economics", []], "EVTB": ["Economics", []],
+                                      "MAINEVT": ["Politics", []],
+                                      "MAINEVTB": ["Politics", []]})
                 code, seen, _report = _run_selling(exchange, patch, caplog, dry_run=True,
                                                    rebalance=True, size_cap=1.0, **changes)
             assert code == EXIT_OK
@@ -5721,7 +5739,9 @@ class TestPerCategoryKInARun:
         on_check, on_would, on_trims = run(**config.CATEGORY_K_FIXED_TOGGLES,
                                            category_k=_run_k_table())
         assert on_trims["series_categories"] == {"EVT": ("Economics", ()),
-                                                 "MAINEVT": ("Politics", ())}
+                                                 "EVTB": ("Economics", ()),
+                                                 "MAINEVT": ("Politics", ()),
+                                                 "MAINEVTB": ("Politics", ())}
         off_check, off_would, off_trims = run(interval_discount=0.6)
         assert off_trims["settings"].category_k is None
         named = " at k 0.60 ('Economics' in band 0.2-0.4: the cell's own k)"
@@ -5899,9 +5919,10 @@ class TestSavedLiveDefaults:
 
 
 # A third deadline of the TS-EARLY / TS-LATE question, in an event of its own
+# on a series of its own (EVTC), so it can pair with either
 _TICKER_TS_MID = "TS-MID"
 _TS_MID_MARKET = _mk_market(
-    _TICKER_TS_MID, "EVT-TS-MID", "Will Z happen by December 6, 2026?", "Outcome",
+    _TICKER_TS_MID, "EVTC-TS-MID", "Will Z happen by December 6, 2026?", "Outcome",
     "0.45", "0.55", price_level_structure="linear_cent", close_time="2026-12-06T00:00:00Z",
 )
 
@@ -5978,13 +5999,13 @@ class TestRunProdHeldLadders:
         client.get_market_without_preload_content = MagicMock(
             return_value=_raw_json_response({"market": {**_TS_MID_MARKET, "status": "closed"}}))
         client.get_event_without_preload_content = MagicMock(
-            return_value=_raw_json_response({"event": {"event_ticker": "EVT-TS-MID",
+            return_value=_raw_json_response({"event": {"event_ticker": "EVTC-TS-MID",
                                                        "title": "TS Event"}}))
         results = self._dry_run(client, monkeypatch, caplog)
         assert self._traded(results) == {("time_series", _TICKER_MAIN_EARLY)}
         client.get_market_without_preload_content.assert_called_once_with(ticker=_TICKER_TS_MID)
         client.get_event_without_preload_content.assert_called_once_with(
-            event_ticker="EVT-TS-MID")
+            event_ticker="EVTC-TS-MID")
         assert "(1 looked up because this run's market list did not have them)" in caplog.text
         assert ("ladder we already hold (counted before every other check): 1") in caplog.text
 
@@ -6025,17 +6046,19 @@ _HELD_TS_PAIR = (
 )
 
 # Two more deadlines of the Held Event's question ("Will H happen by ...?"),
-# on two more events of its series: HELD-C by December 6 and HELD-D by
-# December 16. They are rungs of the same ladder as HELD-A and HELD-B, and on
+# on two more events, each of a series of its own (HELDEVTC and HELDEVTD, as
+# HELD-B's is HELDEVTB, so that any two rungs can pair): HELD-C by December 6
+# and HELD-D by December 16. They are rungs of the same ladder as HELD-A and
+# HELD-B, and on
 # their own they form a tradeable pair no one holds: YES on HELD-C at 0.55
 # and NO on HELD-D at 0.15
 _TICKER_HELD_C, _TICKER_HELD_D = "HELD-C", "HELD-D"
 _HELD_RUNNER_UP_EVENTS = (
-    _ev("Held Event", _mk_market(_TICKER_HELD_C, "HELDEVT-MID",
+    _ev("Held Event", _mk_market(_TICKER_HELD_C, "HELDEVTC-MID",
                                  "Will H happen by December 6, 2026?", "Outcome", "0.55",
                                  "0.45", price_level_structure="linear_cent",
                                  close_time="2026-12-06T00:00:00Z")),
-    _ev("Held Event", _mk_market(_TICKER_HELD_D, "HELDEVT-LAST",
+    _ev("Held Event", _mk_market(_TICKER_HELD_D, "HELDEVTD-LAST",
                                  "Will H happen by December 16, 2026?", "Outcome", "0.85",
                                  "0.15", price_level_structure="linear_cent",
                                  close_time="2026-12-16T00:00:00Z")),
@@ -8657,7 +8680,7 @@ class TestLiveAndDryRunsAgree:
             assert not any(m.startswith("Held pairs already at their size cap") for m in lines)
             assert not any(m.startswith("Held pairs picked for sale this run") for m in lines)
             [ladders] = run["ladders"]
-            assert {("event", "EVT-TS-EARLY"), ("event", "EVT-TS-LATE")} <= ladders
+            assert {("event", "EVT-TS-EARLY"), ("event", "EVTB-TS-LATE")} <= ladders
             assert run["ts"]
             for blocked, markets, add_on_pairs in run["ts"]:
                 assert not add_on_pairs
@@ -9906,12 +9929,13 @@ class TestRunProdRebalanceUntil:
 
 
 # A fourth and fifth deadline of the TS-EARLY / TS-LATE question, in events of
-# their own: TS-MID by December 6 (_TS_MID_MARKET above) and TS-LAST by
+# their own (each on a series of its own, as every rung of the question is):
+# TS-MID by December 6 (_TS_MID_MARKET above) and TS-LAST by
 # December 16. Neither is held, and together they form a pair on the held
 # TS pair's ladder, which the finder's held-ladder guard refuses
 _TICKER_TS_LAST = "TS-LAST"
 _TS_LAST_MARKET = _mk_market(
-    _TICKER_TS_LAST, "EVT-TS-LAST", "Will Z happen by December 16, 2026?", "Outcome",
+    _TICKER_TS_LAST, "EVTD-TS-LAST", "Will Z happen by December 16, 2026?", "Outcome",
     "0.70", "0.30", price_level_structure="linear_cent", close_time="2026-12-16T00:00:00Z",
 )
 
@@ -10440,7 +10464,7 @@ class TestRunProdSkipClosing:
                 return_value=_raw_json_response({"market": {**_TS_MID_MARKET,
                                                              "status": "closed"}}))
             client.get_event_without_preload_content = MagicMock(
-                return_value=_raw_json_response({"event": {"event_ticker": "EVT-TS-MID",
+                return_value=_raw_json_response({"event": {"event_ticker": "EVTC-TS-MID",
                                                            "title": "TS Event"}}))
             return client
 

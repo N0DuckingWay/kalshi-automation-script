@@ -485,9 +485,12 @@ python3 -m kalshi_betting.market_details capture-closes
 python3 -m kalshi_betting.market_details check
 
 # Scheduler daemon (runs prod every hour from 01:00 to 23:00 Pacific, on the host's clock —
-# config.SCHEDULER_RUN_TIMES, from the saved live defaults; logs CRITICAL at startup unless
-# the host keeps America/Los_Angeles, and an ERROR when no live defaults are saved or the
-# file is refused, since every run would exit 2)
+# config.SCHEDULER_RUN_TIMES, from the saved live defaults; the startup check always logs one
+# expected CRITICAL for the 02:00 run on the spring clock-change day, which the Pacific clock
+# skips, and logs another, with every run skipped, while the host does not keep
+# America/Los_Angeles; it logs an ERROR when no live defaults are saved or the file is refused, since
+# every run would exit 2. It takes no argument but --log-file-only: any other argument prints the
+# usage and exits 2, and --help exits 0, both before anything runs)
 python3 -m kalshi_betting.scheduler
 # (the dashboard's Scheduler tab starts it too, with --log-file-only, and lists each run's
 # trades from scheduled_runs/; one scheduler per machine, a second exits 1)
