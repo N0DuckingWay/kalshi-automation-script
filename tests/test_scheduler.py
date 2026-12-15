@@ -7,6 +7,12 @@ writes to tmp_path instead of the repo root.
 TestRunInProgress covers exit 50, a run stopped because another live trading
 run held the live-run lock; tests/conftest.py points the lock's holder record
 at each test's own tmp_path.
+
+TestCommandLine covers the daemon's command line: --log-file-only is its one
+flag, and any other argument stops main() with exit 2 (--help: 0) before it
+sets up logging or takes the scheduler lock. Each test that calls
+scheduler.main() passes its arguments itself or sets sys.argv, since under
+pytest sys.argv holds pytest's own arguments.
 """
 import ast
 import contextlib
@@ -17,6 +23,7 @@ import logging.handlers
 import os
 import subprocess
 import sys
+import textwrap
 import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -762,9 +769,9 @@ class TestStartupCatchUp:
     def test_main_calls_the_guarded_wrapper(self):
         """DR-24: main() must call _startup_catch_up(), not _maybe_catch_up()
         directly — a bare call can raise out of main() before the run jobs
-        is registered, exactly the failure this commit fixes. main() itself
-        spawns a real prod run and is never invoked by this suite, so the
-        call site is pinned on the source instead."""
+        is registered, exactly the failure this commit fixes. main() can start
+        a real-money run, so this suite never lets it reach its catch-up or
+        its run jobs, and the call site is pinned on the source instead."""
         tree = ast.parse(inspect.getsource(scheduler))
         main_fn = next(
             node for node in ast.walk(tree)
@@ -885,9 +892,10 @@ class TestCheckLiveDefaults:
         assert "an unexpected failure" in error
 
     def test_main_calls_it_before_registering_the_run_jobs(self):
-        # main() spawns a real prod run and is never invoked by this suite, so
-        # the order is pinned on the source: after the host-clock check, before
-        # the catch-up (which can spawn a run) and the run jobs' registration
+        # main() can start a real-money run, so this suite never lets it reach
+        # its catch-up or its run jobs, and the order is pinned on the source:
+        # after the host-clock check, before the catch-up (which can spawn a
+        # run) and the run jobs' registration
         tree = ast.parse(inspect.getsource(scheduler))
         main_fn = next(node for node in ast.walk(tree)
                        if isinstance(node, ast.FunctionDef) and node.name == "main")
@@ -1058,8 +1066,8 @@ def _register_jobs_as_main_does():
     """
     Register the run jobs exactly as scheduler.main() does, the first one due in the past.
 
-    main() itself spawns a real prod run and is never invoked by this suite, so
-    the registration it performs is reproduced here verbatim and the first
+    main() can start a real-money run, so this suite never lets it reach its
+    run jobs, and the registration it performs is reproduced here verbatim and the first
     job's next_run is pulled back one second so schedule.run_pending() fires
     it immediately; the others keep their next fire, so only that one runs.
 
@@ -1248,8 +1256,8 @@ class TestGuardedJobRegistration:
 
     def test_ast_run_jobs_are_registered_through_the_guard(self):
         """main() must register run_job through _guarded_job on each of
-        _daily_jobs()'s jobs, in one `for` loop. main() is never invoked by
-        this suite, so only this pin catches a revert to `.do(run_job)` (a
+        _daily_jobs()'s jobs, in one `for` loop. This suite never lets main()
+        reach that loop, so only this pin catches a revert to `.do(run_job)` (a
         raising job would re-fire every 60-second poll tick) or other jobs
         (which would move the live runs)."""
         loop, call = _main_registration_loop()
@@ -1948,9 +1956,137 @@ class TestOneSchedulerPerMachine:
             monkeypatch.setattr(scheduler, "_setup_logging", lambda *a, **k: None)
             ran = []
             monkeypatch.setattr(scheduler, "_startup_catch_up", lambda: ran.append(1))
+
+            def granted(*args, **kwargs):
+                pytest.fail("a second daemon got past the scheduler lock")
+
+            # Were the lock ever granted to a second daemon, it would stop here,
+            # at the first step after the lock, never reaching a run or the
+            # 60-second poll loop
+            monkeypatch.setattr(scheduler, "_host_clock_realises_run", granted)
+            monkeypatch.setattr(scheduler.subprocess, "run", granted)
+            monkeypatch.setattr(scheduler.subprocess, "Popen", granted)
             with pytest.raises(SystemExit) as stopped:
-                scheduler.main()
+                # No arguments, as the daemon is started by hand: pytest's own
+                # arguments may be in sys.argv, and main() would refuse them
+                scheduler.main([])
             assert stopped.value.code == 1 and ran == []
         finally:
             os.close(fd)
         assert not run_lock.scheduler_held()
+
+
+class _StopMain(Exception):
+    """Raised by TestCommandLine's stand-ins to end scheduler.main() where it reaches them."""
+
+
+class TestCommandLine:
+    """The daemon takes one flag, --log-file-only. Any other argument stops
+    main() with argparse's usage message (exit 2; --help exits 0) before it
+    sets up logging or takes the machine's scheduler lock, so a mistyped
+    command (--dry-run or --mode dev, which the daemon does not have) never
+    reaches the startup catch-up, which would start a real-money run."""
+
+    @pytest.fixture
+    def reached(self, monkeypatch):
+        """
+        Record each step of main() reached, and end main() at the first.
+
+        _setup_logging, the scheduler lock, the catch-up, subprocess.run and
+        subprocess.Popen are each replaced by a stand-in that records its name
+        and raises _StopMain, so nothing past the first step reached ever runs.
+        PYTHON_COLORS=0 keeps argparse's usage line plain on Python versions
+        that colour it.
+
+        Returns:
+            list[tuple]: ("setup_logging", console) for _setup_logging, and
+                (name,) for each other step, in the order reached.
+        """
+        reached = []
+
+        def stop(*step):
+            reached.append(step)
+            raise _StopMain
+
+        monkeypatch.setattr(scheduler, "_setup_logging",
+                            lambda log_path, *, console=True: stop("setup_logging", console))
+        monkeypatch.setattr(run_lock, "acquire_scheduler", lambda: stop("lock"))
+        monkeypatch.setattr(scheduler, "_startup_catch_up", lambda: stop("catch_up"))
+        monkeypatch.setattr(scheduler.subprocess, "run", lambda *a, **k: stop("subprocess.run"))
+        monkeypatch.setattr(scheduler.subprocess, "Popen",
+                            lambda *a, **k: stop("subprocess.Popen"))
+        monkeypatch.setenv("PYTHON_COLORS", "0")
+        return reached
+
+    @pytest.mark.parametrize(
+        ("argv", "status"),
+        [
+            (["--dry-run"], 2),
+            (["--mode", "dev"], 2),
+            (["--mode", "prod"], 2),
+            (["now"], 2),
+            (["--log"], 2),
+            (["--log-file-only", "--dry-run"], 2),
+            (["--help"], 0),
+            (["-h"], 0),
+        ],
+        ids=["dry-run", "mode-dev", "mode-prod", "stray-word", "shortened-flag",
+             "good-flag-and-bad", "help", "short-help"],
+    )
+    def test_any_other_argument_stops_before_the_lock(self, reached, capsys, argv, status):
+        with pytest.raises(SystemExit) as stopped:
+            scheduler.main(argv)
+        assert stopped.value.code == status
+        assert reached == []
+        out, err = capsys.readouterr()
+        assert "usage: python3 -m kalshi_betting.scheduler" in (out if status == 0 else err)
+
+    def test_the_command_line_is_read_when_no_argv_is_passed(self, reached, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["kalshi_betting/scheduler.py", "--mode", "dev"])
+        with pytest.raises(SystemExit) as stopped:
+            scheduler.main()
+        assert stopped.value.code == 2
+        assert reached == []
+
+    def test_help_says_it_trades_real_money(self, reached, capsys):
+        with pytest.raises(SystemExit) as stopped:
+            scheduler.main(["--help"])
+        assert stopped.value.code == 0
+        out = " ".join(capsys.readouterr().out.split())
+        assert "real money" in out and "--log-file-only" in out
+        # The run times come from the schedule, never typed into the text
+        assert scheduler.SCHEDULER_RUN_TIMES.times_label() in out
+
+    @pytest.mark.parametrize(
+        ("argv", "console"),
+        [([], True), (["--log-file-only"], False)],
+        ids=["no-flag", "log-file-only"],
+    )
+    def test_log_file_only_drops_the_console_log(self, reached, argv, console):
+        with pytest.raises(_StopMain):
+            scheduler.main(argv)
+        # Logging is the first step after the command line; nothing ran past it
+        assert reached == [("setup_logging", console)]
+
+    def test_log_file_only_is_read_from_the_command_line(self, reached, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["kalshi_betting/scheduler.py", "--log-file-only"])
+        with pytest.raises(_StopMain):
+            scheduler.main()
+        assert reached == [("setup_logging", False)]
+
+    def test_the_dashboards_start_command_is_accepted(self):
+        # The defaults server starts the daemon with its own argument list
+        # (defaults_server._App._start_scheduler). Read that list from its
+        # source, so renaming the flag here without changing it there fails
+        # this test rather than the Start scheduler button
+        from kalshi_betting import defaults_server
+        tree = ast.parse(textwrap.dedent(inspect.getsource(defaults_server._App._start_scheduler)))
+        [argv] = [
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.List)
+            and [getattr(t, "id", None) for t in node.targets] == ["argv"]
+        ]
+        program = [ast.unparse(item) for item in argv.elts[:3]]
+        assert program == ["sys.executable", "'-m'", "'kalshi_betting.scheduler'"]
+        flags = [ast.literal_eval(item) for item in argv.elts[3:]]
+        assert scheduler._parse_args(flags).log_file_only is True

@@ -29,8 +29,13 @@ Dependencies:
     Each run it starts is recorded in PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME and
     writes its result beside the record (main.py --result-file), which the
     dashboard's Scheduler tab lists. The daemon holds the machine's scheduler
-    lock (run_lock.acquire_scheduler) while it lives, so only one runs;
-    --log-file-only (how the defaults server starts it) drops the console log.
+    lock (run_lock.acquire_scheduler) while it lives, so only one runs. It
+    takes one flag, --log-file-only (how the defaults server starts it),
+    which drops the console log. Any other argument (--dry-run, --mode dev,
+    a stray word) stops it with the usage message and exit status 2, and
+    --help prints the usage and exits 0, both before it takes the lock, so
+    a mistyped command never starts a run (_parse_args). It has no dry-run
+    or dev mode: every run it starts trades real money.
 
 Notes:
     The scheduler runs the bot in production mode (--mode prod) with no live
@@ -85,6 +90,7 @@ Notes:
     from subprocess.run() (a missing interpreter, a fork failure, a bad cwd)
     is logged as "Failed to spawn" instead of escaping run_job().
 """
+import argparse
 import json
 import logging
 import logging.handlers
@@ -221,7 +227,9 @@ def _decode(stream) -> str:
 
 def _host_clock_label() -> str:
     """
-    Describe when the daemon fires, for log lines: its daily times on the host's clock.
+    Describe when the daemon fires, for log lines and the --help text.
+
+    It names the daily run times on the host's clock.
 
     Returns:
         str: e.g. "every day at 07:00 and 21:00 on the host's clock".
@@ -1073,24 +1081,94 @@ def _setup_logging(log_path: pathlib.Path, *, console: bool = True) -> None:
     )
 
 
-def main() -> None:
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    """
+    Read the daemon's command line, which takes one flag: --log-file-only.
+
+    main() calls it before anything else, before logging is set up and before
+    the machine's scheduler lock is taken. Any other argument (--dry-run or
+    --mode dev, which the daemon does not have, a stray word, or a shortened
+    --log) makes argparse print the usage and stop with exit status 2, and
+    --help prints the usage and stops with status 0, so a mistyped command
+    never takes the lock or starts a run. The daemon has no dry-run or dev
+    mode: every run it starts is a production run that trades real money.
+
+    Args:
+        argv (list[str]): The arguments after the program name.
+
+    Returns:
+        argparse.Namespace: Its log_file_only field is True when
+            --log-file-only was given, False otherwise.
+
+    Raises:
+        SystemExit: Status 2 for any argument but --log-file-only; status 0
+            after --help prints the help, wherever --help stands among the
+            arguments.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python3 -m kalshi_betting.scheduler",
+        description=(
+            "Run the Kalshi bot in production mode, trading real money with the saved "
+            f"live defaults (live_defaults.json), {_host_clock_label()} (keep that "
+            f"clock set to {SCHEDULER_RUN_TIMES.timezone}), until this process is "
+            "stopped. When it starts, it runs the bot at once if the latest run time "
+            "has no recorded run. It has no dry-run or dev mode: for a run that sends "
+            "no orders, use python3 -m kalshi_betting.main --mode prod --dry-run."
+        ),
+        # Only the whole flag counts: a shortened one (--log) is refused like
+        # any other mistyped argument
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--log-file-only", action="store_true",
+        help=f"Log to {_SCHEDULER_LOG_PATH.name} only, with nothing on the console "
+             "(how the dashboard's Scheduler tab starts it)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
     """
     Entry point for the scheduler daemon.
 
-    Sets up logging, checks the host's clock (_host_clock_realises_run), logs
-    an ERROR when no usable live defaults are saved (_check_live_defaults:
-    every run would exit 2 until they are), runs the startup catch-up
+    Reads the command line first (_parse_args), so a mistyped command stops
+    before anything runs. Then sets up logging, takes the machine's scheduler
+    lock, checks the host's clock (_host_clock_realises_run), logs an ERROR
+    when no usable live defaults are saved (_check_live_defaults: every run
+    would exit 2 until they are), runs the startup catch-up
     (_startup_catch_up), registers run_job() at each of SCHEDULER_RUN_TIMES'
     times through _guarded_job(), then polls every 60 seconds. The clock
     check, the live-defaults check and the catch-up never raise, so the run
     jobs are always registered. With no scheduler_state.json yet, or none
     recorded for the latest slot, the catch-up runs the bot at once.
+
+    Args:
+        argv (list[str] | None): The arguments after the program name; None
+            (default) reads sys.argv[1:].
+
+    Returns:
+        None: It polls until the process is stopped.
+
+    Raises:
+        SystemExit: Status 2 for any argument but --log-file-only, and status
+            0 after --help prints the help, both before logging is set up or
+            the scheduler lock is taken, so nothing runs; status 1 when
+            another scheduler on this machine holds the lock.
+        OSError: When the scheduler lock file or its folder cannot be made,
+            opened, locked or written (run_lock.acquire_scheduler); the
+            process then ends with a traceback and exit status 1, before
+            anything runs.
     """
+    # Read the command line before anything else: a mistyped command
+    # (--dry-run or --mode dev, which the daemon does not have) must stop here,
+    # before the lock is taken and before the catch-up can start a real-money run
+    args = _parse_args(sys.argv[1:] if argv is None else argv)
+
     # The daemon logs to its OWN file — see _SCHEDULER_LOG_PATH for why it
     # must not share kalshi_arb.log with the subprocess that rotates it.
-    # --log-file-only is how the defaults server starts it (the dashboard's
-    # Scheduler tab)
-    _setup_logging(_SCHEDULER_LOG_PATH, console="--log-file-only" not in sys.argv[1:])
+    # --log-file-only (how the defaults server starts it, from the dashboard's
+    # Scheduler tab) leaves the console out
+    _setup_logging(_SCHEDULER_LOG_PATH, console=not args.log_file_only)
 
     # One scheduler on this machine: the lock is never closed, so it is held
     # until the process ends, however it ends
