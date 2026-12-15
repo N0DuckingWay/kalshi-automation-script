@@ -346,15 +346,18 @@ class TestTimeSeriesGrouping:
         # deadline (both still normalize to "will btc exceed $80k by", so the
         # two stay in ONE group), exactly as _ts_pair_markets does, which puts
         # the directional price filter back in charge of rejecting this pair.
+        # The two events also sit on two series (EVA, EVB), as
+        # _ts_pair_markets' do: on one series their empty event titles match,
+        # and the one-series rule would refuse the pair first (SW-03).
         from datetime import UTC, datetime
         mA = _mock_market(  # earlier-closing, PRICIER — nothing to dispute
-            ticker="EARLY", event_ticker="EVT-A",
+            ticker="EARLY", event_ticker="EVA-1",
             title="Will BTC exceed $80k by March 01, 2026",
             yes_ask=0.45, no_ask=0.55,
             close_time=datetime(2026, 3, 1, tzinfo=UTC),
         )
         mB = _mock_market(  # later-closing, cheaper
-            ticker="LATE", event_ticker="EVT-B",
+            ticker="LATE", event_ticker="EVB-1",
             title="Will BTC exceed $80k by March 20, 2026",
             yes_ask=0.20, no_ask=0.80,
             close_time=datetime(2026, 3, 20, tzinfo=UTC),
@@ -395,6 +398,11 @@ class TestOutcomeDiscriminator:
         whole family collapses into one group — which is exactly the shape
         `strike_in_subtitle=False` reproduces.
 
+        The later event sits on a second series (KXSOLDB): two events of ONE
+        series whose event titles match once dates are stripped are refused
+        by the one-series rule (SW-03) before the grouping under test can
+        decide anything.
+
         The titles are CUMULATIVE ("above $X by <date>"), because DR-01 is
         about the outcome label in the grouping key and must keep being tested
         on a family the deadline rule admits. `snapshot_wording=True` returns
@@ -415,7 +423,7 @@ class TestOutcomeDiscriminator:
                 close_time=self._EARLY_CLOSE,
             ))
             markets.append(_mock_market(
-                ticker=f"KXSOLD-26SEP18-T{i}", event_ticker="KXSOLD-26SEP18",
+                ticker=f"KXSOLDB-26SEP18-T{i}", event_ticker="KXSOLDB-26SEP18",
                 title=f"Solana price {late}?",
                 event_title=f"Solana price {late}?",
                 subtitle=strike if strike_in_subtitle else "",
@@ -449,7 +457,7 @@ class TestOutcomeDiscriminator:
             )
             # market_a is the EARLIER contract, as find_time_series_pairs sorts
             assert p.market_a.event_ticker == "KXSOLD-26SEP14"
-            assert p.market_b.event_ticker == "KXSOLD-26SEP18"
+            assert p.market_b.event_ticker == "KXSOLDB-26SEP18"
         assert {p.market_a.subtitle for p in pairs} == {s for s, _, _ in self._STRIKES}
 
     def test_without_the_discriminator_the_family_collapses_to_one_pair(self):
@@ -463,7 +471,7 @@ class TestOutcomeDiscriminator:
         )
         assert len(pairs) == 1
         assert pairs[0].market_a.ticker == "KXSOLD-26SEP14-T3"
-        assert pairs[0].market_b.ticker == "KXSOLD-26SEP18-T0"
+        assert pairs[0].market_b.ticker == "KXSOLDB-26SEP18-T0"
 
     def test_mve_option_label_at_two_deadlines_still_pairs(self):
         # The subtitle must not break the case it was added to protect: one
@@ -479,6 +487,12 @@ class TestOutcomeDiscriminator:
         # strips those dates, so both legs still collapse into ONE group key
         # ("presidential election winner by | trump | donald trump") and the
         # pair is still formed — the key itself gains the stranded "by".
+        #
+        # RE-PINNED (SW-03): the two deadline events now sit on two series
+        # (ELECT, ELECTB). On one series their event titles match once the
+        # dates are stripped, and the one-series rule refuses two events of
+        # one series that share an event title, so the subtitle would never
+        # be reached.
         mA = _mock_market(
             ticker="MAR-TRUMP", event_ticker="ELECT-MAR", title="Trump",
             event_title="Presidential Election Winner by March 2026",
@@ -486,7 +500,7 @@ class TestOutcomeDiscriminator:
             yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 3, 1, tzinfo=UTC),
         )
         mB = _mock_market(
-            ticker="JUN-TRUMP", event_ticker="ELECT-JUN", title="Trump",
+            ticker="JUN-TRUMP", event_ticker="ELECTB-JUN", title="Trump",
             event_title="Presidential Election Winner by June 2026",
             subtitle="Donald Trump",
             yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 11, tzinfo=UTC),
@@ -499,7 +513,8 @@ class TestOutcomeDiscriminator:
         # family does — without one the wording states no deadline anywhere and
         # the cumulative-deadline rule refuses the pair before the subtitle
         # normalization under test is ever reached. Same re-pinning
-        # test_mve_option_label_at_two_deadlines_still_pairs needed for DR-02.
+        # test_mve_option_label_at_two_deadlines_still_pairs needed for DR-02,
+        # and the same two series it needed for the one-series rule (SW-03).
         mA = _mock_market(
             ticker="MAR-TRUMP", event_ticker="ELECT-MAR", title="Trump",
             event_title="Presidential Election Winner by March 2026",
@@ -507,7 +522,7 @@ class TestOutcomeDiscriminator:
             yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 3, 1, tzinfo=UTC),
         )
         mB = _mock_market(
-            ticker="JUN-TRUMP", event_ticker="ELECT-JUN", title="Trump",
+            ticker="JUN-TRUMP", event_ticker="ELECTB-JUN", title="Trump",
             event_title="Presidential Election Winner by June 2026",
             subtitle="Donald Trump.",
             yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 11, tzinfo=UTC),
@@ -518,14 +533,16 @@ class TestOutcomeDiscriminator:
     def test_dated_outcome_label_is_one_key(self):
         # A deadline spelled inside the OUTCOME label is still a deadline: the
         # explicit-date subset strips "June 30"/"July 31" so one strike at two
-        # deadlines stays one group.
+        # deadlines stays one group. The two events sit on two series (EVA,
+        # EVB): on one series their shared event title would have the
+        # one-series rule refuse the pair first (SW-03).
         mA = _mock_market(
-            ticker="JUN-80K", event_ticker="EVT-JUN", title="Will BTC hit a new high",
+            ticker="JUN-80K", event_ticker="EVA-JUN", title="Will BTC hit a new high",
             event_title="BTC milestones", subtitle="$80,000 by June 30",
             yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 6, 30, tzinfo=UTC),
         )
         mB = _mock_market(
-            ticker="JUL-80K", event_ticker="EVT-JUL", title="Will BTC hit a new high",
+            ticker="JUL-80K", event_ticker="EVB-JUL", title="Will BTC hit a new high",
             event_title="BTC milestones", subtitle="$80,000 by July 31",
             yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 7, 10, tzinfo=UTC),
         )
@@ -535,13 +552,15 @@ class TestOutcomeDiscriminator:
     def test_strike_spelled_in_the_title_still_pairs(self):
         # The cumulative case the strategy exists for — the strike is in the
         # TITLE, the subtitle is empty on both legs, so the key is unchanged.
+        # Two series (EVA, EVB): on one, the two events' empty event titles
+        # match and the one-series rule would refuse the pair (SW-03).
         mA = _mock_market(
-            ticker="MAR-80K", event_ticker="EVT-MAR",
+            ticker="MAR-80K", event_ticker="EVA-MAR",
             title="Will BTC exceed $80k by March 2026?",
             yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 3, 1, tzinfo=UTC),
         )
         mB = _mock_market(
-            ticker="JUN-80K", event_ticker="EVT-JUN",
+            ticker="JUN-80K", event_ticker="EVB-JUN",
             title="Will BTC exceed $80k by June 2026?",
             yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 11, tzinfo=UTC),
         )
@@ -620,9 +639,10 @@ class TestOneEventSeriesIsTwoFixtures:
         ]
 
     def test_the_time_series_skip_is_silent_at_zero(self, caplog):
-        # control: a dated pair of one series is not identical wording, so
-        # the conjunct never fires and nothing is reported.
-        mA, mB = self._sold_family("by")
+        # control: a dated pair with its later event on another series is
+        # neither identically worded nor one series, so neither of the
+        # one-series rule's two tests fires and neither line is logged.
+        mA, mB = self._sold_family("by", later_series="KXSOLDB")
         with caplog.at_level(logging.INFO):
             assert len(find_time_series_pairs(
                 MagicMock(), held_tickers=set(), markets=[mA, mB],
@@ -737,8 +757,12 @@ class TestOneEventSeriesIsTwoFixtures:
         ) == []
 
     @staticmethod
-    def _sold_family(preposition: str) -> tuple:
-        """One KXSOLD strike listed by two deadline events of ONE series."""
+    def _sold_family(preposition: str, *, later_series: str = "KXSOLD") -> tuple:
+        """One KXSOLD strike listed by two deadline events, (earlier, later).
+
+        Both events carry the event title "Solana price". By default both sit
+        on ONE series (KXSOLD); later_series puts the later event on another.
+        """
         mA = _mock_market(
             ticker="KXSOLD-26SEP14-T180", event_ticker="KXSOLD-26SEP14",
             title=f"Solana price {preposition} Sep 14, 2026?", subtitle="$180 or above",
@@ -746,43 +770,69 @@ class TestOneEventSeriesIsTwoFixtures:
             close_time=datetime(2026, 9, 14, 21, tzinfo=UTC),
         )
         mB = _mock_market(
-            ticker="KXSOLD-26SEP18-T180", event_ticker="KXSOLD-26SEP18",
+            ticker=f"{later_series}-26SEP18-T180", event_ticker=f"{later_series}-26SEP18",
             title=f"Solana price {preposition} Sep 18, 2026?", subtitle="$180 or above",
             event_title="Solana price", yes_ask=0.60, no_ask=0.40,
             close_time=datetime(2026, 9, 18, 21, tzinfo=UTC),
         )
         return mA, mB
 
-    def test_a_dated_pair_of_one_series_is_untouched(self):
-        # The deadline lives IN the wording, so _identical_wording is False and
-        # the time-series conjunct never fires — a daily family's two deadline
-        # events are two events of one series and must keep pairing.
+    def test_a_dated_pair_of_one_series_is_refused_on_its_event_title(self, caplog):
+        # The deadline lives IN the wording, so _identical_wording is False
+        # and the one-series rule's identical-wording test never fires. But
+        # the two events are one series (KXSOLD) sharing one event title
+        # ("Solana price"), so its event-title test refuses them as two
+        # instances of one recurring fixture, each with its own window
+        # (SW-03), and counts them on its own line. That is the rule's known
+        # cost: a one-series family whose deadlines do nest is refused too,
+        # a missed trade and never a wrong one.
         #
-        # Re-pinned on CUMULATIVE wording: this asserts what the ONE-SERIES
-        # rule does, and it must keep doing it on a pair the deadline rule
-        # admits, or the assertion would pass for the wrong reason.
+        # On CUMULATIVE wording, so the deadline rule admits the pair and only
+        # the one-series rule can refuse it.
         mA, mB = self._sold_family("by")
+        assert scanner._identical_wording(mA, mB) is False
+        assert scanner._same_series(mA, mB) is True
+        assert scanner._same_event_title(mA, mB) is True
+        with caplog.at_level(logging.INFO):
+            assert find_time_series_pairs(
+                MagicMock(), held_tickers=set(), markets=[mA, mB],
+            ) == []
+        assert [m for m in caplog.messages if "two instances of one event series" in m] == [
+            "Time-series candidates skipped as two instances of one event series "
+            "(same event title, each with its own window; worded as two cumulative "
+            "deadlines, counted before the gap and price filters): 1"
+        ]
+        # control: the same strike with the later event on another series pairs
+        mA, mB = self._sold_family("by", later_series="KXSOLDB")
         pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
-        assert len(pairs) == 1
-        assert (pairs[0].market_a.ticker, pairs[0].market_b.ticker) == (
-            "KXSOLD-26SEP14-T180", "KXSOLD-26SEP18-T180"
-        )
+        assert [(p.market_a.ticker, p.market_b.ticker) for p in pairs] == [
+            ("KXSOLD-26SEP14-T180", "KXSOLDB-26SEP18-T180")
+        ]
 
-    def test_the_snapshot_spelling_of_that_same_family_is_now_refused(self):
+    def test_the_snapshot_spelling_of_that_same_family_is_now_refused(self, caplog):
         # The question the comment on this test used to defer. A
         # "price ON <date>" family is a SNAPSHOT family, not a
         # cumulative-deadline one (SOL >= $180 on Sep 14 does not imply
         # SOL >= $180 on Sep 18), so there is no in-between mass to dispute and
         # nesting is what would make the fair value of YES-A + NO-B at most
-        # $1 — here it doesn't. The one-series rule still does not fire — the
-        # two legs are worded differently — so this
-        # is the deadline rule's verdict alone, on the very fixture that used
-        # to document the gap.
+        # $1 — here it doesn't. The two legs are worded differently, so the
+        # one-series rule's identical-wording test does not fire, and its
+        # event-title test (SW-03) runs only on pairs the deadline rule
+        # passes, so this is the deadline rule's verdict alone, counted on
+        # its snapshot line and on neither one-series line, though the two
+        # events are one series sharing an event title.
         mA, mB = self._sold_family("on")
         assert scanner._identical_wording(mA, mB) is False
-        assert find_time_series_pairs(
-            MagicMock(), held_tickers=set(), markets=[mA, mB],
-        ) == []
+        assert scanner._same_series(mA, mB) is True
+        assert scanner._same_event_title(mA, mB) is True
+        with caplog.at_level(logging.INFO):
+            assert find_time_series_pairs(
+                MagicMock(), held_tickers=set(), markets=[mA, mB],
+            ) == []
+        assert ("Time-series candidates refused because a leg's deciding field is "
+                "snapshot wording (counted before the gap and price filters): 1"
+                in caplog.messages)
+        assert "two instances of one event series" not in caplog.text
 
     def test_skipping_the_widest_candidate_promotes_the_next_one(self):
         # The rule is not only subtractive. The finder keeps ONE best pair per
@@ -791,10 +841,12 @@ class TestOneEventSeriesIsTwoFixtures:
         # without the rule.
         #
         # A and B are identically worded on one series (KXZ) and would be the
-        # group's pick at gap 0.67. C dates its own deadline, so A/C survives
-        # the conjunct and wins the slot at gap 0.30. That promotion is
-        # intended: A/C is the pair the group actually supports once the
-        # look-alike is gone.
+        # group's pick at gap 0.67. C dates its own deadline and sits on
+        # another series (KXZC), so A/C survives the one-series rule (which
+        # refuses two events of one series sharing an event title too,
+        # SW-03) and wins the slot at gap 0.30. That promotion is intended:
+        # A/C is the pair the group actually supports once the look-alike is
+        # gone.
         base = datetime(2026, 12, 1, tzinfo=UTC)
         look_alike_title = "Will Z happen by December 1, 2026?"
         mA = _mock_market(
@@ -808,7 +860,7 @@ class TestOneEventSeriesIsTwoFixtures:
             close_time=base + timedelta(days=1),
         )
         mC = _mock_market(
-            ticker="KXZ-C-T", event_ticker="KXZ-C",
+            ticker="KXZC-C-T", event_ticker="KXZC-C",
             title="Will Z happen by December 11, 2026?",
             event_title="Recurring E", yes_ask=0.60, no_ask=0.40,
             close_time=base + timedelta(days=10),
@@ -816,7 +868,7 @@ class TestOneEventSeriesIsTwoFixtures:
         [pair] = find_time_series_pairs(
             MagicMock(), held_tickers=set(), markets=[mA, mB, mC],
         )
-        assert (pair.market_a.ticker, pair.market_b.ticker) == ("KXZ-A-T", "KXZ-C-T")
+        assert (pair.market_a.ticker, pair.market_b.ticker) == ("KXZ-A-T", "KXZC-C-T")
         assert pair.pB - pair.pA == pytest.approx(0.30)
 
     def test_a_differing_subtitle_breaks_the_identical_wording_half(self):
@@ -828,6 +880,203 @@ class TestOneEventSeriesIsTwoFixtures:
         mB.subtitle = "No"
         assert scanner._same_series(mA, mB) is True
         assert scanner._identical_wording(mA, mB) is False
+
+
+class TestOneSeriesSharedEventTitle:
+    """SW-03: two events of one series that share an event title are two
+    instances of one recurring fixture, even when their market titles differ
+    by the date.
+
+    Kalshi lists "What will Trump say this week?" once a week under one series
+    (KXTRUMPSAY). Each week's market asks whether a word is said "before
+    <that week's end>", so two weeks' market titles differ only by the date
+    and read as two cumulative "by <date>" deadlines 7 days apart. But each
+    market covers its own one-week window, so the earlier is not inside the
+    later, and the time-series forecast (chance of profit 1 - k x mid spread)
+    does not apply. The finder refuses such a pair on the shared event title,
+    once the cumulative-deadline wording check has passed it, and counts it
+    on its own line.
+    """
+
+    _EVENT_TITLE = "What will Trump say this week?"
+
+    @classmethod
+    def _two_weeks(cls, later_event: str = "KXTRUMPSAY-26OCT12") -> tuple:
+        """The "Autopen" market of two weekly events, (earlier, later).
+
+        Priced as the live run that bought the pair found them: YES at $0.01
+        on the earlier week, NO at $0.44 on the later. later_event puts the
+        later market on another event ticker (and so, possibly, another
+        series).
+        """
+        early = _mock_market(
+            ticker="KXTRUMPSAY-26OCT05-AUTO", event_ticker="KXTRUMPSAY-26OCT05",
+            title='Will Trump say "Autopen" before Oct 5, 2026?', subtitle="Autopen",
+            event_title=cls._EVENT_TITLE, yes_ask=0.01, no_ask=0.99,
+            close_time=datetime(2026, 10, 5, 3, 59, tzinfo=UTC),
+        )
+        late = _mock_market(
+            ticker=f"{later_event}-AUTO", event_ticker=later_event,
+            title='Will Trump say "Autopen" before Oct 12, 2026?', subtitle="Autopen",
+            event_title=cls._EVENT_TITLE, yes_ask=0.56, no_ask=0.44,
+            close_time=datetime(2026, 10, 12, 3, 59, tzinfo=UTC),
+        )
+        return early, late
+
+    @staticmethod
+    def _scan(markets):
+        # Explicit settings, so no test depends on the toggles config.py ships
+        return find_time_series_pairs(MagicMock(), held_tickers=set(), markets=list(markets),
+                                      settings=_live())
+
+    def test_two_weeks_of_one_series_form_no_pair(self, caplog):
+        early, late = self._two_weeks()
+        # The shape the rule is for: worded differently, one series, one event title
+        assert scanner._identical_wording(early, late) is False
+        assert scanner._same_series(early, late) is True
+        assert scanner._same_event_title(early, late) is True
+        with caplog.at_level(logging.INFO):
+            assert self._scan([early, late]) == []
+        # Counted once, on the event-title line and not the identical-wording one
+        assert [m for m in caplog.messages if "two instances of one event series" in m] == [
+            "Time-series candidates skipped as two instances of one event series "
+            "(same event title, each with its own window; worded as two cumulative "
+            "deadlines, counted before the gap and price filters): 1"
+        ]
+
+    def test_without_the_event_title_test_the_two_weeks_would_pair(self, monkeypatch):
+        # control: every other rule admits the fixture (cumulative wording,
+        # 7 days apart, a 55-cent spread, legs costing $0.45), so the test
+        # above pins the event-title test and nothing else
+        monkeypatch.setattr(scanner, "_same_event_title", lambda _a, _b: False)
+        early, late = self._two_weeks()
+        [pair] = self._scan([early, late])
+        assert (pair.market_a.ticker, pair.market_b.ticker) == (
+            "KXTRUMPSAY-26OCT05-AUTO", "KXTRUMPSAY-26OCT12-AUTO")
+        assert pair.pA == pytest.approx(0.01) and pair.nB == pytest.approx(0.44)
+        assert pair.tradeable is True
+
+    def test_two_series_asking_one_question_still_pair(self, caplog):
+        # The rule refuses two events of ONE series only: one question at two
+        # deadlines listed by two different series still pairs, and nothing
+        # is counted on either one-series line
+        early, late = self._two_weeks(later_event="KXTRUMPSAYB-26OCT12")
+        assert scanner._same_series(early, late) is False
+        with caplog.at_level(logging.INFO):
+            [pair] = self._scan([early, late])
+        assert (pair.market_a.ticker, pair.market_b.ticker) == (
+            "KXTRUMPSAY-26OCT05-AUTO", "KXTRUMPSAYB-26OCT12-AUTO")
+        assert "one event series" not in caplog.text
+
+    def test_the_same_weekly_fixture_split_across_two_series_still_pairs(self, caplog):
+        # A recorded residual (SW-03 follow-up): Kalshi sometimes lists one
+        # weekly fixture under two series, and two weeks of it on two series
+        # still pair, since the rule refuses two events of ONE series only.
+        # Live, "Skip if closing within" is what blocks this shape today.
+        title = self._EVENT_TITLE
+        early = _mock_market(
+            ticker="KXTRUMPSAY-26DEC21-AUTO", event_ticker="KXTRUMPSAY-26DEC21",
+            title='Will Trump say "Autopen" before Dec 21, 2026?', subtitle="Autopen",
+            event_title=title, yes_ask=0.01, no_ask=0.99,
+            close_time=datetime(2026, 12, 21, 4, 59, tzinfo=UTC))
+        late = _mock_market(
+            ticker="KXTRUMPSAYB-26DEC28-AUTO", event_ticker="KXTRUMPSAYB-26DEC28",
+            title='Will Trump say "Autopen" before Dec 28, 2026?', subtitle="Autopen",
+            event_title=title, yes_ask=0.56, no_ask=0.44,
+            close_time=datetime(2026, 12, 28, 4, 59, tzinfo=UTC))
+        assert scanner._same_series(early, late) is False
+        with caplog.at_level(logging.INFO):
+            [pair] = self._scan([early, late])
+        assert (pair.market_a.ticker, pair.market_b.ticker) == (
+            "KXTRUMPSAY-26DEC21-AUTO", "KXTRUMPSAYB-26DEC28-AUTO")
+        assert "one event series" not in caplog.text
+
+    @staticmethod
+    def _nested_family() -> tuple:
+        """A genuine nested family of one series (KXEVENTX), 19 days apart: X
+        by Jan 31 is inside X by Feb 19. Priced so it would trade."""
+        early = _mock_market(
+            ticker="KXEVENTX-27FEB01-X", event_ticker="KXEVENTX-27FEB01",
+            title="Will X happen by Jan 31, 2027?",
+            event_title="Will X happen before Feb 1, 2027?", yes_ask=0.10, no_ask=0.90,
+            close_time=datetime(2027, 1, 31, tzinfo=UTC))
+        late = _mock_market(
+            ticker="KXEVENTX-27FEB20-X", event_ticker="KXEVENTX-27FEB20",
+            title="Will X happen by Feb 19, 2027?",
+            event_title="Will X happen before Feb 20, 2027?", yes_ask=0.40, no_ask=0.60,
+            close_time=datetime(2027, 2, 19, tzinfo=UTC))
+        return early, late
+
+    def test_a_genuine_one_series_family_is_refused_too(self, caplog, monkeypatch):
+        # The rule's known cost, pinned so it is never a surprise: a family
+        # whose deadlines do nest is two events of one series sharing an
+        # event title once dates are stripped, so it is refused well inside
+        # the 30-day gap cap (a missed trade, never a wrong one)
+        early, late = self._nested_family()
+        assert scanner._identical_wording(early, late) is False
+        assert scanner._same_series(early, late) is True
+        assert scanner._same_event_title(early, late) is True
+        with caplog.at_level(logging.INFO):
+            assert self._scan([early, late]) == []
+        assert [m for m in caplog.messages if "two instances of one event series" in m] == [
+            "Time-series candidates skipped as two instances of one event series "
+            "(same event title, each with its own window; worded as two cumulative "
+            "deadlines, counted before the gap and price filters): 1"
+        ]
+        # control: with the event-title test off, the family pairs
+        monkeypatch.setattr(scanner, "_same_event_title", lambda _a, _b: False)
+        [pair] = self._scan([early, late])
+        assert (pair.market_a.ticker, pair.market_b.ticker) == (
+            "KXEVENTX-27FEB01-X", "KXEVENTX-27FEB20-X")
+
+
+class TestSameEventTitle:
+    """scanner.same_event_title, the event-title test's one definition (SW-03):
+    two event titles match once normalize_title strips their dates and years;
+    anything that is not a string reads as "", and two empty titles match
+    (fails closed)."""
+
+    def test_titles_equal_once_dates_are_stripped_match(self):
+        assert scanner.same_event_title("US defaults before 2027?",
+                                        "US defaults before 2028?") is True
+        assert scanner.same_event_title("Bitcoin price on Sep 15, 2026?",
+                                        "Bitcoin price on Sep 18, 2026?") is True
+        assert scanner.same_event_title("What will Trump say this week?",
+                                        "What will Trump say this week?") is True
+
+    def test_different_titles_do_not_match(self):
+        assert scanner.same_event_title("US defaults before 2027?",
+                                        "UK defaults before 2027?") is False
+        assert scanner.same_event_title("What will Trump say this week?",
+                                        "What will Vance say this week?") is False
+
+    def test_two_empty_titles_match(self):
+        # Nothing shows the two events are different questions, so the pair
+        # is refused, as _same_series refuses an unreadable series
+        assert scanner.same_event_title("", "") is True
+
+    def test_one_empty_title_does_not_match_a_real_one(self):
+        assert scanner.same_event_title("", "Solana price") is False
+        assert scanner.same_event_title("Solana price", "") is False
+
+    @pytest.mark.parametrize("unreadable", [None, 7, b"Solana price", MagicMock()],
+                             ids=["none", "int", "bytes", "mock"])
+    def test_a_value_that_is_not_a_string_reads_as_empty(self, unreadable):
+        assert scanner.same_event_title(unreadable, "") is True
+        assert scanner.same_event_title("", unreadable) is True
+        assert scanner.same_event_title(unreadable, unreadable) is True
+        assert scanner.same_event_title(unreadable, "Solana price") is False
+
+    def test_the_market_read_uses_the_attached_event_title(self):
+        # _same_event_title reads ._event_title, "" when none is attached
+        titled = _mock_market(ticker="A", event_ticker="KXA-1", event_title="Solana price")
+        retitled = _mock_market(ticker="B", event_ticker="KXA-2",
+                                event_title="Solana price by Sep 18, 2026")
+        bare = _mock_market(ticker="C", event_ticker="KXA-3")
+        assert scanner._same_event_title(titled, retitled) is False
+        assert scanner._same_event_title(titled, titled) is True
+        assert scanner._same_event_title(bare, bare) is True
+        assert scanner._same_event_title(titled, bare) is False
 
 
 class TestEventSeries:
@@ -1188,16 +1437,18 @@ class TestLadderKeys:
 
     @pytest.mark.usefixtures("pre_toggle_defaults")
     def test_a_pair_the_finder_forms_shares_one_question_label(self):
-        # Two deadlines of one question, listed as two events
-        early = _ingest_market("KXBTCMAX-26MAR01-80K", "KXBTCMAX-26MAR01",
+        # Two deadlines of one question, listed as two events of two series
+        # (the one-series rule refuses two events of one series that share
+        # an event title, SW-03)
+        early = _ingest_market("KXBTCMAX01-26MAR01-80K", "KXBTCMAX01-26MAR01",
                                "Will BTC exceed $80k by March 1, 2026?", "Bitcoin record",
                                close="2026-03-01T00:00:00Z", yes_ask="0.30", no_ask="0.70")
-        late = _ingest_market("KXBTCMAX-26MAR11-80K", "KXBTCMAX-26MAR11",
+        late = _ingest_market("KXBTCMAX11-26MAR11-80K", "KXBTCMAX11-26MAR11",
                               "Will BTC exceed $80k by March 11, 2026?", "Bitcoin record",
                               close="2026-03-11T00:00:00Z", yes_ask="0.50", no_ask="0.50")
         [pair] = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[early, late])
         assert pair_ladder_keys(pair) == frozenset({
-            ("event", "KXBTCMAX-26MAR01"), ("event", "KXBTCMAX-26MAR11"),
+            ("event", "KXBTCMAX01-26MAR01"), ("event", "KXBTCMAX11-26MAR11"),
             _question_label(early),
         })
 
@@ -3531,24 +3782,24 @@ def _ts_pair_markets(*, gap_days: int, pA: float, pB: float, nB: float | None = 
 
     Each title names its own market's close date, so the two titles DIFFER by
     the deadline and normalize_title collapses both to "will btc exceed $80k
-    by" — the shape a real cumulative-deadline family has, and the shape the
-    one-series rule (DR-02, DR-54) is built to leave alone. The two event
-    tickers deliberately stay in ONE series (EVT), because a daily family's
-    two deadline events are two events of one series: this fixture is
-    therefore also the positive control that scanner._identical_wording, not
-    the series, is what the time-series conjunct turns on.
+    by" — the shape a real cumulative-deadline family has. The two event
+    tickers sit on two series (EVA, EVB): two events of ONE series are
+    refused by the one-series rule when their event titles match once dates
+    are stripped (SW-03), and two markets with no event title match, so on
+    one series every test reading this fixture would be decided by that rule
+    rather than the one it names.
     """
     from datetime import UTC, datetime, timedelta
     early_close = datetime(2026, 3, 1, tzinfo=UTC)
     late_close = early_close + timedelta(days=gap_days)
     mA = _mock_market(
-        ticker="EARLY", event_ticker="EVT-A",
+        ticker="EARLY", event_ticker="EVA-1",
         title=f"Will BTC exceed $80k by {early_close:%B %d, %Y}",
         yes_ask=pA, no_ask=round(1.0 - pA, 4),
         close_time=early_close,
     )
     mB = _mock_market(
-        ticker="LATE", event_ticker="EVT-B",
+        ticker="LATE", event_ticker="EVB-1",
         title=f"Will BTC exceed $80k by {late_close:%B %d, %Y}",
         yes_ask=pB, no_ask=round(1.0 - pB, 4) if nB is None else nB,
         close_time=late_close,
@@ -5872,17 +6123,18 @@ class TestTimeSeriesBestPairPerGroup:
         # Three contracts on one normalized title, all within the short tier:
         # EARLY→MID gap 0.20 and EARLY→LATE gap 0.30 both qualify, MID→LATE
         # (0.10) does not. One pair per group survives — the largest pB - pA.
-        # Each title names its own deadline (they normalize to one key), so
-        # the one-series conjunct added for DR-02/DR-54 never fires here.
+        # Each title names its own deadline (they normalize to one key) and
+        # each market sits on its own series (EVA, EVM, EVB), so the
+        # one-series rule (DR-02, DR-54, SW-03) never fires here.
         early_close = datetime(2026, 3, 1, tzinfo=UTC)
         markets = [
-            _mock_market(ticker="EARLY", event_ticker="EVT-A",
+            _mock_market(ticker="EARLY", event_ticker="EVA-1",
                          title="Will BTC exceed $80k by March 01, 2026",
                          yes_ask=0.30, no_ask=0.70, close_time=early_close),
-            _mock_market(ticker="MID", event_ticker="EVT-M",
+            _mock_market(ticker="MID", event_ticker="EVM-1",
                          title="Will BTC exceed $80k by March 06, 2026",
                          yes_ask=0.50, no_ask=0.50, close_time=early_close + timedelta(days=5)),
-            _mock_market(ticker="LATE", event_ticker="EVT-B",
+            _mock_market(ticker="LATE", event_ticker="EVB-1",
                          title="Will BTC exceed $80k by March 11, 2026",
                          yes_ask=0.60, no_ask=0.40, close_time=early_close + timedelta(days=10)),
         ]
@@ -5897,16 +6149,17 @@ class TestTimeSeriesBestPairPerGroup:
     def test_tradeable_pair_outranks_wider_untradeable_gap(self):
         # A wide-book later contract (NO ask 0.80) has the bigger YES-ask gap
         # but no win scenario covers pA + nB = 1.10; the narrower tradeable
-        # pair wins the group's slot.
+        # pair wins the group's slot. One series per market, so the
+        # one-series rule (SW-03) refuses none of the three candidates.
         early_close = datetime(2026, 3, 1, tzinfo=UTC)
         markets = [
-            _mock_market(ticker="EARLY", event_ticker="EVT-A",
+            _mock_market(ticker="EARLY", event_ticker="EVA-1",
                          title="Will BTC exceed $80k by March 01, 2026",
                          yes_ask=0.30, no_ask=0.70, close_time=early_close),
-            _mock_market(ticker="MID", event_ticker="EVT-M",
+            _mock_market(ticker="MID", event_ticker="EVM-1",
                          title="Will BTC exceed $80k by March 06, 2026",
                          yes_ask=0.50, no_ask=0.50, close_time=early_close + timedelta(days=5)),
-            _mock_market(ticker="WIDE", event_ticker="EVT-W",
+            _mock_market(ticker="WIDE", event_ticker="EVW-1",
                          title="Will BTC exceed $80k by March 11, 2026",
                          yes_ask=0.70, no_ask=0.80, close_time=early_close + timedelta(days=10)),
         ]
@@ -5938,10 +6191,16 @@ class TestFinderRefusesHeldLadders:
                                       settings=_live(), **kwargs)
 
     def _btc_family(self):
-        """Three deadlines of one question, each in its own event."""
-        early = _btc_market("BTC-MAR01", "KXBTCMAX-26MAR01", 1, yes_ask="0.20", no_ask="0.80")
-        mid = _btc_market("BTC-MAR06", "KXBTCMAX-26MAR06", 6, yes_ask="0.35", no_ask="0.65")
-        late = _btc_market("BTC-MAR11", "KXBTCMAX-26MAR11", 11, yes_ask="0.70", no_ask="0.30")
+        """Three deadlines of one question, each in its own event.
+
+        Each event sits on its own series (KXBTCMAX01, KXBTCMAX06,
+        KXBTCMAX11): the one-series rule refuses two events of one series
+        that share an event title (SW-03), so on one series the family would
+        form no pair for the held-ladder rule to refuse.
+        """
+        early = _btc_market("BTC-MAR01", "KXBTCMAX01-26MAR01", 1, yes_ask="0.20", no_ask="0.80")
+        mid = _btc_market("BTC-MAR06", "KXBTCMAX06-26MAR06", 6, yes_ask="0.35", no_ask="0.65")
+        late = _btc_market("BTC-MAR11", "KXBTCMAX11-26MAR11", 11, yes_ask="0.70", no_ask="0.30")
         return early, mid, late
 
     def test_a_held_rung_refuses_every_pair_of_its_ladder(self, monkeypatch, caplog):
@@ -6003,7 +6262,7 @@ class TestFinderRefusesHeldLadders:
         [best] = self._scan([early, mid, late])
         assert (best.market_a.ticker, best.market_b.ticker) == ("BTC-MAR01", "BTC-MAR11")
         # We hold a different question in the Mar 1 event
-        held = _btc_market("BTC-90K-MAR01", "KXBTCMAX-26MAR01", 1, strike="$90k",
+        held = _btc_market("BTC-90K-MAR01", "KXBTCMAX01-26MAR01", 1, strike="$90k",
                            yes_ask="0.10", no_ask="0.90")
         assert _question_of(held) != _question_of(early)
         with caplog.at_level(logging.INFO):
@@ -6015,7 +6274,7 @@ class TestFinderRefusesHeldLadders:
     def test_a_held_event_of_the_later_market_blocks_it_too(self, caplog):
         early, mid, late = self._btc_family()
         # We hold a different question in the Mar 11 event, the later market's
-        held = _btc_market("BTC-90K-MAR11", "KXBTCMAX-26MAR11", 11, strike="$90k",
+        held = _btc_market("BTC-90K-MAR11", "KXBTCMAX11-26MAR11", 11, strike="$90k",
                            yes_ask="0.10", no_ask="0.90")
         assert _question_of(held) != _question_of(late)
         with caplog.at_level(logging.INFO):
@@ -9228,7 +9487,10 @@ class TestHeldPairKind:
     first shown to be one an account can hold — a time-series pair by the
     time-series finder forming it, a same-title pair by the shape such a pair
     has (_assert_same_title_shape) — so a None here is this reader's
-    refusal."""
+    refusal. It does NOT apply the one-series rule's event-title test
+    (SW-03), so a held pair of two events of one series sharing an event
+    title (bought before that rule) still reads as time-series and can be
+    trimmed; it is never added to, because add-ons go through the finder."""
 
     _WIU_TITLE = "Western Illinois at Eastern Illinois Winner?"
 
@@ -9743,9 +10005,14 @@ class TestHeldPairKind:
         assert scanner.held_pair_kind(a, b) == ("time_series", a, b)
         a.event_ticker, b.event_ticker = event_a, event_b
         if isinstance(event_a, str) and isinstance(event_b, str):
-            # The finder forms the pair: across events it asks for no event ticker
-            [pair] = self._ts([a, b], monkeypatch)
-            assert (pair.market_a, pair.market_b) == (a, b)
+            # The finder refuses the pair (it used to form it): a blank event
+            # ticker's series cannot be read, so it counts as the other's
+            # series (fails closed), and the two markets' event titles match,
+            # as they always do within one group, so the one-series rule's
+            # event-title test refuses them (SW-03). An account can still hold
+            # such a pair from a run made before that rule, so this reader
+            # must refuse it on its own.
+            assert self._ts([a, b], monkeypatch) == []
         assert scanner.held_pair_kind(a, b) is None
         assert scanner.held_pair_kind(b, a) is None
 
@@ -11209,20 +11476,22 @@ class TestFilterActiveMarketsCloseTimeGuard:
         # by 20%), plus one whose close_time is None. The sort in
         # find_time_series_pairs used to raise TypeError comparing None against
         # a datetime.
+        # Three series (EVA, EVB, EVC), so the one-series rule (SW-03)
+        # refuses nothing here.
         early_close = datetime(2026, 3, 1, tzinfo=UTC)
         mA = _mock_market(
-            ticker="EARLY", event_ticker="EVT-A",
+            ticker="EARLY", event_ticker="EVA-1",
             title="Will BTC exceed $80k by March 01, 2026",
             yes_ask=0.30, no_ask=0.70,
             close_time=early_close,
         )
         mB = _mock_market(
-            ticker="LATE", event_ticker="EVT-B",
+            ticker="LATE", event_ticker="EVB-1",
             title="Will BTC exceed $80k by March 11, 2026",
             yes_ask=0.50, no_ask=0.50,
             close_time=early_close + timedelta(days=10),
         )
-        bad = self._bad_close_time_market("NOCLOSE", "EVT-C")
+        bad = self._bad_close_time_market("NOCLOSE", "EVC-1")
 
         pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, bad, mB])
 
@@ -12539,20 +12808,23 @@ class TestLeavingOutUnpairableMarketsChangesNoPair:
 
     @staticmethod
     def _markets():
+        # Each cross-event deadline on its own series: the one-series rule
+        # refuses two events of one series that share an event title (SW-03)
         btc = [
-            _btc_market("BTC-MAR01", "KXBTCMAX-26MAR01", 1, yes_ask="0.20", no_ask="0.80"),
-            _btc_market("BTC-MAR03", "KXBTCMAX-26MAR03", 3, yes_ask="1.00", no_ask="0.01"),
-            _btc_market("BTC-MAR06", "KXBTCMAX-26MAR06", 6, yes_ask="0.35", no_ask="0.65"),
-            _btc_market("BTC-MAR06B", "KXBTCMAX-26MAR06B", 6, yes_ask="0.00", no_ask="0.99"),
-            _btc_market("BTC-MAR08", "KXBTCMAX-26MAR08", 8, yes_ask="", no_ask="0.50"),
-            _btc_market("BTC-MAR11", "KXBTCMAX-26MAR11", 11, yes_ask="0.70", no_ask="0.30"),
-            _btc_market("BTC-MAR11B", "KXBTCMAX-26MAR11B", 11, yes_ask="0.995", no_ask="0.01"),
-            _btc_market("ETH-MAR02", "KXETHMAX-26MAR02", 2, strike="$5k",
+            _btc_market("BTC-MAR01", "KXBTCMAX01-26MAR01", 1, yes_ask="0.20", no_ask="0.80"),
+            _btc_market("BTC-MAR03", "KXBTCMAX03-26MAR03", 3, yes_ask="1.00", no_ask="0.01"),
+            _btc_market("BTC-MAR06", "KXBTCMAX06-26MAR06", 6, yes_ask="0.35", no_ask="0.65"),
+            _btc_market("BTC-MAR06B", "KXBTCMAX06B-26MAR06B", 6, yes_ask="0.00", no_ask="0.99"),
+            _btc_market("BTC-MAR08", "KXBTCMAX08-26MAR08", 8, yes_ask="", no_ask="0.50"),
+            _btc_market("BTC-MAR11", "KXBTCMAX11-26MAR11", 11, yes_ask="0.70", no_ask="0.30"),
+            _btc_market("BTC-MAR11B", "KXBTCMAX11B-26MAR11B", 11, yes_ask="0.995",
+                        no_ask="0.01"),
+            _btc_market("ETH-MAR02", "KXETHMAX02-26MAR02", 2, strike="$5k",
                         yes_ask="0.10", no_ask="0.90"),
-            _btc_market("ETH-MAR09", "KXETHMAX-26MAR09", 9, strike="$5k",
+            _btc_market("ETH-MAR09", "KXETHMAX09-26MAR09", 9, strike="$5k",
                         yes_ask="0.45", no_ask="0.55"),
         ]
-        no_close = _btc_market("BTC-NOCLOSE", "KXBTCMAX-26MARX", 4, yes_ask="0.90",
+        no_close = _btc_market("BTC-NOCLOSE", "KXBTCMAXX-26MARX", 4, yes_ask="0.90",
                                no_ask="0.10")
         no_close.close_time = None
         ladder = [
@@ -12585,6 +12857,9 @@ class TestLeavingOutUnpairableMarketsChangesNoPair:
         assert len(kept) < len(markets)
         full = self._run(markets, held_ladders, caplog)
         assert full[0], "the fixture must form at least one pair"
+        # A cross-event pair among them, not only the ladder's (its stated
+        # gap is None)
+        assert any(row[6] is None for row in full[0])
         assert self._run(kept, held_ladders, caplog) == full
 
 

@@ -18,7 +18,9 @@ Dependencies:
     grouping key, shared with the live scanner), event_series (the single
     definition of an event's series IDENTITY — the literal prefix, with every
     combo (KXMVE*) prefix collapsed onto one family — so the live and backtest
-    one-series rules can never disagree), leg_sides, deadline_profile and
+    one-series rules can never disagree), same_event_title (the one
+    definition of that rule's event-title test, read by
+    _same_event_title_dicts), leg_sides, deadline_profile and
     cumulative_deadline_pair (the single definition of whether two legs are a
     two-cumulative-deadline pair, over the DEADLINE_CUMULATIVE/
     DEADLINE_SNAPSHOT/DEADLINE_UNKNOWN verdict constants), deadline_pair_refusal
@@ -627,6 +629,7 @@ from .scanner import (
     leg_sides,
     listed_fee_multiplier,
     same_event_ladder,
+    same_event_title,
     stated_deadline,
     time_series_group_key,
     walk_bids,
@@ -7921,6 +7924,12 @@ def _same_series_dicts(mA: dict, mB: dict) -> bool:
     applies here identically: two combo tickets share a series while sharing no
     literal prefix (DR-55).
 
+    _extract_pairs reads it for two markets on two different events in two
+    places, as the live finder does: with _identical_wording_dicts before its
+    cumulative-deadline check (identical wording, DR-02, DR-54), and with
+    _same_event_title_dicts after that check (event titles that match once
+    dates are stripped, SW-03).
+
     Fails CLOSED like the live helper: an absent or unreadable event_ticker on
     either side reads as the same series, so a pair whose fixture identity
     cannot be established is refused (DR-02, DR-54).
@@ -7935,6 +7944,29 @@ def _same_series_dicts(mA: dict, mB: dict) -> bool:
     """
     sa, sb = event_series(mA.get("event_ticker")), event_series(mB.get("event_ticker"))
     return not sa or not sb or sa == sb
+
+
+def _same_event_title_dicts(mA: dict, mB: dict) -> bool:
+    """
+    Dict-world mirror of scanner._same_event_title over cached market records.
+
+    Reads each record's "event_title" (missing or empty reads as "") and asks
+    scanner.same_event_title, the rule's one definition, so the backtest
+    refuses exactly the pairs the live finder refuses: two events of one
+    series whose event titles match once dates are stripped are two
+    instances of one recurring fixture, each with its own window (SW-03).
+    Two records with no event title match, so the pair is refused (fails
+    closed).
+
+    Args:
+        mA (dict): A market dict in the compact historical._market_to_dict form.
+        mB (dict): A second market dict, same form.
+
+    Returns:
+        bool: same_event_title of the two records' event titles.
+    """
+    # The one shared definition, so the live and backtest rules cannot drift
+    return same_event_title(mA.get("event_title") or "", mB.get("event_title") or "")
 
 
 # The private key a pair market's record carries its scheduled close under
@@ -8263,21 +8295,31 @@ def _extract_pairs(
     Return list of (market_a, market_b, canonical_title, group_key) tuples where
     the two markets have different event_tickers — or, with same-event deadline
     ladders enabled, are two dated cumulative rungs of ONE event — AND are not
-    two events of one series worded identically, AND state two different
-    cumulative deadlines. No price filtering at this stage.
+    two events of one series worded identically or sharing an event title,
+    AND state two different cumulative deadlines. No price filtering at this
+    stage.
 
     Every group is a time-series group: one question, date stripped, plus its
     outcome label, keyed by the normalized string _group_by_normalized_title
     builds (time_series_group_key, the live finder's own key).
 
-    The one-series rule (DR-02, DR-54) mirrors the live time-series finder
-    through _same_series_dicts / _identical_wording_dicts: two events
-    resolving to one series are two instances of one recurring fixture, so
-    identical wording across them is one question about two DIFFERENT events.
-    Two combo tickets resolve to one series while sharing no literal prefix
-    (DR-55). The test is the conjunct of the two, because the wording here is
-    only date-stripped-equal and a genuine cumulative pair (deadline IN the
-    wording) must survive.
+    The one-series rule mirrors the live time-series finder through
+    _same_series_dicts, _identical_wording_dicts and _same_event_title_dicts:
+    two events resolving to one series are two instances of one recurring
+    fixture, each with its own window, so the earlier market is not inside
+    the later one. Two combo tickets resolve to one series while sharing no
+    literal prefix (DR-55). Within one series a pair is refused on identical
+    wording (DR-02, DR-54), before the cumulative-deadline check below and
+    counted on its own line, and, once that check has passed, on event
+    titles that match once dates are stripped (scanner.same_event_title,
+    SW-03), counted on another. The second test catches a weekly "What will
+    Trump say this week?" family whose market titles differ only by "before
+    <date>", which the wording check passes as two cumulative deadlines;
+    because the group key already holds the event title, it refuses every
+    such pair of one series, genuine nested families included (a
+    missed trade, never a wrong one). Two DIFFERENT series asking one
+    question still pair. Running it after the wording check keeps the three
+    DR-72 wording counts below to the reasons they name.
 
     Both legs must also be CUMULATIVE-deadline markets ("will X happen BY
     <date>") stating two DIFFERENT deadlines — scanner.cumulative_deadline_pair
@@ -8323,8 +8365,9 @@ def _extract_pairs(
     either returned or refused as both markets on one event ticker (counted
     only while the ladder switch is off; with it on the pair belongs to the
     ladder sub-pass, which counts it there), as two events of one series
-    worded identically, or for one of the three DR-72 wording reasons. With
-    the switch on, the sub-pass's own lines count every same-event pair of
+    worded identically, as two events of one series sharing an event title,
+    or for one of the three DR-72 wording reasons. With the switch on, the
+    sub-pass's own lines count every same-event pair of
     the group, INCLUDING those the sweep's window excludes, so its
     population overlaps the never-visited count by exactly the same-event
     pairs beyond the window.
@@ -8342,9 +8385,9 @@ def _extract_pairs(
     all refused — the shape a combo-heavy window takes, where identically
     worded KXMVE tickets share a group key — still says why its "Potential
     pairs" count is 0 (DR-66). Counting moves no check and changes no pair
-    returned. The one-series line mirrors the line find_time_series_pairs
-    logs for its one-series conjunct (M10); the same-event line has no live
-    twin that counts the same thing — the live finder's disabled-ladder count
+    returned. The two one-series lines mirror the two lines
+    find_time_series_pairs logs for its one-series rule (M10); the same-event
+    line has no live twin that counts the same thing — the live finder's disabled-ladder count
     is unwindowed and over actively priced markets — and neither do the
     never-visited and no-close_time lines, since the live finder sweeps
     every pair of a group (its gap cap is a counted rule, applied after the
@@ -8428,7 +8471,8 @@ def _extract_pairs(
             then that group's ladder pairs. Empty if no group has two members
             on different event_tickers whose wording states two different
             cumulative deadlines (and that are not two events of one series
-            worded identically), and no group holds an admissible ladder.
+            worded identically or sharing an event title), and no group holds
+            an admissible ladder.
     """
     pairs = []
 
@@ -8460,6 +8504,11 @@ def _extract_pairs(
     # lines, so counting it here as well would report it twice.
     ts_same_event_skips = 0
     ts_series_skips = 0
+    # The one-series rule's second test, counted apart: two events of one
+    # series whose event titles match once dates are stripped (SW-03),
+    # counted after the wording check, on pairs worded as two cumulative
+    # deadlines only
+    ts_series_title_skips = 0
     # The two things the time-series sweep drops BEFORE any candidate is
     # visited (M10), so that a zero caused by them has a cause in the log
     # too. ts_undated_members counts MEMBERS (a member without a readable
@@ -8587,6 +8636,20 @@ def _extract_pairs(
                         no_deadline_skips += 1
                     elif reason == REFUSED_SAME_DEADLINE:
                         same_deadline_skips += 1
+                    continue
+                # Mirror of the live finder's second one-series test (SW-03),
+                # in the same place, after the wording check: two events of
+                # one series whose event titles match once dates are
+                # stripped are two instances of one recurring fixture, each
+                # with its own window, so the earlier market is not inside
+                # the later one even though both are worded as cumulative
+                # deadlines. Counted only on pairs the wording check passed,
+                # so the three wording counts above keep their meaning. The
+                # group key already holds the event title, so this refuses
+                # every such pair of one series, genuine nested families
+                # included: a missed trade, never a wrong one.
+                if _same_series_dicts(mA, mB) and _same_event_title_dicts(mA, mB):
+                    ts_series_title_skips += 1
                     continue
                 pair_key = frozenset([mA["ticker"], mB["ticker"]])
                 if pair_key in seen:
@@ -8797,13 +8860,26 @@ def _extract_pairs(
             ts_same_event_skips,
         )
     if ts_series_skips:
-        # Mirror of the line find_time_series_pairs logs for its one-series
-        # conjunct (M10); the parenthesis differs as the DR-72 lines' does.
+        # Mirror of the line find_time_series_pairs logs for the one-series
+        # rule's identical-wording test (M10); the parenthesis differs as the
+        # DR-72 lines' does.
         logging.info(
             "Time-series candidates skipped as two instances of one event "
             "series (identical wording, different fixture; within the "
             "deadline-gap window, before price filters): %d",
             ts_series_skips,
+        )
+    if ts_series_title_skips:
+        # Mirror of the line find_time_series_pairs logs for the one-series
+        # rule's event-title test (SW-03); the parenthesis differs as above.
+        # Only pairs the wording check passed reach that test, so none of
+        # them is also in the three wording counts below.
+        logging.info(
+            "Time-series candidates skipped as two instances of one event "
+            "series (same event title, each with its own window; worded as two "
+            "cumulative deadlines, within the deadline-gap window, before price "
+            "filters): %d",
+            ts_series_title_skips,
         )
     # Mirror of the live scanner's three-way split (DR-72), each silent at
     # zero: within the deadline-gap window this sweep already restricted

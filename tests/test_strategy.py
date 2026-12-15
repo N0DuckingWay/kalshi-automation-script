@@ -3277,6 +3277,16 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(scanner, "find_time_series_pairs", "_identical_wording")
         assert _function_calls(backtester, "_extract_pairs", "_same_series_dicts")
         assert _function_calls(backtester, "_extract_pairs", "_identical_wording_dicts")
+        # SW-03: two events of one series sharing an event title (once dates
+        # are stripped) are two instances of one recurring fixture too, each
+        # with its own window. Both finders reach the event-title test, and
+        # both field reads go through scanner.same_event_title, its one
+        # definition, so the two paths cannot disagree about which titles
+        # match.
+        assert _function_calls(scanner, "find_time_series_pairs", "_same_event_title")
+        assert _function_calls(backtester, "_extract_pairs", "_same_event_title_dicts")
+        assert _function_calls(scanner, "_same_event_title", "same_event_title")
+        assert _function_calls(backtester, "_same_event_title_dicts", "same_event_title")
 
     def test_ast_both_finders_apply_the_cumulative_deadline_rule(self):
         # The time-series bet is only coherent between two CUMULATIVE-deadline

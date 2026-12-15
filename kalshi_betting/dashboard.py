@@ -2064,8 +2064,9 @@ def _trade_category(
     Looks up market A's series in historical.load_series_categories' map,
     through _series_labels. Market A speaks for the pair: a same-event
     ladder's legs share one event, and a cross-event pair's legs ask one
-    question at two deadlines — usually within one series, and when not, the
-    earlier leg (A) is the one filed. Without a map, or for a series missing
+    question at two deadlines on two different series (the one-series rule
+    refuses every cross-event pair within one), and the earlier leg (A) is
+    the one filed. Without a map, or for a series missing
     from it, it falls back to BacktestTrade.category (the ticker-prefix
     label) so the breakdown still renders.
 

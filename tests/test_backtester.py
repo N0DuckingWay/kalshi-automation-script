@@ -188,7 +188,10 @@ class TestTimeSeriesOutcomeDiscriminator:
     """
 
     _STRIKES = ("$180 or above", "$190 or above", "$200 or above", "$210 or above")
-    _EVENTS = (("KXSOLD-26SEP14", "14", "2026-09-14"), ("KXSOLD-26SEP18", "18", "2026-09-18"))
+    # The later event sits on a series of its own (KXSOLDB), as in the live
+    # fixture: two events of ONE series sharing an event title never pair
+    # (SW-03), and this class is about the outcome label, not that rule
+    _EVENTS = (("KXSOLD-26SEP14", "14", "2026-09-14"), ("KXSOLDB-26SEP18", "18", "2026-09-18"))
 
     def _family(self, *, strike_in_subtitle: bool = True,
                 snapshot_wording: bool = False) -> list[dict]:
@@ -196,7 +199,9 @@ class TestTimeSeriesOutcomeDiscriminator:
 
         The titles are CUMULATIVE ("price by <date>"), mirroring the live
         fixture: DR-01 is about the outcome label in the grouping key and must
-        keep being tested on a family the deadline rule admits.
+        keep being tested on a family the deadline rule admits. The two events
+        are listed by two series (KXSOLD, KXSOLDB), so the one-series rule
+        refuses none of their pairs.
         `snapshot_wording=True` returns the original "price ON <date>" shape —
         a real KXSOLD family — which that rule now refuses outright.
         """
@@ -251,14 +256,15 @@ class TestTimeSeriesOutcomeDiscriminator:
 
 class TestOneEventSeriesIsTwoFixturesBacktest:
     """DR-02 / DR-54 mirror: _extract_pairs refuses two events of ONE series
-    worded identically.
+    worded identically, or (SW-03) sharing an event title once dates are
+    stripped.
 
     The rule is the live time-series finder's, applied to cached records
-    through backtester._same_series_dicts / _identical_wording_dicts, which
-    resolve the series identity through the same scanner.event_series the live
-    path uses — including its collapse of every combo (KXMVE*) prefix onto one
-    family. _extract_pairs tests the conjunct, because its groups' wording is
-    only date-stripped-equal.
+    through backtester._same_series_dicts, _identical_wording_dicts and
+    _same_event_title_dicts, which resolve the series identity through the
+    same scanner.event_series the live path uses — including its collapse of
+    every combo (KXMVE*) prefix onto one family — and the event titles
+    through the same scanner.same_event_title.
     """
 
     @staticmethod
@@ -350,39 +356,63 @@ class TestOneEventSeriesIsTwoFixturesBacktest:
         ]
         assert backtester._same_series_dicts(recs[0], recs[1]) is False
 
-    def test_a_dated_pair_of_one_series_is_untouched(self):
-        # The deadline lives IN the wording, so _identical_wording_dicts is
-        # False and the time-series conjunct never fires. ELIGIBILITY only —
-        # a "price on <date>" family is a snapshot family, not a cumulative
-        # one, and the premise-violation counter is what judges that (see the
-        # live mirror, TestOneEventSeriesIsTwoFixtures::
-        # test_a_dated_pair_of_one_series_is_untouched).
+    def test_a_dated_pair_of_one_series_is_refused_on_its_event_title(self, caplog):
+        # Mirror of the live TestOneEventSeriesIsTwoFixtures::
+        # test_a_dated_pair_of_one_series_is_refused_on_its_event_title. The
+        # deadline lives IN the wording, so _identical_wording_dicts is False
+        # and the identical-wording test never fires. But the two events are
+        # one series (KXSOLD) whose event titles match once dates are
+        # stripped, so the event-title test refuses them as two instances of
+        # one recurring fixture (SW-03) and counts them on its own line: the
+        # rule's known cost, a missed trade on a family whose deadlines may
+        # truly nest. On cumulative wording, so only the one-series rule can
+        # refuse the pair.
         recs = self._sold_family("by")
-        pairs = _extract_pairs(_group_by_normalized_title(recs))
-        assert len(pairs) == 1
+        assert backtester._identical_wording_dicts(recs[0], recs[1]) is False
+        assert backtester._same_series_dicts(recs[0], recs[1]) is True
+        assert backtester._same_event_title_dicts(recs[0], recs[1]) is True
+        with caplog.at_level(logging.INFO):
+            assert _extract_pairs(_group_by_normalized_title(recs)) == []
+        assert [m for m in caplog.messages if m.startswith(_TS_SERIES)] == [_TS_SERIES_TITLE + "1"]
+        # control: the later event on another series pairs
+        recs = self._sold_family("by", later_series="KXSOLDB")
+        assert len(_extract_pairs(_group_by_normalized_title(recs))) == 1
 
-    def _sold_family(self, preposition: str) -> list[dict]:
-        """One KXSOLD strike listed by two deadline events of ONE series."""
+    def _sold_family(self, preposition: str, *, later_series: str = "KXSOLD") -> list[dict]:
+        """One KXSOLD strike listed by two deadline events, (earlier, later).
+
+        Both on ONE series (KXSOLD) by default; later_series puts the later
+        event on another.
+        """
         return [
             self._rec("KXSOLD-26SEP14-T180", "KXSOLD-26SEP14",
                       f"Solana price {preposition} Sep 14, 2026?", "2026-09-14T21:00:00Z",
                       subtitle="$180 or above",
                       event_title=f"Solana price {preposition} Sep 14, 2026?"),
-            self._rec("KXSOLD-26SEP18-T180", "KXSOLD-26SEP18",
+            self._rec(f"{later_series}-26SEP18-T180", f"{later_series}-26SEP18",
                       f"Solana price {preposition} Sep 18, 2026?", "2026-09-18T21:00:00Z",
                       subtitle="$180 or above",
                       event_title=f"Solana price {preposition} Sep 18, 2026?"),
         ]
 
-    def test_the_snapshot_spelling_of_that_same_family_is_now_refused(self):
+    def test_the_snapshot_spelling_of_that_same_family_is_now_refused(self, caplog):
         # Mirror of the live TestOneEventSeriesIsTwoFixtures::
         # test_the_snapshot_spelling_of_that_same_family_is_now_refused. The
-        # one-series rule still does not fire (the legs are worded
-        # differently), so this is the cumulative-deadline rule's verdict
-        # alone, on the very fixture that used to document the gap.
+        # legs are worded differently, so the identical-wording test does not
+        # fire, and the event-title test (SW-03) runs only on pairs the
+        # cumulative-deadline rule passes: this is that rule's verdict alone,
+        # counted on its snapshot line and on neither one-series line, though
+        # the two events are one series sharing an event title.
         recs = self._sold_family("on")
         assert backtester._identical_wording_dicts(recs[0], recs[1]) is False
-        assert _extract_pairs(_group_by_normalized_title(recs)) == []
+        assert backtester._same_series_dicts(recs[0], recs[1]) is True
+        assert backtester._same_event_title_dicts(recs[0], recs[1]) is True
+        with caplog.at_level(logging.INFO):
+            assert _extract_pairs(_group_by_normalized_title(recs)) == []
+        assert ("Time-series candidates refused because a leg's deciding field is "
+                "snapshot wording (within the deadline-gap window, before price "
+                "filters): 1" in caplog.messages)
+        assert not [m for m in caplog.messages if m.startswith(_TS_SERIES)]
 
     def test_an_unreadable_event_ticker_fails_closed(self):
         # A record whose fixture identity cannot be read reads as the same
@@ -401,6 +431,18 @@ class TestOneEventSeriesIsTwoFixturesBacktest:
         # an absent key must read as unknown, not as a distinct series.
         assert backtester._same_series_dicts({}, {"event_ticker": "KXSOLD-26SEP14"}) is True
 
+    def test_event_title_mirror_reads_missing_keys_as_empty(self):
+        # Two records with no event title match (fails closed); one with a
+        # title does not match one without
+        assert backtester._same_event_title_dicts({}, {}) is True
+        assert backtester._same_event_title_dicts({"event_title": None},
+                                                  {"event_title": ""}) is True
+        assert backtester._same_event_title_dicts({}, {"event_title": "Solana price"}) is False
+        assert backtester._same_event_title_dicts(
+            {"event_title": "US defaults before 2027?"},
+            {"event_title": "US defaults before 2028?"},
+        ) is True
+
     def test_identical_wording_mirror_reads_missing_keys_as_empty(self):
         assert backtester._identical_wording_dicts({}, {}) is True
         assert backtester._identical_wording_dicts(
@@ -410,6 +452,100 @@ class TestOneEventSeriesIsTwoFixturesBacktest:
         assert backtester._identical_wording_dicts(
             {"title": "Q by March"}, {"title": "Q by June"},
         ) is False
+
+
+class TestOneSeriesSharedEventTitleBacktest:
+    """SW-03 mirror: _extract_pairs refuses two weekly events of one series
+    that share an event title, as the live finder does.
+
+    "What will Trump say this week?" is listed once a week under one series
+    (KXTRUMPSAY); two weeks' market titles differ only by "before <date>", so
+    they read as two cumulative deadlines 7 days apart, though each market
+    covers its own one-week window.
+    """
+
+    _EVENT_TITLE = "What will Trump say this week?"
+
+    @classmethod
+    def _two_weeks(cls, later_event: str = "KXTRUMPSAY-26OCT12") -> list[dict]:
+        """The "Autopen" record of two weekly events, (earlier, later)."""
+        return [
+            {"ticker": "KXTRUMPSAY-26OCT05-AUTO", "event_ticker": "KXTRUMPSAY-26OCT05",
+             "event_title": cls._EVENT_TITLE, "subtitle": "Autopen",
+             "title": 'Will Trump say "Autopen" before Oct 5, 2026?',
+             "close_time": "2026-10-05T03:59:00Z"},
+            {"ticker": f"{later_event}-AUTO", "event_ticker": later_event,
+             "event_title": cls._EVENT_TITLE, "subtitle": "Autopen",
+             "title": 'Will Trump say "Autopen" before Oct 12, 2026?',
+             "close_time": "2026-10-12T03:59:00Z"},
+        ]
+
+    def test_two_weeks_of_one_series_form_no_pair(self, caplog):
+        recs = self._two_weeks()
+        groups = _group_by_normalized_title(recs)
+        assert len(groups) == 1
+        with caplog.at_level(logging.INFO):
+            assert _extract_pairs(groups) == []
+        # Counted once, on the event-title line and not the identical-wording one
+        assert [m for m in caplog.messages if m.startswith(_TS_SERIES)] == [_TS_SERIES_TITLE + "1"]
+
+    def test_without_the_event_title_test_the_two_weeks_would_pair(self, monkeypatch):
+        # control: every other rule of the sweep admits the two records, so
+        # the test above pins the event-title test and nothing else
+        monkeypatch.setattr(backtester, "_same_event_title_dicts", lambda _a, _b: False)
+        [(mA, mB, _canon, _key)] = _extract_pairs(_group_by_normalized_title(self._two_weeks()))
+        assert (mA["ticker"], mB["ticker"]) == ("KXTRUMPSAY-26OCT05-AUTO",
+                                                "KXTRUMPSAY-26OCT12-AUTO")
+
+    @staticmethod
+    def _nested_family() -> list[dict]:
+        """A genuine nested family of one series (KXEVENTX), 19 days apart:
+        X by Jan 31 is inside X by Feb 19."""
+        return [
+            {"ticker": "KXEVENTX-27FEB01-X", "event_ticker": "KXEVENTX-27FEB01",
+             "event_title": "Will X happen before Feb 1, 2027?", "subtitle": "",
+             "title": "Will X happen by Jan 31, 2027?", "close_time": "2027-01-31T00:00:00Z"},
+            {"ticker": "KXEVENTX-27FEB20-X", "event_ticker": "KXEVENTX-27FEB20",
+             "event_title": "Will X happen before Feb 20, 2027?", "subtitle": "",
+             "title": "Will X happen by Feb 19, 2027?", "close_time": "2027-02-19T00:00:00Z"},
+        ]
+
+    def test_a_genuine_one_series_family_is_refused_too(self, caplog, monkeypatch):
+        # The rule's known cost, pinned: a family whose deadlines do nest is
+        # two events of one series sharing an event title once dates are
+        # stripped, so it is refused well inside the 30-day gap cap (a missed
+        # trade, never a wrong one)
+        groups = _group_by_normalized_title(self._nested_family())
+        assert len(groups) == 1
+        with caplog.at_level(logging.INFO):
+            assert _extract_pairs(groups) == []
+        assert [m for m in caplog.messages if m.startswith(_TS_SERIES)] == [_TS_SERIES_TITLE + "1"]
+        # control: with the event-title test off, the family pairs
+        monkeypatch.setattr(backtester, "_same_event_title_dicts", lambda _a, _b: False)
+        [(mA, mB, _canon, _key)] = _extract_pairs(groups)
+        assert (mA["ticker"], mB["ticker"]) == ("KXEVENTX-27FEB01-X", "KXEVENTX-27FEB20-X")
+
+    def test_two_series_asking_one_question_still_pair(self, caplog):
+        # Only two events of ONE series are refused: the same question listed
+        # by two series still pairs, and neither one-series line is logged
+        recs = self._two_weeks(later_event="KXTRUMPSAYB-26OCT12")
+        with caplog.at_level(logging.INFO):
+            [(mA, mB, _canon, _key)] = _extract_pairs(_group_by_normalized_title(recs))
+        assert (mA["ticker"], mB["ticker"]) == ("KXTRUMPSAY-26OCT05-AUTO",
+                                                "KXTRUMPSAYB-26OCT12-AUTO")
+        assert not [m for m in caplog.messages if m.startswith(_TS_SERIES)]
+
+    def test_the_line_matches_the_live_line_but_for_its_parenthesis(self, caplog):
+        # One grep finds both paths' lines; the backtest's parenthesis says
+        # its sweep is windowed, as its other count lines do
+        with caplog.at_level(logging.INFO):
+            _extract_pairs(_group_by_normalized_title(self._two_weeks()))
+        [line] = [m for m in caplog.messages if m.startswith(_TS_SERIES)]
+        assert line == (
+            "Time-series candidates skipped as two instances of one event series "
+            "(same event title, each with its own window; worded as two cumulative "
+            "deadlines, within the deadline-gap window, before price filters): 1"
+        )
 
 
 class TestDeadlineGuardFinders:
@@ -670,6 +806,12 @@ _TS_BEYOND = "Time-series candidate pairs the sweep never visits"
 _TS_SAME_EVENT = ("Time-series candidates skipped because both markets carry "
                   "the same event ticker")
 _TS_SERIES = "Time-series candidates skipped as two instances of one event series"
+# The one-series rule's event-title line (SW-03), up to its count. It shares
+# _TS_SERIES' prefix, so _logged_counts sums it with the identical-wording
+# line: both are the one-series rule's refusals.
+_TS_SERIES_TITLE = (_TS_SERIES + " (same event title, each with its own window; worded "
+                    "as two cumulative deadlines, within the deadline-gap window, "
+                    "before price filters): ")
 _TS_WORDING = "Time-series candidates refused because"
 _LADDER_REFUSED = "Same-event ladder candidates refused because"
 _LADDER_GAP_CAP = "Same-event ladder candidates worded as two different cumulative"
@@ -1383,10 +1525,12 @@ class TestOldCacheToleranceMissingTickAndSubtitleFields:
         # Deadline gap kept within MAX_DEADLINE_GAP_DAYS + 1 margin so the
         # windowed sweep actually materializes a pair (not a windowing edge case).
         # "Month day, year" is stripped by normalize_title regardless of day,
-        # so both titles normalize to the same key.
-        mA = self._old_style_dict("A1", "EVT-A", "Will BTC exceed $80k by March 1, 2026",
+        # so both titles normalize to the same key. The two events are on two
+        # series (EVA, EVB): two events of one series with no event title
+        # would share one (""), and the one-series rule refuses those (SW-03).
+        mA = self._old_style_dict("A1", "EVA-1", "Will BTC exceed $80k by March 1, 2026",
                                    "2026-03-01T00:00:00Z")
-        mB = self._old_style_dict("B1", "EVT-B", "Will BTC exceed $80k by March 20, 2026",
+        mB = self._old_style_dict("B1", "EVB-1", "Will BTC exceed $80k by March 20, 2026",
                                    "2026-03-20T00:00:00Z")
         groups = _group_by_normalized_title([mA, mB])
         pairs = _extract_pairs(groups)
@@ -3729,6 +3873,28 @@ def _naive_cumulative_deadline(m: dict) -> str | None:
     return match.group(0).lower() if match else None
 
 
+def _naive_event_title(m: dict) -> str:
+    """Oracle-local restatement of the event title the one-series rule's
+    event-title test compares (SW-03): the title with the one deadline shape
+    _ts_member builds ("by <Month> <day>, <year>") removed, lower-cased, its
+    spaces collapsed; "" when the record has none or it is not a string.
+
+    Deliberately NOT scanner.same_event_title, for the reason the other
+    restatements here are not the implementation. _ts_member's members carry
+    no event title, so this reads "" for each of them, and two members of one
+    series always match.
+    """
+    title = m.get("event_title")
+    if not isinstance(title, str):
+        return ""
+    title = re.sub(
+        r"\bby\s+(?:January|February|March|April|May|June|July|August|September"
+        r"|October|November|December)\s+\d{1,2},\s+\d{4}",
+        " ", title, flags=re.IGNORECASE,
+    )
+    return " ".join(title.lower().split())
+
+
 def _naive_stated_deadline(m: dict) -> date | None:
     """Oracle-local restatement of the calendar day a member's deadline names.
 
@@ -3751,7 +3917,8 @@ def _naive_time_series_pairs(members: list[dict], margin_days: int,
                              same_event_ladders: bool = False) -> set[frozenset]:
     """Independent oracle: naive O(n^2) double loop over the same group,
     filtering by the same margin-inclusive close-time gap, the same
-    event_ticker rule, the same one-series rule (DR-02/DR-54/DR-55), the same
+    event_ticker rule, the same one-series rule (DR-02/DR-54/DR-55, and its
+    event-title test, SW-03), the same
     cumulative-deadline rule AND, when same_event_ladders is set, the same
     same-event deadline-ladder rule (DR-73) that _extract_pairs applies, but
     without any sorting/windowing. Written standalone (no backtester internals
@@ -3768,7 +3935,11 @@ def _naive_time_series_pairs(members: list[dict], margin_days: int,
     event tickers are the only thing keeping the conjunct from firing. Add one
     hyphenated shared-prefix ticker to that fixture and an oracle without this
     clause diverges silently, which is exactly the "oracle replays the old
-    rule" failure CLAUDE.md records for the archive-walk parity tests.
+    rule" failure CLAUDE.md records for the archive-walk parity tests. The
+    same holds for the event-title test (_naive_event_title): two members of
+    one series whose event titles match are refused even when their wording
+    differs, and _ts_member's members carry no event title, so any two of one
+    series match.
 
     The ladder clause must move in LOCKSTEP with _extract_pairs' sub-pass or
     test_matches_naive_oracle_exactly fails: it is the whole point of an
@@ -3818,13 +3989,17 @@ def _naive_time_series_pairs(members: list[dict], margin_days: int,
             deadline_b = _naive_cumulative_deadline(b)
             if deadline_a is None or deadline_b is None or deadline_a == deadline_b:
                 continue
-            if ((a.get("title") or "", a.get("subtitle") or "",
-                 a.get("event_title") or "")
-                    == (b.get("title") or "", b.get("subtitle") or "",
-                        b.get("event_title") or "")):
-                sa = _naive_series(a.get("event_ticker"))
-                sb = _naive_series(b.get("event_ticker"))
-                if not sa or not sb or sa == sb:
+            # The one-series rule: two events of one series are refused
+            # when their wording is identical or their event titles match
+            sa = _naive_series(a.get("event_ticker"))
+            sb = _naive_series(b.get("event_ticker"))
+            if not sa or not sb or sa == sb:
+                if ((a.get("title") or "", a.get("subtitle") or "",
+                     a.get("event_title") or "")
+                        == (b.get("title") or "", b.get("subtitle") or "",
+                            b.get("event_title") or "")):
+                    continue
+                if _naive_event_title(a) == _naive_event_title(b):
                     continue
             result.add(frozenset([a["ticker"], b["ticker"]]))
     return result
@@ -3877,6 +4052,17 @@ class TestExtractPairsWindowedEquivalence:
         del m["close_time"]
         members.append(m)
 
+        # Two events of ONE series (SER) whose event titles match once their
+        # dates are stripped, 14 days apart and far from every other member:
+        # the one-series rule's event-title test (SW-03) refuses the pair, so
+        # the oracle's event-title clause is exercised.
+        for ticker, event_ticker, offset in (("SER-1", "SER-27FEB05", 400),
+                                             ("SER-2", "SER-27FEB19", 414)):
+            close_d = base + timedelta(days=offset)
+            m = _ts_member(ticker, event_ticker, close_d)
+            m["event_title"] = f"Q by {close_d:%B %d, %Y}"
+            members.append(m)
+
         return members
 
     def test_matches_naive_oracle_exactly(self):
@@ -3909,6 +4095,17 @@ class TestExtractPairsWindowedEquivalence:
         for a, b, _, _ in windowed:
             assert not (a["ticker"].startswith("A") and b["ticker"].startswith("B"))
             assert not (a["ticker"].startswith("B") and b["ticker"].startswith("A"))
+
+    def test_one_series_pair_sharing_an_event_title_is_refused(self):
+        # SW-03: SER-1/SER-2 are worded as two cumulative deadlines 14 days
+        # apart, but they are two events of one series sharing an event
+        # title, so neither the sweep nor the oracle pairs them
+        members = self._build_synthetic_group()
+        windowed = _extract_pairs({"synthetic": members}, same_event_ladders=False)
+        pair_tickers = {frozenset([a["ticker"], b["ticker"]]) for a, b, _, _ in windowed}
+        assert frozenset(["SER-1", "SER-2"]) not in pair_tickers
+        assert frozenset(["SER-1", "SER-2"]) not in _naive_time_series_pairs(
+            members, MAX_DEADLINE_GAP_DAYS + 1)
 
     def test_same_event_ticker_pair_is_skipped(self):
         # The switch-OFF pin for DR-73: SAMEEVT-1/-2 are a genuine two-rung

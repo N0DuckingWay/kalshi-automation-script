@@ -32,7 +32,8 @@ Dependencies:
     buys and what it costs — consumed by strategy.py, trader.py, reporter.py,
     main.py and backtester.py), and the scanning functions consumed by
     main.py and backtester.py (which also imports time_series_group_key,
-    event_series, leg_sides, deadline_profile/cumulative_deadline_pair, so
+    event_series, same_event_title (the one-series rule's event-title test),
+    leg_sides, deadline_profile/cumulative_deadline_pair, so
     the live scanner and the backtester group time-series candidates AND
     decide their eligibility through one definition each, and
     deadline_pair_refusal with its REFUSED_SNAPSHOT/REFUSED_NO_STATED_DEADLINE/
@@ -101,13 +102,18 @@ Notes:
     The time-series finder never pairs two events of ONE series
     (event_series(): the ticker prefix before the first "-", with every combo
     (KXMVE*) prefix collapsed onto one family — see
-    config.MVE_SERIES_FAMILY_PREFIX) whose wording is identical. Two events of
-    one series are two instances of one recurring fixture — two ball games,
-    two 15-minute price windows, two combo tickets whose wording names their
-    legs but never their date — so identical wording across them is the same
-    question about two DIFFERENT events, and the cumulative-deadline premise
-    does not apply. See _same_series()/_identical_wording() and CLAUDE.md's
-    one-series gotcha.
+    config.MVE_SERIES_FAMILY_PREFIX) whose wording is identical, or whose
+    event titles match once dates are stripped (same_event_title). Two events
+    of one series are two instances of one recurring fixture — two ball
+    games, two 15-minute price windows, two weekly "What will Trump say this
+    week?" events, two combo tickets whose wording names their legs but
+    never their date — each with its own window, so the earlier market is not
+    inside the later one and the cumulative-deadline premise does not apply.
+    Since the grouping key holds the event title, the event-title test
+    refuses every cross-event pair of one series, genuine nested families
+    included (a missed trade, never a wrong one). See
+    _same_series()/_identical_wording()/same_event_title() and the notes'
+    one-series gotcha (docs/claude/known-gotchas/time-series-pairing.md).
 
     The time-series finder additionally requires both legs to be CUMULATIVE-
     deadline markets stating two DIFFERENT deadlines (deadline_phrasing,
@@ -141,7 +147,10 @@ Notes:
     pair when a stated deadline cannot be read and the two close within the
     held-pair close bound (HELD_PAIR_CLOSE_GAP_SECONDS, one hour) of each
     other (closes_apart): they could be a same-title pair respelled on one
-    market.
+    market. It does NOT apply the one-series rule's event-title test (SW-03),
+    so a held pair of two events of one series sharing an event title
+    (bought before that rule) still reads as time-series and can be trimmed;
+    it is never added to, because add-ons go through the finder.
 
     Market fetching deliberately bypasses the SDK's response models: as of
     2026-07 the API stopped sending the legacy integer-cent price fields the
@@ -1602,9 +1611,10 @@ def event_series(event_ticker: Any) -> str:
     "KXNPBRFI-26SEP160500FUKORI" -> "KXNPBRFI". Two event tickers that share a
     series are two instances of ONE recurring fixture (two ball games, two
     15-minute price windows, two combo tickets), which is what makes identical
-    wording across them two different questions rather than one question listed
-    twice — see _same_series, find_time_series_pairs' one-series check and
-    CLAUDE.md's one-series gotcha (DR-02, DR-54).
+    wording, or one event title, across them two different questions rather
+    than one question listed twice — see _same_series, same_event_title,
+    find_time_series_pairs' one-series check and the notes' one-series
+    gotcha (DR-02, DR-54, SW-03).
 
     Kalshi lists its multi-leg COMBO (parlay) markets under several prefixes,
     all beginning config.MVE_SERIES_FAMILY_PREFIX ("KXMVE"). The literal prefix
@@ -1695,9 +1705,12 @@ def _same_series(mA: Any, mB: Any) -> bool:
     combo (KXMVE*) prefix collapses onto one family, so two combo tickets share
     a series while sharing no literal prefix (DR-55).
 
-    find_time_series_pairs reads it with _identical_wording: identical
-    wording on two events of one series is refused as two instances of one
-    recurring fixture (DR-02, DR-54).
+    find_time_series_pairs reads it for two markets on two different events
+    in two places, refusing the pair as two instances of one recurring
+    fixture each time: with _identical_wording before its cumulative-deadline
+    wording check (identical wording, DR-02, DR-54), and with
+    _same_event_title after that check (event titles that match once dates
+    are stripped, SW-03).
 
     Fails CLOSED: a pair whose fixture identity cannot be read (an empty or
     non-string event_ticker on either side) reads as the same series and is
@@ -1714,6 +1727,80 @@ def _same_series(mA: Any, mB: Any) -> bool:
     """
     sa, sb = event_series(mA.event_ticker), event_series(mB.event_ticker)
     return not sa or not sb or sa == sb
+
+
+def same_event_title(event_title_a: Any, event_title_b: Any) -> bool:
+    """
+    True when two event titles match once their dates and years are stripped.
+
+    The second test of the one-series rule, and its one definition: the live
+    finder reads it through _same_event_title (a market's `_event_title`) and
+    the backtest's _extract_pairs through backtester._same_event_title_dicts
+    (a cached record's "event_title"), so the two paths compare titles the
+    same way (SW-03). Two events of one series that share an
+    event title are two instances of one recurring fixture: "What will Trump
+    say this week?" is listed once a week, and each week's market has its
+    own one-week window. The earlier market is then not inside the later
+    one, even when the market titles differ by their date ("... before Oct 5,
+    2026?" and "... before Oct 12, 2026?"), so the time-series bet (YES on
+    the earlier deadline, NO on the later) has no premise.
+
+    The titles are compared after normalize_title, so "US defaults before
+    2027?" and "US defaults before 2028?" match. Anything that is not a
+    string reads as "", and two empty titles match: nothing then shows the
+    two events are different questions, so the pair is refused (fails
+    closed, like _same_series). The answer depends only on the two titles.
+
+    Inside one time-series group the answer is True for every pair but one
+    rare shape: the group key is normalize_title("<event title> | <title>"),
+    and no date pattern spans the " | ", so two markets of one group have
+    the same event title once dates are stripped, and every cross-event pair
+    of one series in a group is refused. The exception is a title that
+    itself contains " | ", which lets text move between the event title and
+    the market title.
+
+    Args:
+        event_title_a (Any): The first market's event title.
+        event_title_b (Any): The second market's event title.
+
+    Returns:
+        bool: True when the two titles match after normalize_title, including
+            when both are empty or not strings; False otherwise.
+    """
+    a = event_title_a if isinstance(event_title_a, str) else ""
+    b = event_title_b if isinstance(event_title_b, str) else ""
+    # Equal raw titles always normalize equal, so skip the date-stripping
+    if a == b:
+        return True
+    return normalize_title(a) == normalize_title(b)
+
+
+def _same_event_title(mA: Any, mB: Any) -> bool:
+    """
+    True when two markets' event titles match once their dates are stripped.
+
+    The live finder's field read for same_event_title.
+    find_time_series_pairs asks it of two markets on two different events of
+    one series (_same_series) once their wording has passed the
+    cumulative-deadline check, and refuses the pair when it answers True:
+    two instances of one recurring fixture, each with its own window
+    (SW-03).
+
+    Reads `_event_title` through getattr with a "" default, the same
+    fail-soft read _identical_wording uses, so a market with no event title
+    attached reads as "", and two such markets match (fails closed).
+
+    Args:
+        mA (Any): First market object (optional ._event_title).
+        mB (Any): Second market object, same shape.
+
+    Returns:
+        bool: same_event_title of the two markets' event titles.
+    """
+    return same_event_title(
+        getattr(mA, "_event_title", "") or "",
+        getattr(mB, "_event_title", "") or "",
+    )
 
 
 def closes_apart(close_a: Any, close_b: Any) -> bool:
@@ -4447,7 +4534,11 @@ def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any] | No
       closes_apart).
 
     No price test, no deadline-gap cap, and TIME_SERIES_SAME_EVENT_LADDERS is
-    not read: those decide what may be bought, not what is held.
+    not read: those decide what may be bought, not what is held. Nor does it
+    apply the one-series rule's event-title test (SW-03), so a held pair of
+    two events of one series sharing an event title (bought before that
+    rule) still reads as time-series and can be trimmed; it is never added
+    to, because add-ons go through the finder.
 
     Args:
         yes_market (Any): The market held YES (for a lone leg, possibly its
@@ -5336,13 +5427,14 @@ def find_time_series_pairs(
          operator's 2026-09-26 decision (it shipped off). With it off every
          same-event candidate is skipped and counted, exactly as every version
          before DR-73 did.
-      3. NOT identical wording across two events of one series: when the raw
-         (title, subtitle, event title) triple matches on both legs AND the two
-         event tickers resolve to one series (_same_series, which collapses
-         every combo (KXMVE*) prefix onto one family — DR-55), the deadline
-         lives outside the wording entirely, so these are two instances of one
-         recurring fixture rather than one question at two deadlines and there
-         is no cumulative-deadline premise (DR-02, DR-54). Item 4 would refuse
+      3. NOT identical wording across two events of one series (the
+         one-series rule's first test): when the raw (title, subtitle, event
+         title) triple matches on both legs AND the two event tickers resolve
+         to one series (_same_series, which collapses every combo (KXMVE*)
+         prefix onto one family — DR-55), the deadline lives outside the
+         wording entirely, so these are two instances of one recurring
+         fixture rather than one question at two deadlines and there is no
+         cumulative-deadline premise (DR-02, DR-54). Item 4 would refuse
          identical wording too (it states one deadline, or none); this check
          runs first and names the reason. Such candidates are counted and
          reported once after the loop on their own silent-at-zero INFO line
@@ -5361,23 +5453,41 @@ def find_time_series_pairs(
          at all is refused, because nothing the finder reads can prove the
          premise. Each leg's deadlines are read from the one field that
          decided its verdict, never from the other two (DR-69).
-      5. Deadline gap <= MAX_DEADLINE_GAP_DAYS (30 days), measured
+      5. NOT two events of one series sharing an event title (the one-series
+         rule's second test, SW-03): when the two event tickers resolve to
+         one series (_same_series) and their event titles match once dates
+         and years are stripped (_same_event_title, over same_event_title),
+         the two events are two instances of one recurring fixture, each
+         with its own window, so the earlier market is not inside the later
+         one. A weekly "What will Trump say this week?" event whose market
+         titles differ only by "before <date>" passes item 4 as two
+         cumulative deadlines a week apart; this test refuses it. It runs
+         after item 4, so its silent-at-zero INFO line counts only pairs
+         worded as two cumulative deadlines, and item 4's three wording
+         counts keep their meaning; backtester._extract_pairs logs its
+         sweep's count on a line that differs only in its parenthesis. The
+         grouping key already holds the event title, so this refuses every
+         cross-event pair of one series, genuine nested families included
+         ("US defaults before 2027?" / "... before 2028?"): a missed trade,
+         never a wrong one. Two DIFFERENT series asking one question still
+         pair.
+      6. Deadline gap <= MAX_DEADLINE_GAP_DAYS (30 days), measured
          order-independently by deadline_gap_days() for a cross-event pair and
          by the two STATED deadlines for a same-event ladder — one number
          either way afterwards, through pair_gap_days()
-      6. pB - pA strictly positive (B is the LATER contract; this YES-ask gap
+      7. pB - pA strictly positive (B is the LATER contract; this YES-ask gap
          is the entry rule's measure of the in-between mass the strategy
          disputes, while the forecast reads that mass at the midpoints,
          config.time_series_mid_spread) and at or above the run's entry
          floor (config.time_series_spread_refusal). A non-positive spread is
          skipped uncounted; one under the floor is counted.
-      7. Skips candidates whose leg ASK prices already sum to $1 or more. A
+      8. Skips candidates whose leg ASK prices already sum to $1 or more. A
          win pays only $1, so such a pair cannot profit in any cell. It is not
          impossible: wide books quote it even on genuine ladders
          (KXDEFAULT-28DEC31/-29DEC31 at 0.11 + 0.96 on 2026-09-21). It only
          changes which NON-tradeable row represents a group, because tradeable
          already requires 1 - pA - nB > fee.
-      8. pB - pA at or under the spread band's ceiling, refused before the
+      9. pB - pA at or under the spread band's ceiling, refused before the
          group's one-best contest below.
 
     Per normalized title+outcome key, keeps the single best pair (tradeable
@@ -5418,8 +5528,8 @@ def find_time_series_pairs(
             both run modes do. IGNORED when markets is supplied — which is what
             every caller does today, making the fallback unreachable. None
             excludes no shard.
-        settings (LiveSettings | None): Keyword-only. The run's toggles (items 6
-            and 8). None resolves config.live_settings() once (tests and
+        settings (LiveSettings | None): Keyword-only. The run's toggles (items 7
+            and 9). None resolves config.live_settings() once (tests and
             direct calls only: a live run hands the run's settings).
         held_ladders (frozenset): Keyword-only. Ladder labels of the markets we
             hold, from resolve_held_ladders (item 0). Empty refuses nothing.
@@ -5436,10 +5546,11 @@ def find_time_series_pairs(
             if no group has two markets on different event_tickers — or, with
             TIME_SERIES_SAME_EVENT_LADDERS on, two dated rungs of ONE event —
             within the
-            deadline-gap cap whose wording is not identical across one series
-            and states two different cumulative deadlines — the two deadlines
-            compared as normalized strings, not parsed calendar dates (see the
-            DR-67 Known residuals in CLAUDE.md). A pair formed by the
+            deadline-gap cap that the one-series rule (items 3 and 5) does
+            not refuse and whose wording states two different cumulative
+            deadlines — the two deadlines compared as normalized strings, not
+            parsed calendar dates (see the DR-67 Known residuals in
+            CLAUDE.md). A pair formed by the
             same-event ladder branch (item 2, on by the 2026-09-26 decision)
             additionally carries stated_gap_days, the calendar-day gap between
             its two STATED deadlines; every other pair carries None there.
@@ -5558,12 +5669,18 @@ def find_time_series_pairs(
     # deadlines at all".
     gap_cap_skips = 0
     price_sum_skips = 0
-    # Cross-event candidates refused by the one-series conjunct (M10):
-    # identical wording across two events of one series. Counted where it
-    # fires, before the wording check, so a run whose time-series zero it
-    # causes logs the cause. (The price-parse `continue` and the
+    # Cross-event candidates refused by the one-series rule's first test
+    # (M10): identical wording across two events of one series. Counted
+    # where it fires, before the wording check, so a run whose time-series
+    # zero it causes logs the cause. (The price-parse `continue` and the
     # non-positive-spread `continue` further down stay uncounted.)
     series_skips = 0
+    # Cross-event candidates refused by the one-series rule's second test:
+    # two events of one series whose event titles match once dates are
+    # stripped (SW-03). Counted where it fires, after the wording check and
+    # before the gap cap, so it counts only pairs worded as two cumulative
+    # deadlines.
+    series_title_skips = 0
     # The spread rule's counted refusals (below the floor, above the ceiling);
     # a ladder candidate counts on ladder_floor/ceiling_skips instead (DR-73).
     floor_skips = 0
@@ -5792,6 +5909,24 @@ def find_time_series_pairs(
                             same_deadline_skips += 1
                         continue
 
+                    # The one-series rule's second test (SW-03): two events of
+                    # one series whose event titles match once dates are
+                    # stripped are two instances of one recurring fixture, each
+                    # with its own window, so the earlier market is not inside
+                    # the later one even though both are worded as cumulative
+                    # deadlines ("What will Trump say this week?", listed once a
+                    # week, its market titles differing only by "before
+                    # <date>"). It runs after the wording check, so its count
+                    # holds only pairs already worded as two cumulative
+                    # deadlines and the three wording counts above keep their
+                    # meaning. The group key already holds the event title, so
+                    # this refuses every such pair of one series, genuine
+                    # nested families included: a missed trade, never a wrong
+                    # one. Two series asking one question still pair.
+                    if _same_series(mA, mB) and _same_event_title(mA, mB):
+                        series_title_skips += 1
+                        continue
+
                     # Deadline gap check: past 30 days too much of the market-implied
                     # in-between probability is genuine for the trade to dispute it.
                     # Order-independent (same helper _pair_max_sum and the backtester use)
@@ -5800,8 +5935,10 @@ def find_time_series_pairs(
                         # Wording was fine — the pair passed cumulative_deadline_pair
                         # just above — only the gap wasn't. Counted separately from
                         # the wording refusals above (DR-72): this is the live signal
-                        # that cumulative families exist but sit too far apart to
-                        # trade, not that the wording screen is failing.
+                        # that cumulative families listed by two different series
+                        # exist but sit too far apart to trade (a one-series family
+                        # was already counted on the one-series event-title line),
+                        # not that the wording screen is failing.
                         gap_cap_skips += 1
                         continue
 
@@ -5945,7 +6082,7 @@ def find_time_series_pairs(
             "Time-series candidates refused for buying a held pair's sides the wrong "
             "way round: %d", add_on_side_skips,
         )
-    # The one-series conjunct's count (M10), silent at zero: the same line
+    # The one-series rule's first count (M10), silent at zero: the same line
     # backtester._extract_pairs logs for its sweep, whose parenthesis says
     # "within the deadline-gap window" instead, as its DR-72 lines do, so one
     # grep for "two instances of one event series" finds the rule on both
@@ -5956,6 +6093,18 @@ def find_time_series_pairs(
             "series (identical wording, different fixture; counted before the "
             "gap and price filters): %d",
             series_skips,
+        )
+    # The one-series rule's second count (SW-03), silent at zero, beside the
+    # first: the same line backtester._extract_pairs logs for its sweep,
+    # apart from its parenthesis, and found by the same grep. Only pairs
+    # worded as two cumulative deadlines reach this test, so none of them is
+    # also in the three wording counts below.
+    if series_title_skips:
+        logging.info(
+            "Time-series candidates skipped as two instances of one event "
+            "series (same event title, each with its own window; worded as two "
+            "cumulative deadlines, counted before the gap and price filters): %d",
+            series_title_skips,
         )
     # Three separate INFO lines, each silent at zero (DR-72), split by
     # REASON instead of folded into one "not a cumulative-deadline pair"
@@ -5984,10 +6133,12 @@ def find_time_series_pairs(
             same_deadline_skips,
         )
     if gap_cap_skips:
-        # The live signal that cumulative families exist but sit too far
-        # apart to trade — distinct from the wording refusals above, which
-        # mean the families themselves were never found to be cumulative at
-        # all. Can include wording false positives (a heuristic misread as
+        # The live signal that cumulative families listed by two different
+        # series exist but sit too far apart to trade (a one-series family is
+        # counted on the one-series event-title line first, and never reaches
+        # the gap cap) — distinct from the wording refusals above, which mean
+        # the families themselves were never found to be cumulative at all.
+        # Can include wording false positives (a heuristic misread as
         # cumulative that happens to also miss the gap cap).
         logging.info(
             "Time-series candidates worded as two different cumulative "
