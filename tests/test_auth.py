@@ -43,6 +43,12 @@ Purpose:
     that every connection carries the socket option that resets it when it
     is closed (SO_LINGER on, with 0 seconds).
 
+    TestAnExpiredSignatureIsSignedAnewOnTheWire checks, on the same scripted
+    connections, that a read urllib3 sends again with its first signature,
+    and which Kalshi refuses because that signature has expired, is sent a
+    third time by _http.api_call_with_retry, signed anew at a later time
+    (SW-14). The SDK's signing clock is replaced by one the test moves.
+
 Dependencies:
     Imports the kalshi_betting.auth, kalshi_betting._http,
     kalshi_betting.config, kalshi_betting.live_dashboard and
@@ -62,7 +68,10 @@ Dependencies:
     kalshi_betting.config. The request-once tests also use urllib3's pool
     manager table, connection, pool, retry and error classes (and patch
     urllib3.util.connection.create_connection, so no real network connection
-    is made) and the cryptography package (for the throwaway key). Patches
+    is made) and the cryptography package (for the throwaway key). The
+    expired-signature test replaces the clock of the SDK's own signing module
+    (kalshi_python_sync.auth.time) and reads the expired-signature code from
+    config. Patches
     kalshi_betting.auth.SECRETS_FILE / PEM_FILE / DEV_PEM_FILE (module-level
     names, imported directly from config.py) with tmp_path fixture files.
     The client-construction tests patch kalshi_betting.auth.KalshiClient with
@@ -114,6 +123,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from kalshi_python_sync import auth as sdk_auth
 from kalshi_python_sync.exceptions import ApiException
 from urllib3 import poolmanager as urllib3_poolmanager
 from urllib3.connection import HTTPConnection, HTTPSConnection
@@ -1792,3 +1802,75 @@ class TestEveryRequestHasATimeLimit:
         assert wire.received.count(b'"time_in_force": "fill_or_kill"') == 1
         assert wire.received.count(b'"reduce_only": true') == (1 if status == "rolled_back" else 0)
         assert wire.steps == []
+
+
+def _header_values(raw: bytes, name: str) -> list[str]:
+    """
+    List one header's value in every request the server received, in order.
+
+    Args:
+        raw (bytes): The requests as the server received them (_Wire.received).
+        name (str): The header's name, matched without regard to case.
+
+    Returns:
+        list[str]: The header's value in each request that carries it.
+    """
+    wanted = name.lower().encode("ascii") + b":"
+    return [line[len(wanted):].strip().decode("ascii")
+            for line in raw.split(b"\r\n") if line.lower().startswith(wanted)]
+
+
+class TestAnExpiredSignatureIsSignedAnewOnTheWire:
+    """
+    SW-14, as on 2026-12-13: a read went out on a kept-open connection, the
+    computer slept, the connection turned out dead, urllib3 sent the read
+    again at once with its first signature, and Kalshi refused it because the
+    signed time was too old. _http.api_call_with_retry tries such a read
+    again, and its next try builds and signs the request anew.
+    """
+
+    _BALANCE = "GET /trade-api/v2/portfolio/balance"
+
+    def test_the_read_is_sent_a_third_time_with_a_new_signature(
+        self, built_client, wire_for, monkeypatch,
+    ):
+        """The re-send repeats the stale signature; the retry is signed anew, at a later time."""
+        # The SDK signs with its own module's clock, which the test moves by hand
+        clock = [1_700_000_000.0]
+        monkeypatch.setattr(sdk_auth, "time", SimpleNamespace(time=lambda: clock[0]))
+        expired = _reply("401 Unauthorized", {"error": {
+            "code": config.KALSHI_EXPIRED_SIGNATURE_ERROR_CODE, "message": "header timestamp expired"}})
+        wire = wire_for(built_client, [
+            # Answers one read, stays open in the pool, and is found dead at the next
+            (_reply("200 OK", {"balance": 1}), _DROP),
+            expired,                                  # urllib3's re-send, with the old signature
+            _reply("200 OK", {"balance": 4242}),      # api_call_with_retry's next try
+        ])
+        _http.fetch_json_page(built_client.get_balance_without_preload_content)
+        assert wire.requests() == [self._BALANCE]
+        # The computer sleeps for 17 minutes between the two reads, as on 2026-12-13
+        clock[0] += 17 * 60
+        signed_at = clock[0]
+
+        def pause(seconds):
+            """Let the retry's pause pass on the signing clock."""
+            clock[0] += seconds
+
+        with patch.object(_http.time, "sleep", side_effect=pause) as slept:
+            balance = read_account_balance(built_client)
+        assert balance.shard_cash_cents == {DEFAULT_EXCHANGE_INDEX: 4242}
+        assert wire.requests() == [self._BALANCE] * 3
+        assert wire.connections == 3
+        slept.assert_called_once_with(_http._INITIAL_DELAY)
+        # The warm-up read, the read the dead connection took, urllib3's re-send, the retry
+        stamps = _header_values(wire.received, "KALSHI-ACCESS-TIMESTAMP")
+        signatures = _header_values(wire.received, "KALSHI-ACCESS-SIGNATURE")
+        assert len(stamps) == len(signatures) == 4
+        first, resent, retried = (int(stamp) for stamp in stamps[1:])
+        assert first == resent == int(signed_at * 1000)
+        # The proof that the retry was signed anew: it carries a later time.
+        # (Two signatures always differ, as RSA-PSS adds a random salt, so
+        # comparing the retry's signature would prove nothing.)
+        assert retried == int((signed_at + _http._INITIAL_DELAY) * 1000)
+        # urllib3's re-send is the same bytes again, signature included
+        assert signatures[2] == signatures[1]

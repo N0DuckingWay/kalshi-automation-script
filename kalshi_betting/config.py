@@ -12,10 +12,10 @@ Purpose:
     (backtest.py, backtester.py) import from this file.
 
 Dependencies:
-    No project imports. Imported by auth.py, scanner.py, strategy.py, trader.py,
-    reporter.py, historical.py, backtester.py, dashboard.py, backtest.py, seller.py,
-    scheduler.py, treasury.py, run_lock.py, depth_model.py, live_portfolio.py
-    and main.py — plus three standalone, human-run tools kept deliberately
+    No project imports. Imported by _http.py, auth.py, scanner.py, strategy.py,
+    trader.py, reporter.py, historical.py, backtester.py, dashboard.py,
+    backtest.py, seller.py, scheduler.py, treasury.py, run_lock.py,
+    depth_model.py, live_portfolio.py and main.py — plus three standalone, human-run tools kept deliberately
     outside the pipeline's import graph: the verification CLI (see
     CLAUDE.md's pipeline-isolation rule), defaults_server.py, the local pages
     that save the live defaults and start live trading runs with them, and
@@ -125,6 +125,27 @@ KALSHI_GET_RESENDS = 1
 # never sent again. The live dashboard's own client passes its own limits,
 # LIVE_KALSHI_TIMEOUT_SECONDS, which are kept.
 KALSHI_REQUEST_TIMEOUT_SECONDS = (10, 60)
+
+# How many times _http.api_call_with_retry tries a read again, per call of it
+# (one page of a paginated read is one call), after Kalshi refused the read
+# because its signature had expired (the reply below). Each request is signed
+# with the time it is built, and Kalshi refuses one that reaches it too long
+# after that: for example a read the connection library sends again,
+# unchanged, after its kept-open connection turned out dead while the
+# computer slept. The next try is signed anew, so one try is enough; a second
+# expiry in the same call is raised (most often a wrong clock). Any other
+# refusal (a wrong key, a bad signature) is never tried again. Orders, sales
+# and transfers never go through api_call_with_retry, so none of them is ever
+# sent again.
+KALSHI_EXPIRED_SIGNATURE_RETRIES = 1
+
+# What Kalshi sends back for a request whose signed time is too old: an HTTP
+# 401 whose JSON body reads
+# {"error": {"code": KALSHI_EXPIRED_SIGNATURE_ERROR_CODE, "message": ...}}
+# (logged on 2026-12-13 as "HTTP 401 Unauthorized — header_timestamp_expired:
+# header timestamp expired").
+KALSHI_EXPIRED_SIGNATURE_HTTP_STATUS = 401
+KALSHI_EXPIRED_SIGNATURE_ERROR_CODE  = "header_timestamp_expired"
 
 # ── Filesystem paths ──────────────────────────────────────────────────────────
 
