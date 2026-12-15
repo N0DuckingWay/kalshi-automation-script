@@ -1459,18 +1459,26 @@ machine (the lock described under [Production (real
 money)](#production-real-money)). When the last finished real-money run (one
 started here, or the scheduler's) ended needing attention (exit `20`), or ended
 without a clean result (it wrote no result, was stopped by a signal or at the
-scheduler's time limit, or hit an error after it began sending orders), the
+scheduler's time limit, hit an error after it began sending orders, or, for a
+scheduled run, ended without the scheduler recording its end), the
 trading page shows a red warning and Confirm and trade needs a box ticked first; read
-that run's result (a scheduled run has no run page: the warning names
-`kalshi_arb.log`, where its result is), check your positions in the Kalshi UI,
+that run's result (a scheduled run has no run page: the warning names it by its
+start time, as its row on the Scheduler tab does, its result file in
+`scheduled_runs/` and `kalshi_arb.log`, where its result is logged), check your
+positions in the Kalshi UI,
 and if it reports a V2 order-mapping disproof, stop trading (stop the
 scheduler daemon if it is running, do not run `main.py --mode prod`, and do
 not press Confirm and trade), then undo by hand there what its CRITICAL names:
 close out a market the account did not hold before the run, and put one it did
 hold back to what it held. A run that
-stopped before it could send an order (exit `2`, `10`, `30` or `50`) and a dry
-run are passed over, so they neither raise the warning nor clear it; only a
-newer run that ended cleanly (exit `0` or `40`) clears it. Every page's buttons
+stopped before it could send an order (exit `2`, `10`, `30` or `50`), a run
+that ended cleanly without sending any order or sale (most hourly runs find no
+pair), a run still going and a dry run are passed over, so they neither raise
+the warning nor clear it; only a newer run that sent an order or a sale and
+ended cleanly (exit `0` or `40`) clears it, so after a run that needed
+attention the box must be ticked for every Confirm and trade (and Start
+scheduler) until such a run, which can take days. A line under the warning
+says so. Every page's buttons
 are enabled a moment after it is shown, once the mouse moves or a key is
 pressed, and a second click (or a resubmitted page) does nothing twice: it
 lands on the page the first one produced.
@@ -1668,7 +1676,9 @@ replaced whole and written before the live-run lock is released. Writing it can
 never stop a run or change its exit code: a failure is logged as an error
 instead. The defaults server passes `--result-file` for every run it starts
 (see [Trade from the browser](#trade-from-the-browser)), and its run page reads
-the file.
+the file. The scheduler passes it for every run it starts too, as
+`scheduled_runs/<run>.result.json`, which the Scheduler tab and the trading
+page's attention warning read.
 
 ### Live trading toggles
 
