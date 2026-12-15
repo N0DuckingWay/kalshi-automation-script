@@ -24809,14 +24809,17 @@ class TestOpenTradesAtMarket:
         assert dashboard._list_key(0.75, trades) == hashlib.sha256(
             repr((0.75, rows)).encode("utf-8")).hexdigest()
         # marks is not compared and not in _TRADE_FIELDS: the key reads it
-        # through the quotes' fingerprints. The report-only fields the rows
-        # show are not compared either, and _TRADE_FIELDS adds them
+        # through the quotes' fingerprints. settled_ts, the payout's exact
+        # moment, is not compared and not in _TRADE_FIELDS either: no row
+        # shows it, and exit_date, which is, names its day. The report-only
+        # fields the rows show are not compared either, and _TRADE_FIELDS adds them
         uncompared = [f.name for f in dataclasses.fields(BacktestTrade) if not f.compare]
-        assert uncompared == ["marks", "scheduled_close_a", "scheduled_close_b",
+        assert uncompared == ["settled_ts", "marks", "scheduled_close_a", "scheduled_close_b",
                               "quote_age_hours_a", "quote_age_hours_b",
                               "next_day_volume_share"]
         assert dashboard._TRADE_FIELDS == tuple(
-            f.name for f in dataclasses.fields(BacktestTrade) if f.name != "marks")
+            f.name for f in dataclasses.fields(BacktestTrade)
+            if f.name not in ("marks", "settled_ts"))
 
     def test_the_curve_and_its_type_lines_value_open_trades_at_market(self):
         trades = self._trades()

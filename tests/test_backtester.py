@@ -10603,13 +10603,15 @@ _LADDER_LINE = ("Time-series pairs skipped on a Monday because we still held a t
                 "the same ladder (k=0.750, band 0-1, all): ")
 
 
-def _ladder_market(ticker: str, event: str, paid_out: str, *, result: str = "no") -> dict:
-    """One cached market that closes and pays out on `paid_out`. Its title
+def _ladder_market(ticker: str, event: str, paid_out: str, *, result: str = "no",
+                   at: str = "12:00:00") -> dict:
+    """One cached market that closes and pays out on `paid_out`, at `at` UTC
+    (noon by default, before every checkpoint: 16:00 or 17:00 UTC). Its title
     names the ticker, so no two markets ask the same question by accident."""
     return {"ticker": ticker, "event_ticker": event, "title": f"Will {ticker} happen?",
             "subtitle": "", "result": result,
             "close_time": f"{paid_out}T00:00:00+00:00",
-            "settlement_ts": f"{paid_out}T12:00:00+00:00"}
+            "settlement_ts": f"{paid_out}T{at}+00:00"}
 
 
 def _ladder_record(mA: dict, mB: dict, question: str, mondays) -> dict:
@@ -10638,7 +10640,8 @@ class TestOpenLadderExposure:
     are on one ladder when they share an event or ask the same question once
     the dates are removed. A time-series pair is skipped on a Monday while an
     open trade has a market on one of its ladders, and is tried again on its
-    next passing Monday. A market frees its ladders on the day it pays out.
+    next passing Monday. A market frees its ladders at the first checkpoint
+    at or after the moment it pays out.
     Figures are at pre_toggle_defaults (k 0.75, a 20% cap)."""
 
     _START = date(2026, 1, 1)
@@ -10737,6 +10740,28 @@ class TestOpenLadderExposure:
                                 [_LADDER_M1, _LADDER_M2, _LADDER_M3])
             assert _traded(self._sim([p1, p2])) == [("P1A", _LADDER_M1), ("P2A", taken_on)]
 
+    def test_a_payout_after_the_checkpoint_frees_the_ladder_a_week_later(self):
+        # P1 pays out on Monday 2's day, but after that Monday's 09:00 Pacific
+        # checkpoint (17:00 UTC in January): the ladder is still held there,
+        # so the second rung waits for Monday 3. At noon UTC (the fixtures
+        # above) or at the checkpoint's exact second it is free on Monday 2
+        checkpoint = backtester._checkpoint_datetime(_LADDER_M2)
+        assert checkpoint == datetime(2026, 1, 12, 17, 0, tzinfo=UTC)
+        for at, taken_on in (("23:00:00", _LADDER_M3), ("12:00:00", _LADDER_M2),
+                             ("17:00:00", _LADDER_M2), ("17:00:01", _LADDER_M3)):
+            p1 = _ladder_record(_ladder_market("P1A", "EVA-1", "2026-01-12", at=at),
+                                _ladder_market("P1B", "EVB-1", "2026-01-12", at=at), "q",
+                                [_LADDER_M1])
+            p2 = _ladder_record(_ladder_market("P2A", "EVC-1", "2026-03-20"),
+                                _ladder_market("P2B", "EVD-1", "2026-03-20"), "q",
+                                [_LADDER_M1, _LADDER_M2, _LADDER_M3])
+            point = self._sim([p1, p2])
+            assert _traded(point) == [("P1A", _LADDER_M1), ("P2A", taken_on)], at
+            # The report still dates the payout by its day
+            assert point.trades[0].exit_date == _LADDER_M2
+            assert point.trades[0].settled_ts == datetime.fromisoformat(
+                f"2026-01-12T{at}+00:00").timestamp()
+
     def test_each_market_frees_its_own_ladders_when_it_pays_out(self, caplog):
         # P1's market A (event EVA-1) pays out on 01-10 and its market B
         # (event EVB-1) on 02-20; both ask question "q". On Monday 2 A's event
@@ -10756,6 +10781,22 @@ class TestOpenLadderExposure:
             point = self._sim([p1, on_a_event, on_question, on_b_event])
         assert _traded(point) == [("P1A", _LADDER_M1), ("P2A", _LADDER_M2)]
         assert self._ladder_lines(caplog) == [_LADDER_LINE + "4"]
+
+    def test_a_market_paying_out_after_the_checkpoint_stays_taken_there(self, caplog):
+        # P1's markets pay out at 23:00 UTC on Monday 2, after its checkpoint.
+        # P2 on Monday 2 would buy P1B again: the market is still held there,
+        # so P2 is skipped by the one-pair-per-market rule, before the ladder
+        # rule is reached (no ladder line)
+        p1 = _ladder_record(_ladder_market("P1A", "EVA-1", "2026-01-12", at="23:00:00"),
+                            _ladder_market("P1B", "EVB-1", "2026-01-12", at="23:00:00"), "q",
+                            [_LADDER_M1])
+        p2 = _ladder_record(_ladder_market("P1B", "EVB-1", "2026-01-12", at="23:00:00"),
+                            _ladder_market("P2B", "EVD-1", "2026-03-20"), "q",
+                            [_LADDER_M2])
+        with caplog.at_level(logging.INFO):
+            point = self._sim([p1, p2])
+        assert _traded(point) == [("P1A", _LADDER_M1)]
+        assert self._ladder_lines(caplog) == []
 
     def test_a_pair_trades_at_most_once(self, caplog):
         # P's markets pay out on 01-10, before its Monday 3, so only the
@@ -11047,6 +11088,140 @@ class TestOpenLadderExposure:
         # which H1 has lost, so H1's peak is strictly lower
         full = self._sim(entries, k=0.5)
         assert self._sim(h1, k=0.5).peak_kelly_fraction < full.peak_kelly_fraction
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestPayoutCountsAtItsMoment:
+    """The cash walk pays a trade out at the first checkpoint at or after
+    the exact moment its later market settled, the moment LegQuotes marks
+    the market paid from (_settlement_moment). A payout later in the day
+    than that day's 09:00 Pacific checkpoint is not cash there, and the
+    trade still counts at its value in that checkpoint's portfolio value; it
+    is cash at the next checkpoint. These hand-built records carry no quotes,
+    so an open trade counts at its cost. Every trade here wins: YES on an
+    earlier market that settles "no" and NO on a later one that does too, so
+    it pays $1 a contract pair."""
+
+    _START = TestOpenLadderExposure._START
+    _sim = TestOpenLadderExposure._sim
+
+    @staticmethod
+    def _spied(monkeypatch) -> list[tuple[str, date, float, float]]:
+        """Record what _size_trade is handed: (market A, day, portfolio value, cash)."""
+        seen: list[tuple[str, date, float, float]] = []
+        real = backtester._size_trade
+
+        def spy(c, d, checkpoint_value, cash, *rest, **kw):
+            seen.append((c["mA"]["ticker"], d, checkpoint_value, cash))
+            return real(c, d, checkpoint_value, cash, *rest, **kw)
+
+        monkeypatch.setattr(backtester, "_size_trade", spy)
+        return seen
+
+    @staticmethod
+    def _pair(name: str, paid_out: str, mondays, *, at: str = "12:00:00") -> dict:
+        """A pair asking its own question (its own ladder), both markets paying out at once."""
+        return _ladder_record(_ladder_market(f"{name}A", f"EV{name}A-1", paid_out, at=at),
+                              _ladder_market(f"{name}B", f"EV{name}B-1", paid_out, at=at),
+                              name.lower(), mondays)
+
+    @pytest.mark.parametrize("at, paid_on_monday_2", [("12:00:00", True), ("23:00:00", False),
+                                                      ("17:00:00", True), ("17:00:01", False)])
+    def test_cash_comes_back_at_the_first_checkpoint_at_or_after_the_payout(
+            self, monkeypatch, at, paid_on_monday_2):
+        # P pays out on Monday 2's day: at noon UTC, before that Monday's
+        # checkpoint, or at 23:00 UTC, after it. Q is bought on Monday 2 and
+        # R on Monday 3
+        seen = self._spied(monkeypatch)
+        p = self._pair("P", "2026-01-12", [_LADDER_M1], at=at)
+        q = self._pair("Q", "2026-03-20", [_LADDER_M2])
+        r = self._pair("R", "2026-03-20", [_LADDER_M3])
+        point = self._sim([p, q, r], balance=10_000.0)
+        first, second, _third = point.trades
+        assert [t.ticker_a for t in point.trades] == ["PA", "QA", "RA"]
+        assert first.actual_payoff == first.n > first.total_cost + first.fees
+        spent = first.total_cost + first.fees
+        (_, _, q_value, q_cash), = [row for row in seen if row[0] == "QA"]
+        (_, _, r_value, r_cash), = [row for row in seen if row[0] == "RA"]
+        if paid_on_monday_2:
+            # Paid out by Monday 2's checkpoint: its $1 a pair is cash there
+            assert q_cash == pytest.approx(10_000.0 - spent + first.actual_payoff, abs=1e-9)
+            assert q_value == pytest.approx(q_cash, abs=1e-9)
+        else:
+            # Not yet: Monday 2's cash is what P left, and P still counts in
+            # the portfolio value, at its cost
+            assert q_cash == pytest.approx(10_000.0 - spent, abs=1e-9)
+            assert q_value == pytest.approx(q_cash + first.total_cost, abs=1e-9)
+        assert second.balance_at_entry == pytest.approx(q_value, abs=1e-9)
+        # By Monday 3 the payout is cash either way
+        spent += second.total_cost + second.fees
+        assert r_cash == pytest.approx(10_000.0 - spent + first.actual_payoff, abs=1e-9)
+        assert r_value == pytest.approx(r_cash + second.total_cost, abs=1e-9)
+
+    def test_a_payout_later_on_the_day_it_was_bought_is_not_cash_that_day(self, monkeypatch):
+        # P is bought on Monday 1 and pays out at 23:00 UTC that same day,
+        # after the checkpoint it was bought at. Q, bought next at that
+        # checkpoint, is handed only the cash P left; R, on Monday 2, P's $1 a pair
+        seen = self._spied(monkeypatch)
+        p = self._pair("P", "2026-01-05", [_LADDER_M1], at="23:00:00")
+        q = self._pair("Q", "2026-03-20", [_LADDER_M1])
+        r = self._pair("R", "2026-03-20", [_LADDER_M2])
+        point = self._sim([p, q, r], balance=10_000.0)
+        first, second, _third = point.trades
+        assert [(t.ticker_a, t.entry_date) for t in point.trades] == [
+            ("PA", _LADDER_M1), ("QA", _LADDER_M1), ("RA", _LADDER_M2)]
+        spent = first.total_cost + first.fees
+        (_, _, _, q_cash), = [row for row in seen if row[0] == "QA"]
+        (_, _, _, r_cash), = [row for row in seen if row[0] == "RA"]
+        assert q_cash == pytest.approx(10_000.0 - spent, abs=1e-9)
+        spent += second.total_cost + second.fees
+        assert r_cash == pytest.approx(10_000.0 - spent + first.actual_payoff, abs=1e-9)
+        # Its ladder stays held at that checkpoint: a second rung of its
+        # ladder bought there too waits for Monday 2
+        rung = _ladder_record(_ladder_market("SA", "EVPA-1", "2026-03-20"),
+                              _ladder_market("SB", "EVS-1", "2026-03-20"), "s",
+                              [_LADDER_M1, _LADDER_M2])
+        assert _traded(self._sim([p, rung])) == [("PA", _LADDER_M1), ("SA", _LADDER_M2)]
+
+    def test_the_settlement_moment_is_read_in_utc(self):
+        read = backtester._settlement_moment
+        moment = datetime(2026, 1, 12, 23, 0, tzinfo=UTC)
+        assert read({"settlement_ts": "2026-01-12T23:00:00Z"}) == moment
+        # An offset is moved to UTC, and a time with none is read as UTC
+        assert read({"settlement_ts": "2026-01-12T15:00:00-08:00"}) == moment
+        assert read({"settlement_ts": "2026-01-12T23:00:00"}) == moment
+        assert read({"settlement_ts": "2026-01-12T23:00:00Z"}).tzinfo is UTC
+        # Missing, unreadable, or past the last date Python can hold: unknown
+        for value in (None, "", "soon", 5, "9999-12-31T23:00:00-05:00"):
+            assert read({"settlement_ts": value}) is None, value
+        assert read({}) is None
+
+    def test_the_quotes_and_the_walk_read_one_moment(self, monkeypatch):
+        # LegQuotes marks a market paid out from the same reading the walk
+        # pays it from: on the payout Monday a 23:00 UTC payout is not yet
+        # paid at the checkpoint in either, and a noon one is in both
+        calls = []
+        real = backtester._settlement_moment
+
+        def spy(market):
+            calls.append(market["ticker"])
+            return real(market)
+
+        monkeypatch.setattr(backtester, "_settlement_moment", spy)
+        candles = {t: [_candle(_ck(_LADDER_M1), 0.20, 0.82)] for t in ("PA", "PB")}
+        for at, paid in (("23:00:00", False), ("12:00:00", True)):
+            calls.clear()
+            records = [self._pair("P", "2026-01-12", [_LADDER_M1], at=at)]
+            backtester._attach_leg_quotes(records, candles, self._START)
+            assert sorted(calls) == ["PA", "PB"]
+            quotes = records[0]["leg_quotes"]["PA"]
+            assert quotes.paid_at_checkpoint(_LADDER_M2) is paid
+            assert quotes.paid_at_checkpoint(_LADDER_M3) is True
+            calls.clear()
+            (trade,) = self._sim(records).trades
+            assert sorted(calls) == ["PA", "PB"]
+            assert (trade.settled_ts <= backtester._checkpoint_epoch(
+                backtester.SCHEDULED_RUN, _LADDER_M2)) is paid
 
 
 class TestSizesOnPortfolioValue:
@@ -11802,6 +11977,41 @@ class TestAddToALoneLeg:
         q = _ladder_record(_ladder_market("QA", "EVQ-1", "2026-03-20"), pb, "q",
                            [(_LADDER_M2, *self._WIDE)])
         assert _traded(self._sim([p, q], k=0.85, add_to_held=True)) == [("PA", _LADDER_M1)]
+
+    def test_a_partner_paid_out_after_the_checkpoint_leaves_no_lone_leg_until_the_next(
+            self, caplog):
+        # PA pays out on Monday 2's day: at noon UTC, before that Monday's
+        # checkpoint, Q adds to the lone PB there; at 23:00 UTC, after it,
+        # the pair is still whole on Monday 2 and Q adds on Monday 3. On
+        # Monday 2 then, Q is no add-on at all (PB is no lone leg yet), so
+        # no add-on is counted as skipped for its ladder that run (at noon,
+        # Q's Monday 3 rung is, after its Monday 2 add-on)
+        for at, added_on in (("12:00:00", _LADDER_M2), ("23:00:00", _LADDER_M3)):
+            pb = _ladder_market("PB", "EVB-1", "2026-03-20")
+            p = _ladder_record(_ladder_market("PA", "EVA-1", "2026-01-12", at=at), pb, "q",
+                               [(_LADDER_M1, *self._NARROW)])
+            q = _ladder_record(_ladder_market("QA", "EVQ-1", "2026-03-20"), pb, "q",
+                               [(_LADDER_M2, *self._WIDE), (_LADDER_M3, *self._WIDE)])
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                on = self._sim([p, q], k=0.85, add_to_held=True)
+            assert _traded(on) == [("PA", _LADDER_M1), ("QA", added_on)], at
+            assert [t.add_on for t in on.trades] == [False, True], at
+            if at == "23:00:00":
+                assert self._lines(caplog, _ADD_ON_LADDER_LINE) == []
+
+    def test_a_lone_leg_paying_out_later_that_day_is_still_added_to(self):
+        # PA paid out $0 on 01-10, so PB is a lone leg on Monday 2. PB itself
+        # pays out at 23:00 UTC on Monday 2, after that Monday's checkpoint:
+        # it is still held there, so Q adds to it there
+        pb = _ladder_market("PB", "EVB-1", "2026-01-12", at="23:00:00")
+        p = _ladder_record(_ladder_market("PA", "EVA-1", "2026-01-10"), pb, "q",
+                           [(_LADDER_M1, *self._NARROW)])
+        q = _ladder_record(_ladder_market("QA", "EVQ-1", "2026-03-20"), pb, "q",
+                           [(_LADDER_M2, *self._WIDE)])
+        on = self._sim([p, q], k=0.85, add_to_held=True)
+        assert _traded(on) == [("PA", _LADDER_M1), ("QA", _LADDER_M2)]
+        assert [t.add_on for t in on.trades] == [False, True]
 
     def test_buying_the_held_market_on_its_other_side_is_refused(self):
         # R buys YES on PB, which the open trade holds NO on
@@ -20331,6 +20541,53 @@ class TestSaleReach:
         monkeypatch.setattr(backtester, "TAKE_PROFIT_HOLD_DAYS", 0)
         with pytest.raises(ValueError, match="TAKE_PROFIT_HOLD_DAYS"):
             backtester._sale_reach(base, self._LEVELS)
+        # ... and each trade's payout moment, which every walk records
+        monkeypatch.undo()
+        unknown = dc_replace(base, trades=[dc_replace(trade, settled_ts=None)])
+        with pytest.raises(ValueError, match="settled_ts"):
+            backtester._sale_reach(unknown, self._LEVELS)
+        # ... and refuses a run holding a sold trade (a trim's part sale),
+        # since a sold part keeps its trade's payout moment and would read
+        # as open after its sale
+        trimmed = dc_replace(base, trades=[dc_replace(trade, sold=True)])
+        with pytest.raises(ValueError, match="holding a sold trade"):
+            backtester._sale_reach(trimmed, self._LEVELS)
+
+    def test_a_trade_paying_out_after_its_last_checkpoint_may_sell_there(self):
+        # Both markets pay out at 23:00 UTC on Monday 3, after that Monday's
+        # checkpoint, though they close later (02-10 and 03-20), so the
+        # position still has days left. The trade is open at Monday 3, where
+        # its bids are highest, so a level reached there alone sells on the
+        # payout day, and the replay counts that sale
+        suite = TestSellAtShareOfPotentialProfit()
+        late = "2026-01-19T23:00:00+00:00"
+        a = {**_ladder_market("SA", "EVS-1", "2026-02-10"), "settlement_ts": late}
+        b = {**_ladder_market("SB", "EVS-2", "2026-03-20"), "settlement_ts": late}
+        records = _quoted([suite._record((_LADDER_M1,), a=a, b=b)], suite._candles())
+        base = suite._sim(records)
+        (held,) = base.trades
+        assert held.exit_date == _LADDER_M3 and not held.sold
+        ratios = suite._ratios(held)
+        assert ratios[_LADDER_M2] < ratios[_LADDER_M3]
+        # Reached at Monday 2; reached at Monday 3 alone; reached nowhere
+        levels = (round(ratios[_LADDER_M2] - 0.01, 4),
+                  round((ratios[_LADDER_M2] + ratios[_LADDER_M3]) / 2, 4),
+                  round(ratios[_LADDER_M3] + 0.01, 4))
+        reach = backtester._sale_reach(base, levels)
+        # Days left at each sale: to SB's close on 03-20
+        assert reach == {levels[0]: (date(2026, 3, 20) - _LADDER_M2).days,
+                         levels[1]: (date(2026, 3, 20) - _LADDER_M3).days}
+        (sold,) = suite._sim(records, levels[1]).trades
+        assert sold.sold and sold.exit_date == _LADDER_M3
+        # The replay agrees with the selling runs: the first minimum with no
+        # sale is one past each level's reach, and that run is the no-selling one
+        for level in levels:
+            min_days = reach.get(level, 0) + 1
+            point = suite._sim(records, level, sell_min_days=min_days)
+            assert not point.sales, level
+            assert [astuple(t) for t in point.trades] == [astuple(t) for t in base.trades]
+            if level in reach:
+                assert suite._sim(records, level, sell_min_days=min_days - 1).sales, level
 
 
 class TestSaleCover:
@@ -27007,7 +27264,7 @@ class TestCategoryKResults:
                 assert settings.category_k is table
 
     def test_a_sweep_holding_the_results_pickles_and_loads(self, monkeypatch):
-        # The saved sweep (BACKTEST_SWEEP_FORMAT v11) carries the results,
+        # The saved sweep (BACKTEST_SWEEP_FORMAT v12) carries the results,
         # the four runs included
         results, _table, _listing = self._rebalanced_results(monkeypatch)
         point = results.runs["no"]
@@ -27021,7 +27278,7 @@ class TestCategoryKResults:
         assert list(loaded.category_k.runs) == list(results.runs)
         for key, run in results.runs.items():
             TestRebalanceUntil._same(loaded.category_k.runs[key], run)
-        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v11"
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v12"
 
     # ── In the sweep: the entries' three sources ──
 
@@ -31111,8 +31368,9 @@ class TestDailyRebalancingWalk:
     _RISE = TestDailyQuotes._RISE
     _DIP = {_WED: ((0.15, 0.87), (0.65, 0.37)), _THU: ((0.20, 0.82), (0.60, 0.42))}
 
-    def _records(self, prices_from, *, daily=True, mondays=(_LADDER_M1,), between=()) -> list:
-        rec = TestSellAtShareOfPotentialProfit._record(mondays)
+    def _records(self, prices_from, *, daily=True, mondays=(_LADDER_M1,), between=(),
+                 a=None, b=None) -> list:
+        rec = TestSellAtShareOfPotentialProfit._record(mondays, a=a, b=b)
         if between:
             entry = rec["entry"]
             entry["rebalance_days"] = tuple(
@@ -31147,6 +31405,38 @@ class TestDailyRebalancingWalk:
         # The days since the last trade, recorded for each trim
         assert point.rebalance_waits == (days,)
         assert point.moves == pytest.approx((0.10,), abs=1e-12)
+
+    @pytest.mark.parametrize("at, trimmed", [("23:00:00", [_WED]), ("12:00:00", []),
+                                             ("17:00:00", []), ("17:00:01", [_WED])])
+    def test_a_day_between_mondays_pays_out_at_its_own_checkpoint(self, at, trimmed):
+        # Both markets pay out on the Wednesday its sides rise. Paid at
+        # 23:00 UTC, after that day's 09:00 Pacific checkpoint (17:00 UTC in
+        # winter), or one second after it, the pair is still open there and
+        # is trimmed; paid at noon UTC or at the checkpoint's own second, it
+        # has paid out there, and there is nothing left to trim
+        a = _ladder_market("SA", "EVS-1", str(_WED), at=at)
+        b = _ladder_market("SB", "EVS-2", str(_WED), at=at)
+        point = self._sim(self._records(self._RISE, a=a, b=b), trim_to_kelly=True,
+                          rebalance_wait_days=1)
+        assert point.daily_rebalance is True
+        assert self._trimmed(point) == trimmed
+        assert all(t.exit_date == _WED for t in point.trades if not t.sold)
+
+    @pytest.mark.parametrize("at, both, added", [("23:00:00", False, True),
+                                                 ("12:00:00", False, False),
+                                                 ("23:00:00", True, True)])
+    def test_an_add_on_between_mondays_needs_both_markets_unpaid_at_that_day_s_checkpoint(
+            self, at, both, added):
+        # SA (and, with both, SB too, so the whole pair) pays out on the
+        # Wednesday of the add-on: after that day's checkpoint the pair is
+        # still held there, so Wednesday adds to it; before it, SA has paid
+        # out and nothing is added
+        between = ((_WED, 0.15, 0.65, 0.35),)
+        a = _ladder_market("SA", "EVS-1", str(_WED), at=at)
+        b = _ladder_market("SB", "EVS-2", str(_WED), at=at) if both else None
+        point = self._sim(self._records(self._DIP, between=between, a=a, b=b),
+                          add_to_held=True, rebalance_wait_days=1)
+        assert [t.entry_date for t in point.trades if t.add_on] == ([_WED] if added else [])
 
     def test_over_weekly_quotes_the_walk_stays_weekly(self):
         for wait in (1, 7):
