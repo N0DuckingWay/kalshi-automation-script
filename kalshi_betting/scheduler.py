@@ -22,8 +22,9 @@ Dependencies:
     which _check_live_defaults reads once at daemon start. Imports run_lock,
     whose holder record names the run that stopped a scheduled run with
     EXIT_RUN_IN_PROGRESS. Spawns kalshi_betting.main as a
-    subprocess (via sys.executable) rather than importing it directly, to
-    isolate run-time errors and capture stdout/stderr separately. Entry point for
+    subprocess (via sys.executable, in a session of its own) rather than
+    importing it directly, to isolate run-time errors and capture
+    stdout/stderr separately. Entry point for
     `python3 -m kalshi_betting.scheduler`.
 
     Each run it starts is recorded in PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME and
@@ -85,10 +86,36 @@ Notes:
     the state file's "retries" key); _maybe_catch_up() re-runs a blind slot
     too.
 
+    Stopping: each run starts in its own session (start_new_session), so a
+    Ctrl-C in the scheduler's terminal, or closing that terminal, reaches
+    the scheduler only, never a run that may be between its two order
+    legs. SIGTERM (`kill <pid>`) and SIGHUP (the terminal closing) stop
+    the scheduler the way Ctrl-C does (_install_stop_signals), unless it
+    was started with that signal ignored: nohup ignores SIGHUP, so a
+    scheduler started with nohup keeps running when its terminal closes.
+    Between runs a stop ends the daemon at once. While run_job() works on
+    a run, from its start to the end of the run's bookkeeping, a stop is
+    held, never raised (_HeldStops). One already held when run_job()
+    checks, just before it claims the slot, starts nothing; one that comes
+    after that check lets the run start. A run that has started is waited
+    for, and _wait_for_run logs a WARNING naming its process id within
+    _STOP_CHECK_SECONDS of each stop, unless the run has ended by then;
+    the run is recorded as usual, and then the held stop ends the daemon.
+    The run's time limit, SCHEDULER_JOB_TIMEOUT_SECONDS from its start,
+    still applies. Either way main() logs that the scheduler stopped and
+    returns, so the process exits with status 0. SIGQUIT (Ctrl and
+    backslash) and SIGKILL (`kill -9`) are not handled: they end the
+    scheduler at once, and a run in progress, in its own session, carries
+    on to its end unwatched and unrecorded. Its record and its slot in
+    scheduler_state.json keep no finish time; the slot stays claimed, so a
+    restarted scheduler counts it as attempted and does not run it again
+    (see Slots). The run's own log lines still reach kalshi_arb.log.
+
     Subprocess quirks: TimeoutExpired's .stdout/.stderr are bytes even with
-    text=True, so _decode() normalizes both before logging; a bare OSError
-    from subprocess.run() (a missing interpreter, a fork failure, a bad cwd)
-    is logged as "Failed to spawn" instead of escaping run_job().
+    text=True, so _decode() normalizes both before logging; an OSError from
+    starting the run (subprocess.Popen: a missing interpreter, a fork
+    failure, a bad cwd) is logged as "Failed to spawn" instead of escaping
+    run_job().
 """
 import argparse
 import json
@@ -96,10 +123,12 @@ import logging
 import logging.handlers
 import pathlib
 import secrets
+import signal
 import subprocess
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -137,6 +166,12 @@ _STATE_SCHEMA_VERSION = 1
 # _state_file_path()) because main() resolves it once at daemon startup and
 # nothing in the tests needs it redirected.
 _SCHEDULER_LOG_PATH = PROJECT_ROOT / "kalshi_scheduler.log"
+
+# The longest one wait for a bot run lasts, in seconds, before the scheduler
+# looks for stop requests that came while it waited (_wait_for_run). A stop
+# never cuts a wait short (it is held, see _HeldStops), so this sets how soon
+# the WARNING about a stop is logged; the run itself is never stopped by it.
+_STOP_CHECK_SECONDS = 1.0
 
 # How many days of runs _host_clock_realises_run() checks at daemon start: two
 # years, so the check spans at least three clock changes, in both directions
@@ -207,8 +242,10 @@ def _decode(stream) -> str:
     """
     Normalize a subprocess.TimeoutExpired stdout/stderr stream to str.
 
-    See the CPython quirk documented in this module's Notes: even with
-    text=True, TimeoutExpired's captured streams arrive as bytes, not str.
+    The stream is the output a run killed at the time limit had written so
+    far, as communicate() had read it. See the CPython quirk documented in
+    this module's Notes: even with text=True, TimeoutExpired's captured
+    streams arrive as bytes, not str.
 
     Args:
         stream (bytes | str | None): The raw stdout/stderr attribute from a
@@ -223,6 +260,324 @@ def _decode(stream) -> str:
     if isinstance(stream, bytes):
         return stream.decode(errors="replace")
     return stream
+
+
+@dataclass
+class _RunEnd:
+    """
+    How a bot run the scheduler started ended: what _wait_for_run() returns.
+
+    Attributes:
+        exit_code (int | None): The run's exit code, or None when the
+            scheduler killed the run at its time limit.
+        stdout (str): What the run wrote to its standard output (for a run
+            killed at the time limit, what had been read by then).
+        stderr (str): The same for its standard error.
+    """
+    exit_code: int | None
+    stdout: str
+    stderr: str
+
+
+def _stop_name(stop: KeyboardInterrupt) -> str:
+    """
+    Name the signal behind a stop request, for the scheduler's log.
+
+    _stop_on_signal() and _HeldStops raise KeyboardInterrupt with the
+    signal's name; Python's own Ctrl-C handler raises it with no message,
+    and that signal is SIGINT.
+
+    Args:
+        stop (KeyboardInterrupt): The stop request.
+
+    Returns:
+        str: The signal's name, e.g. "SIGTERM" or "SIGINT".
+    """
+    return str(stop) or "SIGINT"
+
+
+def _stop_on_signal(signum: int, frame: Any) -> None:
+    """
+    Stop the scheduler on SIGTERM or SIGHUP the way Ctrl-C stops it.
+
+    _install_stop_signals() sets this as the handler. Raising
+    KeyboardInterrupt, as Python's own Ctrl-C handler does, makes all three
+    signals take one path: between runs main() logs that the scheduler
+    stopped and returns. While run_job() works on a run, _HeldStops puts a
+    handler of its own in place of this one, so a stop is held until that
+    run has ended and been recorded, and only then raised.
+
+    Args:
+        signum (int): The signal's number.
+        frame (Any): The stack frame the signal interrupted (unused).
+
+    Raises:
+        KeyboardInterrupt: Always, with the signal's name (e.g. "SIGTERM")
+            as its message.
+    """
+    raise KeyboardInterrupt(signal.Signals(signum).name)
+
+
+def _install_stop_signals() -> None:
+    """
+    Make SIGTERM and SIGHUP stop the scheduler the way Ctrl-C does.
+
+    Each is handled by _stop_on_signal() only while it still has the
+    operating system's default action (end the process at once, whatever it
+    is doing). A signal the scheduler was started with ignored stays
+    ignored: nohup ignores SIGHUP, so a scheduler started with nohup keeps
+    running when its terminal closes. SIGINT (Ctrl-C) is left alone: Python
+    already turns it into KeyboardInterrupt, unless the scheduler was
+    started with it ignored (as a shell script's `&` starts a program), and
+    then it stays ignored. main() calls this once, after logging is set up
+    and before the scheduler lock is taken. While run_job() works on a run,
+    _HeldStops holds these stops instead of raising them.
+
+    Returns:
+        None
+    """
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signum) == signal.SIG_DFL:
+            signal.signal(signum, _stop_on_signal)
+
+
+class _HeldStops:
+    """
+    Hold stop requests (Ctrl-C, SIGTERM, SIGHUP) while run_job() works on a run.
+
+    run_job() enters this at its start and leaves it once the run it started
+    has ended and been recorded. On entry, each of SIGINT, SIGTERM and SIGHUP
+    whose handler would stop the scheduler (Python's own Ctrl-C handler, or
+    _stop_on_signal) gets _hold instead, which only notes the signal and
+    returns. A stop then never breaks into the run's start, the wait for it
+    or its bookkeeping: a wait or a file write the signal lands in carries on
+    by itself, since Python restarts it after a handler that returns (PEP
+    475). A signal that is ignored (nohup's SIGHUP, or the Ctrl-C of a
+    program a shell script starts with `&`) or has any other handler is left
+    alone. The three signals are blocked for the moment their handlers are
+    swapped, on entry and on leaving, so a stop that comes just then waits
+    and lands on a consistent set of handlers.
+
+    On leaving, on every path, it puts back each handler it replaced. Then,
+    when a stop was held, it raises KeyboardInterrupt with the first held
+    signal's name, so the daemon stops (main() catches it). If run_job()
+    raised an error while a stop was held, the error is logged with its
+    traceback and the stop is raised in its place, so a failed write never
+    lets the daemon go on to start another run; with no stop held, the error
+    goes on unchanged, for _guarded_job() to log (DR-59).
+
+    signal.signal() works only in a process's main thread. The daemon runs
+    every job there (schedule.run_pending() calls each job in the thread
+    that calls it, main()'s); anywhere else, entering raises ValueError
+    before run_job() has claimed or started anything.
+
+    Attributes:
+        signals (list[int]): The number of each stop request held, in the
+            order they came.
+    """
+
+    _SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def __init__(self) -> None:
+        """
+        Start with no stop held and no handler replaced.
+        """
+        self.signals: list[int] = []
+        self._replaced: dict[int, Any] = {}
+
+    def _hold(self, signum: int, frame: Any) -> None:
+        """
+        Note a stop request, and return so whatever it landed in carries on.
+
+        The handler this puts in place while a run is worked on. It does
+        nothing else, not even log: a log line written from here, landing in
+        the middle of another, would make the log stream raise RuntimeError
+        ("reentrant call").
+
+        Args:
+            signum (int): The signal's number.
+            frame (Any): The stack frame the signal landed in (unused).
+
+        Returns:
+            None
+        """
+        self.signals.append(signum)
+
+    def first(self) -> str | None:
+        """
+        Name the first stop request held.
+
+        Returns:
+            str | None: The signal's name (e.g. "SIGTERM"), or None when no
+                stop has been held.
+        """
+        return signal.Signals(self.signals[0]).name if self.signals else None
+
+    def _put_back(self) -> None:
+        """
+        Put back every handler this replaced.
+
+        Returns:
+            None
+        """
+        while self._replaced:
+            signum, handler = self._replaced.popitem()
+            signal.signal(signum, handler)
+
+    def __enter__(self) -> "_HeldStops":
+        """
+        Replace each stopping handler with _hold.
+
+        A stop already on its way when this starts reaches the handler it
+        has then, and raises KeyboardInterrupt before anything is replaced;
+        one that comes while the handlers are swapped waits, blocked, and
+        reaches _hold.
+
+        Returns:
+            _HeldStops: This object, whose `signals` fill as stops come.
+
+        Raises:
+            ValueError: When called outside the main thread (signal.signal);
+                nothing is left replaced.
+        """
+        # The signal mask as it is (a stop already on its way is handled
+        # here, by the handler it has now, before anything is replaced)
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        try:
+            # Block the three stop signals while their handlers are swapped:
+            # a stop that comes meanwhile waits, and is delivered once every
+            # handler is _hold. Kept short, since a run started while they are
+            # blocked would start with them blocked
+            signal.pthread_sigmask(signal.SIG_BLOCK, self._SIGNALS)
+            for signum in self._SIGNALS:
+                handler = signal.getsignal(signum)
+                if handler is signal.default_int_handler or handler is _stop_on_signal:
+                    signal.signal(signum, self._hold)
+                    self._replaced[signum] = handler
+        except BaseException:
+            # Entering failed (outside the main thread, say), before anything
+            # is claimed or started: leave nothing replaced
+            self._put_back()
+            raise
+        finally:
+            # A stop that came while they were blocked reaches _hold here
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> bool:
+        """
+        Put the handlers back, then raise a held stop as KeyboardInterrupt.
+
+        A stop that comes while the handlers are put back waits, blocked, and
+        then reaches the handler put back, which raises it as
+        KeyboardInterrupt. Either way, an Exception the block raised is
+        logged first, since the daemon then stops on the stop, not on it.
+
+        Args:
+            exc_type (Any): The type of the error leaving the block, or None.
+            exc (BaseException | None): That error, or None.
+            tb (Any): Its traceback, or None.
+
+        Returns:
+            bool: False, so an error leaving the block goes on unchanged when
+                no stop was held (or when it is not an Exception, such as
+                SystemExit, which stops the daemon anyway).
+
+        Raises:
+            KeyboardInterrupt: When a stop was held, or came while the
+                handlers were put back, and the block ended normally or with
+                an Exception (which is logged first).
+        """
+        # The signal mask as it is (a stop already on its way reaches _hold
+        # here)
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        try:
+            # Block the three stop signals, then put the handlers back: a stop
+            # that comes from here on waits, blocked, for the handler put back
+            replaced = set(self._replaced)
+            signal.pthread_sigmask(signal.SIG_BLOCK, self._SIGNALS)
+            self._put_back()
+            waiting = sorted(s for s in signal.sigpending() if s in replaced)
+            if (self.signals or waiting) and isinstance(exc, Exception):
+                # The daemon is about to stop on a held or waiting stop, and
+                # not on this error: log it, while no stop can break into the
+                # log write
+                logging.error(
+                    "The scheduled job failed while a stop request (%s) was held; the "
+                    "scheduler stops anyway, as requested.",
+                    self.first() or signal.Signals(waiting[0]).name,
+                    exc_info=(exc_type, exc, tb),
+                )
+        finally:
+            # A stop that came while they were blocked reaches the handler put
+            # back here, which raises it as KeyboardInterrupt
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        if self.signals and (exc is None or isinstance(exc, Exception)):
+            raise KeyboardInterrupt(self.first())
+        return False
+
+
+def _wait_for_run(proc: subprocess.Popen, held: _HeldStops) -> _RunEnd:
+    """
+    Wait for a bot run to end, killing it only at its time limit.
+
+    run_job() calls this right after it starts the run, with stop requests
+    held (_HeldStops), so the time limit, SCHEDULER_JOB_TIMEOUT_SECONDS,
+    counts from the start and no stop cuts the wait short. It waits in
+    slices of at most _STOP_CHECK_SECONDS, never past the time limit;
+    communicate() keeps the output it has read, so each slice carries on
+    from the last. After each slice that ends with the run still going, it
+    logs a WARNING for each stop held since the last slice, naming the run's
+    process id: the run goes on, since it may be placing orders, and a run
+    stopped between its two legs can leave one leg unhedged. A run still
+    going at the time limit is killed as subprocess.run() kills one: kill(),
+    then wait() for it to end.
+
+    Args:
+        proc (subprocess.Popen): The run, started with its standard output
+            and standard error on pipes and text=True.
+        held (_HeldStops): The stop requests held while run_job() works on
+            this run.
+
+    Returns:
+        _RunEnd: The run's exit code (None when it was killed at the time
+            limit) and its output.
+
+    Raises:
+        UnicodeDecodeError: When the run's output is not text in the
+            locale's encoding (communicate() decodes it strictly, once the
+            run has ended).
+        OSError: When reading the run's output fails (not expected).
+    """
+    deadline = time.monotonic() + SCHEDULER_JOB_TIMEOUT_SECONDS
+    warned = 0  # how many of the held stops have had their WARNING
+    while True:
+        try:
+            # One slice: at most _STOP_CHECK_SECONDS, and never past the
+            # time limit (at it, 0)
+            stdout, stderr = proc.communicate(
+                timeout=min(_STOP_CHECK_SECONDS, max(0.0, deadline - time.monotonic())))
+            return _RunEnd(proc.returncode, stdout, stderr)
+        except subprocess.TimeoutExpired as exc:
+            if time.monotonic() >= deadline:
+                # The time limit: kill the run, then wait for it to end, so it
+                # leaves no zombie process. The exception holds the output
+                # read so far
+                proc.kill()
+                proc.wait()
+                return _RunEnd(None, _decode(exc.stdout), _decode(exc.stderr))
+        # The run is still going: one WARNING for each stop held since the
+        # last slice, including one that lands while these lines are written
+        while warned < len(held.signals):
+            name = signal.Signals(held.signals[warned]).name
+            warned += 1
+            logging.warning(
+                "Stop requested (%s) while the bot run (process %d) is in progress. The "
+                "scheduler waits for that run to end (at the latest at its %d-second "
+                "time limit), records it, and then stops. Do not stop that process by "
+                "hand: a run stopped between its two legs can leave one leg unhedged.",
+                name, proc.pid, SCHEDULER_JOB_TIMEOUT_SECONDS,
+            )
 
 
 def _host_clock_label() -> str:
@@ -553,13 +908,17 @@ def _guarded_job(
 
     Catching here covers every escape path a job has (a state-file OSError
     from the slot claim or finalize, an undecodable child stream out of
-    subprocess.run's text=True decoding, anything added later), which is
+    communicate()'s text=True decoding, anything added later), which is
     exactly why the guard is not buried in one of them. The individual
     helpers keep their current semantics: in particular _save_state() still
     raises, so a failed slot CLAIM still prevents the subprocess spawn.
 
     KeyboardInterrupt and SystemExit are NOT subclasses of Exception and are
-    deliberately not caught — Ctrl-C must still stop the daemon.
+    deliberately not caught: a stop request (Ctrl-C, SIGTERM or SIGHUP) must
+    still stop the daemon. run_job() holds a stop while it works on a run
+    and raises it as KeyboardInterrupt once that run has ended and been
+    recorded, even when the job raised an error meanwhile (_HeldStops logs
+    that error).
 
     Args:
         job (Callable[..., Any]): The job to invoke. `schedule`'s
@@ -693,6 +1052,19 @@ def run_job(retries: int = 0) -> None:
     killed after SCHEDULER_JOB_TIMEOUT_SECONDS so it cannot block the daemon
     past the next scheduled fire.
 
+    The run starts in its own session, so a Ctrl-C in the scheduler's
+    terminal, or closing that terminal, never reaches it. A stop request
+    (Ctrl-C, SIGTERM or SIGHUP) does not stop it either: from this
+    function's start until the run has ended and been recorded, stops are
+    held, never raised (_HeldStops). A stop already held when this function
+    checks, just before it claims the slot, starts nothing. One that comes
+    after that check, even while the slot is claimed or the run record is
+    written (two small file writes), lets the run start and finish:
+    _wait_for_run() logs a WARNING about the stop while the run goes on,
+    this function records the run as it records any run, and leaving the
+    held block then raises KeyboardInterrupt, so the daemon stops (main()
+    catches it). Only the time limit ever kills a run.
+
     Claims its slot (_most_recent_slot) in scheduler_state.json before spawning the
     subprocess, and finalizes that record on every exit path — success,
     nonzero exit, timeout, or OSError (BS-17). See this module's Notes for
@@ -720,9 +1092,9 @@ def run_job(retries: int = 0) -> None:
     run stops the same way until it ends.
 
     A subprocess.TimeoutExpired's stdout/stderr are decoded before logging
-    (BS-16 — see _decode()), and both streams are logged (stderr, the hung
-    run's traceback, was previously dropped entirely). A bare OSError from
-    subprocess.run() itself (BS-31 — e.g. the interpreter can't be spawned)
+    (BS-16 — see _decode()), and both streams are logged (stderr holds the
+    hung run's traceback). A bare OSError from starting the run
+    (subprocess.Popen itself; BS-31 — e.g. the interpreter can't be spawned)
     is logged with a specific message and does not escape this function.
 
     EXIT_NO_TRADEABLE_SHARDS (TS-01, VI-02) is the one code that does NOT
@@ -742,10 +1114,10 @@ def run_job(retries: int = 0) -> None:
     still deregisters itself instead of becoming a recurring job that never
     advances the count (DR-59).
 
-    This function may raise: the slot CLAIM's _save_state() sits outside the
-    try below, the finalizing _save_state() sits after it, and
-    subprocess.run(..., text=True) decodes the child's streams strictly. That
-    is deliberate — a failed claim must prevent the spawn — and it is why
+    This function may raise: the slot CLAIM's _save_state() comes before the
+    run starts, the finalizing _save_state() after it ends, and
+    communicate() decodes a text=True run's output strictly. That is
+    deliberate — a failed claim must prevent the spawn — and it is why
     every registration of this function goes through _guarded_job(), which
     keeps an escaping exception from freezing the job's next_run (DR-59).
 
@@ -759,145 +1131,176 @@ def run_job(retries: int = 0) -> None:
 
     Returns:
         None
+
+    Raises:
+        KeyboardInterrupt: When a stop request was held: once the run has
+            ended and been recorded, or, starting nothing, when it came
+            before the slot was claimed. An error raised while a stop was
+            held is logged with its traceback, and this is raised in its
+            place.
+        OSError: When the slot's claim or its finalizing write fails, or
+            when reading the run's output fails (not expected; the with
+            block then waits for the run to end before this is raised).
+        UnicodeDecodeError: When the run's output is not text in the
+            locale's encoding.
     """
-    started_at = datetime.now()
-    slot = _most_recent_slot(started_at)
-    if retries == 0 and _slot_already_run(slot):
-        return
-    logging.info("Scheduler: starting scheduled arbitrage scan.")
-    # Claim the slot before spawning, so a crash/timeout/OSError mid-run
-    # still leaves a recorded attempt for this slot — otherwise the startup
-    # catch-up check would see no record at all and re-run it on every
-    # restart until one attempt happens to finish cleanly.
-    _save_state(last_slot=slot, started_at=started_at, finished_at=None,
-                exit_code=None, retries=retries)
-    # What the dashboard's Scheduler tab lists: this record, and the result the
-    # run writes beside it
-    record_path, record = _new_run_record()
-    _write_run_record(record_path, record)
-    result_path = record_path.with_suffix(".result.json")
+    # Hold every stop request from here until the run has ended and been
+    # recorded, so none breaks into the run's start, the wait for it or its
+    # bookkeeping. Leaving the block puts the handlers back, then raises a
+    # held stop as KeyboardInterrupt (_HeldStops)
+    with _HeldStops() as held:
+        started_at = datetime.now()
+        slot = _most_recent_slot(started_at)
+        if retries == 0 and _slot_already_run(slot):
+            return
+        if held.signals:
+            # A stop came before the slot is claimed: claim nothing and start
+            # nothing (leaving the block raises the stop)
+            return
+        logging.info("Scheduler: starting scheduled arbitrage scan.")
+        # Claim the slot before spawning, so a crash/timeout/OSError mid-run
+        # still leaves a recorded attempt for this slot — otherwise the startup
+        # catch-up check would see no record at all and re-run it on every
+        # restart until one attempt happens to finish cleanly.
+        _save_state(last_slot=slot, started_at=started_at, finished_at=None,
+                    exit_code=None, retries=retries)
+        # What the dashboard's Scheduler tab lists: this record, and the result
+        # the run writes beside it
+        record_path, record = _new_run_record()
+        _write_run_record(record_path, record)
+        result_path = record_path.with_suffix(".result.json")
 
-    try:
-        # Use sys.executable to ensure the subprocess uses the same Python environment
-        # (venv, conda, etc.) as the scheduler itself
-        result = subprocess.run(
-            [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
-             "--result-file", str(result_path)],
-            capture_output=True,
-            text=True,
-            # Run from the project root so relative paths in main.py resolve correctly
-            cwd=str(PROJECT_ROOT),
-            # Kill a hung run rather than blocking the daemon forever
-            timeout=SCHEDULER_JOB_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired as exc:
-        logging.error(
-            "Job killed after %ds timeout.\nPartial stdout:\n%s\nPartial stderr:\n%s",
-            SCHEDULER_JOB_TIMEOUT_SECONDS, _decode(exc.stdout), _decode(exc.stderr),
-        )
-        _write_run_record(record_path, record, exit_code=None,
-                          error="stopped at the scheduler's time limit")
+        try:
+            # sys.executable: the run uses the same Python environment (venv,
+            # conda) as the scheduler, from the project root so main.py's
+            # relative paths resolve. In its own session (start_new_session),
+            # so a Ctrl-C in the scheduler's terminal, or closing that
+            # terminal, reaches the scheduler only, never the run, so neither
+            # can stop a run between its two legs. It reads no input; its
+            # output comes back on two pipes
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
+                 "--result-file", str(result_path)],
+                cwd=str(PROJECT_ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            logging.error("Failed to spawn bot subprocess: %s", exc)
+            _write_run_record(record_path, record, exit_code=None,
+                              error=f"could not be started: {exc}")
+            _save_state(
+                last_slot=slot, started_at=started_at,
+                finished_at=datetime.now(), exit_code=None, retries=retries,
+            )
+            return
+
+        # The with block closes the run's two pipes once it has ended, on
+        # every path: the daemon runs for months and must not leak them
+        with proc:
+            # Wait for the run to end, logging any stop held meanwhile,
+            # killing the run only at the time limit
+            end = _wait_for_run(proc, held)
+
+        if end.exit_code is None:
+            # Killed at the time limit, so the run has no exit code of its own
+            logging.error(
+                "Job killed after %ds timeout.\nPartial stdout:\n%s\nPartial stderr:\n%s",
+                SCHEDULER_JOB_TIMEOUT_SECONDS, end.stdout, end.stderr,
+            )
+            _write_run_record(record_path, record, exit_code=None,
+                              error="stopped at the scheduler's time limit")
+        else:
+            _write_run_record(record_path, record, exit_code=end.exit_code, error=None)
+
+            if end.stdout:
+                logging.info("stdout:\n%s", end.stdout)
+
+            if end.exit_code == EXIT_OK:
+                logging.info("Job completed successfully.")
+            elif end.exit_code == EXIT_SKIPPED_LOW_BALANCE:
+                logging.warning("Job skipped: balance below minimum — no trades attempted.")
+            elif end.exit_code == EXIT_TRADES_NEED_ATTENTION:
+                logging.error(
+                    "Job completed but one or more trades need MANUAL REVIEW — "
+                    "check kalshi_arb.log and trade_log.xlsx.",
+                )
+            elif end.exit_code == EXIT_TIME_SERIES_SKIPPED:
+                # Slot done: the run scanned the markets, and a retry would most
+                # likely fail the same lookup
+                logging.error(
+                    "Job bought NO pair (exit %d): a held market could not be identified, "
+                    "so the run could not tell which ladders it already holds. The slot "
+                    "counts as done — see the ERROR in kalshi_arb.log naming the market.",
+                    end.exit_code,
+                )
+            elif end.exit_code == EXIT_RUN_IN_PROGRESS:
+                # Slot done, never retried: another real-money run held the
+                # live-run lock. The lock file's record names that run
+                holder = run_lock.holder()
+                age = holder.age_seconds()
+                if age is not None and age <= SCHEDULER_JOB_TIMEOUT_SECONDS:
+                    logging.warning(
+                        "Job did not trade (exit %d): another live trading run on this "
+                        "machine was in progress (%s). The slot counts as done — a "
+                        "real-money run was already trading, so it is not retried.",
+                        end.exit_code, holder.describe(),
+                    )
+                else:
+                    logging.error(
+                        "Job did not trade (exit %d): the run holding the live-run lock (%s) "
+                        "has been running for over %d s, or its start is not recorded — it "
+                        "may be hung or stopped. No trade was made for this slot, and every "
+                        "scheduled run will stop the same way until that run ends. Before "
+                        "stopping it, check the account in the Kalshi UI: a run stopped "
+                        "mid-trade can leave a leg unhedged.",
+                        end.exit_code, holder.describe(), SCHEDULER_JOB_TIMEOUT_SECONDS,
+                    )
+            elif end.exit_code == EXIT_NO_TRADEABLE_SHARDS:
+                # Not a satisfied slot: nothing was scanned (TS-01, VI-02). The exit
+                # code does not say WHICH cause fired, so neither does this message —
+                # the subprocess logs that sentence into kalshi_arb.log.
+                if retries < SCHEDULER_BLIND_MAX_RETRIES:
+                    logging.warning(
+                        "Job scanned nothing (exit %d): every advertised exchange shard was "
+                        "trading-inactive, or the market ingest came back empty — "
+                        "kalshi_arb.log names which. The slot is NOT satisfied — "
+                        "retrying in %d s (attempt %d of %d).",
+                        end.exit_code, SCHEDULER_BLIND_RETRY_SECONDS,
+                        retries + 1, SCHEDULER_BLIND_MAX_RETRIES,
+                    )
+                    # One-shot job on the schedule library's global scheduler; it
+                    # cancels itself when it fires (see _blind_retry), and the next
+                    # attempt decides for itself whether to schedule another.
+                    # Registered through _guarded_job with on_error=CancelJob so a
+                    # RAISING retry still deregisters itself (DR-59): `schedule`
+                    # cancels on the value RETURNED to it, and a retry that raises
+                    # returns nothing — it would stay registered, re-fire every poll
+                    # tick, and never advance the SCHEDULER_BLIND_MAX_RETRIES count,
+                    # which rides solely on the `retries` argument below.
+                    schedule.every(SCHEDULER_BLIND_RETRY_SECONDS).seconds.do(
+                        _guarded_job, _blind_retry, retries + 1,
+                        on_error=schedule.CancelJob,
+                    )
+                else:
+                    logging.error(
+                        "Job scanned nothing on %d attempts: every advertised exchange "
+                        "shard stayed trading-inactive, or the market ingest kept coming "
+                        "back empty — giving up on this slot; check the exchange status "
+                        "and kalshi_arb.log, which names the cause.",
+                        retries + 1,
+                    )
+            else:
+                logging.error("Job failed (exit %d):\n%s", end.exit_code, end.stderr)
+
+        # Finalize the slot: its exit code, or None for a run killed at the time limit
         _save_state(
             last_slot=slot, started_at=started_at,
-            finished_at=datetime.now(), exit_code=None, retries=retries,
+            finished_at=datetime.now(), exit_code=end.exit_code, retries=retries,
         )
-        return
-    except OSError as exc:
-        logging.error("Failed to spawn bot subprocess: %s", exc)
-        _write_run_record(record_path, record, exit_code=None,
-                          error=f"could not be started: {exc}")
-        _save_state(
-            last_slot=slot, started_at=started_at,
-            finished_at=datetime.now(), exit_code=None, retries=retries,
-        )
-        return
-
-    _write_run_record(record_path, record, exit_code=result.returncode, error=None)
-
-    if result.stdout:
-        logging.info("stdout:\n%s", result.stdout)
-
-    if result.returncode == EXIT_OK:
-        logging.info("Job completed successfully.")
-    elif result.returncode == EXIT_SKIPPED_LOW_BALANCE:
-        logging.warning("Job skipped: balance below minimum — no trades attempted.")
-    elif result.returncode == EXIT_TRADES_NEED_ATTENTION:
-        logging.error(
-            "Job completed but one or more trades need MANUAL REVIEW — "
-            "check kalshi_arb.log and trade_log.xlsx.",
-        )
-    elif result.returncode == EXIT_TIME_SERIES_SKIPPED:
-        # Slot done: the run scanned the markets, and a retry would most likely
-        # fail the same lookup
-        logging.error(
-            "Job bought NO pair (exit %d): a held market could not be identified, "
-            "so the run could not tell which ladders it already holds. The slot "
-            "counts as done — see the ERROR in kalshi_arb.log naming the market.",
-            result.returncode,
-        )
-    elif result.returncode == EXIT_RUN_IN_PROGRESS:
-        # Slot done, never retried: another real-money run held the live-run
-        # lock. The lock file's record names that run
-        holder = run_lock.holder()
-        age = holder.age_seconds()
-        if age is not None and age <= SCHEDULER_JOB_TIMEOUT_SECONDS:
-            logging.warning(
-                "Job did not trade (exit %d): another live trading run on this machine "
-                "was in progress (%s). The slot counts as done — a real-money "
-                "run was already trading, so it is not retried.",
-                result.returncode, holder.describe(),
-            )
-        else:
-            logging.error(
-                "Job did not trade (exit %d): the run holding the live-run lock (%s) has "
-                "been running for over %d s, or its start is not recorded — it may be "
-                "hung or stopped. No trade was made for this slot, and every "
-                "scheduled run will stop the same way until that run ends. Before "
-                "stopping it, check the account in the Kalshi UI: a run stopped "
-                "mid-trade can leave a leg unhedged.",
-                result.returncode, holder.describe(), SCHEDULER_JOB_TIMEOUT_SECONDS,
-            )
-    elif result.returncode == EXIT_NO_TRADEABLE_SHARDS:
-        # Not a satisfied slot: nothing was scanned (TS-01, VI-02). The exit
-        # code does not say WHICH cause fired, so neither does this message —
-        # the subprocess logs that sentence into kalshi_arb.log.
-        if retries < SCHEDULER_BLIND_MAX_RETRIES:
-            logging.warning(
-                "Job scanned nothing (exit %d): every advertised exchange shard was "
-                "trading-inactive, or the market ingest came back empty — "
-                "kalshi_arb.log names which. The slot is NOT satisfied — "
-                "retrying in %d s (attempt %d of %d).",
-                result.returncode, SCHEDULER_BLIND_RETRY_SECONDS,
-                retries + 1, SCHEDULER_BLIND_MAX_RETRIES,
-            )
-            # One-shot job on the schedule library's global scheduler; it
-            # cancels itself when it fires (see _blind_retry), and the next
-            # attempt decides for itself whether to schedule another.
-            # Registered through _guarded_job with on_error=CancelJob so a
-            # RAISING retry still deregisters itself (DR-59): `schedule`
-            # cancels on the value RETURNED to it, and a retry that raises
-            # returns nothing — it would stay registered, re-fire every poll
-            # tick, and never advance the SCHEDULER_BLIND_MAX_RETRIES count,
-            # which rides solely on the `retries` argument below.
-            schedule.every(SCHEDULER_BLIND_RETRY_SECONDS).seconds.do(
-                _guarded_job, _blind_retry, retries + 1,
-                on_error=schedule.CancelJob,
-            )
-        else:
-            logging.error(
-                "Job scanned nothing on %d attempts: every advertised exchange shard "
-                "stayed trading-inactive, or the market ingest kept coming back empty "
-                "— giving up on this slot; check the exchange status and "
-                "kalshi_arb.log, which names the cause.",
-                retries + 1,
-            )
-    else:
-        logging.error("Job failed (exit %d):\n%s", result.returncode, result.stderr)
-
-    _save_state(
-        last_slot=slot, started_at=started_at,
-        finished_at=datetime.now(), exit_code=result.returncode, retries=retries,
-    )
 
 
 def _blind_retry(retries: int) -> type[schedule.CancelJob]:
@@ -1132,22 +1535,35 @@ def main(argv: list[str] | None = None) -> None:
     Entry point for the scheduler daemon.
 
     Reads the command line first (_parse_args), so a mistyped command stops
-    before anything runs. Then sets up logging, takes the machine's scheduler
-    lock, checks the host's clock (_host_clock_realises_run), logs an ERROR
-    when no usable live defaults are saved (_check_live_defaults: every run
-    would exit 2 until they are), runs the startup catch-up
-    (_startup_catch_up), registers run_job() at each of SCHEDULER_RUN_TIMES'
-    times through _guarded_job(), then polls every 60 seconds. The clock
-    check, the live-defaults check and the catch-up never raise, so the run
-    jobs are always registered. With no scheduler_state.json yet, or none
-    recorded for the latest slot, the catch-up runs the bot at once.
+    before anything runs. Then sets up logging, makes SIGTERM and SIGHUP stop
+    the daemon the way Ctrl-C does (_install_stop_signals), takes the
+    machine's scheduler lock, checks the host's clock
+    (_host_clock_realises_run), logs an ERROR when no usable live defaults
+    are saved (_check_live_defaults: every run would exit 2 until they are),
+    runs the startup catch-up (_startup_catch_up), registers run_job() at
+    each of SCHEDULER_RUN_TIMES' times through _guarded_job(), then polls
+    every 60 seconds. The clock check, the live-defaults check and the
+    catch-up never raise, so the run jobs are always registered. With no
+    scheduler_state.json yet, or none recorded for the latest slot, the
+    catch-up runs the bot at once.
+
+    A stop request (Ctrl-C, SIGTERM or SIGHUP) once logging is set up ends
+    the daemon: at once between runs (usually in the 60-second sleep) and
+    while it waits for the scheduler lock (config.LIVE_RUN_LOCK_WAIT_SECONDS
+    at most), and during a run only after that run has ended and been
+    recorded (run_job() holds the stop until then, and raises it as
+    KeyboardInterrupt). Either way this logs that the scheduler stopped and
+    returns, so the process exits with status 0. A stop that comes earlier,
+    while the command line is read or logging is set up, ends the process at
+    once (Ctrl-C with Python's usual traceback; SIGTERM and SIGHUP by the
+    operating system's default action), before anything has run.
 
     Args:
         argv (list[str] | None): The arguments after the program name; None
             (default) reads sys.argv[1:].
 
     Returns:
-        None: It polls until the process is stopped.
+        None: When a stop request ends the daemon; until then it polls.
 
     Raises:
         SystemExit: Status 2 for any argument but --log-file-only, and status
@@ -1158,6 +1574,9 @@ def main(argv: list[str] | None = None) -> None:
             opened, locked or written (run_lock.acquire_scheduler); the
             process then ends with a traceback and exit status 1, before
             anything runs.
+        KeyboardInterrupt: Only for a Ctrl-C before logging is set up, or a
+            second stop while the line saying the scheduler stopped is
+            written; nothing is running either time.
     """
     # Read the command line before anything else: a mistyped command
     # (--dry-run or --mode dev, which the daemon does not have) must stop here,
@@ -1170,63 +1589,79 @@ def main(argv: list[str] | None = None) -> None:
     # Scheduler tab) leaves the console out
     _setup_logging(_SCHEDULER_LOG_PATH, console=not args.log_file_only)
 
-    # One scheduler on this machine: the lock is never closed, so it is held
-    # until the process ends, however it ends
-    if run_lock.acquire_scheduler() is None:
-        logging.error("A scheduler is already running on this machine (%s), so this one "
-                      "stops.", run_lock.scheduler_holder().describe())
-        sys.exit(1)
+    # A stop request from here on (Ctrl-C, SIGTERM or SIGHUP) ends in the
+    # except clause below, which logs it, so the process exits with status 0
+    try:
+        # SIGTERM (`kill <pid>`, the command the dashboard's Scheduler tab
+        # shows) and SIGHUP (its terminal closing) stop the daemon the way
+        # Ctrl-C does, a run in progress finishing first, unless the daemon
+        # was started with that signal ignored (nohup)
+        _install_stop_signals()
 
-    # Check the host's clock before any catch-up run, and only after
-    # _setup_logging: an earlier log call would install Python's default
-    # handler and make _setup_logging's basicConfig a no-op, so the log file
-    # would never be written. It never raises, so what follows always runs.
-    _host_clock_realises_run()
+        # One scheduler on this machine: the lock is never closed, so it is
+        # held until the process ends, however it ends. A held lock stops this
+        # daemon with status 1 (SystemExit passes the except clause below)
+        if run_lock.acquire_scheduler() is None:
+            logging.error("A scheduler is already running on this machine (%s), so this "
+                          "one stops.", run_lock.scheduler_holder().describe())
+            sys.exit(1)
 
-    # Say now, not after the next scheduled run, when every run would exit 2
-    # for want of saved live defaults (never raises, so the run jobs are still
-    # registered below)
-    _check_live_defaults()
+        # Check the host's clock before any catch-up run, and only after
+        # _setup_logging: an earlier log call would install Python's default
+        # handler and make _setup_logging's basicConfig a no-op, so the log file
+        # would never be written. It never raises, so what follows always runs.
+        _host_clock_realises_run()
 
-    # Catch up on a missed run before registering future ones.
-    # _startup_catch_up logs any raise (e.g. from a corrupt
-    # scheduler_state.json), so the run jobs below are always registered.
-    _startup_catch_up()
+        # Say now, not after the next scheduled run, when every run would exit 2
+        # for want of saved live defaults (never raises, so the run jobs are still
+        # registered below)
+        _check_live_defaults()
 
-    # Through _guarded_job: `schedule` reschedules a job only after it
-    # returns, so a raise escaping run_job() would leave it overdue and re-run
-    # it on every poll tick.
-    for job in _daily_jobs():
-        job.do(_guarded_job, run_job)
+        # Catch up on a missed run before registering future ones.
+        # _startup_catch_up logs any raise (e.g. from a corrupt
+        # scheduler_state.json), so the run jobs below are always registered.
+        _startup_catch_up()
 
-    python_path  = sys.executable
-    project_path = str(PROJECT_ROOT)
+        # Through _guarded_job: `schedule` reschedules a job only after it
+        # returns, so a raise escaping run_job() would leave it overdue and re-run
+        # it on every poll tick.
+        for job in _daily_jobs():
+            job.do(_guarded_job, run_job)
 
-    logging.info(
-        "Scheduler started. Runs %s (config.SCHEDULER_RUN_TIMES: %s).",
-        _host_clock_label(), SCHEDULER_RUN_TIMES.label(),
-    )
-    logging.info(
-        "To run instead as a cron job, add these lines with `crontab -e` (cron also "
-        "fires on the host's clock):\n%s",
-        "\n".join(_cron_lines(project_path, python_path)),
-    )
-    logging.info("Waiting for the next run (%s)...", _host_clock_label())
+        python_path  = sys.executable
+        project_path = str(PROJECT_ROOT)
 
-    # Poll for pending scheduled jobs every 60 seconds.
-    # The schedule library tracks the next fire time internally.
-    while True:
-        try:
-            schedule.run_pending()
-        except Exception:
-            # Since DR-59 every job body is caught by _guarded_job, so what
-            # reaches here is a failure in the scheduling machinery itself
-            # (run_pending's own bookkeeping, a reschedule). That must not
-            # kill the daemon — log it and keep waiting. Note this handler
-            # keeps the daemon alive but does NOT reschedule anything; that
-            # is exactly why the guard exists at the registration sites.
-            logging.exception("Scheduler tick raised — daemon continues")
-        time.sleep(60)
+        logging.info(
+            "Scheduler started. Runs %s (config.SCHEDULER_RUN_TIMES: %s).",
+            _host_clock_label(), SCHEDULER_RUN_TIMES.label(),
+        )
+        logging.info(
+            "To run instead as a cron job, add these lines with `crontab -e` (cron also "
+            "fires on the host's clock):\n%s",
+            "\n".join(_cron_lines(project_path, python_path)),
+        )
+        logging.info("Waiting for the next run (%s)...", _host_clock_label())
+
+        # Poll for pending scheduled jobs every 60 seconds.
+        # The schedule library tracks the next fire time internally.
+        while True:
+            try:
+                schedule.run_pending()
+            except Exception:
+                # Since DR-59 every job body is caught by _guarded_job, so what
+                # reaches here is a failure in the scheduling machinery itself
+                # (run_pending's own bookkeeping, a reschedule). That must not
+                # kill the daemon — log it and keep waiting. Note this handler
+                # keeps the daemon alive but does NOT reschedule anything; that
+                # is exactly why the guard exists at the registration sites.
+                logging.exception("Scheduler tick raised — daemon continues")
+            time.sleep(60)
+    except KeyboardInterrupt as stop:
+        # A stop request: between runs (or while the lock is awaited) it
+        # lands here at once; during a run, run_job() holds it and raises it
+        # here once the run has ended and been recorded. No later job in the
+        # same poll tick starts a run, since this ends the loop
+        logging.info("Scheduler stopped (%s).", _stop_name(stop))
 
 
 if __name__ == "__main__":
