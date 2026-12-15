@@ -2715,7 +2715,7 @@ class TestSetupLogging:
             handler_types = [type(h) for h in root.handlers]
             assert logging.StreamHandler in handler_types
             # RotatingFileHandler, not a plain FileHandler (BS-25) — a
-            # scheduler daemon runs this twice a day forever, so the log must rotate
+            # scheduler daemon runs this every hour, so the log must rotate
             assert logging.handlers.RotatingFileHandler in handler_types
             # Exactly one of each — basicConfig should not have added extras
             assert sum(1 for h in root.handlers if type(h) is logging.StreamHandler) == 1
@@ -14082,7 +14082,7 @@ class TestDevSimulationLoggedOnce:
 
 class TestLoggingRotation:
     """BS-25: kalshi_arb.log must rotate (5MB x 3 backups) instead of growing
-    unbounded — a scheduler daemon re-runs this process twice a day forever.
+    unbounded — a scheduler daemon re-runs this process every hour.
 
     Targets _setup_logging() directly rather than main(): logging.basicConfig()
     is a no-op once the root logger already has handlers (pytest installs its

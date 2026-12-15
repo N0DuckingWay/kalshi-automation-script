@@ -2285,8 +2285,9 @@ EXIT_TRADES_NEED_ATTENTION    = 20
 # not name — scanner.fetch_shard_statuses is fail-soft and returns None on ANY
 # internal failure, which makes the all-halted test unevaluable exactly when
 # something has gone wrong (VI-02). Distinct from EXIT_OK's "scanned
-# everything, found no edge": scheduler.run_job maps this to a WARNING, never
-# counts the slot as satisfied, and retries it.
+# everything, found no edge": the scheduler never counts the slot as
+# satisfied, and with SCHEDULER_BLIND_MAX_RETRIES at 0 it logs an ERROR and
+# leaves the retry to the next hourly run (SCHEDULER_RUN_TIMES).
 EXIT_NO_TRADEABLE_SHARDS      = 30
 # No pair bought: a held market's ladder could not be identified, so the run
 # could not tell which ladders it already holds. It did scan the markets, so

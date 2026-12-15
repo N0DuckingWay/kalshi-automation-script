@@ -3169,7 +3169,7 @@ def _setup_logging(log_path: pathlib.Path) -> None:
     touch disk; the file is only created on the first emitted record.
 
     The file handler ROTATES (BS-25): a scheduler daemon runs this process
-    twice a day forever, and a plain FileHandler would grow kalshi_arb.log without
+    every hour, indefinitely, and a plain FileHandler would grow kalshi_arb.log without
     bound (see backtest.py's kalshi_backtest.log for the failure mode that
     motivated this). 5MB across 3 backups is logging infrastructure sized for
     this CLI's own verbosity, not a strategy constant, so it stays inline here
