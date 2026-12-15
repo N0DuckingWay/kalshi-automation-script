@@ -51,6 +51,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from kalshi_python_sync.exceptions import ApiException
+from urllib3.exceptions import ReadTimeoutError
 
 from kalshi_betting import _http, config, seller, trader
 from kalshi_betting.config import (
@@ -908,6 +909,40 @@ class TestLedgerLagOnAmbiguousLegs:
         assert _execute_one(client, make_spec(x=5)).status == "rolled_back"
         assert slept == []
         assert client.get_positions_without_preload_content.call_count == 3
+
+    @pytest.mark.parametrize("leg", ["NO", "YES"])
+    def test_a_leg_whose_reply_timed_out_is_judged_by_its_position(
+        self, post, slept, readers, leg,
+    ):
+        # SW-02: every request has a time limit, so an order whose reply
+        # stalls raises urllib3's ReadTimeoutError after its one send. The
+        # order may have filled: the leg's position change decides, and the
+        # order is never sent again.
+        timed_out = ReadTimeoutError(None, V2_ORDER_PATH, "Read timed out.")
+        if leg == "NO":
+            # The NO leg had filled: it is unwound, and the YES leg never sent
+            post.side_effect = [timed_out, v2_resp(5)]
+            held = ("TICK-B", -5)
+            expected = "rolled_back"
+        else:
+            # The YES leg had filled: the pair is complete, and nothing is unwound
+            post.side_effect = [v2_resp(5), timed_out]
+            held = ("TICK-A", 5)
+            expected = "executed"
+        client = MagicMock(get_positions_without_preload_content=positions_seq(None, None, held))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == expected
+        bodies = [c.kwargs["body"] for c in post.call_args_list]
+        # Each leg's order went out once; the NO leg's second POST is its unwind
+        assert len(bodies) == 2
+        assert len({b["client_order_id"] for b in bodies}) == 2
+        assert [b.get("reduce_only", False) for b in bodies] == [False, leg == "NO"]
+        assert readers == [
+            ("retried", "TICK-B"),                              # before_no baseline
+            ("retried", "TICK-A"),                              # before_yes baseline
+            ("retried", "TICK-B" if leg == "NO" else "TICK-A"),  # the leg's position after
+        ]
+        assert slept == []
 
 
 class TestPositionCountRetry:

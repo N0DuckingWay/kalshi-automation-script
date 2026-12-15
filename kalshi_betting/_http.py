@@ -51,7 +51,12 @@ Notes:
     it could not open the connection, the network connection or its TLS
     handshake, before any byte of the request is sent; auth.build_client sets
     this): a resent order can fill twice and a resent transfer moves the money
-    twice. Read-only callers wrap it in api_call_with_retry themselves.
+    twice. Read-only callers wrap it in api_call_with_retry themselves. Every
+    request either helper sends has the client's time limit
+    (config.KALSHI_REQUEST_TIMEOUT_SECONDS, set by auth.build_client), or on
+    the live dashboard's client that client's own
+    (config.LIVE_KALSHI_TIMEOUT_SECONDS), so a stalled connection raises
+    instead of waiting forever.
 
     Neither helper checks the type of a 2xx body, so both return `Any`: a
     body of `"accepted"`, `[]`, `123`, `true` or `null` (None) reaches the
@@ -455,6 +460,11 @@ def signed_request_json(
     prices and leave an unhedged position, so retries are the caller's decision
     (read-only callers wrap it in api_call_with_retry).
 
+    The request has the client's time limit (config.KALSHI_REQUEST_TIMEOUT_SECONDS:
+    10 seconds to connect, 60 for each wait for the reply; auth.build_client).
+    A reply that does not come in time raises, and for an order that means
+    its outcome is unknown, not that it was refused: Kalshi may have filled it.
+
     Args:
         client (Any): Authenticated KalshiClient from auth.build_client().
         method (str): HTTP method, e.g. "GET" or "POST". Case-insensitive; it
@@ -489,6 +499,10 @@ def signed_request_json(
             status check runs first, this can only mean the request itself
             SUCCEEDED — which matters at any call site where that implies work
             was already done server-side (see trader._execute_transfer).
+        Exception: urllib3's error when the connection fails or the reply
+            does not come within the time limit (a ReadTimeoutError for a POST
+            whose reply stalled; see auth.build_client for which errors come
+            wrapped in a MaxRetryError). The request may have reached Kalshi.
     """
     verb = method.upper()
     # configuration.host already includes the /trade-api/v2 prefix, and `path`

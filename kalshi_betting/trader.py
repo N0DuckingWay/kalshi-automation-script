@@ -1242,6 +1242,12 @@ def _submit_order_v2(
             then checks the position on a buy leg; _send_unwind reads the
             count on the unwind, from reply_out). A 2xx reply that is not JSON raises
             json.JSONDecodeError, with nothing attached.
+        Exception: urllib3's error when the connection fails or no reply
+            comes within the client's time limit
+            (config.KALSHI_REQUEST_TIMEOUT_SECONDS; a stalled reply raises
+            ReadTimeoutError). The order may have filled: _execute_one judges
+            a buy leg by the change in its position, and _send_unwind reports
+            an unwind with no count, so its pair ends rollback_failed.
     """
     requested = int(Decimal(body["count"]))
     # One pacer place per POST, taken before logging so the log time is the send time
@@ -3415,7 +3421,8 @@ def execute_trades(client: Any, specs: list, dry_run: bool = False) -> list:
     moved in a way that disproves the mapping), its worker raising, or the
     check unable to read the account; the next pair then runs alone in turn.
     When position reads keep failing every pair would finish that way behind
-    about two minutes of retried reads, so the phase is bounded in time:
+    about two minutes of retried reads when they fail at once (about 13
+    minutes each when every reply stalls), so the phase is bounded in time:
     once it has lasted config.V2_MAPPING_CHECK_SERIAL_BUDGET_SECONDS, the
     pair still running is no longer waited for, a WARNING is logged, and the
     rest start together, each still checking its own NO fill; a disproof
@@ -3424,9 +3431,9 @@ def execute_trades(client: Any, specs: list, dry_run: bool = False) -> list:
     round trip and must not use up the protection. The cost is paid once
     per process: usually the first pair's NO POST and mapping check (a few
     round trips, up to 7 s more when the ledger lags), and never more than
-    the budget. A stuck order POST likewise holds the rest back for at most
-    the budget (execute_trades itself still returns only when that POST
-    does).
+    the budget. A stalled order POST raises at the client's time limit
+    (config.KALSHI_REQUEST_TIMEOUT_SECONDS), and holds the rest back for at
+    most that or the budget, whichever is shorter.
 
     In dry_run mode, no orders are submitted. The function logs the intended
     trade — both legs in SUBMISSION order (NO leg first), with each leg's own

@@ -93,7 +93,7 @@ PROD_URL    = "https://api.elections.kalshi.com/trade-api/v2"
 # The production API key is NOT accepted here; it will return 401.
 SANDBOX_URL = "https://demo-api.kalshi.co/trade-api/v2"
 
-# ── Connection retries under the Kalshi client ───────────────────────────────
+# ── Connection retries and time limits under the Kalshi client ──────────────
 
 # How many times the Kalshi client's connection library (urllib3) opens a new
 # connection after one it could not open: refused, a DNS failure, a connect
@@ -108,6 +108,23 @@ KALSHI_CONNECT_RETRIES = 3
 # the single-shot position re-read, which has no retry of its own. A POST (an
 # order, a sale or a transfer) is never sent again, whatever this is.
 KALSHI_GET_RESENDS = 1
+
+# The longest every request to Kalshi waits, in seconds: (to open the
+# connection, TLS handshake included; for the reply). auth.build_client gives
+# every request the client sends these unless its caller sets its own.
+# Without a limit the connection library waits forever, so a connection that
+# dies without being closed (a Wi-Fi change, a dropped route) could block the
+# run for good: a filled NO leg would stay unhedged, and the live-run lock
+# held, until the scheduler's kill for a run it started, and with no end for
+# one started by hand or from the Trading tab. These limits are assumed to
+# count only time the Mac is awake, so a run on a sleeping Mac still stops
+# while it sleeps. The reply limit is the longest wait between two pieces of
+# the reply, not for the whole reply, so a large page that keeps arriving is
+# never cut off. A buy leg whose reply times out is an order whose outcome is
+# unknown: it is judged by the change in the position, like any other, and
+# never sent again. The live dashboard's own client passes its own limits,
+# LIVE_KALSHI_TIMEOUT_SECONDS, which are kept.
+KALSHI_REQUEST_TIMEOUT_SECONDS = (10, 60)
 
 # ── Filesystem paths ──────────────────────────────────────────────────────────
 
@@ -1756,13 +1773,15 @@ V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS = (1.0, 2.0, 4.0)
 # 2026-09-28). Three hundred seconds covers a first pair behind such reads
 # (~105 s to a verdict) plus two or three killed legs at that speed, and
 # dozens of killed legs at normal speed (operator decision, 2026-09-28). When
-# every position read fails, pairs take ~2 min each, so about 3 run alone
-# before the rest start: 7 pairs take ~10-13 min instead of ~2, and 30
+# every position read fails at once, pairs take ~2 min each, so about 3 run
+# alone before the rest start: 7 pairs take ~10-13 min instead of ~2, and 30
 # pairs ~15 min, inside the scheduler's four-hour
 # SCHEDULER_JOB_TIMEOUT_SECONDS even after the longest market fetch (about
-# 2 hours 30 minutes). A stuck order POST holds the other pairs back for at
-# most this long; execute_trades itself still returns only when that POST
-# does, since order POSTs carry no request timeout.
+# 2 hours 30 minutes). When every reply stalls instead, each retried read
+# takes about 13 minutes (KALSHI_REQUEST_TIMEOUT_SECONDS), so the first pair
+# alone outlasts this budget. A stalled order POST raises at the client's
+# time limit (KALSHI_REQUEST_TIMEOUT_SECONDS), and holds the other pairs
+# back for at most that or this budget, whichever is shorter.
 V2_MAPPING_CHECK_SERIAL_BUDGET_SECONDS = 300.0
 
 # How often, in seconds, trader.execute_trades looks at whether the pair

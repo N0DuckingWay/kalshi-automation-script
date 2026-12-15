@@ -33,14 +33,28 @@ Purpose:
     pairs, built from a throwaway RSA key made in the test, with every real
     network connection refused.
 
+    TestEveryRequestHasATimeLimit checks, on the same scripted connections,
+    that every request the client sends reaches urllib3 with
+    config.KALSHI_REQUEST_TIMEOUT_SECONDS unless its caller set its own (the
+    live dashboard's included), that an order whose reply stalls raises after
+    its one send, that a read whose reply stalls is sent once more and then
+    raises, that a NO leg whose order timed out is judged by the change in
+    its position (trader._execute_one, with make_spec from test_trader), and
+    that every connection carries the socket option that resets it when it
+    is closed (SO_LINGER on, with 0 seconds).
+
 Dependencies:
     Imports the kalshi_betting.auth, kalshi_betting._http,
-    kalshi_betting.config and kalshi_betting.trader modules (build_client is
-    called as auth.build_client, and its _HandshakeCheckedConnection and
+    kalshi_betting.config, kalshi_betting.live_dashboard and
+    kalshi_betting.trader modules (build_client is called as
+    auth.build_client, and its _HandshakeCheckedConnection and
     _HandshakeCheckedPool are checked and built on; _http.time.sleep is
-    patched in the retry tests; the retry counts are read from config; the
-    position reads trader._position_count and _position_count_once and the
-    unwind trader._rollback_no_leg run on the scripted connections), the
+    patched in the retry tests; the retry counts are read from config, and
+    auth.KALSHI_REQUEST_TIMEOUT_SECONDS is patched to make a stall short; the
+    position reads trader._position_count and _position_count_once, the
+    unwind trader._rollback_no_leg, a whole pair through trader._execute_one
+    and the live dashboard's live_dashboard._with_timeouts run on the
+    scripted connections), make_spec from tests/test_trader.py, the
     names verify_auth, read_account_balance, AccountBalance,
     _balance_cents_by_shard, _positions_value_cents and _dollar_str_to_cents
     from kalshi_betting.auth, TLSHandshakeError from kalshi_betting._http,
@@ -91,6 +105,9 @@ import json
 import logging
 import socket
 import ssl
+import struct
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -99,7 +116,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from kalshi_python_sync.exceptions import ApiException
 from urllib3 import poolmanager as urllib3_poolmanager
-from urllib3.connection import HTTPSConnection
+from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPSConnectionPool
 from urllib3.exceptions import (
     MaxRetryError,
@@ -111,7 +128,7 @@ from urllib3.exceptions import SSLError as Urllib3SSLError
 from urllib3.util import Retry
 from urllib3.util import connection as urllib3_socket_connect
 
-from kalshi_betting import _http, auth, config, trader
+from kalshi_betting import _http, auth, config, live_dashboard, trader
 from kalshi_betting._http import TLSHandshakeError
 from kalshi_betting.auth import (
     AccountBalance,
@@ -122,6 +139,8 @@ from kalshi_betting.auth import (
     verify_auth,
 )
 from kalshi_betting.config import DEFAULT_EXCHANGE_INDEX, PROD_URL, V2_ORDER_PATH
+
+from .test_trader import make_spec
 
 
 def _write_secrets(tmp_path, payload: dict):
@@ -895,6 +914,23 @@ class TestReadAccountBalance:
 _DROP = "drop"
 # A scripted step: the connection is refused, so nothing is sent on it
 _REFUSE = "refuse"
+# A scripted step: the server takes the request and never answers, keeping the connection open
+_STALL = "stall"
+# How long the scripted server holds a _STALL connection open before closing it
+_STALL_BACKSTOP_SECONDS = 5.0
+
+
+def _close_quietly(server):
+    """
+    Shut a stalled server end, ignoring one the test already closed.
+
+    Args:
+        server (socket.socket): The server end of a scripted connection.
+    """
+    try:
+        server.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 class _FailedHandshake:
@@ -1040,6 +1076,8 @@ class _Wire:
 
         bytes: the server's whole reply, after which it sends nothing more.
         _DROP: the server closes its sending side without replying.
+        _STALL: the server takes the request and never answers, with the
+            connection left open, so only the client's time limit ends the wait.
         _REFUSE: the connection is refused. urllib3's own connect step runs
             and raises what it raises for a closed port (the wire_for fixture
             refuses every real socket connection), and no pair is opened.
@@ -1066,6 +1104,13 @@ class _Wire:
         server_ends (list[socket.socket]): The server's end of each pair.
         connections (int): How many connections the client tried to open.
         manager: The client's urllib3 pool manager the wire is installed in.
+        pool_timeouts (list): The urllib3 Timeout each request reached the
+            pool with, one per try (a re-send counts again).
+        connect_timeouts (list): The connection's time limit, in seconds, as
+            each connection was opened (urllib3 sets it to the connect limit).
+        read_timeouts (list): The connection's time limit, in seconds, as each
+            reply was read (urllib3 sets it to the reply limit).
+        received (bytes): Everything the server received, as requests() reads it.
     """
 
     def __init__(self, client, steps: list) -> None:
@@ -1079,6 +1124,11 @@ class _Wire:
         self.steps = list(steps)
         self.server_ends: list[socket.socket] = []
         self.connections = 0
+        self.pool_timeouts: list = []
+        self.connect_timeouts: list = []
+        self.read_timeouts: list = []
+        self.received = b""
+        self.timers: list = []
         wire = self
 
         class _ScriptedTransport(HTTPSConnection):
@@ -1096,6 +1146,8 @@ class _Wire:
                 assert wire.steps, "the client opened a connection the script did not expect"
                 step = wire.steps.pop(0)
                 wire.connections += 1
+                # urllib3 has set the connection's time limit to the connect limit
+                wire.connect_timeouts.append(self.timeout)
                 if step == _REFUSE:
                     # urllib3's own connect step, whose socket connection the
                     # wire_for fixture refuses: it raises NewConnectionError
@@ -1123,13 +1175,24 @@ class _Wire:
                 """
                 assert self._answers, "the client sent a request the script did not expect"
                 answer = self._answers.pop(0)
+                # urllib3 has set the connection's time limit to the reply limit,
+                # which the real getresponse below puts on the socket
+                wire.read_timeouts.append(self.timeout)
                 if isinstance(answer, BaseException):
                     raise answer
                 if isinstance(answer, bytes):
                     self._server.sendall(answer)
-                if not self._answers:
+                if not self._answers and answer != _STALL:
                     # The server sends nothing more on this connection (on _DROP, not even a reply)
                     self._server.shutdown(socket.SHUT_WR)
+                if answer == _STALL:
+                    # Backstop: a client with no time limit gets the connection
+                    # closed after _STALL_BACKSTOP_SECONDS, so the test fails
+                    # (the wrong error) instead of hanging the suite
+                    timer = threading.Timer(_STALL_BACKSTOP_SECONDS, _close_quietly, (self._server,))
+                    timer.daemon = True
+                    wire.timers.append(timer)
+                    timer.start()
                 return super().getresponse()
 
         class _ScriptedConnection(auth._HandshakeCheckedConnection, _ScriptedTransport):
@@ -1139,6 +1202,16 @@ class _Wire:
             """build_client's HTTPS pool, opening scripted connections."""
 
             ConnectionCls = _ScriptedConnection
+
+            def urlopen(self, method, url, *args, **kwargs):
+                """
+                Note the time limit this try reached the pool with, then send it as urllib3 does.
+
+                Returns:
+                    urllib3.response.HTTPResponse: urllib3's own reply.
+                """
+                wire.pool_timeouts.append(kwargs.get("timeout"))
+                return super().urlopen(method, url, *args, **kwargs)
 
         self.manager = client.rest_client.pool_manager
         # The pool build_client installed, which the scripted one stands in for
@@ -1164,12 +1237,15 @@ class _Wire:
             except BlockingIOError:
                 pass
             server.setblocking(True)
+            self.received += data
             seen += [line.split(b" HTTP/1.1")[0].decode("ascii")
                      for line in data.split(b"\r\n") if line.endswith(b" HTTP/1.1")]
         return seen
 
     def close(self) -> None:
         """Close the client's pooled connections and the server's end of every pair."""
+        for timer in self.timers:
+            timer.cancel()
         self.manager.clear()
         for server in self.server_ends:
             server.close()
@@ -1521,3 +1597,198 @@ class TestClientSendsEachRequestOnce:
         assert wire.requests() == [self._BALANCE] * (sends_per_try + 1)
         # The second try came from api_call_with_retry, after its first pause
         slept.assert_called_once_with(_http._INITIAL_DELAY)
+
+
+# ---------------------------------------------------------------------------
+# Every request to Kalshi has a time limit (SW-02)
+# ---------------------------------------------------------------------------
+
+def _positions_reply(ticker: str, count: str) -> bytes:
+    """
+    Build a positions reply holding count contracts of one market.
+
+    Args:
+        ticker (str): The market.
+        count (str): The signed contract count, as the API sends it ("0" holds nothing).
+
+    Returns:
+        bytes: The whole HTTP reply.
+    """
+    return _reply("200 OK", {"market_positions": [{"ticker": ticker, "position_fp": count}],
+                             "cursor": None})
+
+
+def _limits(timeout) -> tuple:
+    """
+    Read a urllib3 Timeout as (seconds to connect, seconds for each wait for the reply, whole request).
+
+    Args:
+        timeout (urllib3.util.Timeout): What a request reached the pool with.
+
+    Returns:
+        tuple: The three limits; None where there is none.
+    """
+    return (timeout.connect_timeout, timeout.read_timeout, timeout.total)
+
+
+class TestEveryRequestHasATimeLimit:
+    """
+    SW-02: the Kalshi SDK hands urllib3 no time limit unless its caller passes
+    one, and urllib3 then waits forever, so a connection that dies without
+    being closed would block a run (a filled NO leg unhedged, the live-run
+    lock held). build_client gives every request the client sends
+    config.KALSHI_REQUEST_TIMEOUT_SECONDS (10 seconds to connect, 60 for each
+    wait for the reply) unless its caller sets its own, and resets a
+    connection it closes (SO_LINGER on, with 0 seconds), so nothing of a
+    request it gave up on is still sent afterwards. These tests read what
+    urllib3's pool and connection received, on the real client.
+    """
+
+    _BALANCE = "GET /trade-api/v2/portfolio/balance"
+    _ORDER = f"POST {V2_ORDER_PATH}"
+
+    def test_a_read_and_an_order_reach_urllib3_with_the_time_limit(self, built_client, wire_for):
+        """An SDK read and a signed order each reach the pool and the connection with the default limit."""
+        connect, read = config.KALSHI_REQUEST_TIMEOUT_SECONDS
+        # The values the notes and docstrings state: 10 seconds to connect, 60 for each wait
+        assert (connect, read) == (10, 60)
+        wire = wire_for(built_client, [_reply("200 OK", {"balance": 4242}),
+                                       _reply("201 Created", {"order": {"fill_count": "1"}})])
+        assert auth.read_shard_balances(built_client) == {DEFAULT_EXCHANGE_INDEX: 4242}
+        _http.signed_request_json(built_client, "POST", V2_ORDER_PATH, body={"count": "1"})
+        assert wire.requests() == [self._BALANCE, self._ORDER]
+        assert [_limits(t) for t in wire.pool_timeouts] == [(connect, read, None)] * 2
+        # What urllib3 put on each connection to open it and to read its reply
+        assert wire.connect_timeouts == [connect, connect]
+        assert wire.read_timeouts == [read, read]
+
+    @pytest.mark.parametrize("given, connect, read, total", [
+        pytest.param((3, 7), 3, 7, None, id="a (connect, read) pair"),
+        pytest.param(5, 5, 5, 5, id="seconds for the whole request"),
+    ])
+    def test_a_caller_s_own_limit_is_kept(self, built_client, wire_for, given, connect, read, total):
+        """A limit the caller passes reaches urllib3 in place of the default."""
+        wire = wire_for(built_client, [_reply("200 OK", {"balance": 1})])
+        built_client.rest_client.request("GET", f"{PROD_URL}/portfolio/balance", headers={},
+                                         _request_timeout=given)
+        (timeout,) = wire.pool_timeouts
+        assert timeout.total == total
+        assert wire.connect_timeouts == [connect]
+        # Seconds left of the whole request's limit, for a single number
+        assert wire.read_timeouts[0] == pytest.approx(read, abs=1)
+
+    @pytest.mark.parametrize("given", [
+        pytest.param(None, id="none given"),
+        pytest.param(0, id="zero, which the SDK reads as no limit"),
+        pytest.param((10,), id="a pair cut short, which the SDK ignores"),
+        pytest.param((0, 60), id="no seconds to connect"),
+        pytest.param((None, 60), id="a pair that limits only the reply"),
+        pytest.param(-1, id="seconds below 0, which urllib3 refuses"),
+        pytest.param(True, id="a bool, not a number of seconds"),
+    ])
+    def test_a_request_without_a_limit_the_sdk_applies_gets_the_default(
+        self, built_client, wire_for, given,
+    ):
+        """Anything the SDK would not turn into a time limit (no limit, or one urllib3 refuses) gets KALSHI_REQUEST_TIMEOUT_SECONDS."""
+        connect, read = config.KALSHI_REQUEST_TIMEOUT_SECONDS
+        wire = wire_for(built_client, [_reply("200 OK", {"balance": 1})])
+        built_client.rest_client.request("GET", f"{PROD_URL}/portfolio/balance", headers={},
+                                         _request_timeout=given)
+        assert [_limits(t) for t in wire.pool_timeouts] == [(connect, read, None)]
+
+    def test_closing_a_connection_resets_it(self, built_client):
+        """
+        Every connection the client opens carries SO_LINGER on with 0 seconds, beside urllib3's own option.
+
+        With it, closing a connection after a read timeout resets it instead of
+        delivering what is left of the request later. The scripted socket pairs
+        the other tests use never apply socket options, so this test reads the
+        setting where urllib3 keeps it, not its effect on the wire.
+        """
+        linger_reset = (socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        manager = built_client.rest_client.pool_manager
+        options = manager.connection_pool_kw["socket_options"]
+        assert options == [*HTTPConnection.default_socket_options, linger_reset]
+        # The pool urllib3 makes for the live site hands them to each connection (none is opened)
+        pool = manager.connection_from_url(PROD_URL)
+        assert type(pool) is auth._HandshakeCheckedPool
+        assert pool.conn_kw["socket_options"] == options
+
+    def test_the_live_dashboard_s_own_limit_still_wins(self, built_client, wire_for, monkeypatch):
+        """The dashboard's client passes its own limit on every read, and that one reaches urllib3."""
+        # A value unlike the default, so the test shows whose limit was used
+        monkeypatch.setattr(config, "LIVE_KALSHI_TIMEOUT_SECONDS", (4, 9))
+        client = live_dashboard._with_timeouts(built_client)
+        wire = wire_for(client, [_reply("200 OK", {"balance": 1})])
+        _http.fetch_json_page(client.get_balance_without_preload_content)
+        assert [_limits(t) for t in wire.pool_timeouts] == [(4, 9, None)]
+        assert wire.connect_timeouts == [4]
+        assert wire.read_timeouts == [9]
+
+    def test_an_order_whose_reply_stalls_raises_after_one_send(self, built_client, wire_for, monkeypatch):
+        """The POST goes out once, the reply never comes, and the limit ends the wait with no second send."""
+        monkeypatch.setattr(auth, "KALSHI_REQUEST_TIMEOUT_SECONDS", (10, 0.2))
+        spare = _reply("201 Created", {"order": {"fill_count": "1"}})
+        wire = wire_for(built_client, [_STALL, spare])
+        started = time.monotonic()
+        with pytest.raises(ReadTimeoutError):
+            _http.signed_request_json(built_client, "POST", V2_ORDER_PATH, body={"count": "1"})
+        # The 0.2-second limit, not a wait for ever
+        assert time.monotonic() - started < 5
+        assert wire.requests() == [self._ORDER]
+        assert wire.connections == 1
+        assert wire.steps == [spare]
+        assert wire.read_timeouts == [0.2]
+
+    def test_a_read_whose_reply_stalls_is_sent_once_more_then_raises(
+        self, built_client, wire_for, monkeypatch,
+    ):
+        """urllib3 sends the GET once more at once; when that reply stalls too, the read raises."""
+        monkeypatch.setattr(auth, "KALSHI_REQUEST_TIMEOUT_SECONDS", (10, 0.2))
+        spare = _reply("200 OK", {"balance": 1})
+        wire = wire_for(built_client, [_STALL, _STALL, spare])
+        with pytest.raises(MaxRetryError) as error:
+            auth.read_shard_balances(built_client)
+        assert isinstance(error.value.reason, ReadTimeoutError)
+        assert wire.requests() == [self._BALANCE] * 2
+        assert wire.connections == 2
+        assert wire.steps == [spare]
+        # A read that times out is one api_call_with_retry tries again, with its pauses
+        assert _http._is_transient_network_error(error.value)
+
+    @pytest.mark.parametrize("held_after, status, after", [
+        pytest.param("-5", "rolled_back", [f"POST {V2_ORDER_PATH}"],
+                     id="the order had filled: the NO leg is unwound"),
+        pytest.param("0", "failed", ["GET /trade-api/v2/portfolio/positions?ticker=TICK-B"],
+                     id="the order had not filled: the ledger is read once more"),
+    ])
+    def test_a_no_leg_whose_reply_stalls_is_judged_by_its_position(
+        self, built_client, wire_for, monkeypatch, held_after, status, after,
+    ):
+        """The NO leg's POST times out, is never sent again, and the change in its position decides."""
+        monkeypatch.setattr(auth, "KALSHI_REQUEST_TIMEOUT_SECONDS", (10, 0.2))
+        # The NO-leg mapping is already confirmed, so its check reads nothing here
+        monkeypatch.setattr(trader, "_V2_NO_MAPPING_CONFIRMED", True)
+        # The ledger-lag pause before the re-read is skipped
+        monkeypatch.setattr(trader.time, "sleep", lambda seconds: None)
+        unwound = _reply("201 Created", {"order": {"order_id": "ord-1", "fill_count": 5,
+                                                   "remaining_count": 0, "ts_ms": 1_700_000_000_000}})
+        wire = wire_for(built_client, [
+            _positions_reply("TICK-B", "0"),       # the NO leg's market before the pair
+            _positions_reply("TICK-A", "0"),       # the YES leg's market before the pair
+            _STALL,                                # the NO leg's order: no reply
+            _positions_reply("TICK-B", held_after),
+            unwound if status == "rolled_back" else _positions_reply("TICK-B", "0"),
+        ])
+        result = trader._execute_one(built_client, make_spec(x=5))
+        assert result.status == status
+        # The order's reply was cut off by the 0.2-second limit, not the backstop
+        assert "Read timed out" in result.error, result.error
+        assert wire.read_timeouts[2] == 0.2
+        positions = "GET /trade-api/v2/portfolio/positions?ticker="
+        assert wire.requests() == [f"{positions}TICK-B", f"{positions}TICK-A", self._ORDER,
+                                   f"{positions}TICK-B", *after]
+        # The NO leg's order reached the server once; any other POST is the unwind
+        assert wire.received.count(b'"time_in_force": "fill_or_kill"') == 1
+        assert wire.received.count(b'"reduce_only": true') == (1 if status == "rolled_back" else 0)
+        assert wire.steps == []
