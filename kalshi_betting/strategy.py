@@ -105,7 +105,8 @@ class TradeSpec:
         y (int): Contracts bought on market_b.
         total_cost (float): What the contracts cost in dollars, fees left out.
         total_cost_with_fees (float): total_cost plus both legs' fees, at the fill prices.
-        min_payoff (float): Profit if the trade wins, after fees; above 0 on every spec returned.
+        min_payoff (float): Profit if the trade wins, after fees; above config.PRICE_EPSILON
+            (a millionth of a dollar) on every spec returned, so never a win of exactly nothing.
         profit_ratio (float): Win profit over contract cost; used to rank trades, not to size them.
         days_to_close (int): Days until the later market closes, at least 1.
         monthly_profit_ratio (float): profit_ratio scaled to 30 days; the ranking key.
@@ -433,8 +434,9 @@ def _evaluate_size(
     kelly_b = net_spread / (price_a + price_b + fee_approx)
 
     # f* > 0 means positive EV under the CONTINUOUS fee approximation. Exact
-    # fees can still leave a boundary spec slightly EV-negative at small n;
-    # compute_trade's min_payoff > 0 check bounds that, it does not remove it.
+    # fees can still leave a boundary spec slightly EV-negative at small n:
+    # compute_trade checks only that the exact-fee win pays more than
+    # nothing, not the expected value at the exact fees.
     kelly_fraction = p - q / kelly_b
     if kelly_fraction <= 0:
         # No positive EV once fees are counted
@@ -1056,9 +1058,12 @@ def compute_trade(
         # shrink once more at these prices. n only falls, so this ends.
         priced_n = n
 
-    # Exact-fee win payoff; ceiling rounding can erase it at small n
+    # Exact-fee win payoff; ceiling rounding can erase it at small n. The
+    # tiny tolerance treats float noise above 0 as 0, as _spec_at_count's
+    # payoff check does: one pair at 0.01 + 0.97 with a 1-cent fee on each
+    # leg wins exactly nothing, which evaluates to 1.7e-17 dollars
     min_payoff = n * (1.0 - price_a - price_b) - fee_a - fee_b
-    if min_payoff <= 0:
+    if min_payoff <= PRICE_EPSILON:
         _log_no_size(pair, settings, level=info)
         _log_no_add_on(pair, holds_kelly_share=False,
                        portfolio_value_cents=portfolio_value_cents, level=info)

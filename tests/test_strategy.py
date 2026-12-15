@@ -1434,7 +1434,7 @@ class TestComputeTradeQuiet:
         assert source.count(trade_line) == 1
         info = "info = logging.DEBUG if quiet else logging.INFO"
         assert source.count(info) == 1
-        no_size_call = ("    if min_payoff <= 0:\n"
+        no_size_call = ("    if min_payoff <= PRICE_EPSILON:\n"
                         "        _log_no_size(pair, settings, level=info)\n")
         assert source.count(no_size_call) == 1
         no_size_line = ('        logging.log(level, "No size fits \'%s\' this run at %s", '
@@ -5116,7 +5116,7 @@ class TestTimeSeriesKellyParity:
         budget = ("budget_dollars = kelly_budget(portfolio_value_cents / 100.0, "
                   "kelly_fraction_capped, cash)")
         assert source.count(budget) == 1
-        refusal = ("    if min_payoff <= 0:\n"
+        refusal = ("    if min_payoff <= PRICE_EPSILON:\n"
                    "        _log_no_size(pair, settings, level=info)\n"
                    "        _log_no_add_on(pair, holds_kelly_share=False,\n"
                    "                       portfolio_value_cents=portfolio_value_cents, "
@@ -5161,13 +5161,14 @@ class TestTimeSeriesKellyParity:
             assert mutant != source, name
             assert _add_on_sizing_problems(mutant), name
         refusals = {
-            "a silent refusal": source.replace(refusal, "    if min_payoff <= 0:\n"),
+            "a silent refusal": source.replace(refusal, "    if min_payoff <= PRICE_EPSILON:\n"),
             # With per-category k on, a new pair no size fits there would
             # then be turned down with no line
             "a size turned down naming no k": source.replace(
                 refusal, refusal.replace(unnamed, "")),
             "the no-size line after the add-on line": source.replace(
-                refusal, "    if min_payoff <= 0:\n" + refusal.split(unnamed)[1] + unnamed),
+                refusal, "    if min_payoff <= PRICE_EPSILON:\n"
+                + refusal.split(unnamed)[1] + unnamed),
             "the no-size line before the k is checked": source.replace(
                 no_k, unnamed.replace("        ", "            ") + no_k),
             "the no-size line handed no settings": source.replace(
@@ -6947,8 +6948,9 @@ class TestKellyRiskIncludesFees:
         # guarantee as "positive EV on the spec's own fields". Accepted at
         # n = 31, yet p*min_payoff - q*total_cost_with_fees is a quarter-cent
         # NEGATIVE, entirely because the exact per-leg fee is ceiling-rounded
-        # above fee_per_pair_approx. compute_trade's min_payoff > 0 check bounds
-        # this regime; it does not eliminate it. Both books have no width, so
+        # above fee_per_pair_approx. compute_trade's check that the exact-fee
+        # win pays more than nothing bounds this regime; it does not
+        # eliminate it. Both books have no width, so
         # the mid spread is the YES-ask gap 0.13.
         pair = make_pair(pA=0.31, pB=0.44, nA=0.69, nB=0.56,
                          pair_type="time_series")
@@ -6963,6 +6965,84 @@ class TestKellyRiskIncludesFees:
         price_a, price_b = leg_prices(spec.pair)
         approx_fee = fee_per_pair_approx(price_a, price_b) * spec.x
         assert approx_fee < spec.total_cost_with_fees - spec.total_cost
+
+    @staticmethod
+    def _zero_payoff_case(depth: str, *, no_ask: str = "0.97") -> tuple:
+        """
+        Price a pair with a YES ask of 0.01 through enrichment, off hand-built order books.
+
+        Market A's NO bid 0.99 is the YES leg's ask of 0.01, and market B's
+        YES bid (1 - no_ask) is the NO leg's ask of no_ask, each holding
+        `depth` contracts. Each market's YES bid equals its YES ask, so both
+        books have no width and the mid spread is the gap between the two
+        YES asks (0.02 at the default NO ask). Tier floors are off and the
+        band is 0-1, so no spread rule refuses the pair.
+
+        Args:
+            depth (str): The contracts on each leg's one level.
+            no_ask (str): The NO leg's ask in dollars.
+
+        Returns:
+            tuple: (the priced CandidatePair, the LiveSettings it was priced
+                with: k 0.40, a 20% size cap).
+        """
+        early = datetime(2027, 3, 1, tzinfo=UTC)
+        yes_b = f"{1.0 - float(no_ask):.4f}"
+        pair = CandidatePair(
+            market_a=SimpleNamespace(ticker="EARLY", close_time=early),
+            market_b=SimpleNamespace(ticker="LATE", close_time=early + timedelta(days=10)),
+            pA=0.01, pB=float(yes_b), nA=0.99, nB=float(no_ask), tradeable=True,
+            canonical_title="exactly-zero pair", pair_type="time_series")
+        ob_a = {"no": [["0.99", depth]], "yes": [["0.01", "100"]]}
+        ob_b = {"yes": [[yes_b, depth]], "no": [[no_ask, "50"]]}
+        settings = LiveSettings(tier_floors=False, spread_band=(0.0, 1.0),
+                                interval_discount=0.40, size_cap=0.20)
+        priced, refused = scanner._enrich_pair(pair, ob_a, ob_b, 100_000, settings=settings,
+                                               cash_cents=None, log=_silent)
+        assert refused is None
+        return priced, settings
+
+    def test_a_win_that_pays_exactly_nothing_forms_no_spec(self):
+        # One pair at 0.01 + 0.97 costs $0.98, and each leg's fee rounds up to
+        # a cent, so a win pays exactly nothing, which float evaluates a hair
+        # above zero. At k 0.40 the chance of profit is 1 - 0.40 x 0.02 =
+        # 0.992, and Kelly at the approximate fee still wants the pair, so
+        # the book's one contract would be bought to lose $1.00 in the
+        # in-between cell and win nothing otherwise
+        assert 1 * (1.0 - 0.01 - 0.97) - 0.01 - 0.01 > 0
+        priced, settings = self._zero_payoff_case("1")
+        assert priced.mid_spread == pytest.approx(0.02)
+        assert strategy._kelly_p_at(priced, 0.40) == pytest.approx(0.992)
+        assert compute_trade(priced, 100_000, settings=settings, quiet=True) is None
+        # Control: with 2 contracts on the book a win pays $0.02, and the
+        # trade is sized
+        priced, settings = self._zero_payoff_case("2")
+        spec = compute_trade(priced, 100_000, settings=settings, quiet=True)
+        assert spec is not None and spec.x == 2
+        assert spec.min_payoff == pytest.approx(0.02)
+
+    def test_the_check_reads_the_count_left_after_the_cash_shrink(self):
+        # 5 contracts on the book; the sizer picks 2 pairs, which win $0.02
+        # but cost $1.98 with fees. With $1.98 of cash they are bought; with
+        # $1.97 the cash shrink drops to 1 pair, whose win pays nothing
+        priced, settings = self._zero_payoff_case("5")
+        spec = compute_trade(priced, 100_000, settings=settings, cash_cents=198, quiet=True)
+        assert spec is not None and spec.x == 2
+        assert spec.total_cost_with_fees == pytest.approx(1.98)
+        assert compute_trade(priced, 100_000, settings=settings, cash_cents=197,
+                             quiet=True) is None
+
+    def test_a_win_of_a_hundredth_of_a_cent_is_still_sized(self):
+        # The tolerance takes off float noise only: a NO ask of 0.9699 leaves
+        # one pair a real win of $0.0001 after its two 1-cent fees, the
+        # smallest a win can be on a whole-contract, hundredth-of-a-cent book.
+        # Its expected value at the exact fees is still negative (the DR-62
+        # residual: compute_trade checks the win, not the expected value), so
+        # this pins only that a real win is never mistaken for noise
+        priced, settings = self._zero_payoff_case("1", no_ask="0.9699")
+        spec = compute_trade(priced, 100_000, settings=settings, quiet=True)
+        assert spec is not None and spec.x == 1
+        assert spec.min_payoff == pytest.approx(0.0001, abs=1e-12)
 
     def test_all_three_sizers_agree_by_value(self):
         # CLAUDE.md's AST pins cover WHICH helper each sizer calls, never the
