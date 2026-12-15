@@ -1429,7 +1429,7 @@ class TestEnsureShardCollateral:
         # retries _submit_sale_v2
         for fn in (trader._execute_one, trader._rollback_no_leg, trader._send_unwind,
                    trader._sell_leg,
-                   trader._sell_lone, trader._sell_pair, trader._sell_one,
+                   trader._sell_lone, trader._sell_pair, trader._sell_one, trader._sell_plan,
                    trader.sell_positions):
             assert not _calls_retry_wrapper(fn), (
                 f"{fn.__name__} must not wrap an order submission in "
@@ -2926,7 +2926,8 @@ class TestTheUnwindsOneFollowUp:
              if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "sleep"]
         ) == 1
         # Only the unwind passes part_fill_ok
-        for fn in (trader._execute_one, trader._sell_leg, trader._sell_one):
+        for fn in (trader._execute_one, trader._execute_legs, trader._sell_leg,
+                   trader._sell_one, trader._sell_plan):
             assert "part_fill_ok" not in inspect.getsource(fn), fn.__name__
 
     def test_only_the_unwind_logs_a_part_fill_at_warning(self, caplog):
@@ -4700,6 +4701,209 @@ class TestAPairIsSentOnlyWithBothStartingPositions:
         for name, line in refusals.items():
             assert reads[name] < line < first_other_step
         assert refusals["before_no"] < reads["before_yes"]
+
+
+class TestTheWriteFlags:
+    """_PairWrites.sent and _SaleWrites.sent turn True only once a place on
+    the write pacer has been given, and the order's POST follows at once; a
+    place that was never given (the pacer raised) leaves them False."""
+
+    def test_a_pair_starts_with_nothing_sent(self):
+        assert trader._PairWrites(MagicMock()).sent is False
+
+    def test_a_hedge_place_alone_counts_as_sent(self):
+        # With no held place (no NO leg's place taken), hedge() takes the
+        # hedge lane, and an order follows it
+        pacer = MagicMock()
+        pacer.acquire_hedge.return_value = 0.25
+        writes = trader._PairWrites(pacer)
+        assert writes.hedge() == 0.25
+        assert writes.sent is True
+        pacer.acquire_with_hold.assert_not_called()
+
+    def test_an_opening_place_never_given_sends_nothing(self):
+        pacer = MagicMock()
+        pacer.acquire_with_hold.side_effect = RuntimeError("pacer broke")
+        writes = trader._PairWrites(pacer)
+        with pytest.raises(RuntimeError):
+            writes.opening()
+        assert writes.sent is False
+
+    def test_an_opening_place_given_counts_as_sent(self):
+        pacer = MagicMock()
+        pacer.acquire_with_hold.return_value = (0.5, MagicMock())
+        writes = trader._PairWrites(pacer)
+        assert writes.opening() == 0.5
+        assert writes.sent is True
+
+    def test_a_sale_place_never_given_sends_nothing(self):
+        pacer = MagicMock()
+        pacer.acquire.side_effect = RuntimeError("pacer broke")
+        writes = trader._SaleWrites(pacer)
+        assert writes.sent is False
+        with pytest.raises(RuntimeError):
+            writes.take()
+        assert writes.sent is False
+
+    def test_a_sale_place_given_counts_as_sent(self):
+        pacer = MagicMock()
+        pacer.acquire.return_value = 0.125
+        writes = trader._SaleWrites(pacer)
+        assert writes.take() == 0.125
+        assert writes.sent is True
+
+
+class TestEachPairSaysWhetherItSent:
+    """A pair's TradeResult says whether it sent an order (sent): True once
+    any order of the pair took its place on the write pacer, which it does
+    just before its POST, one whose POST raised included; False when the pair
+    was stopped before its first order. _execute_one reads it off the pair's
+    _PairWrites when the pair ends, so no path that ends a pair sets it, and
+    a refusal added later reads "not sent" with nothing to remember. The
+    defaults server's attention warning relies on it: a clean run clears the
+    warning only when a pair or a sale it lists sent an order."""
+
+    @pytest.fixture
+    def post(self, monkeypatch):
+        """Mock of signed_request_json as imported into trader's namespace."""
+        mock = MagicMock()
+        monkeypatch.setattr(trader, "signed_request_json", mock)
+        return mock
+
+    @pytest.fixture
+    def pacer(self, monkeypatch):
+        """The shared write pacer, wrapped so every place taken is counted."""
+        spy = MagicMock(wraps=trader._ORDER_WRITE_PACER)
+        monkeypatch.setattr(trader, "_ORDER_WRITE_PACER", spy)
+        return spy
+
+    @pytest.fixture(autouse=True)
+    def _no_pauses(self, monkeypatch):
+        """The ledger re-reads' and the unwind follow-up's pauses, skipped."""
+        monkeypatch.setattr(trader.time, "sleep", lambda s: None)
+
+    @staticmethod
+    def _places(pacer) -> int:
+        """Every place the pair took on the write pacer."""
+        return (pacer.acquire_with_hold.call_count + pacer.acquire_hedge.call_count
+                + pacer.acquire.call_count)
+
+    @pytest.mark.parametrize(
+        "replies, positions, status",
+        [
+            pytest.param([v2_resp(5), v2_resp(5)], None, "executed", id="executed"),
+            # The NO leg's fill-or-kill order filled nothing: a 2xx reply
+            # counting no fill, and Kalshi's HTTP 409 kill
+            pytest.param([v2_resp(0)], None, "failed", id="no-leg-unfilled"),
+            pytest.param([fok_kill_error()], None, "failed", id="no-leg-killed"),
+            pytest.param([v2_resp(5), v2_resp(0), v2_resp(5)], None, "rolled_back",
+                         id="rolled-back"),
+            pytest.param([v2_resp(5), v2_resp(0), v2_resp(0), v2_resp(0)], None,
+                         "rollback_failed", id="rollback-failed"),
+            # The YES leg's POST raised and the read after it failed
+            pytest.param([v2_resp(5), TimeoutError("timeout")],
+                         (None, None, RuntimeError("lookup failed")), "manual_review",
+                         id="manual-review"),
+            # The NO leg's POST raised and the position never moved: the
+            # order may have reached Kalshi, so it counts as sent
+            pytest.param(TimeoutError("timeout"), None, "failed", id="no-post-raised"),
+            pytest.param([v2_resp(5), TimeoutError("timeout")], (None, None, ("TICK-A", 5)),
+                         "executed", id="yes-post-raised"),
+        ],
+    )
+    def test_a_pair_that_took_a_place_for_an_order_says_it_sent(
+        self, post, pacer, v2_mapping_confirmed, replies, positions, status,
+    ):
+        post.side_effect = replies
+        client = (flat_positions_client() if positions is None else MagicMock(
+            get_positions_without_preload_content=positions_seq(*positions)))
+        result = _execute_one(client, make_spec())
+        assert result.status == status
+        assert result.sent is True
+        assert post.call_count >= 1 and self._places(pacer) >= 1
+
+    def test_a_pair_with_an_unread_starting_position_sent_nothing(self, post, pacer):
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            RuntimeError("down")))
+        result = _execute_one(client, make_spec())
+        assert (result.status, result.sent) == ("failed", False)
+        assert result.error.startswith("not sent: the position on TICK-B")
+        post.assert_not_called()
+        assert self._places(pacer) == 0
+
+    def test_an_add_on_that_no_longer_matches_its_held_pair_sent_nothing(
+        self, post, pacer, v2_mapping_confirmed,
+    ):
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            ("TICK-B", -20), ("TICK-A", 30)))
+        result = _execute_one(client, make_add_on_spec())
+        assert (result.status, result.sent) == ("failed", False)
+        assert result.error.startswith("not sent: this does not match the held pair")
+        post.assert_not_called()
+        assert self._places(pacer) == 0
+
+    def test_a_pair_stopped_by_an_earlier_disproof_sent_nothing(
+        self, post, pacer, monkeypatch,
+    ):
+        monkeypatch.setattr(trader, "_V2_NO_MAPPING_DISPROVEN", True)
+        result = _execute_one(flat_positions_client(), make_spec())
+        assert (result.status, result.sent) == ("failed", False)
+        assert result.error.startswith("NO leg not sent:")
+        post.assert_not_called()
+        assert self._places(pacer) == 0
+
+    def test_execute_trades_keeps_each_pair_s_flag(self, post, v2_mapping_confirmed):
+        # The first pair is sent and filled; the second adds to a held pair
+        # that no longer matches, so it is stopped before its first order
+        post.side_effect = [v2_resp(5), v2_resp(5)]
+        sent_spec = make_spec(title="sent")
+        refused = make_add_on_spec()
+        refused.pair.market_a.ticker = "TICK-C"
+        refused.pair.market_b.ticker = "TICK-D"
+        readings = {"TICK-A": 0, "TICK-B": 0, "TICK-C": 30, "TICK-D": -20}
+        client = MagicMock(get_positions_without_preload_content=MagicMock(
+            side_effect=lambda **kw: positions_resp(kw["ticker"], readings[kw["ticker"]])))
+        results = execute_trades(client, [sent_spec, refused], dry_run=False)
+        assert [(r.status, r.sent) for r in results] == [("executed", True), ("failed", False)]
+
+    def test_a_dry_run_pair_sent_nothing(self, post, pacer):
+        [result] = execute_trades(MagicMock(), [make_spec()], dry_run=True)
+        assert (result.status, result.sent) == ("simulated", False)
+        post.assert_not_called()
+
+    def test_a_pair_whose_worker_raised_counts_as_sent(self, monkeypatch):
+        # What it sent before the raise is unknown, so it is not taken as
+        # sending nothing
+        def boom(client, spec):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(trader, "_execute_one", boom)
+        [result] = execute_trades(MagicMock(), [make_spec()], dry_run=False)
+        assert (result.status, result.sent) == ("manual_review", True)
+
+    def test_no_path_that_ends_a_pair_or_a_sale_sets_it_by_hand(self):
+        # The flag is copied from the pacer places in one statement each in
+        # _execute_one and _sell_one; nothing below them names it, so a new
+        # refusal cannot forget it
+        def assignments(fn) -> list[str]:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            return [ast.unparse(node) for node in ast.walk(tree)
+                    if isinstance(node, ast.Assign)
+                    and any(isinstance(t, ast.Attribute) and t.attr == "sent"
+                            for t in node.targets)]
+
+        def keywords(fn) -> list[str]:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            return [kw.arg for node in ast.walk(tree) if isinstance(node, ast.Call)
+                    for kw in node.keywords if kw.arg == "sent"]
+
+        assert assignments(trader._execute_one) == ["result.sent = writes.sent"]
+        assert assignments(trader._sell_one) == ["result.sent = writes.sent"]
+        for fn in (trader._execute_legs, trader._unread_start_refusal, trader._rollback_no_leg,
+                   trader._send_unwind, trader._sell_plan, trader._sell_lone,
+                   trader._sell_pair, trader._sell_leg, trader._sale_result,
+                   trader._simulate_sale):
+            assert assignments(fn) == [] and keywords(fn) == [], fn.__name__
 
 
 class TestHeldPositionWords:
@@ -8609,7 +8813,7 @@ class TestSaleOrdersAreSentOnce:
     """Syntax-tree checks: a sale order is one POST after one pacer place,
     never retried, and the sale path never reads a reply as a buy leg's."""
 
-    _SALE_FUNCTIONS = ("sell_positions", "_sell_one", "_sell_lone", "_sell_pair",
+    _SALE_FUNCTIONS = ("sell_positions", "_sell_one", "_sell_plan", "_sell_lone", "_sell_pair",
                        "_simulate_sale", "_sell_leg", "_submit_sale_v2", "_sale_fill_count",
                        "_plan_holding", "_held_note", "_holding_problem")
 
@@ -8619,18 +8823,27 @@ class TestSaleOrdersAreSentOnce:
                 if isinstance(node, ast.Call)]
 
     def test_submit_sale_v2_makes_one_post_after_one_pacer_place(self):
+        # The place is the caller's pace, a required keyword with no default,
+        # so no sale order can be sent without one
         calls = self._calls(trader._submit_sale_v2)
         posts = [c for c in calls
                  if isinstance(c.func, ast.Name) and c.func.id == "signed_request_json"]
-        places = [c for c in calls
-                  if isinstance(c.func, ast.Attribute) and c.func.attr == "acquire"
-                  and isinstance(c.func.value, ast.Name)
-                  and c.func.value.id == "_ORDER_WRITE_PACER"]
+        places = [c for c in calls if isinstance(c.func, ast.Name) and c.func.id == "pace"]
         assert len(posts) == 1 and len(places) == 1
         assert places[0].lineno < posts[0].lineno
         tree = ast.parse(textwrap.dedent(inspect.getsource(trader._submit_sale_v2)))
         assert not any(isinstance(node, (ast.For, ast.While, ast.Try)) for node in ast.walk(tree))
         assert not _calls_retry_wrapper(trader._submit_sale_v2)
+        pace = inspect.signature(trader._submit_sale_v2).parameters["pace"]
+        assert pace.kind is inspect.Parameter.KEYWORD_ONLY
+        assert pace.default is inspect.Parameter.empty
+        # The one pace every sale order gets: its sale's _SaleWrites.take, one
+        # place in turn on the shared pacer
+        take = self._calls(trader._SaleWrites.take)
+        assert [ast.unparse(c.func) for c in take] == ["self._pacer.acquire"]
+        built = [ast.unparse(c) for c in self._calls(trader._sell_one)
+                 if isinstance(c.func, ast.Name) and c.func.id == "_SaleWrites"]
+        assert built == ["_SaleWrites(_ORDER_WRITE_PACER)"]
 
     def test_only_submit_sale_v2_posts_on_the_sale_path(self):
         for name in self._SALE_FUNCTIONS:
@@ -8646,3 +8859,122 @@ class TestSaleOrdersAreSentOnce:
             called = {c.func.id for c in self._calls(getattr(trader, name))
                       if isinstance(c.func, ast.Name)}
             assert not called & {"_v2_fill_status", "_submit_order_v2"}, name
+
+
+class TestEachSaleSaysWhetherItSent:
+    """A sale's SaleResult says whether a sale order of it went out (sent):
+    True once one took its place on the write pacer (_SaleWrites.take), which
+    it does just before its POST, one whose POST raised included; False when
+    the sale was stopped before its first order. _sell_one reads it off the
+    sale's _SaleWrites when the sale ends, so no path that ends a sale sets
+    it. A "not_sold" sale can be either: an order that filled nothing sent
+    one, a refused plan sent none."""
+
+    @pytest.fixture(autouse=True)
+    def _no_pauses(self, monkeypatch):
+        """The ledger re-reads' pauses, skipped."""
+        monkeypatch.setattr(trader.time, "sleep", lambda s: None)
+
+    @staticmethod
+    def _lone() -> seller.SalePlan:
+        """A lone held YES on KX-A (5 contracts) whose partner has paid out."""
+        return _sale_plan((_held("KX-A", "yes"), [[0.45, 10]]), partner=_paid_out("KX-P", "no"))
+
+    @staticmethod
+    def _sell(monkeypatch, exchange, plans, *, dry_run=False) -> list:
+        """Run sell_positions as TestSellPositions does, checking each flag against the pacer.
+
+        Plans are sold one at a time, so each plan's places are the pacer
+        places recorded between its first event and the next plan's.
+        """
+        results = []
+        for plan in plans:
+            start = len(exchange.events)
+            [result] = TestSellPositions._sell(monkeypatch, exchange, [plan], dry_run=dry_run)
+            places = [e for e in exchange.events[start:] if e == ("pace",)]
+            # The flag says exactly whether this sale took a place
+            assert result.sent is bool(places)
+            results.append(result)
+        return results
+
+    @pytest.mark.parametrize(
+        "positions, options, status",
+        [
+            pytest.param({"KX-A": 5}, {}, "sold", id="sold"),
+            # The order went out and filled nothing
+            pytest.param({"KX-A": 5}, {"fills": {"KX-A": 0}}, "not_sold", id="filled-nothing"),
+            # The POST raised after the fill; the account says what sold
+            pytest.param({"KX-A": 5}, {"reply": {"KX-A": "raise"}}, "sold", id="post-raised"),
+            # An HTTP 400: the POST raised and nothing filled
+            pytest.param({"KX-A": 5}, {"reply": {"KX-A": "error"}}, "not_sold",
+                         id="post-refused"),
+            # The reply does not say how many sold and the account cannot be
+            # read after the order: the count is unknown
+            pytest.param({"KX-A": 5}, {"reply": {"KX-A": "no-fill-count"},
+                                       "unreadable": {"KX-A"}}, "manual_review",
+                         id="count-unknown"),
+        ],
+    )
+    def test_a_lone_sale_that_took_a_place_for_its_order_says_it_sent(
+        self, monkeypatch, positions, options, status,
+    ):
+        exchange = _SaleExchange(positions, **options)
+        [result] = self._sell(monkeypatch, exchange, [self._lone()])
+        assert (result.status, result.sent) == (status, True)
+        assert len(exchange.bodies) == 1
+
+    def test_a_pair_sale_says_it_sent(self, monkeypatch):
+        exchange = _SaleExchange({"KX-A": 5, "KX-B": -5})
+        [result] = self._sell(monkeypatch, exchange, [_pair_plan()])
+        assert (result.status, result.sent) == ("sold", True)
+
+    @pytest.mark.parametrize(
+        "positions, options, error",
+        [
+            # A held market no longer holds what the plan was made on
+            pytest.param({"KX-A": 3}, {}, "not sent: KX-A now holds 3 YES contracts;"
+                         " the plan holds 5 YES contracts", id="holding-changed"),
+            pytest.param({"KX-A": 5}, {"down": {"KX-A"}},
+                         "not sent: the position on KX-A could not be read",
+                         id="holding-unread"),
+        ],
+    )
+    def test_a_sale_refused_before_its_order_sent_nothing(
+        self, monkeypatch, positions, options, error,
+    ):
+        exchange = _SaleExchange(positions, **options)
+        [result] = self._sell(monkeypatch, exchange, [self._lone()])
+        assert (result.status, result.error, result.sent) == ("not_sold", error, False)
+        assert exchange.bodies == []
+
+    def test_a_sale_stopped_by_an_earlier_disproof_sent_nothing(self, monkeypatch):
+        monkeypatch.setattr(trader, "_V2_NO_MAPPING_DISPROVEN", True)
+        exchange = _SaleExchange({"KX-A": 5})
+        [result] = self._sell(monkeypatch, exchange, [self._lone()])
+        assert (result.status, result.sent) == ("not_sold", False)
+        assert result.error == "not sent: V2 NO-leg mapping disproven earlier in this run"
+
+    def test_a_plan_whose_orders_cannot_be_built_sent_nothing(self, monkeypatch):
+        three = _sale_plan((_held("KX-A", "yes"), [[0.45, 10]]),
+                           (_held("KX-B", "no"), [[0.50, 10]]),
+                           (_held("KX-C", "yes"), [[0.40, 10]]))
+        exchange = _SaleExchange({"KX-A": 5, "KX-B": -5, "KX-C": 5})
+        [result] = self._sell(monkeypatch, exchange, [three])
+        assert (result.status, result.sent) == ("not_sold", False)
+        assert result.error == "not sent: it has 3 held markets, not 1 or 2"
+
+    def test_a_dry_run_sale_sent_nothing(self, monkeypatch):
+        exchange = _SaleExchange({"KX-A": 5, "KX-B": -5})
+        [result] = self._sell(monkeypatch, exchange, [_pair_plan()], dry_run=True)
+        assert (result.status, result.sent) == ("simulated", False)
+
+    def test_a_sale_an_unexpected_error_stopped_counts_as_sent(self, monkeypatch):
+        # What it sent before the error is unknown, so it is not taken as
+        # sending nothing
+        def broken(client, plan, writes, *, dry_run):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(trader, "_sell_plan", broken)
+        [result] = TestSellPositions._sell(monkeypatch, _SaleExchange({"KX-A": 5}),
+                                           [self._lone()])
+        assert (result.status, result.sent) == ("manual_review", True)

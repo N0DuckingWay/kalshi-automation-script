@@ -108,6 +108,10 @@ Purpose:
     selling). A Kelly trim may sell only part of what a market holds; its
     legs then carry the holding apart from the count to sell (_plan_holding).
 
+    Each pair's TradeResult and each sale's SaleResult records whether it
+    sent an order (sent), read when it ends off its places on the write
+    pacer (_PairWrites, _SaleWrites).
+
 Dependencies:
     Imports from config.py (the order, transfer and write-pacing settings,
     LiveSettings, live_settings, leg_cash_cents, which rounds a leg's cost up
@@ -780,17 +784,24 @@ class _PairWrites:
     place; _execute_legs calls it as soon as the NO leg's POST raises, since
     checking whether that leg filled can take a minute of retried reads and
     the hold would block other pairs meanwhile.
+
+    sent turns True when opening() or hedge() gives a place. Each order of
+    the pair takes its place just before its POST (_submit_order_v2), and the
+    first is always the NO leg's, through opening(), so a pair whose sent is
+    still False has sent nothing. _execute_one copies it onto the pair's
+    TradeResult.
     """
 
     def __init__(self, pacer: _WritePacer) -> None:
         """
-        Start with no place taken.
+        Start with no place taken and nothing sent.
 
         Args:
             pacer (_WritePacer): The pacer every write of this pair uses.
         """
         self._pacer = pacer
         self._held: _HeldWrite | None = None
+        self.sent = False
 
     def opening(self) -> float:
         """
@@ -803,6 +814,8 @@ class _PairWrites:
         if self._held is not None:
             self._held.release()
         wait, self._held = self._pacer.acquire_with_hold()
+        # The NO leg's POST follows at once
+        self.sent = True
         return wait
 
     def hedge(self) -> float:
@@ -813,13 +826,49 @@ class _PairWrites:
             float: Seconds waited (0.0 on the held place).
         """
         if self._held is not None and self._held.send():
+            self.sent = True
             return 0.0
-        return self._pacer.acquire_hedge()
+        wait = self._pacer.acquire_hedge()
+        self.sent = True
+        return wait
 
     def close(self) -> None:
         """Return an unsent held place to the pacer."""
         if self._held is not None:
             self._held.release()
+
+
+class _SaleWrites:
+    """
+    One sale's places on the write pacer (used by _sell_one).
+
+    take() is each sale order's place, taken in turn on the pacer just before
+    its POST (_submit_sale_v2). sent turns True when take() gives a place, so
+    a sale whose sent is still False has sent nothing. _sell_one copies it
+    onto the sale's SaleResult.
+    """
+
+    def __init__(self, pacer: _WritePacer) -> None:
+        """
+        Start with nothing sent.
+
+        Args:
+            pacer (_WritePacer): The pacer every sale order uses.
+        """
+        self._pacer = pacer
+        self.sent = False
+
+    def take(self) -> float:
+        """
+        Wait for a sale order's place, in turn.
+
+        Returns:
+            float: Seconds waited.
+        """
+        wait = self._pacer.acquire()
+        # The sale order's POST follows at once
+        self.sent = True
+        return wait
 
 
 # The market's highest valid level, defined in scanner (v2_top_of_grid_price);
@@ -3115,7 +3164,12 @@ def _execute_one(client: Any, spec: TradeSpec) -> TradeResult:
     The pair's pacer places come from one _PairWrites: the NO leg waits for
     two tokens and keeps one for the YES leg, and an unwind takes the hedge
     lane ahead of waiting NO legs. An unsent held place is returned as soon
-    as the NO leg's POST raises, or when the pair ends.
+    as the NO leg's POST raises, or when the pair ends. Whether the pair sent
+    anything is read off those places when it ends (_PairWrites.sent), never
+    set by the path that ended it, so a pair that returns before its first
+    order reads as having sent nothing, whichever check returned it; one that
+    raises is recorded by execute_trades as sent, since what it sent is
+    unknown.
 
     Args:
         client (Any): Authenticated KalshiClient from auth.build_client().
@@ -3127,7 +3181,9 @@ def _execute_one(client: Any, spec: TradeSpec) -> TradeResult:
             earlier in this process, because a starting position could not
             be read, or because it is an add-on that no longer matched the
             held pair it adds to), "rolled_back", "rollback_failed" or
-            "manual_review" (see reporter.TradeResult).
+            "manual_review" (see reporter.TradeResult). Its sent is True
+            once the pair took a place on the write pacer for an order (one
+            whose POST raised included), False when it sent nothing.
 
     Raises:
         ValueError: For a spec whose pair type is not "time_series"
@@ -3137,9 +3193,14 @@ def _execute_one(client: Any, spec: TradeSpec) -> TradeResult:
     # However the pair ends, an unsent held place goes back to the pacer
     writes = _PairWrites(_ORDER_WRITE_PACER)
     try:
-        return _execute_legs(client, spec, writes)
+        result = _execute_legs(client, spec, writes)
     finally:
         writes.close()
+    # Whether the pair sent anything comes from its pacer places, which every
+    # order takes just before it is sent, never from the path that ended it,
+    # so a pair stopped before its first order always reads "not sent"
+    result.sent = writes.sent
+    return result
 
 
 def _execute_legs(client: Any, spec: TradeSpec, writes: _PairWrites) -> TradeResult:
@@ -3561,7 +3622,9 @@ def execute_trades(client: Any, specs: list, dry_run: bool = False) -> list:
             response, which includes a spec of a pair type other than
             time-series, stopped by _ordered_legs before any read or order).
             The list is in SUBMISSION order: results[i] corresponds to
-            specs[i].
+            specs[i]. Each result's sent says whether the pair sent an
+            order (see _execute_one): False for a simulated pair, True for
+            one whose worker raised, since what it sent is unknown.
 
     Raises:
         ValueError: In dry_run mode only, for a spec whose pair type is not
@@ -3677,6 +3740,9 @@ def execute_trades(client: Any, specs: list, dry_run: bool = False) -> list:
                         spec=spec,
                         status="manual_review",
                         error=f"Unhandled exception in _execute_one: {api_error_summary(exc)}",
+                        # What the pair sent before it raised is unknown, so it
+                        # counts as sent, as an order whose POST raised does
+                        sent=True,
                     )
                 )
 
@@ -3776,13 +3842,17 @@ def _build_sale_order_v2(market: Any, side: str, count: int, limit: Decimal) -> 
     }
 
 
-def _submit_sale_v2(client: Any, body: dict) -> Any:
+def _submit_sale_v2(client: Any, body: dict, *, pace: Callable[[], float]) -> Any:
     """
     Send one sale order, never retried (a resent sale could sell twice).
 
     Args:
         client (Any): Authenticated KalshiClient from auth.build_client().
         body (dict): Request body from _build_sale_order_v2.
+        pace (Callable[[], float]): Keyword-only, required. Called once,
+            right before the POST, to wait for the order's place on the
+            write pacer: the sale's _SaleWrites.take, which records that the
+            sale sent an order.
 
     Returns:
         Any: The parsed reply body (normally a dict carrying the order).
@@ -3792,7 +3862,7 @@ def _submit_sale_v2(client: Any, body: dict) -> Any:
             (HTTP 429 included), a transport error, or JSONDecodeError.
     """
     # One pacer place per POST, taken before logging so the log time is the send time
-    _ORDER_WRITE_PACER.acquire()
+    pace()
     # Logged first: its client_order_id finds the order if the outcome is unclear
     logging.info(
         "Submitting V2 sale order: ticker=%s side=%s price=%s count=%s client_order_id=%s",
@@ -3932,7 +4002,7 @@ def _holding_problem(leg: Any, before: float | None) -> str | None:
 
 
 def _sell_leg(client: Any, leg: Any, count: int, limit: Decimal,
-              before: float) -> tuple[int | None, bool]:
+              before: float, *, pace: Callable[[], float]) -> tuple[int | None, bool]:
     """
     Send one sale order for a held market and find out how many contracts it sold.
 
@@ -3949,6 +4019,8 @@ def _sell_leg(client: Any, leg: Any, count: int, limit: Decimal,
         count (int): Whole contracts to sell; at least 1.
         limit (Decimal): The order's price, from _sale_limit.
         before (float): Its signed position before this position's orders.
+        pace (Callable[[], float]): Keyword-only. The sale's place on the
+            write pacer (_SaleWrites.take), handed to _submit_sale_v2.
 
     Returns:
         tuple[int | None, bool]: (contracts sold, or None when unknown;
@@ -3957,7 +4029,7 @@ def _sell_leg(client: Any, leg: Any, count: int, limit: Decimal,
     ticker = leg.ticker
     body = _build_sale_order_v2(leg.market, leg.side, count, limit)
     try:
-        reply = _submit_sale_v2(client, body)
+        reply = _submit_sale_v2(client, body, pace=pace)
     except Exception as exc:
         # One-line description of the error
         logging.warning(
@@ -4214,7 +4286,8 @@ def _sale_result(plan: Any, status: str, sold: dict, error: str | None,
                       decided_by_account=decided_by_account)
 
 
-def _sell_lone(client: Any, plan: Any, leg: Any, before: float) -> SaleResult:
+def _sell_lone(client: Any, plan: Any, leg: Any, before: float, *,
+               pace: Callable[[], float]) -> SaleResult:
     """
     Sell a lone held market (its partner has paid out) with one order.
 
@@ -4226,12 +4299,14 @@ def _sell_lone(client: Any, plan: Any, leg: Any, before: float) -> SaleResult:
         plan (Any): The seller.SalePlan.
         leg (Any): Its one held market (checked by _sale_problem).
         before (float): Its signed position, read just before this sale.
+        pace (Callable[[], float]): Keyword-only. The sale's place on the
+            write pacer (_SaleWrites.take).
 
     Returns:
         SaleResult: "sold", "partly_sold", "not_sold" or "manual_review".
     """
     limit = _sale_limit(leg.market, leg.side, _walked_lowest(plan, leg.ticker), 0)
-    sold, by_account = _sell_leg(client, leg, leg.count, limit, before)
+    sold, by_account = _sell_leg(client, leg, leg.count, limit, before, pace=pace)
     text = _order_text(leg, sold, leg.count, limit)
     if sold is None:
         return _sale_result(
@@ -4259,7 +4334,7 @@ def _sell_lone(client: Any, plan: Any, leg: Any, before: float) -> SaleResult:
 
 
 def _sell_pair(client: Any, plan: Any, first: Any, other: Any,
-               befores: dict[str, float]) -> SaleResult:
+               befores: dict[str, float], *, pace: Callable[[], float]) -> SaleResult:
     """
     Sell an exact held pair with two orders, keeping it balanced.
 
@@ -4277,6 +4352,8 @@ def _sell_pair(client: Any, plan: Any, first: Any, other: Any,
         first (Any): The held market sold first (_sale_legs' order).
         other (Any): The other held market.
         befores (dict[str, float]): Each held ticker's signed position before the sale.
+        pace (Callable[[], float]): Keyword-only. Waits for each order's
+            place on the write pacer (_SaleWrites.take), once per order.
 
     Returns:
         SaleResult: "sold", "partly_sold", "not_sold", "unbalanced" or
@@ -4285,7 +4362,7 @@ def _sell_pair(client: Any, plan: Any, first: Any, other: Any,
     count = first.count
     limit_first = _sale_limit(first.market, first.side, _walked_lowest(plan, first.ticker), 0)
     first_sold, first_by_account = _sell_leg(client, first, count, limit_first,
-                                             befores[first.ticker])
+                                             befores[first.ticker], pace=pace)
     first_text = _order_text(first, first_sold, count, limit_first)
     if first_sold is None:
         return _sale_result(
@@ -4311,7 +4388,7 @@ def _sell_pair(client: Any, plan: Any, first: Any, other: Any,
     limit_other = _sale_limit(other.market, other.side,
                               _hedge_lowest(plan, other, first_sold), SALE_HEDGE_SLIPPAGE_TICKS)
     other_sold, other_by_account = _sell_leg(client, other, first_sold, limit_other,
-                                             befores[other.ticker])
+                                             befores[other.ticker], pace=pace)
     by_account = first_by_account or other_by_account
     text = f"{first_text}, then {_order_text(other, other_sold, first_sold, limit_other)}"
     if other_sold is None:
@@ -4387,6 +4464,11 @@ def _sell_one(client: Any, plan: Any, *, dry_run: bool) -> SaleResult:
     A plan whose orders cannot be built (_sale_legs) is "not_sold", in a dry
     run too. Before any order, every held market is read and must still hold
     what the plan was made on (_holding_problem); otherwise nothing is sent.
+    Whether the sale sent anything is read off its places on the write pacer
+    when it ends (_SaleWrites.sent), never set by the path that ended it, so
+    a sale that returns before its first order reads as having sent nothing,
+    whichever check returned it; one that raises is recorded by
+    sell_positions as sent, since what it sent is unknown.
 
     Args:
         client (Any): Authenticated KalshiClient from auth.build_client().
@@ -4394,7 +4476,29 @@ def _sell_one(client: Any, plan: Any, *, dry_run: bool) -> SaleResult:
         dry_run (bool): Keyword-only. True sends and reads nothing.
 
     Returns:
-        SaleResult: The outcome (see sell_positions).
+        SaleResult: The outcome (see sell_positions), its sent True once a
+            sale order took its place on the pacer (one whose POST raised
+            included), False when nothing was sent.
+    """
+    writes = _SaleWrites(_ORDER_WRITE_PACER)
+    result = _sell_plan(client, plan, writes, dry_run=dry_run)
+    result.sent = writes.sent
+    return result
+
+
+def _sell_plan(client: Any, plan: Any, writes: _SaleWrites, *, dry_run: bool) -> SaleResult:
+    """
+    The body of _sell_one (see its docstring).
+
+    Args:
+        client (Any): Authenticated KalshiClient from auth.build_client().
+        plan (Any): The seller.SalePlan.
+        writes (_SaleWrites): The sale's places on the write pacer: every
+            sale order takes one through writes.take.
+        dry_run (bool): Keyword-only. True sends and reads nothing.
+
+    Returns:
+        SaleResult: As _sell_one, before its sent is set.
     """
     legs, problem = _sale_legs(plan)
     if legs is None:
@@ -4420,8 +4524,8 @@ def _sell_one(client: Any, plan: Any, *, dry_run: bool) -> SaleResult:
                 logging.WARNING, f"Not sold '{plan.title}': {changed}; nothing sent",
             )
     if len(legs) == 1:
-        return _sell_lone(client, plan, legs[0], befores[legs[0].ticker])
-    return _sell_pair(client, plan, legs[0], legs[1], befores)
+        return _sell_lone(client, plan, legs[0], befores[legs[0].ticker], pace=writes.take)
+    return _sell_pair(client, plan, legs[0], legs[1], befores, pace=writes.take)
 
 
 def sell_positions(client: Any, plans: list, *, dry_run: bool) -> list[SaleResult]:
@@ -4450,6 +4554,9 @@ def sell_positions(client: Any, plans: list, *, dry_run: bool) -> list[SaleResul
             sent), "unbalanced" (a pair's second order sold fewer than its
             first), "manual_review" (an order's count is unknown) or
             "simulated"; "unbalanced" and "manual_review" log a CRITICAL.
+            Each result's sent says whether a sale order of it went out (see
+            _sell_one): False for a simulated sale, True for one an
+            unexpected error stopped, since what it sent is unknown.
     """
     results = []
     for plan in plans:
@@ -4462,6 +4569,8 @@ def sell_positions(client: Any, plans: list, *, dry_run: bool) -> list[SaleResul
                 " positions in the Kalshi UI. Manual review required: %s",
                 getattr(plan, "title", plan), api_error_summary(exc), exc_info=True,
             )
+            # What it sent before the error is unknown, so it counts as sent
             results.append(SaleResult(plan=plan, status="manual_review", sold={},
-                                      error=f"unexpected error: {api_error_summary(exc)}"))
+                                      error=f"unexpected error: {api_error_summary(exc)}",
+                                      sent=True))
     return results

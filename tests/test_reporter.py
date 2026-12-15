@@ -1415,6 +1415,65 @@ class TestWriteRunReport:
         assert any("Could not write the run result" in r.getMessage() for r in caplog.records)
 
 
+class TestTheRunResultSaysWhatWasSent:
+    """Each pair and sale in a run result says whether it sent an order
+    (sent), as the trader's result says; the defaults server's attention
+    warning reads it. Only a result whose sent is True says it did, so a
+    value that cannot be read records nothing sent."""
+
+    _REFUSED = ("not sent: the position on TICK-B-2 could not be read before the pair;"
+                " nothing submitted")
+
+    def test_the_flag_survives_the_json_round_trip(self, tmp_path):
+        sent = dataclasses.replace(make_result("1"), sent=True)
+        refused = dataclasses.replace(make_result("2", status="failed", error=self._REFUSED),
+                                      sent=False)
+        sold = dataclasses.replace(make_sale(), sent=True)
+        not_sent = dataclasses.replace(
+            make_sale("not_sold", sold={}, error="not sent: SELL-A now holds 3 YES contracts;"
+                      " the plan holds 30 YES contracts"), sent=False)
+        report = _run_report(trades=reporter.report_trades([sent, refused]),
+                             sales=reporter.report_sales([sold, not_sent]),
+                             submission_started=True)
+        path = tmp_path / "result.json"
+        reporter.write_run_report(path, report, 0)
+        record = _strict_json(path)
+        assert [t["sent"] for t in record["trades"]] == [True, False]
+        assert [s["sent"] for s in record["sales"]] == [True, False]
+        # Read back, each record is the one written
+        trades = [reporter.TradeRecord(**{**t, "a": reporter.LegRecord(**t["a"]),
+                                          "b": reporter.LegRecord(**t["b"])})
+                  for t in record["trades"]]
+        assert trades == report.trades
+        sales = [reporter.SaleRecord(**{**s, "legs": tuple(reporter.SaleLegRecord(**leg)
+                                                           for leg in s["legs"])})
+                 for s in record["sales"]]
+        assert sales == report.sales
+
+    def test_a_result_that_says_nothing_of_it_records_nothing_sent(self):
+        # The trader's results set it; one built without it (a dry run's) and
+        # one whose value is not True record nothing sent
+        assert reporter.trade_record(make_result("1")).sent is False
+        assert reporter.sale_record(make_sale()).sent is False
+        truthy = dataclasses.replace(make_result("1"), sent=MagicMock())
+        assert reporter.trade_record(truthy).sent is False
+
+    def test_a_pair_or_a_sale_it_cannot_describe_keeps_its_flag(self, caplog):
+        # The fallback records keep what can be read, the flag included
+        broken = TradeResult(spec=SimpleNamespace(pair=None, x=1, y=1), status="manual_review",
+                             error="Unhandled exception in _execute_one", sent=True)
+        unreadable_sale = reporter.SaleResult(plan=SimpleNamespace(title="Broken"),
+                                              status="manual_review", sold={}, sent=True)
+        with caplog.at_level(logging.ERROR):
+            [trade] = reporter.report_trades([broken])
+            [sale] = reporter.report_sales([unreadable_sale])
+        assert (trade.status, trade.sent) == ("manual_review", True)
+        assert (sale.status, sale.sent) == ("manual_review", True)
+        # A record that cannot be read at all records nothing sent
+        [unknown] = reporter.report_trades([object()])
+        assert (unknown.status, unknown.sent) == ("unknown", False)
+
+
 class TestRunReportHandler:
     """RunReportHandler copies each WARNING-or-worse line into the report,
     first line only: every ERROR and CRITICAL line whole, and the first

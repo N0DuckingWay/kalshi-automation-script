@@ -18,8 +18,9 @@ Purpose:
     It also writes the run result of a production run started with
     `main.py --result-file`: a RunReport that main.py fills in as the run goes
     (its outcome, its cash before and after trading, the portfolio value it
-    sized on, whether it began sending orders, one record per sale and pair, and its
-    WARNING-or-worse log lines), saved as one JSON file when the run ends.
+    sized on, whether it began sending orders, one record per sale and pair,
+    each saying whether it sent an order, and its WARNING-or-worse log
+    lines), saved as one JSON file when the run ends.
     Each pair's record names the Kalshi category and first tag it is filed
     under, when main.py hands report_trades a way to file it.
 
@@ -219,10 +220,22 @@ class TradeResult:
             its fill was confirmed by position delta (the error text says so).
             None only when nothing needed explaining. _result_to_row prefixes
             it with the pair type and sides in the Excel Notes cell.
+        sent (bool): True when an order of this pair went to Kalshi, or may
+            have (one whose request raised counts). The trader sets it from
+            the pair's places on its write pacer, never from how the pair
+            ended (trader._execute_one): every order takes one just before
+            it is sent, so a pair that took none sent nothing. False for a
+            pair stopped before its first order (a "failed" pair whose error
+            starts "not sent" or "NO leg not sent") and for a dry run's pair.
+            A pair whose worker raised (execute_trades' "manual_review") is
+            True, since what it sent is unknown. The defaults server's
+            attention warning counts only a clean run with at least one pair
+            or sale that sent an order as showing the account is in order.
     """
     spec: TradeSpec
     status: str            # "executed" | "failed" | "simulated" | "rolled_back" | "rollback_failed" | "manual_review"
     error: str | None = None
+    sent: bool = False
 
 
 @dataclass
@@ -244,12 +257,20 @@ class SaleResult:
         decided_by_account (bool): True when an order's POST raised or its reply did not
             say how many sold, so the account was read, which can lag (trader._sell_leg);
             main._run_prod rechecks it.
+        sent (bool): True when a sale order of this position went to Kalshi, or
+            may have (one whose request raised counts). The trader sets it from
+            the sale's places on its write pacer, never from how the sale ended
+            (trader._sell_one): every sale order takes one just before it is
+            sent. False for a sale stopped before its first order ("not_sold",
+            error "not sent: …") and for a dry run's; True for one an
+            unexpected error stopped, since what it sent is unknown.
     """
     plan: Any
     status: str
     sold: dict[str, int]
     error: str | None = None
     decided_by_account: bool = False
+    sent: bool = False
 
 
 # A sale's status as the Status column words it ("check": look in the Kalshi UI)
@@ -1084,6 +1105,10 @@ class TradeRecord:
             live category/tag filter use; None when not known.
         tag (str | None): That series' first tag (e.g. "Basketball"); None
             when not known. The run page shows the two as "Sports · Basketball".
+        sent (bool): Whether an order of this pair went to Kalshi, or may have
+            (TradeResult.sent); False when that could not be read. The
+            defaults server's attention warning reads it: a clean run clears
+            the warning only when a pair or a sale of it sent an order.
     """
     status: str
     error: str | None
@@ -1096,6 +1121,7 @@ class TradeRecord:
     adds_to_held: float | None = None
     category: str | None = None
     tag: str | None = None
+    sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -1143,6 +1169,8 @@ class SaleRecord:
         legs (tuple[SaleLegRecord, ...]): Its held markets, in plan order (no paid-out partner).
         error (str | None): The trader's one-line error, if any.
         kind (str): config.SALE_KIND_TAKE_PROFIT (the default) or SALE_KIND_KELLY_TRIM.
+        sent (bool): Whether a sale order of this position went to Kalshi, or may
+            have (SaleResult.sent); False when that could not be read.
     """
     title: str | None
     status: str
@@ -1155,6 +1183,7 @@ class SaleRecord:
     legs: tuple[SaleLegRecord, ...]
     error: str | None
     kind: str = SALE_KIND_TAKE_PROFIT
+    sent: bool = False
 
 
 @dataclass
@@ -1178,11 +1207,14 @@ class RunReport:
             in dollars (cash alone if that value was unreadable); None if not read.
         submission_started (bool): True once a real-money run starts sending any order; with no
             trades listed, some orders may still have gone out.
-        trades (list[TradeRecord]): One per pair sent or simulated, in order; filled in when trading ends.
+        trades (list[TradeRecord]): One per pair the run took to its orders, in order, each
+            saying whether it sent one (a pair can stop before its first order, and a dry
+            run's sends none); filled in when trading ends.
         warnings (list[str]): Each WARNING, ERROR or CRITICAL line logged, oldest first; long WARNINGs are cut.
         warnings_dropped (int): How many WARNING lines were left out once the cap was reached.
         error (str | None): The exception that stopped the run, on one line.
-        sales (list[SaleRecord]): One per position sold, tried or simulated, in order.
+        sales (list[SaleRecord]): One per position sold, tried or simulated, in order, each
+            saying whether it sent a sale order.
         cash_after_sales (float | None): Cash on all shards after the sales, in
             dollars (read back from Kalshi, else the cash before them; a dry run
             adds estimated proceeds); None if no sale was tried or it was not read.
@@ -1302,8 +1334,9 @@ def trade_record(result: TradeResult) -> TradeRecord:
     Returns:
         TradeRecord: Its markets (A then B, as the trade log lists them), the
             side each leg buys and the count and price it was sized at, its
-            cost with fees, its profit if it wins, and, for a trade that adds
-            to a held pair, the count held on each market.
+            cost with fees, its profit if it wins, for a trade that adds to a
+            held pair the count held on each market, and whether it sent an
+            order (only a result whose sent is True says it did).
 
     Raises:
         Exception: Whatever reading the result raises when its spec, pair or
@@ -1331,6 +1364,7 @@ def trade_record(result: TradeResult) -> TradeRecord:
         cost_with_fees=_json_number(spec.total_cost_with_fees, 2),
         profit_if_won=_json_number(spec.min_payoff, 2),
         adds_to_held=None if held is None else _json_number(held.count, 2),
+        sent=result.sent is True,
     )
 
 
@@ -1363,10 +1397,12 @@ def report_trades(results: list, *, labels_of=None) -> list[TradeRecord]:
 
     A pair that cannot be described is logged as an ERROR and kept as a record
     holding what the trade log's rescue lines read of it (status, error, title
-    and both tickers and counts, each only if it can be read), so the run goes
-    on to write the trade log after it. If even that cannot be read, the
-    record says only that its status is "unknown". Each record then gets the
-    Kalshi category and tag its pair is filed under, when labels_of can file it.
+    and both tickers and counts, each only if it can be read) and whether it
+    sent an order, so the run goes on to write the trade log after it. If even
+    that cannot be read, the record says only that its status is "unknown",
+    and that it sent nothing (so it cannot clear the attention warning). Each
+    record then gets the Kalshi category and tag its pair is filed under, when
+    labels_of can file it.
 
     Args:
         results (list[TradeResult]): The trader's results, in submission order.
@@ -1394,7 +1430,8 @@ def report_trades(results: list, *, labels_of=None) -> list[TradeRecord]:
                     title=_text_or_none(getattr(pair, "canonical_title", None)),
                     a=_fallback_leg(getattr(pair, "market_a", None), getattr(spec, "x", None)),
                     b=_fallback_leg(getattr(pair, "market_b", None), getattr(spec, "y", None)),
-                    cost_with_fees=None, profit_if_won=None)
+                    cost_with_fees=None, profit_if_won=None,
+                    sent=getattr(result, "sent", False) is True)
             except Exception:
                 # A field that raises when read (not merely missing): keep the
                 # pair's place in the list with nothing but an unknown status
@@ -1457,7 +1494,8 @@ def sale_record(sale: SaleResult) -> SaleRecord:
         sale (SaleResult): The trader's result for one position.
 
     Returns:
-        SaleRecord: The sale's figures and each held market's record.
+        SaleRecord: The sale's figures, each held market's record, and whether
+            it sent an order (only a result whose sent is True says it did).
 
     Raises:
         Exception: Whatever reading an unreadable plan or figure raises; report_sales catches it.
@@ -1486,6 +1524,7 @@ def sale_record(sale: SaleResult) -> SaleRecord:
         legs=legs,
         error=None if sale.error is None else str(sale.error),
         kind=SALE_KIND_KELLY_TRIM if trim else SALE_KIND_TAKE_PROFIT,
+        sent=sale.sent is True,
     )
 
 
@@ -1493,7 +1532,8 @@ def report_sales(sales: list) -> list[SaleRecord]:
     """
     Describe every held position's sale for a RunReport; never raises.
 
-    A sale it cannot describe is logged as an ERROR and kept with what can be read.
+    A sale it cannot describe is logged as an ERROR and kept with what can be
+    read; one whose sent cannot be read is recorded as having sent nothing.
 
     Args:
         sales (list[SaleResult]): The trader's results, in the order sold.
@@ -1517,7 +1557,8 @@ def report_sales(sales: list) -> list[SaleRecord]:
                 realized_percent=None, legs=(),
                 error=_text_or_none(getattr(sale, "error", None)),
                 # Still say whether it was a Kelly trim, when that can be read
-                kind=SALE_KIND_KELLY_TRIM if _is_kelly_trim(plan) else SALE_KIND_TAKE_PROFIT))
+                kind=SALE_KIND_KELLY_TRIM if _is_kelly_trim(plan) else SALE_KIND_TAKE_PROFIT,
+                sent=getattr(sale, "sent", False) is True))
         except Exception:
             # A field that raises when read: keep the sale's place, status unknown
             records.append(SaleRecord(

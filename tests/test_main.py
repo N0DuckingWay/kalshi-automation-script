@@ -12684,7 +12684,8 @@ class TestResultFile:
     _AFTER = 99_000
 
     def _run(self, monkeypatch, tmp_path, caplog, *, dry_run=False, status="executed",
-             argv=(), result_file=True, **stubs) -> tuple[dict, dict | None, list]:
+             error=None, sent=None, argv=(), result_file=True,
+             **stubs) -> tuple[dict, dict | None, list]:
         """
         Run main.main() in production with --result-file and every request stubbed.
 
@@ -12699,6 +12700,10 @@ class TestResultFile:
             caplog (pytest.LogCaptureFixture): Captures the run's log lines.
             dry_run (bool): Pass --dry-run.
             status (str): The status execute_trades gives each pair.
+            error (str | None): The error execute_trades gives each pair.
+            sent (bool | None): Whether execute_trades says each pair sent an
+                order; None says so for every status but "simulated", as the
+                trader does for a pair it took to its orders.
             argv (tuple): More command-line flags, e.g. ("--exclude-category", "Sports").
             result_file (bool): Pass --result-file; without it no file is read back.
             **stubs: main's names to replace, e.g. read_account_balance=...
@@ -12730,7 +12735,9 @@ class TestResultFile:
             "ensure_shard_collateral":
                 lambda client, portfolio, balances, statuses, *, dry_run: portfolio,
             "execute_trades": lambda client, portfolio, *, dry_run: [
-                TradeResult(spec=s, status=status) for s in portfolio],
+                TradeResult(spec=s, status=status, error=error,
+                            sent=status != "simulated" if sent is None else sent)
+                for s in portfolio],
             "append_to_prod_log": lambda *a, **k: logged.append(a) or pathlib.Path("/fake"),
             # Kalshi's /series listing, which the run reads to file each trade
             "load_series_categories": lambda client: _RESULT_FILE_LISTING,
@@ -12759,18 +12766,21 @@ class TestResultFile:
         assert matches[0].levelno == level
 
     @staticmethod
-    def _trade(status: str, error=None) -> dict:
+    def _trade(status: str, error=None, sent=None) -> dict:
         """
         The run result's record of make_spec()'s pair with this outcome.
 
         Args:
             status (str): The trader's status.
             error (str | None): The trader's error.
+            sent (bool | None): Whether it sent an order; None is True for
+                every status but "simulated", as _run's default.
 
         Returns:
             dict: The trade as the result file holds it.
         """
-        return {"status": status, "error": error, **_MAKE_SPEC_TRADE}
+        return {"status": status, "error": error, **_MAKE_SPEC_TRADE,
+                "sent": status != "simulated" if sent is None else sent}
 
     def test_the_record_names_the_run(self, monkeypatch, tmp_path, caplog):
         seen, result, _ = self._run(monkeypatch, tmp_path, caplog)
@@ -12919,6 +12929,20 @@ class TestResultFile:
         assert ("CRITICAL: 0 pair(s) may have ORPHANED positions and 1 pair(s) have an "
                 "UNDETERMINED fill state — manual review required (see trade log)."
                 ) in result["warnings"]
+
+    def test_a_pair_stopped_before_its_first_order_is_recorded_as_sending_nothing(
+            self, monkeypatch, tmp_path, caplog):
+        # The run began sending (submission_started), but the trader stopped
+        # its one pair before the first order: the record says the pair sent
+        # nothing, so this clean run cannot clear the attention warning
+        error = ("not sent: the position on TICK-B could not be read before the pair;"
+                 " nothing submitted")
+        seen, result, _ = self._run(monkeypatch, tmp_path, caplog, status="failed",
+                                    error=error, sent=False)
+        assert seen["code"] == result["exit_code"] == EXIT_OK
+        assert result["submission_started"] is True
+        assert result["trades"] == [self._trade("failed", error, sent=False)]
+        assert result["trades"][0]["sent"] is False
 
     def test_time_series_skipped(self, monkeypatch, tmp_path, caplog):
         # A held market could not be identified, so the run never asks the

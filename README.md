@@ -1473,9 +1473,11 @@ close out a market the account did not hold before the run, and put one it did
 hold back to what it held. A run that
 stopped before it could send an order (exit `2`, `10`, `30` or `50`), a run
 that ended cleanly without sending any order or sale (most hourly runs find no
-pair), a run still going and a dry run are passed over, so they neither raise
-the warning nor clear it; only a newer run that sent an order or a sale and
-ended cleanly (exit `0` or `40`) clears it, so after a run that needed
+pair; a run whose position reads fail just before each pair stops every pair
+before its first order, so it sends none either), a run still going and a dry
+run are passed over, so they neither raise the warning nor clear it; only a newer run that
+sent an order or a sale and ended cleanly (exit `0` or `40`) clears it, so
+after a run that needed
 attention the box must be ticked for every Confirm and trade (and Start
 scheduler) until such a run, which can take days. A line under the warning
 says so. Every page's buttons
@@ -1666,9 +1668,12 @@ placed), one entry per pair in `trades`
 side it buys, and the count and price it was sized at — what filled depends on
 the status — then its cost with fees, profit if it wins, and `adds_to_held`:
 for a trade that adds to a pair the account already holds, the contracts held
-on each market, else `null`, and `category` and `tag`: the Kalshi category and
+on each market, else `null`, `category` and `tag`: the Kalshi category and
 first tag market A's series is filed under, the backtest dashboard's rule, or
-`null` when the run had no copy of Kalshi's /series listing), one entry per held position it sold, trimmed or tried to sell in `sales` (its title, status, `kind` — `take_profit` or `kelly_trim` —, level, days left, cost, proceeds, the profit when all of it sold, the share of potential profit it had reached and, for each held market, its side, the contracts held, the contracts sold and the price; a Kelly trim has no level and no share, and its money figures are those of the part it set out to sell) with `cash_after_sales` (the cash after the sales: read back from Kalshi in a live run that sold, an estimate in a dry run, `null` when no sale was tried), and every
+`null` when the run had no copy of Kalshi's /series listing, and `sent`:
+`true` when an order of the pair went to Kalshi, or may have, and `false` when
+it sent none (it was stopped before its first order, or the run was a dry
+run)), one entry per held position it sold, trimmed or tried to sell in `sales` (its title, status, `kind` — `take_profit` or `kelly_trim` —, level, days left, cost, proceeds, the profit when all of it sold, the share of potential profit it had reached and, for each held market, its side, the contracts held, the contracts sold and the price; a Kelly trim has no level and no share, and its money figures are those of the part it set out to sell; `sent` as for a pair) with `cash_after_sales` (the cash after the sales: read back from Kalshi in a live run that sold, an estimate in a dry run, `null` when no sale was tried), and every
 WARNING-or-worse line it logged in `warnings`: every ERROR and CRITICAL line
 whole, and the first 50 WARNING lines, each cut at 500 characters (ending in
 "…"), with `warnings_dropped` counting the WARNING lines left out. The file is
