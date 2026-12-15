@@ -1783,6 +1783,24 @@ UNWIND_REMAINDER_PAUSE_SECONDS = 1
 # is still unverified can wait up to 7 s unhedged — usually only the first of
 # a process, and only when the ledger lags or the listing sends a reading that
 # is not a finite number.
+# _execute_one's checks of a NO or YES buy leg whose order reply was unclear
+# wait on the same pauses, through the same loop and stopping rule
+# (trader._reread_position, trader._position_unsettled): while the leg's
+# position reads unchanged or not as a finite number they read it again after
+# each pause, stop at the first reading that moved (or a read that failed),
+# and judge the last reading, or the latest re-read that was a finite number
+# when the last one failed or was not, and only if that re-read is
+# unchanged (trader._unclear_leg_reading). The NO leg's re-reads are
+# single-shot, so after its first (retried) read a NO leg that may be filled
+# waits 7 s of pauses plus three re-reads, each bounded by the client's time
+# limits (KALSHI_REQUEST_TIMEOUT_SECONDS): a re-read whose reply stalls can
+# take about 2 minutes (a 60-second wait, then its one re-send waited for up
+# to 60 s more), so three such re-reads come to about 6 minutes with the NO
+# leg possibly unhedged. The YES leg's re-reads are retried, so each can also
+# spend about 62 s in backoff when the positions listing answers only on its
+# last try. The human-run order-path probe re-reads its positions on these
+# pauses too, so its verdicts rest on the readings the live bot would wait
+# for.
 # Live selling re-reads on the same pauses while a sale whose reply gave no count
 # shows less than its whole order sold (trader._sell_leg, main._positions_after_sales).
 V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS = (1.0, 2.0, 4.0)

@@ -39,11 +39,14 @@ Notes:
 
     Two seams beyond the mock client are patched where a test needs the
     account to answer dynamically rather than from a fixed sequence:
-    trader._position_count (the probe's ground truth) and v2_probe.time.sleep
-    (the one-second recheck pause, so the suite never actually waits). A test
+    trader._position_count (the probe's ground truth) and trader.time.sleep
+    (the re-read pauses of config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS, which
+    the probe waits through trader._reread_position, so the suite never
+    actually waits). A test
     that patches _position_count passes probe_client([]) — an empty positions
     sequence, so an unpatched read would raise rather than silently pass.
 """
+import ast
 import inspect
 import json
 import sys
@@ -56,6 +59,12 @@ from kalshi_python_sync.exceptions import ApiException
 
 from kalshi_betting import config, scanner, trader, v2_probe
 from kalshi_betting.scanner import PriceRange
+
+# The pauses the probe waits before each re-read: the live bot's ledger-lag
+# schedule (trader._reread_position), all of it when no reading settles the
+# question, only the first when the first re-read does
+PAUSES = list(config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS)
+FIRST_PAUSE = PAUSES[:1]
 
 TICKER = "PROBE-TICKER"
 
@@ -106,7 +115,10 @@ def probe_client(positions: list, exchange_index: int = 0,
 
     `positions` is the sequence of signed counts the probe will observe: e.g.
     [0, -0.01, 0] for start-flat, NO opened, closed back to flat. A None entry
-    yields an empty positions page, which _position_count reports as 0.
+    yields an empty positions page, which _position_count reports as 0. A
+    read past the end of the list fails the test at once (pytest.fail, which
+    no handler in the probe or trader catches), rather than reading as a
+    failed lookup the probe would carry on from.
     """
     client = MagicMock()
     client.get_market_without_preload_content = MagicMock(
@@ -115,10 +127,33 @@ def probe_client(positions: list, exchange_index: int = 0,
     client.get_market_orderbook_without_preload_content = MagicMock(
         return_value=orderbook_resp()
     )
-    client.get_positions_without_preload_content = MagicMock(
-        side_effect=[positions_resp(p) for p in positions]
-    )
+    remaining = iter([positions_resp(p) for p in positions])
+
+    def answer(*args, **kwargs):
+        try:
+            return next(remaining)
+        except StopIteration:
+            pytest.fail(
+                f"probe_client ran out: the probe read the position more than the"
+                f" {len(positions)} times scripted (this call: {args} {kwargs})"
+            )
+
+    client.get_positions_without_preload_content = MagicMock(side_effect=answer)
     return client
+
+
+def next_read_or_fail(seq):
+    """Give the next scripted position read, failing the test past the end.
+
+    The tests that patch trader._position_count with a script use this, so a
+    read the script did not plan for fails the test at once (pytest.fail,
+    which no handler in the probe or trader catches) instead of raising a
+    StopIteration the code could take as a failed lookup.
+    """
+    try:
+        return next(seq)
+    except StopIteration:
+        pytest.fail("the scripted position reads ran out: the probe read more than planned")
 
 
 def v2_resp(fill_count: str, remaining_count: str) -> dict:
@@ -514,11 +549,15 @@ class TestNoMappingVerdict:
         assert len(submitted) == 1
 
     def test_unwind_that_leaves_a_position_fails(self, submits, monkeypatch):
-        # The close's verdict is judged on a re-read after the pause, so a
-        # position that stays open needs a fourth read (TestCloseVerdictReRead).
-        monkeypatch.setattr(v2_probe.time, "sleep", lambda s: None)
-        client = probe_client([0, -0.01, -0.01, -0.01])
+        # The close's verdict is judged after re-reads on the live schedule,
+        # so a position that stays open is read after every pause: the start,
+        # the NO buy, the close and three re-reads (TestCloseVerdictReRead).
+        slept: list = []
+        monkeypatch.setattr(trader.time, "sleep", lambda s: slept.append(s))
+        client = probe_client([0, -0.01, -0.01, -0.01, -0.01, -0.01])
         assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._FAIL
+        assert client.get_positions_without_preload_content.call_count == 6
+        assert slept == PAUSES
 
     def test_non_flat_start_aborts_before_submitting(self, submits, monkeypatch):
         client = probe_client([3.0])
@@ -539,16 +578,15 @@ class TestNoMappingVerdict:
             v2_probe, "signed_request_json",
             lambda *a, **k: {"order_id": "x"},  # no fill_count at all
         )
-        # DR-60 gave this branch the re-read _non_object_body_fail already had,
-        # so it now makes a third position read and sleeps once. The assertion
-        # below is unchanged, and the fixture edit is hygiene rather than a
-        # necessity: with the old two-entry list the third read exhausts the
-        # MagicMock side_effect, trader._position_count fail-softs the
-        # StopIteration to None and this still passes — but it would really
-        # sleep 1s and silently exercise that swallow. The re-read behaviour
-        # itself is pinned by TestUnreadableFillCountsChecksTheAccount.
-        monkeypatch.setattr(v2_probe.time, "sleep", lambda s: None)
-        client = probe_client([0, 0, 0])
+        # DR-60 gave this branch the re-reads _non_object_body_fail already
+        # had: a flat account is read at the start, after the order and after
+        # each of the three pauses. Every read is scripted, so none of them
+        # runs out of the MagicMock side_effect (trader._position_count would
+        # fail-soft that StopIteration to None and this would still pass).
+        # The re-read behaviour itself is pinned by
+        # TestUnreadableFillCountsChecksTheAccount.
+        monkeypatch.setattr(trader.time, "sleep", lambda s: None)
+        client = probe_client([0, 0, 0, 0, 0])
         assert v2_probe._step_no_mapping(client, TICKER, True, 1) == v2_probe._FAIL
 
 
@@ -611,7 +649,7 @@ class TestCloseCrossesTheBook:
         monkeypatch.setattr(v2_probe, "signed_request_json", exchange.submit)
         monkeypatch.setattr(trader, "_position_count", exchange.position_count)
         # The open position is read again after the close's re-read pause
-        monkeypatch.setattr(v2_probe.time, "sleep", lambda s: None)
+        monkeypatch.setattr(trader.time, "sleep", lambda s: None)
 
         def loss_floored_close(market):
             leg = v2_probe._probe_leg(market, 0.5)
@@ -631,38 +669,81 @@ class TestCloseCrossesTheBook:
         assert exchange.position == Decimal("-0.01")
 
 
-class TestZeroPositionIsReReadOnce:
+class TestZeroPositionIsReReadOnTheLiveSchedule:
     """DR-21: a ledger that reads 0 right after a reported full fill is read
-    once more, after trader._V2_MAPPING_RECHECK_DELAY_SECONDS, before any of
-    the sign branches run — so the re-read's own value decides the verdict."""
+    again on the live bot's schedule (after each pause of
+    config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS, stopping at the first
+    reading that moved or failed, through trader._reread_position with the
+    live rule trader._position_unsettled) before any of the sign branches
+    run — so the reading the live bot would judge decides the verdict."""
 
     @staticmethod
     def _arm(monkeypatch, reads: list):
-        """Script trader._position_count and neutralize the recheck sleep.
+        """Script trader._position_count and record (and skip) the pauses.
 
         Returns (observed reads, slept durations) so a test can assert both
-        that the extra read happened and that it was the ONLY one.
+        which re-reads happened and which pauses were waited.
         """
         seq = iter(reads)
         observed: list = []
 
         def scripted(client, ticker):
-            value = next(seq)
+            value = next_read_or_fail(seq)
             observed.append(value)
             return value
 
         slept: list = []
         monkeypatch.setattr(trader, "_position_count", scripted)
-        monkeypatch.setattr(v2_probe.time, "sleep", lambda s: slept.append(s))
+        monkeypatch.setattr(trader.time, "sleep", lambda s: slept.append(s))
         return observed, slept
+
+    def test_every_probe_re_read_goes_through_the_live_loop(self):
+        # One schedule for the live bot and the probe: the probe's one re-read
+        # helper hands the live loop its reader, the buy steps pass the live
+        # stopping rule, and the probe never pauses on its own
+        tree = ast.parse(inspect.getsource(v2_probe))
+        calls = [f"{getattr(n.func.value, 'id', '?')}.{n.func.attr}"
+                 for n in ast.walk(tree)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+        assert calls.count("trader._reread_position") == 1
+        helper = inspect.getsource(v2_probe._reread_on_schedule)
+        assert "trader._reread_position(" in helper
+        for step in (v2_probe._step_no_mapping, v2_probe._step_yes_close):
+            assert "trader._position_unsettled(" in inspect.getsource(step), step.__name__
+        assert "time.sleep" not in calls
+        assert not hasattr(v2_probe, "time")
 
     def test_zero_then_negative_confirms_and_submits_the_close(self, submits, monkeypatch):
         # start flat, ledger lags at 0, re-read shows the NO position, close flattens
         observed, slept = self._arm(monkeypatch, [0, 0, -0.01, 0])
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
         assert observed == [0, 0, -0.01, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         assert len(submits) == 2  # the close really was submitted
+
+    def test_a_ledger_that_moves_on_the_second_re_read_settles_there(
+        self, submits, monkeypatch,
+    ):
+        # The live schedule: flat on the first re-read, the NO position on
+        # the second, which is judged; no third pause is waited
+        observed, slept = self._arm(monkeypatch, [0, 0, 0, -0.01, 0])
+        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
+        assert observed == [0, 0, 0, -0.01, 0]
+        assert slept == PAUSES[:2]
+        assert len(submits) == 2
+
+    def test_readings_that_are_not_numbers_are_read_again_until_one_moves(
+        self, submits, monkeypatch,
+    ):
+        # As the live check does: a reading that is not a finite number says
+        # nothing, so it is read again like a flat one, and the reading that
+        # moved decides
+        nan = float("nan")
+        observed, slept = self._arm(monkeypatch, [0, nan, nan, -0.01, 0])
+        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
+        assert observed[3:] == [-0.01, 0]
+        assert slept == PAUSES[:2]
+        assert len(submits) == 2
 
     def test_zero_then_positive_takes_the_disproven_branch(self, submits, monkeypatch, capsys):
         # The re-read must reach the sign branches, not fall through to the
@@ -671,7 +752,7 @@ class TestZeroPositionIsReReadOnce:
         observed, slept = self._arm(monkeypatch, [0, 0, 0.01])
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
         assert observed == [0, 0, 0.01]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         printed = capsys.readouterr().out
         assert "HYPOTHESIS DISPROVEN" in printed
         assert_names_the_remedy(printed)
@@ -681,11 +762,12 @@ class TestZeroPositionIsReReadOnce:
         self, submits, monkeypatch, capsys,
     ):
         # A failed re-read is "state unknown", which must take the None branch
-        # rather than being read as either half of the mapping.
-        observed, slept = self._arm(monkeypatch, [0, 0, None])
+        # rather than being read as either half of the mapping. As in the
+        # live check, a failed read ends the re-reads.
+        observed, slept = self._arm(monkeypatch, [0, 0, 0, None])
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0, None]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == [0, 0, 0, None]
+        assert slept == PAUSES[:2]
         printed = capsys.readouterr().out
         assert "position lookup failed" in printed
         assert "CONFIRMED" not in printed
@@ -694,16 +776,15 @@ class TestZeroPositionIsReReadOnce:
     def test_persistent_zero_still_fails_and_says_it_was_re_read(
         self, submits, monkeypatch, capsys,
     ):
-        # Re-pinned wording (DR-21): a ledger still flat after the re-read is
-        # genuinely contradictory, so the verdict is unchanged — but the
-        # message now says the re-read happened and tells the operator to
-        # flatten anything they find.
-        observed, slept = self._arm(monkeypatch, [0, 0, 0])
+        # A ledger still flat after every re-read is genuinely contradictory,
+        # so the verdict is FAIL, and the message says how long it was read
+        # and tells the operator to flatten anything they find.
+        observed, slept = self._arm(monkeypatch, [0, 0, 0, 0, 0])
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == [0, 0, 0, 0, 0]
+        assert slept == PAUSES
         printed = capsys.readouterr().out
-        assert "still 0 after a re-read" in printed
+        assert "still 0 after 7 s of re-reads" in printed
         assert "FLATTEN ANY POSITION YOU FIND" in printed
         assert len(submits) == 1
 
@@ -759,8 +840,9 @@ class TestKillResponse:
     """The exchange answers a fill-or-kill that cannot fill with HTTP 409 and
     the code fill_or_kill_insufficient_resting_volume, not with a 2xx that has
     nothing filled. Both order steps read that response through
-    trader._is_fok_kill as a kill and judge the account, re-reading once after
-    the pause when the first read is not exactly 0 (a failed lookup, or a
+    trader._is_fok_kill as a kill and judge the account, re-reading it on the
+    live bot's schedule (config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS) until
+    it reads flat when the first read is not exactly 0 (a failed lookup, or a
     position the kill cannot explain)."""
 
     @staticmethod
@@ -782,13 +864,13 @@ class TestKillResponse:
         observed: list = []
 
         def scripted(client, ticker):
-            value = next(seq)
+            value = next_read_or_fail(seq)
             observed.append(value)
             return value
 
         slept: list = []
         monkeypatch.setattr(trader, "_position_count", scripted)
-        monkeypatch.setattr(v2_probe.time, "sleep", lambda s: slept.append(s))
+        monkeypatch.setattr(trader.time, "sleep", lambda s: slept.append(s))
         return submitted, observed, slept
 
     def test_unfillable_ask_kill_with_a_flat_account_passes(self, monkeypatch, capsys):
@@ -810,7 +892,7 @@ class TestKillResponse:
         out = v2_probe._step_unfillable_ask(probe_client([]), TICKER, True, 1)
         assert out == v2_probe._PASS
         assert observed == [0, -0.01, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         printed = capsys.readouterr().out
         assert "kill response: -0.01" in printed
         assert "Position after re-read: 0" in printed
@@ -822,20 +904,22 @@ class TestKillResponse:
         out = v2_probe._step_unfillable_ask(probe_client([]), TICKER, True, 1)
         assert out == v2_probe._PASS
         assert observed == [0, None, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         # A failed lookup explains itself: no note
         assert "NOTE:" not in capsys.readouterr().out
 
-    @pytest.mark.parametrize("reads", [[0, -0.01, -0.01], [0, None, None]],
+    @pytest.mark.parametrize("reads", [[0, -0.01, -0.01, -0.01, -0.01],
+                                       [0, None, None, None, None]],
                              ids=["position-stays-open", "lookup-keeps-failing"])
     def test_unfillable_ask_kill_with_an_account_that_is_not_flat_fails(
         self, monkeypatch, capsys, reads,
     ):
+        # Read after every pause, since no re-read comes back flat
         _, observed, slept = self._arm(monkeypatch, fok_kill_error(), reads)
         out = v2_probe._step_unfillable_ask(probe_client([]), TICKER, True, 1)
         assert out == v2_probe._FAIL
         assert observed == reads
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == PAUSES
         assert "CHECK THE ACCOUNT" in capsys.readouterr().out
 
     def test_unfillable_ask_with_another_409_code_fails(self, monkeypatch, capsys):
@@ -869,17 +953,17 @@ class TestKillResponse:
         assert out == v2_probe._NEUTRAL
         assert len(submitted) == 1
         assert observed == [0, -0.01, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         assert "NOTE: the first read (-0.01) was not flat" in capsys.readouterr().out
 
     def test_no_buy_kill_with_a_position_that_stays_open_fails(self, monkeypatch, capsys):
         submitted, observed, slept = self._arm(
-            monkeypatch, fok_kill_error(), [0, -0.01, -0.01],
+            monkeypatch, fok_kill_error(), [0, -0.01, -0.01, -0.01, -0.01],
         )
         out = v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1)
         assert out == v2_probe._FAIL
         assert len(submitted) == 1
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == PAUSES
         assert "FLATTEN ANY POSITION YOU FIND" in capsys.readouterr().out
 
     def test_no_buy_with_another_409_code_fails(self, monkeypatch, capsys):
@@ -919,48 +1003,58 @@ class TestKillResponse:
 
 class TestCloseVerdictReRead:
     """A position that is not exactly 0 straight after the reduce-only close is
-    read once more after trader._V2_MAPPING_RECHECK_DELAY_SECONDS, and the
-    close is judged on the re-read: the positions ledger lags a fill, so the
-    lone read after a close that did flatten the account can still show the
-    open position."""
+    read again after each pause of config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS
+    until it reads flat, and the close is judged on the last reading: the
+    positions ledger lags a fill, so the lone read after a close that did
+    flatten the account can still show the open position."""
 
     def test_a_lagging_ledger_after_the_close_passes(self, submits, monkeypatch, capsys):
-        observed, slept = TestZeroPositionIsReReadOnce._arm(
+        observed, slept = TestZeroPositionIsReReadOnTheLiveSchedule._arm(
             monkeypatch, [0, -0.01, -0.01, 0],
         )
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
         assert observed == [0, -0.01, -0.01, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         assert len(submits) == 2
         printed = capsys.readouterr().out
         assert "Position after the close: -0.01" in printed
         assert "Position after re-read: 0" in printed
 
     def test_a_failed_read_after_the_close_is_re_read(self, submits, monkeypatch):
-        observed, slept = TestZeroPositionIsReReadOnce._arm(
+        observed, slept = TestZeroPositionIsReReadOnTheLiveSchedule._arm(
             monkeypatch, [0, -0.01, None, 0],
         )
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
         assert observed == [0, -0.01, None, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
+
+    def test_a_close_that_shows_on_the_third_re_read_passes(self, submits, monkeypatch):
+        # The close's re-reads wait on the live schedule too: open after the
+        # first two pauses, flat after the third
+        observed, slept = TestZeroPositionIsReReadOnTheLiveSchedule._arm(
+            monkeypatch, [0, -0.01, -0.01, -0.01, -0.01, 0],
+        )
+        assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
+        assert observed == [0, -0.01, -0.01, -0.01, -0.01, 0]
+        assert slept == PAUSES
 
     @pytest.mark.parametrize("last", [-0.01, None], ids=["stays-open", "lookup-fails"])
     def test_a_position_still_open_after_the_re_read_fails(
         self, submits, monkeypatch, capsys, last,
     ):
-        observed, slept = TestZeroPositionIsReReadOnce._arm(
-            monkeypatch, [0, -0.01, -0.01, last],
+        observed, slept = TestZeroPositionIsReReadOnTheLiveSchedule._arm(
+            monkeypatch, [0, -0.01, -0.01, -0.01, -0.01, last],
         )
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, -0.01, -0.01, last]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == [0, -0.01, -0.01, -0.01, -0.01, last]
+        assert slept == PAUSES
         printed = capsys.readouterr().out
         assert "did NOT return the position to flat" in printed
         assert f"Position after re-read: {last}" in printed
         assert_names_the_remedy(printed)
 
     def test_a_flat_read_after_the_close_is_not_re_read(self, submits, monkeypatch):
-        observed, slept = TestZeroPositionIsReReadOnce._arm(monkeypatch, [0, -0.01, 0])
+        observed, slept = TestZeroPositionIsReReadOnTheLiveSchedule._arm(monkeypatch, [0, -0.01, 0])
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._PASS
         assert observed == [0, -0.01, 0]
         assert slept == []
@@ -1007,13 +1101,13 @@ class TestNonObjectOrderBody:
         observed: list = []
 
         def scripted(client, ticker):
-            value = next(seq)
+            value = next_read_or_fail(seq)
             observed.append(value)
             return value
 
         slept: list = []
         monkeypatch.setattr(trader, "_position_count", scripted)
-        monkeypatch.setattr(v2_probe.time, "sleep", lambda s: slept.append(s))
+        monkeypatch.setattr(trader.time, "sleep", lambda s: slept.append(s))
         return submitted, observed, slept
 
     @pytest.mark.parametrize("body", _NON_OBJECT_BODIES)
@@ -1043,7 +1137,7 @@ class TestNonObjectOrderBody:
         assert type(body).__name__ in printed
         assert "FLATTEN IT MANUALLY" in printed
 
-    def test_a_flat_first_read_is_re_read_once_before_concluding(
+    def test_a_flat_first_read_is_re_read_before_concluding(
         self, monkeypatch, capsys,
     ):
         # DR-21's reasoning applies here too: a ledger that reads flat straight
@@ -1052,7 +1146,7 @@ class TestNonObjectOrderBody:
         _, observed, slept = self._arm(monkeypatch, "accepted", [0, 0, -0.01])
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
         assert observed == [0, 0, -0.01]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         assert "FLATTEN IT MANUALLY" in capsys.readouterr().out
 
     def test_a_persistently_flat_account_says_so_rather_than_warning(
@@ -1060,20 +1154,22 @@ class TestNonObjectOrderBody:
     ):
         # Still a FAIL (nothing was proven), but the operator must be able to
         # tell "flat" from "unreadable" and from "open".
-        _, observed, slept = self._arm(monkeypatch, [], [0, 0, 0])
+        # Read after every pause, since no re-read shows a position
+        _, observed, slept = self._arm(monkeypatch, [], [0, 0, 0, 0, 0])
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == [0, 0, 0, 0, 0]
+        assert slept == PAUSES
         printed = capsys.readouterr().out
         assert "nothing to flatten" in printed
         assert "FLATTEN IT MANUALLY" not in printed
 
     def test_an_unreadable_position_says_check_it_manually(self, monkeypatch, capsys):
         # None is "the lookup failed", which must not be collapsed into "flat".
-        _, observed, slept = self._arm(monkeypatch, 123, [0, None, None])
+        # A failed lookup is read again after every pause in this report
+        _, observed, slept = self._arm(monkeypatch, 123, [0, None, None, None, None])
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, None, None]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == [0, None, None, None, None]
+        assert slept == PAUSES
         printed = capsys.readouterr().out
         assert "CHECK IT MANUALLY" in printed
         assert "nothing to flatten" not in printed
@@ -1140,13 +1236,13 @@ class TestUnreadableFillCountsChecksTheAccount:
         observed: list = []
 
         def scripted(client, ticker):
-            value = next(seq)
+            value = next_read_or_fail(seq)
             observed.append(value)
             return value
 
         slept: list = []
         monkeypatch.setattr(trader, "_position_count", scripted)
-        monkeypatch.setattr(v2_probe.time, "sleep", lambda s: slept.append(s))
+        monkeypatch.setattr(trader.time, "sleep", lambda s: slept.append(s))
         return submitted, observed, slept
 
     @pytest.mark.parametrize("body", _UNREADABLE_BODIES)
@@ -1159,7 +1255,7 @@ class TestUnreadableFillCountsChecksTheAccount:
         out = v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1)
         assert out == v2_probe._FAIL
         assert observed == [0, 0, -0.01]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         # Only the opening ask went out — the close rests on a mapping this
         # unreadable response proved nothing about.
         assert len(submitted) == 1
@@ -1168,12 +1264,13 @@ class TestUnreadableFillCountsChecksTheAccount:
 
     def test_an_unreadable_position_says_check_it_manually(self, monkeypatch, capsys):
         # None is "the lookup failed", never "the account is flat".
+        # A failed lookup is read again after every pause in this report
         _, observed, slept = self._arm(
-            monkeypatch, {"order": {"status": "executed"}}, [0, None, None],
+            monkeypatch, {"order": {"status": "executed"}}, [0, None, None, None, None],
         )
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, None, None]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == [0, None, None, None, None]
+        assert slept == PAUSES
         printed = capsys.readouterr().out
         assert "CHECK IT MANUALLY" in printed
         assert "FLATTEN IT MANUALLY" not in printed
@@ -1184,11 +1281,11 @@ class TestUnreadableFillCountsChecksTheAccount:
         # Still FAIL (nothing was proven), but a checked-and-flat account must
         # be distinguishable from a step that never looked.
         _, observed, slept = self._arm(
-            monkeypatch, {"order": {"status": "executed"}}, [0, 0, 0],
+            monkeypatch, {"order": {"status": "executed"}}, [0, 0, 0, 0, 0],
         )
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == [0, 0, 0, 0, 0]
+        assert slept == PAUSES
         printed = capsys.readouterr().out
         assert "nothing to flatten" in printed
         assert "FLATTEN IT MANUALLY" not in printed
@@ -1246,13 +1343,13 @@ class TestNonConformingFillOrKill:
         observed: list = []
 
         def scripted(client, ticker):
-            value = next(seq)
+            value = next_read_or_fail(seq)
             observed.append(value)
             return value
 
         slept: list = []
         monkeypatch.setattr(trader, "_position_count", scripted)
-        monkeypatch.setattr(v2_probe.time, "sleep", lambda s: slept.append(s))
+        monkeypatch.setattr(trader.time, "sleep", lambda s: slept.append(s))
         return submitted, observed, slept
 
     def test_partial_fill_with_a_lagging_ledger_fails_and_surfaces_the_position(
@@ -1266,9 +1363,10 @@ class TestNonConformingFillOrKill:
         )
         out = v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1)
         assert out == v2_probe._FAIL
-        # The ledger really was re-read once before anything was reported.
+        # The ledger really was re-read before anything was reported, and
+        # the first re-read that showed the position ended the re-reads.
         assert observed == [0, 0, -0.005]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         # Only the opening ask went out — the close rests on a mapping this
         # response proved nothing about.
         assert len(submitted) == 1
@@ -1286,11 +1384,11 @@ class TestNonConformingFillOrKill:
         # A fill-or-kill invariant violation is a violation even if nothing
         # ended up landing: the response shape is what is being judged.
         _, observed, slept = self._arm(
-            monkeypatch, v2_resp("0.005", "0.005"), [0, 0, 0],
+            monkeypatch, v2_resp("0.005", "0.005"), [0, 0, 0, 0, 0],
         )
         assert v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == [0, 0, 0, 0, 0]
+        assert slept == PAUSES
         printed = capsys.readouterr().out
         assert "fill_count=0.005" in printed
         assert "remaining_count=0.005" in printed
@@ -1795,14 +1893,14 @@ def script_reads(monkeypatch, reads: list) -> tuple:
     handling: list = []
 
     def scripted(client, ticker):
-        value = next(seq)
+        value = next_read_or_fail(seq)
         observed.append(value)
         handling.append(sys.exc_info()[0])
         return value
 
     slept: list = []
     monkeypatch.setattr(trader, "_position_count", scripted)
-    monkeypatch.setattr(v2_probe.time, "sleep", lambda s: slept.append(s))
+    monkeypatch.setattr(trader.time, "sleep", lambda s: slept.append(s))
     return observed, slept, handling
 
 
@@ -1942,7 +2040,8 @@ class TestYesCloseStep:
         assert slept == []
         assert "killed unfilled and the account is still flat" in capsys.readouterr().out
 
-    @pytest.mark.parametrize("reads", [[0, 0.01, 0.01], [0, None, None]],
+    @pytest.mark.parametrize("reads", [[0, 0.01, 0.01, 0.01, 0.01],
+                                       [0, None, None, None, None]],
                              ids=["position-stays-open", "lookup-keeps-failing"])
     def test_a_kill_with_an_account_that_is_not_flat_fails(self, monkeypatch, capsys, reads):
         submitted = answer_in_turn(monkeypatch, [fok_kill_error()])
@@ -1951,7 +2050,7 @@ class TestYesCloseStep:
         assert out == v2_probe._FAIL
         assert len(submitted) == 1
         assert observed == reads
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == PAUSES
         assert "FLATTEN ANY POSITION YOU FIND" in capsys.readouterr().out
 
     def test_a_sale_that_sells_nothing_fails_naming_the_position(self, monkeypatch, capsys):
@@ -1962,13 +2061,13 @@ class TestYesCloseStep:
         monkeypatch.setattr(v2_probe, "signed_request_json", exchange.submit)
         monkeypatch.setattr(trader, "_position_count", exchange.position_count)
         slept: list = []
-        monkeypatch.setattr(v2_probe.time, "sleep", lambda s: slept.append(s))
+        monkeypatch.setattr(trader.time, "sleep", lambda s: slept.append(s))
         out = v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1)
         assert out == v2_probe._FAIL
         assert exchange.position == Decimal("0.01")
         assert len(exchange.submitted) == 2
-        # The open position is read once more before the verdict
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        # The open position is read again after every pause before the verdict
+        assert slept == PAUSES
         printed = capsys.readouterr().out
         assert "did NOT return the position to flat" in printed
         assert "the position is still 0.01: the ask sold nothing" in printed
@@ -1983,11 +2082,12 @@ class TestYesCloseStep:
     def test_a_sale_that_does_not_end_flat_fails_naming_it(
         self, submits, monkeypatch, capsys, final, words,
     ):
-        observed, slept, _ = script_reads(monkeypatch, [0, 0.01, final, final])
+        reads = [0, 0.01, final, final, final, final]
+        observed, slept, _ = script_reads(monkeypatch, reads)
         out = v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1)
         assert out == v2_probe._FAIL
-        assert observed == [0, 0.01, final, final]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == reads
+        assert slept == PAUSES
         assert len(submits) == 2
         printed = capsys.readouterr().out
         assert words in printed
@@ -1998,7 +2098,7 @@ class TestYesCloseStep:
         observed, slept, _ = script_reads(monkeypatch, [0, 0.01, 0.01, 0])
         assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._PASS
         assert observed == [0, 0.01, 0.01, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         printed = capsys.readouterr().out
         assert "Position after the sale: 0.01" in printed
         assert "Position after re-read: 0" in printed
@@ -2015,8 +2115,30 @@ class TestYesCloseStep:
         observed, slept, _ = script_reads(monkeypatch, [0, 0, 0.01, 0])
         assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._PASS
         assert observed == [0, 0, 0.01, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         assert len(submits) == 2
+
+    def test_a_buy_that_shows_on_the_second_re_read_settles_there(
+        self, submits, monkeypatch,
+    ):
+        # The live schedule and rule: flat twice, then the YES, which is judged
+        observed, slept, _ = script_reads(monkeypatch, [0, 0, 0, 0.01, 0])
+        assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._PASS
+        assert observed == [0, 0, 0, 0.01, 0]
+        assert slept == PAUSES[:2]
+        assert len(submits) == 2
+
+    def test_a_failed_re_read_after_the_buy_ends_the_re_reads(
+        self, submits, monkeypatch, capsys,
+    ):
+        # As in the live checks, a failed read is not read again: it is
+        # "state unknown", and no sale is sent
+        observed, slept, _ = script_reads(monkeypatch, [0, 0, None])
+        assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
+        assert observed == [0, 0, None]
+        assert slept == FIRST_PAUSE
+        assert len(submits) == 1
+        assert "state unknown" in capsys.readouterr().out
 
     def test_a_buy_that_opens_no_fails_and_sends_no_sale(self, submits, monkeypatch, capsys):
         script_reads(monkeypatch, [0, -0.01])
@@ -2029,12 +2151,12 @@ class TestYesCloseStep:
         assert_names_the_remedy(printed)
 
     def test_a_filled_buy_that_stays_flat_fails(self, submits, monkeypatch, capsys):
-        observed, slept, _ = script_reads(monkeypatch, [0, 0, 0])
+        observed, slept, _ = script_reads(monkeypatch, [0, 0, 0, 0, 0])
         assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == [0, 0, 0, 0, 0]
+        assert slept == PAUSES
         assert len(submits) == 1
-        assert "still 0 after a re-read" in capsys.readouterr().out
+        assert "still 0 after 7 s of re-reads" in capsys.readouterr().out
 
     @pytest.mark.parametrize("body", TestNonObjectOrderBody._NON_OBJECT_BODIES)
     def test_a_non_object_buy_body_fails_and_checks_the_account(
@@ -2059,7 +2181,7 @@ class TestYesCloseStep:
         observed, slept, _ = script_reads(monkeypatch, [0, 0, 0.01])
         assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
         assert observed == [0, 0, 0.01]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         assert len(submitted) == 1
         assert "FLATTEN IT MANUALLY" in capsys.readouterr().out
 
@@ -2071,7 +2193,7 @@ class TestYesCloseStep:
         observed, slept, _ = script_reads(monkeypatch, [0, 0, 0.01])
         assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
         assert observed == [0, 0, 0.01]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         assert len(submitted) == 1
         assert "FLATTEN IT MANUALLY" in capsys.readouterr().out
 
@@ -2098,9 +2220,9 @@ class TestYesCloseStep:
         observed, slept, handling = script_reads(monkeypatch, [0, 0, 0.01])
         assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
         assert len(submitted) == 1
-        # Flat first read after the error: read once more, which finds the YES
+        # Flat first read after the error: read again, which finds the YES
         assert observed == [0, 0, 0.01]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert slept == FIRST_PAUSE
         # No read is made while the submission's error is being handled
         assert handling == [None, None, None]
         printed = capsys.readouterr().out
@@ -2143,10 +2265,11 @@ class TestYesCloseStep:
         # The sale went through despite the error: still a FAIL, but there is
         # nothing to flatten, so the step's own lines do not say to
         answer_in_turn(monkeypatch, [FILLED, ApiException(status=500, reason="Server Error")])
-        observed, slept, _ = script_reads(monkeypatch, [0, 0.01, 0, 0])
+        # The shared report reads a flat account again after every pause
+        observed, slept, _ = script_reads(monkeypatch, [0, 0.01, 0, 0, 0, 0])
         assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
-        assert observed == [0, 0.01, 0, 0]
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert observed == [0, 0.01, 0, 0, 0, 0]
+        assert slept == PAUSES
         printed = capsys.readouterr().out
         assert "nothing to flatten" in printed
         assert "did NOT return the position to flat" not in printed
@@ -2198,10 +2321,13 @@ class TestYesCloseStep:
         assert "the sale's reply reported the 0.01 sold" in capsys.readouterr().out
 
     def test_a_buy_read_that_is_not_a_number_sends_no_sale(self, submits, monkeypatch, capsys):
-        # A NaN reading passes no sign test, so it must not be taken for a YES
-        observed, _, _ = script_reads(monkeypatch, [0, float("nan")])
+        # A NaN reading passes no sign test, so it must not be taken for a YES.
+        # It is read again after every pause, as the live check reads it
+        nan = float("nan")
+        observed, slept, _ = script_reads(monkeypatch, [0, nan, nan, nan, nan])
         assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
-        assert len(observed) == 2
+        assert len(observed) == 5
+        assert slept == PAUSES
         assert len(submits) == 1
         printed = capsys.readouterr().out
         assert "did not read as a number (nan)" in printed
@@ -2209,8 +2335,10 @@ class TestYesCloseStep:
 
     def test_a_sale_read_that_is_not_a_number_is_unknown(self, submits, monkeypatch, capsys):
         nan = float("nan")
-        script_reads(monkeypatch, [0, 0.01, nan, nan])
+        # Not flat, so read again after every pause until it is
+        _, slept, _ = script_reads(monkeypatch, [0, 0.01, nan, nan, nan, nan])
         assert v2_probe._step_yes_close(yes_close_client(), TICKER, True, 1) == v2_probe._FAIL
+        assert slept == PAUSES
         assert len(submits) == 2
         printed = capsys.readouterr().out
         assert "the position did not read as a number (nan)" in printed
@@ -2274,10 +2402,14 @@ class TestUnknownPositionReadings:
     def test_no_mapping_never_confirms_a_reading_that_is_not_a_number(
         self, submits, monkeypatch, capsys,
     ):
-        observed, _, _ = script_reads(monkeypatch, [0, float("nan")])
+        # Read again after every pause, as the live check reads it, and
+        # still not a number after the last one
+        nan = float("nan")
+        observed, slept, _ = script_reads(monkeypatch, [0, nan, nan, nan, nan])
         out = v2_probe._step_no_mapping(probe_client([]), TICKER, True, 1)
         assert out == v2_probe._FAIL
-        assert len(observed) == 2
+        assert len(observed) == 5
+        assert slept == PAUSES
         # The close is not sent
         assert len(submits) == 1
         printed = capsys.readouterr().out
@@ -2286,11 +2418,11 @@ class TestUnknownPositionReadings:
 
     def test_the_shared_tail_re_reads_and_reports_it_as_unreadable(self, monkeypatch, capsys):
         nan = float("nan")
-        observed, slept, _ = script_reads(monkeypatch, [nan])
+        observed, slept, _ = script_reads(monkeypatch, [nan, nan, nan])
         judged = v2_probe._recheck_and_report_position(MagicMock(), TICKER, nan)
-        assert len(observed) == 1
-        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
-        # The re-read is what it judged: NaN, the one value unequal to itself
+        assert len(observed) == 3
+        assert slept == PAUSES
+        # The last re-read is what it judged: NaN, the one value unequal to itself
         assert judged != judged
         printed = capsys.readouterr().out
         assert "Could not read the position" in printed
@@ -2299,7 +2431,7 @@ class TestUnknownPositionReadings:
     @pytest.mark.parametrize("first, reads, judged", [
         (0.01, [], 0.01),
         (0, [0.01], 0.01),
-        (None, [0], 0),
+        (None, [0, 0, 0], 0),
     ], ids=["open-not-re-read", "flat-then-open", "unknown-then-flat"])
     def test_the_shared_tail_returns_the_reading_it_judged(
         self, monkeypatch, capsys, first, reads, judged,
