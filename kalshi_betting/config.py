@@ -2335,6 +2335,23 @@ SCHEDULER_LOCK_FILE = pathlib.Path.home() / ".kalshi_betting" / "scheduler.lock"
 LIVE_RUN_LOCK_WAIT_SECONDS = 2.0
 LIVE_RUN_LOCK_POLL_SECONDS = 0.1
 
+# ── Keeping the Mac from idling to sleep ──────────────────────────────────────
+
+# The command a real-money production run starts once it holds the live-run
+# lock (main.py adds "-w" and the run's own process id). macOS's caffeinate
+# with -i asks macOS to stop the Mac idling to sleep, and caffeinate exits
+# once that process does, however it exits, a kill included (man
+# caffeinate, -w): sleep between a pair's NO and YES orders would leave the
+# NO leg unhedged until the Mac woke. The request
+# (kIOPMAssertPreventUserIdleSystemSleep in Apple's IOKit header IOPMLib.h)
+# does not stop a sleep for a lid close, the Apple menu, low battery or any
+# other reason macOS sleeps, and does nothing during a dark wake (a wake
+# macOS makes while asleep, screen off, for background work): a run that
+# starts or goes on during one can still be paused mid-way when macOS sends
+# the Mac back to sleep, and the next wake resumes it. Where the command is
+# missing (not macOS), the run logs one WARNING and goes on.
+KEEP_AWAKE_COMMAND = ("/usr/bin/caffeinate", "-i")
+
 # ── Live run result ───────────────────────────────────────────────────────────
 
 # The "format" key of the JSON record `main.py --result-file` writes when a

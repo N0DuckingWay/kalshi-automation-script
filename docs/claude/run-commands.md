@@ -38,7 +38,12 @@ python3 -m kalshi_betting.main --mode dev --dry-run
 # decision — read config.TIME_SERIES_SAME_EVENT_LADDERS too
 # Only one production run that sends orders (no --dry-run) trades at a time on this
 # machine: while another holds ~/.kalshi_betting/live_run.lock (run_lock.py), this one
-# exits 50 before contacting Kalshi
+# exits 50 before contacting Kalshi. Once it holds the lock, it keeps the Mac from idling
+# to sleep until it ends (/usr/bin/caffeinate -i -w <its process id>,
+# config.KEEP_AWAKE_COMMAND), and logs a WARNING as it ends if caffeinate ended first; a
+# lid close, the Apple menu, low battery, any other reason macOS sleeps, or a dark wake (a
+# wake macOS makes while asleep, screen off, for background work) going back to sleep can
+# still pause it until the next wake
 python3 -m kalshi_betting.main --mode prod
 
 # Production discovery only, no orders

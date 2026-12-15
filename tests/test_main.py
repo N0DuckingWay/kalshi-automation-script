@@ -118,12 +118,14 @@ import os
 import pathlib
 import random
 import re
+import subprocess
 import sys
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from unittest.mock import call as mock_call
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -156,7 +158,7 @@ from kalshi_betting.config import (
 from kalshi_betting.historical import infer_category
 from kalshi_betting.reporter import TradeResult
 
-from . import claude_docs
+from . import claude_docs, conftest
 from .conftest import apply_pre_toggle_defaults, make_k_table, save_config_live_defaults
 
 
@@ -12328,6 +12330,261 @@ class TestRunLock:
         finally:
             locked.chmod(0o700)
         assert built == []
+
+
+@pytest.mark.usefixtures("saved_live_defaults")
+class TestKeepMacAwake:
+    """
+    A real-money production run, once it holds the live-run lock and before
+    it builds a client, starts config.KEEP_AWAKE_COMMAND (macOS's caffeinate
+    -i) with -w and its own process id, so the Mac does not idle to sleep
+    until the run's process exits; it never waits for it or stops it, and
+    checks once, as the run ends, whether it has already exited (one WARNING
+    if so). A run that sends no orders, or one the lock refuses, starts
+    nothing. A command that cannot start is one WARNING, and the run goes
+    on. Every Popen here
+    is a mock (tests/conftest.py's _no_keep_awake_process puts a stand-in
+    there for every other test), so no test starts a process.
+    """
+
+    @staticmethod
+    def _popen(**kwargs) -> MagicMock:
+        """
+        Build a mock Popen whose process has a pid, is still running and records every call.
+
+        Args:
+            **kwargs: Passed to MagicMock (side_effect, say).
+
+        Returns:
+            MagicMock: The mock Popen; its return_value is the process.
+        """
+        popen = MagicMock(**kwargs)
+        popen.return_value.pid = 4321
+        popen.return_value.poll.return_value = None
+        return popen
+
+    def test_the_command_is_caffeinate_holding_off_idle_sleep(self):
+        assert config.KEEP_AWAKE_COMMAND == ("/usr/bin/caffeinate", "-i")
+        # main binds it by value, so its binding is what runs
+        assert main.KEEP_AWAKE_COMMAND is config.KEEP_AWAKE_COMMAND
+
+    def test_a_real_money_run_starts_it_once_and_never_waits_on_or_stops_it(
+        self, monkeypatch, caplog,
+    ):
+        popen = self._popen()
+        held_at_start = []
+        popen.side_effect = lambda *a, **k: (held_at_start.append(run_lock.held()),
+                                             popen.return_value)[1]
+        with caplog.at_level(logging.INFO):
+            seen = _main_with(monkeypatch, ["--mode", "prod"], Popen=popen)
+        assert seen["code"] == EXIT_OK and seen["client_built"] is True
+        command = [*config.KEEP_AWAKE_COMMAND, "-w", str(os.getpid())]
+        assert popen.call_args_list == [((command,), {
+            "stdin": main.DEVNULL, "stdout": main.DEVNULL, "stderr": main.DEVNULL,
+            "close_fds": True, "start_new_session": True})]
+        assert main.DEVNULL == subprocess.DEVNULL
+        # Started while the run held the lock
+        assert held_at_start == [True]
+        # One check that it has not ended early, which never blocks; nothing
+        # waits for it or stops it: it ends with the run's process
+        assert popen.return_value.method_calls == [mock_call.poll()]
+        lines = [r.getMessage() for r in caplog.records
+                 if "Keeping the Mac from idling to sleep" in r.getMessage()]
+        assert lines == ["Keeping the Mac from idling to sleep while this run lasts "
+                         f"({config.KEEP_AWAKE_COMMAND[0]}, pid 4321)"]
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING
+                    and ("idling to sleep" in r.getMessage() or "caffeinate" in r.getMessage())]
+
+    def test_a_caffeinate_that_ended_early_is_one_warning_in_the_result(
+        self, monkeypatch, caplog, tmp_path,
+    ):
+        popen = self._popen()
+        popen.return_value.poll.return_value = 1
+        popen.return_value.returncode = 1
+        path = tmp_path / "result.json"
+        with caplog.at_level(logging.INFO):
+            seen = _main_with(monkeypatch, ["--mode", "prod", "--result-file", str(path)],
+                              Popen=popen)
+        assert seen["code"] == EXIT_OK
+        assert popen.return_value.method_calls == [mock_call.poll()]
+        text = ("caffeinate ended before this run did (exit code 1): idle sleep could pause "
+                "the run after that")
+        assert [r.getMessage() for r in caplog.records
+                if r.levelno == logging.WARNING and "caffeinate" in r.getMessage()] == [text]
+        # The result file keeps each line with its level in front
+        assert [w for w in _read_result(path)["warnings"] if "caffeinate" in w] == [
+            f"WARNING: {text}"]
+
+    @pytest.mark.parametrize("argv", [["--mode", "prod", "--dry-run"], ["--mode", "dev"],
+                                      ["--mode", "dev", "--dry-run"]],
+                             ids=["prod-dry-run", "dev", "dev-dry-run"])
+    def test_a_run_that_sends_no_orders_starts_nothing(self, monkeypatch, argv):
+        popen = self._popen()
+        seen = _main_with(monkeypatch, argv, Popen=popen)
+        assert seen["code"] == EXIT_OK and seen["mode"] == argv[1]
+        popen.assert_not_called()
+
+    def test_a_run_the_lock_refuses_starts_nothing(self, monkeypatch):
+        popen = self._popen()
+        holder = run_lock.acquire()
+        try:
+            seen = _main_with(monkeypatch, ["--mode", "prod"], Popen=popen)
+        finally:
+            os.close(holder)
+        assert seen["code"] == EXIT_RUN_IN_PROGRESS
+        popen.assert_not_called()
+
+    @pytest.mark.parametrize("error", [
+        FileNotFoundError(2, "No such file or directory"),
+        PermissionError(13, "Permission denied"),
+        OSError(35, "Resource temporarily unavailable"),
+    ], ids=["missing", "not-allowed", "other-os-error"])
+    def test_a_command_that_cannot_start_is_one_warning_and_the_run_goes_on(
+        self, monkeypatch, caplog, error,
+    ):
+        popen = self._popen(side_effect=error)
+        with caplog.at_level(logging.INFO):
+            seen = _main_with(monkeypatch, ["--mode", "prod"], Popen=popen)
+        assert seen["code"] == EXIT_OK
+        assert seen["client_built"] is True and seen["mode"] == "prod"
+        popen.assert_called_once()
+        warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+                  and ("idling to sleep" in r.getMessage() or "caffeinate" in r.getMessage())]
+        assert warned == [
+            "Could not keep the Mac from idling to sleep during this run "
+            f"({type(error).__name__}: {error}): idle sleep can pause it, between a pair's "
+            "two orders too, until the Mac wakes"]
+        assert not [r for r in caplog.records
+                    if "Keeping the Mac from idling to sleep" in r.getMessage()]
+
+    def test_a_caffeinate_that_never_started_is_not_checked_at_the_end(
+        self, monkeypatch, caplog, tmp_path,
+    ):
+        popen = self._popen(side_effect=FileNotFoundError(2, "No such file or directory"))
+        path = tmp_path / "result.json"
+        with caplog.at_level(logging.INFO):
+            seen = _main_with(monkeypatch, ["--mode", "prod", "--result-file", str(path)],
+                              Popen=popen)
+        assert seen["code"] == EXIT_OK
+        popen.return_value.poll.assert_not_called()
+        assert not [r for r in caplog.records if "ended before this run" in r.getMessage()]
+        warnings = _read_result(path)["warnings"]
+        assert [w for w in warnings if "idling to sleep" in w or "caffeinate" in w] == [
+            "WARNING: Could not keep the Mac from idling to sleep during this run "
+            "(FileNotFoundError: "
+            "[Errno 2] No such file or directory): idle sleep can pause it, between a "
+            "pair's two orders too, until the Mac wakes"]
+
+    def test_it_starts_after_the_lock_and_before_any_request(self, monkeypatch):
+        # The order of the steps, up to the first market fetch, where the run
+        # is stopped
+        steps = []
+
+        class _Stop(Exception):
+            """Ends the run at its first market fetch."""
+
+        real_acquire = run_lock.acquire
+
+        def acquire() -> int | None:
+            """
+            Take the real (redirected) lock and record the step.
+
+            Returns:
+                int | None: The lock's file descriptor.
+            """
+            steps.append("lock")
+            return real_acquire()
+
+        def popen(*args, **kwargs):
+            """
+            Record the keep-awake start.
+
+            Returns:
+                MagicMock: A process with a pid.
+            """
+            steps.append("keep awake")
+            return MagicMock(pid=4321, **{"poll.return_value": None})
+
+        def client(mode):
+            """
+            Record the client build.
+
+            Returns:
+                MagicMock: The client.
+            """
+            steps.append("client")
+            return MagicMock()
+
+        def balance(client):
+            """
+            Record the balance read, the run's first request.
+
+            Returns:
+                AccountBalance: Enough to trade.
+            """
+            steps.append("balance read")
+            return _account(MIN_BALANCE_CENTS * 10)
+
+        def fetch(*args, **kwargs):
+            """
+            Record the first market fetch and stop the run there.
+
+            Raises:
+                _Stop: Always.
+            """
+            steps.append("market fetch")
+            raise _Stop
+
+        monkeypatch.setattr(run_lock, "acquire", acquire)
+        monkeypatch.setattr(main, "Popen", popen)
+        monkeypatch.setattr(main, "build_client", client)
+        monkeypatch.setattr(main, "read_account_balance", balance)
+        monkeypatch.setattr(main, "get_held_positions", _held_positions())
+        monkeypatch.setattr(main, "fetch_shard_statuses", lambda *a, **k: None)
+        monkeypatch.setattr(main, "fetch_open_events_with_markets", fetch)
+        monkeypatch.setattr(main, "_setup_logging", lambda path: None)
+        monkeypatch.setattr(sys, "argv", ["kalshi_betting.main", "--mode", "prod"])
+        with pytest.raises(_Stop):
+            main.main()
+        assert steps[:4] == ["lock", "keep awake", "client", "balance read"]
+        assert steps[-1] == "market fetch" and steps.count("keep awake") == 1
+
+    def test_every_test_gets_a_stand_in_that_starts_nothing(self):
+        # tests/conftest.py's _no_keep_awake_process, in force for this test
+        # too; called with a harmless command, never caffeinate's
+        assert main.Popen is conftest._NoKeepAwakeProcess
+        process = main.Popen(["/usr/bin/true"], stdin=subprocess.DEVNULL)
+        assert process.pid == 99_999_999
+        assert process.poll() is None and process.returncode is None
+
+    def test_main_starts_no_other_process_and_calls_popen_by_its_name(self):
+        # conftest's stand-in replaces main.Popen; a process started any other
+        # way would get past it
+        tree = ast.parse(inspect.getsource(main))
+        imports = [node for node in ast.walk(tree)
+                   if isinstance(node, (ast.Import, ast.ImportFrom))]
+        whole = {alias.name.split(".")[0] for node in imports if isinstance(node, ast.Import)
+                 for alias in node.names}
+        named = {(node.module or "").split(".")[0] for node in imports
+                 if isinstance(node, ast.ImportFrom) and node.level == 0}
+        # No module whose job includes starting processes, whole or by name
+        assert not (whole | named) & {"pty", "multiprocessing", "asyncio", "concurrent",
+                                      "ctypes"}
+        assert "subprocess" not in whole
+        # From subprocess, exactly DEVNULL and Popen, never renamed
+        assert sorted((alias.name, alias.asname) for node in imports
+                      if isinstance(node, ast.ImportFrom) and node.module == "subprocess"
+                      for alias in node.names) == [("DEVNULL", None), ("Popen", None)]
+        # Nothing taken from os by name, and none of os's process starters used
+        assert not [node for node in imports
+                    if isinstance(node, ast.ImportFrom) and node.module == "os"]
+        assert not [node for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name) and node.value.id == "os"
+                    and node.attr.startswith(("system", "spawn", "posix_spawn", "exec",
+                                              "popen", "fork"))]
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "Popen"]
+        assert len(calls) == 1
 
 
 def _read_result(path: pathlib.Path) -> dict:
