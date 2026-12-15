@@ -21,6 +21,16 @@ flag, and any other argument stops main() with exit 2 (--help: 0) before it
 sets up logging or takes the scheduler lock. Each test that calls
 scheduler.main() passes its arguments itself or sets sys.argv, since under
 pytest sys.argv holds pytest's own arguments.
+
+TestStartupOrder covers main() registering its run jobs before the startup
+catch-up; TestZonedLastSlot a last_slot a hand edit gave a time zone;
+TestHostClockGate the check, every poll and at every run, that the host's
+clock still keeps the schedule's zone (_host_clock_keeps_runs); and
+TestZoneSources the zone details its CRITICAL lines end with (_zone_sources).
+Every other test sees that check pass whatever the test process's zone (the
+autouse _host_clock_gate fixture), since CI runs on a UTC host, where it
+fails; a test that needs the real check asks for the `real_host_clock_gate`
+fixture.
 """
 import ast
 import contextlib
@@ -29,12 +39,15 @@ import json
 import logging
 import logging.handlers
 import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
 import textwrap
 import time
 import types
+import zoneinfo
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -83,6 +96,28 @@ def _mechanics_schedule(request, monkeypatch):
     if "shipped_schedule" not in request.fixturenames:
         monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", _TWICE_DAILY)
         monkeypatch.setattr(scheduler, "SCHEDULER_BLIND_MAX_RETRIES", SCHEDULER_BLIND_MAX_RETRIES)
+
+
+@pytest.fixture
+def real_host_clock_gate():
+    """Marker fixture: a test that asks for it runs the real _host_clock_keeps_runs()."""
+
+
+@pytest.fixture(autouse=True)
+def _host_clock_gate(request, monkeypatch):
+    """
+    Let every run go ahead whatever the test process's time zone, unless the
+    test asks for `real_host_clock_gate`.
+
+    run_job() skips its run while the host's clock does not keep
+    SCHEDULER_RUN_TIMES' zone (_host_clock_keeps_runs), and CI runs on a UTC
+    host, where that check fails, so without this every run_job() test there
+    would start nothing. Either way the check's last answer starts empty, so
+    the log lines it writes when its answer changes are each test's own.
+    """
+    monkeypatch.setattr(scheduler, "_host_clock_kept", None)
+    if "real_host_clock_gate" not in request.fixturenames:
+        monkeypatch.setattr(scheduler, "_host_clock_keeps_runs", lambda today=None: True)
 
 
 @pytest.fixture(autouse=True)
@@ -1146,7 +1181,8 @@ class TestCatchUp:
 class TestStartupCatchUp:
     """DR-24: main() calls _startup_catch_up() instead of a bare
     _maybe_catch_up(), so an exception _load_state's own validation didn't
-    catch still can't exit the daemon before the run jobs are registered."""
+    catch still can't end the daemon before its poll loop, which fires the
+    registered run jobs."""
 
     def test_maybe_catch_up_raising_is_logged_and_swallowed(self, caplog):
         with patch(
@@ -1160,10 +1196,10 @@ class TestStartupCatchUp:
 
     def test_main_calls_the_guarded_wrapper(self):
         """DR-24: main() must call _startup_catch_up(), not _maybe_catch_up()
-        directly — a bare call can raise out of main() before the run jobs
-        is registered, exactly the failure this commit fixes. main() can start
-        a real-money run, so this suite runs it only with stand-ins for its
-        catch-up and its run jobs, and the call site is pinned on the source
+        directly — a bare call can raise out of main() before its poll loop,
+        and the registered run jobs would never fire. main() can start a
+        real-money run, so this suite runs it only with stand-ins for its
+        catch-up and its run job, and the call site is pinned on the source
         instead."""
         tree = ast.parse(inspect.getsource(scheduler))
         main_fn = next(
@@ -1183,7 +1219,8 @@ class TestCheckLiveDefaults:
     """_check_live_defaults: at daemon start, one ERROR when every scheduled run
     would exit 2 for want of usable saved live defaults, naming the fix; nothing
     when a usable file is saved. It never raises, so main() still registers the
-    run jobs, and main() calls it before registering them."""
+    run jobs, and main() calls it before registering them and before the
+    catch-up."""
 
     @staticmethod
     def _errors(caplog) -> list[str]:
@@ -1286,10 +1323,10 @@ class TestCheckLiveDefaults:
 
     def test_main_calls_it_before_registering_the_run_jobs(self):
         # main() can start a real-money run, so this suite runs it only with
-        # stand-ins for its catch-up and its run jobs, and the order is pinned
-        # on the source:
-        # after the host-clock check, before the catch-up (which can spawn a
-        # run) and the run jobs' registration
+        # stand-ins for its checks, its catch-up and its run job, and the order
+        # is pinned on the source: after the host-clock check, before the run
+        # jobs' registration and the catch-up (which can spawn a run), in that
+        # order (TestStartupOrder shows why the registration comes first)
         tree = ast.parse(inspect.getsource(scheduler))
         main_fn = next(node for node in ast.walk(tree)
                        if isinstance(node, ast.FunctionDef) and node.name == "main")
@@ -1305,7 +1342,7 @@ class TestCheckLiveDefaults:
                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
                  and n.func.id in ("_host_clock_realises_run", "_startup_catch_up")}
         assert (lines["_host_clock_realises_run"] < checks[0]
-                < lines["_startup_catch_up"] < registrations[0])
+                < registrations[0] < lines["_startup_catch_up"])
 
 
 class TestBlindRunRetry:
@@ -1460,16 +1497,19 @@ def _register_jobs_as_main_does():
     """
     Register the run jobs exactly as scheduler.main() does, the first one due in the past.
 
-    main() can start a real-money run, so this suite never lets it register its
-    run jobs, and the registration it performs is reproduced here verbatim and the first
-    job's next_run is pulled back one second so schedule.run_pending() fires
-    it immediately; the others keep their next fire, so only that one runs.
+    main() can start a real-money run, so the tests that fire the real run_job
+    through its guard never run main(): the registration it performs is
+    reproduced here verbatim and the first job's next_run is pulled back one
+    second so schedule.run_pending() fires it immediately; the others keep
+    their next fire, so only that one runs.
 
     Because this is a REPRODUCTION rather than a read of main(), the tests
     built on it prove the guard WORKS, not that main() is wired to it — that
     half is pinned on the source by
-    test_ast_run_jobs_are_registered_through_the_guard, and only that pin
-    fails if main() reverts to a bare `.do(run_job)`.
+    test_ast_run_jobs_are_registered_through_the_guard, and checked on the
+    jobs main() really registers by TestStartupOrder (which runs main() with
+    a stand-in run job, so nothing it registers can start a run); those two
+    fail if main() reverts to a bare `.do(run_job)`.
 
     Returns:
         schedule.Job: The first registered job, already overdue.
@@ -1678,11 +1718,11 @@ class TestGuardedJobRegistration:
 
     def test_ast_run_jobs_are_registered_through_the_guard(self):
         """main() must register run_job through _guarded_job on each of
-        _daily_jobs()'s jobs, in one `for` loop. This suite never lets main()
-        register a run job (TestMainStops gives it none to register), so
-        only this pin catches a revert to `.do(run_job)` (a
-        raising job would re-fire every 60-second poll tick) or other jobs
-        (which would move the live runs)."""
+        _daily_jobs()'s jobs, in one `for` loop. TestStartupOrder runs main()
+        through that loop only with a stand-in run job, and checks the jobs it
+        registers; this pin holds the line itself on the source, so a revert to
+        `.do(run_job)` (a raising job would re-fire every 60-second poll tick)
+        or other jobs (which would move the live runs) fails here too."""
         loop, call = _main_registration_loop()
         assert len(_do_calls_in("main")) == 1, "main() should register jobs in one place"
         assert len(call.args) == 2 and not call.keywords, ast.unparse(call)
@@ -2110,8 +2150,8 @@ class TestOneRunSchedule:
         assert config.SCHEDULER_BLIND_MAX_RETRIES == 0
         assert scheduler._cron_lines("/repo", "/py") == [
             "0 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23 * * * "
-            "cd '/repo' && /py -m kalshi_betting.main --mode prod "
-            ">> /tmp/kalshi_arb.log 2>&1"]
+            "cd /repo && /py -m kalshi_betting.main --mode prod "
+            ">> /repo/kalshi_cron.log 2>&1"]
 
 
 @contextlib.contextmanager
@@ -2202,6 +2242,8 @@ class TestHostClockCheck:
         assert "on 2026-09-23 the 07:00 run" in message
         assert "2026-09-23 07:00 UTC, not 2026-09-23 14:00 UTC" in message
         assert "set the host's time zone to America/Los_Angeles" in message
+        # Such runs are skipped (TestHostClockGate), never fired at the wrong hour
+        assert "every run is skipped" in message and "still fires" not in message
 
     def test_a_host_without_daylight_time_is_flagged_at_the_clock_change(self, caplog):
         # Phoenix has no daylight time: it first differs when Los Angeles falls back
@@ -2289,9 +2331,10 @@ class TestHostClockCheck:
         # The suite runs main() only with stand-ins for every step that could
         # start a run, so its order is pinned on the source: after
         # _setup_logging (an earlier log call would stop the log file being set up),
-        # before the catch-up and registration, and gating nothing (a step of
+        # before the registration and the catch-up, and gating nothing (a step of
         # main() itself, or of the try that catches a stop request, never
-        # inside an `if`).
+        # inside an `if`). Whether a run goes ahead is decided at the run
+        # (_host_clock_keeps_runs, TestHostClockGate).
         tree = ast.parse(inspect.getsource(scheduler))
         main_fn = next(
             node for node in ast.walk(tree)
@@ -2308,19 +2351,63 @@ class TestHostClockCheck:
         loop, _ = _main_registration_loop()
         assert lines["registration"] == loop.lineno
         assert (lines["_setup_logging"] < lines["_host_clock_realises_run"]
-                < lines["_startup_catch_up"] < lines["registration"])
+                < lines["registration"] < lines["_startup_catch_up"])
 
 
 class TestCronLines:
     """_cron_lines(): the crontab lines main() logs for operators who prefer
     cron, at SCHEDULER_RUN_TIMES' times every day on the host's clock. Times
-    that share a minute share a line."""
+    that share a minute share a line. Each path is quoted for the shell cron
+    runs the line in, and the run's output goes to kalshi_cron.log in the
+    project folder, a file nothing else writes."""
 
-    _TAIL = ("cd '/repo' && /py -m kalshi_betting.main --mode prod "
-             ">> /tmp/kalshi_arb.log 2>&1")
+    # shlex.quote leaves a path with no character the shell treats specially
+    # as it is
+    _TAIL = ("cd /repo && /py -m kalshi_betting.main --mode prod "
+             ">> /repo/kalshi_cron.log 2>&1")
 
     def test_a_twice_daily_schedule_is_one_line(self):
         assert scheduler._cron_lines("/repo", "/py") == [f"0 7,21 * * * {self._TAIL}"]
+
+    def test_paths_with_spaces_and_quotes_stay_one_word_each(self):
+        # This repo's own folder has spaces in its name; a quote inside a path
+        # ends a hand-written '…' quoting early
+        project = "/Users/me/Kalshi Betting App/it's here"
+        python = "/opt/my env/bin/python3"
+        [line] = scheduler._cron_lines(project, python)
+
+        minute, hours, day, month, weekday, command = line.split(" ", 5)
+        assert (minute, hours, day, month, weekday) == ("0", "7,21", "*", "*", "*")
+        # Split into words as the shell cron hands the command to would split it
+        words = shlex.split(command)
+        log = str(Path(project) / "kalshi_cron.log")
+        assert words == ["cd", project, "&&", python, "-m", "kalshi_betting.main",
+                         "--mode", "prod", ">>", log, "2>&1"]
+        # The output stays in the project folder, never /tmp or kalshi_arb.log
+        assert Path(log).parent == Path(project)
+        assert "/tmp" not in line and "kalshi_arb.log" not in line
+
+    def test_a_percent_sign_is_escaped_for_cron(self):
+        # cron reads a bare % as the end of the command's line, even inside
+        # quotes, and \% as a %
+        project = "/Users/me/100% done"
+        python = "/opt/50%env/bin/python3"
+        [line] = scheduler._cron_lines(project, python)
+
+        command = line.split(" ", 5)[5]
+        assert re.search(r"(?<!\\)%", command) is None
+        # What the shell gets once cron has turned each \% back into %
+        words = shlex.split(command.replace("\\%", "%"))
+        assert words == ["cd", project, "&&", python, "-m", "kalshi_betting.main",
+                         "--mode", "prod", ">>", str(Path(project) / "kalshi_cron.log"),
+                         "2>&1"]
+
+    def test_the_log_is_not_the_bots_own(self):
+        # main.py's logging writes and rotates kalshi_arb.log, and the daemon
+        # writes kalshi_scheduler.log: cron's output goes to a third file
+        assert scheduler._CRON_LOG_FILENAME not in ("kalshi_arb.log",
+                                                    scheduler._SCHEDULER_LOG_PATH.name)
+        assert scheduler._CRON_LOG_FILENAME.endswith(".log")  # kept out of git by *.log
 
     @pytest.mark.parametrize(
         ("runs", "prefixes"),
@@ -2346,6 +2433,75 @@ class TestCronLines:
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
             and n.func.id == "_cron_lines"
         ]
+
+    @pytest.mark.parametrize(
+        ("project", "python", "unsafe"),
+        [
+            ("/a/new\nline", "/py", "/a/new\nline"),
+            ("/a/x\n* * * * * touch /tmp/evil #", "/py", "/a/x\n* * * * * touch /tmp/evil #"),
+            ("/a/carriage\rreturn", "/py", "/a/carriage\rreturn"),
+            ("/a/back\\%slash", "/py", "/a/back\\%slash"),
+            ("/repo", "/opt/env\\bin/python3", "/opt/env\\bin/python3"),
+        ],
+        ids=["newline", "newline-making-an-entry", "carriage-return", "backslash",
+             "backslash-in-python"],
+    )
+    def test_a_path_a_crontab_line_cannot_carry_gets_no_lines(
+        self, caplog, project, python, unsafe,
+    ):
+        # A line break would end the crontab entry inside the path and make
+        # the rest entries of their own; a backslash before a % would undo
+        # the \% escape cron needs for a %
+        with caplog.at_level(logging.INFO):
+            assert scheduler._cron_lines(project, python) == []
+        [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert warning.levelno == logging.WARNING
+        message = warning.getMessage()
+        assert f"Crontab lines cannot be written for the path {unsafe!r}:" in message
+        assert "No crontab lines are logged" in message
+
+    @pytest.mark.parametrize(("folder", "logged"), [("repo", True), ("new\nline", False)],
+                             ids=["plain-path", "path-with-a-newline"])
+    def test_main_logs_the_lines_only_when_there_are_some(
+        self, monkeypatch, default_signals, caplog, tmp_path, folder, logged,
+    ):
+        def sleep(seconds):
+            """
+            Stop main() at its first poll's sleep.
+
+            Raises:
+                KeyboardInterrupt: A stop request.
+            """
+            raise KeyboardInterrupt("SIGTERM")
+
+        # Stand-ins for every step of main() that could touch the machine or
+        # start a run: no run job is registered and no catch-up runs
+        monkeypatch.setattr(scheduler, "_setup_logging", lambda log_path, *, console=True: None)
+        monkeypatch.setattr(run_lock, "acquire_scheduler", lambda: -1)
+        monkeypatch.setattr(scheduler, "_host_clock_realises_run", lambda: None)
+        monkeypatch.setattr(scheduler, "_check_live_defaults", lambda: None)
+        monkeypatch.setattr(scheduler, "_daily_jobs", lambda: [])
+        monkeypatch.setattr(scheduler, "_startup_catch_up", lambda: None)
+        monkeypatch.setattr(scheduler, "time", SimpleNamespace(sleep=sleep))
+        monkeypatch.setattr(scheduler, "PROJECT_ROOT", tmp_path / folder)
+
+        with caplog.at_level(logging.INFO):
+            TestMainStops._main_returns()
+
+        messages = [r.getMessage() for r in caplog.records]
+        cron = [m for m in messages if m.startswith("To run from cron instead")]
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        if logged:
+            [info] = cron
+            assert "-m kalshi_betting.main --mode prod >> " in info
+            assert "kalshi_cron.log 2>&1" in info
+            assert warnings == []
+        else:
+            # No empty list of lines: the WARNING says why there are none
+            assert cron == []
+            [warning] = warnings
+            assert "Crontab lines cannot be written for the path" in warning
+        assert any(m.startswith("Scheduler stopped") for m in messages)
 
 
 class TestRunRecords:
@@ -3401,11 +3557,22 @@ class TestMainStops:
             """Fail the test: main() must start no run here."""
             pytest.fail("main() reached a run job")
 
+        def host_clock_gate():
+            """
+            Record the poll loop's check of the host's clock, which passes.
+
+            Returns:
+                bool: True.
+            """
+            reached.append("host_clock_gate")
+            return True
+
         def sleep(seconds):
             """Fail the test rather than poll for real (a test that expects the poll sets its own)."""
             pytest.fail("main() reached its poll loop's sleep")
 
         monkeypatch.setattr(scheduler, "time", SimpleNamespace(sleep=sleep))
+        monkeypatch.setattr(scheduler, "_host_clock_keeps_runs", host_clock_gate)
         monkeypatch.setattr(scheduler, "_setup_logging", setup_logging)
         monkeypatch.setattr(run_lock, "acquire_scheduler", acquire_scheduler)
         monkeypatch.setattr(scheduler, "_host_clock_realises_run",
@@ -3458,8 +3625,8 @@ class TestMainStops:
         with caplog.at_level(logging.INFO):
             assert self._main_returns() is None
 
-        assert steps == ["setup_logging", "lock", "clock_check", "live_defaults", "catch_up",
-                         "daily_jobs"]
+        assert steps == ["setup_logging", "lock", "clock_check", "live_defaults", "daily_jobs",
+                         "catch_up", "host_clock_gate"]
         assert slept == [60]
         messages = [r.getMessage() for r in caplog.records]
         assert messages[-1] == f"Scheduler stopped ({name})."
@@ -3484,8 +3651,9 @@ class TestMainStops:
         with caplog.at_level(logging.INFO):
             assert self._main_returns() is None
 
-        # Nothing registered, and no poll
-        assert steps == ["setup_logging", "lock", "clock_check", "live_defaults", "catch_up"]
+        # No poll after the catch-up
+        assert steps == ["setup_logging", "lock", "clock_check", "live_defaults", "daily_jobs",
+                         "catch_up"]
         assert caplog.records[-1].getMessage() == "Scheduler stopped (SIGTERM)."
 
     def test_a_stop_while_the_lock_is_awaited_ends_main_normally(
@@ -3520,18 +3688,28 @@ class TestMainStops:
         # main()'s real catch-up starts a run (no slot is recorded yet), and
         # SIGTERM lands while it is in progress: the run is waited for and
         # recorded, then main() logs that the scheduler stopped and returns
-        # without registering its run jobs
+        # without polling
         signal.signal(signal.SIGINT, signal.default_int_handler)
         monkeypatch.setattr(scheduler, "_setup_logging", lambda log_path, *, console=True: None)
         monkeypatch.setattr(run_lock, "acquire_scheduler", lambda: -1)
         monkeypatch.setattr(scheduler, "_host_clock_realises_run", lambda: None)
         monkeypatch.setattr(scheduler, "_check_live_defaults", lambda: None)
+        # No run job to register, so only the catch-up can start a run
+        monkeypatch.setattr(scheduler, "_daily_jobs", lambda: [])
+        clock_checks = []
 
-        def daily_jobs():
-            """Fail the test: the stop must end main() before its run jobs."""
-            pytest.fail("main() went on to register its run jobs")
+        def host_clock_gate():
+            """
+            Record each check of the host's clock (the catch-up's run makes one,
+            and each poll another), which passes.
 
-        monkeypatch.setattr(scheduler, "_daily_jobs", daily_jobs)
+            Returns:
+                bool: True.
+            """
+            clock_checks.append(1)
+            return True
+
+        monkeypatch.setattr(scheduler, "_host_clock_keeps_runs", host_clock_gate)
         run = _FakeRun(_signalled(signal.SIGTERM, _running()), _completed(EXIT_OK), clock=clock)
         mock_popen.return_value = run
 
@@ -3545,3 +3723,557 @@ class TestMainStops:
         assert _slot_state(tmp_path)["exit_code"] == EXIT_OK
         assert caplog.records[-1].getMessage() == "Scheduler stopped (SIGTERM)."
         assert signal.getsignal(signal.SIGTERM) is scheduler._stop_on_signal
+        # The catch-up's run checked the host's clock; no poll followed
+        assert clock_checks == [1]
+
+
+class TestStartupOrder:
+    """main() registers its run jobs before the startup catch-up. `schedule`
+    sets a job's first fire when it is registered, so a job registered after a
+    catch-up run that went past a run time would wait for the next day. main()
+    runs here with stand-ins for its logging, the scheduler lock, its two
+    checks, the catch-up and run_job (so nothing it registers can start a
+    run), and the first poll's sleep stops it."""
+
+    @pytest.fixture
+    def started(self, monkeypatch, default_signals):
+        """
+        Replace each step of main() that could touch the machine or start a run.
+
+        Returns:
+            SimpleNamespace: `fired` lists the time on `schedule`'s clock at
+                each call of the stand-in run job; `slept` lists each poll's
+                sleep, in seconds (the first stops main()).
+        """
+        state = SimpleNamespace(fired=[], slept=[])
+
+        def run_job(*args, **kwargs):
+            """Stand in for a run: record when `schedule` fired it."""
+            state.fired.append(schedule.datetime.datetime.now())
+
+        def sleep(seconds):
+            """
+            Stop main() at its first poll's sleep.
+
+            Raises:
+                KeyboardInterrupt: A stop request.
+            """
+            state.slept.append(seconds)
+            raise KeyboardInterrupt("SIGTERM")
+
+        monkeypatch.setattr(scheduler, "_setup_logging", lambda log_path, *, console=True: None)
+        monkeypatch.setattr(run_lock, "acquire_scheduler", lambda: -1)
+        monkeypatch.setattr(scheduler, "_host_clock_realises_run", lambda: None)
+        monkeypatch.setattr(scheduler, "_check_live_defaults", lambda: None)
+        monkeypatch.setattr(scheduler, "run_job", run_job)
+        monkeypatch.setattr(scheduler, "time", SimpleNamespace(sleep=sleep))
+        return state
+
+    @pytest.fixture
+    def schedule_clock(self, monkeypatch):
+        """
+        Give the `schedule` library a clock the test sets.
+
+        `schedule` reads the time only through datetime.datetime.now() on its
+        own `datetime` module; this gives it a copy of that module whose
+        datetime.now() reads the clock, so every other module keeps the real one.
+
+        Returns:
+            SimpleNamespace: Set its `now` (a datetime with no zone, on the
+                host's clock) to move the clock.
+        """
+        clock = SimpleNamespace(now=None)
+
+        class _ScheduleNow(datetime):
+            """A datetime whose now() is the test's clock."""
+
+            @classmethod
+            def now(cls, tz=None):
+                """
+                Read the test's clock.
+
+                Args:
+                    tz: Ignored (`schedule` passes None for jobs with no zone).
+
+                Returns:
+                    datetime: The clock's time.
+                """
+                return clock.now
+
+        fake = types.ModuleType("datetime")
+        fake.__dict__.update(vars(schedule.datetime))
+        fake.datetime = _ScheduleNow
+        monkeypatch.setattr(schedule, "datetime", fake)
+        return clock
+
+    def test_the_run_jobs_are_registered_when_the_catch_up_runs(self, started, monkeypatch):
+        seen = []
+
+        def catch_up():
+            """Record the jobs registered when the catch-up starts."""
+            seen.extend(schedule.get_jobs())
+
+        monkeypatch.setattr(scheduler, "_startup_catch_up", catch_up)
+
+        TestMainStops._main_returns()
+
+        assert [f"{job.at_time:%H:%M}" for job in seen] == list(
+            scheduler.SCHEDULER_RUN_TIMES.at_times())
+        for job in seen:
+            # Each through the guard, around the run job (here its stand-in)
+            assert job.job_func.func is scheduler._guarded_job
+            assert job.job_func.args == (scheduler.run_job,) and not job.job_func.keywords
+        assert started.slept == [60] and started.fired == []
+
+    def test_a_run_time_that_passes_during_the_catch_up_fires_when_it_ends(
+        self, started, schedule_clock, monkeypatch,
+    ):
+        # The daemon starts at 06:30 and its catch-up run lasts until 07:10,
+        # past the 07:00 run time: the 07:00 job, registered at 06:30, is due
+        # at the first poll after the catch-up
+        schedule_clock.now = datetime(2026, 12, 14, 6, 30)
+
+        def catch_up():
+            """Stand in for a catch-up run that ends at 07:10."""
+            schedule_clock.now = datetime(2026, 12, 14, 7, 10)
+
+        monkeypatch.setattr(scheduler, "_startup_catch_up", catch_up)
+
+        TestMainStops._main_returns()
+
+        assert started.fired == [datetime(2026, 12, 14, 7, 10)]
+        assert started.slept == [60]
+        # It fired once, and its next fire is the next day's 07:00
+        [morning] = [job for job in schedule.get_jobs() if job.at_time.hour == 7]
+        assert morning.next_run == datetime(2026, 12, 15, 7, 0)
+
+
+class TestZonedLastSlot:
+    """A last_slot that carries a time zone ("+00:00" or "Z") was edited by
+    hand: the scheduler writes the host's clock time with no zone. It is read
+    on the host's clock, with one ERROR naming the file, and counts as a
+    recorded run: it starts no catch-up run for a missed slot (a blind run
+    is still retried), raises no TypeError when compared with a slot, and
+    the first run for a slot later than the recorded one rewrites it with
+    no zone. Each
+    test sets the host's clock to Los Angeles, so the converted times are
+    fixed."""
+
+    # 15:00 UTC on 2026-12-14 is 07:00 in Los Angeles (standard time, UTC-8)
+    _MORNING = datetime(2026, 12, 14, 7, 0)
+
+    @pytest.mark.parametrize("value", ["2026-12-14T15:00:00+00:00", "2026-12-14T15:00:00Z"])
+    def test_it_is_read_on_the_hosts_clock_with_one_error(self, tmp_path, caplog, value):
+        _write_state(tmp_path, last_slot=value, exit_code=EXIT_OK)
+
+        with _host_zone("America/Los_Angeles"), caplog.at_level(logging.INFO):
+            state = scheduler._load_state()
+
+        assert state["last_slot"] == self._MORNING.isoformat()
+        assert state["last_slot_had_zone"] is True
+        [error] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert error.levelno == logging.ERROR
+        message = error.getMessage()
+        assert str(tmp_path / "scheduler_state.json") in message
+        assert repr(value) in message and self._MORNING.isoformat() in message
+        assert "edited by hand" in message and "starts no catch-up run" in message
+        # A time already past stops no ordinary run
+        assert "later than now" not in message
+
+    @pytest.mark.parametrize("value", ["2026-12-14T15:00:00+00:00", "2026-12-14T15:00:00Z"])
+    def test_it_starts_no_catch_up_run(self, tmp_path, caplog, value):
+        # At 22:00 the latest slot is 21:00, so a 07:00 record with no zone
+        # would start a catch-up run; one a hand edit gave a zone does not
+        _write_state(tmp_path, last_slot=value, exit_code=EXIT_OK)
+
+        with _host_zone("America/Los_Angeles"), \
+                patch("kalshi_betting.scheduler.run_job") as mock_run_job, \
+                caplog.at_level(logging.INFO):
+            scheduler._maybe_catch_up(now=datetime(2026, 12, 14, 22, 0))
+
+        mock_run_job.assert_not_called()
+        [error] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert error.levelno == logging.ERROR
+        assert str(tmp_path / "scheduler_state.json") in error.getMessage()
+
+    def test_a_blind_zoned_record_is_still_retried(self, tmp_path):
+        # The blind-run rule reads the exit code and the retries, not the time
+        _write_state(tmp_path, last_slot="2026-12-15T05:00:00Z",
+                     exit_code=EXIT_NO_TRADEABLE_SHARDS, retries=1)
+
+        with _host_zone("America/Los_Angeles"), \
+                patch("kalshi_betting.scheduler.run_job") as mock_run_job:
+            scheduler._maybe_catch_up(now=datetime(2026, 12, 14, 22, 0))
+
+        mock_run_job.assert_called_once_with(retries=2)
+
+    @patch("kalshi_betting.scheduler.subprocess.Popen")
+    def test_the_next_run_goes_ahead_and_rewrites_it_with_no_zone(self, mock_popen, tmp_path):
+        mock_popen.side_effect = _each_run_ends(EXIT_OK)
+        with _host_zone("America/Los_Angeles"):
+            slot = scheduler._most_recent_slot(datetime.now())
+            # The same slot a day earlier, written in UTC with a zone
+            earlier = (slot - timedelta(days=1)).replace(
+                tzinfo=ZoneInfo("America/Los_Angeles")).astimezone(UTC)
+            _write_state(tmp_path, last_slot=earlier.isoformat(), exit_code=EXIT_OK)
+
+            scheduler.run_job()  # must not raise
+
+        mock_popen.assert_called_once()
+        state = _slot_state(tmp_path)
+        assert state["last_slot"] == slot.isoformat() and state["exit_code"] == EXIT_OK
+        assert datetime.fromisoformat(state["last_slot"]).tzinfo is None
+        assert "last_slot_had_zone" not in state
+
+    def test_a_zoned_record_of_this_slot_stops_a_second_run(self, tmp_path):
+        # 05:00 UTC on the 15th is 21:00 on the 14th in Los Angeles: that
+        # slot already has its run, and the next one does not
+        _write_state(tmp_path, last_slot="2026-12-15T05:00:00Z", exit_code=EXIT_OK)
+
+        with _host_zone("America/Los_Angeles"):
+            assert scheduler._slot_already_run(datetime(2026, 12, 14, 21, 0)) is True
+            assert scheduler._slot_already_run(datetime(2026, 12, 15, 7, 0)) is False
+
+    def test_a_mark_typed_into_the_file_is_ignored(self, tmp_path):
+        # Only _load_state() sets the mark: one typed into the file would make
+        # an old record with no zone count as recorded and stop the catch-up
+        _write_state(tmp_path, last_slot="2026-12-10T07:00:00", exit_code=EXIT_OK,
+                     last_slot_had_zone=True)
+
+        with patch("kalshi_betting.scheduler.run_job") as mock_run_job:
+            assert "last_slot_had_zone" not in scheduler._load_state()
+            scheduler._maybe_catch_up(now=datetime(2026, 12, 14, 22, 0))
+
+        # The 21:00 slot has no recorded run: the catch-up starts it
+        mock_run_job.assert_called_once_with(retries=0)
+
+    def test_a_zoned_value_past_the_calendars_end_keeps_its_wall_time(self, tmp_path, caplog):
+        # 23:00 at UTC-14 on 9999-12-31 is past the calendar's end in UTC, so
+        # it cannot be converted. It is still a doubtful record, not no
+        # record: its wall time is kept, and it starts no catch-up run
+        value = "9999-12-31T23:00:00-14:00"
+        _write_state(tmp_path, last_slot=value, exit_code=EXIT_OK)
+
+        with _host_zone("America/Los_Angeles"), \
+                patch("kalshi_betting.scheduler.run_job") as mock_run_job, \
+                caplog.at_level(logging.INFO):
+            state = scheduler._load_state()
+            scheduler._maybe_catch_up(now=datetime(2026, 12, 14, 22, 0))
+
+        assert state["last_slot"] == "9999-12-31T23:00:00"
+        assert state["last_slot_had_zone"] is True
+        mock_run_job.assert_not_called()
+        # One ERROR on each read, and no "unparseable" WARNING
+        records = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert [r.levelno for r in records] == [logging.ERROR, logging.ERROR]
+        message = records[0].getMessage()
+        assert repr(value) in message and "edited by hand" in message
+        assert "could not be converted to the host's clock (OverflowError" in message
+        assert "its wall time is kept with no zone, as 9999-12-31T23:00:00" in message
+        assert "starts no catch-up run" in message
+
+    def test_a_value_later_than_now_says_no_ordinary_run_starts_before_it(
+        self, tmp_path, caplog,
+    ):
+        # 08:00 UTC on 2999-01-01 is midnight in Los Angeles: every slot until
+        # then reads as already run
+        _write_state(tmp_path, last_slot="2999-01-01T08:00:00+00:00", exit_code=EXIT_OK)
+
+        with _host_zone("America/Los_Angeles"), caplog.at_level(logging.INFO):
+            slot = scheduler._most_recent_slot(datetime.now())
+            assert scheduler._slot_already_run(slot) is True
+
+        [error] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert error.levelno == logging.ERROR
+        message = error.getMessage()
+        assert "It is read on the host's clock, as 2999-01-01T00:00:00" in message
+        assert "It is later than now (" in message
+        assert ("every slot up to it counts as already run: no ordinary run starts before "
+                "it.") in message
+
+
+@pytest.mark.usefixtures("real_host_clock_gate")
+class TestHostClockGate:
+    """_host_clock_keeps_runs(): on every poll and at the start of every run,
+    the host's clock must place the runs of that day and the next at the UTC
+    moments SCHEDULER_RUN_TIMES names. While it does not (the host's time zone
+    was changed, say), or cannot be checked, run_job() starts, claims and
+    records nothing: an ordinary fire, a blind retry and the startup catch-up
+    alike. A wall time the zone itself skips at a clock change is ignored.
+    Its CRITICAL and INFO lines come only when its answer changes."""
+
+    @patch("kalshi_betting.scheduler.subprocess.Popen")
+    def test_a_utc_host_starts_claims_and_records_nothing(self, mock_popen, tmp_path, caplog):
+        # A run that did start would be a _FakeRun, and fail the checks below
+        mock_popen.side_effect = _each_run_ends(EXIT_OK)
+        with _host_zone("UTC"), caplog.at_level(logging.INFO):
+            slot = scheduler._most_recent_slot(datetime.now())
+            scheduler.run_job()
+
+        mock_popen.assert_not_called()
+        assert not (tmp_path / "scheduler_state.json").exists()
+        assert not (tmp_path / config.SCHEDULED_RUNS_DIRNAME).exists()
+        assert schedule.jobs == []
+        check, skip = _criticals(caplog)
+        assert "does not keep config.SCHEDULER_RUN_TIMES" in check
+        assert "Every run is skipped" in check
+        assert f"the run for the {slot.isoformat()} slot is skipped" in skip
+        assert "Nothing was started and the slot is not recorded" in skip
+        # It points at the line that says why, rather than guessing the cause
+        assert "the CRITICAL logged when this began says which" in skip
+        # Nor does it say when the run comes due again: a skipped catch-up
+        # run or blind retry never does
+        assert "next day" not in skip and "comes due again" not in skip
+
+    @patch("kalshi_betting.scheduler.subprocess.Popen")
+    def test_a_pacific_host_runs(self, mock_popen, tmp_path, caplog):
+        mock_popen.side_effect = _each_run_ends(EXIT_OK)
+
+        with _host_zone("America/Los_Angeles"), caplog.at_level(logging.INFO):
+            scheduler.run_job()
+
+        mock_popen.assert_called_once()
+        assert _slot_state(tmp_path)["exit_code"] == EXIT_OK
+        assert _criticals(caplog) == []
+
+    @patch("kalshi_betting.scheduler.subprocess.Popen")
+    def test_the_catch_up_and_a_blind_retry_are_skipped_too(self, mock_popen, tmp_path):
+        # No record: the startup catch-up would start a run (a _FakeRun here,
+        # which would fail the checks below)
+        mock_popen.side_effect = _each_run_ends(EXIT_OK)
+        with _host_zone("UTC"):
+            scheduler._maybe_catch_up()
+            assert scheduler._blind_retry(1) is schedule.CancelJob
+
+        mock_popen.assert_not_called()
+        assert not (tmp_path / "scheduler_state.json").exists()
+        assert schedule.jobs == []
+
+    @pytest.mark.parametrize(
+        "day",
+        [date(2027, 3, 13), date(2027, 3, 14), date(2027, 11, 6), date(2027, 11, 7)],
+        ids=["day-before-spring", "spring-change", "day-before-autumn", "autumn-change"],
+    )
+    def test_the_clock_change_days_pass_on_a_pacific_host(self, shipped_schedule, caplog, day):
+        # The shipped hourly schedule's 02:00 does not exist on the spring
+        # day: the schedule's own problem, which stops no run. On the autumn
+        # day 01:00 happens twice, and the host fires the first, as scheduled
+        with _host_zone("America/Los_Angeles"), caplog.at_level(logging.INFO):
+            assert scheduler._host_clock_keeps_runs(day) is True
+        assert _criticals(caplog) == []
+
+    def test_only_a_change_of_answer_is_logged(self, caplog):
+        day = date(2026, 12, 14)
+        with caplog.at_level(logging.INFO):
+            with _host_zone("UTC"):
+                assert scheduler._host_clock_keeps_runs(day) is False
+                assert scheduler._host_clock_keeps_runs(day) is False
+            with _host_zone("America/Los_Angeles"):
+                assert scheduler._host_clock_keeps_runs(day) is True
+                assert scheduler._host_clock_keeps_runs(day) is True
+
+        records = [r for r in caplog.records if r.name == "root"]
+        assert [r.levelno for r in records] == [logging.CRITICAL, logging.INFO]
+        critical, info = (r.getMessage() for r in records)
+        assert ("on 2026-12-14 the 07:00 run fires at 2026-12-14 07:00 UTC, not "
+                "2026-12-14 15:00 UTC") in critical
+        assert "until the host's time zone keeps America/Los_Angeles again" in critical
+        assert "again, so runs go ahead: any run time already due starts now" in info
+        assert info.endswith("was skipped then and comes due again the next day.")
+        # The CRITICAL names the zone the host's clock is on and where Python
+        # reads the schedule's zone (_zone_sources): here another zone, so it
+        # does not blame the copies of the zone rules
+        assert "The host's clock is on UTC (UTC+00:00) right now, set by TZ='UTC'" in critical
+        assert str(zoneinfo.TZPATH[0]) in critical
+        assert "so the host is on another zone" in critical
+        assert "update the older one" not in critical
+
+    @pytest.mark.parametrize("zone", ["No/Such_Zone", "America", "/etc/localtime"])
+    def test_an_unresolvable_zone_fails_closed_and_never_raises(self, monkeypatch, caplog, zone):
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", DailyRuns(((7, 0),), zone))
+        with caplog.at_level(logging.INFO):
+            assert scheduler._host_clock_keeps_runs(date(2026, 12, 14)) is False
+        [message] = _criticals(caplog)
+        assert "could not be checked" in message
+
+    def test_the_end_of_the_calendar_fails_closed_and_never_raises(self, caplog):
+        # 9999-12-31's 21:00 run is past datetime's range in UTC
+        with _host_zone("America/Los_Angeles"), caplog.at_level(logging.INFO):
+            assert scheduler._host_clock_keeps_runs(date(9999, 12, 31)) is False
+        [message] = _criticals(caplog)
+        assert "could not be checked" in message
+
+    def test_main_checks_the_host_clock_on_every_poll(self, monkeypatch, default_signals):
+        # Two polls: each checks the host's clock before it fires due jobs
+        events = []
+
+        def sleep(seconds):
+            """
+            Record the poll's sleep; stop main() at the second.
+
+            Raises:
+                KeyboardInterrupt: At the second sleep, a stop request.
+            """
+            events.append("sleep")
+            if events.count("sleep") == 2:
+                raise KeyboardInterrupt("SIGTERM")
+
+        monkeypatch.setattr(scheduler, "_setup_logging", lambda log_path, *, console=True: None)
+        monkeypatch.setattr(run_lock, "acquire_scheduler", lambda: -1)
+        monkeypatch.setattr(scheduler, "_host_clock_realises_run", lambda: None)
+        monkeypatch.setattr(scheduler, "_check_live_defaults", lambda: None)
+        monkeypatch.setattr(scheduler, "_daily_jobs", lambda: [])
+        monkeypatch.setattr(scheduler, "_startup_catch_up", lambda: None)
+        monkeypatch.setattr(scheduler, "_host_clock_keeps_runs",
+                            lambda: events.append("check") or True)
+        monkeypatch.setattr(schedule, "run_pending", lambda: events.append("run_pending"))
+        monkeypatch.setattr(scheduler, "time", SimpleNamespace(sleep=sleep))
+
+        TestMainStops._main_returns()
+
+        assert events == ["check", "run_pending", "sleep"] * 2
+
+    def test_the_next_days_runs_are_checked_too(self, shipped_schedule, caplog):
+        # Phoenix keeps no daylight time, so its clock matches Los Angeles'
+        # all summer and first differs on 2027-11-07, when Los Angeles falls
+        # back. On 2027-11-06 only the next day's runs show it; on 2027-11-05
+        # neither day's runs do
+        with _host_zone("America/Phoenix"), caplog.at_level(logging.INFO):
+            assert scheduler._host_clock_keeps_runs(date(2027, 11, 6)) is False
+            assert scheduler._host_clock_keeps_runs(date(2027, 11, 5)) is True
+        [critical] = _criticals(caplog)
+        # 01:00 happens twice that night, and Phoenix fires the first, as
+        # scheduled; 02:00 is an hour early
+        assert ("on 2027-11-07 the 02:00 run fires at 2027-11-07 09:00 UTC, not "
+                "2027-11-07 10:00 UTC") in critical
+
+    def test_turning_good_again_names_the_next_run_time_still_to_come(self, caplog):
+        # When the answer turns True, a job that came due since the last poll
+        # is overdue and fires at this poll: the INFO says so, and names the
+        # earliest run time still to come, not the overdue one
+        day = date(2026, 12, 14)
+        with caplog.at_level(logging.INFO):
+            with _host_zone("UTC"):
+                assert scheduler._host_clock_keeps_runs(day) is False
+            with _host_zone("America/Los_Angeles"):
+                # Naive times on the host's clock, read in the zone the check runs in
+                now = datetime.now().replace(second=0, microsecond=0)
+                overdue, soon, later = (schedule.every().day.do(lambda: None) for _ in range(3))
+                overdue.next_run = now - timedelta(minutes=5)
+                soon.next_run = now + timedelta(hours=2)
+                later.next_run = now + timedelta(hours=5)
+                assert scheduler._host_clock_keeps_runs(day) is True
+
+        [info] = [r.getMessage() for r in caplog.records
+                  if r.name == "root" and r.levelno == logging.INFO]
+        assert "any run time already due starts now" in info
+        assert (f"the next one comes at {soon.next_run:%Y-%m-%d %H:%M} on the host's clock"
+                in info)
+        assert f"{overdue.next_run:%Y-%m-%d %H:%M}" not in info
+        assert "was skipped then and comes due again the next day" in info
+
+
+@contextlib.contextmanager
+def _tz_setting(value: str | None):
+    """
+    Run the block with the TZ setting exactly `value`, or with no TZ setting.
+
+    Unlike _host_zone, it sets any value at all, an empty one included, and
+    checks nothing about it.
+
+    Args:
+        value (str | None): The TZ setting, or None to remove it.
+
+    Yields:
+        None
+    """
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is unavailable on this platform")
+    saved = os.environ.get("TZ")
+    if value is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = value
+    time.tzset()
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = saved
+        time.tzset()
+
+
+class TestZoneSources:
+    """_zone_sources(): the end of every CRITICAL line that reports the host's
+    clock out of step with the schedule. It names the zone the host's clock
+    is on at that moment (its abbreviation and UTC offset) and where that
+    zone is set (the TZ setting, quoted, whenever TZ is set; otherwise what
+    /etc/localtime points to), and the folders Python reads the schedule's
+    zone from. Only when the host's UTC offset equals the schedule zone's
+    does it say the two copies of the zone rules may differ and to update the
+    older one; otherwise it says the host is on another zone."""
+
+    def test_an_empty_tz_is_named_as_it_is_and_read_as_utc(self):
+        with _tz_setting(""):
+            if datetime(2026, 1, 15, 12, 0).astimezone().utcoffset() != timedelta(0):
+                pytest.skip("the C library does not read an empty TZ as UTC")
+            text = scheduler._zone_sources()
+        assert "(UTC+00:00) right now, set by TZ=''" in text
+        # An empty TZ is still a TZ setting: /etc/localtime plays no part
+        assert "/etc/localtime" not in text
+        assert "America/Los_Angeles is at UTC-0" in text
+        assert "so the host is on another zone" in text
+        assert "update the older one" not in text
+
+    def test_a_host_on_the_schedules_zone_is_told_to_update_the_older_rules(self):
+        with _host_zone("America/Los_Angeles"):
+            text = scheduler._zone_sources()
+        # Standard or daylight time, whichever is in force as the test runs
+        assert re.search(r"is on P[SD]T \(UTC-0[78]:00\) right now, "
+                         r"set by TZ='America/Los_Angeles'", text)
+        assert "America/Los_Angeles is at that offset right now too" in text
+        assert ("the two hold different versions of the time-zone rules: update the older "
+                "one") in text
+        assert "another zone" not in text
+        folders = ", ".join(str(folder) for folder in zoneinfo.TZPATH) or "the tzdata package"
+        assert f"Python reads America/Los_Angeles's rules from {folders}." in text
+
+    def test_with_no_tz_it_names_the_zone_etc_localtime_points_to(self, monkeypatch):
+        def readlink(path):
+            """
+            Stand in for os.readlink on the zone link.
+
+            Returns:
+                str: Where macOS' /etc/localtime points on a Pacific host.
+            """
+            assert path == "/etc/localtime"
+            return "/var/db/timezone/zoneinfo/America/Los_Angeles"
+
+        monkeypatch.setattr(scheduler.os, "readlink", readlink)
+        with _tz_setting(None):
+            text = scheduler._zone_sources()
+        assert "set by /etc/localtime, which points to America/Los_Angeles," in text
+        assert "TZ=" not in text
+
+    def test_with_no_tz_and_no_zone_link_it_says_so(self, monkeypatch):
+        def readlink(path):
+            """
+            Stand in for os.readlink on an /etc/localtime that is a plain file.
+
+            Raises:
+                OSError: Always, as readlink does for a file that is no link.
+            """
+            raise OSError(22, "Invalid argument")
+
+        monkeypatch.setattr(scheduler.os, "readlink", readlink)
+        with _tz_setting(None):
+            text = scheduler._zone_sources()
+        assert "with no TZ setting, and /etc/localtime names no zone (Invalid argument)" in text
+
+    def test_a_zone_that_cannot_be_read_never_raises(self, monkeypatch):
+        monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES",
+                            DailyRuns(((7, 0),), "No/Such_Zone"))
+        text = scheduler._zone_sources()
+        assert text.startswith("Where the two read their zone rules could not be read (")

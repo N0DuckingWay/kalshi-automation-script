@@ -52,10 +52,23 @@ Notes:
     Host clock: `schedule` fires on the computer's local clock and must stay
     that way, never `.at(time, tz)` (see _daily_jobs). At startup
     _host_clock_realises_run() checks that clock against SCHEDULER_RUN_TIMES'
-    zone and logs CRITICAL on a mismatch; the daemon fires either way.
+    zone for the next two years and logs CRITICAL on a mismatch. On every
+    poll between runs (about once a minute; no poll runs while a run is in
+    progress), and at the start of every run,
+    _host_clock_keeps_runs() checks the runs of that day and the next: while
+    the host's clock places one of them at another moment than the schedule
+    names (the host's time zone was changed, say), every run is skipped,
+    each with a CRITICAL line, starting and recording nothing. Once the zone
+    is set back, runs go ahead from the next run time the host's clock did
+    not pass while it was off; a run time it passed came due then, was
+    skipped, and waits until the next day. A wall time the schedule's zone
+    itself skips at a clock change (02:00 on the spring day) is not the
+    host's fault and stops no run.
 
     Log file: kalshi_scheduler.log, never kalshi_arb.log, which the spawned
-    bot rotates (see _SCHEDULER_LOG_PATH).
+    bot rotates (see _SCHEDULER_LOG_PATH). The crontab lines main() logs
+    send a cron run's output to a third file, kalshi_cron.log in the project
+    folder (_CRON_LOG_FILENAME).
 
     Every job is registered through _guarded_job(): `schedule` reschedules a
     job only after it returns, so a job that raised would re-run on every
@@ -65,11 +78,18 @@ Notes:
     the bot, so a crashed or hung run still counts as attempted, and
     finalizes it after a success, a nonzero exit, a timeout or an OSError.
     _save_state() raises on purpose: a failed claim must stop the spawn. At
-    startup _maybe_catch_up() (via _startup_catch_up, which never stops the
-    daemon) re-runs a slot with no recorded attempt; with no state file yet,
-    the first start runs the bot. An ordinary fire whose slot is already
-    recorded spawns nothing (_slot_already_run), so a host that slept through
-    both run times trades once on waking, not twice.
+    startup, once the run jobs are registered, _maybe_catch_up() (via
+    _startup_catch_up, which never stops the daemon) re-runs a slot with no
+    recorded attempt; with no state file yet, the first start runs the bot.
+    The jobs are registered first because `schedule` sets each job's first
+    fire when it is registered: a run time that passes while the catch-up
+    run is going then fires as soon as that run ends. An ordinary fire whose
+    slot is already recorded spawns nothing (_slot_already_run), so a host
+    that slept through both run times trades once on waking, not twice. A
+    last_slot that carries a time zone (only a hand edit writes one) is read
+    on the host's clock with an ERROR and counts as a recorded run, so it
+    starts no catch-up run for a missed slot (a blind run is still retried;
+    _load_state).
 
     Lock refusals: exit code EXIT_RUN_IN_PROGRESS (50) means another live
     trading run on this machine held the live-run lock (run_lock), so the
@@ -121,12 +141,15 @@ import argparse
 import json
 import logging
 import logging.handlers
+import os
 import pathlib
 import secrets
+import shlex
 import signal
 import subprocess
 import sys
 import time
+import zoneinfo
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -167,6 +190,15 @@ _STATE_SCHEMA_VERSION = 1
 # nothing in the tests needs it redirected.
 _SCHEDULER_LOG_PATH = PROJECT_ROOT / "kalshi_scheduler.log"
 
+# Where a cron run's output goes, in the crontab lines main() logs
+# (_cron_lines): a file in the project folder that nothing else writes. Not
+# kalshi_arb.log: the bot's own logging writes and rotates that file, so
+# cron's `>>` would copy each of its lines into it a second time and, after a
+# rotation, keep writing into the renamed backup. Nothing rotates this file:
+# each cron run's console output and errors are added to its end, so it grows
+# until someone empties it. `*.log` in .gitignore keeps it out of git.
+_CRON_LOG_FILENAME = "kalshi_cron.log"
+
 # The longest one wait for a bot run lasts, in seconds, before the scheduler
 # looks for stop requests that came while it waited (_wait_for_run). A stop
 # never cuts a wait short (it is held, see _HeldStops), so this sets how soon
@@ -177,6 +209,17 @@ _STOP_CHECK_SECONDS = 1.0
 # years, so the check spans at least three clock changes, in both directions
 # (a host on other daylight-saving rules may disagree only after one).
 _HOST_CLOCK_CHECK_DAYS = 730
+
+# How many days of runs _host_clock_keeps_runs() checks on every poll and at
+# the start of every run: that day and the next. A change to the host's time
+# zone shifts every run at once, so the first day shows it; the second day
+# catches a zone on other daylight-saving rules the day before its clock and
+# the schedule's part.
+_HOST_CLOCK_POLL_DAYS = 2
+
+# _host_clock_keeps_runs()' last answer (None before its first call), so it
+# logs only when the answer changes, not on every poll.
+_host_clock_kept: bool | None = None
 
 
 def _state_file_path() -> Path:
@@ -599,7 +642,8 @@ def _daily_jobs() -> list[schedule.Job]:
     main() registers each with `.do(_guarded_job, run_job)`. They fire by the
     host's clock and must stay that way, never `.at(time, tz)`: that option
     goes through pytz, whose America/Los_Angeles table has no daylight-saving
-    time after 2037. _host_clock_realises_run() checks the host's clock instead.
+    time after 2037. The host's clock is checked instead: at startup
+    (_host_clock_realises_run) and before every run (_host_clock_keeps_runs).
 
     Returns:
         list[schedule.Job]: `schedule.every().day.at("HH:MM")` for each time,
@@ -613,40 +657,212 @@ def _cron_lines(project_path: str, python_path: str) -> list[str]:
     Build the crontab lines main() logs, running the bot at the daemon's daily times.
 
     cron also fires by the host's clock. Times that share a minute share a
-    line ("0 7,21 * * *"); each other minute gets a line of its own.
+    line ("0 7,21 * * *"); each other minute gets a line of its own. cron
+    hands each line's command to a shell, so every path in it is quoted for
+    that shell (shlex.quote): a path holding a space or a quote, like a
+    project folder named "Kalshi Betting App", stays one word. The run's
+    output and errors go to _CRON_LOG_FILENAME in the project folder, a
+    file nothing else writes. A % in either path is written \\%, since cron
+    reads a bare % as the end of the command's line.
+
+    A path holding a line break (a newline or a carriage return) or a
+    backslash gets no lines: a line break would end the crontab entry inside
+    the path and turn the rest into entries of their own, and a backslash
+    right before a % would undo the \\% that keeps cron from cutting the
+    command there. For such a path this logs one WARNING saying crontab
+    lines cannot be written for it, and returns no lines, so main() logs
+    none.
 
     Args:
         project_path (str): The repo root to cd into.
         python_path (str): The interpreter that runs kalshi_betting.main.
 
     Returns:
-        list[str]: e.g. ["0 7,21 * * * cd '<project>' && <python> -m
-            kalshi_betting.main --mode prod >> /tmp/kalshi_arb.log 2>&1"],
-            ordered by minute.
+        list[str]: e.g. ["0 7,21 * * * cd /repo && /usr/bin/python3 -m
+            kalshi_betting.main --mode prod >> /repo/kalshi_cron.log 2>&1"],
+            ordered by minute (a path with no character the shell treats
+            specially is left as it is); an empty list when either path
+            holds a line break or a backslash.
     """
+    unsafe = [path for path in (project_path, python_path)
+              if any(char in path for char in ("\n", "\r", "\\"))]
+    if unsafe:
+        logging.warning(
+            "Crontab lines cannot be written for the path %s: a line break in a path would "
+            "end the crontab entry inside it and make the rest entries of their own, and a "
+            "backslash would undo the \\%% escape cron needs for a %%. No crontab lines are "
+            "logged; to run from cron, move the project or the Python environment to a "
+            "path without them.",
+            " or ".join(repr(path) for path in unsafe),
+        )
+        return []
+    log_path = str(Path(project_path) / _CRON_LOG_FILENAME)
+    command = (f"cd {shlex.quote(project_path)} && {shlex.quote(python_path)} -m "
+               f"kalshi_betting.main --mode prod >> {shlex.quote(log_path)} 2>&1")
+    # cron turns a bare % in a command into a new line, even inside quotes,
+    # and reads \% as a %
+    command = command.replace("%", "\\%")
     hours_by_minute: dict[int, list[int]] = {}
     for hour, minute in SCHEDULER_RUN_TIMES.times:
         hours_by_minute.setdefault(minute, []).append(hour)
     return [
-        f"{minute} {','.join(str(hour) for hour in hours)} * * * "
-        f"cd '{project_path}' && {python_path} -m kalshi_betting.main --mode prod "
-        f">> /tmp/kalshi_arb.log 2>&1"
+        f"{minute} {','.join(str(hour) for hour in hours)} * * * {command}"
         for minute, hours in sorted(hours_by_minute.items())
     ]
 
 
+def _utc_offset_text(moment: datetime) -> str:
+    """
+    Write a moment's offset from UTC the way the log lines name it.
+
+    Args:
+        moment (datetime): A moment with a time zone.
+
+    Returns:
+        str: e.g. "UTC-08:00" for Pacific standard time, "UTC+05:30" for
+            India.
+    """
+    # strftime's %z gives the offset as "-0800"
+    stamp = moment.strftime("%z")
+    return f"UTC{stamp[:3]}:{stamp[3:5]}"
+
+
+def _zone_sources() -> str:
+    """
+    Say which zone the host's clock is on now, and where Python reads the schedule's zone rules.
+
+    The host-clock checks compare two copies of the rules: the operating
+    system's, which the host's clock uses, and the ones Python's zoneinfo
+    reads for SCHEDULER_RUN_TIMES' zone (in a conda environment, that
+    environment's own zone files). A mismatch has one of two causes: the
+    host is on another zone, or it is on the schedule's zone but its copy
+    of the rules differs from Python's (the two are updated separately).
+    The CRITICAL lines that report a mismatch end with this text, so the
+    reader can tell which: the one logged at startup
+    (_host_clock_realises_run) and the one _host_clock_keeps_runs() logs
+    when its answer turns False.
+
+    The host's zone is the one the process's clock is on at this moment
+    (datetime.now().astimezone(), read as its abbreviation and UTC offset),
+    so an empty TZ setting, which the C library reads as UTC, or a zone
+    changed since the daemon started, is named as the clock really runs.
+    Beside it comes where that zone is set: the TZ setting, quoted exactly
+    (an empty one shows as ''), whenever TZ is set at all, even empty;
+    otherwise the zone /etc/localtime points to.
+
+    Returns:
+        str: Two sentences. The first names the zone the host's clock is
+            on now, where it is set, and the folders Python reads the
+            schedule's zone from. The second compares the host's UTC offset
+            now with that of SCHEDULER_RUN_TIMES' zone now: when they are
+            equal (the host looks set to that zone), it says that if the
+            host is set to it, the two hold different versions of the
+            time-zone rules, and to update the older one; when they differ,
+            it says the host is on another zone. One sentence saying they
+            could not be read if that fails. Never raises.
+    """
+    try:
+        runs = SCHEDULER_RUN_TIMES
+        moment = datetime.now(UTC)
+        # The zone the process's clock is on now, as the C library reads it,
+        # and the schedule's zone at the same moment, by Python's rules
+        host_now = moment.astimezone()
+        schedule_now = moment.astimezone(runs.zone())
+        if "TZ" in os.environ:
+            source = f"set by TZ={os.environ['TZ']!r}"
+        else:
+            try:
+                target = os.readlink("/etc/localtime")
+                source = (f"set by /etc/localtime, which points to "
+                          f"{target.split('zoneinfo/', 1)[-1]}")
+            except OSError as exc:
+                source = (f"with no TZ setting, and /etc/localtime names no zone "
+                          f"({exc.strerror or exc})")
+        folders = ", ".join(str(folder) for folder in zoneinfo.TZPATH) or "the tzdata package"
+        first = (f"The host's clock is on {host_now.tzname()} ({_utc_offset_text(host_now)}) "
+                 f"right now, {source}, and Python reads {runs.timezone}'s rules from "
+                 f"{folders}.")
+        if host_now.utcoffset() == schedule_now.utcoffset():
+            second = (f"{runs.timezone} is at that offset right now too, so if the host is "
+                      f"set to {runs.timezone}, the two hold different versions of the "
+                      f"time-zone rules: update the older one (the Python environment's "
+                      f"tzdata, or the operating system).")
+        else:
+            second = (f"{runs.timezone} is at {_utc_offset_text(schedule_now)} right now, "
+                      f"so the host is on another zone.")
+        return f"{first} {second}"
+    except Exception as exc:
+        # Broad on purpose: this only adds detail to a CRITICAL line
+        return f"Where the two read their zone rules could not be read ({exc!r})."
+
+
+def _host_clock_mismatch(
+    start: date, days: int,
+) -> tuple[tuple[date, str, datetime, datetime] | None, list[str]]:
+    """
+    Find the first run the host's clock fires at another UTC moment than SCHEDULER_RUN_TIMES names.
+
+    The daemon fires a run when the host's clock reads its time. That is the
+    moment the schedule names (DailyRuns.on(d), then ScheduledRun.instant(d))
+    only if the host keeps the schedule's zone. This walks every run on
+    `days` dates from `start`, earliest first, and compares the two moments,
+    stopping at the first that differ. A wall time the schedule's zone
+    itself skips at a clock change (ScheduledRun.clock_change) is set aside,
+    not compared: no host's clock fires it at its moment, so it is a problem
+    with the schedule, not the host. _host_clock_realises_run() (at
+    startup, two years ahead) and _host_clock_keeps_runs() (every poll and
+    every run, two days) both use it.
+
+    Args:
+        start (date): The first date checked.
+        days (int): How many dates to check, from `start` on (at least 1).
+
+    Returns:
+        tuple: (mismatch, skipped). mismatch is None when every compared run
+            matches; otherwise (the date, the run time as "HH:MM", the moment
+            the host's clock fires it, the moment the schedule names), both
+            moments in UTC. skipped lists each wall time the zone skips met
+            before the walk stopped, as "YYYY-MM-DD HH:MM".
+
+    Raises:
+        Exception: Whatever the zone lookup or a date's conversion raises
+            (ZoneInfoNotFoundError, ValueError or OSError for a zone that
+            cannot be resolved, OverflowError for a date past datetime's
+            range, OSError from the host's clock); each caller catches it.
+    """
+    skipped: list[str] = []
+    for offset in range(days):
+        d = start + timedelta(days=offset)
+        for run in SCHEDULER_RUN_TIMES.on(d):
+            if run.clock_change(d) == "skipped":
+                # The zone skips this wall time, so a clock in that zone
+                # never reads it on d: a problem with the schedule, not the
+                # host.
+                skipped.append(f"{d.isoformat()} {run.at_time()}")
+                continue
+            # A naive datetime converts to UTC by the host's own rules: the
+            # moment the daemon fires.
+            fired = datetime(d.year, d.month, d.day, run.hour, run.minute).astimezone(UTC)
+            scheduled = run.instant(d)
+            if fired != scheduled:
+                return (d, run.at_time(), fired, scheduled), skipped
+    return None, skipped
+
+
 def _host_clock_realises_run(today: date | None = None) -> bool:
     """
-    Check that the host's clock fires each run at the UTC moment SCHEDULER_RUN_TIMES names.
+    Check at startup that the host's clock fires each run at the UTC moment SCHEDULER_RUN_TIMES names.
 
     The daemon fires when the host's clock reads one of SCHEDULER_RUN_TIMES'
-    times. That is the moment the schedule names (DailyRuns.on(d), then
-    ScheduledRun.instant(d)) only if the host keeps the schedule's zone;
-    otherwise the bot trades at other hours than the ones set. Checks every
-    run in the next _HOST_CLOCK_CHECK_DAYS days: logs CRITICAL on the first
-    mismatch, on run times a clock change skips, or if the zone or a date
-    cannot be checked; INFO when all match. Never raises, so main()'s
-    catch-up and job registration always run.
+    times, which is the moment the schedule names only if the host keeps
+    the schedule's zone; otherwise the bot would trade at other hours than
+    the ones set. Checks every run in the next _HOST_CLOCK_CHECK_DAYS days
+    (_host_clock_mismatch): logs CRITICAL on the first mismatch, on run
+    times a clock change skips, or if the zone or a date cannot be checked;
+    INFO when all match. It only logs: whether a run goes ahead is decided
+    when it comes due, by _host_clock_keeps_runs(), which checks that run's
+    day and the next. Never raises, so main()'s job registration and
+    catch-up always run.
 
     Args:
         today (date | None): First date to check. Defaults to date.today().
@@ -661,40 +877,24 @@ def _host_clock_realises_run(today: date | None = None) -> bool:
         # Broad on purpose: this check must never stop the daemon.
         logging.critical(
             "config.SCHEDULER_RUN_TIMES' zone %r cannot be resolved (%s: %s), so the "
-            "host's clock cannot be checked against it. The daemon still fires "
-            "%s.",
-            runs.timezone, type(exc).__name__, exc, _host_clock_label(),
+            "host's clock cannot be checked against it, and every run is skipped (each "
+            "with a CRITICAL line) until it can.",
+            runs.timezone, type(exc).__name__, exc,
         )
         return False
     start = today if today is not None else date.today()
-    skipped: list[str] = []
-    mismatch: tuple[date, str, datetime, datetime] | None = None
     try:
-        for offset in range(_HOST_CLOCK_CHECK_DAYS):
-            d = start + timedelta(days=offset)
-            for run in runs.on(d):
-                if run.clock_change(d) == "skipped":
-                    # The zone skips this wall time, so a clock in that zone
-                    # never reads it on d: a problem with the schedule, not
-                    # the host.
-                    skipped.append(f"{d.isoformat()} {run.at_time()}")
-                    continue
-                # A naive datetime converts to UTC by the host's own rules:
-                # the moment the daemon fires.
-                fired = datetime(d.year, d.month, d.day, run.hour, run.minute).astimezone(UTC)
-                scheduled = run.instant(d)
-                if fired != scheduled:
-                    mismatch = (d, run.at_time(), fired, scheduled)
-                    break
-            if mismatch is not None:
-                break
+        # Every run of the next two years, the host's clock against the schedule
+        mismatch, skipped = _host_clock_mismatch(start, _HOST_CLOCK_CHECK_DAYS)
     except Exception as exc:
         # Broad on purpose (an out-of-range date raises OverflowError, the
         # host's clock may raise OSError): never stop the daemon.
         logging.critical(
             "The host's clock could not be checked against config.SCHEDULER_RUN_TIMES "
-            "(%s) from %s (%s: %s). The daemon still fires %s.",
-            runs.label(), start.isoformat(), type(exc).__name__, exc, _host_clock_label(),
+            "(%s) from %s (%s: %s). A run goes ahead only when the host's clock can be "
+            "checked for its day and the next and places their runs at their scheduled "
+            "moments; any other run is skipped, with a CRITICAL line.",
+            runs.label(), start.isoformat(), type(exc).__name__, exc,
         )
         return False
     if skipped:
@@ -709,11 +909,15 @@ def _host_clock_realises_run(today: date | None = None) -> bool:
         d, at_time, fired, scheduled = mismatch
         logging.critical(
             "The host's clock does not keep config.SCHEDULER_RUN_TIMES (%s): on "
-            "%s the %s run fires at %s UTC, not %s UTC, so the bot trades at "
-            "other hours than the ones set. It still fires %s; set the host's "
-            "time zone to %s, or change config.SCHEDULER_RUN_TIMES.",
+            "%s the %s run fires at %s UTC, not %s UTC, so the bot would trade at "
+            "other hours than the ones set. From the day before such a run, every "
+            "run is skipped, each with a CRITICAL line, for as long as the host's "
+            "clock does not keep the zone (the daemon checks each day's runs and the "
+            "next day's on every poll between runs, about once a minute, and at the "
+            "start of every run); set the host's time zone to %s, or change "
+            "config.SCHEDULER_RUN_TIMES. %s",
             runs.label(), d.isoformat(), at_time, f"{fired:%Y-%m-%d %H:%M}",
-            f"{scheduled:%Y-%m-%d %H:%M}", _host_clock_label(), runs.timezone,
+            f"{scheduled:%Y-%m-%d %H:%M}", runs.timezone, _zone_sources(),
         )
     if skipped or mismatch is not None:
         return False
@@ -722,6 +926,95 @@ def _host_clock_realises_run(today: date | None = None) -> bool:
         runs.label(), _HOST_CLOCK_CHECK_DAYS,
     )
     return True
+
+
+def _host_clock_keeps_runs(today: date | None = None) -> bool:
+    """
+    Say whether the host's clock fires the runs of today and tomorrow at their scheduled moments.
+
+    `schedule` fires each run when the host's clock reads its time, so once
+    the host's time zone is changed (the computer set to another zone while
+    the daemon runs, say), runs fire at other moments than
+    SCHEDULER_RUN_TIMES names, and the bot would trade at hours nobody set.
+    main() calls this on every poll between runs (about once a minute; no
+    poll runs while a run is in progress, which can last up to
+    SCHEDULER_JOB_TIMEOUT_SECONDS of the computer's awake time), so such a
+    change is logged at the next poll, and run_job() calls it at the start
+    of every run, which it skips, starting and recording nothing, while
+    this is False. It checks the runs of `today` and the following days,
+    _HOST_CLOCK_POLL_DAYS in all (_host_clock_mismatch), for the host's
+    mismatches only: a wall time the schedule's zone itself skips at a clock
+    change (02:00 on the spring day, for the shipped schedule) is ignored,
+    since no host can fire it at its moment and the startup check
+    (_host_clock_realises_run) already names it. It fails closed: when the
+    zone cannot be resolved, or a date or the host's clock cannot be read,
+    the answer is False, so no real-money run starts on a clock that cannot
+    be checked.
+
+    It logs one CRITICAL when the answer turns False (on the first call
+    too): on a mismatch it names the first mismatched run, its two UTC
+    moments and where the two read their zone rules (_zone_sources); when
+    the clock cannot be checked, it names the error instead. It logs one
+    INFO when the answer turns True again, saying any run time already due
+    starts now and naming the earliest run time still to come (the
+    soonest next_run among `schedule`'s jobs that is later than now); the
+    same answer twice in a row logs nothing, so the polls between runs do
+    not fill the log. The last answer is kept in _host_clock_kept.
+
+    Args:
+        today (date | None): The first date checked. Defaults to
+            date.today() on the host's clock.
+
+    Returns:
+        bool: True when every run checked lands at its scheduled moment.
+            Never raises.
+    """
+    global _host_clock_kept
+    runs = SCHEDULER_RUN_TIMES
+    problem = ""  # the CRITICAL line's text, when the answer is False
+    try:
+        start = today if today is not None else date.today()
+        # The runs of this day and the next, the host's clock against the schedule
+        mismatch, _skipped = _host_clock_mismatch(start, _HOST_CLOCK_POLL_DAYS)
+    except Exception as exc:
+        # Broad on purpose: a clock that cannot be checked counts as one that
+        # does not keep the schedule (no real-money run on it), and this check
+        # must never stop the daemon
+        kept = False
+        problem = (f"The host's clock could not be checked against "
+                   f"config.SCHEDULER_RUN_TIMES ({runs.label()}): {type(exc).__name__}: "
+                   f"{exc}. Every run is skipped, starting nothing, until it can be")
+    else:
+        kept = mismatch is None
+        if mismatch is not None:
+            d, at_time, fired, scheduled = mismatch
+            problem = (f"The host's clock does not keep config.SCHEDULER_RUN_TIMES "
+                       f"({runs.label()}): on {d.isoformat()} the {at_time} run fires at "
+                       f"{fired:%Y-%m-%d %H:%M} UTC, not {scheduled:%Y-%m-%d %H:%M} UTC. "
+                       f"Every run is skipped, starting nothing, until the host's time zone "
+                       f"keeps {runs.timezone} again; set it to {runs.timezone}. "
+                       f"{_zone_sources()}")
+    if not kept and _host_clock_kept is not False:
+        logging.critical("%s", problem if problem.endswith(".") else f"{problem}.")
+    elif kept and _host_clock_kept is False:
+        # A run time the host's clock passed while it was off came due, was
+        # skipped, and was moved to the next day by `schedule`. A job already
+        # due (one that came due since the last poll) fires at this poll, so
+        # the next run time named is the earliest one still to come
+        now = datetime.now()
+        upcoming = [job.next_run for job in schedule.get_jobs()
+                    if job.next_run is not None and job.next_run > now]
+        next_run = min(upcoming, default=None)
+        logging.info(
+            "The host's clock keeps config.SCHEDULER_RUN_TIMES (%s) again, so runs go "
+            "ahead: any run time already due starts now, and the next one comes at %s on "
+            "the host's clock. A run time the host's clock passed while it was off was "
+            "skipped then and comes due again the next day.",
+            runs.label(),
+            f"{next_run:%Y-%m-%d %H:%M}" if next_run is not None else "none registered",
+        )
+    _host_clock_kept = kept
+    return kept
 
 
 def _most_recent_slot(now: datetime) -> datetime:
@@ -760,24 +1053,41 @@ def _load_state() -> dict | None:
     known": a corrupt state file must not silently suppress the BS-17
     catch-up check.
 
+    The scheduler writes `last_slot` on the host's clock with no time zone
+    (_save_state). One that carries a zone ("+00:00", "Z") was edited by
+    hand, and comparing it with a slot, which has no zone, would raise
+    TypeError in every run and in the startup catch-up. Such a value is
+    read on the host's clock instead (converted to the host's zone, then
+    the zone dropped; a moment too near the ends of the calendar to convert
+    keeps its own wall time, with the zone dropped), stored back in the
+    returned dict's `last_slot`, and marked with `last_slot_had_zone` =
+    True, with one ERROR on each read naming the file and the value, and
+    saying so when the value could not be converted, or when it is later
+    than now (every slot up to it then counts as already run, so no
+    ordinary run starts before it). _maybe_catch_up() counts a marked
+    record as a recorded run, so it starts no catch-up run for a missed
+    slot (a blind run is still retried); the first run for a slot later
+    than the recorded one rewrites the file with no zone. Only this
+    function sets the mark: a `last_slot_had_zone` key in the file itself
+    is dropped.
+
     The two optional numeric keys, `retries` and `exit_code`, get a WARNING
     of their own (DR-24), but degrade IN PLACE rather than discarding the
     whole state the way an unparseable `last_slot` does: a non-int `retries`
     (a hand-edited string, `null`) is read as 0, and a present-but-non-int
-    `exit_code` is read as None. This closes a real crash: `_maybe_catch_up`
-    compares `retries` with `<`, so a corrupt value there used to raise
-    `TypeError` out of the daemon at startup before the run jobs were ever
-    registered. A corrupt `exit_code` never raised — it only ever compared
-    unequal to `EXIT_NO_TRADEABLE_SHARDS` via `==` — so typing it here is
-    hygiene, not a crash fix; it is validated anyway so the dict always
-    carries a typed value. A `retries` key that is simply ABSENT is
-    untouched by this and is still read as 0 by every caller's own
-    `.get("retries", 0)`.
+    `exit_code` is read as None. `_maybe_catch_up` compares `retries` with
+    `<`, which would raise TypeError on a string or null. A corrupt
+    `exit_code` would only ever compare unequal to `EXIT_NO_TRADEABLE_SHARDS`
+    via `==`, so it is typed here so the dict always carries a typed value.
+    A `retries` key that is simply ABSENT is untouched by this and is read
+    as 0 by every caller's own `.get("retries", 0)`.
 
     Returns:
-        dict | None: The parsed state dict (guaranteed to have a parseable
-            `last_slot`, and int-or-absent `retries` / int-or-None
-            `exit_code`), or None.
+        dict | None: The parsed state dict (guaranteed to have a `last_slot`
+            that parses to a datetime with no time zone, on the host's
+            clock, `last_slot_had_zone` True when the file's value carried a
+            zone and absent otherwise, and int-or-absent `retries` /
+            int-or-None `exit_code`), or None.
     """
     path = _state_file_path()
     if not path.exists():
@@ -797,20 +1107,52 @@ def _load_state() -> dict | None:
             path,
         )
         return None
+    # The mark is this function's alone: one typed into the file would make a
+    # record with no zone count as recorded whatever its time
+    state.pop("last_slot_had_zone", None)
     try:
-        datetime.fromisoformat(state["last_slot"])
-    except (TypeError, ValueError) as exc:
+        recorded = datetime.fromisoformat(state["last_slot"])
+    except (TypeError, ValueError, OverflowError) as exc:
         logging.warning(
             "Scheduler state file %s has an unparseable last_slot (%s) — "
             "treating as no prior run",
             path, exc,
         )
         return None
-    # DR-24: `retries` is compared with `<` in _maybe_catch_up; a hand-edited
-    # string or null there used to raise TypeError out of main() before the
-    # run jobs were ever registered, killing the daemon at startup. A bad
-    # value degrades to "unknown" instead — bool is a subclass of int, so
-    # True/False are accepted as-is. `exit_code` is compared with `==`,
+    if recorded.tzinfo is not None:
+        try:
+            # On the host's clock, with no zone, as the scheduler writes it
+            on_host_clock = recorded.astimezone().replace(tzinfo=None)
+            reading = f"It is read on the host's clock, as {on_host_clock.isoformat()}"
+        except (OverflowError, OSError, ValueError) as exc:
+            # Too near the ends of the calendar to convert: its wall time is
+            # kept, so it still counts as a recorded run rather than as no
+            # record, which would start a catch-up run
+            on_host_clock = recorded.replace(tzinfo=None)
+            reading = (f"It could not be converted to the host's clock "
+                       f"({type(exc).__name__}: {exc}), so its wall time is kept with no "
+                       f"zone, as {on_host_clock.isoformat()}")
+        now = datetime.now()
+        later = ""
+        if on_host_clock > now:
+            # _slot_already_run() skips every ordinary fire up to this time
+            later = (f" It is later than now ({now:%Y-%m-%d %H:%M} on the host's clock), so "
+                     f"every slot up to it counts as already run: no ordinary run starts "
+                     f"before it.")
+        logging.error(
+            "Scheduler state file %s records last_slot %r with a time zone. The scheduler "
+            "writes it on the host's clock with no zone, so this value was edited by hand. "
+            "%s, and it counts as a recorded run, so it starts no catch-up run for a missed "
+            "slot (a blind run is still retried); the first run for a slot later than the "
+            "recorded one rewrites it with no zone.%s",
+            path, state["last_slot"], reading, later,
+        )
+        state["last_slot"] = on_host_clock.isoformat()
+        state["last_slot_had_zone"] = True
+    # DR-24: `retries` is compared with `<` in _maybe_catch_up, where a
+    # hand-edited string or null would raise TypeError. A bad value degrades
+    # to "unknown" instead — bool is a subclass of int, so True/False are
+    # accepted as-is. `exit_code` is compared with `==`,
     # which never raises on a type mismatch — its guard below is typing
     # hygiene, not a crash fix, kept so the dict always carries a typed
     # value.
@@ -970,7 +1312,9 @@ def _slot_already_run(slot: datetime) -> bool:
     for an ordinary fire (retries == 0) so the second one does not trade
     again: one scheduled run per slot. The skip's log line names which of the
     two causes it was. A blind-run retry never asks, since it re-runs a slot
-    on purpose. An unreadable state file reads as "not run".
+    on purpose. An unreadable state file reads as "not run". A last_slot a
+    hand edit gave a time zone is compared on the host's clock, as
+    _load_state() converts it, so it never raises TypeError here.
 
     Args:
         slot (datetime): The slot the run would claim (naive, host clock).
@@ -1065,6 +1409,14 @@ def run_job(retries: int = 0) -> None:
     held block then raises KeyboardInterrupt, so the daemon stops (main()
     catches it). Only the time limit ever kills a run.
 
+    First of all it checks the host's clock (_host_clock_keeps_runs): while
+    that clock places the runs of today or tomorrow at other moments than
+    SCHEDULER_RUN_TIMES names (the host's time zone was changed, say), or
+    cannot be checked, the run is skipped with a CRITICAL line naming its
+    slot, before anything is claimed, recorded or started. That one check
+    covers an ordinary fire, a blind-run retry and the startup catch-up
+    alike.
+
     Claims its slot (_most_recent_slot) in scheduler_state.json before spawning the
     subprocess, and finalizes that record on every exit path — success,
     nonzero exit, timeout, or OSError (BS-17). See this module's Notes for
@@ -1151,6 +1503,20 @@ def run_job(retries: int = 0) -> None:
     with _HeldStops() as held:
         started_at = datetime.now()
         slot = _most_recent_slot(started_at)
+        # Start no run while the host's clock places a run of today or
+        # tomorrow at another moment than the schedule names, or cannot be
+        # checked. Checked before anything is claimed or recorded, so a
+        # skipped slot stays unclaimed
+        if not _host_clock_keeps_runs():
+            logging.critical(
+                "Scheduler: the run for the %s slot is skipped: the host's clock places a "
+                "run of today or tomorrow at another moment than config.SCHEDULER_RUN_TIMES "
+                "names, or cannot be checked against it (the CRITICAL logged when this "
+                "began says which, and what to fix). Nothing was started and the slot is "
+                "not recorded.",
+                slot.isoformat(),
+            )
+            return
         if retries == 0 and _slot_already_run(slot):
             return
         if held.signals:
@@ -1330,10 +1696,16 @@ def _maybe_catch_up(now: datetime | None = None) -> None:
 
     `schedule` fires only while this process polls, so a slot that passes
     while the daemon is down would otherwise be skipped. main() calls this
-    once at startup, through _startup_catch_up(). A blind run (one that
-    exited EXIT_NO_TRADEABLE_SHARDS) is re-run with `retries + 1`, sharing
-    run_job's SCHEDULER_BLIND_MAX_RETRIES cap; a run that failed any other
-    way counts as done and is not re-run.
+    once at startup, through _startup_catch_up(), after it has registered
+    the run jobs. A blind run (one that exited EXIT_NO_TRADEABLE_SHARDS) is
+    re-run with `retries + 1`, sharing run_job's SCHEDULER_BLIND_MAX_RETRIES
+    cap; a run that failed any other way counts as done and is not re-run.
+    A last_slot a hand edit gave a time zone (_load_state marks it
+    `last_slot_had_zone`) counts as a recorded run whatever its time, so it
+    never starts a catch-up run on a record that cannot be trusted; the
+    blind-run rule still applies to it. The run itself goes through
+    run_job(), which starts nothing while the host's clock does not keep the
+    schedule's zone.
 
     Args:
         now (datetime | None): Override for the current local time, for
@@ -1345,7 +1717,12 @@ def _maybe_catch_up(now: datetime | None = None) -> None:
     now = now if now is not None else datetime.now()
     slot = _most_recent_slot(now)
     state = _load_state()
-    stale = state is None or datetime.fromisoformat(state["last_slot"]) < slot
+    # A record a hand edit gave a time zone is never stale: _load_state has
+    # read it on the host's clock, but when it was edited is unknown
+    stale = state is None or (
+        not state.get("last_slot_had_zone")
+        and datetime.fromisoformat(state["last_slot"]) < slot
+    )
     # A slot finalized by a blind run is not satisfied (TS-01): re-run it on
     # daemon start, under the same bounded retry count run_job applies. A
     # pre-existing state file has no "retries" key, which reads as 0; a
@@ -1360,7 +1737,7 @@ def _maybe_catch_up(now: datetime | None = None) -> None:
     if stale or blind:
         logging.warning(
             "Most recent run slot (%s on the host's clock; runs are at %s) has no %s "
-            "run — running catch-up now",
+            "run — starting a catch-up run now (the host-clock check may still skip it)",
             slot.isoformat(), SCHEDULER_RUN_TIMES.times_label(),
             "recorded" if stale else "successful (blind-run)",
         )
@@ -1371,16 +1748,18 @@ def _startup_catch_up() -> None:
     """
     Run _maybe_catch_up() and never let it take the daemon down.
 
-    main() calls this BEFORE registering the run jobs, so an exception
-    raised here used to propagate straight out of main() with nothing
-    scheduled — a corrupt-but-present `retries` in scheduler_state.json (a
-    raw string or null) reaching _maybe_catch_up's `retries < ...`
-    comparison was one way to trigger it (DR-24; _load_state now degrades
-    that case, and types `exit_code` alongside it, before they get here,
-    but this guard is the backstop for whatever else _maybe_catch_up might
-    still raise).
-    Extracted to its own function so the guard is testable without entering
-    main()'s infinite poll loop.
+    main() calls this once at startup, after registering the run jobs, so a
+    run time that passes while the catch-up run is going fires as soon as
+    that run ends. It must still never raise: an exception escaping here
+    would end main() before its poll loop, and the registered jobs would
+    never fire. _load_state() degrades a corrupt state file before it gets
+    here: an unreadable file reads as no prior run, a non-integer `retries`
+    or `exit_code` as 0 or None (DR-24), and a `last_slot` with a time zone
+    is read on the host's clock. This guard is the backstop for
+    whatever else _maybe_catch_up() might raise: it logs the error with its
+    traceback and returns. A stop request (KeyboardInterrupt) is not an
+    Exception, so it goes on to main(), which stops. It is its own function
+    so the guard can be tested without entering main()'s poll loop.
 
     Returns:
         None
@@ -1537,15 +1916,27 @@ def main(argv: list[str] | None = None) -> None:
     Reads the command line first (_parse_args), so a mistyped command stops
     before anything runs. Then sets up logging, makes SIGTERM and SIGHUP stop
     the daemon the way Ctrl-C does (_install_stop_signals), takes the
-    machine's scheduler lock, checks the host's clock
+    machine's scheduler lock, checks the host's clock two years ahead
     (_host_clock_realises_run), logs an ERROR when no usable live defaults
     are saved (_check_live_defaults: every run would exit 2 until they are),
-    runs the startup catch-up (_startup_catch_up), registers run_job() at
-    each of SCHEDULER_RUN_TIMES' times through _guarded_job(), then polls
-    every 60 seconds. The clock check, the live-defaults check and the
-    catch-up never raise, so the run jobs are always registered. With no
-    scheduler_state.json yet, or none recorded for the latest slot, the
-    catch-up runs the bot at once.
+    registers run_job() at each of SCHEDULER_RUN_TIMES' times through
+    _guarded_job(), runs the startup catch-up (_startup_catch_up), then
+    polls every 60 seconds. The jobs are registered before the catch-up
+    because `schedule` sets each job's first fire when it is registered: a
+    run time that passes while the catch-up run is going then fires at the
+    first poll after it, for the new slot. The clock check and the
+    live-defaults check never raise, so the run jobs are always registered,
+    and the catch-up never raises, so the daemon always reaches its poll
+    loop. With no scheduler_state.json yet, or none recorded for the latest
+    slot, the catch-up runs the bot at once.
+
+    Each poll first checks that the host's clock still keeps the
+    schedule's zone for that day's and the next day's runs
+    (_host_clock_keeps_runs). Polls come about once a minute between runs,
+    and none comes while a run is in progress, so a change to the host's
+    time zone is logged CRITICAL at the first poll after it; while the
+    clock does not keep the zone, run_job() skips every run that comes due,
+    the catch-up's included.
 
     A stop request (Ctrl-C, SIGTERM or SIGHUP) once logging is set up ends
     the daemon: at once between runs (usually in the 60-second sleep) and
@@ -1617,16 +2008,22 @@ def main(argv: list[str] | None = None) -> None:
         # registered below)
         _check_live_defaults()
 
-        # Catch up on a missed run before registering future ones.
-        # _startup_catch_up logs any raise (e.g. from a corrupt
-        # scheduler_state.json), so the run jobs below are always registered.
-        _startup_catch_up()
-
+        # Register the run jobs before the catch-up: `schedule` sets each job's
+        # first fire when it is registered, so a job registered after a catch-up
+        # run that went past a run time would wait for the next day. Registered
+        # first, that run time fires at the first poll after the catch-up, for
+        # the new slot (run_job reads the slot from the clock, and
+        # _slot_already_run stops a second run of a slot already recorded).
         # Through _guarded_job: `schedule` reschedules a job only after it
         # returns, so a raise escaping run_job() would leave it overdue and re-run
         # it on every poll tick.
         for job in _daily_jobs():
             job.do(_guarded_job, run_job)
+
+        # Catch up on a run missed while the daemon was down. _startup_catch_up
+        # logs any raise (e.g. from a corrupt scheduler_state.json), so the poll
+        # loop below always starts and the jobs above fire.
+        _startup_catch_up()
 
         python_path  = sys.executable
         project_path = str(PROJECT_ROOT)
@@ -1635,16 +2032,31 @@ def main(argv: list[str] | None = None) -> None:
             "Scheduler started. Runs %s (config.SCHEDULER_RUN_TIMES: %s).",
             _host_clock_label(), SCHEDULER_RUN_TIMES.label(),
         )
-        logging.info(
-            "To run instead as a cron job, add these lines with `crontab -e` (cron also "
-            "fires on the host's clock):\n%s",
-            "\n".join(_cron_lines(project_path, python_path)),
-        )
+        # The crontab lines for an operator who prefers cron: each path quoted
+        # for the shell cron runs them in, and each run's output sent to
+        # kalshi_cron.log in the project folder, a file nothing else writes.
+        # None for a path a crontab line cannot carry (a line break or a
+        # backslash), which _cron_lines logs a WARNING about instead
+        cron_lines = _cron_lines(project_path, python_path)
+        if cron_lines:
+            logging.info(
+                "To run from cron instead, add these lines with `crontab -e` (cron also "
+                "fires on the host's clock). They start the bot's production run at the "
+                "same times, without any of this daemon's checks: no host-clock check, no "
+                "slot record, no catch-up run:\n%s",
+                "\n".join(cron_lines),
+            )
         logging.info("Waiting for the next run (%s)...", _host_clock_label())
 
         # Poll for pending scheduled jobs every 60 seconds.
         # The schedule library tracks the next fire time internally.
         while True:
+            # Check on every poll that the host's clock still keeps the
+            # schedule's zone, so a change to the host's time zone is logged
+            # at the first poll after it (about a minute later between runs,
+            # a minute after a run in progress ends) rather than at the next
+            # run (which run_job() skips while it does not). Never raises
+            _host_clock_keeps_runs()
             try:
                 schedule.run_pending()
             except Exception:
