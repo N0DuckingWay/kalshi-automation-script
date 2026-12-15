@@ -28,8 +28,9 @@ Dependencies:
     `python3 -m kalshi_betting.scheduler`.
 
     Each run it starts is recorded in PROJECT_ROOT / SCHEDULED_RUNS_DIRNAME and
-    writes its result beside the record (main.py --result-file), which the
-    dashboard's Scheduler tab lists. The daemon holds the machine's scheduler
+    writes its result beside the record (main.py --result-file); the
+    dashboard's run table, and the defaults server's attention banner, read
+    these records. The daemon holds the machine's scheduler
     lock (run_lock.acquire_scheduler) while it lives, so only one runs. It
     takes one flag, --log-file-only (how the defaults server starts it),
     which drops the console log. Any other argument (--dry-run, --mode dev,
@@ -85,7 +86,8 @@ Notes:
     fire when it is registered: a run time that passes while the catch-up
     run is going then fires as soon as that run ends. An ordinary fire whose
     slot is already recorded spawns nothing (_slot_already_run), so a host
-    that slept through both run times trades once on waking, not twice. A
+    that slept through several run times trades once on waking, not once for
+    each run time it slept through. A
     last_slot that carries a time zone (only a hand edit writes one) is read
     on the host's clock with an ERROR and counts as a recorded run, so it
     starts no catch-up run for a missed slot (a blind run is still retried;
@@ -107,29 +109,43 @@ Notes:
     too.
 
     Stopping: each run starts in its own session (start_new_session), so a
-    Ctrl-C in the scheduler's terminal, or closing that terminal, reaches
-    the scheduler only, never a run that may be between its two order
-    legs. SIGTERM (`kill <pid>`) and SIGHUP (the terminal closing) stop
-    the scheduler the way Ctrl-C does (_install_stop_signals), unless it
-    was started with that signal ignored: nohup ignores SIGHUP, so a
-    scheduler started with nohup keeps running when its terminal closes.
-    Between runs a stop ends the daemon at once. While run_job() works on
-    a run, from its start to the end of the run's bookkeeping, a stop is
-    held, never raised (_HeldStops). One already held when run_job()
-    checks, just before it claims the slot, starts nothing; one that comes
-    after that check lets the run start. A run that has started is waited
-    for, and _wait_for_run logs a WARNING naming its process id within
-    _STOP_CHECK_SECONDS of each stop, unless the run has ended by then;
-    the run is recorded as usual, and then the held stop ends the daemon.
-    The run's time limit, SCHEDULER_JOB_TIMEOUT_SECONDS from its start,
+    Ctrl-C in the scheduler's terminal, or closing that terminal, reaches the
+    scheduler only, never a run that may be between its two order legs.
+    SIGTERM (`kill <pid>`) and SIGHUP (the terminal closing) stop the
+    scheduler the way Ctrl-C does (_install_stop_signals), unless it was
+    started with that signal ignored: nohup ignores SIGHUP, so a scheduler
+    started with nohup keeps running when its terminal closes. Between runs a
+    stop ends the daemon at once. While run_job() works on a run, from its
+    start to the end of the run's bookkeeping, a stop is held, never raised
+    (_HeldStops). One already held when run_job() checks, just before it
+    claims the slot, starts nothing; one that comes after that check lets the
+    run start. A run that has started is waited for, and _wait_for_run logs a
+    WARNING naming its process id within _STOP_CHECK_SECONDS of each stop,
+    unless the run has ended by then; the run is recorded as usual, and then
+    the held stop ends the daemon. The run's time limit,
+    SCHEDULER_JOB_TIMEOUT_SECONDS of the computer's awake time from its start,
     still applies. Either way main() logs that the scheduler stopped and
-    returns, so the process exits with status 0. SIGQUIT (Ctrl and
-    backslash) and SIGKILL (`kill -9`) are not handled: they end the
-    scheduler at once, and a run in progress, in its own session, carries
-    on to its end unwatched and unrecorded. Its record and its slot in
-    scheduler_state.json keep no finish time; the slot stays claimed, so a
-    restarted scheduler counts it as attempted and does not run it again
-    (see Slots). The run's own log lines still reach kalshi_arb.log.
+    returns, so the process exits with status 0. SIGQUIT (Ctrl and backslash)
+    and SIGKILL (`kill -9`) are not handled: they end the scheduler at once,
+    and a run in progress, in its own session, carries on to its end unwatched
+    and unrecorded. Its record and its slot in scheduler_state.json keep no
+    finish time; the slot stays claimed, so a restarted scheduler counts it as
+    attempted and does not run it again (see Slots). The run's own log lines
+    still reach kalshi_arb.log.
+
+    Time limit: the scheduler waits for a run it started until the run ends or
+    SCHEDULER_JOB_TIMEOUT_SECONDS (4 hours) of the computer's awake time have
+    passed, and kills it then (_wait_for_run). The count uses time.monotonic,
+    which stops while the Mac sleeps, so the wall clock can show more than
+    four hours for a run that was not killed. While the scheduler waits, no
+    other run starts. The hourly runs that came due meanwhile fire back to
+    back at the next poll (about a minute after the run ends): the first
+    claims the latest run time (_most_recent_slot) and starts a run, and the
+    others start nothing while that run time is still the latest
+    (_slot_already_run). A run stopped by the live-run lock (exit 50) on
+    several runs in a row means the run holding the lock was started by
+    something else (the dashboard's Run tab, or by hand), not by this
+    scheduler.
 
     Subprocess quirks: TimeoutExpired's .stdout/.stderr are bytes even with
     text=True, so _decode() normalizes both before logging; an OSError from
@@ -244,7 +260,8 @@ def _new_run_record() -> tuple[Path, dict]:
 
     The record is "<UTC start>-<8 hex digits>.json"; the run writes its result
     beside it as "<same name>.result.json" (main.py --result-file). The
-    dashboard's Scheduler tab reads both.
+    dashboard's run table, and the defaults server's attention banner, read
+    both.
 
     Returns:
         tuple[Path, dict]: The record's path and its first contents
@@ -261,8 +278,9 @@ def _write_run_record(path: Path, record: dict, **ending: Any) -> None:
     """
     Write a run's record whole (a staging file renamed over it); never raises.
 
-    The record only feeds the dashboard's table, so a write that fails is
-    logged and the run goes on: it must never stop a trading run.
+    The record only feeds the dashboard's run table and the defaults
+    server's attention banner, so a write that fails is logged and the run
+    goes on: it must never stop a trading run.
 
     Args:
         path (Path): The record's path.
@@ -566,7 +584,10 @@ def _wait_for_run(proc: subprocess.Popen, held: _HeldStops) -> _RunEnd:
 
     run_job() calls this right after it starts the run, with stop requests
     held (_HeldStops), so the time limit, SCHEDULER_JOB_TIMEOUT_SECONDS,
-    counts from the start and no stop cuts the wait short. It waits in
+    counts from the start and no stop cuts the wait short. The limit counts
+    the computer's awake time (the deadline is read from time.monotonic,
+    which stops while the Mac sleeps), so on the wall clock a run can last
+    longer. While this waits, the scheduler starts no other run. It waits in
     slices of at most _STOP_CHECK_SECONDS, never past the time limit;
     communicate() keeps the output it has read, so each slice carries on
     from the last. After each slice that ends with the run still going, it
@@ -616,9 +637,10 @@ def _wait_for_run(proc: subprocess.Popen, held: _HeldStops) -> _RunEnd:
             warned += 1
             logging.warning(
                 "Stop requested (%s) while the bot run (process %d) is in progress. The "
-                "scheduler waits for that run to end (at the latest at its %d-second "
-                "time limit), records it, and then stops. Do not stop that process by "
-                "hand: a run stopped between its two legs can leave one leg unhedged.",
+                "scheduler waits for that run to end (at the latest once it has run for "
+                "%d seconds of the computer's awake time), records it, and then stops. "
+                "Do not stop that process by hand: a run stopped between its two legs "
+                "can leave one leg unhedged.",
                 name, proc.pid, SCHEDULER_JOB_TIMEOUT_SECONDS,
             )
 
@@ -630,7 +652,8 @@ def _host_clock_label() -> str:
     It names the daily run times on the host's clock.
 
     Returns:
-        str: e.g. "every day at 07:00 and 21:00 on the host's clock".
+        str: Every run time, e.g. "every day at 07:00 and 21:00 on the
+            host's clock" for a schedule with those two times.
     """
     return f"every day at {SCHEDULER_RUN_TIMES.times_label()} on the host's clock"
 
@@ -1240,13 +1263,13 @@ def _guarded_job(
     that escapes the job leaves `next_run` in the past. main()'s poll loop
     catches it ("Scheduler tick raised — daemon continues") and keeps the
     daemon alive, but the job is still overdue — so it is re-entered on the
-    very next 60 s poll tick, turning a twice-daily production trading run into
-    a once-a-minute one for as long as the fault persists. The same mechanism
-    defeats the blind-retry one-shot contract: _blind_retry signals "run me
-    once" by RETURNING schedule.CancelJob, and a retry that raises never
-    returns, so it is never deregistered AND the SCHEDULER_BLIND_MAX_RETRIES
-    cap — carried solely on the `retries` argument each attempt hands its
-    successor — never advances.
+    very next 60 s poll tick, turning a production trading run that should
+    come once at its run time into a once-a-minute one for as long as the
+    fault persists. The same mechanism defeats the blind-retry one-shot
+    contract: _blind_retry signals "run me once" by RETURNING
+    schedule.CancelJob, and a retry that raises never returns, so it is never
+    deregistered AND the SCHEDULER_BLIND_MAX_RETRIES cap — carried solely on
+    the `retries` argument each attempt hands its successor — never advances.
 
     Catching here covers every escape path a job has (a state-file OSError
     from the slot claim or finalize, an undecodable child stream out of
@@ -1392,9 +1415,12 @@ def run_job(retries: int = 0) -> None:
     Spawns `python -m kalshi_betting.main --mode prod` using the same Python
     interpreter that is running this scheduler. Running in a subprocess isolates
     any unhandled exceptions in the bot from the scheduler process — a crash in
-    one run does not prevent future runs from being triggered. A hung run is
-    killed after SCHEDULER_JOB_TIMEOUT_SECONDS so it cannot block the daemon
-    past the next scheduled fire.
+    one run does not prevent future runs from being triggered. A hung run
+    blocks the daemon, which starts no other run while it waits, until the
+    run ends or SCHEDULER_JOB_TIMEOUT_SECONDS of the computer's awake time
+    have passed; it is killed then. With hourly runs, the runs that came due
+    meanwhile fire back to back at the next poll, and only the first starts
+    a run (_slot_already_run).
 
     The run starts in its own session, so a Ctrl-C in the scheduler's
     terminal, or closing that terminal, never reaches it. A stop request
@@ -1422,8 +1448,8 @@ def run_job(retries: int = 0) -> None:
     nonzero exit, timeout, or OSError (BS-17). See this module's Notes for
     why claiming happens up front. An ordinary fire (retries == 0) whose slot
     already has a recorded run returns at once, spawning nothing
-    (_slot_already_run): both daily jobs fire on waking from a sleep that
-    spanned both run times, and only the first may trade.
+    (_slot_already_run): the jobs of all the run times a sleep spanned fire
+    on waking, and only the first may trade.
 
     Logs the subprocess's stdout unconditionally (whether the run succeeded or
     failed). Its stderr is logged only on the catch-all failure branch (an
@@ -1530,8 +1556,8 @@ def run_job(retries: int = 0) -> None:
         # restart until one attempt happens to finish cleanly.
         _save_state(last_slot=slot, started_at=started_at, finished_at=None,
                     exit_code=None, retries=retries)
-        # What the dashboard's Scheduler tab lists: this record, and the result
-        # the run writes beside it
+        # What the dashboard's run table and the defaults server's attention
+        # banner read: this record, and the result the run writes beside it
         record_path, record = _new_run_record()
         _write_run_record(record_path, record)
         result_path = record_path.with_suffix(".result.json")

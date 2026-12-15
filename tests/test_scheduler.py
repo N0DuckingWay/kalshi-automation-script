@@ -2505,7 +2505,7 @@ class TestCronLines:
 
 
 class TestRunRecords:
-    """Each run leaves a record, which the dashboard's Scheduler tab lists."""
+    """Each run leaves a record, which the dashboard's run table and the defaults server's attention banner read."""
 
     @staticmethod
     def _records(root):
@@ -2851,8 +2851,9 @@ class TestStopRequests:
         message = warning.getMessage()
         assert message.startswith(f"Stop requested (SIGTERM) while the bot run (process "
                                   f"{_FakeRun.pid}) is in progress.")
-        assert (f"waits for that run to end (at the latest at its {self._LIMIT}-second "
-                "time limit), records it, and then stops." in message)
+        assert (f"waits for that run to end (at the latest once it has run for "
+                f"{self._LIMIT} seconds of the computer's awake time), records it, "
+                "and then stops." in message)
         assert ("Do not stop that process by hand: a run stopped between its two legs can "
                 "leave one leg unhedged." in message)
         # Recorded as any run that ended: its output, its exit code's message,
