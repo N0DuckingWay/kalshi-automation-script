@@ -188,7 +188,10 @@ class TestTimeSeriesOutcomeDiscriminator:
     """
 
     _STRIKES = ("$180 or above", "$190 or above", "$200 or above", "$210 or above")
-    _EVENTS = (("KXSOLD-26SEP14", "14", "2026-09-14"), ("KXSOLD-26SEP18", "18", "2026-09-18"))
+    # The later event sits on a series of its own (KXSOLDB), as in the live
+    # fixture: two events of ONE series sharing an event title never pair
+    # (SW-03), and this class is about the outcome label, not that rule
+    _EVENTS = (("KXSOLD-26SEP14", "14", "2026-09-14"), ("KXSOLDB-26SEP18", "18", "2026-09-18"))
 
     def _family(self, *, strike_in_subtitle: bool = True,
                 snapshot_wording: bool = False) -> list[dict]:
@@ -196,7 +199,9 @@ class TestTimeSeriesOutcomeDiscriminator:
 
         The titles are CUMULATIVE ("price by <date>"), mirroring the live
         fixture: DR-01 is about the outcome label in the grouping key and must
-        keep being tested on a family the deadline rule admits.
+        keep being tested on a family the deadline rule admits. The two events
+        are listed by two series (KXSOLD, KXSOLDB), so the one-series rule
+        refuses none of their pairs.
         `snapshot_wording=True` returns the original "price ON <date>" shape —
         a real KXSOLD family — which that rule now refuses outright.
         """
@@ -251,14 +256,15 @@ class TestTimeSeriesOutcomeDiscriminator:
 
 class TestOneEventSeriesIsTwoFixturesBacktest:
     """DR-02 / DR-54 mirror: _extract_pairs refuses two events of ONE series
-    worded identically.
+    worded identically, or (SW-03) sharing an event title once dates are
+    stripped.
 
     The rule is the live time-series finder's, applied to cached records
-    through backtester._same_series_dicts / _identical_wording_dicts, which
-    resolve the series identity through the same scanner.event_series the live
-    path uses — including its collapse of every combo (KXMVE*) prefix onto one
-    family. _extract_pairs tests the conjunct, because its groups' wording is
-    only date-stripped-equal.
+    through backtester._same_series_dicts, _identical_wording_dicts and
+    _same_event_title_dicts, which resolve the series identity through the
+    same scanner.event_series the live path uses — including its collapse of
+    every combo (KXMVE*) prefix onto one family — and the event titles
+    through the same scanner.same_event_title.
     """
 
     @staticmethod
@@ -350,39 +356,63 @@ class TestOneEventSeriesIsTwoFixturesBacktest:
         ]
         assert backtester._same_series_dicts(recs[0], recs[1]) is False
 
-    def test_a_dated_pair_of_one_series_is_untouched(self):
-        # The deadline lives IN the wording, so _identical_wording_dicts is
-        # False and the time-series conjunct never fires. ELIGIBILITY only —
-        # a "price on <date>" family is a snapshot family, not a cumulative
-        # one, and the premise-violation counter is what judges that (see the
-        # live mirror, TestOneEventSeriesIsTwoFixtures::
-        # test_a_dated_pair_of_one_series_is_untouched).
+    def test_a_dated_pair_of_one_series_is_refused_on_its_event_title(self, caplog):
+        # Mirror of the live TestOneEventSeriesIsTwoFixtures::
+        # test_a_dated_pair_of_one_series_is_refused_on_its_event_title. The
+        # deadline lives IN the wording, so _identical_wording_dicts is False
+        # and the identical-wording test never fires. But the two events are
+        # one series (KXSOLD) whose event titles match once dates are
+        # stripped, so the event-title test refuses them as two instances of
+        # one recurring fixture (SW-03) and counts them on its own line: the
+        # rule's known cost, a missed trade on a family whose deadlines may
+        # truly nest. On cumulative wording, so only the one-series rule can
+        # refuse the pair.
         recs = self._sold_family("by")
-        pairs = _extract_pairs(_group_by_normalized_title(recs))
-        assert len(pairs) == 1
+        assert backtester._identical_wording_dicts(recs[0], recs[1]) is False
+        assert backtester._same_series_dicts(recs[0], recs[1]) is True
+        assert backtester._same_event_title_dicts(recs[0], recs[1]) is True
+        with caplog.at_level(logging.INFO):
+            assert _extract_pairs(_group_by_normalized_title(recs)) == []
+        assert [m for m in caplog.messages if m.startswith(_TS_SERIES)] == [_TS_SERIES_TITLE + "1"]
+        # control: the later event on another series pairs
+        recs = self._sold_family("by", later_series="KXSOLDB")
+        assert len(_extract_pairs(_group_by_normalized_title(recs))) == 1
 
-    def _sold_family(self, preposition: str) -> list[dict]:
-        """One KXSOLD strike listed by two deadline events of ONE series."""
+    def _sold_family(self, preposition: str, *, later_series: str = "KXSOLD") -> list[dict]:
+        """One KXSOLD strike listed by two deadline events, (earlier, later).
+
+        Both on ONE series (KXSOLD) by default; later_series puts the later
+        event on another.
+        """
         return [
             self._rec("KXSOLD-26SEP14-T180", "KXSOLD-26SEP14",
                       f"Solana price {preposition} Sep 14, 2026?", "2026-09-14T21:00:00Z",
                       subtitle="$180 or above",
                       event_title=f"Solana price {preposition} Sep 14, 2026?"),
-            self._rec("KXSOLD-26SEP18-T180", "KXSOLD-26SEP18",
+            self._rec(f"{later_series}-26SEP18-T180", f"{later_series}-26SEP18",
                       f"Solana price {preposition} Sep 18, 2026?", "2026-09-18T21:00:00Z",
                       subtitle="$180 or above",
                       event_title=f"Solana price {preposition} Sep 18, 2026?"),
         ]
 
-    def test_the_snapshot_spelling_of_that_same_family_is_now_refused(self):
+    def test_the_snapshot_spelling_of_that_same_family_is_now_refused(self, caplog):
         # Mirror of the live TestOneEventSeriesIsTwoFixtures::
         # test_the_snapshot_spelling_of_that_same_family_is_now_refused. The
-        # one-series rule still does not fire (the legs are worded
-        # differently), so this is the cumulative-deadline rule's verdict
-        # alone, on the very fixture that used to document the gap.
+        # legs are worded differently, so the identical-wording test does not
+        # fire, and the event-title test (SW-03) runs only on pairs the
+        # cumulative-deadline rule passes: this is that rule's verdict alone,
+        # counted on its snapshot line and on neither one-series line, though
+        # the two events are one series sharing an event title.
         recs = self._sold_family("on")
         assert backtester._identical_wording_dicts(recs[0], recs[1]) is False
-        assert _extract_pairs(_group_by_normalized_title(recs)) == []
+        assert backtester._same_series_dicts(recs[0], recs[1]) is True
+        assert backtester._same_event_title_dicts(recs[0], recs[1]) is True
+        with caplog.at_level(logging.INFO):
+            assert _extract_pairs(_group_by_normalized_title(recs)) == []
+        assert ("Time-series candidates refused because a leg's deciding field is "
+                "snapshot wording (within the deadline-gap window, before price "
+                "filters): 1" in caplog.messages)
+        assert not [m for m in caplog.messages if m.startswith(_TS_SERIES)]
 
     def test_an_unreadable_event_ticker_fails_closed(self):
         # A record whose fixture identity cannot be read reads as the same
@@ -401,6 +431,18 @@ class TestOneEventSeriesIsTwoFixturesBacktest:
         # an absent key must read as unknown, not as a distinct series.
         assert backtester._same_series_dicts({}, {"event_ticker": "KXSOLD-26SEP14"}) is True
 
+    def test_event_title_mirror_reads_missing_keys_as_empty(self):
+        # Two records with no event title match (fails closed); one with a
+        # title does not match one without
+        assert backtester._same_event_title_dicts({}, {}) is True
+        assert backtester._same_event_title_dicts({"event_title": None},
+                                                  {"event_title": ""}) is True
+        assert backtester._same_event_title_dicts({}, {"event_title": "Solana price"}) is False
+        assert backtester._same_event_title_dicts(
+            {"event_title": "US defaults before 2027?"},
+            {"event_title": "US defaults before 2028?"},
+        ) is True
+
     def test_identical_wording_mirror_reads_missing_keys_as_empty(self):
         assert backtester._identical_wording_dicts({}, {}) is True
         assert backtester._identical_wording_dicts(
@@ -410,6 +452,100 @@ class TestOneEventSeriesIsTwoFixturesBacktest:
         assert backtester._identical_wording_dicts(
             {"title": "Q by March"}, {"title": "Q by June"},
         ) is False
+
+
+class TestOneSeriesSharedEventTitleBacktest:
+    """SW-03 mirror: _extract_pairs refuses two weekly events of one series
+    that share an event title, as the live finder does.
+
+    "What will Trump say this week?" is listed once a week under one series
+    (KXTRUMPSAY); two weeks' market titles differ only by "before <date>", so
+    they read as two cumulative deadlines 7 days apart, though each market
+    covers its own one-week window.
+    """
+
+    _EVENT_TITLE = "What will Trump say this week?"
+
+    @classmethod
+    def _two_weeks(cls, later_event: str = "KXTRUMPSAY-26OCT12") -> list[dict]:
+        """The "Autopen" record of two weekly events, (earlier, later)."""
+        return [
+            {"ticker": "KXTRUMPSAY-26OCT05-AUTO", "event_ticker": "KXTRUMPSAY-26OCT05",
+             "event_title": cls._EVENT_TITLE, "subtitle": "Autopen",
+             "title": 'Will Trump say "Autopen" before Oct 5, 2026?',
+             "close_time": "2026-10-05T03:59:00Z"},
+            {"ticker": f"{later_event}-AUTO", "event_ticker": later_event,
+             "event_title": cls._EVENT_TITLE, "subtitle": "Autopen",
+             "title": 'Will Trump say "Autopen" before Oct 12, 2026?',
+             "close_time": "2026-10-12T03:59:00Z"},
+        ]
+
+    def test_two_weeks_of_one_series_form_no_pair(self, caplog):
+        recs = self._two_weeks()
+        groups = _group_by_normalized_title(recs)
+        assert len(groups) == 1
+        with caplog.at_level(logging.INFO):
+            assert _extract_pairs(groups) == []
+        # Counted once, on the event-title line and not the identical-wording one
+        assert [m for m in caplog.messages if m.startswith(_TS_SERIES)] == [_TS_SERIES_TITLE + "1"]
+
+    def test_without_the_event_title_test_the_two_weeks_would_pair(self, monkeypatch):
+        # control: every other rule of the sweep admits the two records, so
+        # the test above pins the event-title test and nothing else
+        monkeypatch.setattr(backtester, "_same_event_title_dicts", lambda _a, _b: False)
+        [(mA, mB, _canon, _key)] = _extract_pairs(_group_by_normalized_title(self._two_weeks()))
+        assert (mA["ticker"], mB["ticker"]) == ("KXTRUMPSAY-26OCT05-AUTO",
+                                                "KXTRUMPSAY-26OCT12-AUTO")
+
+    @staticmethod
+    def _nested_family() -> list[dict]:
+        """A genuine nested family of one series (KXEVENTX), 19 days apart:
+        X by Jan 31 is inside X by Feb 19."""
+        return [
+            {"ticker": "KXEVENTX-27FEB01-X", "event_ticker": "KXEVENTX-27FEB01",
+             "event_title": "Will X happen before Feb 1, 2027?", "subtitle": "",
+             "title": "Will X happen by Jan 31, 2027?", "close_time": "2027-01-31T00:00:00Z"},
+            {"ticker": "KXEVENTX-27FEB20-X", "event_ticker": "KXEVENTX-27FEB20",
+             "event_title": "Will X happen before Feb 20, 2027?", "subtitle": "",
+             "title": "Will X happen by Feb 19, 2027?", "close_time": "2027-02-19T00:00:00Z"},
+        ]
+
+    def test_a_genuine_one_series_family_is_refused_too(self, caplog, monkeypatch):
+        # The rule's known cost, pinned: a family whose deadlines do nest is
+        # two events of one series sharing an event title once dates are
+        # stripped, so it is refused well inside the 30-day gap cap (a missed
+        # trade, never a wrong one)
+        groups = _group_by_normalized_title(self._nested_family())
+        assert len(groups) == 1
+        with caplog.at_level(logging.INFO):
+            assert _extract_pairs(groups) == []
+        assert [m for m in caplog.messages if m.startswith(_TS_SERIES)] == [_TS_SERIES_TITLE + "1"]
+        # control: with the event-title test off, the family pairs
+        monkeypatch.setattr(backtester, "_same_event_title_dicts", lambda _a, _b: False)
+        [(mA, mB, _canon, _key)] = _extract_pairs(groups)
+        assert (mA["ticker"], mB["ticker"]) == ("KXEVENTX-27FEB01-X", "KXEVENTX-27FEB20-X")
+
+    def test_two_series_asking_one_question_still_pair(self, caplog):
+        # Only two events of ONE series are refused: the same question listed
+        # by two series still pairs, and neither one-series line is logged
+        recs = self._two_weeks(later_event="KXTRUMPSAYB-26OCT12")
+        with caplog.at_level(logging.INFO):
+            [(mA, mB, _canon, _key)] = _extract_pairs(_group_by_normalized_title(recs))
+        assert (mA["ticker"], mB["ticker"]) == ("KXTRUMPSAY-26OCT05-AUTO",
+                                                "KXTRUMPSAYB-26OCT12-AUTO")
+        assert not [m for m in caplog.messages if m.startswith(_TS_SERIES)]
+
+    def test_the_line_matches_the_live_line_but_for_its_parenthesis(self, caplog):
+        # One grep finds both paths' lines; the backtest's parenthesis says
+        # its sweep is windowed, as its other count lines do
+        with caplog.at_level(logging.INFO):
+            _extract_pairs(_group_by_normalized_title(self._two_weeks()))
+        [line] = [m for m in caplog.messages if m.startswith(_TS_SERIES)]
+        assert line == (
+            "Time-series candidates skipped as two instances of one event series "
+            "(same event title, each with its own window; worded as two cumulative "
+            "deadlines, within the deadline-gap window, before price filters): 1"
+        )
 
 
 class TestDeadlineGuardFinders:
@@ -670,7 +806,18 @@ _TS_BEYOND = "Time-series candidate pairs the sweep never visits"
 _TS_SAME_EVENT = ("Time-series candidates skipped because both markets carry "
                   "the same event ticker")
 _TS_SERIES = "Time-series candidates skipped as two instances of one event series"
+# The one-series rule's event-title line (SW-03), up to its count. It shares
+# _TS_SERIES' prefix, so _logged_counts sums it with the identical-wording
+# line: both are the one-series rule's refusals.
+_TS_SERIES_TITLE = (_TS_SERIES + " (same event title, each with its own window; worded "
+                    "as two cumulative deadlines, within the deadline-gap window, "
+                    "before price filters): ")
 _TS_WORDING = "Time-series candidates refused because"
+# The cross-event stated-deadline check's lines (SW-09): its refusals share one
+# prefix; the unread line counts pairs that were RETURNED, so it is never
+# summed with the refusals
+_TS_STATED = "Time-series candidates refused on the deadlines their wording states"
+_TS_STATED_UNREAD = "Time-series candidates with no single readable calendar day"
 _LADDER_REFUSED = "Same-event ladder candidates refused because"
 _LADDER_GAP_CAP = "Same-event ladder candidates worded as two different cumulative"
 _LADDER_FORMED = "Same-event ladder candidates among the time-series candidates"
@@ -687,7 +834,8 @@ def _logged_counts(caplog) -> dict[str, int]:
     """
     out: dict[str, int] = defaultdict(int)
     prefixes = (_TS_UNDATED, _TS_BEYOND, _TS_SAME_EVENT, _TS_SERIES, _TS_WORDING,
-                _LADDER_REFUSED, _LADDER_GAP_CAP, _LADDER_FORMED)
+                _TS_STATED, _TS_STATED_UNREAD, _LADDER_REFUSED, _LADDER_GAP_CAP,
+                _LADDER_FORMED)
     for message in caplog.messages:
         for prefix in prefixes:
             if message.startswith(prefix):
@@ -975,6 +1123,7 @@ class TestOneSeriesAndSameEventCounts:
         ladder_pairs = ts[_LADDER_FORMED]
         # Not vacuous: each rule fires, and something survives.
         assert ts[_TS_SERIES]
+        assert ts[_TS_STATED]
         assert len(ts_pairs)
         # What the sweep set aside before visiting anything, and the whole
         # partition of the dated members' pairs: beyond the window, or
@@ -982,7 +1131,10 @@ class TestOneSeriesAndSameEventCounts:
         assert ts[_TS_UNDATED] == undated > 0
         assert ts[_TS_BEYOND] == beyond > 0
         assert dated_pairs == beyond + same_event_in_window + cross
-        assert cross == (len(ts_pairs) - ladder_pairs) + ts[_TS_SERIES] + ts[_TS_WORDING]
+        assert cross == ((len(ts_pairs) - ladder_pairs) + ts[_TS_SERIES] + ts[_TS_WORDING]
+                         + ts[_TS_STATED])
+        # The unread line counts cross-event pairs that were returned
+        assert ts[_TS_STATED_UNREAD] <= len(ts_pairs) - ladder_pairs
         if ladders:
             assert _TS_SAME_EVENT not in ts
             assert ladder_population == (
@@ -991,6 +1143,128 @@ class TestOneSeriesAndSameEventCounts:
         else:
             assert ts[_TS_SAME_EVENT] == same_event_in_window > 0
             assert ladder_pairs == 0
+
+
+class TestCrossEventStatedDeadlinesBacktest:
+    """SW-09 mirror: _extract_pairs checks a cross-event pair against the
+    deadlines its wording states, through the live finder's
+    scanner.cross_event_deadline_check, after the one-series rule. No close
+    order is handed in (the sweep sorts on realized close dates), so it
+    refuses one day spelled two ways and stated days more than 30 days
+    apart; a pair whose stated day cannot be read is returned and counted.
+    Every fixture sits on two different series."""
+
+    @staticmethod
+    def _rec(ticker, event_ticker, deadline, close):
+        """One cross-event leg: "Will X happen <deadline>?", closing at `close`."""
+        return {"ticker": ticker, "event_ticker": event_ticker, "event_title": "",
+                "title": f"Will X happen {deadline}?", "subtitle": "", "close_time": close}
+
+    def _extract(self, recs, caplog):
+        """_extract_pairs over one group of `recs` (ladders off), and its stated-deadline lines."""
+        groups = _group_by_normalized_title(recs)
+        assert len(groups) == 1
+        with caplog.at_level(logging.INFO):
+            pairs = _extract_pairs(groups, same_event_ladders=False)
+        lines = [m for m in caplog.messages if m.startswith((_TS_STATED, _TS_STATED_UNREAD))]
+        return [(mA["ticker"], mB["ticker"]) for mA, mB, _c, _k in pairs], lines
+
+    def test_a_genuine_pair_whose_stated_days_agree_is_kept(self, caplog):
+        recs = [self._rec("KXAA-1-X", "KXAA-1", "by January 1, 2027", "2026-12-20T00:00:00Z"),
+                self._rec("KXBB-1-X", "KXBB-1", "by January 20, 2027", "2027-01-10T00:00:00Z")]
+        pairs, lines = self._extract(recs, caplog)
+        assert pairs == [("KXAA-1-X", "KXBB-1-X")]
+        assert lines == []
+
+    def test_one_day_spelled_two_ways_is_refused_and_counted(self, caplog):
+        recs = [self._rec("KXAA-1-X", "KXAA-1", "by Jan 31, 2027", "2027-01-20T00:00:00Z"),
+                self._rec("KXBB-1-X", "KXBB-1", "by January 31, 2027", "2027-01-25T00:00:00Z")]
+        pairs, lines = self._extract(recs, caplog)
+        assert pairs == []
+        assert lines == [
+            "Time-series candidates refused on the deadlines their wording states (one "
+            "calendar day spelled two ways; within the deadline-gap window, before price "
+            "filters): 1"]
+
+    def test_stated_days_past_the_cap_are_refused_and_counted(self, caplog):
+        # Realized closes 4 days apart, stated days 181 apart
+        recs = [self._rec("KXAA-1-X", "KXAA-1", "by January 1, 2027", "2027-03-01T00:00:00Z"),
+                self._rec("KXBB-1-X", "KXBB-1", "by July 1, 2027", "2027-03-05T00:00:00Z")]
+        pairs, lines = self._extract(recs, caplog)
+        assert pairs == []
+        assert lines == [
+            "Time-series candidates refused on the deadlines their wording states (more "
+            "than 30 days apart, however near their closes; within the deadline-gap window, "
+            "before price filters): 1"]
+
+    @pytest.mark.parametrize("days, kept", [(30, True), (31, False)])
+    def test_stated_days_30_apart_are_kept_and_31_apart_refused(self, days, kept, caplog):
+        # The stated gap's cap is MAX_DEADLINE_GAP_DAYS (30 days): 30 days
+        # apart is returned and 31 is refused. The realized closes are 10
+        # days apart, inside the sweep's close-date window, so only the
+        # stated gap can refuse the pair
+        second = date(2027, 1, 1) + timedelta(days=days)
+        recs = [self._rec("KXAA-1-X", "KXAA-1", "by January 1, 2027", "2027-01-01T00:00:00Z"),
+                self._rec("KXBB-1-X", "KXBB-1",
+                          f"by {second:%B} {second.day}, {second.year}",
+                          "2027-01-11T00:00:00Z")]
+        pairs, lines = self._extract(recs, caplog)
+        if kept:
+            assert pairs == [("KXAA-1-X", "KXBB-1-X")]
+            assert lines == []
+        else:
+            assert pairs == []
+            assert lines == [
+                "Time-series candidates refused on the deadlines their wording states "
+                "(more than 30 days apart, however near their closes; within the "
+                "deadline-gap window, before price filters): 1"]
+
+    def test_stated_days_against_the_realized_closes_are_left_to_find_entry(self, caplog):
+        # The sweep has no close order to test, so this pair is returned;
+        # _find_entry refuses it on the close a live run would have read
+        recs = [self._rec("KXAA-1-X", "KXAA-1", "by January 20, 2027", "2027-01-01T00:00:00Z"),
+                self._rec("KXBB-1-X", "KXBB-1", "by January 1, 2027", "2027-01-20T00:00:00Z")]
+        pairs, lines = self._extract(recs, caplog)
+        assert pairs == [("KXAA-1-X", "KXBB-1-X")]
+        assert lines == []
+
+    def test_an_unread_stated_day_is_kept_and_counted(self, caplog):
+        recs = [self._rec("KXAA-1-X", "KXAA-1", "by March 1", "2027-03-01T00:00:00Z"),
+                self._rec("KXBB-1-X", "KXBB-1", "by March 9", "2027-03-09T00:00:00Z")]
+        pairs, lines = self._extract(recs, caplog)
+        assert pairs == [("KXAA-1-X", "KXBB-1-X")]
+        assert lines == [
+            "Time-series candidates with no single readable calendar day in the wording "
+            "of one leg or both (no day, a date it cannot place, or two of a market's "
+            "fields naming different days), kept on their close times (not a refusal, and "
+            "_find_entry may still refuse them; within the deadline-gap window, before "
+            "price filters): 1"]
+
+    def test_the_one_series_rule_refuses_first(self, caplog):
+        # One series, no event titles (so they match), one day spelled two
+        # ways: counted on the one-series line only
+        recs = [self._rec("KXAA-1-X", "KXAA-1", "by Jan 31, 2027", "2027-01-20T00:00:00Z"),
+                self._rec("KXAA-2-X", "KXAA-2", "by January 31, 2027", "2027-01-25T00:00:00Z")]
+        pairs, lines = self._extract(recs, caplog)
+        assert pairs == [] and lines == []
+        assert _logged_counts(caplog)[_TS_SERIES] == 1
+
+    def test_each_member_s_stated_day_is_read_once(self, caplog, monkeypatch):
+        # DR-70's rule: one read per member, never one per candidate pair
+        recs = [self._rec(f"KX{c}{c}-1-X", f"KX{c}{c}-1", f"by January {1 + 2 * i}, 2027",
+                          f"2027-01-{1 + 2 * i:02d}T00:00:00Z")
+                for i, c in enumerate("ABCDEF")]
+        reads: dict = {}
+        original = backtester._stated_deadline_dict
+
+        def counting(m, profile):
+            reads[m["ticker"]] = reads.get(m["ticker"], 0) + 1
+            return original(m, profile)
+
+        monkeypatch.setattr(backtester, "_stated_deadline_dict", counting)
+        pairs, lines = self._extract(recs, caplog)
+        assert len(pairs) == 15 and lines == []
+        assert reads == {r["ticker"]: 1 for r in recs}
 
 
 class TestFeeMultipliersReachPrepareCandidates:
@@ -1383,10 +1657,12 @@ class TestOldCacheToleranceMissingTickAndSubtitleFields:
         # Deadline gap kept within MAX_DEADLINE_GAP_DAYS + 1 margin so the
         # windowed sweep actually materializes a pair (not a windowing edge case).
         # "Month day, year" is stripped by normalize_title regardless of day,
-        # so both titles normalize to the same key.
-        mA = self._old_style_dict("A1", "EVT-A", "Will BTC exceed $80k by March 1, 2026",
+        # so both titles normalize to the same key. The two events are on two
+        # series (EVA, EVB): two events of one series with no event title
+        # would share one (""), and the one-series rule refuses those (SW-03).
+        mA = self._old_style_dict("A1", "EVA-1", "Will BTC exceed $80k by March 1, 2026",
                                    "2026-03-01T00:00:00Z")
-        mB = self._old_style_dict("B1", "EVT-B", "Will BTC exceed $80k by March 20, 2026",
+        mB = self._old_style_dict("B1", "EVB-1", "Will BTC exceed $80k by March 20, 2026",
                                    "2026-03-20T00:00:00Z")
         groups = _group_by_normalized_title([mA, mB])
         pairs = _extract_pairs(groups)
@@ -1966,33 +2242,54 @@ class TestFindEntrySkipClosing:
 
     def test_the_leg_ordered_second_decides_when_its_close_is_the_earlier(self):
         # Both legs must pass, so the earlier close decides even when it is
-        # the leg the scan orders second. With no schedule carried, a
-        # cross-event pair is ordered on the closes Kalshi recorded, but the
-        # rule reads each leg's wording, so the two can disagree. The "by
-        # March 31" market closed early, on Jan 30 (its event happened), so it
-        # is ordered first; the "by February 1" market recorded closing Feb
-        # 14, so it is ordered second, yet its wording's Feb 1 is the earlier
-        # of the rule's two closes. Jan 26 17:00 UTC is 5 days 7 hours before
-        # Feb 1 00:00 UTC, so at 7 days Jan 26 is skipped; a rule that judged
-        # the first leg alone (Mar 31) would keep it
-        march = _skip_market("MARCH-31", "E1", date(2026, 3, 31),
-                             close="2026-01-30T00:00:00+00:00")
+        # the leg the scan orders second. A cross-event pair is ordered on
+        # the closes a live run read (a carried schedule, else the close
+        # Kalshi recorded), but the rule reads each leg's schedule, else its
+        # wording, so the two can disagree. The "by January 31" market
+        # carries a scheduled close of Feb 10 and closed early, on Jan 30
+        # (its event happened), so it is ordered first, on Feb 10, and its
+        # scan ends Jan 29; the "by February 1" market carries no schedule
+        # and recorded closing Feb 14, so it is ordered second, yet its
+        # wording's Feb 1 is the earlier of the rule's two closes. Their
+        # stated days (Jan 31, Feb 1) run the way that order does, so the
+        # stated-deadline check (SW-09) lets the pair in. Jan 26 17:00 UTC
+        # is 5 days 7 hours before Feb 1 00:00 UTC, so at 7 days Jan 26 is
+        # skipped; a rule that judged the first leg alone (Feb 10) would
+        # keep it
+        january = _with_scheduled(
+            _skip_market("JANUARY-31", "E1", date(2026, 1, 31),
+                         close="2026-01-30T00:00:00+00:00"),
+            "2026-02-10T00:00:00+00:00")
         february = _skip_market("FEB-1", "E2", date(2026, 2, 1),
                                 close="2026-02-14T00:00:00+00:00")
-        assert backtester._buy_rule_close(february) < backtester._buy_rule_close(march)
+        assert backtester._buy_rule_close(february) < backtester._buy_rule_close(january)
         cheap, dear = [_candle(_MONDAY_TS, 0.20, 0.80)], [_candle(_MONDAY_TS, 0.60, 0.40)]
-        for legs in ((cheap, dear, march, february), (dear, cheap, february, march)):
+        for legs in ((cheap, dear, january, february), (dear, cheap, february, january)):
             # Off, every Monday to Jan 26 (the scan ends Jan 29, the day
             # before the first leg's recorded close) qualifies
             off = _find_entry(*legs, "time_series", self._START)
-            assert off["mA"] is march and off["mB"] is february
+            assert off["mA"] is january and off["mB"] is february
             assert _qualifying_mondays(off) == self._ALL
             on = _find_entry(*legs, "time_series", self._START, min_days_to_close=7)
-            assert on["mA"] is march
+            assert on["mA"] is january
             assert _qualifying_mondays(on) == self._ALL[:3]
             # At 3 days Jan 26 passes (Jan 29 17:00 UTC is before Feb 1)
             assert _qualifying_mondays(_find_entry(*legs, "time_series", self._START,
                                                    min_days_to_close=3)) == self._ALL
+        # With no schedule carried, a "by February 20" market that closed
+        # early (Jan 30) is ordered before the "by February 1" one, but its
+        # stated day runs the other way (19 days apart, inside the 30-day
+        # cap): the stated-deadline check's order test (SW-09) never enters
+        # that pair
+        february_20 = _skip_market("FEB-20", "E1", date(2026, 2, 20),
+                                   close="2026-01-30T00:00:00+00:00")
+        stated = [backtester._stated_deadline_dict(m, backtester._deadline_profile_dict(m))
+                  for m in (february_20, february)]
+        assert stated == [date(2026, 2, 20), date(2026, 2, 1)]
+        assert (backtester.cross_event_deadline_check(*stated, True)
+                == scanner.REFUSED_STATED_ORDER)
+        for legs in ((cheap, dear, february_20, february), (dear, cheap, february, february_20)):
+            assert _find_entry(*legs, "time_series", self._START) is None
 
     @pytest.mark.parametrize("monday, hour", [(date(2026, 3, 2), 17), (date(2026, 3, 9), 16)])
     def test_a_checkpoint_across_a_clock_change_is_still_24_hour_days(self, monday, hour):
@@ -3729,6 +4026,28 @@ def _naive_cumulative_deadline(m: dict) -> str | None:
     return match.group(0).lower() if match else None
 
 
+def _naive_event_title(m: dict) -> str:
+    """Oracle-local restatement of the event title the one-series rule's
+    event-title test compares (SW-03): the title with the one deadline shape
+    _ts_member builds ("by <Month> <day>, <year>") removed, lower-cased, its
+    spaces collapsed; "" when the record has none or it is not a string.
+
+    Deliberately NOT scanner.same_event_title, for the reason the other
+    restatements here are not the implementation. _ts_member's members carry
+    no event title, so this reads "" for each of them, and two members of one
+    series always match.
+    """
+    title = m.get("event_title")
+    if not isinstance(title, str):
+        return ""
+    title = re.sub(
+        r"\bby\s+(?:January|February|March|April|May|June|July|August|September"
+        r"|October|November|December)\s+\d{1,2},\s+\d{4}",
+        " ", title, flags=re.IGNORECASE,
+    )
+    return " ".join(title.lower().split())
+
+
 def _naive_stated_deadline(m: dict) -> date | None:
     """Oracle-local restatement of the calendar day a member's deadline names.
 
@@ -3751,10 +4070,12 @@ def _naive_time_series_pairs(members: list[dict], margin_days: int,
                              same_event_ladders: bool = False) -> set[frozenset]:
     """Independent oracle: naive O(n^2) double loop over the same group,
     filtering by the same margin-inclusive close-time gap, the same
-    event_ticker rule, the same one-series rule (DR-02/DR-54/DR-55), the same
+    event_ticker rule, the same one-series rule (DR-02/DR-54/DR-55, and its
+    event-title test, SW-03), the same
     cumulative-deadline rule AND, when same_event_ladders is set, the same
-    same-event deadline-ladder rule (DR-73) that _extract_pairs applies, but
-    without any sorting/windowing. Written standalone (no backtester internals
+    same-event deadline-ladder rule (DR-73) that _extract_pairs applies, and
+    the same cross-event stated-deadline check (SW-09), but without any
+    sorting/windowing. Written standalone (no backtester internals
     besides plain dict/date arithmetic, _naive_series' restatement of the
     series identity, _naive_cumulative_deadline's of the deadline spans and
     _naive_stated_deadline's of the calendar day one names) so it can serve as
@@ -3768,7 +4089,11 @@ def _naive_time_series_pairs(members: list[dict], margin_days: int,
     event tickers are the only thing keeping the conjunct from firing. Add one
     hyphenated shared-prefix ticker to that fixture and an oracle without this
     clause diverges silently, which is exactly the "oracle replays the old
-    rule" failure CLAUDE.md records for the archive-walk parity tests.
+    rule" failure CLAUDE.md records for the archive-walk parity tests. The
+    same holds for the event-title test (_naive_event_title): two members of
+    one series whose event titles match are refused even when their wording
+    differs, and _ts_member's members carry no event title, so any two of one
+    series match.
 
     The ladder clause must move in LOCKSTEP with _extract_pairs' sub-pass or
     test_matches_naive_oracle_exactly fails: it is the whole point of an
@@ -3818,14 +4143,27 @@ def _naive_time_series_pairs(members: list[dict], margin_days: int,
             deadline_b = _naive_cumulative_deadline(b)
             if deadline_a is None or deadline_b is None or deadline_a == deadline_b:
                 continue
-            if ((a.get("title") or "", a.get("subtitle") or "",
-                 a.get("event_title") or "")
-                    == (b.get("title") or "", b.get("subtitle") or "",
-                        b.get("event_title") or "")):
-                sa = _naive_series(a.get("event_ticker"))
-                sb = _naive_series(b.get("event_ticker"))
-                if not sa or not sb or sa == sb:
+            # The one-series rule: two events of one series are refused
+            # when their wording is identical or their event titles match
+            sa = _naive_series(a.get("event_ticker"))
+            sb = _naive_series(b.get("event_ticker"))
+            if not sa or not sb or sa == sb:
+                if ((a.get("title") or "", a.get("subtitle") or "",
+                     a.get("event_title") or "")
+                        == (b.get("title") or "", b.get("subtitle") or "",
+                            b.get("event_title") or "")):
                     continue
+                if _naive_event_title(a) == _naive_event_title(b):
+                    continue
+            # The cross-event stated-deadline check (SW-09): where both
+            # stated days read, one day or days more than
+            # MAX_DEADLINE_GAP_DAYS apart are refused (the sweep tests no
+            # close order)
+            sda = _naive_stated_deadline(a)
+            sdb = _naive_stated_deadline(b)
+            if sda is not None and sdb is not None and (
+                    sda == sdb or abs((sdb - sda).days) > MAX_DEADLINE_GAP_DAYS):
+                continue
             result.add(frozenset([a["ticker"], b["ticker"]]))
     return result
 
@@ -3863,7 +4201,13 @@ class TestExtractPairsWindowedEquivalence:
         ref = base + timedelta(days=200)
         members.append(_ts_member("REF", "EREF", ref))
         members.append(_ts_member("PLUS30", "EPLUS30", ref + timedelta(days=30)))
-        members.append(_ts_member("PLUS31", "EPLUS31", ref + timedelta(days=31)))
+        # PLUS31 closes in the window's 1-day margin, but states a day 29 days
+        # after REF's: stated days 31 apart would be refused by the
+        # cross-event stated-deadline check (SW-09) before the window could
+        # be seen to admit the pair
+        plus31 = _ts_member("PLUS31", "EPLUS31", ref + timedelta(days=31))
+        plus31["title"] = f"Q by {ref + timedelta(days=29):%B %d, %Y}"
+        members.append(plus31)
         members.append(_ts_member("PLUS32", "EPLUS32", ref + timedelta(days=32)))
 
         # Same-event_ticker pair close in time — must be skipped regardless
@@ -3876,6 +4220,17 @@ class TestExtractPairsWindowedEquivalence:
         m = _ts_member("NOCLOSE", "ENOCLOSE", base + timedelta(days=300))
         del m["close_time"]
         members.append(m)
+
+        # Two events of ONE series (SER) whose event titles match once their
+        # dates are stripped, 14 days apart and far from every other member:
+        # the one-series rule's event-title test (SW-03) refuses the pair, so
+        # the oracle's event-title clause is exercised.
+        for ticker, event_ticker, offset in (("SER-1", "SER-27FEB05", 400),
+                                             ("SER-2", "SER-27FEB19", 414)):
+            close_d = base + timedelta(days=offset)
+            m = _ts_member(ticker, event_ticker, close_d)
+            m["event_title"] = f"Q by {close_d:%B %d, %Y}"
+            members.append(m)
 
         return members
 
@@ -3909,6 +4264,17 @@ class TestExtractPairsWindowedEquivalence:
         for a, b, _, _ in windowed:
             assert not (a["ticker"].startswith("A") and b["ticker"].startswith("B"))
             assert not (a["ticker"].startswith("B") and b["ticker"].startswith("A"))
+
+    def test_one_series_pair_sharing_an_event_title_is_refused(self):
+        # SW-03: SER-1/SER-2 are worded as two cumulative deadlines 14 days
+        # apart, but they are two events of one series sharing an event
+        # title, so neither the sweep nor the oracle pairs them
+        members = self._build_synthetic_group()
+        windowed = _extract_pairs({"synthetic": members}, same_event_ladders=False)
+        pair_tickers = {frozenset([a["ticker"], b["ticker"]]) for a, b, _, _ in windowed}
+        assert frozenset(["SER-1", "SER-2"]) not in pair_tickers
+        assert frozenset(["SER-1", "SER-2"]) not in _naive_time_series_pairs(
+            members, MAX_DEADLINE_GAP_DAYS + 1)
 
     def test_same_event_ticker_pair_is_skipped(self):
         # The switch-OFF pin for DR-73: SAMEEVT-1/-2 are a genuine two-rung
@@ -9177,7 +9543,11 @@ def _random_find_entry_cases(seed: int, count: int, *,
     them. A scheduled or worded close sits 21 days before to 21 days after
     the recorded one, drawn for each leg, so either leg's can be the
     earlier; where both legs carry a schedule they share one shift, so the
-    legs' order and gap stay those of the plain case there. Each such case
+    legs' order and gap stay those of the plain case there, and where one
+    carries a schedule and the other a dated wording, either may be the one
+    scheduled. Two worded days that run against the recorded closes, or
+    name one day, or sit more than 30 days apart, make a pair _find_entry
+    never enters (the stated-deadline check, SW-09). Each such case
     then has an eighth element: the close the rule should judge each of its
     two markets on, in the case's order (the schedule, or 00:00 UTC of the
     worded day, or None), known from how the leg was built rather than read
@@ -9302,8 +9672,14 @@ def _random_find_entry_cases(seed: int, count: int, *,
                       for _leg in range(2)]
             if way == "scheduled":
                 shifts[1] = shifts[0]
+            # One of each: either leg may carry the schedule. Where both legs'
+            # wording states a day, those days must run the way the closes
+            # do (the cross-event stated-deadline check, SW-09), so the leg
+            # ordered second can be judged on the earlier close only when
+            # one leg is judged on a schedule, which states no day
+            scheduled_leg = rule_rng.choice((mA, mB)) if way == "mixed" else None
             for leg, close, shift in ((mA, close_a, shifts[0]), (mB, close_b, shifts[1])):
-                if way == "scheduled" or (way == "mixed" and leg is mB):
+                if way == "scheduled" or leg is scheduled_leg:
                     leg[backtester._SCHEDULED_CLOSE_KEY] = int((close + shift).timestamp())
                     intended[leg["ticker"]] = close + shift
                 elif way != "unreadable" or leg is mB:
@@ -9444,14 +9820,16 @@ class TestFindEntryRecordsEveryQualifyingMonday:
         assert entered >= 200 and multi >= 150 and stepped_past >= 100
 
     def test_later_is_the_restarted_scan_with_skip_closing_on(self):
-        # The same random pairs, each with a "Skip if closing within" minimum
-        # as one more kind of skip: the restarted scan still finds exactly
+        # The same random pairs and 600 more (the generator draws them in
+        # order, so the first 300 are the pairs above), each with a "Skip if
+        # closing within" minimum as one more kind of skip: the restarted
+        # scan still finds exactly
         # what one pass records, and what the rule keeps is the plain pass's
         # Mondays that pass config.closes_far_enough, at their checkpoints, on
         # the closes each leg was built to be judged on (the generator's, not
         # _buy_rule_close's reading of them), nothing else
         removed = kept_some = lost = second_decided = 0
-        for case in _random_find_entry_cases(20260927, 300, skip_closing=True):
+        for case in _random_find_entry_cases(20260927, 900, skip_closing=True):
             candles_a, candles_b, mA, mB, pair_type, start, kw, closes = case
             self._assert_later_is_the_restarted_scan(candles_a, candles_b, mA, mB, pair_type,
                                                     start, **kw)
@@ -9481,8 +9859,13 @@ class TestFindEntryRecordsEveryQualifyingMonday:
                                for m in plain_mondays))
         # Not vacuous: the rule removed Mondays, trimmed some pairs' lists
         # and kept others out entirely, and in some pairs the leg ordered
-        # second alone decided a Monday. This seed gives 296, 68, 72 and 4
-        # (bounds, as above)
+        # second alone decided a Monday. This seed gives 719, 149, 189 and 6
+        # (bounds, as above). The last needs the 900 pairs: where both legs'
+        # wording states a day, the stated-deadline check (SW-09) enters
+        # the pair only when the days run the way the closes do, so the leg
+        # ordered first is never judged on the later close; only a pair with
+        # one leg judged on a schedule (the generator's "mixed" way) can do
+        # it, and about one such pair in 150 does
         assert removed >= 100 and kept_some >= 20 and lost >= 20 and second_decided >= 2
 
     # Mondays 1 and 3 of the refusal cases below, ((A yes, A no), (B yes, B
@@ -28646,6 +29029,120 @@ class TestScheduledCloseInFindEntry:
         ladder = self._entry(a, b, same_event_ladders=True)
         assert plain["mA"]["ticker"] == ladder["mA"]["ticker"] == "R1"
         assert plain["gap_days"] == ladder["gap_days"] == 13
+
+
+class TestFindEntryCrossEventStatedDeadlines:
+    """SW-09: once _find_entry has ordered a cross-event pair on the closes a
+    live run would have read, it checks the deadlines the two markets'
+    wording states through scanner.cross_event_deadline_check, as the live
+    finder does: where both stated days read, a pair whose closes run
+    against them (or tie) is never entered."""
+
+    # M1 is the dear market and M2 the cheap one, so whichever closes first
+    # must be M2 for the prices to make an entry
+    _DEAR = [_candle(_MONDAY_TS, 0.60, 0.40)]
+    _CHEAP = [_candle(_MONDAY_TS, 0.30, 0.70)]
+
+    @staticmethod
+    def _pair(deadline_1, deadline_2, scheduled_1, scheduled_2):
+        """M1 and M2 on two events, realized closes on one day, scheduled closes as given."""
+        m1 = {"ticker": "M1", "event_ticker": "KXAA-1", "event_title": "", "subtitle": "",
+              "title": f"Will X happen {deadline_1}?", "close_time": "2026-02-14T00:00:00+00:00"}
+        m2 = {"ticker": "M2", "event_ticker": "KXBB-1", "event_title": "", "subtitle": "",
+              "title": f"Will X happen {deadline_2}?", "close_time": "2026-02-14T00:00:00+00:00"}
+        return _with_scheduled(m1, scheduled_1), _with_scheduled(m2, scheduled_2)
+
+    def _entry(self, m1, m2, candles_1, candles_2):
+        return _find_entry(candles_1, candles_2, m1, m2, "time_series", date(2026, 1, 1))
+
+    def test_scheduled_closes_that_agree_with_the_stated_days_enter(self):
+        # M2 is scheduled first and states the earlier day: entered, M2 as A
+        m1, m2 = self._pair("by Feb 20, 2026", "by Feb 10, 2026",
+                            "2026-02-20T00:00:00+00:00", "2026-02-10T00:00:00+00:00")
+        entry = self._entry(m1, m2, self._DEAR, self._CHEAP)
+        assert (entry["mA"]["ticker"], entry["mB"]["ticker"]) == ("M2", "M1")
+        assert entry["gap_days"] == 10
+
+    def test_scheduled_closes_against_the_stated_days_make_no_entry(self):
+        # M2 is scheduled first but states the later day
+        m1, m2 = self._pair("by Feb 10, 2026", "by Feb 20, 2026",
+                            "2026-02-20T00:00:00+00:00", "2026-02-10T00:00:00+00:00")
+        assert self._entry(m1, m2, self._DEAR, self._CHEAP) is None
+        # Control: without the check the closes alone would enter it
+        assert scanner.cross_event_deadline_check(
+            date(2026, 2, 20), date(2026, 2, 10), True) == scanner.REFUSED_STATED_ORDER
+
+    def test_tied_scheduled_closes_with_both_days_read_make_no_entry(self):
+        # A tie gives no order, so M1 (listed first) stays A; the prices
+        # suit that order, but the stated days have nothing to agree with
+        m1, m2 = self._pair("by Feb 10, 2026", "by Feb 20, 2026",
+                            "2026-02-15T00:00:00+00:00", "2026-02-15T00:00:00+00:00")
+        assert self._entry(m1, m2, self._CHEAP, self._DEAR) is None
+        # Control: with the days unread (no year), the tie keeps the closes'
+        # rule and the pair is entered
+        m1, m2 = self._pair("by Feb 10", "by Feb 20",
+                            "2026-02-15T00:00:00+00:00", "2026-02-15T00:00:00+00:00")
+        entry = self._entry(m1, m2, self._CHEAP, self._DEAR)
+        assert (entry["mA"]["ticker"], entry["mB"]["ticker"]) == ("M1", "M2")
+
+    @staticmethod
+    def _mixed_zones(deadline_1, deadline_2, close_1, close_2):
+        """M1 and M2 on two events, no schedules, each with its own recorded close."""
+        m1 = {"ticker": "M1", "event_ticker": "KXAA-1", "event_title": "", "subtitle": "",
+              "title": f"Will X happen {deadline_1}?", "close_time": close_1}
+        m2 = {"ticker": "M2", "event_ticker": "KXBB-1", "event_title": "", "subtitle": "",
+              "title": f"Will X happen {deadline_2}?", "close_time": close_2}
+        return m1, m2
+
+    def test_closes_that_cannot_be_compared_give_the_order_by_their_dates(self):
+        # M1's close is written with no time zone (a hand-edited cache) and
+        # M2's in UTC, so the two cannot be compared as moments: the legs'
+        # order, and the close order the check is handed, come from the two
+        # close dates
+        naive, aware = "2026-02-20T00:00:00", "2026-02-10T00:00:00+00:00"
+        m1, m2 = self._mixed_zones("by Feb 20, 2026", "by Feb 10, 2026", naive, aware)
+        assert backtester._maturity_close(m1).tzinfo is None
+        assert backtester._maturity_close(m2).tzinfo is not None
+        # Stated days that run the way the dates do: entered, M2 (the
+        # earlier date) as A
+        entry = self._entry(m1, m2, self._DEAR, self._CHEAP)
+        assert (entry["mA"]["ticker"], entry["mB"]["ticker"]) == ("M2", "M1")
+        # Stated days against the dates: no entry
+        m1, m2 = self._mixed_zones("by Feb 10, 2026", "by Feb 20, 2026", naive, aware)
+        assert self._entry(m1, m2, self._DEAR, self._CHEAP) is None
+        # One close date, at two hours that cannot be compared: the dates
+        # tie, which gives no order, so two read days make no entry (M1,
+        # listed first, stays A, and the prices suit that order)
+        tie_naive, tie_aware = "2026-02-14T00:00:00", "2026-02-14T06:00:00+00:00"
+        m1, m2 = self._mixed_zones("by Feb 10, 2026", "by Feb 20, 2026", tie_naive, tie_aware)
+        assert self._entry(m1, m2, self._CHEAP, self._DEAR) is None
+        # Control: the same tie with the days unread (no year) is left to
+        # the closes and entered, M1 as A
+        m1, m2 = self._mixed_zones("by Feb 10", "by Feb 20", tie_naive, tie_aware)
+        entry = self._entry(m1, m2, self._CHEAP, self._DEAR)
+        assert (entry["mA"]["ticker"], entry["mB"]["ticker"]) == ("M1", "M2")
+
+    @pytest.mark.parametrize("deadline_1, deadline_2", [
+        # One day spelled two ways
+        ("by February 20, 2026", "by Feb 20, 2026"),
+        # Stated days 70 days apart on closes 10 days apart
+        ("by Apr 1, 2026", "by Jan 21, 2026"),
+    ])
+    def test_one_day_or_a_stated_gap_past_the_cap_makes_no_entry(self, deadline_1,
+                                                                 deadline_2):
+        m1, m2 = self._pair(deadline_1, deadline_2,
+                            "2026-02-20T00:00:00+00:00", "2026-02-10T00:00:00+00:00")
+        assert self._entry(m1, m2, self._DEAR, self._CHEAP) is None
+
+    def test_a_same_event_ladder_is_not_checked_here(self):
+        # Two rungs of one event are ordered on their stated days by the
+        # ladder rule: closes against them change nothing
+        m1, m2 = self._pair("by Feb 20, 2026", "by Feb 10, 2026",
+                            "2026-02-10T00:00:00+00:00", "2026-02-20T00:00:00+00:00")
+        m2["event_ticker"] = m1["event_ticker"]
+        entry = _find_entry(self._DEAR, self._CHEAP, m1, m2, "time_series",
+                            date(2026, 1, 1), same_event_ladders=True)
+        assert (entry["mA"]["ticker"], entry["mB"]["ticker"]) == ("M2", "M1")
 
 
 class TestScheduledCloseInTheSimulation:
