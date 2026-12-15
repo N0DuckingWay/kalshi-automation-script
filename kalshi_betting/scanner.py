@@ -6665,6 +6665,14 @@ def _bids_to_ask_levels(bids_raw: list, ticker: str = "<unknown>") -> list[tuple
     point is sub-cent ticks: every level of a deci-cent or centi-cent book
     priced under a cent, or over 99c, vanished before pairing (TS-14).
 
+    A level's quantity must be a positive finite number, as in bid_ladder.
+    An infinite one breaks the arithmetic downstream: two infinite levels,
+    one on each leg, would never empty in _pair_orderbooks' walk (infinity
+    less infinity is NaN, which never equals 0), so that walk would add
+    levels without end; and an infinite level on the later market's NO bids
+    would let the unwind check (DR-80) count YES sellers for any number of
+    NO contracts. A finite size, however large, is taken as the book states it.
+
     Args:
         bids_raw (list): [[price_str, qty_str], ...] from the orderbook payload.
         ticker (str): The market the book came from, named in the drop
@@ -6674,8 +6682,11 @@ def _bids_to_ask_levels(bids_raw: list, ticker: str = "<unknown>") -> list[tuple
         list[tuple[float, float]]: [(ask_price, qty), ...] sorted ascending
             (cheapest ask first). A level whose complement price falls outside
             [MIN_ACTIVE_PRICE_DOLLARS, MAX_ACTIVE_PRICE_DOLLARS] or whose qty
-            is <= 0 is dropped, as is a malformed entry (bad price/qty string);
-            one summary WARNING names the total, silent at zero.
+            is not a positive finite number (zero, negative, infinite or NaN)
+            is dropped, as is a malformed entry (a bad price or qty string, a
+            whole number too large for a float, or an entry that cannot be
+            read as [price, qty]); one summary WARNING names the total,
+            silent at zero.
     """
     levels = []
     dropped = 0
@@ -6684,11 +6695,15 @@ def _bids_to_ask_levels(bids_raw: list, ticker: str = "<unknown>") -> list[tuple
             bid_price = float(entry[0])
             qty = float(entry[1])
             ask_price = 1.0 - bid_price
-            if MIN_ACTIVE_PRICE_DOLLARS <= ask_price <= MAX_ACTIVE_PRICE_DOLLARS and qty > 0:
+            # A NaN price or quantity fails these comparisons, so it is left out too
+            if (MIN_ACTIVE_PRICE_DOLLARS <= ask_price <= MAX_ACTIVE_PRICE_DOLLARS
+                    and 0.0 < qty < math.inf):
                 levels.append((ask_price, qty))
             else:
                 dropped += 1
-        except (ValueError, TypeError, IndexError):
+        except (ValueError, TypeError, IndexError, KeyError, OverflowError):
+            # KeyError: an entry that is a dict; OverflowError: a whole number
+            # too large for a float
             dropped += 1
             continue
     if dropped:
@@ -6697,7 +6712,8 @@ def _bids_to_ask_levels(bids_raw: list, ticker: str = "<unknown>") -> list[tuple
         # by a drifted payload read downstream as genuinely thin depth (TS-14).
         logging.warning(
             "Orderbook for %s: dropped %d of %d bid levels as unusable "
-            "(complement outside [%s, %s], nonpositive qty, or unparseable)",
+            "(complement outside [%s, %s], quantity not a positive finite number, "
+            "or unparseable)",
             ticker, dropped, len(bids_raw),
             MIN_ACTIVE_PRICE_DOLLARS, MAX_ACTIVE_PRICE_DOLLARS,
         )
@@ -7363,7 +7379,10 @@ def _enrich_pair(
     bound = max_kelly_fraction(pair.pair_type, settings)
     affordable = max_affordable_pairs(portfolio_value_cents, best_a + best_b, bound,
                                       cash_cents=cash_cents)
-    cap = min(int(total_qty), affordable)
+    # The smaller of the two first, so a total too large for a whole number
+    # (two levels of 1e308 contracts add up to infinity) is capped at
+    # affordable, never handed to int()
+    cap = int(min(total_qty, affordable))
     fills = prefix_fill_prices(depth_levels, cap)
 
     if fills is None:

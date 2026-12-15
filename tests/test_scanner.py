@@ -11907,6 +11907,77 @@ class TestBidsToAskLevelsSubCent:
         assert scanner._MAX_ACTIVE_PRICE == 0.99
 
 
+class TestBidsToAskLevelsQuantity:
+    """
+    _bids_to_ask_levels keeps a level only when its quantity is a positive finite number.
+
+    An infinite quantity breaks the arithmetic downstream: two infinite
+    levels, one on each leg, would never empty in _pair_orderbooks' walk
+    (infinity less infinity is NaN, which never equals 0), so that walk would
+    add levels without end; and an infinite level on the later market's NO
+    bids would let the unwind check (DR-80) count YES sellers for any number
+    of NO contracts. NaN, zero and negative quantities are no depth either.
+    A finite size, however large, is taken as the book states it.
+    """
+
+    @pytest.mark.parametrize("qty", [
+        "inf", "-inf", "Infinity", "1e400", "nan", "NaN", "0", "-3", math.inf, math.nan])
+    def test_a_quantity_that_is_not_a_positive_finite_number_is_dropped(self, qty):
+        assert _bids_to_ask_levels([["0.40", qty]]) == []
+
+    def test_a_number_too_large_for_a_float_is_dropped_not_raised(self):
+        # float() refuses a whole number past a float's range with OverflowError
+        assert _bids_to_ask_levels([["0.40", 10 ** 400]]) == []
+        assert _bids_to_ask_levels([[10 ** 400, "5"]]) == []
+
+    def test_an_entry_that_is_not_a_list_is_dropped_not_raised(self):
+        # A dict has no item 0, so reading it raises KeyError
+        assert _bids_to_ask_levels([{"0": 1}, ["0.40", "5"]]) == [(pytest.approx(0.60), 5.0)]
+
+    def test_a_large_finite_quantity_is_kept(self):
+        assert _bids_to_ask_levels([["0.40", "1e15"]]) == [(pytest.approx(0.60), 1e15)]
+
+    def test_the_rest_of_the_book_is_kept_and_the_drops_are_counted(self, caplog):
+        raw = [["0.40", "inf"], ["0.41", "5"], ["0.42", "nan"]]
+        with caplog.at_level(logging.WARNING):
+            levels = _bids_to_ask_levels(raw, "KXTEST-9")
+        assert levels == [(pytest.approx(0.59), 5.0)]
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "dropped 2 of 3" in warnings[0]
+        assert "quantity not a positive finite number" in warnings[0]
+
+    def test_two_huge_finite_levels_on_each_leg_price_without_an_overflow(self):
+        # 1e308 is finite, so each level is kept, but two of them add up to
+        # infinity; the count is capped at the most the largest Kelly share
+        # could buy before it is made a whole number
+        pair = _ts_candidate(gap_days=22, pA=0.18, pB=0.86, nB=0.23)
+        ob_a = {"yes": [], "no": [["0.82", "1e308"], ["0.81", "1e308"]]}
+        ob_b = {"yes": [["0.77", "1e308"], ["0.76", "1e308"]], "no": [["0.14", "6"]]}
+        priced, refused = scanner._enrich_pair(
+            pair, ob_a, ob_b, 100_000, settings=_live(tier_floors=False),
+            cash_cents=None, log=lambda *args: None)
+        assert (priced.tradeable, refused) == (True, None)
+        assert 0 < priced.max_contracts < 100_000
+
+    def test_neither_leg_nor_the_unwind_sellers_read_an_infinite_level(self):
+        # The three book sides a time-series pair is priced from: A's NO bids
+        # give the YES leg, B's YES bids the NO leg, and B's NO bids the YES
+        # sellers its unwind would buy from. Each carries an infinite level
+        # above a finite one
+        pair = _ts_candidate(gap_days=22, pA=0.18, pB=0.86, nB=0.23)
+        ob_a = {"yes": [], "no": [["0.83", "inf"], ["0.82", "139"]]}
+        ob_b = {"yes": [["0.78", "inf"], ["0.77", "139"]],
+                "no": [["0.15", "inf"], ["0.14", "6"]]}
+        no_levels, yes_levels = scanner._leg_ask_levels(pair, ob_a, ob_b)
+        assert no_levels == [(pytest.approx(0.23), 139.0)]
+        assert yes_levels == [(pytest.approx(0.18), 139.0)]
+        assert scanner._no_leg_yes_asks(pair, ob_a, ob_b) == [(pytest.approx(0.86), 6.0)]
+        # So the walk that pairs the two legs' levels ends, on the finite depth
+        assert scanner._pair_orderbooks(no_levels, yes_levels) == [
+            (pytest.approx(0.18), pytest.approx(0.23), 139.0)]
+
+
 @pytest.mark.usefixtures("pre_toggle_defaults")
 class TestPriceEpsilonThresholds:
     """
@@ -12426,6 +12497,19 @@ class TestEnrichmentRecordsTheUnwindSellers:
             f"Pair '{priced.canonical_title}': at the most it could buy, 139 contract "
             "pair(s) at an average NO price of 0.2300, the YES asks on the later market "
             "could close 6.00 NO contract(s) within the 12-cent loss cap trades are sized for")]
+
+    def test_an_infinite_seller_is_no_seller(self):
+        # A YES ask of infinite size on the later market would read as sellers
+        # for any number of NO contracts. It is dropped, so the pair is priced,
+        # and its unwind sellers read, as if that level were not on the book
+        priced, refused, lines = self._enrich(self._books([["0.15", "inf"], *self._B_NO_BIDS]))
+        plain, _refused, plain_lines = self._enrich(self._books(self._B_NO_BIDS))
+        assert (priced.tradeable, refused) == (True, None)
+        assert priced.unwind_levels == plain.unwind_levels == tuple(
+            _bids_to_ask_levels(self._B_NO_BIDS))
+        assert priced.pB == plain.pB == pytest.approx(0.86)
+        assert [line for line in lines if "loss cap trades are sized for" in line[1]] == [
+            line for line in plain_lines if "loss cap trades are sized for" in line[1]]
 
     def test_no_line_when_the_sellers_cover_the_prices(self):
         bids = [["0.14", "6"], ["0.12", "200"]]
