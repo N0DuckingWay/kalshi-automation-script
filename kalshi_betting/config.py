@@ -1758,18 +1758,22 @@ V2_ROLLBACK_BID_PRICE_DOLLARS = "0.9999"
 UNWIND_REMAINDER_PAUSE_SECONDS = 1
 
 # Pauses before each re-read, in seconds, when the V2 NO-leg mapping check
-# (trader._confirm_v2_no_mapping) finds the account position UNMOVED right
-# after a filled NO leg. The positions ledger lags a fill (a lag of about 1 s
-# was seen live on 2026-09-28), so an unmoved reading is most often lag. The
-# check re-reads after each pause in turn (up to 7 s in all) and judges the
-# mapping disproven only if every re-read is still unmoved, which stops the
-# rest of the run. A wrong side mapping moves the position the WRONG way
+# (trader._confirm_v2_no_mapping) finds the account position UNMOVED, or not a
+# finite number, right after a filled NO leg. The positions ledger lags a fill
+# (a lag of about 1 s was seen live on 2026-09-28), so an unmoved reading is
+# most often lag. The check re-reads after each pause in turn (up to 7 s in
+# all) and judges the mapping disproven when the last re-read is a count that
+# is still unmoved, which stops the rest of the run. A reading that is not a
+# finite number (the listing sent something like "nan") is re-read the same
+# way, and a last re-read that is not a finite number leaves the change
+# unknown. A wrong side mapping moves the position the WRONG way
 # rather than not at all, and while pairs run one at a time (see
 # V2_MAPPING_CHECK_SERIAL_BUDGET_SECONDS below) no other pair sends anything
 # during the wait, so waiting longer on a zero risks no extra wrong-side
 # position then. The cost is that a filled NO leg checked while the mapping
 # is still unverified can wait up to 7 s unhedged — usually only the first of
-# a process, and only when the ledger lags.
+# a process, and only when the ledger lags or the listing sends a reading that
+# is not a finite number.
 # Live selling re-reads on the same pauses while a sale whose reply gave no count
 # shows less than its whole order sold (trader._sell_leg, main._positions_after_sales).
 V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS = (1.0, 2.0, 4.0)
@@ -1779,7 +1783,8 @@ V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS = (1.0, 2.0, 4.0)
 # wrong-side position rather than one per pair already in flight. A pair can
 # finish without a verdict (its NO leg killed or ambiguous, a starting
 # position unread so nothing was sent, or the check unable to read the
-# account), and when position reads keep failing every pair would do so
+# account, or never reading it as a finite number), and when position reads
+# keep failing every pair would do so
 # behind about a minute of retried reads (its NO leg's starting read), so the
 # phase is bounded in TIME: once it has lasted this many seconds, the pair still
 # running is no longer waited for and the rest start together, each still

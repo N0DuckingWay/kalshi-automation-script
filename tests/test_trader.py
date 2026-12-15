@@ -322,7 +322,8 @@ def positions_seq(*readings) -> MagicMock:
     while the mapping is unlatched.
 
     The optional lag re-read slots (DR-63/DR-64) are consumed only when the
-    corresponding leg's first post-failure delta is ZERO: _execute_one then
+    corresponding leg's first post-failure delta is ZERO or its reading is
+    not a finite number (SW-06): _execute_one then
     re-reads that leg's ticker once, after a pause, before concluding
     "confirmed non-fill". An ambiguous-leg test whose first reading is
     unmoved therefore needs one MORE script entry than it did before those
@@ -915,8 +916,9 @@ class TestLedgerLagOnAmbiguousLegs:
         assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
 
     def test_a_moved_ledger_is_judged_without_a_re_read(self, post, slept):
-        # The re-read is triggered by a ZERO delta only: a first read that
-        # already answers the question must not pay the pause.
+        # The re-read is triggered only by a ZERO delta or a reading that is
+        # not a finite number: a first read that already answers the
+        # question must not pay the pause.
         post.side_effect = [ConnectionError("Connection broken"), v2_resp(5)]
         client = MagicMock(get_positions_without_preload_content=positions_seq(
             None, None, ("TICK-B", -5),
@@ -958,6 +960,397 @@ class TestLedgerLagOnAmbiguousLegs:
             ("retried", "TICK-B" if leg == "NO" else "TICK-A"),  # the leg's position after
         ]
         assert slept == []
+
+
+# Readings the positions listing can send that parse to a number that is not
+# finite: float() reads "nan", "inf" and "-inf", which positions_resp writes
+# for these values
+_NOT_A_NUMBER = [
+    pytest.param(float("nan"), id="nan"),
+    pytest.param(float("inf"), id="inf"),
+    pytest.param(float("-inf"), id="minus-inf"),
+]
+
+
+def _raw_reading_warning(ticker: str, raw: str) -> str:
+    """The WARNING _read_position logs for a count that is not a finite number."""
+    return (f"Kalshi's positions listing gave the position on {ticker} as {raw!r},"
+            " which is not a finite number of contracts")
+
+
+class TestAReadingThatIsNotANumber:
+    """SW-06: a position read after an order that comes back as something
+    that is not a finite number ("nan" or an infinity in the listing's
+    position_fp) says nothing about whether the order filled.
+
+    It is read again exactly as an unchanged reading is, on the same path,
+    with the same pauses and the same reader, and a count read after it
+    decides as usual, a mapping disproof included. One that is still not a
+    finite number leaves the outcome unknown: the YES and NO legs end
+    manual_review with nothing more sent, and the V2 NO-leg mapping check
+    goes on unlatched. It never leads to an unwind, which after a YES leg
+    that really filled would sell its hedge and leave a naked YES position
+    reported rolled_back, nor to a mapping disproof, which would stop the
+    run on a reading that says nothing.
+
+    make_spec's NO leg is on TICK-B and its YES leg on TICK-A; both markets
+    start flat. Unless a test asks for v2_mapping_confirmed, the mapping is
+    unconfirmed, as on a process's first NO fill, so a false disproof on the
+    NO leg's path would show.
+    """
+
+    @pytest.fixture
+    def post(self, monkeypatch):
+        """Mock of signed_request_json as imported into trader's namespace."""
+        mock = MagicMock()
+        monkeypatch.setattr(trader, "signed_request_json", mock)
+        return mock
+
+    @pytest.fixture
+    def slept(self, monkeypatch):
+        """Record (and skip) every pause."""
+        recorded: list[float] = []
+        monkeypatch.setattr(trader.time, "sleep", lambda s: recorded.append(s))
+        return recorded
+
+    @staticmethod
+    def _unwinds(post) -> list[dict]:
+        """The bodies of the reduce-only unwind orders that were sent."""
+        bodies = [c.kwargs["body"] for c in post.call_args_list]
+        return [b for b in bodies if b.get("reduce_only")]
+
+    # The YES leg (TICK-A): its reply was unclear after the NO leg filled
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_yes_leg_not_a_number_then_unchanged_is_rolled_back(
+        self, post, slept, v2_mapping_confirmed, bad,
+    ):
+        # The reading after the pause is a normal one and unchanged: the YES
+        # leg did not fill, so the NO leg is unwound, once, for its count
+        post.side_effect = [v2_resp(5), ConnectionError("Connection broken"), v2_resp(5)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None,              # before_no baseline: flat
+            None,              # before_yes baseline: flat
+            ("TICK-A", bad),   # after_yes: not a number
+            None,              # the re-read: still flat
+        ))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == "rolled_back"
+        assert post.call_count == 3
+        assert [(b["ticker"], b["count"]) for b in self._unwinds(post)] == [("TICK-B", "5.00")]
+        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert client.get_positions_without_preload_content.call_count == 4
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_yes_leg_not_a_number_then_moved_by_its_count_is_executed(
+        self, post, slept, v2_mapping_confirmed, bad,
+    ):
+        # The reading after the pause shows the YES leg's 5 contracts: the
+        # pair is complete and the NO leg, its hedge, stays
+        post.side_effect = [v2_resp(5), ConnectionError("Connection broken")]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-A", bad), ("TICK-A", 5),
+        ))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == "executed"
+        assert post.call_count == 2
+        assert self._unwinds(post) == []
+        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_yes_leg_never_a_number_is_manual_review_with_no_unwind(
+        self, post, slept, caplog, v2_mapping_confirmed, bad,
+    ):
+        # Still not a number after the re-read: whether the YES leg filled is
+        # unknown, so a person checks it and no unwind is sent, since it
+        # could sell the hedge of a YES leg that filled
+        post.side_effect = [v2_resp(5), ConnectionError("Connection broken")]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-A", bad), ("TICK-A", bad),
+        ))
+        with caplog.at_level(logging.WARNING):
+            result = _execute_one(client, make_spec(x=5))
+        assert result.status == "manual_review"
+        assert result.error.startswith("YES leg ambiguous, delta=None:")
+        assert post.call_count == 2
+        assert self._unwinds(post) == []
+        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert client.get_positions_without_preload_content.call_count == 4
+        # Each such reading is logged once, with the value Kalshi sent
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert [w for w in warnings if w.startswith("Kalshi's positions listing")] == [
+            _raw_reading_warning("TICK-A", str(bad))] * 2
+
+    def test_yes_leg_failed_read_is_manual_review_without_a_re_read(
+        self, post, slept, v2_mapping_confirmed,
+    ):
+        # Only a reading that came back is read again: a failed read keeps
+        # its handling, manual review at once, with no pause and no unwind
+        post.side_effect = [v2_resp(5), ConnectionError("Connection broken")]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, RuntimeError("positions endpoint down"),
+        ))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == "manual_review"
+        assert result.error.startswith("YES leg ambiguous, delta=None:")
+        assert post.call_count == 2
+        assert slept == []
+        assert client.get_positions_without_preload_content.call_count == 3
+
+    # The NO leg (TICK-B): its reply was unclear, and the YES leg was not sent
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_no_leg_not_a_number_then_unchanged_is_failed(self, post, slept, bad):
+        # The reading after the pause is unchanged: the NO leg did not fill,
+        # so nothing is open and nothing more is sent
+        post.side_effect = [ConnectionError("Connection broken")]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-B", bad), None,
+        ))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == "failed"
+        assert "NO leg error" in result.error
+        assert post.call_count == 1
+        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert trader._V2_NO_MAPPING_DISPROVEN is False
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_no_leg_not_a_number_then_moved_by_minus_its_count_is_unwound(
+        self, post, slept, bad,
+    ):
+        # The reading after the pause shows this pair's 5 NO contracts: the
+        # NO leg filled and is unhedged, so it is unwound and the YES leg is
+        # never sent
+        post.side_effect = [ConnectionError("Connection broken"), v2_resp(5)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-B", bad), ("TICK-B", -5),
+        ))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == "rolled_back"
+        assert post.call_count == 2
+        assert [(b["ticker"], b["count"]) for b in self._unwinds(post)] == [("TICK-B", "5.00")]
+        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_no_leg_never_a_number_is_manual_review_and_never_a_disproof(
+        self, post, slept, caplog, bad,
+    ):
+        # Still not a number after the re-read: the outcome is unknown, as
+        # for a failed read. A person checks it, nothing more is sent, and with
+        # the mapping unconfirmed it is not taken as a disproof: a reading
+        # that is not a number is no known change, so the run goes on
+        post.side_effect = [ConnectionError("Connection broken")]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-B", bad), ("TICK-B", bad),
+        ))
+        with caplog.at_level(logging.WARNING):
+            result = _execute_one(client, make_spec(x=5))
+        assert result.status == "manual_review"
+        assert result.error.startswith("NO leg ambiguous, delta=None:")
+        assert "treated as disproven" not in result.error
+        assert post.call_count == 1
+        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+        assert trader._V2_NO_MAPPING_DISPROVEN is False
+        assert trader._V2_NO_MAPPING_CONFIRMED is False
+        criticals = [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
+        assert len(criticals) == 1
+        assert "could NOT be attributed (position delta=None" in criticals[0]
+        assert "treated as disproven" not in criticals[0]
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_no_leg_not_a_number_then_a_wrong_way_move_is_a_disproof(self, post, slept, bad):
+        # The reading after the pause is a count, and it moved the wrong way
+        # (+5, as an ask that opened YES would): with the mapping
+        # unconfirmed that is a disproof, as it is without the reading that
+        # was not a number before it, and the rest of the run is stopped
+        post.side_effect = [ConnectionError("Connection broken")]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-B", bad), ("TICK-B", 5),
+        ))
+        result = _execute_one(client, make_spec(x=5))
+        assert result.status == "manual_review"
+        assert result.error.startswith("NO leg ambiguous, delta=5.0:")
+        assert result.error.endswith(
+            "; V2 NO-leg mapping treated as disproven, rest of run stopped")
+        assert post.call_count == 1
+        assert trader._V2_NO_MAPPING_DISPROVEN is True
+        assert slept == [trader._V2_MAPPING_RECHECK_DELAY_SECONDS]
+
+    @pytest.mark.parametrize("leg", ["NO", "YES"])
+    def test_the_re_read_uses_the_reader_its_path_already_uses(
+        self, post, slept, monkeypatch, v2_mapping_confirmed, leg,
+    ):
+        # The NO leg's re-read is single-shot, since a NO position may be
+        # open and unhedged while it waits; the YES leg's is retried like the
+        # read beside it
+        seen: list[tuple[str, str]] = []
+        real_once, real_retried = trader._position_count_once, trader._position_count
+
+        def once(client, ticker):
+            seen.append(("once", ticker))
+            return real_once(client, ticker)
+
+        def retried(client, ticker):
+            seen.append(("retried", ticker))
+            return real_retried(client, ticker)
+
+        monkeypatch.setattr(trader, "_position_count_once", once)
+        monkeypatch.setattr(trader, "_position_count", retried)
+        nan = float("nan")
+        if leg == "NO":
+            post.side_effect = [ConnectionError("Connection broken"), v2_resp(5)]
+            reads = (("TICK-B", nan), ("TICK-B", -5))
+            expected = ("rolled_back", [("retried", "TICK-B"), ("once", "TICK-B")])
+        else:
+            post.side_effect = [v2_resp(5), ConnectionError("Connection broken")]
+            reads = (("TICK-A", nan), ("TICK-A", 5))
+            expected = ("executed", [("retried", "TICK-A"), ("retried", "TICK-A")])
+        client = MagicMock(get_positions_without_preload_content=positions_seq(None, None, *reads))
+        assert _execute_one(client, make_spec(x=5)).status == expected[0]
+        # The two starting reads, then the read after the order and its re-read
+        assert seen == [("retried", "TICK-B"), ("retried", "TICK-A"), *expected[1]]
+
+    # The V2 NO-leg mapping check, on the process's first NO fill
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_mapping_check_not_a_number_then_the_right_change_confirms(self, post, slept, bad):
+        # The re-read after the first pause shows the NO buy's -5: the
+        # mapping is confirmed and the pair completes
+        post.side_effect = [v2_resp(5), v2_resp(5)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, ("TICK-B", bad), ("TICK-B", -5),
+        ))
+        assert _execute_one(client, make_spec(x=5)).status == "executed"
+        assert trader._V2_NO_MAPPING_CONFIRMED is True
+        assert trader._V2_NO_MAPPING_DISPROVEN is False
+        assert slept == [config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS[0]]
+        assert post.call_count == 2
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_mapping_check_never_a_number_goes_on_unlatched(
+        self, post, slept, caplog, monkeypatch, bad,
+    ):
+        # Not a number on the first reading and on every re-read: the change
+        # is unknown, as for a failed read. The pair goes on to its YES leg,
+        # nothing is latched, the NO leg is recorded for a later disproof,
+        # and no CRITICAL is logged
+        noted = MagicMock(wraps=trader._note_unchecked_no_leg)
+        monkeypatch.setattr(trader, "_note_unchecked_no_leg", noted)
+        pauses = config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS
+        post.side_effect = [v2_resp(5), v2_resp(5)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, *[("TICK-B", bad)] * (1 + len(pauses)),
+        ))
+        with caplog.at_level(logging.INFO):
+            result = _execute_one(client, make_spec(x=5))
+        assert result.status == "executed"
+        assert post.call_count == 2
+        assert trader._V2_NO_MAPPING_CONFIRMED is False
+        assert trader._V2_NO_MAPPING_DISPROVEN is False
+        noted.assert_called_once_with("TICK-B", 0.0)
+        assert trader._V2_UNCHECKED_NO_LEGS == ["TICK-B"]
+        assert not [r for r in caplog.records if r.levelno == logging.CRITICAL]
+        assert slept == list(pauses)
+        assert client.get_positions_without_preload_content.call_count == 2 + 1 + len(pauses)
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert ("V2 NO-leg position on TICK-B did not read as a finite number on the last"
+                " re-read — proceeding unlatched; the NO-leg fill itself was confirmed by the"
+                " order response, and the check re-arms on the next V2 NO fill"
+                ) in warnings
+
+    def test_mapping_check_unchanged_then_not_a_number_is_never_a_disproof(self, post, slept):
+        # Unchanged readings, then a last re-read that is not a number: the
+        # last reading decides and says nothing, so the change is unknown,
+        # never the disproof that a zero on every re-read would be
+        pauses = config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS
+        post.side_effect = [v2_resp(5), v2_resp(5)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, *[("TICK-B", 0)] * len(pauses), ("TICK-B", float("nan")),
+        ))
+        assert _execute_one(client, make_spec(x=5)).status == "executed"
+        assert trader._V2_NO_MAPPING_DISPROVEN is False
+        assert trader._V2_NO_MAPPING_CONFIRMED is False
+        assert trader._V2_UNCHECKED_NO_LEGS == ["TICK-B"]
+        assert slept == list(pauses)
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_mapping_check_not_a_number_then_an_unchanged_last_re_read_disproves(
+        self, post, slept, caplog, bad,
+    ):
+        # Readings that are not a number, then an unchanged count on the last
+        # re-read: the last re-read decides, and a count still unmoved after
+        # every pause contradicts the reported fill, as a zero on every
+        # re-read does. The mapping is disproven: the YES leg is not sent,
+        # nothing is unwound and the rest of the run is stopped
+        pauses = config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS
+        post.side_effect = [v2_resp(5)]
+        client = MagicMock(get_positions_without_preload_content=positions_seq(
+            None, None, *[("TICK-B", bad)] * len(pauses), None,
+        ))
+        with caplog.at_level(logging.CRITICAL):
+            result = _execute_one(client, make_spec(x=5))
+        assert result.status == "manual_review"
+        assert result.error.startswith("V2 NO-leg mapping disproven: position delta 0.0 ")
+        assert post.call_count == 1
+        assert trader._V2_NO_MAPPING_DISPROVEN is True
+        assert trader._V2_NO_MAPPING_CONFIRMED is False
+        assert trader._V2_UNCHECKED_NO_LEGS == []
+        assert slept == list(pauses)
+        assert client.get_positions_without_preload_content.call_count == 2 + 1 + len(pauses)
+        criticals = [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
+        assert len(criticals) == 1
+        assert "V2 NO-LEG MAPPING DISPROVEN on TICK-B" in criticals[0]
+
+    # The helpers
+
+    @pytest.mark.parametrize("bad", _NOT_A_NUMBER)
+    def test_fill_delta_is_unknown_for_a_reading_that_is_not_a_number(self, bad):
+        # No caller is ever handed a NaN or an infinity to compare
+        assert trader._fill_delta(bad, 5.0) is None
+        assert trader._fill_delta(-5.0, bad) is None
+        assert trader._fill_delta(bad, bad) is None
+        assert trader._fill_delta(None, bad) is None
+        assert trader._fill_delta(bad, None) is None
+
+    def test_fill_delta_is_the_change_between_two_counts(self):
+        assert trader._fill_delta(-10.0, -15.0) == -5.0
+        assert trader._fill_delta(0.0, 0.0) == 0.0
+        assert trader._fill_delta(3.0, 8.0) == 5.0
+        assert trader._fill_delta(None, 3.0) is None
+        assert trader._fill_delta(3.0, None) is None
+
+    @pytest.mark.parametrize("reading, expected", [
+        pytest.param(None, False, id="failed-read"),
+        pytest.param(0.0, False, id="flat"),
+        pytest.param(-30.0, False, id="held-no"),
+        pytest.param(float("nan"), True, id="nan"),
+        pytest.param(float("inf"), True, id="inf"),
+        pytest.param(float("-inf"), True, id="minus-inf"),
+    ])
+    def test_read_but_not_a_number_is_only_a_reading_that_came_back(self, reading, expected):
+        # A failed read (None) is not this case: each check keeps its own
+        # handling of one
+        assert trader._read_but_not_a_number(reading) is expected
+
+    @pytest.mark.parametrize("raw", ["NaN", "nan", "inf", "-Infinity", "1e999"])
+    def test_the_read_logs_a_count_that_is_not_a_number_as_sent(self, caplog, raw):
+        # So a person can see what Kalshi sent; the reading is returned as
+        # parsed, for the caller to treat as unread
+        payload = {"market_positions": [{"ticker": "TICK-B", "position_fp": raw}], "cursor": None}
+        reply = SimpleNamespace(status=200, data=json.dumps(payload).encode("utf-8"))
+        client = MagicMock(get_positions_without_preload_content=MagicMock(return_value=reply))
+        with caplog.at_level(logging.WARNING):
+            reading = trader._read_position(client, "TICK-B")
+        assert not math.isfinite(reading)
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert warnings == [_raw_reading_warning("TICK-B", raw)]
+
+    def test_the_read_logs_nothing_for_a_count(self, caplog):
+        client = MagicMock(get_positions_without_preload_content=MagicMock(
+            return_value=positions_resp("TICK-B", -5)))
+        with caplog.at_level(logging.WARNING):
+            assert trader._read_position(client, "TICK-B") == -5.0
+        assert not caplog.records
 
 
 class TestPositionCountRetry:
