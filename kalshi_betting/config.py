@@ -1529,10 +1529,10 @@ CONFIRMED_FEE_MULTIPLIERS: frozenset[float] = frozenset({1.0})
 # market (holding NO is the same as being short YES). That unwind bids at the
 # top of the market's price grid (V2_ROLLBACK_BID_PRICE_DOLLARS below), so it
 # buys from every seller whatever the price; this cap is what keeps that
-# price normal. Its floor is the entry price in cents less this, kept within
-# 1..99 cents, and 1 - floor/100 dollars is the highest YES price within the
-# cap (scanner.rollback_floor_cents and scanner.unwind_loss_cap_price, the
-# one definition).
+# price normal. Its floor is the entry price, rounded up to a whole cent,
+# less this, kept within 1..99 cents, and 1 - floor/100 dollars is the
+# highest YES price within the cap (scanner.rollback_floor_cents and
+# scanner.unwind_loss_cap_price, the one definition).
 #
 # It bounds the size of every trade, live and in the backtest, where an
 # order book was read (DR-80; a pair priced with no book, such as the

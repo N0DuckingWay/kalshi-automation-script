@@ -72,7 +72,7 @@ Dependencies:
     price a trade is sized to unwind at), unwind_loss_cap_price (the highest
     YES price the unwind may pay) and unwind_reach (how many NO contracts the
     later market's sellers could buy back under it) are its one definition,
-    read by strategy's sizer, validate_pair_price and trader's unwind order;
+    read by strategy's sizer and validate_pair_price (trader reads none);
     v2_top_of_grid_price is a market's highest level, which trader
     re-exports for its sales and the order-path probe.
     Live selling's helpers (see CLAUDE.md, live selling): bid_ladder (a held
@@ -780,6 +780,13 @@ def rollback_floor_cents(no_price_dollars: float) -> int:
     that moved still closes what it can.) This is the one place that
     arithmetic is written.
 
+    The entry price is taken in whole cents rounded UP, so the floor is never
+    more than the loss cap below the NO price it is handed (to within a
+    millionth of a cent; see the comment below). A NO leg of one
+    contract at 0.56 and one at 0.57 pays 0.565 on average; rounded down to
+    56 cents, the floor would be 44 cents, and buying the NO back there
+    loses 12.5 cents a contract.
+
     Args:
         no_price_dollars (float): The NO leg's entry price in dollars, (0, 1):
             the price the trade pays at its own size (leg_prices of the sized
@@ -788,9 +795,11 @@ def rollback_floor_cents(no_price_dollars: float) -> int:
     Returns:
         int: The floor in cents, always within [1, 99].
     """
-    # round() before int(): the price is a depth-weighted average float, so
-    # 0.57 can arrive as 0.5699999999999998, which int() alone would cut to 56
-    entry_cents = int(round(no_price_dollars * 100))
+    # Up to the whole cent at or above it, so a sub-cent average (0.565)
+    # counts as 57 cents, never 56. round(..., 6) first takes off float noise
+    # under a millionth of a cent: 0.56 * 100 is 56.00000000000001, which the
+    # ceiling alone would push to 57
+    entry_cents = math.ceil(round(no_price_dollars * 100, 6))
     return max(1, min(99, entry_cents - ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT))
 
 

@@ -7996,11 +7996,11 @@ def _incident_unwind_levels(no_bids=None) -> tuple:
 class TestUnwindReachSizing:
     """
     If a pair's YES leg is not filled after its NO leg is, the bot unwinds
-    (buys back) the NO leg with a YES bid on the later market capped at the
-    loss cap (ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT below the NO price). The
-    sizer buys no more contract pairs than the later market's YES asks at or
-    under that cap could absorb, at the NO price the trade pays at its own
-    size (scanner.unwind_reach, DR-80). k is 0.75 with a 20% cap
+    (buys back) the NO leg with a YES bid at the top of the later market's
+    grid. The sizer buys no more contract pairs than the later market's YES
+    asks at or under the loss cap (ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT below
+    the NO price rounded up to a whole cent) could absorb, at the NO price the
+    trade pays at its own size (scanner.unwind_reach, DR-80). k is 0.75 with a 20% cap
     (pre_toggle_defaults).
     """
 
@@ -8025,22 +8025,52 @@ class TestUnwindReachSizing:
         assert compute_trade(pair, _AMPLE_BALANCE_CENTS).x == 56
 
     def test_the_search_lands_on_the_largest_count_whose_own_cap_reaches(self):
-        # The NO leg ladders 0.23 x 100 then 0.25 x 100. Up to 133 contracts its
-        # average rounds to 23 cents (unwind cap 0.89); from 134 to 24 cents
-        # (cap 0.88). The sellers: 120 at 0.88 and 30 at 0.89. So 133 is
-        # reachable (150 at or under 0.89), but 134 is not (120 at or under
-        # 0.88), nor is anything larger: the sizer settles on 133
+        # The NO leg ladders 0.23 x 100 then 0.25 x 100. Up to 100 contracts its
+        # average is exactly 23 cents (unwind cap 0.89); from 101 it is above
+        # 23 cents, which the floor rounds up to 24 (cap 0.88). The sellers:
+        # 120 at 0.88 and 30 at 0.89. So 100 is reachable (150 at or under
+        # 0.89), and so is every count up to 120 (120 at or under 0.88), but
+        # 121 is not, nor is anything larger: the sizer settles on 120
         levels = [(0.18, 0.23, 100.0), (0.18, 0.25, 100.0)]
         sellers = ((0.88, 120.0), (0.89, 30.0))
         pair = make_booked_pair(levels, pB=0.86, unwind_levels=sellers)
-        averages = {n: prefix_fill_prices(tuple(levels), n)[1] for n in (133, 134)}
-        assert round(averages[133] * 100) == 23 and round(averages[134] * 100) == 24
-        assert scanner.unwind_reach(pair, sellers, 0.18, averages[133]) == 150
-        assert scanner.unwind_reach(pair, sellers, 0.18, averages[134]) == 120
-        assert compute_trade(pair, _AMPLE_BALANCE_CENTS).x == 133
+        averages = {n: prefix_fill_prices(tuple(levels), n)[1] for n in (100, 101, 120, 121)}
+        assert averages[100] == pytest.approx(0.23) and averages[101] > 0.23
+        assert scanner.rollback_floor_cents(averages[100]) == 23 - 12
+        assert scanner.rollback_floor_cents(averages[101]) == 24 - 12
+        assert scanner.unwind_reach(pair, sellers, 0.18, averages[100]) == 150
+        assert scanner.unwind_reach(pair, sellers, 0.18, averages[101]) == 120
+        assert scanner.unwind_reach(pair, sellers, 0.18, averages[120]) == 120
+        assert scanner.unwind_reach(pair, sellers, 0.18, averages[121]) == 120
+        assert compute_trade(pair, _AMPLE_BALANCE_CENTS).x == 120
         # Control: with no unwind check the book alone sizes all 200
         free = make_booked_pair(levels, pB=0.86)
         assert compute_trade(free, _AMPLE_BALANCE_CENTS).x == 200
+
+    def test_a_no_leg_filled_across_two_cents_counts_no_seller_past_the_cap(self):
+        # The NO leg fills 1 contract at 0.56, then 1 at 0.57: 2 contracts
+        # average 0.565, which the floor rounds up to 57 cents, a cap of 0.55.
+        # Buying the NO back from the 5 sellers at 0.56 would lose
+        # 0.565 - 0.44 = 12.5 cents a contract, past the 12-cent cap, so at 2
+        # contracts only the seller at 0.55 counts and 2 is refused. 1
+        # contract pays 0.56, a cap of 0.56, and all 6 sellers count
+        levels = [(0.18, 0.56, 1.0), (0.18, 0.57, 1.0)]
+        sellers = ((0.55, 1.0), (0.56, 5.0))
+        pair = make_booked_pair(levels, pB=0.46, unwind_levels=sellers)
+        no_prices = {n: prefix_fill_prices(tuple(levels), n)[1] for n in (1, 2)}
+        assert no_prices[2] == pytest.approx(0.565)
+        assert scanner.unwind_reach(pair, sellers, 0.18, no_prices[2]) == 1
+        assert scanner.unwind_reach(pair, sellers, 0.18, no_prices[1]) == 6
+        assert compute_trade(pair, _AMPLE_BALANCE_CENTS).x == 1
+        # Buying back from every seller counted at either count loses at most
+        # 12 cents a contract
+        for n, no_price in no_prices.items():
+            cap = float(scanner.unwind_loss_cap_price(no_price, pair.market_b))
+            counted = [ask for ask, _ in sellers if ask <= cap + config.PRICE_EPSILON]
+            assert all(no_price - (1 - ask) <= 0.12 + 1e-9 for ask in counted), n
+        # Control: with no unwind check the book alone sizes both
+        free = make_booked_pair(levels, pB=0.46)
+        assert compute_trade(free, _AMPLE_BALANCE_CENTS).x == 2
 
     @staticmethod
     def _valid_counts(pair) -> list:

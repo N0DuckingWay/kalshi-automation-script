@@ -2,6 +2,7 @@
 import dataclasses
 import json
 import logging
+import math
 import random
 import re
 import sys
@@ -12038,8 +12039,8 @@ def _grid_market(structure: str = "", ranges: list | None = None,
 
 class TestRollbackFloorAndUnwindCap:
     """rollback_floor_cents and unwind_loss_cap_price, the one definition of
-    the unwind's loss cap: the NO leg's entry price less
-    ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT (kept within 1..99 cents), mirrored
+    the unwind's loss cap: the NO leg's entry price, rounded up to a whole
+    cent, less ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT (kept within 1..99 cents), mirrored
     onto the YES book as 1 - floor/100 and kept a valid level of the market's
     grid, never above its top level (v2_top_of_grid_price)."""
 
@@ -12050,11 +12051,28 @@ class TestRollbackFloorAndUnwindCap:
         assert config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT == 12
         assert scanner.rollback_floor_cents(0.62) == 50
 
-    def test_the_floor_rounds_before_it_truncates(self):
-        # 0.57 is stored as 0.5699999999999998; int() alone would make it 56
-        assert 0.57 * 100 < 57
+    def test_the_floor_takes_the_entry_rounded_up_to_a_whole_cent(self):
+        # A NO leg of one contract at 0.56 and one at 0.57 pays 0.565 on
+        # average: 57 cents rounded up, so the floor is 45, not 44 (buying
+        # back at 44 would lose 12.5 cents a contract)
+        assert scanner.rollback_floor_cents(0.565) == 45
+        assert scanner.rollback_floor_cents(0.5601) == 45
+        assert scanner.rollback_floor_cents(0.5699) == 45
+        # A thousandth of a cent over 56 still rounds up to 57: only noise
+        # under a millionth of a cent is taken off first
+        assert scanner.rollback_floor_cents(0.5600001) == 45
+
+    def test_float_noise_never_moves_the_entry_a_cent(self):
+        # 0.57 * 100 falls a hair under 57 and 0.56 * 100 a hair over 56: the
+        # entry is still 57 and 56 cents, never 56 (cut down) or 57 (rounded up)
+        assert 0.57 * 100 < 57 and 0.56 * 100 > 56
         assert scanner.rollback_floor_cents(0.57) == 45
         assert scanner.rollback_floor_cents(0.5699999999999998) == 45
+        assert scanner.rollback_floor_cents(0.5700000000000001) == 45
+        assert scanner.rollback_floor_cents(0.56) == 44
+        # Every whole-cent price, whichever way its float lands
+        for cents in range(13, 100):
+            assert scanner.rollback_floor_cents(cents / 100) == cents - 12, cents
 
     def test_the_floor_is_kept_within_one_to_ninety_nine_cents(self):
         assert scanner.rollback_floor_cents(0.03) == 1
@@ -12085,13 +12103,14 @@ class TestRollbackFloorAndUnwindCap:
         """
         The loss-cap price written out in full, as the reference.
 
-        The NO entry in whole cents (rounded, not truncated) less the loss
-        cap, kept within 1..99 cents, is the floor; the cap is 1 - floor/100,
+        The NO entry in whole cents (rounded up, once float noise past six
+        decimal places of a cent is taken off) less the loss cap, kept within
+        1..99 cents, is the floor; the cap is 1 - floor/100,
         rounded up onto the grid of the band it falls in and kept at or under
         the market's top level (config.V2_ROLLBACK_BID_PRICE_DOLLARS rounded
         down onto its band's grid).
         """
-        entry_cents = int(round(no_price * 100))
+        entry_cents = math.ceil(round(no_price * 100, 6))
         floor_cents = max(1, min(99, entry_cents - config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT))
         cap = Decimal("1") - Decimal(floor_cents) / Decimal("100")
         tick = tick_size_for_price(market, float(cap))
@@ -12104,7 +12123,7 @@ class TestRollbackFloorAndUnwindCap:
     def test_every_price_on_every_grid_gives_the_formulas_cap(self):
         prices = ([cents / 100 for cents in range(0, 101)]
                   + [0.5699999999999998, 0.03, 1.20, 0.2349, 0.2351, 0.125, 0.135,
-                     0.5700000000000001, 0.99999, 0.00001])
+                     0.5700000000000001, 0.99999, 0.00001, 0.565, 0.5601, 0.07, 0.56])
         grids = [*_GRIDS, ("", None)]
         checked = 0
         for structure, ranges in grids:
@@ -12119,6 +12138,24 @@ class TestRollbackFloorAndUnwindCap:
         assert scanner.unwind_loss_cap_price(0.5699999999999998, market) == Decimal("0.55")
         assert scanner.unwind_loss_cap_price(0.03, market) == Decimal("0.99")
         assert scanner.unwind_loss_cap_price(1.20, market) == Decimal("0.01")
+        # A sub-cent average NO price: 0.565 rounds up to 57 cents, a cap of 0.55
+        assert scanner.unwind_loss_cap_price(0.565, market) == Decimal("0.55")
+
+    @pytest.mark.parametrize("structure, ranges", _GRIDS)
+    def test_no_seller_under_the_cap_loses_more_than_the_loss_cap(self, structure, ranges):
+        # Closing the NO leg by buying YES at p is selling the NO at 1 - p, so
+        # buying from a seller at the cap loses (NO price - (1 - cap)) a
+        # contract. On every
+        # NO price of the finest grid (0.0001 steps) that is never more than
+        # the loss cap, and never a whole cent less than it, once the floor
+        # is off its 1-cent clamp (NO prices of 13 cents and up)
+        market = _grid_market(structure, ranges)
+        cap_dollars = config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT / 100
+        for step in range(1300, 10000):
+            no_price = step / 10000
+            loss = no_price - (1 - float(scanner.unwind_loss_cap_price(no_price, market)))
+            assert loss <= cap_dollars + 1e-9, (structure, no_price, loss)
+            assert loss > cap_dollars - 0.01 + 1e-9, (structure, no_price, loss)
 
     def test_the_top_of_the_grid_is_each_markets_highest_level(self):
         assert scanner.v2_top_of_grid_price(_grid_market("linear_cent")) == Decimal("0.99")
@@ -12170,6 +12207,15 @@ class TestUnwindReach:
         assert scanner.unwind_reach(self._pair("deci_cent", _DECI_CENT),
                                     levels, 0.18, 0.23) == 7
 
+    def test_a_sub_cent_average_no_price_counts_no_seller_past_the_cap(self):
+        # Two NO contracts filled at 0.56 and 0.57 average 0.565: the cap is
+        # 0.55, so the 5 sellers at 0.56 (a buy-back there loses
+        # 0.565 - 0.44 = 12.5 cents a contract) do not count; the one at 0.55
+        # does. At a whole-cent NO price of 0.56 all 6 count
+        levels = ((0.55, 1.0), (0.56, 5.0))
+        assert scanner.unwind_reach(self._pair(), levels, 0.18, 0.565) == 1
+        assert scanner.unwind_reach(self._pair(), levels, 0.18, 0.56) == 6
+
     @pytest.mark.parametrize("pair_type", _OTHER_PAIR_TYPES, ids=_OTHER_PAIR_TYPE_IDS)
     def test_any_other_pair_type_raises(self, pair_type):
         with pytest.raises(ValueError, match="not a time-series pair type"):
@@ -12195,10 +12241,13 @@ class TestValidatePairPriceUnwindReach:
     _TITLE = "will the government be fully funded"
 
     @classmethod
-    def _run(cls, monkeypatch, caplog, x, b_no_bids=None, *, y=None):
+    def _run(cls, monkeypatch, caplog, x, b_no_bids=None, *, y=None, nB=0.23, pB=0.86,
+             b_yes_bids=None):
         # A TradeSpec's counts follow the market: x is market_a's (the YES
         # leg), y market_b's (the NO leg, the count the unwind closes); y
-        # defaults to x, as for every time-series trade
+        # defaults to x, as for every time-series trade. nB is the NO price
+        # the trade was sized at, pB the later market's YES ask then, and
+        # b_yes_bids the later market's YES bids (its NO asks) now
         close = datetime(2026, 12, 10, tzinfo=UTC)
         mA = SimpleNamespace(ticker="KXGOVTFULLFUND-26DEC-26DEC10", title="A", subtitle="",
                              event_ticker="EV-A", close_time=close, exchange_index=0,
@@ -12206,11 +12255,11 @@ class TestValidatePairPriceUnwindReach:
         mB = SimpleNamespace(ticker="KXGOVTFULLFUND-26DEC-27JAN01", title="B", subtitle="",
                              event_ticker="EV-B", close_time=close + timedelta(days=22),
                              exchange_index=0, price_level_structure="", price_ranges=None)
-        pair = CandidatePair(market_a=mA, market_b=mB, pA=0.18, pB=0.86, nA=0.82, nB=0.23,
+        pair = CandidatePair(market_a=mA, market_b=mB, pA=0.18, pB=pB, nA=0.82, nB=nB,
                              tradeable=True, canonical_title=cls._TITLE,
                              pair_type="time_series")
         books = {mA.ticker: {"yes": [], "no": [["0.82", "139"]]},
-                 mB.ticker: {"yes": [["0.77", "139"]],
+                 mB.ticker: {"yes": [["0.77", "139"]] if b_yes_bids is None else b_yes_bids,
                              "no": ([["0.14", "6"], ["0.10", "200"]]
                                     if b_no_bids is None else b_no_bids)}}
         monkeypatch.setattr(scanner, "_fetch_orderbook", lambda client, ticker: books[ticker])
@@ -12240,6 +12289,26 @@ class TestValidatePairPriceUnwindReach:
         bids = [["0.14", "6"], ["0.11", "50"], ["0.10", "200"]]
         assert self._run(monkeypatch, caplog, 56, bids)[0] is True
         assert self._run(monkeypatch, caplog, 57, bids)[0] is False
+
+    def test_a_no_price_between_two_cents_counts_no_seller_past_the_cap(
+            self, monkeypatch, caplog):
+        # The NO leg pays 0.565 on average for 2 contracts (one at 0.56, one
+        # at 0.57): rounded up to 57 cents, the cap is 0.55, so only the 1
+        # seller at 0.55 counts, not the 5 at 0.56 (buying back from them
+        # would lose 12.5 cents a contract), and 2 are dropped. 1 contract at
+        # 0.56 caps at 0.56, where all 6 count
+        sellers = [["0.45", "1"], ["0.44", "5"]]
+        no_asks = [["0.44", "1"], ["0.43", "1"]]
+        ok, records = self._run(monkeypatch, caplog, 2, sellers, nB=0.565, pB=0.55,
+                                b_yes_bids=no_asks)
+        assert ok is False
+        assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
+            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
+            "could close only 1.0 of the 2 NO contracts within the 12-cent loss cap "
+            "trades are sized for; dropping"
+        ]
+        assert self._run(monkeypatch, caplog, 1, sellers, nB=0.56, pB=0.55,
+                         b_yes_bids=no_asks)[0] is True
 
     def test_no_sellers_on_the_later_book_drops_the_trade_first(self, monkeypatch, caplog):
         # No NO bids at all: no reference ask either, which drops it earlier

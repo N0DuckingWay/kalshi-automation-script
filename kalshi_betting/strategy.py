@@ -1018,7 +1018,8 @@ def compute_trade(
             break
 
         # n moved: re-price at the count actually submitted (trader reads this
-        # price for the FoK limit and rollback floor). profit_ratio and the
+        # price for the FoK limit, and the pre-execution check for the
+        # unwind's reach). profit_ratio and the
         # Kelly fraction stay at pre-shrink values — reporting/ranking only;
         # p is the same at every size.
         fills = prefix_fill_prices(levels, n)
