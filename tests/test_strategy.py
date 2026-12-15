@@ -3365,6 +3365,77 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(backtester, "_find_entry", "same_event_ladder")
         assert _function_calls(backtester, "_find_entry", "_stated_deadline_dict")
 
+    def test_ast_every_finder_checks_cross_event_stated_deadlines_one_way(self):
+        # SW-09: a cross-event pair is checked against the deadlines its
+        # wording states by ONE function, cross_event_deadline_check, which
+        # the live finder, the backtest's sweep and its entry search each
+        # call, keep the answer of and compare it with the outcome
+        # constants. This proves the call is there and read, with the close
+        # order each is meant to hand in; it cannot prove the caller acts on
+        # the answer correctly, which the finder and backtest tests check
+        outcomes = {"STATED_DEADLINE_UNREAD", "REFUSED_STATED_SAME_DAY",
+                    "REFUSED_STATED_GAP", "REFUSED_STATED_ORDER"}
+        # The close order each caller must hand in: a real one live and in
+        # _find_entry, and None in _extract_pairs, whose sweep sorts on
+        # realized close dates
+        callers = ((scanner, "find_time_series_pairs", False),
+                   (backtester, "_extract_pairs", True),
+                   (backtester, "_find_entry", False))
+        for module, func, order_is_none in callers:
+            tree = ast.parse(inspect.getsource(module))
+            [node] = [n for n in ast.walk(tree)
+                      if isinstance(n, ast.FunctionDef) and n.name == func]
+            calls = _calls_to(node, "cross_event_deadline_check")
+            assert len(calls) == 1, func
+            [call] = calls
+            # The answer is kept in a name ...
+            [kept] = [a for a in ast.walk(node)
+                      if isinstance(a, ast.Assign) and a.value is call]
+            [target] = kept.targets
+            assert isinstance(target, ast.Name), func
+            # ... that the function compares with an outcome constant, so a
+            # call whose answer is thrown away fails here
+            compared = [c for c in ast.walk(node) if isinstance(c, ast.Compare)
+                        and any(isinstance(x, ast.Name) and x.id == target.id
+                                for x in (c.left, *c.comparators))
+                        and any((x.id if isinstance(x, ast.Name)
+                                 else getattr(x, "attr", None)) in outcomes
+                                for x in (c.left, *c.comparators))]
+            assert compared, func
+            # The close order: the third positional argument (or the keyword)
+            if len(call.args) >= 3:
+                order = call.args[2]
+            else:
+                [order] = [k.value for k in call.keywords if k.arg == "a_closes_first"]
+            is_none = isinstance(order, ast.Constant) and order.value is None
+            assert is_none is order_is_none, func
+            # None of the three orders or caps stated days itself: each calls
+            # same_event_ladder once, in its same-event ladder code, so a
+            # second call (a cross-event branch doing the arithmetic by hand
+            # through it) fails here. Arithmetic written without
+            # same_event_ladder is not caught; the finder and backtest tests
+            # catch what it would let through
+            assert len(_calls_to(node, "same_event_ladder")) == 1, func
+        # It reads the stated order and gap through same_event_ladder, the
+        # one definition of that arithmetic
+        assert _function_calls(scanner, "cross_event_deadline_check", "same_event_ladder")
+        # Defined once, in scanner, and its outcomes compared through the
+        # constants: no module spells an outcome's string itself
+        import pkgutil
+
+        import kalshi_betting
+        values = {scanner.STATED_DEADLINE_UNREAD, scanner.REFUSED_STATED_SAME_DAY,
+                  scanner.REFUSED_STATED_GAP, scanner.REFUSED_STATED_ORDER}
+        for name in sorted(m.name for m in pkgutil.iter_modules(kalshi_betting.__path__)):
+            module = importlib.import_module(f"kalshi_betting.{name}")
+            tree = ast.parse(inspect.getsource(module))
+            defs = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+            assert defs.count("cross_event_deadline_check") == (name == "scanner"), name
+            spelled = [n.value for n in ast.walk(tree)
+                       if isinstance(n, ast.Constant) and n.value in values]
+            # scanner assigns each constant once; nothing else spells one
+            assert len(spelled) == (len(values) if name == "scanner" else 0), name
+
     def test_ast_pair_ceiling_reads_the_pair_gap(self):
         # DR-73: everything downstream of pair formation reads the gap through
         # pair_gap_days, which returns the STATED gap for a ladder and the

@@ -614,12 +614,15 @@ from .scanner import (
     REFUSED_NO_STATED_DEADLINE,
     REFUSED_SAME_DEADLINE,
     REFUSED_SNAPSHOT,
+    REFUSED_STATED_SAME_DAY,
     SAME_DAY,
+    STATED_DEADLINE_UNREAD,
     CandidatePair,
     HeldPair,
     _cash_binds,
     _enrich_pair,
     _market_from_dict,
+    cross_event_deadline_check,
     cumulative_deadline_pair,
     deadline_pair_refusal,
     deadline_profile,
@@ -8078,10 +8081,12 @@ def _stated_deadline_dict(m: dict, profile: tuple) -> date | None:
 
     The profile is PASSED IN rather than recomputed, because _extract_pairs
     classifies each group member exactly once and compares the cheap results
-    pairwise (DR-70). _find_entry's ladder branch, which holds no such memo,
-    is a deliberate exemption — see its own comments: it reads both rungs
-    of each same-event pair on every call, bounded by the ladder pair
-    count. With "Skip if closing within" on, _buy_rule_close (through
+    pairwise (DR-70); its cross-event stated-deadline check reads each
+    member at most once per group too. _find_entry's ladder branch and its
+    cross-event stated-deadline check (SW-09), which hold no such memo, are
+    a deliberate exemption — see their own comments: each reads both legs
+    of a pair on every call, bounded by the ladder and cross-event pair
+    counts. With "Skip if closing within" on, _buy_rule_close (through
     _wording_close) reads a market's wording once per market per entry
     pass: _entries_for_band hands every _find_entry call of its pass one
     dict of the closes read so far (_closes), and a direct caller that
@@ -8296,8 +8301,9 @@ def _extract_pairs(
     the two markets have different event_tickers — or, with same-event deadline
     ladders enabled, are two dated cumulative rungs of ONE event — AND are not
     two events of one series worded identically or sharing an event title,
-    AND state two different cumulative deadlines. No price filtering at this
-    stage.
+    AND state two different cumulative deadlines, which for two events must
+    not, where both can be read as calendar days, be one day or more than
+    MAX_DEADLINE_GAP_DAYS apart. No price filtering at this stage.
 
     Every group is a time-series group: one question, date stripped, plus its
     outcome label, keyed by the normalized string _group_by_normalized_title
@@ -8328,6 +8334,19 @@ def _extract_pairs(
     snapshot family ("price ON <date>") groups here exactly as it does live —
     the grouping key is untouched — and is refused here exactly as it is live,
     a heuristic over wording rather than a proof.
+
+    A cross-event pair that passes those rules is then checked against the
+    deadlines its wording states (SW-09), through
+    scanner.cross_event_deadline_check, the function find_time_series_pairs'
+    item 6 calls, on each member's stated day (_stated_deadline_dict, read
+    once per member): both days read and naming one calendar day ("by Jan
+    31, 2027" beside "by January 31, 2027", one question listed twice), or
+    more than MAX_DEADLINE_GAP_DAYS apart, refuse it, each counted on its own
+    line. No close order is handed in, because this sweep sorts on REALIZED
+    close dates, which an event settled early can invert; _find_entry asks
+    the order test on the close a live run would have read. A pair whose
+    stated day cannot be read is returned, to be ordered on its closes, and
+    counted on a line of its own.
 
     The pair type is NOT a parameter: every pair returned is a time-series
     pair, and _prepare_candidates attaches the "time_series" label to each
@@ -8366,8 +8385,11 @@ def _extract_pairs(
     only while the ladder switch is off; with it on the pair belongs to the
     ladder sub-pass, which counts it there), as two events of one series
     worded identically, as two events of one series sharing an event title,
-    or for one of the three DR-72 wording reasons. With the switch on, the
-    sub-pass's own lines count every same-event pair of
+    for one of the three DR-72 wording reasons, or on the deadlines their
+    wording states (one day, or more than MAX_DEADLINE_GAP_DAYS apart). The
+    line counting returned pairs whose stated day could not be read counts
+    pairs that were returned, so it is never added to the refusals. With the
+    switch on, the sub-pass's own lines count every same-event pair of
     the group, INCLUDING those the sweep's window excludes, so its
     population overlaps the never-visited count by exactly the same-event
     pairs beyond the window.
@@ -8386,7 +8408,9 @@ def _extract_pairs(
     worded KXMVE tickets share a group key — still says why its "Potential
     pairs" count is 0 (DR-66). Counting moves no check and changes no pair
     returned. The two one-series lines mirror the two lines
-    find_time_series_pairs logs for its one-series rule (M10); the same-event
+    find_time_series_pairs logs for its one-series rule (M10), and the three
+    stated-deadline lines mirror three of its four (it also counts a stated
+    order against the closes, which this sweep does not test); the same-event
     line has no live twin that counts the same thing — the live finder's disabled-ladder count
     is unwindowed and over actively priced markets — and neither do the
     never-visited and no-close_time lines, since the live finder sweeps
@@ -8509,6 +8533,14 @@ def _extract_pairs(
     # counted after the wording check, on pairs worded as two cumulative
     # deadlines only
     ts_series_title_skips = 0
+    # The cross-event stated-deadline check (scanner.cross_event_deadline_check,
+    # SW-09), after the one-series rule: its two refusals here (one day
+    # spelled two ways, a stated gap past the cap) and the candidates whose
+    # stated day could not be read, which are returned on their close dates
+    # and so are counted here as well as returned (never in a refusal sum)
+    ts_stated_same_day_skips = 0
+    ts_stated_gap_skips = 0
+    ts_stated_unread = 0
     # The two things the time-series sweep drops BEFORE any candidate is
     # visited (M10), so that a zero caused by them has a cause in the log
     # too. ts_undated_members counts MEMBERS (a member without a readable
@@ -8584,6 +8616,11 @@ def _extract_pairs(
         # would add residency in exactly the place TS-07 did work to
         # reduce it.
         group_profiles = [_deadline_profile_dict(m) for _d, m in dated]
+        # Each member's stated deadline as a calendar day (None when its
+        # wording names no single day), keyed by position in `dated` like
+        # group_profiles, read once per member and only for the members a
+        # candidate reaches the stated-deadline check with (DR-70's rule)
+        group_stated: dict[int, date | None] = {}
         for i in range(n):
             close_a, mA = dated[i]
             # The first index the window excludes for this mA; n when the
@@ -8650,6 +8687,32 @@ def _extract_pairs(
                 # included: a missed trade, never a wrong one.
                 if _same_series_dicts(mA, mB) and _same_event_title_dicts(mA, mB):
                     ts_series_title_skips += 1
+                    continue
+                # Mirror of the live finder's stated-deadline check (SW-09),
+                # in the same place, through the same
+                # scanner.cross_event_deadline_check: both stated days read
+                # as calendar days and naming one day, or more than
+                # MAX_DEADLINE_GAP_DAYS apart, refuse the pair. No close
+                # order is handed in: this sweep sorts on REALIZED close
+                # dates, which an event settled early can invert, while
+                # _find_entry orders the pair on the close a live run would
+                # have read and asks the order test there.
+                for idx in (i, j):
+                    if idx not in group_stated:
+                        group_stated[idx] = _stated_deadline_dict(
+                            dated[idx][1], group_profiles[idx])
+                stated_check = cross_event_deadline_check(
+                    group_stated[i], group_stated[j], None)
+                if stated_check == STATED_DEADLINE_UNREAD:
+                    # Goes on to _find_entry on its close dates, counted
+                    ts_stated_unread += 1
+                elif stated_check is not None:
+                    # With no close order handed in, one day or a gap past
+                    # the cap are the only refusals the check gives
+                    if stated_check == REFUSED_STATED_SAME_DAY:
+                        ts_stated_same_day_skips += 1
+                    else:
+                        ts_stated_gap_skips += 1
                     continue
                 pair_key = frozenset([mA["ticker"], mB["ticker"]])
                 if pair_key in seen:
@@ -8880,6 +8943,36 @@ def _extract_pairs(
             "cumulative deadlines, within the deadline-gap window, before price "
             "filters): %d",
             ts_series_title_skips,
+        )
+    # Mirror of the live finder's stated-deadline lines (SW-09), each silent
+    # at zero, the parenthesis differing as above. The sweep hands the check
+    # no close order, so the live line for a stated order against the closes
+    # has no twin here (_find_entry refuses that shape, without a count). The
+    # unread line counts pairs that were returned, so it is never part of a
+    # sum of refusals.
+    if ts_stated_same_day_skips:
+        logging.info(
+            "Time-series candidates refused on the deadlines their wording "
+            "states (one calendar day spelled two ways; within the "
+            "deadline-gap window, before price filters): %d",
+            ts_stated_same_day_skips,
+        )
+    if ts_stated_gap_skips:
+        logging.info(
+            "Time-series candidates refused on the deadlines their wording "
+            "states (more than %d days apart, however near their closes; "
+            "within the deadline-gap window, before price filters): %d",
+            MAX_DEADLINE_GAP_DAYS,
+            ts_stated_gap_skips,
+        )
+    if ts_stated_unread:
+        logging.info(
+            "Time-series candidates with no single readable calendar day in "
+            "the wording of one leg or both (no day, a date it cannot place, "
+            "or two of a market's fields naming different days), kept on their "
+            "close times (not a refusal, and _find_entry may still refuse "
+            "them; within the deadline-gap window, before price filters): %d",
+            ts_stated_unread,
         )
     # Mirror of the live scanner's three-way split (DR-72), each silent at
     # zero: within the deadline-gap window this sweep already restricted
@@ -9766,7 +9859,16 @@ def _find_entry(
         settled event closes every rung at one instant — the realized-close
         residual above is not a residual there but the normal case. Such a
         pair returns None when either deadline cannot be read, or when both
-        rungs name one day. An entry
+        rungs name one day. A pair on two DIFFERENT events, once ordered on
+        its closes, is checked against the deadlines its wording states, as
+        the live finder checks it (scanner.cross_event_deadline_check, SW-09):
+        where both stated days read, it returns None when they name one day,
+        are more than MAX_DEADLINE_GAP_DAYS apart, or run the other way from
+        the closes, A not closing strictly first included; a day that cannot
+        be read leaves the closes to decide. Because the closes read are the
+        scheduled ones only where a rule gives one, a genuine pair whose
+        realized (or scheduled) closes tie or invert its stated days is not
+        entered: a missed trade, never a wrong one. An entry
         additionally requires pB − pA >= the deadline-gap-tiered threshold from
         min_price_diff_for_gap (15% for gaps <= 15 days, 30% for 16-30 days) —
         the LATER contract priced higher by at least the tier is the anomaly
@@ -10047,6 +10149,30 @@ def _find_entry(
         candles_a, candles_b = candles_b, candles_a
         close_a, close_b = close_b, close_a
         maturity_a, maturity_b = maturity_b, maturity_a
+    if (mA.get("event_ticker") or "") != (mB.get("event_ticker") or ""):
+        # Two events: the deadlines their wording states must agree with the
+        # order just taken from the closes (SW-09), the live finder's check
+        # through the same scanner.cross_event_deadline_check: both days read
+        # and naming one day, more than MAX_DEADLINE_GAP_DAYS apart, or in the
+        # other order from the closes (or with the closes tied, which gives no
+        # order) means no entry. A leg with no single readable day leaves
+        # the close order and gap to decide. A same-event ladder is ordered
+        # on its stated days already and never reaches this. Both legs' days
+        # are read here on every call, with no memo, as the ladder branch
+        # above reads its rungs: it runs once per cross-event candidate per
+        # entry pass, and each read is a few regular-expression matches.
+        try:
+            # A strictly first on the closes a live run would have read
+            a_closes_first = _maturity_close(mA) < _maturity_close(mB)
+        except TypeError:
+            # A naive/aware mix, or a close that cannot be read: the dates
+            a_closes_first = maturity_a < maturity_b
+        stated_check = cross_event_deadline_check(
+            _stated_deadline_dict(mA, _deadline_profile_dict(mA)),
+            _stated_deadline_dict(mB, _deadline_profile_dict(mB)),
+            a_closes_first)
+        if stated_check is not None and stated_check != STATED_DEADLINE_UNREAD:
+            return None
     if gap_days > MAX_DEADLINE_GAP_DAYS:
         return None
     # The least price gap (pB - pA) a Monday must show at this deadline

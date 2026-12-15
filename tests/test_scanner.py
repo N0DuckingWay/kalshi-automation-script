@@ -493,6 +493,11 @@ class TestOutcomeDiscriminator:
         # dates are stripped, and the one-series rule refuses two events of
         # one series that share an event title, so the subtitle would never
         # be reached.
+        #
+        # RE-PINNED (SW-09): the later deadline is April, not June. A pair on
+        # two events whose stated days are more than 30 days apart (March 31
+        # and June 30) is refused by the stated-deadline check; March 31 and
+        # April 30 are 30 days apart.
         mA = _mock_market(
             ticker="MAR-TRUMP", event_ticker="ELECT-MAR", title="Trump",
             event_title="Presidential Election Winner by March 2026",
@@ -500,8 +505,8 @@ class TestOutcomeDiscriminator:
             yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 3, 1, tzinfo=UTC),
         )
         mB = _mock_market(
-            ticker="JUN-TRUMP", event_ticker="ELECTB-JUN", title="Trump",
-            event_title="Presidential Election Winner by June 2026",
+            ticker="APR-TRUMP", event_ticker="ELECTB-APR", title="Trump",
+            event_title="Presidential Election Winner by April 2026",
             subtitle="Donald Trump",
             yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 11, tzinfo=UTC),
         )
@@ -514,7 +519,9 @@ class TestOutcomeDiscriminator:
         # the cumulative-deadline rule refuses the pair before the subtitle
         # normalization under test is ever reached. Same re-pinning
         # test_mve_option_label_at_two_deadlines_still_pairs needed for DR-02,
-        # and the same two series it needed for the one-series rule (SW-03).
+        # and the same two series it needed for the one-series rule (SW-03),
+        # and the same April deadline it needed for the stated-deadline
+        # check (SW-09).
         mA = _mock_market(
             ticker="MAR-TRUMP", event_ticker="ELECT-MAR", title="Trump",
             event_title="Presidential Election Winner by March 2026",
@@ -522,8 +529,8 @@ class TestOutcomeDiscriminator:
             yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 3, 1, tzinfo=UTC),
         )
         mB = _mock_market(
-            ticker="JUN-TRUMP", event_ticker="ELECTB-JUN", title="Trump",
-            event_title="Presidential Election Winner by June 2026",
+            ticker="APR-TRUMP", event_ticker="ELECTB-APR", title="Trump",
+            event_title="Presidential Election Winner by April 2026",
             subtitle="Donald Trump.",
             yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 11, tzinfo=UTC),
         )
@@ -553,15 +560,17 @@ class TestOutcomeDiscriminator:
         # The cumulative case the strategy exists for — the strike is in the
         # TITLE, the subtitle is empty on both legs, so the key is unchanged.
         # Two series (EVA, EVB): on one, the two events' empty event titles
-        # match and the one-series rule would refuse the pair (SW-03).
+        # match and the one-series rule would refuse the pair (SW-03). The
+        # later deadline is April: stated days more than 30 days apart (March
+        # 31 and June 30) are refused by the stated-deadline check (SW-09).
         mA = _mock_market(
             ticker="MAR-80K", event_ticker="EVA-MAR",
             title="Will BTC exceed $80k by March 2026?",
             yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 3, 1, tzinfo=UTC),
         )
         mB = _mock_market(
-            ticker="JUN-80K", event_ticker="EVB-JUN",
-            title="Will BTC exceed $80k by June 2026?",
+            ticker="APR-80K", event_ticker="EVB-APR",
+            title="Will BTC exceed $80k by April 2026?",
             yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 11, tzinfo=UTC),
         )
         pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
@@ -2433,6 +2442,86 @@ class TestSameEventLadder:
         assert scanner.same_event_ladder(MagicMock(), MagicMock()) is None
 
 
+class TestCrossEventDeadlineCheck:
+    """SW-09: cross_event_deadline_check, the one check of a cross-event pair
+    against the deadlines its wording states, shared by the live finder and
+    the backtest's _extract_pairs and _find_entry. Built on same_event_ladder,
+    so its unreadable and same-day cases are that function's."""
+
+    _EARLY = date(2027, 1, 1)
+    _LATE = date(2027, 1, 20)
+
+    @pytest.mark.parametrize("a_closes_first", [None, True, False])
+    @pytest.mark.parametrize("bad", [
+        None,
+        "2027-01-01",
+        # A datetime is a date subclass, but is not read as a stated day
+        datetime(2027, 1, 1, tzinfo=UTC),
+        MagicMock(),
+    ])
+    def test_an_unreadable_day_is_unread_on_either_side(self, bad, a_closes_first):
+        assert scanner.cross_event_deadline_check(
+            bad, self._LATE, a_closes_first) == scanner.STATED_DEADLINE_UNREAD
+        assert scanner.cross_event_deadline_check(
+            self._EARLY, bad, a_closes_first) == scanner.STATED_DEADLINE_UNREAD
+
+    @pytest.mark.parametrize("a_closes_first", [None, True, False])
+    def test_one_day_is_refused_whatever_the_close_order(self, a_closes_first):
+        assert scanner.cross_event_deadline_check(
+            self._EARLY, date(2027, 1, 1), a_closes_first) == scanner.REFUSED_STATED_SAME_DAY
+        # One day spelled two ways reads as one day
+        by = scanner._span_deadline("by jan 31, 2027")
+        by_long = scanner._span_deadline("by january 31, 2027")
+        assert scanner.cross_event_deadline_check(
+            by, by_long, a_closes_first) == scanner.REFUSED_STATED_SAME_DAY
+
+    @pytest.mark.parametrize("a_closes_first", [None, True])
+    def test_the_stated_gap_is_capped_at_30_days(self, a_closes_first):
+        assert config.MAX_DEADLINE_GAP_DAYS == 30
+        assert scanner.cross_event_deadline_check(
+            self._EARLY, self._EARLY + timedelta(days=30), a_closes_first) is None
+        assert scanner.cross_event_deadline_check(
+            self._EARLY, self._EARLY + timedelta(days=31),
+            a_closes_first) == scanner.REFUSED_STATED_GAP
+        # The gap is order-independent
+        assert scanner.cross_event_deadline_check(
+            self._EARLY + timedelta(days=31), self._EARLY, None) == scanner.REFUSED_STATED_GAP
+
+    def test_the_cap_is_scanners_own_binding(self, monkeypatch):
+        monkeypatch.setattr(scanner, "MAX_DEADLINE_GAP_DAYS", 10)
+        assert scanner.cross_event_deadline_check(
+            self._EARLY, self._EARLY + timedelta(days=10), True) is None
+        assert scanner.cross_event_deadline_check(
+            self._EARLY, self._EARLY + timedelta(days=11), True) == scanner.REFUSED_STATED_GAP
+
+    def test_the_order_is_tested_only_when_the_close_order_is_given(self):
+        # A closes strictly first and states the earlier day: passes
+        assert scanner.cross_event_deadline_check(self._EARLY, self._LATE, True) is None
+        # A does not close strictly first (a tie included): no order to agree with
+        assert scanner.cross_event_deadline_check(
+            self._EARLY, self._LATE, False) == scanner.REFUSED_STATED_ORDER
+        # A closes first but states the later day
+        assert scanner.cross_event_deadline_check(
+            self._LATE, self._EARLY, True) == scanner.REFUSED_STATED_ORDER
+        assert scanner.cross_event_deadline_check(
+            self._LATE, self._EARLY, False) == scanner.REFUSED_STATED_ORDER
+        # No close order given: the order test is skipped either way round
+        assert scanner.cross_event_deadline_check(self._EARLY, self._LATE, None) is None
+        assert scanner.cross_event_deadline_check(self._LATE, self._EARLY, None) is None
+
+    @pytest.mark.parametrize("not_a_bool", [1, "yes", MagicMock()])
+    def test_only_true_counts_as_closing_first(self, not_a_bool):
+        # Fails closed: anything but True or None refuses on the order
+        assert scanner.cross_event_deadline_check(
+            self._EARLY, self._LATE, not_a_bool) == scanner.REFUSED_STATED_ORDER
+
+    def test_the_outcomes_are_four_different_non_empty_strings(self):
+        outcomes = (scanner.STATED_DEADLINE_UNREAD, scanner.REFUSED_STATED_SAME_DAY,
+                    scanner.REFUSED_STATED_GAP, scanner.REFUSED_STATED_ORDER)
+        assert all(isinstance(o, str) and o for o in outcomes)
+        assert len(set(outcomes)) == 4
+
+
 _LADDER_TITLE = "Will SpaceX launch another Starship %s?"
 
 
@@ -3080,18 +3169,24 @@ class TestDeadlineGuardFinders:
             MagicMock(), held_tickers=set(), markets=[mA, mB],
         ) == []
 
-        # Positive control: B's wording states a DIFFERENT deadline ("Dec
-        # 20" instead of "Dec 31") on the same two series, at the same prices
-        # and the same close instant — the WORDING is the only thing that
-        # changed (a 0-day close gap is a short-tier time-series pair, and
-        # 0.60 - 0.30 clears its tier). The spans now differ, so the
+        # Positive control: B's wording states a DIFFERENT deadline ("12/20/
+        # 2026" instead of "Dec 31, 2026") on the same two series, at the
+        # same prices and the same close instant — the WORDING is the only
+        # thing that changed (a 0-day close gap is a short-tier time-series
+        # pair, and 0.60 - 0.30 clears its tier). The spans now differ, so the
         # time-series pair forms — proving the [] above comes from the
         # spans-differ conjunct, not from the price tier, the close times or
-        # the two series being distinct.
+        # the two series being distinct. The numeric date is one the
+        # stated-deadline check (SW-09) cannot read as a calendar day, so the
+        # pair is left to its close times: two days it could read ("Dec 20,
+        # 2026") on two markets closing at one instant give no order to
+        # check them against, and are refused.
         mB3 = _mock_market(
-            ticker="B1", event_ticker="EVB-1", title="Will X happen by Dec 20, 2026?",
+            ticker="B1", event_ticker="EVB-1", title="Will X happen by 12/20/2026?",
             event_title="EV", yes_ask=0.60, no_ask=0.40, close_time=close,
         )
+        assert normalize_title(pair_key(mB3)) == normalize_title(pair_key(mA))
+        assert scanner._stated(mB3, scanner._market_deadline_profile(mB3)) is None
         assert len(find_time_series_pairs(
             MagicMock(), held_tickers=set(), markets=[mA, mB3],
         )) == 1
@@ -3555,15 +3650,19 @@ class TestGapCapSkipLine:
         # regression — fails on revert: before DR-72 this candidate was
         # dropped by the bare `if gap_days > MAX_DEADLINE_GAP_DAYS: continue`
         # with no counter or log line at all, so no "gap cap" line could ever
-        # appear.
+        # appear. The legs state numeric dates, which the stated-deadline
+        # check (SW-09) cannot read as calendar days, so the pair is left to
+        # its close times and reaches the gap cap; worded as days it can
+        # read, it is refused before the cap, on that check's own line (see
+        # the end of this test).
         mA = _mock_market(
             ticker="GAP-A", event_ticker="EVA-1",
-            title="Will X happen by March 1, 2026?",
+            title="Will X happen by 3/1/2026?",
             yes_ask=0.20, no_ask=0.80, close_time=datetime(2026, 3, 1, tzinfo=UTC),
         )
         mB = _mock_market(
             ticker="GAP-B", event_ticker="EVB-1",
-            title="Will X happen by April 15, 2026?",
+            title="Will X happen by 4/15/2026?",
             yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 4, 15, tzinfo=UTC),
         )
         assert normalize_title(pair_key(mA)) == normalize_title(pair_key(mB))
@@ -3590,6 +3689,18 @@ class TestGapCapSkipLine:
         assert not any(
             m.startswith("Time-series candidates refused because") for m in msgs
         )
+
+        # The same legs worded as days the stated-deadline check reads, 45
+        # days apart: refused on its gap line, never reaching the gap cap
+        mA.title, mB.title = "Will X happen by March 1, 2026?", "Will X happen by April 15, 2026?"
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert find_time_series_pairs(
+                MagicMock(), held_tickers=set(), markets=[mA, mB],
+            ) == []
+        msgs = [r.getMessage() for r in caplog.records]
+        assert [m for m in msgs if "gap cap" in m] == []
+        assert [m for m in msgs if m.startswith(_STATED_REFUSED)] == [_STATED_GAP_LINE + "1"]
 
 
 # ── DR-70: the phrasing classifier is cheap, and its output does not move ─────
@@ -9478,6 +9589,25 @@ def _cross(ticker, event, deadline_text, close, *, yes_ask=0.20, no_ask=None, ti
         close_time=close)
 
 
+# The live finder's stated-deadline lines (SW-09): three refusals sharing one
+# prefix, and the line counting the candidates whose stated day could not be
+# read, which go on under their close times
+_STATED_REFUSED = "Time-series candidates refused on the deadlines their wording states"
+_STATED_SAME_DAY_LINE = (_STATED_REFUSED + " (one calendar day spelled two ways; counted "
+                         "before the gap and price filters): ")
+_STATED_GAP_LINE = (_STATED_REFUSED + " (more than 30 days apart, however near their "
+                    "closes; counted before the gap and price filters): ")
+_STATED_ORDER_LINE = (_STATED_REFUSED + " (the market that closes first states the later "
+                      "day, or both close at one moment; counted before the gap and price "
+                      "filters): ")
+_STATED_UNREAD = "Time-series candidates with no single readable calendar day"
+_STATED_UNREAD_LINE = (_STATED_UNREAD + " in the wording of one leg or both (no day, a date "
+                       "it cannot place, or two of a market's fields naming different days), "
+                       "kept on their close times (not a refusal; counted where the "
+                       "stated-deadline check runs, before the gap and price filters, which "
+                       "may still refuse them): ")
+
+
 class TestHeldPairKind:
     """held_pair_kind tells, from two held markets alone, whether they are a
     time-series pair held as one, and which is market A. Two identically
@@ -9819,14 +9949,14 @@ class TestHeldPairKind:
         assert scanner.held_pair_kind(late, early) is None
 
     def test_equal_closes_across_events_give_no_order(self, monkeypatch):
-        # With equal closes the finder keeps listing order, which says nothing
-        # about which deadline comes first
+        # Equal closes say nothing about which deadline comes first, so with
+        # both stated days read neither the finder nor this reader orders
+        # them
         close = datetime(2026, 3, 20, tzinfo=UTC)
         early = _cross("X-A", "KXAA-1", "by March 1, 2026", close)
         late = _cross("X-B", "KXBB-1", "by March 20, 2026", close, yes_ask=0.60)
-        [pair] = self._ts([early, late], monkeypatch)
-        assert (pair.market_a, pair.market_b) == (early, late)
-        assert _kind_of(pair) is None
+        assert self._ts([early, late], monkeypatch) == []
+        assert scanner.held_pair_kind(early, late) is None
         assert scanner.held_pair_kind(late, early) is None
         # Control: one second between the closes and the pair reads
         late.close_time = close + timedelta(seconds=1)
@@ -9844,12 +9974,12 @@ class TestHeldPairKind:
         # same-title pair respelled
         a = _cross("X-A", "KXAA-1", wording_a, datetime(2027, 3, 1, tzinfo=UTC))
         b = _cross("X-B", "KXBB-1", wording_b, datetime(2027, 3, 9, tzinfo=UTC), yes_ask=0.60)
-        [pair] = self._ts([a, b], monkeypatch)
-        assert (pair.market_a, pair.market_b) == (a, b)
+        # The finder's stated-deadline check refuses it too (SW-09)
+        assert self._ts([a, b], monkeypatch) == []
         assert scanner.same_event_ladder(
             scanner._stated(a, scanner._market_deadline_profile(a)),
             scanner._stated(b, scanner._market_deadline_profile(b))) is scanner.SAME_DAY
-        assert _kind_of(pair) is None
+        assert scanner.held_pair_kind(a, b) is None
         assert scanner.held_pair_kind(b, a) is None
 
     def test_by_one_day_beside_before_the_next_is_no_pair(self, monkeypatch):
@@ -9869,10 +9999,9 @@ class TestHeldPairKind:
         first = _cross("X-A", "KXAA-1", "by March 20, 2026", datetime(2026, 3, 1, tzinfo=UTC))
         second = _cross("X-B", "KXBB-1", "by March 1, 2026", datetime(2026, 3, 20, tzinfo=UTC),
                         yes_ask=0.60)
-        [pair] = self._ts([first, second], monkeypatch)
-        # The finder goes by the closes
-        assert (pair.market_a, pair.market_b) == (first, second)
-        assert _kind_of(pair) is None
+        # The finder's stated-deadline check refuses it too (SW-09)
+        assert self._ts([first, second], monkeypatch) == []
+        assert scanner.held_pair_kind(first, second) is None
         assert scanner.held_pair_kind(second, first) is None
 
     @pytest.mark.parametrize("wording_a, wording_b", [
@@ -9885,7 +10014,7 @@ class TestHeldPairKind:
     @pytest.mark.parametrize("gap_seconds, reads", [(1_800, False), (3_600, False),
                                                     (3_601, True), (7_200, True)])
     def test_an_unread_stated_day_needs_closes_past_the_held_pair_close_bound(
-            self, monkeypatch, wording_a, wording_b, gap_seconds, reads):
+            self, monkeypatch, caplog, wording_a, wording_b, gap_seconds, reads):
         # With no stated day to tell them apart, closes within the held-pair
         # close bound (an hour) could be one question respelled: not shown to
         # be time-series
@@ -9894,9 +10023,13 @@ class TestHeldPairKind:
         b = _cross("X-B", "KXBB-1", wording_b, close + timedelta(seconds=gap_seconds),
                    yes_ask=0.60)
         assert config.HELD_PAIR_CLOSE_GAP_SECONDS == 3_600
-        # The finder forms the pair either way
-        [pair] = self._ts([a, b], monkeypatch)
+        # The finder forms the pair either way: an unread stated day keeps
+        # its close-time order, and is counted once on its own line
+        with caplog.at_level(logging.INFO):
+            [pair] = self._ts([a, b], monkeypatch)
         assert (pair.market_a, pair.market_b) == (a, b)
+        assert [m for m in caplog.messages if m.startswith(_STATED_UNREAD)] == [
+            _STATED_UNREAD_LINE + "1"]
         assert _kind_of(pair) == (("time_series", a, b) if reads else None)
         assert scanner.held_pair_kind(b, a) is None
 
@@ -10069,11 +10202,14 @@ class TestHeldPairKind:
         # agree with its closes, or (a day unread) its closes are further
         # apart than the held-pair close bound; otherwise as no pair. Never
         # as same-title, and a time-series pair held the other way round
-        # never reads
+        # never reads. The finder buys a cross-event pair whose stated days
+        # read only when they agree with its closes too (SW-09), so it never
+        # buys a pair whose days read that then reads as no pair
         rng = random.Random(2026)
         base = datetime(2026, 3, 1, 12, tzinfo=UTC)
         bound = config.HELD_PAIR_CLOSE_GAP_SECONDS
-        seen = {"same_title": 0, "ladder": 0, "cross_read": 0, "cross_refused": 0}
+        seen = {"same_title": 0, "ladder": 0, "cross_read": 0, "cross_refused": 0,
+                "cross_unbought": 0}
 
         def spelled(day, dated):
             return f"by {day:%B} {day.day}, {day.year}" if dated else f"by {day:%B} {day.day}"
@@ -10135,15 +10271,236 @@ class TestHeldPairKind:
                                   title=f"Will C{n} happen {spelled(second_day, dated)}?",
                                   yes_ask=p_high, no_ask=round(1.0 - p_high, 2),
                                   close_time=base + jitter)
-            [pair] = self._ts([first, second], monkeypatch)
-            assert (pair.market_a, pair.market_b) == (first, second)
+            pairs = self._ts([first, second], monkeypatch)
             gap = jitter.total_seconds()
-            expected = (not reversed_days and gap > 0) if dated else gap > bound
+            # The finder buys it where both stated days read only when they
+            # run the way the closes do (SW-09), and where a day cannot be
+            # read on the closes alone
+            if dated and (reversed_days or gap == 0):
+                assert pairs == []
+                assert scanner.held_pair_kind(first, second) is None
+                assert scanner.held_pair_kind(second, first) is None
+                seen["cross_unbought"] += 1
+                seen["cross_refused"] += 1
+                continue
+            [pair] = pairs
+            assert (pair.market_a, pair.market_b) == (first, second)
+            expected = dated or gap > bound
             assert _kind_of(pair) == (("time_series", first, second) if expected else None)
             assert scanner.held_pair_kind(second, first) is None
             seen["cross_read" if expected else "cross_refused"] += 1
         assert seen["same_title"] == seen["ladder"] == 80
         assert seen["cross_read"] >= 20 and seen["cross_refused"] >= 20
+        assert seen["cross_unbought"] >= 10
+
+
+class TestCrossEventStatedDeadlines:
+    """SW-09: find_time_series_pairs checks a cross-event pair against the
+    deadlines its wording states (cross_event_deadline_check), after the
+    one-series rule and before the close-gap cap. Where both stated days
+    read, one day spelled two ways, stated days more than 30 days apart and
+    stated days that run against the closes are refused, each on its own
+    line; where either cannot be read the pair goes on under its closes and
+    is counted. Every fixture sits on two different series, so the
+    one-series rule refuses none of them."""
+
+    @staticmethod
+    def _find(markets, caplog, monkeypatch, *, ladders=False):
+        """The time-series pairs of `markets` (tier floors off, no band) and the stated-deadline lines logged."""
+        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+        with caplog.at_level(logging.INFO):
+            pairs = find_time_series_pairs(MagicMock(), held_tickers=set(),
+                                           markets=list(markets),
+                                           settings=_live(tier_floors=False))
+        lines = [m for m in caplog.messages
+                 if m.startswith((_STATED_REFUSED, _STATED_UNREAD))]
+        return pairs, lines
+
+    def test_a_genuine_pair_whose_stated_days_agree_with_its_closes_pairs(
+            self, caplog, monkeypatch):
+        a = _cross("X-A", "KXAA-1", "by January 1, 2027", datetime(2026, 12, 20, tzinfo=UTC))
+        b = _cross("X-B", "KXBB-1", "by January 20, 2027", datetime(2027, 1, 10, tzinfo=UTC),
+                   yes_ask=0.60)
+        [pair], lines = self._find([b, a], caplog, monkeypatch)
+        assert (pair.market_a, pair.market_b) == (a, b)
+        # Still tiered on its close gap, and not marked as a ladder
+        assert pair.stated_gap_days is None
+        assert scanner.pair_gap_days(pair) == 21
+        assert lines == []
+
+    def test_one_day_spelled_two_ways_is_refused_and_counted(self, caplog, monkeypatch):
+        a = _cross("X-A", "KXAA-1", "by Jan 31, 2027", datetime(2027, 1, 20, tzinfo=UTC))
+        b = _cross("X-B", "KXBB-1", "by January 31, 2027", datetime(2027, 1, 25, tzinfo=UTC),
+                   yes_ask=0.60)
+        # Two deadlines as text, so the wording check passes them
+        assert scanner.cumulative_deadline_pair(scanner._market_deadline_profile(a),
+                                                scanner._market_deadline_profile(b))
+        pairs, lines = self._find([a, b], caplog, monkeypatch)
+        assert pairs == []
+        assert lines == [_STATED_SAME_DAY_LINE + "1"]
+
+    def test_stated_days_past_the_cap_are_refused_however_near_the_closes(
+            self, caplog, monkeypatch):
+        # Closes 4 days apart, stated days 181 apart: past the cap
+        a = _cross("X-A", "KXAA-1", "by January 1, 2027", datetime(2027, 3, 1, tzinfo=UTC))
+        b = _cross("X-B", "KXBB-1", "by July 1, 2027", datetime(2027, 3, 5, tzinfo=UTC),
+                   yes_ask=0.60)
+        pairs, lines = self._find([a, b], caplog, monkeypatch)
+        assert pairs == []
+        assert lines == [_STATED_GAP_LINE + "1"]
+        # ... and counted before the close-gap cap, which never sees it
+        assert not [m for m in caplog.messages if "gap cap" in m]
+        # Control: stated days 19 apart on the same closes pair
+        b.title = "Will X happen by January 20, 2027?"
+        caplog.clear()
+        [pair], lines = self._find([a, b], caplog, monkeypatch)
+        assert (pair.market_a, pair.market_b) == (a, b) and lines == []
+
+    def test_a_leg_whose_fields_name_two_days_is_unread_and_still_pairs(
+            self, caplog, monkeypatch):
+        # Market A's title says "before Oct 1, 2026" (Sep 30) and its
+        # subtitle "Before Nov 2026" (Oct 31): two of its fields name
+        # different days, so it has no single readable day. That is not a
+        # refusal: the pair goes on its closes (15 days apart, inside the
+        # close-time gap cap) and is counted once on the unread line
+        a = _mock_market(ticker="X-A", event_ticker="KXAA-1",
+                         title="Will X happen before Oct 1, 2026?", subtitle="Before Nov 2026",
+                         yes_ask=0.20, no_ask=0.80, close_time=datetime(2026, 9, 25, tzinfo=UTC))
+        b = _mock_market(ticker="X-B", event_ticker="KXBB-1",
+                         title="Will X happen before Oct 20, 2026?",
+                         subtitle="Before Oct 20, 2026", yes_ask=0.60, no_ask=0.40,
+                         close_time=datetime(2026, 10, 10, tzinfo=UTC))
+        # Each of A's two fields names a day on its own
+        for title, subtitle, day in ((a.title, "", date(2026, 9, 30)),
+                                     ("", a.subtitle, date(2026, 10, 31))):
+            profile = scanner.deadline_profile("", title, subtitle)
+            assert scanner.stated_deadline(profile, "", title, subtitle) == day
+        assert scanner._stated(a, scanner._market_deadline_profile(a)) is None
+        assert scanner._stated(b, scanner._market_deadline_profile(b)) == date(2026, 10, 19)
+        [pair], lines = self._find([b, a], caplog, monkeypatch)
+        assert (pair.market_a, pair.market_b) == (a, b)
+        assert lines == [_STATED_UNREAD_LINE + "1"]
+
+    @pytest.mark.parametrize("days, kept", [(30, True), (31, False)])
+    def test_stated_days_30_apart_are_kept_and_31_apart_refused(
+            self, days, kept, caplog, monkeypatch):
+        # The stated gap's cap is MAX_DEADLINE_GAP_DAYS (30 days): 30 days
+        # apart passes and 31 does not. The closes are 10 days apart, inside
+        # the close-time gap cap, so only the stated gap can refuse the pair
+        first, second = date(2027, 1, 1), date(2027, 1, 1) + timedelta(days=days)
+        a = _cross("X-A", "KXAA-1", f"by {first:%B} {first.day}, {first.year}",
+                   datetime(2027, 1, 1, tzinfo=UTC))
+        b = _cross("X-B", "KXBB-1", f"by {second:%B} {second.day}, {second.year}",
+                   datetime(2027, 1, 11, tzinfo=UTC), yes_ask=0.60)
+        pairs, lines = self._find([a, b], caplog, monkeypatch)
+        if kept:
+            [pair] = pairs
+            assert (pair.market_a, pair.market_b) == (a, b)
+            assert lines == []
+        else:
+            assert pairs == []
+            assert lines == [_STATED_GAP_LINE + "1"]
+
+    def test_a_stated_gap_past_the_cap_is_counted_there_not_on_the_close_gap_cap(
+            self, caplog, monkeypatch):
+        # Both gaps past 30 days: the stated-deadline check runs first
+        a = _cross("X-A", "KXAA-1", "by January 1, 2027", datetime(2027, 1, 1, tzinfo=UTC))
+        b = _cross("X-B", "KXBB-1", "by March 1, 2027", datetime(2027, 3, 1, tzinfo=UTC),
+                   yes_ask=0.60)
+        pairs, lines = self._find([a, b], caplog, monkeypatch)
+        assert pairs == []
+        assert lines == [_STATED_GAP_LINE + "1"]
+        assert not [m for m in caplog.messages if "gap cap" in m]
+
+    def test_stated_days_against_the_close_order_are_refused_and_counted(
+            self, caplog, monkeypatch):
+        # The market closing first states the later day
+        first = _cross("X-A", "KXAA-1", "by January 20, 2027", datetime(2027, 1, 1, tzinfo=UTC))
+        second = _cross("X-B", "KXBB-1", "by January 1, 2027", datetime(2027, 1, 20, tzinfo=UTC),
+                        yes_ask=0.60)
+        pairs, lines = self._find([first, second], caplog, monkeypatch)
+        assert pairs == []
+        assert lines == [_STATED_ORDER_LINE + "1"]
+
+    def test_equal_closes_with_both_days_read_are_refused_on_the_order_line(
+            self, caplog, monkeypatch):
+        close = datetime(2027, 1, 20, tzinfo=UTC)
+        a = _cross("X-A", "KXAA-1", "by January 1, 2027", close)
+        b = _cross("X-B", "KXBB-1", "by January 20, 2027", close, yes_ask=0.60)
+        pairs, lines = self._find([a, b], caplog, monkeypatch)
+        assert pairs == []
+        assert lines == [_STATED_ORDER_LINE + "1"]
+
+    @pytest.mark.parametrize("wording_a, wording_b", [
+        # Year-less: neither day can be placed
+        ("by March 1", "by March 9"),
+        # A numeric date: one day cannot be placed
+        ("by March 1, 2027", "by 3/9/2027"),
+    ])
+    def test_an_unread_stated_day_still_pairs_on_its_closes_and_is_counted(
+            self, caplog, monkeypatch, wording_a, wording_b):
+        a = _cross("X-A", "KXAA-1", wording_a, datetime(2027, 3, 1, tzinfo=UTC))
+        b = _cross("X-B", "KXBB-1", wording_b, datetime(2027, 3, 9, tzinfo=UTC), yes_ask=0.60)
+        [pair], lines = self._find([b, a], caplog, monkeypatch)
+        assert (pair.market_a, pair.market_b) == (a, b)
+        assert scanner.pair_gap_days(pair) == 8
+        assert lines == [_STATED_UNREAD_LINE + "1"]
+
+    def test_the_unread_count_is_taken_before_the_gap_and_price_filters(
+            self, caplog, monkeypatch):
+        # Year-less days on closes 45 days apart: counted as unread, then
+        # refused at the close-gap cap
+        a = _cross("X-A", "KXAA-1", "by March 1", datetime(2027, 3, 1, tzinfo=UTC))
+        b = _cross("X-B", "KXBB-1", "by April 15", datetime(2027, 4, 15, tzinfo=UTC),
+                   yes_ask=0.60)
+        pairs, lines = self._find([a, b], caplog, monkeypatch)
+        assert pairs == []
+        assert lines == [_STATED_UNREAD_LINE + "1"]
+        assert [m for m in caplog.messages if "gap cap" in m]
+
+    def test_the_one_series_rule_refuses_first(self, caplog, monkeypatch):
+        # Two events of one series sharing an event title, one day spelled
+        # two ways: counted on the one-series line, never on a stated line
+        a = _cross("X-A", "KXAA-1", "by Jan 31, 2027", datetime(2027, 1, 20, tzinfo=UTC))
+        b = _cross("X-B", "KXAA-2", "by January 31, 2027", datetime(2027, 1, 25, tzinfo=UTC),
+                   yes_ask=0.60)
+        pairs, lines = self._find([a, b], caplog, monkeypatch)
+        assert pairs == [] and lines == []
+        assert [m for m in caplog.messages
+                if m.startswith("Time-series candidates skipped as two instances")]
+
+    @pytest.mark.parametrize("ladders", [False, True])
+    def test_a_same_event_ladder_is_never_checked_here(self, caplog, monkeypatch, ladders):
+        # Two rungs of one event closing together: the ladder rule (on its
+        # stated days) or the ladder switch decides, never this check
+        close = datetime(2027, 1, 20, tzinfo=UTC)
+        a = _cross("R-A", "KXAA-1", "by January 1, 2027", close)
+        b = _cross("R-B", "KXAA-1", "by January 20, 2027", close, yes_ask=0.60)
+        pairs, lines = self._find([a, b], caplog, monkeypatch, ladders=ladders)
+        assert lines == []
+        assert len(pairs) == (1 if ladders else 0)
+
+    def test_each_market_s_stated_day_is_read_once(self, caplog, monkeypatch):
+        # DR-70's rule: one read per market, never one per candidate pair.
+        # Six markets of one question on six series, every pair in the cap
+        base = datetime(2027, 1, 1, tzinfo=UTC)
+        markets = [
+            _cross(f"X-{i}", f"KX{chr(65 + i)}{chr(65 + i)}-1",
+                   f"by {base + timedelta(days=2 * i):%B %d, %Y}",
+                   base + timedelta(days=2 * i), yes_ask=round(0.10 + 0.05 * i, 2))
+            for i in range(6)]
+        reads: dict = {}
+        original = scanner._stated
+
+        def counting(market, profile):
+            reads[market.ticker] = reads.get(market.ticker, 0) + 1
+            return original(market, profile)
+
+        monkeypatch.setattr(scanner, "_stated", counting)
+        pairs, lines = self._find(markets, caplog, monkeypatch)
+        assert len(pairs) == 1 and lines == []
+        # All 15 candidates reached the check, and each market was read once
+        assert reads == {m.ticker: 1 for m in markets}
 
 
 def _named(ticker: str) -> SimpleNamespace:

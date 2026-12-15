@@ -41,8 +41,12 @@ Dependencies:
     DEADLINE_SNAPSHOT/DEADLINE_UNKNOWN verdict constants, so the two can agree
     on WHY a candidate was refused (DR-72), and stated_deadline/
     same_event_ladder with the SAME_DAY sentinel, the one definition of a
-    same-event deadline ladder's leg order and gap (DR-73), and
-    ladder_keys, which ladders a market is on). closes_apart is the one
+    same-event deadline ladder's leg order and gap (DR-73),
+    cross_event_deadline_check with its STATED_DEADLINE_UNREAD and
+    REFUSED_STATED_SAME_DAY/REFUSED_STATED_GAP/REFUSED_STATED_ORDER outcomes,
+    the one check of a cross-event pair against the deadlines its wording
+    states (SW-09), and ladder_keys, which ladders a market is on).
+    closes_apart is the one
     definition of the close-time test held_pair_kind applies to two held
     markets whose stated deadline cannot be read.
     pair_gap_days() is the single reader of that gap for everything
@@ -118,9 +122,10 @@ Notes:
     The time-series finder additionally requires both legs to be CUMULATIVE-
     deadline markets stating two DIFFERENT deadlines (deadline_phrasing,
     cumulative_deadline_pair) — compared as normalized strings, not parsed
-    calendar dates, so one deadline spelled two ways reads as two and a
-    truncated spelling can read two deadlines as one (see the DR-67 Known
-    residuals in CLAUDE.md). Kalshi lists SNAPSHOT markets too — "Bitcoin
+    calendar dates, so one deadline spelled two ways reads as two there (the
+    stated-deadline checks below refuse it wherever both days can be read)
+    and a truncated spelling can read two deadlines as one (see the DR-67
+    Known residuals in CLAUDE.md). Kalshi lists SNAPSHOT markets too — "Bitcoin
     price ON Sep 15, 2026?" — whose probabilities do not nest, so the trade has
     no premise between two of them; and normalize_title erases a dated snapshot
     title just as readily as a dated deadline one, which is what put such a
@@ -139,6 +144,18 @@ Notes:
     them — the arithmetic DR-73 needs to pair two rungs of ONE event's
     deadline ladder, where close_time cannot order them because a settled
     event closes every rung at one instant.
+
+    A cross-event pair is ordered and gapped on its close times, but its two
+    stated deadlines are checked against them too, where both can be read
+    (cross_event_deadline_check, built on same_event_ladder). One day spelled
+    two ways and stated days more than MAX_DEADLINE_GAP_DAYS apart are
+    refused by the live finder and, through the same function, by the
+    backtest's _extract_pairs and _find_entry; a market closing first that
+    states the later day (or two closing at one moment) is refused by the
+    live finder and _find_entry only, since _extract_pairs does not know the
+    close order a live run would have read. A pair with no single readable
+    stated day on a leg keeps the close-time order and gap alone. The live
+    finder and _extract_pairs count each refusal and each such pair.
 
     held_pair_kind reads two held markets back as a time-series pair only on
     the time-series finder's own checks. It gives two identically worded
@@ -2788,6 +2805,100 @@ def same_event_ladder(deadline_a: Any, deadline_b: Any) -> tuple | str | None:
     return deadline_b < deadline_a, abs((deadline_b - deadline_a).days)
 
 
+# cross_event_deadline_check()'s outcomes. Bare module-level strings, the
+# same idiom as SAME_DAY and the REFUSED_* constants above: callers import the
+# constants and compare against them, never against string literals.
+STATED_DEADLINE_UNREAD = "stated_deadline_unread"
+"""One leg's wording, or both, gives no single readable calendar day (no day,
+a date stated_deadline cannot place, or two of the market's fields naming
+different days; same_event_ladder gave None). Not a refusal: the caller
+orders and gaps the pair on its close times alone, and counts it on a line of
+its own."""
+
+REFUSED_STATED_SAME_DAY = "stated_same_day"
+"""Both legs state one calendar day ("by Jan 31, 2027" beside "by January 31,
+2027"): one question listed twice, which loses the whole stake whenever the
+two listings settle differently, not one question at two deadlines."""
+
+REFUSED_STATED_GAP = "stated_gap"
+"""The two stated days are more than MAX_DEADLINE_GAP_DAYS (30) apart, however
+near the two markets close."""
+
+REFUSED_STATED_ORDER = "stated_order"
+"""The stated days run the other way from the closes: the market that closes
+first states the later day, or the two close at the same moment, which gives
+no order to check the stated days against."""
+
+
+def cross_event_deadline_check(
+    deadline_a: Any, deadline_b: Any, a_closes_first: bool | None
+) -> str | None:
+    """
+    Check a cross-event time-series pair against the deadlines its wording states.
+
+    A cross-event pair (two markets on two different events) is ordered and
+    gapped on its close times, while the wording check before it
+    (cumulative_deadline_pair) only shows that the two deadline phrases
+    differ as text. So one day spelled two ways ("by Jan 31, 2027" beside
+    "by January 31, 2027") reads as two deadlines, a pair whose closes are a
+    day apart can state days six months apart, and the market that closes
+    first can state the later day. This function reads the two stated days
+    as calendar days, through same_event_ladder (the same arithmetic a
+    same-event ladder is ordered and gapped on), and says which of those
+    shapes the pair has. find_time_series_pairs, backtester._extract_pairs
+    and backtester._find_entry each call it on their cross-event pairs, so
+    the live run and the backtest apply the same rule; held_pair_kind
+    applies the same one-day and order tests to held pairs through
+    same_event_ladder itself, without the gap cap (and a stricter rule when
+    a day cannot be read).
+
+    It fails closed: whenever both days are read, a pair passes only when
+    the days differ, sit within MAX_DEADLINE_GAP_DAYS of each other, and
+    (when the close order is given) run the same way as the closes. Only a
+    leg with no single readable day (no day, a date stated_deadline cannot
+    place, or two of the market's fields naming different days) lets the
+    caller fall back to ordering and gapping the pair on its close times
+    alone.
+
+    Args:
+        deadline_a (Any): Market A's stated day (the leg the caller treats as
+            the earlier one), from stated_deadline(), which gives None for no
+            single readable day. Anything that is not exactly a date, a
+            datetime included, reads as unreadable, as in same_event_ladder.
+        deadline_b (Any): Market B's stated day, same shape.
+        a_closes_first (bool | None): True when market A closes strictly
+            before market B, False when it does not (the two closing at the
+            same moment included), None when the caller does not know the
+            close order here, which skips the order test.
+
+    Returns:
+        str | None: STATED_DEADLINE_UNREAD when either leg has no single
+            readable day (not a refusal); REFUSED_STATED_SAME_DAY when both name one day;
+            REFUSED_STATED_GAP when they are more than MAX_DEADLINE_GAP_DAYS
+            apart; REFUSED_STATED_ORDER when the close order is given and B
+            states the earlier day or A does not close strictly first; None
+            when the pair passes. Callers branch on the constants with `==`
+            or `is`, never on truthiness: every outcome but None is a
+            non-empty string.
+    """
+    # The one definition of the stated order and gap: (swap, gap) when both
+    # days read and differ (swap: B states the earlier day), SAME_DAY for one
+    # day, None when either cannot be read
+    ladder = same_event_ladder(deadline_a, deadline_b)
+    if ladder is None:
+        return STATED_DEADLINE_UNREAD
+    if ladder is SAME_DAY:
+        return REFUSED_STATED_SAME_DAY
+    swap, stated_gap = ladder
+    if stated_gap > MAX_DEADLINE_GAP_DAYS:
+        return REFUSED_STATED_GAP
+    # Only `True` counts as closing first, so anything else the caller hands
+    # in refuses rather than passes
+    if a_closes_first is not None and (swap or a_closes_first is not True):
+        return REFUSED_STATED_ORDER
+    return None
+
+
 def _normalize_subtitle(subtitle: str) -> str:
     """
     Normalize an outcome label for use inside the time-series grouping key.
@@ -4526,14 +4637,16 @@ def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any] | No
 
     - Two rungs of one event: both stated days read and differ, and the market
       held YES states the earlier one (DR-73).
-    - Two events: the market held YES closes strictly first. Narrower than the
-      finder, so a same-title pair respelled on one market is never read as
-      time-series: stated days that both read must differ and agree with the
-      closes, and with a stated day unread the closes must be further apart
-      than the held-pair close bound, HELD_PAIR_CLOSE_GAP_SECONDS (one hour;
-      closes_apart).
+    - Two events: the market held YES closes strictly first, and stated days
+      that both read must differ and agree with the closes, as the finder's
+      stated-deadline check (cross_event_deadline_check) demands too. With a
+      stated day unread it is narrower than the finder, which then goes by
+      the closes alone: the closes must be further apart than the held-pair
+      close bound, HELD_PAIR_CLOSE_GAP_SECONDS (one hour; closes_apart), so a
+      same-title pair respelled on one market is never read as time-series.
 
-    No price test, no deadline-gap cap, and TIME_SERIES_SAME_EVENT_LADDERS is
+    No price test, no deadline-gap cap (on the closes or on the stated days),
+    and TIME_SERIES_SAME_EVENT_LADDERS is
     not read: those decide what may be bought, not what is held. Nor does it
     apply the one-series rule's event-title test (SW-03), so a held pair of
     two events of one series sharing an event title (bought before that
@@ -5471,23 +5584,40 @@ def find_time_series_pairs(
          ("US defaults before 2027?" / "... before 2028?"): a missed trade,
          never a wrong one. Two DIFFERENT series asking one question still
          pair.
-      6. Deadline gap <= MAX_DEADLINE_GAP_DAYS (30 days), measured
+      6. A cross-event pair's two STATED deadlines, read as calendar days
+         (_stated, once per market), agree with how it is ordered and
+         gapped (cross_event_deadline_check, SW-09; backtester._extract_pairs
+         and _find_entry call the same function). Item 4 compares the two
+         deadline phrases as text and the pair is ordered on its closes, so
+         without this "by Jan 31, 2027" beside "by January 31, 2027" (one
+         question listed twice, which loses the whole stake if the two
+         listings settle differently) would pass, and so would stated days
+         181 days apart on markets closing the same day, or a market closing
+         first that states the later day. When both days read, the pair is
+         refused if they are one day, more than MAX_DEADLINE_GAP_DAYS apart,
+         or in the other order from the closes (or the closes tie, giving no
+         order), each counted on its own silent-at-zero INFO line. When
+         either day cannot be read (year-less or numeric wording, mostly),
+         the pair goes on under its close times alone and is counted on a
+         line of its own. The pair is still tiered and capped on its close
+         gap (item 7) and carries no stated_gap_days.
+      7. Deadline gap <= MAX_DEADLINE_GAP_DAYS (30 days), measured
          order-independently by deadline_gap_days() for a cross-event pair and
          by the two STATED deadlines for a same-event ladder — one number
          either way afterwards, through pair_gap_days()
-      7. pB - pA strictly positive (B is the LATER contract; this YES-ask gap
+      8. pB - pA strictly positive (B is the LATER contract; this YES-ask gap
          is the entry rule's measure of the in-between mass the strategy
          disputes, while the forecast reads that mass at the midpoints,
          config.time_series_mid_spread) and at or above the run's entry
          floor (config.time_series_spread_refusal). A non-positive spread is
          skipped uncounted; one under the floor is counted.
-      8. Skips candidates whose leg ASK prices already sum to $1 or more. A
+      9. Skips candidates whose leg ASK prices already sum to $1 or more. A
          win pays only $1, so such a pair cannot profit in any cell. It is not
          impossible: wide books quote it even on genuine ladders
          (KXDEFAULT-28DEC31/-29DEC31 at 0.11 + 0.96 on 2026-09-21). It only
          changes which NON-tradeable row represents a group, because tradeable
          already requires 1 - pA - nB > fee.
-      9. pB - pA at or under the spread band's ceiling, refused before the
+     10. pB - pA at or under the spread band's ceiling, refused before the
          group's one-best contest below.
 
     Per normalized title+outcome key, keeps the single best pair (tradeable
@@ -5528,8 +5658,8 @@ def find_time_series_pairs(
             both run modes do. IGNORED when markets is supplied — which is what
             every caller does today, making the fallback unreachable. None
             excludes no shard.
-        settings (LiveSettings | None): Keyword-only. The run's toggles (items 7
-            and 9). None resolves config.live_settings() once (tests and
+        settings (LiveSettings | None): Keyword-only. The run's toggles (items 8
+            and 10). None resolves config.live_settings() once (tests and
             direct calls only: a live run hands the run's settings).
         held_ladders (frozenset): Keyword-only. Ladder labels of the markets we
             hold, from resolve_held_ladders (item 0). Empty refuses nothing.
@@ -5548,9 +5678,11 @@ def find_time_series_pairs(
             within the
             deadline-gap cap that the one-series rule (items 3 and 5) does
             not refuse and whose wording states two different cumulative
-            deadlines — the two deadlines compared as normalized strings, not
-            parsed calendar dates (see the DR-67 Known residuals in
-            CLAUDE.md). A pair formed by the
+            deadlines — the two deadlines compared as normalized strings by
+            item 4 and, for a cross-event pair whose two stated days both
+            read, as calendar days by item 6 (see the DR-67 Known residuals
+            in docs/claude/known-gotchas/time-series-pairing.md). A pair
+            formed by the
             same-event ladder branch (item 2, on by the 2026-09-26 decision)
             additionally carries stated_gap_days, the calendar-day gap between
             its two STATED deadlines; every other pair carries None there.
@@ -5645,6 +5777,13 @@ def find_time_series_pairs(
                 ),
                 stated_deadline(profile, "", "", ""),
             )
+    # A cross-event leg's stated deadline as a calendar day (None when its
+    # wording names no single day), read the same way, by _stated, but only
+    # for the markets a cross-event candidate reaches the stated-deadline
+    # check with, and once per market: filled as the loop below first needs
+    # each one. Kept apart from ladder_deadlines, which is empty while
+    # same-event ladders are off.
+    cross_event_deadlines: dict = {}
 
     # Refused before every other check, so counted on no other line
     held_ladder_skips = 0
@@ -5681,6 +5820,16 @@ def find_time_series_pairs(
     # before the gap cap, so it counts only pairs worded as two cumulative
     # deadlines.
     series_title_skips = 0
+    # Cross-event candidates checked against the deadlines their wording
+    # states (cross_event_deadline_check), after the one-series rule and
+    # before the close-gap cap: one counter per refusal reason, and one for
+    # the candidates whose stated days could not be read, which go on under
+    # the close-time order and gap (counted here, before the gap cap and the
+    # price filters, so some of them are refused later on another line)
+    stated_same_day_skips = 0
+    stated_gap_skips = 0
+    stated_order_skips = 0
+    stated_unread = 0
     # The spread rule's counted refusals (below the floor, above the ceiling);
     # a ladder candidate counts on ladder_floor/ceiling_skips instead (DR-73).
     floor_skips = 0
@@ -5927,9 +6076,43 @@ def find_time_series_pairs(
                         series_title_skips += 1
                         continue
 
+                    # The deadlines the two legs' wording states, read as
+                    # calendar days (SW-09). The wording check above shows
+                    # only that the two deadline phrases differ as text, and
+                    # the pair is ordered and gapped on its closes, so one
+                    # day spelled two ways ("by Jan 31, 2027" beside "by
+                    # January 31, 2027": one question listed twice), stated
+                    # days more than 30 days apart however near the closes,
+                    # and a market closing first that states the later day
+                    # would all pass. Each leg's day is read once per market
+                    # (DR-70's rule), the first time a candidate needs it.
+                    for m in (mA, mB):
+                        if m.ticker not in cross_event_deadlines:
+                            cross_event_deadlines[m.ticker] = _stated(m, profiles[m.ticker])
+                    # The group is sorted on close_time, so mA never closes
+                    # after mB; equal closes give False, which gives no order
+                    # and refuses a pair whose two days both read
+                    stated_check = cross_event_deadline_check(
+                        cross_event_deadlines[mA.ticker], cross_event_deadlines[mB.ticker],
+                        mA.close_time < mB.close_time)
+                    if stated_check == STATED_DEADLINE_UNREAD:
+                        # A day that cannot be read leaves the close-time
+                        # order and gap below to decide, and is counted
+                        stated_unread += 1
+                    elif stated_check is not None:
+                        if stated_check == REFUSED_STATED_SAME_DAY:
+                            stated_same_day_skips += 1
+                        elif stated_check == REFUSED_STATED_GAP:
+                            stated_gap_skips += 1
+                        else:
+                            stated_order_skips += 1
+                        continue
+
                     # Deadline gap check: past 30 days too much of the market-implied
                     # in-between probability is genuine for the trade to dispute it.
-                    # Order-independent (same helper _pair_max_sum and the backtester use)
+                    # Order-independent (same helper _pair_max_sum and the backtester use).
+                    # Measured on the closes, for every cross-event pair: the
+                    # stated days, where both read, were capped just above.
                     gap_days = deadline_gap_days(mA, mB)
                     if gap_days > MAX_DEADLINE_GAP_DAYS:
                         # Wording was fine — the pair passed cumulative_deadline_pair
@@ -6106,6 +6289,44 @@ def find_time_series_pairs(
             "cumulative deadlines, counted before the gap and price filters): %d",
             series_title_skips,
         )
+    # The stated-deadline check's counts (SW-09), each silent at zero: three
+    # refusals sharing one prefix, so one grep finds them on both paths
+    # (backtester._extract_pairs logs the first two for its sweep, its
+    # parenthesis saying "within the deadline-gap window"), and the
+    # candidates it could not check, which went on under the close times
+    if stated_same_day_skips:
+        logging.info(
+            "Time-series candidates refused on the deadlines their wording "
+            "states (one calendar day spelled two ways; counted before the gap "
+            "and price filters): %d",
+            stated_same_day_skips,
+        )
+    if stated_gap_skips:
+        logging.info(
+            "Time-series candidates refused on the deadlines their wording "
+            "states (more than %d days apart, however near their closes; "
+            "counted before the gap and price filters): %d",
+            MAX_DEADLINE_GAP_DAYS,
+            stated_gap_skips,
+        )
+    if stated_order_skips:
+        logging.info(
+            "Time-series candidates refused on the deadlines their wording "
+            "states (the market that closes first states the later day, or "
+            "both close at one moment; counted before the gap and price "
+            "filters): %d",
+            stated_order_skips,
+        )
+    if stated_unread:
+        logging.info(
+            "Time-series candidates with no single readable calendar day in "
+            "the wording of one leg or both (no day, a date it cannot place, "
+            "or two of a market's fields naming different days), kept on their "
+            "close times (not a refusal; counted where the stated-deadline "
+            "check runs, before the gap and price filters, which may still "
+            "refuse them): %d",
+            stated_unread,
+        )
     # Three separate INFO lines, each silent at zero (DR-72), split by
     # REASON instead of folded into one "not a cumulative-deadline pair"
     # count so a reader can tell a wording problem (snapshot families, no
@@ -6134,12 +6355,15 @@ def find_time_series_pairs(
         )
     if gap_cap_skips:
         # The live signal that cumulative families listed by two different
-        # series exist but sit too far apart to trade (a one-series family is
-        # counted on the one-series event-title line first, and never reaches
-        # the gap cap) — distinct from the wording refusals above, which mean
-        # the families themselves were never found to be cumulative at all.
-        # Can include wording false positives (a heuristic misread as
-        # cumulative that happens to also miss the gap cap).
+        # series exist but close too far apart to trade. This is the
+        # close-time gap cap: a one-series family is counted on the
+        # one-series event-title line first, and a pair whose stated days
+        # are more than MAX_DEADLINE_GAP_DAYS apart on the stated-deadline
+        # gap line first, and neither reaches it. Distinct from the wording
+        # refusals above, which mean the families themselves were never
+        # found to be cumulative at all. Can include wording false
+        # positives (a heuristic misread as cumulative that happens to also
+        # miss the gap cap).
         logging.info(
             "Time-series candidates worded as two different cumulative "
             "deadlines, refused at the %d-day gap cap (tier and price not "
