@@ -1683,8 +1683,10 @@ class TestLiveSettingsFlags:
         # ... and say what happens to a series the listing lacks; no saved tag
         # makes an exclusion exit 2 any more
         assert "the run exits 2 until" not in out
-        assert out.count("a pair whose series Kalshi's /series listing lacks is not traded "
+        assert out.count("a market whose series Kalshi's /series listing lacks is not bought "
                          "while any category or tag is excluded") == 2
+        # ... and that an excluded market is bought as neither leg
+        assert out.count("as either leg of a pair") == 2
         assert "\"Exclude categories\" menu" in out
         assert "\"Exclude tags\" menu" in out
         assert "config.TIME_SERIES" not in out and "config.TRADE" not in out
@@ -1860,7 +1862,7 @@ class TestLogLiveSettings:
         settings = dataclasses.replace(live_settings(), interval_discount=0.6)
         with (
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-            patch("kalshi_betting.main.fetch_open_events_with_markets", return_value=[]),
+            patch("kalshi_betting.main.fetch_open_events_with_markets", side_effect=_fake_fetch([])),
             caplog.at_level(logging.INFO),
         ):
             code = main._run_dev(
@@ -2894,6 +2896,23 @@ def _stub_ingest() -> list:
     stubbed paths.
     """
     return [SimpleNamespace(ticker="STUB-INGEST-MKT", exchange_index=DEFAULT_EXCHANGE_INDEX)]
+
+
+def _fake_fetch(markets: list):
+    """A stand-in for scanner.fetch_open_events_with_markets that returns `markets`.
+
+    Like the real fetch, it reports what it read through `ingest_out` (every
+    market it returns, none left out), which _run_dev and _run_prod hand to
+    the shard coverage check and the blind-run check.
+    """
+    def fetch(client, inactive_shards=None, **kwargs):
+        ingest = kwargs.get("ingest_out")
+        if ingest is not None:
+            ingest["read"] = len(markets)
+            ingest["read_shards"] = {m.exchange_index for m in markets}
+            ingest["never_paired"] = 0
+        return markets
+    return fetch
 
 
 def _status_entry(
@@ -4910,7 +4929,9 @@ class TestLiveSettingsReachEverySite:
                 "Not trimming this run: Kalshi's value of the open positions is $0.00, and "
                 "a trim sized on a value that leaves them out would sell too much"]
             assert captured["plan_trims"] == []
-            client.get_fills_without_preload_content.assert_not_called()
+            # Only the run's one fills read, before the market fetch, which
+            # names the traded markets the fetch keeps
+            assert client.get_fills_without_preload_content.call_count == 1
         elif mode == "prod" and settings.rebalance:
             assert not_trimming == [] and len(captured["plan_trims"]) == 1
         else:
@@ -4932,7 +4953,10 @@ class TestLiveSettingsReachEverySite:
         if settings.category_k is None:
             # ... keeping both pairs and only them
             assert {p.market_a.ticker for p in kept} == {_TICKER_TS_EARLY, _TICKER_MAIN_EARLY}
-            assert len(pairs) > len(kept)
+            # The markets in an excluded category or tag never reached the finder
+            # (the fetch and the run's market filter leave them out), so the pair
+            # filter finds only the two pairs it keeps
+            assert len(pairs) == len(kept)
             assert (f"Category/tag filter ({config.describe_trade_filter(settings)}): kept 2 "
                     f"of {len(pairs)} candidate pairs") in caplog.text
             # ... before enrichment, which was handed exactly the pairs it kept
@@ -4953,6 +4977,8 @@ class TestLiveSettingsReachEverySite:
                 "category, because their series is not in Kalshi's /series listing, so the "
                 f"k table gives them no k and they are not bought or added to (series: "
                 f"{unlisted})"]
+        # The market fetch counted the markets no pair could use, table or not
+        assert "Markets no pair could use:" in caplog.text
         # ... from the fresh cached listing, with no request and no WARNING
         assert series_requests == []
         assert "Series category" not in caplog.text
@@ -5159,10 +5185,10 @@ class TestLiveSettingsReachEverySite:
         # No take-profit plan, so no pair is left out of the trim
         assert call["skip"] == frozenset()
         # HELD-A, held alone with no cost listed, is no pair: nothing is trimmed
-        # or added to, and the fills (read only for a held pair to trim or add
-        # to) are not read
+        # or added to, and the fills are read only once, before the market fetch
+        # (which keeps the markets the account has traded), not by a planner
         assert "Pairs to trim this run: 0 of 0" in caplog.text
-        captured["client"].get_fills_without_preload_content.assert_not_called()
+        assert captured["client"].get_fills_without_preload_content.call_count == 1
 
     def _saved_and_resolved(self, saved: LiveSettings) -> tuple[LiveSettings, LiveSettings]:
         """
@@ -7496,13 +7522,14 @@ def _run_selling(exchange: _SellExchange, monkeypatch, caplog, *, dry_run: bool,
                          fee_multipliers=fee_multipliers)
 
     def trims_spy(client_, positions, labels, by_ticker, *, settings, now, cash_cents,
-                  positions_value_cents, series_categories, skip=frozenset()):
+                  positions_value_cents, series_categories, skip=frozenset(),
+                  fills=seller_mod.FILLS_NOT_READ):
         seen["plan_trims"].append({"settings": settings, "now": now, "cash_cents": cash_cents,
                                    "positions_value_cents": positions_value_cents,
                                    "series_categories": series_categories, "skip": skip})
         return real_trims(client_, positions, labels, by_ticker, settings=settings, now=now,
                           cash_cents=cash_cents, positions_value_cents=positions_value_cents,
-                          series_categories=series_categories, skip=skip)
+                          series_categories=series_categories, skip=skip, fills=fills)
 
     def enrich_spy(client_, pairs, value, *, settings, cash_cents):
         seen["enrich"].append((value, cash_cents))
@@ -8913,10 +8940,12 @@ class TestRunProdTrimsInADryRun:
         assert (trims["cash_cents"], trims["positions_value_cents"], trims["skip"]) == (
             _TRIM_CASH_CENTS, 3_000, frozenset())
         assert _fills_reads(exchange) == 1
-        # One resting-orders read (none found), before the fills read
+        # The one fills read comes before the market fetch (it names the traded
+        # markets the fetch keeps, and serves the planner); one resting-orders
+        # read (none found) follows, the last of the trim's gates
         assert _orders_reads(exchange) == [{"status": "resting", "limit": 200}]
-        assert ([e[0] for e in exchange.events].index("orders")
-                < [e[0] for e in exchange.events].index("fills"))
+        assert ([e[0] for e in exchange.events].index("fills")
+                < [e[0] for e in exchange.events].index("orders"))
         assert not [e for e in exchange.events if e[0] == "candles"]
         assert exchange.orders() == ([], [])
         # The buys are sized on the cash plus the trim's estimated proceeds,
@@ -9005,7 +9034,8 @@ class TestRunProdTrimsInADryRun:
         assert [w for w in _warning_lines(caplog) if w.startswith("Not trimming")] == [
             f"Not trimming this run: Kalshi's value of the open positions {why}, and a trim "
             "sized on a value that leaves them out would sell too much"]
-        assert seen["plan_trims"] == [] and _fills_reads(exchange) == 0
+        # Only the run's one fills read, before the market fetch
+        assert seen["plan_trims"] == [] and _fills_reads(exchange) == 1
         # The resting orders are read only once every other gate has passed
         assert _orders_reads(exchange) == []
         assert report.sales == [] and exchange.orders() == ([], [])
@@ -9042,7 +9072,8 @@ class TestRunProdTrimsInADryRun:
             "Not trimming this run: the balance reply had a shard entry whose cash could not "
             f"be counted ({left_out}), so the cash may be short, and a trim sized on too "
             "little cash would sell too much"]
-        assert seen["plan_trims"] == [] and _fills_reads(exchange) == 0
+        # Only the run's one fills read, before the market fetch
+        assert seen["plan_trims"] == [] and _fills_reads(exchange) == 1
         assert _orders_reads(exchange) == []
         assert report.sales == [] and exchange.orders() == ([], [])
 
@@ -9103,7 +9134,8 @@ class TestRunProdTrimsInADryRun:
         assert "Not trimming this run: a market the account holds could not be looked up" in warnings
         # No sell level: no word about selling
         assert not any(w.startswith("Not selling") for w in warnings)
-        assert seen["plan_trims"] == [] and _fills_reads(exchange) == 0
+        # Only the run's one fills read, before the market fetch
+        assert seen["plan_trims"] == [] and _fills_reads(exchange) == 1
         assert _orders_reads(exchange) == []
         assert report.sales == []
 
@@ -9123,6 +9155,7 @@ class TestRunProdTrimsInADryRun:
         assert code == EXIT_OK
         assert [w for w in _warning_lines(caplog) if w.startswith("Not trimming")] == [
             "Not trimming this run: the list of the account's positions was cut short"]
+        # No fills read: nothing held, or the list was cut short
         assert seen["plan_trims"] == [] and _fills_reads(exchange) == 0
         assert _orders_reads(exchange) == []
         assert report.sales == []
@@ -9266,6 +9299,7 @@ class TestRunProdTrimsInADryRun:
         code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
                                           rebalance=True)
         assert code == EXIT_OK
+        # No fills read: nothing held, or the list was cut short
         assert seen["plan_trims"] == [] and _fills_reads(exchange) == 0
         assert _orders_reads(exchange) == []
         assert report.sales == []
@@ -9502,7 +9536,8 @@ class TestRunProdTrimsLive:
             "Not trimming this run: 1 order(s) rest on the account, and the cash Kalshi "
             "holds for a resting order is in neither its balance nor its value of the open "
             "positions, so a trim sized on those would sell too much"]
-        assert _fills_reads(exchange) == 0
+        # Only the run's one fills read, before the market fetch
+        assert _fills_reads(exchange) == 1
         assert _orders_reads(exchange) == [{"status": "resting", "limit": 200}]
         assert "Resting orders on the account: 1" in _messages(caplog)
 
@@ -9522,7 +9557,8 @@ class TestRunProdTrimsLive:
             "Not trimming this run: the account's resting orders could not be read, and the "
             "cash Kalshi holds for a resting order is in neither its balance nor its value "
             "of the open positions, so a trim sized on those would sell too much"]
-        assert _fills_reads(exchange) == 0
+        # Only the run's one fills read, before the market fetch
+        assert _fills_reads(exchange) == 1
         reads = _orders_reads(exchange)
         assert reads and all(read["status"] == "resting" for read in reads)
 
@@ -10001,8 +10037,11 @@ class TestRunProdSkipClosing:
         # holds nothing
         total = 7 if mode == "prod" else 8
         cutoff = (moment + timedelta(days=7)).isoformat(timespec="seconds")
-        # 6 days before, only the four markets closing on 2026-12-11 are kept
+        # 6 days before, only the four markets closing on 2026-12-11 are kept;
+        # the market fetch already left out the rest (they close too soon), so
+        # the filter sees only those four
         kept = total if bought else 4
+        total = total if bought else kept
         assert self._filter_lines(caplog) == [
             f"Skip if closing within 7 days: kept {kept} of {total} markets closing on or "
             f"after {cutoff} (0 with no readable close)"]
@@ -10109,7 +10148,8 @@ class TestRunProdSkipClosing:
                         "market of each closes within 7 days, or its close cannot be read "
                         "(\"Skip if closing within\")") in messages
                 assert handed == [{}] and add_on_pairs == {}
-                assert fills_read == []
+                # Only the run's one fills read, before the market fetch
+                assert len(fills_read) == 1
                 assert not any(m.startswith("Add-on check:") for m in messages)
                 # Only the sold pair's candles were read, for the take-profit checks
                 assert {e[1] for e in exchange.events if e[0] == "candles"} == _SELL_TICKERS
@@ -10361,7 +10401,8 @@ class TestRunProdSkipClosing:
                        for m in run["messages"])
         assert self._NOT_ADDING.format(pairs=0, lone=1) in on["messages"]
         assert on["handed"] == [{}] and on["seen"]["ts"] == [{}]
-        assert on["fills"] == 0
+        # Only the run's one fills read, before the market fetch
+        assert on["fills"] == 1
         [(blocked, markets)] = on["seen"]["blocked"]
         assert l13 in blocked and l13 not in markets
         # Control: off, the planner is handed the lone leg and reads the fills for its wait
@@ -10411,7 +10452,8 @@ class TestRunProdSkipClosing:
                        for m in run["messages"])
         assert self._NOT_ADDING.format(pairs=1, lone=0) in on["messages"]
         assert on["handed"] == [{}] and on["seen"]["ts"] == [{}]
-        assert on["fills"] == 0
+        # Only the run's one fills read, before the market fetch
+        assert on["fills"] == 1
         [(blocked, markets)] = on["seen"]["blocked"]
         assert key <= blocked and _TICKER_TS_EARLY not in markets
         # Control: off, the planner is handed the pair and reads the fills for its wait
@@ -11042,7 +11084,7 @@ class TestRunProdExitCodes:
         # for the log's separator row.
         mock_read_balance.side_effect = [_account(100_000), _account(100_000)]
         mock_held.side_effect = _held_positions()
-        mock_fetch.return_value = _stub_ingest()
+        mock_fetch.side_effect = _fake_fetch(_stub_ingest())
         mock_filter_horizon.side_effect = lambda markets, days: markets
         # make_spec's time-series pair, the one pair the run finds
         spec = make_spec()
@@ -11096,7 +11138,7 @@ class TestRunProdExitCodes:
         # names only that one pair, not the pairs that sent nothing.
         mock_read_balance.side_effect = [_account(100_000), _account(100_000)]
         mock_held.side_effect = _held_positions()
-        mock_fetch.return_value = _stub_ingest()
+        mock_fetch.side_effect = _fake_fetch(_stub_ingest())
         mock_filter_horizon.side_effect = lambda markets, days: markets
         # make_spec's time-series pair, the one pair the run finds
         spec = make_spec()
@@ -11155,7 +11197,7 @@ class TestRunProdExitCodes:
     ):
         mock_read_balance.side_effect = [_account(100_000), _account(100_000)]
         mock_held.side_effect = _held_positions()
-        mock_fetch.return_value = _stub_ingest()
+        mock_fetch.side_effect = _fake_fetch(_stub_ingest())
         mock_filter_horizon.side_effect = lambda markets, days: markets
         # make_spec's time-series pair, the one pair the run finds
         spec = make_spec()
@@ -11183,7 +11225,7 @@ class TestRunProdExitCodes:
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
             patch(
                 "kalshi_betting.main.fetch_open_events_with_markets",
-                return_value=_stub_ingest(),
+                side_effect=_fake_fetch(_stub_ingest()),
             ),
             patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
             patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
@@ -11265,7 +11307,7 @@ class TestRunProdTimeSeriesSkippedCode:
             settings = dataclasses.replace(settings, sell_at=0.80)
         monkeypatch.setattr(main, "fetch_shard_statuses", lambda client: None)
         monkeypatch.setattr(main, "fetch_open_events_with_markets",
-                            lambda client, inactive_shards: _stub_ingest())
+                            _fake_fetch(_stub_ingest()))
         monkeypatch.setattr(main, "filter_markets_within_horizon", lambda m, d: m)
 
         def time_series(*args, **kwargs):
@@ -11411,7 +11453,7 @@ class TestSizesOnPortfolioValue:
         monkeypatch.setattr(main, "get_held_positions", held)
         monkeypatch.setattr(main, "fetch_shard_statuses", lambda client: None)
         monkeypatch.setattr(main, "fetch_open_events_with_markets",
-                            lambda client, inactive_shards: _stub_ingest())
+                            _fake_fetch(_stub_ingest()))
         monkeypatch.setattr(main, "resolve_held_ladders",
                             lambda client, markets, held, *, labels_out=None: frozenset())
         monkeypatch.setattr(main, "filter_markets_within_horizon", lambda m, d: m)
@@ -11688,7 +11730,7 @@ class TestSizesOnPortfolioValue:
 
         monkeypatch.setattr(main, "fetch_shard_statuses", lambda client: None)
         monkeypatch.setattr(main, "fetch_open_events_with_markets",
-                            lambda client, inactive_shards: _stub_ingest())
+                            _fake_fetch(_stub_ingest()))
         monkeypatch.setattr(main, "filter_markets_within_horizon", lambda m, d: m)
         monkeypatch.setattr(main, "find_time_series_pairs", lambda *a, **k: [spec.pair])
         monkeypatch.setattr(main, "enrich_with_orderbook_prices", enrich)
@@ -11961,15 +12003,14 @@ class TestBlindRunReason:
         # pair discovery, Kelly sizing and — on a live scheduled run — order
         # submission with an explicit exchange_index during an exchange-wide
         # halt.
-        stray = [SimpleNamespace(ticker="STRAY", exchange_index=9)]
-        reason = main._blind_run_reason(stray, self._HALTED, {0, 1})
+        reason = main._blind_run_reason(1, self._HALTED, {0, 1})
         assert reason is not None
         assert "Every advertised exchange shard is trading-inactive ([0, 1])" in reason
 
     def test_zero_census_fires_when_status_was_unavailable(self):
         # The VI-02 hole itself: status is None, so the halt disjunct cannot
         # fire, and an ingest that came back empty used to exit EXIT_OK.
-        assert main._blind_run_reason([], None, set()) == (
+        assert main._blind_run_reason(0, None, set()) == (
             "Ingest produced zero markets — nothing can be scanned this run"
         )
 
@@ -11977,17 +12018,19 @@ class TestBlindRunReason:
         # Nothing halted, nothing ingested — API drift (a renamed events or
         # markets key empties the ingest silently) rather than a halt, but
         # equally blind.
-        assert main._blind_run_reason([], self._ACTIVE, set()) is not None
+        assert main._blind_run_reason(0, self._ACTIVE, set()) is not None
 
     def test_halt_is_reported_in_preference_to_the_census(self):
         # Both causes hold during a real halt; the halt is the more specific
         # diagnosis, so that is the sentence an operator reads.
-        reason = main._blind_run_reason([], self._HALTED, {0, 1})
+        reason = main._blind_run_reason(0, self._HALTED, {0, 1})
         assert "trading-inactive" in reason
         assert "Ingest produced zero markets" not in reason
 
     def test_a_run_that_ingested_something_is_never_blind(self):
-        markets = _stub_ingest()
+        # Judged on what the fetch READ: a run that read markets is not blind
+        # even when the fetch left every one of them out as unbuyable
+        markets = 1
         assert main._blind_run_reason(markets, self._ACTIVE, set()) is None
         assert main._blind_run_reason(markets, None, set()) is None
         # One halted shard out of two is a PARTIAL ingest — reported by the
@@ -11999,7 +12042,7 @@ class TestBlindRunReason:
         # fetch_shard_statuses never returns {} (it returns None for that
         # shape), but the `shard_statuses and` guard is what stops
         # set() == set({}) from reading as "every advertised shard halted".
-        assert main._blind_run_reason(_stub_ingest(), {}, set()) is None
+        assert main._blind_run_reason(1, {}, set()) is None
 
 
 class TestBlindRunCensusEndToEnd:
@@ -12013,7 +12056,7 @@ class TestBlindRunCensusEndToEnd:
             ),
             patch("kalshi_betting.main.get_held_positions", side_effect=_held_positions()),
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-            patch("kalshi_betting.main.fetch_open_events_with_markets", return_value=[]),
+            patch("kalshi_betting.main.fetch_open_events_with_markets", side_effect=_fake_fetch([])),
             patch("kalshi_betting.main.enrich_with_orderbook_prices") as mock_enrich,
         ):
             with caplog.at_level(logging.INFO):
@@ -12027,7 +12070,7 @@ class TestBlindRunCensusEndToEnd:
         wrote: list = []
         with (
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-            patch("kalshi_betting.main.fetch_open_events_with_markets", return_value=[]),
+            patch("kalshi_betting.main.fetch_open_events_with_markets", side_effect=_fake_fetch([])),
             patch(
                 "kalshi_betting.main.write_dev_simulation",
                 side_effect=lambda *a, **k: wrote.append(a),
@@ -12054,7 +12097,7 @@ class TestRunDevExitCode:
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
             patch(
                 "kalshi_betting.main.fetch_open_events_with_markets",
-                return_value=_stub_ingest(),
+                side_effect=_fake_fetch(_stub_ingest()),
             ),
             patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
             patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
@@ -12089,7 +12132,7 @@ class TestMainEntryPoint:
         monkeypatch,
     ):
         mock_build_client.return_value = MagicMock()
-        mock_fetch.return_value = _stub_ingest()
+        mock_fetch.side_effect = _fake_fetch(_stub_ingest())
         mock_filter_horizon.side_effect = lambda m, d: m
         mock_find_ts.return_value = []
         mock_enrich.return_value = []
@@ -12123,7 +12166,7 @@ class TestMainEntryPoint:
         assert exc_info.value.code == EXIT_SKIPPED_LOW_BALANCE
         assert exc_info.value.code == 10
 
-    @patch("kalshi_betting.main.fetch_open_events_with_markets", return_value=[])
+    @patch("kalshi_betting.main.fetch_open_events_with_markets", side_effect=_fake_fetch([]))
     @patch("kalshi_betting.main.fetch_shard_statuses")
     @patch("kalshi_betting.main.get_held_positions", side_effect=_held_positions())
     @patch("kalshi_betting.main.read_account_balance")
@@ -12373,7 +12416,7 @@ def _broken_getrusage(_who):
 class TestPeakMemoryLines:
     """
     Every live run logs its peak memory (memory_use.log_peak_rss): after the
-    market fetch, beside the number of markets kept; after pair finding; and
+    market fetch, beside the numbers of markets read and kept; after pair finding; and
     once at the end of main(), whatever the outcome. The lines never change an
     exit code, even when the memory read fails, and the end line is a WARNING
     at or above main.LIVE_PEAK_RSS_WARN_MIB, which then reaches the run result.
@@ -12383,7 +12426,8 @@ class TestPeakMemoryLines:
         ingest = _stub_ingest()
         with (
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-            patch("kalshi_betting.main.fetch_open_events_with_markets", return_value=ingest),
+            patch("kalshi_betting.main.fetch_open_events_with_markets",
+                  side_effect=_fake_fetch(ingest)),
             patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
             patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
             patch("kalshi_betting.main.enrich_with_orderbook_prices", return_value=[]),
@@ -12394,7 +12438,8 @@ class TestPeakMemoryLines:
                                  SimpleNamespace(sandbox_balance=1000.0, max_horizon_days=None))
         assert code == EXIT_OK
         assert _peak_lines(caplog.records) == [
-            ("after the market fetch", f" ({len(ingest)} markets kept)", logging.INFO),
+            ("after the market fetch", f" ({len(ingest)} markets read, {len(ingest)} kept)",
+             logging.INFO),
             ("after pair finding", " (0 pairs found)", logging.INFO),
         ]
 
@@ -12404,7 +12449,8 @@ class TestPeakMemoryLines:
             result_file=False)
         assert seen["code"] == EXIT_OK
         assert _peak_lines(records) == [
-            ("after the market fetch", f" ({len(_stub_ingest())} markets kept)", logging.INFO),
+            ("after the market fetch",
+             f" ({len(_stub_ingest())} markets read, {len(_stub_ingest())} kept)", logging.INFO),
             ("after pair finding", " (1 pairs found)", logging.INFO),
             ("at the end of the run", " (exit 0)", logging.INFO),
         ]
@@ -12431,13 +12477,97 @@ class TestPeakMemoryLines:
                   return_value=_account(MIN_BALANCE_CENTS * 10)),
             patch("kalshi_betting.main.get_held_positions", side_effect=_held_positions()),
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-            patch("kalshi_betting.main.fetch_open_events_with_markets", return_value=[]),
+            patch("kalshi_betting.main.fetch_open_events_with_markets",
+                  side_effect=_fake_fetch([])),
             caplog.at_level(logging.INFO),
         ):
             code = main._run_prod(MagicMock(), _args())
         assert code == EXIT_NO_TRADEABLE_SHARDS
         assert _peak_lines(caplog.records) == [
-            ("after the market fetch", " (0 markets kept)", logging.INFO)]
+            ("after the market fetch", " (0 markets read, 0 kept)", logging.INFO)]
+
+    @staticmethod
+    def _fetch_reading(read: int, markets: list, *, fill: bool = True):
+        """
+        Build a fetch stand-in that reports `read` markets read but returns `markets`.
+
+        Like the real fetch, it fills ingest_out with what it read, the
+        markets it left out included; with fill=False it leaves ingest_out
+        empty, as a fetch that failed to report would.
+
+        Args:
+            read (int): How many markets the fetch says it read.
+            markets (list): The markets it keeps and returns.
+            fill (bool): Whether to fill ingest_out at all.
+
+        Returns:
+            Callable: A function with the fetch's signature.
+        """
+        def fetch(client, inactive_shards=None, **kwargs):
+            """
+            Report `read` markets read and return the kept ones.
+
+            Args:
+                client: The client (unused).
+                inactive_shards (set | None): Shards left out (unused).
+                **kwargs: The fetch's keywords; ingest_out is filled when given.
+
+            Returns:
+                list: The kept markets.
+            """
+            ingest = kwargs.get("ingest_out")
+            if fill and ingest is not None:
+                ingest["read"] = read
+                ingest["read_shards"] = {m.exchange_index for m in markets}
+                ingest["never_paired"] = read - len(markets)
+            return markets
+        return fetch
+
+    def test_the_fetch_line_shows_markets_read_and_kept_in_dev(self, caplog):
+        kept = _stub_ingest()
+        with (
+            patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
+            patch("kalshi_betting.main.fetch_open_events_with_markets",
+                  side_effect=self._fetch_reading(len(kept) + 7, kept)),
+            patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
+            patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
+            patch("kalshi_betting.main.enrich_with_orderbook_prices", return_value=[]),
+            patch("kalshi_betting.main.write_dev_simulation", return_value="dev_sim.xlsx"),
+            caplog.at_level(logging.INFO),
+        ):
+            main._run_dev(MagicMock(),
+                          SimpleNamespace(sandbox_balance=1000.0, max_horizon_days=None))
+        assert _peak_lines(caplog.records)[0] == (
+            "after the market fetch", f" ({len(kept) + 7} markets read, {len(kept)} kept)",
+            logging.INFO)
+
+    def test_the_fetch_line_shows_markets_read_and_kept_in_prod(
+        self, monkeypatch, tmp_path, caplog,
+    ):
+        kept = _stub_ingest()
+        _, _, records = TestResultFile._run(
+            TestResultFile(), monkeypatch, tmp_path, caplog, dry_run=True, status="simulated",
+            result_file=False,
+            fetch_open_events_with_markets=self._fetch_reading(10, kept))
+        assert _peak_lines(records)[0] == (
+            "after the market fetch", f" (10 markets read, {len(kept)} kept)", logging.INFO)
+
+    def test_a_fetch_that_reports_nothing_still_gets_its_memory_line(self, caplog):
+        # The memory line reads the count softly; the run's own next use of the
+        # count is what stops on a fetch that reported nothing
+        with (
+            patch("kalshi_betting.main.read_account_balance",
+                  return_value=_account(MIN_BALANCE_CENTS * 10)),
+            patch("kalshi_betting.main.get_held_positions", side_effect=_held_positions()),
+            patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
+            patch("kalshi_betting.main.fetch_open_events_with_markets",
+                  side_effect=self._fetch_reading(0, [], fill=False)),
+            caplog.at_level(logging.INFO),
+            pytest.raises(KeyError),
+        ):
+            main._run_prod(MagicMock(), _args())
+        assert _peak_lines(caplog.records) == [
+            ("after the market fetch", " (? markets read, 0 kept)", logging.INFO)]
 
     def test_a_low_balance_run_logs_only_the_end_line(self, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
@@ -12587,7 +12717,7 @@ class TestResultFile:
             "read_account_balance": lambda client: next(balances),
             "get_held_positions": _held_positions(),
             "fetch_shard_statuses": lambda client: None,
-            "fetch_open_events_with_markets": lambda client, inactive_shards: _stub_ingest(),
+            "fetch_open_events_with_markets": _fake_fetch(_stub_ingest()),
             "resolve_held_ladders":
                 lambda client, markets, held, *, labels_out=None: frozenset(),
             "filter_markets_within_horizon": lambda markets, days: markets,
@@ -12697,9 +12827,9 @@ class TestResultFile:
     def test_blind_run(self, monkeypatch, tmp_path, caplog):
         seen, result, records = self._run(
             monkeypatch, tmp_path, caplog,
-            fetch_open_events_with_markets=lambda client, inactive_shards: [])
+            fetch_open_events_with_markets=_fake_fetch([]))
         assert seen["code"] == result["exit_code"] == EXIT_NO_TRADEABLE_SHARDS
-        assert result["message"] == main._blind_run_reason([], None, set())
+        assert result["message"] == main._blind_run_reason(0, None, set())
         self._logged_once(records, result["message"], logging.WARNING)
         assert result["trades"] == []
         assert result["balance_before"] == self._BEFORE / 100
@@ -13865,7 +13995,7 @@ class TestDevSimulationLoggedOnce:
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
             patch(
                 "kalshi_betting.main.fetch_open_events_with_markets",
-                return_value=_stub_ingest(),
+                side_effect=_fake_fetch(_stub_ingest()),
             ),
             patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
             patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
@@ -13885,7 +14015,7 @@ class TestDevSimulationLoggedOnce:
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
             patch(
                 "kalshi_betting.main.fetch_open_events_with_markets",
-                return_value=_stub_ingest(),
+                side_effect=_fake_fetch(_stub_ingest()),
             ),
             patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
             patch("kalshi_betting.main.find_time_series_pairs", return_value=[pair]),
@@ -13907,7 +14037,7 @@ class TestDevSimulationLoggedOnce:
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
             patch(
                 "kalshi_betting.main.fetch_open_events_with_markets",
-                return_value=_stub_ingest(),
+                side_effect=_fake_fetch(_stub_ingest()),
             ),
             patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
             patch("kalshi_betting.main.find_time_series_pairs", return_value=[spec.pair]),
@@ -13979,7 +14109,7 @@ class TestLoggingRotation:
                 patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
                 patch(
                     "kalshi_betting.main.fetch_open_events_with_markets",
-                    return_value=_stub_ingest(),
+                    side_effect=_fake_fetch(_stub_ingest()),
                 ),
                 patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
                 patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
@@ -14023,7 +14153,7 @@ class TestDryRunInertInDev:
             patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
             patch(
                 "kalshi_betting.main.fetch_open_events_with_markets",
-                return_value=_stub_ingest(),
+                side_effect=_fake_fetch(_stub_ingest()),
             ),
             patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
             patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
@@ -14102,3 +14232,236 @@ class TestSandboxBalanceInertInProd:
         text = self._run(
             ["main", "--mode", "dev", "--sandbox-balance", "50"], caplog)
         assert "--sandbox-balance is inert" not in text
+
+
+class TestMarketsAlwaysKept:
+    """main._markets_always_kept names the markets the fetch keeps whatever
+    their price or close: every held market and, when a trim or add-on would
+    wait on the account's fills, every market it has traded, read once and
+    handed back for both planners. It fails closed (None: keep every market)
+    when the positions list was cut short or the fills cannot be read."""
+
+    @staticmethod
+    def _settings(rebalance, min_price_move=None):
+        return config.LiveSettings(tier_floors=True, spread_band=(0.0, 1.0),
+                                   interval_discount=0.75, size_cap=0.20,
+                                   rebalance=rebalance,
+                                   min_price_move=min_price_move if rebalance else None)
+
+    def test_listing_cut_short_keeps_everything_and_reads_nothing(self, monkeypatch):
+        reads = MagicMock()
+        monkeypatch.setattr(main, "get_fill_times", reads)
+        keep, fills = main._markets_always_kept(MagicMock(), self._settings(True, 0.1),
+                                                {"H1": object()}, False)
+        assert keep is None and fills is seller_mod.FILLS_NOT_READ
+        reads.assert_not_called()
+
+    def test_without_rebalancing_only_held_markets(self, monkeypatch):
+        reads = MagicMock()
+        monkeypatch.setattr(main, "get_fill_times", reads)
+        keep, fills = main._markets_always_kept(MagicMock(), self._settings(False, 0.1),
+                                                {"H1": object(), "H2": object()}, True)
+        assert keep == frozenset({"H1", "H2"}) and fills is seller_mod.FILLS_NOT_READ
+        reads.assert_not_called()
+
+    def test_nothing_to_wait_for_reads_no_fills(self, monkeypatch):
+        # With no wait and no minimum price move, neither planner reads fills.
+        # The wait is set past LiveSettings' own check, since no saved file can hold 0
+        settings = self._settings(True)
+        object.__setattr__(settings, "rebalance_wait_days", 0)
+        reads = MagicMock()
+        monkeypatch.setattr(main, "get_fill_times", reads)
+        keep, fills = main._markets_always_kept(MagicMock(), settings, {"H1": object()}, True)
+        assert keep == frozenset({"H1"}) and fills is seller_mod.FILLS_NOT_READ
+        reads.assert_not_called()
+
+    @pytest.mark.parametrize("days", config.REBALANCE_WAIT_DAYS_CHOICES)
+    def test_every_wait_the_run_can_have_reads_the_fills(self, monkeypatch, days):
+        # The run's own "Wait after a trade" decides, with no minimum price move
+        read = scanner_mod.FillTimes(latest={"T1": datetime(2026, 11, 1, tzinfo=UTC)},
+                                     oldest=datetime(2026, 11, 1, tzinfo=UTC))
+        reads = MagicMock(return_value=read)
+        monkeypatch.setattr(main, "get_fill_times", reads)
+        settings = dataclasses.replace(self._settings(True), rebalance_wait_days=days)
+        keep, fills = main._markets_always_kept(MagicMock(), settings, {"H1": object()}, True)
+        assert keep == frozenset({"H1", "T1"}) and fills is read
+        reads.assert_called_once()
+
+    def test_nothing_held_reads_no_fills(self, monkeypatch):
+        reads = MagicMock()
+        monkeypatch.setattr(main, "get_fill_times", reads)
+        keep, fills = main._markets_always_kept(MagicMock(), self._settings(True, 0.1), {}, True)
+        assert keep == frozenset() and fills is seller_mod.FILLS_NOT_READ
+        reads.assert_not_called()
+
+    def test_rebalancing_keeps_every_traded_market_and_hands_back_the_read(self, monkeypatch):
+        read = scanner_mod.FillTimes(
+            latest={"T1": datetime(2026, 11, 1, tzinfo=UTC), "H1": datetime(2026, 11, 2, tzinfo=UTC)},
+            oldest=datetime(2026, 11, 1, tzinfo=UTC))
+        reads = MagicMock(return_value=read)
+        monkeypatch.setattr(main, "get_fill_times", reads)
+        keep, fills = main._markets_always_kept(MagicMock(), self._settings(True, 0.1),
+                                                {"H1": object()}, True)
+        assert keep == frozenset({"H1", "T1"}) and fills is read
+        reads.assert_called_once()
+
+    def test_unreadable_fills_keep_everything(self, monkeypatch, caplog):
+        monkeypatch.setattr(main, "get_fill_times", lambda client: None)
+        with caplog.at_level(logging.INFO):
+            keep, fills = main._markets_always_kept(MagicMock(), self._settings(True, 0.1),
+                                                    {"H1": object()}, True)
+        assert keep is None and fills is None
+        assert any("Keeping every market this run" in m for m in caplog.messages)
+
+
+class TestMarketExclusion:
+    """A run never buys a market in an excluded category or tag, as either leg:
+    main._market_exclusion judges each market by its own series, the fetch
+    leaves such markets out, and _filter_markets_by_category takes out any the
+    fetch kept. It fails closed on a series the listing lacks."""
+
+    _LISTING = {
+        "KXSKI": ("Climate and Weather", ("Ski Resorts",)),
+        "KXBTC": ("Crypto", ("BTC",)),
+    }
+
+    @staticmethod
+    def _settings(**changes):
+        return config.LiveSettings(tier_floors=True, spread_band=(0.0, 1.0),
+                                   interval_discount=0.75, size_cap=0.20, **changes)
+
+    def test_no_filter_builds_no_test(self):
+        assert main._market_exclusion(self._settings(), self._LISTING) is None
+        markets = [SimpleNamespace(ticker="A", event_ticker="KXSKI-26DEC01")]
+        assert main._filter_markets_by_category(markets, None) is markets
+
+    def test_a_market_is_judged_by_its_own_series(self):
+        excluded = main._market_exclusion(
+            self._settings(exclude_tags=("Climate and Weather · Ski Resorts",)), self._LISTING)
+        assert excluded(SimpleNamespace(event_ticker="KXSKI-26DEC01")) is True
+        assert excluded(SimpleNamespace(event_ticker="KXBTC-26DEC01")) is False
+        # Fails closed: a series the listing lacks, or no event ticker
+        assert excluded(SimpleNamespace(event_ticker="KXNEW-26DEC01")) is True
+        assert excluded(SimpleNamespace(event_ticker="")) is True
+
+    def test_no_listing_excludes_every_market(self):
+        excluded = main._market_exclusion(self._settings(exclude_categories=("Crypto",)), None)
+        assert excluded(SimpleNamespace(event_ticker="KXBTC-26DEC01")) is True
+
+    def test_the_market_filter_keeps_order_and_logs(self, caplog):
+        excluded = main._market_exclusion(self._settings(exclude_categories=("Crypto",)),
+                                          self._LISTING)
+        markets = [SimpleNamespace(ticker=t, event_ticker=e) for t, e in
+                   (("S1", "KXSKI-1"), ("B1", "KXBTC-1"), ("S2", "KXSKI-2"))]
+        with caplog.at_level(logging.INFO):
+            kept = main._filter_markets_by_category(markets, excluded)
+        assert [m.ticker for m in kept] == ["S1", "S2"]
+        assert any(m.startswith("Category/tag filter: 2 of 3 markets left for the finder")
+                   for m in caplog.messages)
+
+    _UNLISTED = ("Category/tag filter: {n} open market(s) left out because their series is not "
+                 "in Kalshi's /series listing, so their category and tag are not known and may "
+                 "be ones this run excludes (series: {series})")
+
+    def _unlisted_lines(self, caplog):
+        return [(r.levelno, r.getMessage()) for r in caplog.records
+                if "/series listing" in r.getMessage()]
+
+    def test_markets_with_no_listed_series_are_named_in_one_warning(self, caplog):
+        # The fetch asks first and drops them, so the filter's list never held
+        # them; a market both asked about counts once, and the series with the
+        # most markets is named first
+        unlisted: dict = {}
+        excluded = main._market_exclusion(self._settings(exclude_categories=("Crypto",)),
+                                          self._LISTING, unlisted_out=unlisted)
+        market = lambda ticker, event: SimpleNamespace(ticker=ticker, event_ticker=event)  # noqa: E731
+        dropped_by_the_fetch = [market("N1", "KXAAA-1"), market("N2", "KXNEW-1"),
+                                market("N3", "KXNEW-1"), market("B1", "KXBTC-1")]
+        assert all(excluded(m) for m in dropped_by_the_fetch)
+        with caplog.at_level(logging.INFO):
+            kept = main._filter_markets_by_category(
+                [market("S1", "KXSKI-1"), market("N3", "KXNEW-1")], excluded, unlisted=unlisted)
+        assert [m.ticker for m in kept] == ["S1"]
+        assert self._unlisted_lines(caplog) == [
+            (logging.WARNING, self._UNLISTED.format(n=3, series="KXNEW, KXAAA"))]
+
+    def test_the_unlisted_warning_names_at_most_the_configured_number(self, caplog):
+        unlisted = {f"KX{i:02d}": {f"M{i}"}
+                    for i in range(config.CATEGORY_FILTER_MAX_NAMED_SERIES + 2)}
+        with caplog.at_level(logging.INFO):
+            main._filter_markets_by_category([], lambda m: True, unlisted=unlisted)
+        named = ", ".join(sorted(unlisted)[:config.CATEGORY_FILTER_MAX_NAMED_SERIES])
+        assert self._unlisted_lines(caplog) == [
+            (logging.WARNING, self._UNLISTED.format(n=len(unlisted), series=f"{named}, and 2 more"))]
+
+    def test_no_unlisted_warning_when_every_series_is_listed_or_none_is(self, caplog):
+        # With no listing at all the pair filter's own WARNING says so: naming
+        # every open market's series here would say nothing more
+        for listing in (self._LISTING, None, {}):
+            unlisted: dict = {}
+            excluded = main._market_exclusion(self._settings(exclude_categories=("Crypto",)),
+                                              listing, unlisted_out=unlisted)
+            with caplog.at_level(logging.INFO):
+                main._filter_markets_by_category(
+                    [SimpleNamespace(ticker="B1", event_ticker="KXBTC-1")], excluded,
+                    unlisted=unlisted)
+            assert unlisted == {}
+        assert self._unlisted_lines(caplog) == []
+
+    @pytest.mark.parametrize("mode", ["prod", "dev"])
+    def test_a_run_warns_of_the_markets_the_fetch_dropped_for_no_listed_series(
+        self, monkeypatch, caplog, mode,
+    ):
+        # End to end: the fetch asks the run's own test and returns none of
+        # them, and the run still says how many it left out
+        settings = self._settings(exclude_categories=("Crypto",))
+        new = SimpleNamespace(ticker="N1", event_ticker="KXNEW-1",
+                              exchange_index=DEFAULT_EXCHANGE_INDEX)
+
+        def fetch(client, inactive_shards=None, **kwargs):
+            """Ask the run's test of one market with no listed series, and leave it out."""
+            assert kwargs["excluded"](new) is True
+            kwargs["ingest_out"].update(read=1, read_shards={DEFAULT_EXCHANGE_INDEX},
+                                        never_paired=1)
+            return []
+
+        _seed_series_listing(self._LISTING)
+        monkeypatch.setattr(main, "fetch_open_events_with_markets", fetch)
+        monkeypatch.setattr(main, "fetch_shard_statuses", lambda client: None)
+        monkeypatch.setattr(main, "get_held_positions", _held_positions())
+        monkeypatch.setattr(main, "read_account_balance",
+                            lambda client: _account(MIN_BALANCE_CENTS * 10))
+        monkeypatch.setattr(main, "write_dev_simulation", lambda *a, **k: "dev_sim.xlsx")
+        with caplog.at_level(logging.INFO):
+            if mode == "prod":
+                code = main._run_prod(MagicMock(), _args(), settings)
+            else:
+                code = main._run_dev(
+                    MagicMock(), SimpleNamespace(sandbox_balance=1000.0, max_horizon_days=None),
+                    settings)
+        assert code == EXIT_OK
+        assert self._unlisted_lines(caplog) == [
+            (logging.WARNING, self._UNLISTED.format(n=1, series="KXNEW"))]
+
+    def test_an_excluded_later_market_forms_no_pair(self):
+        # The pair filter files a pair by its earlier market only; leaving out
+        # an excluded later market means that pair is never formed at all
+        early = scanner_mod._market_from_dict({
+            "ticker": "BTC-MAR01", "event_ticker": "KXBTC-26MAR01",
+            "title": "Will BTC exceed $80k by March 1, 2026?", "status": "active",
+            "close_time": "2026-03-01T00:00:00Z", "yes_ask_dollars": "0.20",
+            "no_ask_dollars": "0.80"}, "Bitcoin record")
+        late = scanner_mod._market_from_dict({
+            "ticker": "BTC-MAR11", "event_ticker": "KXSKI-26MAR11",
+            "title": "Will BTC exceed $80k by March 11, 2026?", "status": "active",
+            "close_time": "2026-03-11T00:00:00Z", "yes_ask_dollars": "0.70",
+            "no_ask_dollars": "0.30"}, "Bitcoin record")
+        settings = self._settings(exclude_tags=("Ski Resorts",))
+        found = scanner_mod.find_time_series_pairs(MagicMock(), held_tickers=set(),
+                                                   markets=[early, late], settings=settings)
+        assert [(p.market_a.ticker, p.market_b.ticker) for p in found] == [
+            ("BTC-MAR01", "BTC-MAR11")]
+        kept = main._filter_markets_by_category(
+            [early, late], main._market_exclusion(settings, self._LISTING))
+        assert scanner_mod.find_time_series_pairs(MagicMock(), held_tickers=set(),
+                                                  markets=kept, settings=settings) == []

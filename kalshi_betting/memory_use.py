@@ -77,7 +77,7 @@ def log_peak_rss(label: str, detail: str = "", *,
 
     The line reads "Peak RSS <label>: <n> MiB", followed by " (<detail>)"
     when a detail is given, for example "Peak RSS after the market fetch:
-    412 MiB (183204 markets kept)". It is logged at INFO, or at WARNING,
+    412 MiB (158391 markets read, 84493 kept)". It is logged at INFO, or at WARNING,
     naming the limit, when warn_mib is given and the peak is at or above
     it. When the peak cannot be read, one INFO line per process says so
     and later calls log nothing. Never raises.
@@ -86,7 +86,7 @@ def log_peak_rss(label: str, detail: str = "", *,
         label (str): Where in the run the line is logged, e.g. "after the
             market fetch". Plain ASCII.
         detail (str): Optional extra fact shown in brackets after the
-            figure, e.g. "183204 markets kept". Plain ASCII; empty for none.
+            figure, e.g. "158391 markets read, 84493 kept". Plain ASCII; empty for none.
         warn_mib (float | None): The peak, in MiB, at or above which the
             line is a WARNING. None (the default) never warns.
 
