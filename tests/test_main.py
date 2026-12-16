@@ -321,8 +321,8 @@ class TestNoPairsMsg:
         skipped = main._no_pairs_msg(settings=settings, time_series_searched=False)
         # The whole message: the not-searched clause, and nothing after it
         assert skipped == (
-            "No qualifying pairs found (time-series: not searched this run, because a "
-            "held market could not be identified (see the ERROR above)).")
+            "No qualifying pairs found (time-series: not searched this run, because the "
+            "run could not tell which ladders the account holds (see the ERROR above)).")
         assert config.describe_time_series_rule(True, (0.0, 1.0)) not in skipped
         # A run that searched names its rule in the same place, the clause's end
         assert searched.startswith("No qualifying pairs found (time-series: both legs worded")
@@ -6031,8 +6031,8 @@ class TestRunProdHeldLadders:
         # does not describe a time-series rule the run never applied
         [line] = [r.getMessage() for r in caplog.records
                   if r.getMessage().startswith("No qualifying pairs found")]
-        assert ("time-series: not searched this run, because a held market could not "
-                "be identified") in line
+        assert ("time-series: not searched this run, because the run could not tell which "
+                "ladders the account holds") in line
         assert "worded as cumulative deadlines" not in line
 
 
@@ -6556,10 +6556,12 @@ class TestRunProdAddsToHeldPairs:
             return held
 
         monkeypatch.setattr(main, "get_held_positions", cut_short)
+        # A held market missing from the list would have an unknown ladder, so
+        # the run buys no time-series pair at all (SW-08) and exits 40
         results, seen = self._dry_run(self._client(monkeypatch), monkeypatch, caplog,
-                                      add_on=True)
-        assert self._traded(results) == {self._MAIN}
-        assert seen["held_pairs"] == [] and seen["ts"] == [{}]
+                                      add_on=True, expected_code=EXIT_TIME_SERIES_SKIPPED)
+        assert self._traded(results) == set()
+        assert seen["held_pairs"] == [] and seen["ts"] == []
         assert self._warned(caplog) == [
             "Not adding to held pairs this run: the list of the account's positions was "
             "cut short, so a held market may be missing from it"]
@@ -6742,21 +6744,17 @@ class TestRunProdAddsToHeldPairs:
                "cash alone ($10249.00) this run, as if no position were held",
          "Kalshi's value of the open positions could not be read, so the portfolio "
          "value counts only the cash"),
-        (1_000_000, "Kalshi's value of the open positions ($10000.00) is not used: that "
-                    "is more than the 63 contract(s) held can be worth at $1.00 each — "
-                    "sizing on cash alone ($10249.00) this run, as if no position were held",
-         "Kalshi's value of the open positions was refused, so the portfolio value "
-         "counts only the cash"),
-    ], ids=["not read", "refused"])
+    ], ids=["not read"])
     def test_an_unread_or_refused_positions_value_means_no_add_on(
             self, monkeypatch, caplog, positions_value, why, cause):
         """
-        Pins that a run which holds positions but could not count Kalshi's
-        value of them (not read, or refused as more than the 63 contracts held
-        can be worth) adds to no held pair: an add-on is sized on the
+        Pins that a run which holds positions but could not read Kalshi's
+        value of them adds to no held pair: an add-on is sized on the
         portfolio value, which then leaves out what the account holds. One
         WARNING names the cause, held_pairs is never called, the time-series
         finder is handed no pair, and the main pair still trades on the cash.
+        A value refused as more than the contracts held can be worth stops
+        every time-series pair as well (the next test).
         """
         results, seen = self._dry_run(
             self._client(monkeypatch, positions_value=positions_value), monkeypatch, caplog,
@@ -6771,13 +6769,43 @@ class TestRunProdAddsToHeldPairs:
                 in caplog.text)
         assert "adds to" not in caplog.text
 
-    @pytest.mark.parametrize("positions_value", [None, 1_000_000], ids=["not read", "refused"])
+    @pytest.mark.parametrize("include_held_position, held_rows",
+                             [(True, _HELD_TS_PAIR), (False, ())],
+                             ids=["holding 63 contracts", "holding nothing"])
+    def test_a_value_the_contracts_cannot_back_means_no_add_on_and_no_pair(
+            self, monkeypatch, caplog, include_held_position, held_rows):
+        """
+        Pins that a value refused as more than the contracts held can be
+        worth ($10,000.00 against 63 contracts, or against none) adds to no
+        held pair and buys no time-series pair at all (SW-08): the list of
+        the account's positions may leave out a market the account holds,
+        whose ladder the run would not know. The run exits 40, and the
+        add-on step's one WARNING names that refusal.
+        """
+        client = self._client(monkeypatch, positions_value=1_000_000,
+                              include_held_position=include_held_position,
+                              held_rows=held_rows)
+        results, seen = self._dry_run(client, monkeypatch, caplog, add_on=True,
+                                      expected_code=EXIT_TIME_SERIES_SKIPPED)
+        assert self._traded(results) == set()
+        assert seen["held_pairs"] == [] and seen["ts"] == []
+        assert self._warned(caplog) == [
+            "Not adding to held pairs this run: Kalshi's value of the open positions was "
+            "more than the contracts listed could be worth, so a held market may be "
+            "missing from the list"]
+        assert ("No time-series pair this run: Kalshi's value of the open positions was more "
+                "than the contracts in the list of the account's positions could be worth"
+                in caplog.text)
+
+    @pytest.mark.parametrize("positions_value", [None], ids=["not read"])
     def test_holding_nothing_the_add_on_check_says_nothing(self, monkeypatch, caplog,
                                                            positions_value):
         """
         Pins that a run holding nothing logs no "Not adding to held pairs"
-        WARNING when Kalshi's value of the positions was not read or refused:
-        there is no held pair to leave out, so held_pairs runs over nothing.
+        WARNING when Kalshi's value of the positions was not read: there is
+        no held pair to leave out, so held_pairs runs over nothing. (Holding
+        nothing, any value above 0 is refused as more than the contracts held
+        can be worth, which stops every time-series pair: the test above.)
         """
         client = self._client(monkeypatch, positions_value=positions_value,
                               include_held_position=False, held_rows=())
@@ -8028,7 +8056,9 @@ class TestRunProdSellsInADryRun:
         monkeypatch.setattr(main, "get_held_positions", cut_short)
         code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
                                           sell_at=0.80)
-        assert code == EXIT_OK
+        # Nor is any time-series pair bought (SW-08), so the run exits 40
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert seen["ts"] == []
         assert seen["plan_sales"] == [] and report.sales == []
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert ("Not selling this run: the list of the account's positions was cut short"
@@ -8186,8 +8216,8 @@ class TestRunProdSellsLive:
     def test_a_listing_cut_short_after_the_sales_keeps_their_ladder_blocked(
             self, monkeypatch, caplog):
         # The sale filled, but the listing read after it stopped early: a
-        # market it left out may still be held, so every market held before
-        # the sales counts as held still, and adding to held pairs is off
+        # market it left out may still be held, so adding to held pairs is
+        # off and no time-series pair is bought at all (SW-08)
         exchange = _SellExchange(monkeypatch, held_rows=_SELL_ROWS, before=self._BEFORE,
                                  after=_AFTER_SALE_BALANCE)
         real_positions = main.get_held_positions
@@ -8203,12 +8233,11 @@ class TestRunProdSellsLive:
         monkeypatch.setattr(main, "get_held_positions", second_read_cut_short)
         code, seen, _report = _run_selling(exchange, monkeypatch, caplog, dry_run=False,
                                            sell_at=0.80, rebalance=True)
-        assert code == EXIT_OK
+        assert code == EXIT_TIME_SERIES_SKIPPED
         assert len(reads) == 2 and reads[1] == {}
-        [ladders] = seen["ladders"]
-        assert ("event", "EVS-SELL-EARLY") in ladders and ("event", "EVS-SELL-LATE") in ladders
-        for blocked, _markets, add_on_pairs in seen["ts"]:
-            assert _SELL_TICKERS <= blocked and not add_on_pairs
+        assert seen["ts"] == [] and seen["ladders"] == []
+        assert any(m.startswith("No time-series pair this run: the list of the account's "
+                                "positions was cut short") for m in _messages(caplog))
         assert ("Not adding to held pairs this run: the list of the account's positions was "
                 "cut short, so a held market may be missing from it") in _messages(caplog)
 
@@ -8537,7 +8566,8 @@ class TestRunProdSellsLive:
         code, _seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=False,
                                            sell_at=0.80)
         assert exchange.ledger[_TICKER_SELL_EARLY] == 30
-        assert code == EXIT_OK
+        # A listing cut short buys no time-series pair either (SW-08)
+        assert code == EXIT_TIME_SERIES_SKIPPED
         assert [r.status for r in report.sales] == ["not_sold"]
         assert not [r for r in caplog.records if r.levelno >= logging.CRITICAL]
         assert main_sleeps == list(config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS)
@@ -9041,21 +9071,22 @@ class TestRunProdTrimsInADryRun:
         [ladders] = seen["ladders"]
         assert ("event", "EVS-SELL-EARLY") in ladders
 
-    @pytest.mark.parametrize("before, why", [
+    @pytest.mark.parametrize("before, why, expected_code", [
         ({k: v for k, v in _TRIM_BEFORE.items() if k != "portfolio_value"},
-         "could not be read"),
-        # $70.00 is more than the 60 contracts held can be worth at $1 each
-        ({**_TRIM_BEFORE, "portfolio_value": 7_000}, "was refused"),
-        ({**_TRIM_BEFORE, "portfolio_value": 0}, "is $0.00"),
+         "could not be read", EXIT_OK),
+        # $70.00 is more than the 60 contracts held can be worth at $1 each,
+        # which also stops every time-series pair (SW-08): exit 40
+        ({**_TRIM_BEFORE, "portfolio_value": 7_000}, "was refused", EXIT_TIME_SERIES_SKIPPED),
+        ({**_TRIM_BEFORE, "portfolio_value": 0}, "is $0.00", EXIT_OK),
     ], ids=["not read", "refused", "zero"])
     def test_a_value_that_leaves_the_positions_out_trims_nothing(self, monkeypatch, caplog,
-                                                                 before, why):
+                                                                 before, why, expected_code):
         # A trim grows as the value it is sized on shrinks, so no trim is
         # planned and the fills are not read
         exchange = _trim_exchange(monkeypatch, before=before)
         code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
                                           rebalance=True)
-        assert code == EXIT_OK
+        assert code == expected_code
         assert [w for w in _warning_lines(caplog) if w.startswith("Not trimming")] == [
             f"Not trimming this run: Kalshi's value of the open positions {why}, and a trim "
             "sized on a value that leaves them out would sell too much"]
@@ -9177,7 +9208,9 @@ class TestRunProdTrimsInADryRun:
         monkeypatch.setattr(main, "get_held_positions", cut_short)
         code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
                                           rebalance=True)
-        assert code == EXIT_OK
+        # Nor is any time-series pair bought (SW-08), so the run exits 40
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert seen["ts"] == []
         assert [w for w in _warning_lines(caplog) if w.startswith("Not trimming")] == [
             "Not trimming this run: the list of the account's positions was cut short"]
         # No fills read: nothing held, or the list was cut short
@@ -11405,6 +11438,338 @@ class TestRunProdTimeSeriesSkippedCode:
             assert ret.value.id in {"clean_exit", "EXIT_TRADES_NEED_ATTENTION"}, ret.value.id
 
 
+class TestUntrustedPositionsBuyNoPair:
+    """
+    A production run buys no time-series pair when the list of the account's
+    positions cannot be trusted (SW-08): when it was cut short, at the start
+    or when read back after the run's sales, or when Kalshi's value of the
+    open positions is more than the listed contracts can be worth, at either
+    value check. Such a list may leave out a market the account holds, whose
+    ladder the run would then not know, so it could open a second trade on a
+    held ladder. The run asks the time-series finder nothing, sizes nothing,
+    logs one ERROR saying why and exits EXIT_TIME_SERIES_SKIPPED, as when a
+    held market cannot be identified; a sale that needs a person still wins
+    with EXIT_TRADES_NEED_ATTENTION. A value refused for any other reason
+    sizes on the cash alone and still buys.
+    """
+
+    _CUT_SHORT = ("No time-series pair this run: the list of the account's positions was "
+                  "cut short, so the account may hold a market the list leaves out, and the "
+                  "run cannot tell which questions it already has a trade on")
+    _UNBACKED = ("No time-series pair this run: Kalshi's value of the open positions was more "
+                 "than the contracts in the list of the account's positions could be worth, so "
+                 "the account may hold a market the list leaves out, and the run cannot tell "
+                 "which questions it already has a trade on")
+
+    @staticmethod
+    def _run(monkeypatch, caplog, *, listings, values, sale_status=None, dry_run=False,
+             rebalance=False, sold=None):
+        """
+        Run _run_prod with every request stubbed and return what it did.
+
+        The time-series finder, when the run asks it, finds make_spec()'s pair,
+        and the run trades it. Every market held at the start is identified,
+        each in an event of its own.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): For the stand-ins.
+            caplog (pytest.LogCaptureFixture): Captures the run's log.
+            listings (list): The positions listings the run reads, in order:
+                each a (ticker -> signed contract count, read to its end?)
+                tuple; the last one is served again once they run out.
+            values (list): Kalshi's value of the open positions, in cents, for
+                each balance read in order, beside $1,000.00 of cash; the last
+                one is served again once they run out.
+            sale_status (str | None): Keyword-only. None: the run sells
+                nothing. Otherwise the run's sell level picks _helper_sale's
+                sale (30 YES on SELL-A, 30 NO on SELL-B), which ends with this
+                status, recording all 30 sold on each when "sold".
+            dry_run (bool): Keyword-only. Run as --dry-run.
+            rebalance (bool): Keyword-only. Turn rebalancing on (no fills read).
+            sold (int | None): Keyword-only. Contracts the sale records sold on
+                each market, in place of the count its status gives.
+
+        Returns:
+            tuple[int, list, dict]: The exit code, the keywords of each call to
+                the time-series finder, and what the stand-ins saw:
+                "compute_trade" (the portfolio value and cash it sized on) and
+                "sale_plans" (the plans sent to sale, when sale_status is given).
+        """
+        spec = make_spec()
+        ts_calls: list = []
+        seen: dict = {}
+        settings = live_settings()
+        listing_reads = iter(listings)
+        value_reads = iter(values)
+        last: dict = {}
+
+        def held_positions(client, *, complete_out=None):
+            """Serve the next positions listing."""
+            last["listing"] = next(listing_reads, last.get("listing"))
+            counts, complete = last["listing"]
+            if complete_out is not None:
+                complete_out["complete"] = complete
+            return {ticker: scanner_mod.HeldPosition(ticker, n, None, None)
+                    for ticker, n in counts.items()}
+
+        def balance(client):
+            """Serve the next balance read."""
+            last["value"] = next(value_reads, last.get("value"))
+            return _account(100_000, last["value"])
+
+        def resolve(client, markets, held, *, labels_out=None):
+            """Identify every market held at the start, each in an event of its own."""
+            labels_out.update({ticker: frozenset({("event", f"EV-{ticker}")})
+                               for ticker in held})
+            return frozenset().union(*labels_out.values())
+
+        def time_series(*args, **kwargs):
+            """Record the call's keywords, then find make_spec()'s pair."""
+            ts_calls.append(kwargs)
+            return [spec.pair]
+
+        def sized(pair, value, *, settings, cash_cents):
+            seen["compute_trade"] = (value, cash_cents)
+            return spec
+
+        monkeypatch.setattr(main, "read_account_balance", balance)
+        monkeypatch.setattr(main, "get_held_positions", held_positions)
+        monkeypatch.setattr(main, "resolve_held_ladders", resolve)
+        monkeypatch.setattr(main, "_markets_always_kept",
+                            lambda client, settings, held, complete: (None, None))
+        if sale_status is not None:
+            count = sold if sold is not None else 30 if sale_status == "sold" else 0
+            sale = _helper_sale(sale_status, {"SELL-A": count, "SELL-B": count})
+            monkeypatch.setattr(main, "plan_sales",
+                                lambda client, positions, labels, by_ticker, *, settings, now,
+                                fee_multipliers: [sale.plan])
+
+            def sell(client, plans, *, dry_run):
+                """Record the plans sent to sale, then report the sale."""
+                seen["sale_plans"] = list(plans)
+                return [sale] if plans else []
+
+            monkeypatch.setattr(main, "sell_positions", sell)
+            settings = dataclasses.replace(settings, sell_at=0.80)
+        else:
+            monkeypatch.setattr(main, "plan_sales", lambda *a, **k: [])
+            monkeypatch.setattr(main, "sell_positions", lambda client, plans, *, dry_run: [])
+        if rebalance:
+            settings = dataclasses.replace(settings, rebalance=True)
+        monkeypatch.setattr(main, "fetch_shard_statuses", lambda client: None)
+        monkeypatch.setattr(main, "fetch_open_events_with_markets",
+                            _fake_fetch(_stub_ingest()))
+        monkeypatch.setattr(main, "filter_markets_within_horizon", lambda m, d: m)
+        monkeypatch.setattr(main, "find_time_series_pairs", time_series)
+        monkeypatch.setattr(main, "enrich_with_orderbook_prices",
+                            lambda client, pairs, value, *, settings, cash_cents: pairs)
+        monkeypatch.setattr(main, "compute_trade", sized)
+        monkeypatch.setattr(main, "select_portfolio",
+                            lambda specs, cash, *, held_ladders: specs)
+        monkeypatch.setattr(main, "pre_execution_check",
+                            lambda client, portfolio, *, settings: portfolio)
+        monkeypatch.setattr(main, "ensure_shard_collateral",
+                            lambda client, portfolio, balances, statuses, *, dry_run: portfolio)
+        monkeypatch.setattr(main, "execute_trades", lambda client, portfolio, *, dry_run: [
+            TradeResult(spec=s, status="simulated" if dry_run else "executed")
+            for s in portfolio])
+        monkeypatch.setattr(main, "append_to_prod_log",
+                            lambda *a, **k: pathlib.Path("/fake/trade_log.xlsx"))
+        monkeypatch.setattr(main, "load_series_categories",
+                            lambda client: {"KXNOTLISTED": ("Other", ())})
+        with caplog.at_level(logging.INFO):
+            code = main._run_prod(MagicMock(), _args(dry_run=dry_run), settings)
+        return code, ts_calls, seen
+
+    @staticmethod
+    def _errors(caplog) -> list:
+        """The run's ERROR lines, as logged."""
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+
+    @pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "live"])
+    def test_a_listing_cut_short_at_the_start_buys_no_pair(self, monkeypatch, caplog, dry_run):
+        # The listing stopped early: HELD-X is listed, but another held market
+        # may not be, and its ladder would then be unknown
+        code, ts_calls, seen = self._run(monkeypatch, caplog, dry_run=dry_run,
+                                         listings=[({"HELD-X": 1.0}, False)], values=[0])
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert ts_calls == [] and "compute_trade" not in seen
+        assert self._errors(caplog) == [self._CUT_SHORT]
+        assert ("No qualifying pairs found (time-series: not searched this run, because the "
+                "run could not tell which ladders the account holds (see the ERROR above)).")\
+            in caplog.text
+
+    @pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "live"])
+    def test_a_value_the_listed_contracts_cannot_back_buys_no_pair(
+            self, monkeypatch, caplog, dry_run):
+        # $5.00 of positions, but the list shows one contract, worth at most $1.00
+        code, ts_calls, seen = self._run(monkeypatch, caplog, dry_run=dry_run,
+                                         listings=[({"HELD-X": 1.0}, True)], values=[500])
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert ts_calls == [] and "compute_trade" not in seen
+        assert self._errors(caplog) == [self._UNBACKED]
+
+    def test_holding_nothing_any_value_above_zero_buys_no_pair(self, monkeypatch, caplog):
+        code, ts_calls, _ = self._run(monkeypatch, caplog, listings=[({}, True)], values=[1])
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert ts_calls == []
+        assert self._errors(caplog) == [self._UNBACKED]
+
+    def test_a_value_the_listed_contracts_back_buys(self, monkeypatch, caplog):
+        # Control: the same account whose list shows enough contracts trades
+        code, ts_calls, seen = self._run(monkeypatch, caplog,
+                                         listings=[({"HELD-X": 5.0}, True)], values=[500])
+        assert code == EXIT_OK
+        assert len(ts_calls) == 1
+        assert seen["compute_trade"] == (100_500, 100_000)
+        assert self._errors(caplog) == []
+
+    @pytest.mark.parametrize("counts", [{"HELD-X": None}, {"HELD-X": 1.0, "HELD-Y": None}],
+                             ids=["one unreadable", "one of two unreadable"])
+    def test_a_value_refused_for_an_unreadable_count_still_buys(
+            self, monkeypatch, caplog, counts):
+        # A count that cannot be read refuses the value, but every held
+        # market is listed, so the run sizes on the cash alone and buys
+        code, ts_calls, seen = self._run(monkeypatch, caplog,
+                                         listings=[(counts, True)], values=[500])
+        assert code == EXIT_OK
+        assert len(ts_calls) == 1
+        assert seen["compute_trade"] == (100_000, 100_000)
+        assert self._errors(caplog) == []
+
+    def test_a_listing_cut_short_after_the_sales_buys_no_pair(self, monkeypatch, caplog):
+        # The listing read at the start is whole; the one read back after the
+        # sale stops early, so a held market may be missing from it
+        code, ts_calls, seen = self._run(
+            monkeypatch, caplog, sale_status="sold", values=[6_000, 0],
+            listings=[({"SELL-A": 30.0, "SELL-B": -30.0}, True), ({}, False)])
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert ts_calls == [] and "compute_trade" not in seen
+        assert self._errors(caplog) == [self._CUT_SHORT]
+
+    def test_a_value_unbacked_after_the_sales_buys_no_pair(self, monkeypatch, caplog):
+        # At the start 61 contracts back $61.00. The sale sells 60 of them, and
+        # the list read after it is whole but shows nothing: HELD-X, never
+        # sold, is missing from it. The value read then has fallen, to $60.50,
+        # yet that is more than even the 60 contracts just sold can be worth
+        code, ts_calls, seen = self._run(
+            monkeypatch, caplog, sale_status="sold", values=[6_100, 6_050],
+            listings=[({"SELL-A": 30.0, "SELL-B": -30.0, "HELD-X": 1.0}, True), ({}, True)])
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert ts_calls == [] and "compute_trade" not in seen
+        assert self._errors(caplog) == [self._UNBACKED]
+
+    def test_a_value_that_did_not_fall_and_is_unbacked_after_the_sales_buys_no_pair(
+            self, monkeypatch, caplog):
+        # At the start 61 contracts back $40.00. The sale sells the pair's 60,
+        # and the list read after it is whole but shows nothing: HELD-X, never
+        # sold, is missing from it. The value read then ($70.00) did not fall,
+        # which alone refuses it, and it is more than even the 60 contracts
+        # just sold can be worth, so the list may leave a held market out
+        code, ts_calls, seen = self._run(
+            monkeypatch, caplog, sale_status="sold", values=[4_000, 7_000],
+            listings=[({"SELL-A": 30.0, "SELL-B": -30.0, "HELD-X": 1.0}, True), ({}, True)])
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert ts_calls == [] and "compute_trade" not in seen
+        assert self._errors(caplog) == [self._UNBACKED]
+        assert any("yet it is not below the $40.00 it was before them" in m
+                   for m in _messages(caplog))
+
+    @pytest.mark.parametrize("sold, after, value", [
+        (30, {}, 4_000),
+        (10, {"SELL-A": 20.0, "SELL-B": -20.0}, 4_500),
+    ], ids=["the whole pair sold", "a third of each side sold"])
+    def test_a_value_that_lags_the_sales_still_buys(self, monkeypatch, caplog, sold, after,
+                                                    value):
+        # Kalshi's value has not caught up with the sale: it reads as before,
+        # more than the contracts left can be worth, but within them and the
+        # contracts just sold. It is refused as not below the value before
+        # the sales, the run sizes on the cash alone, and it still buys
+        code, ts_calls, seen = self._run(
+            monkeypatch, caplog, sale_status="sold", sold=sold, values=[value, value],
+            listings=[({"SELL-A": 30.0, "SELL-B": -30.0}, True), (after, True)])
+        assert code == EXIT_OK
+        assert len(ts_calls) == 1
+        assert seen["compute_trade"] == (100_000, 100_000)
+        assert self._errors(caplog) == []
+
+    def test_a_value_unbacked_at_the_start_buys_no_pair_though_backed_after_the_sales(
+            self, monkeypatch, caplog):
+        # $100.00 of positions against the 60 contracts listed at the start;
+        # after the sale nothing is held and the value reads $0. The listing
+        # at the start may have left out a held market, so no pair is bought
+        # this run, and the take-profit sale still goes ahead
+        code, ts_calls, seen = self._run(
+            monkeypatch, caplog, sale_status="sold", values=[10_000, 0],
+            listings=[({"SELL-A": 30.0, "SELL-B": -30.0}, True), ({}, True)])
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert ts_calls == [] and "compute_trade" not in seen
+        assert self._errors(caplog) == [self._UNBACKED]
+        assert [plan.title for plan in seen["sale_plans"]] == ["Q"]
+
+    def test_a_listing_with_no_word_on_whether_it_is_whole_buys_no_pair(
+            self, monkeypatch, caplog):
+        # A listing that does not say it was read to its end counts as cut short
+        code, ts_calls, _ = self._run(monkeypatch, caplog,
+                                      listings=[({"HELD-X": 1.0}, None)], values=[0])
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert ts_calls == []
+        assert self._errors(caplog) == [self._CUT_SHORT]
+
+    def test_a_value_backed_after_the_sales_buys(self, monkeypatch, caplog):
+        # Control: the same sale, the value after it within what is left
+        code, ts_calls, seen = self._run(
+            monkeypatch, caplog, sale_status="sold", values=[6_000, 100],
+            listings=[({"SELL-A": 30.0, "SELL-B": -30.0, "HELD-X": 1.0}, True),
+                      ({"HELD-X": 1.0}, True)])
+        assert code == EXIT_OK
+        assert len(ts_calls) == 1
+        assert self._errors(caplog) == []
+
+    def test_a_sale_needing_a_person_still_wins(self, monkeypatch, caplog):
+        # The sale's outcome is unknown and the listing after it was cut
+        # short: no pair is bought, and the sale's code wins
+        code, ts_calls, _ = self._run(
+            monkeypatch, caplog, sale_status="manual_review", values=[6_000, 0],
+            listings=[({"SELL-A": 30.0, "SELL-B": -30.0}, True), ({}, False)])
+        assert code == EXIT_TRADES_NEED_ATTENTION
+        assert ts_calls == []
+        assert self._CUT_SHORT in self._errors(caplog)
+
+    def test_the_add_on_warning_names_the_unbacked_value(self, monkeypatch, caplog):
+        # With rebalancing on, the add-on step says why it adds nothing in
+        # the same words, not as "could not be looked up"
+        code, ts_calls, _ = self._run(monkeypatch, caplog, rebalance=True,
+                                      listings=[({"HELD-X": 1.0}, True)], values=[500])
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert ("Not adding to held pairs this run: Kalshi's value of the open positions was "
+                "more than the contracts listed could be worth, so a held market may be "
+                "missing from the list") in caplog.text
+        assert "could not be looked up" not in caplog.text
+
+    def test_the_add_on_warning_names_a_listing_cut_short(self, monkeypatch, caplog):
+        code, ts_calls, _ = self._run(monkeypatch, caplog, rebalance=True,
+                                      listings=[({"HELD-X": 1.0}, False)], values=[0])
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert ("Not adding to held pairs this run: the list of the account's positions was "
+                "cut short, so a held market may be missing from it") in caplog.text
+        assert "could not be looked up" not in caplog.text
+
+    def test_the_refusal_comes_after_the_sales_rebuild_the_held_ladders(self):
+        # The sales' read-back rebuilds held_ladders; the refusal must come
+        # after the last place that does, or the rebuild would undo it
+        tree = ast.parse(inspect.getsource(main._run_prod).lstrip())
+        rebuilds = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "held_ladders"
+                            for t in n.targets)
+                    and not (isinstance(n.value, ast.Constant) and n.value.value is None)]
+        refusals = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                    and isinstance(n.test, ast.Compare)
+                    and isinstance(n.test.left, ast.Name) and n.test.left.id == "untrusted"]
+        assert len(refusals) == 1
+        assert max(rebuilds) < refusals[0].lineno
+
+
 class TestSizesOnPortfolioValue:
     """
     A production run sizes every Kelly fraction on the portfolio value — the
@@ -11894,12 +12259,82 @@ class TestPositionsValueCheck:
             "of 1 held market(s) could not be read — sizing on cash alone ($100.00) this "
             "run, as if no position were held"]
 
+    @pytest.mark.parametrize("value, counts, kwargs, expected", [
+        (6_001, (30.0, -30.0), {}, ["unbacked"]),
+        (1, (), {}, ["unbacked"]),
+        (500, (1.0,), {"value_before_sales": 6_000}, ["unbacked"]),
+        (6_000, (30.0, -30.0), {}, []),
+        (0, (), {}, []),
+        (None, (1.0,), {}, []),
+        (6_001, (30.0, None), {}, []),
+        (6_001, (30.0, -30.0), {"listing_complete": False}, []),
+        (6_001, (30.0, -30.0), {"not_shown": ["HELD-0"]}, ["unbacked"]),
+        (6_000, (30.0, -30.0), {"not_shown": ["HELD-0"]}, []),
+        (6_001, (30.0, -30.0), {"value_before_sales": 6_001}, ["unbacked"]),
+        (6_000, (30.0, -30.0), {"value_before_sales": 6_000}, []),
+        (6_100, (30.0, -30.0), {"contracts_sold": 1.0}, []),
+        (6_101, (30.0, -30.0), {"contracts_sold": 1.0}, ["unbacked"]),
+        (math.nan, (1.0,), {}, ["unbacked"]),
+        (500, (math.nan,), {}, ["unbacked"]),
+    ], ids=["over the bound", "holding nothing", "over the bound after sales", "at the bound",
+            "zero", "unread", "unreadable count", "cut short",
+            "a sale not shown, over the bound", "a sale not shown, at the bound",
+            "not below the value before the sales, over the bound",
+            "not below the value before the sales, at the bound",
+            "at the bound with the contracts sold", "over it with the contracts sold",
+            "a value that is not a number", "a count that is not a number"])
+    def test_a_value_the_listed_contracts_cannot_back_is_reported_whatever_refuses_it(
+            self, value, counts, kwargs, expected):
+        # why_out gets "unbacked" whenever a listing read to its end, with
+        # every count readable, cannot back the value, even when another
+        # reason refuses it first: the listing may then leave out a held
+        # market, so the run buys no time-series pair
+        held = {f"HELD-{i}": scanner_mod.HeldPosition(f"HELD-{i}", count, None, None)
+                for i, count in enumerate(counts)}
+        complete = kwargs.pop("listing_complete", True)
+        why: list = []
+        main._checked_positions_value(10_000, value, held, complete, why_out=why, **kwargs)
+        assert why == expected
+
+    @pytest.mark.parametrize("value, count", [(math.nan, 1.0), (500, math.nan)],
+                             ids=["value", "count"])
+    def test_a_number_that_is_not_a_number_is_refused(self, value, count):
+        held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", count, None, None)}
+        assert main._checked_positions_value(10_000, value, held, True) is None
+
+    def test_the_warning_names_the_contracts_the_sales_sold(self, caplog):
+        held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", 20.0, None, None)}
+        with caplog.at_level(logging.WARNING):
+            assert main._checked_positions_value(
+                100_000, 6_100, held, True, contracts_sold=40.0) is None
+        assert self._warnings(caplog) == [
+            "Kalshi's value of the open positions ($61.00) is not used: that is more than "
+            "the 20 contract(s) held and the 40 this run's sales sold can be worth at $1.00 "
+            "each — sizing on cash alone ($1000.00) this run, as if no position were held"]
+
+    def test_value_after_sales_hands_on_the_contracts_sold(self):
+        held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", 1.0, None, None)}
+        why: list = []
+        assert main._value_after_sales(10_000, 500, held, True, [], contracts_sold=4.0,
+                                       why_out=why) == (500, 10_500)
+        assert why == []
+
+    def test_value_after_sales_hands_on_why_out(self):
+        held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", 1.0, None, None)}
+        why: list = []
+        assert main._value_after_sales(10_000, 500, held, True, [], why_out=why) == (
+            None, 10_000)
+        assert why == ["unbacked"]
+
     def test_a_refused_value_sizes_on_the_cash_alone(self, monkeypatch, caplog):
-        # $500.00 of positions beside $1,000.00 of cash, but only 400 contracts held
+        # $500.00 of positions beside $1,000.00 of cash, but one held market's
+        # count cannot be read, so the value cannot be checked. (A value more
+        # than the contracts held can be worth buys no time-series pair at
+        # all: TestUntrustedPositionsBuyNoPair)
         report = main.RunReport(dry_run=True, started_at=datetime.now(UTC))
         code, seen = TestSizesOnPortfolioValue._run(
             monkeypatch, caplog, _account(100_000, 50_000), report=report,
-            positions=self._positions(400.0))
+            positions=self._positions(400.0, None))
         assert code == EXIT_OK
         assert seen["enrich"] == seen["compute_trade"] == (100_000, 100_000)
         assert seen["select_portfolio"] == 100_000
@@ -11907,9 +12342,9 @@ class TestPositionsValueCheck:
         assert ("Sizing on portfolio value $1500.00 = cash $1000.00 + open positions $500.00"
                 in caplog.text)
         assert [w for w in self._warnings(caplog) if "is not used" in w] == [
-            "Kalshi's value of the open positions ($500.00) is not used: that is more than "
-            "the 400 contract(s) held can be worth at $1.00 each — sizing on cash alone "
-            "($1000.00) this run, as if no position were held"]
+            "Kalshi's value of the open positions ($500.00) is not used: the contract count "
+            "of 1 held market(s) could not be read — sizing on cash alone ($1000.00) this "
+            "run, as if no position were held"]
         # ... and it comes after that line and after the positions were read,
         # since the check needs the contracts the account holds
         messages = [r.getMessage() for r in caplog.records]
@@ -11934,28 +12369,34 @@ class TestPositionsValueCheck:
         assert not [w for w in self._warnings(caplog) if "is not used" in w]
         assert report.portfolio_value_before == 1_500.0
 
-    @pytest.mark.parametrize("positions", [
-        _positions(1_000.0, complete=False),
-        _positions(1_000.0, None),
+    @pytest.mark.parametrize("positions, expected_code", [
+        (_positions(1_000.0, complete=False), EXIT_TIME_SERIES_SKIPPED),
+        (_positions(1_000.0, None), EXIT_OK),
     ], ids=["cut short", "unreadable count"])
     def test_a_cut_short_listing_or_an_unreadable_count_refuses_the_value(
-            self, monkeypatch, caplog, positions):
+            self, monkeypatch, caplog, positions, expected_code):
         # 1,000 contracts would back the $500.00, but the listing stopped
-        # early or a count could not be read, so the check cannot count them
+        # early or a count could not be read, so the check cannot count them.
+        # A listing cut short also buys no time-series pair (SW-08): the run
+        # sizes nothing and exits 40
         report = main.RunReport(dry_run=True, started_at=datetime.now(UTC))
         code, seen = TestSizesOnPortfolioValue._run(
             monkeypatch, caplog, _account(100_000, 50_000), report=report,
             positions=positions)
-        assert code == EXIT_OK
-        assert seen["enrich"] == seen["compute_trade"] == (100_000, 100_000)
+        assert code == expected_code
+        assert seen["enrich"] == (100_000, 100_000)
+        assert seen.get("compute_trade") == (
+            (100_000, 100_000) if expected_code == EXIT_OK else None)
         assert len([w for w in self._warnings(caplog) if "is not used" in w]) == 1
         assert report.portfolio_value_before == report.balance_before == 1_000.0
 
     def test_holding_nothing_a_value_above_zero_is_refused(self, monkeypatch, caplog):
+        # More than the no contracts listed can be worth: the list may leave
+        # out a held market, so no time-series pair is bought (SW-08)
         code, seen = TestSizesOnPortfolioValue._run(
             monkeypatch, caplog, _account(100_000, 1), positions=self._positions())
-        assert code == EXIT_OK
-        assert seen["enrich"] == (100_000, 100_000)
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert seen["enrich"] == (100_000, 100_000) and "compute_trade" not in seen
         assert len([w for w in self._warnings(caplog) if "is not used" in w]) == 1
         # ... while a value of 0 holding nothing is counted as it is, silently
         caplog.clear()
@@ -13233,8 +13674,8 @@ class TestResultFile:
             resolve_held_ladders=lambda client, markets, held, *, labels_out=None: None)
         assert seen["code"] == result["exit_code"] == EXIT_TIME_SERIES_SKIPPED
         assert result["message"].startswith(
-            "No qualifying pairs found (time-series: not searched this run, because a "
-            "held market could not be identified")
+            "No qualifying pairs found (time-series: not searched this run, because the "
+            "run could not tell which ladders the account holds")
         self._logged_once(records, result["message"], logging.INFO)
         assert result["trades"] == []
         assert result["balance_after"] is None

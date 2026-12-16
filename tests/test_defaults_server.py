@@ -8348,7 +8348,7 @@ class TestAttention:
     @pytest.mark.parametrize("exit_code, result", [
         # It bought a pair
         (config.EXIT_OK, _traded()),
-        # It bought nothing (a held market could not be identified) but sold
+        # It bought nothing (it could not tell what the account holds) but sold
         (config.EXIT_TIME_SERIES_SKIPPED, _result(
             exit_code=config.EXIT_TIME_SERIES_SKIPPED, submission_started=True,
             sales=[{"title": "Pair", "status": "sold", "legs": [], "error": None}]))])

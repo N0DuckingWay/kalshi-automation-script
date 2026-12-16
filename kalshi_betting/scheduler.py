@@ -1461,8 +1461,9 @@ def run_job(retries: int = 0) -> None:
     contract in config.py (BS-14): a low-balance skip and a run with trades
     needing manual review are no longer indistinguishable from a clean run in
     this log — previously the only signal was a WARNING inside kalshi_arb.log
-    that this scheduler process never reads. EXIT_TIME_SERIES_SKIPPED is an
-    ERROR that still counts the slot as done. EXIT_RUN_IN_PROGRESS (another
+    that this scheduler process never reads. EXIT_TIME_SERIES_SKIPPED (the run
+    could not tell which ladders the account holds, so it bought no pair) is
+    an ERROR that still counts the slot as done. EXIT_RUN_IN_PROGRESS (another
     live trading run held the live-run lock) counts the slot as done too and
     is never retried: a WARNING naming that run (run_lock.holder), or an
     ERROR when it has held the lock for over SCHEDULER_JOB_TIMEOUT_SECONDS or
@@ -1622,11 +1623,13 @@ def run_job(retries: int = 0) -> None:
                 )
             elif end.exit_code == EXIT_TIME_SERIES_SKIPPED:
                 # Slot done: the run scanned the markets, and a retry would most
-                # likely fail the same lookup
+                # likely meet the same problem
                 logging.error(
-                    "Job bought NO pair (exit %d): a held market could not be identified, "
-                    "so the run could not tell which ladders it already holds. The slot "
-                    "counts as done — see the ERROR in kalshi_arb.log naming the market.",
+                    "Job bought NO pair (exit %d): the run could not tell which ladders "
+                    "the account already holds (a held market could not be identified, "
+                    "or the list of the account's positions was cut short or could not "
+                    "back Kalshi's value of the open positions). The slot counts as done "
+                    "— see the ERROR in kalshi_arb.log that says which.",
                     end.exit_code,
                 )
             elif end.exit_code == EXIT_RUN_IN_PROGRESS:

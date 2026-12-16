@@ -432,7 +432,7 @@ _SCHEDULED_EXITS = {
     EXIT_SKIPPED_LOW_BALANCE: "Skipped: balance below the minimum",
     EXIT_TRADES_NEED_ATTENTION: "Needs manual review: check your positions",
     EXIT_NO_TRADEABLE_SHARDS: "Nothing scanned",
-    EXIT_TIME_SERIES_SKIPPED: "Bought nothing: a held market could not be identified",
+    EXIT_TIME_SERIES_SKIPPED: "Bought nothing: could not tell what the account holds",
     EXIT_RUN_IN_PROGRESS: "Skipped: another run was trading",
 }
 # The longest market name a trade's line shows (the whole name is its tooltip)
@@ -4564,8 +4564,9 @@ def _outcome(run: _Run, exit_code: int | None, result: _Result, lines: list[str]
         return _Outcome("Orders were placed, then the run stopped with an error", "warn",
                         f"<p>{html.escape(record['error'] or 'No error was recorded.')}</p>")
     if exit_code in (EXIT_OK, EXIT_TIME_SERIES_SKIPPED):
-        note = ("<p>No time-series pair was searched: a held market could not be "
-                "identified.</p>" if exit_code == EXIT_TIME_SERIES_SKIPPED else "")
+        note = ("<p>No time-series pair was searched: the run could not tell which "
+                "ladders the account holds.</p>" if exit_code == EXIT_TIME_SERIES_SKIPPED
+                else "")
         # 7: nothing to trade
         if not trades:
             sales = record.get("sales", [])

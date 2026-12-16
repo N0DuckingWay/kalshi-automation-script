@@ -2328,10 +2328,12 @@ EXIT_TRADES_NEED_ATTENTION    = 20
 # satisfied, and with SCHEDULER_BLIND_MAX_RETRIES at 0 it logs an ERROR and
 # leaves the retry to the next hourly run (SCHEDULER_RUN_TIMES).
 EXIT_NO_TRADEABLE_SHARDS      = 30
-# No pair bought: a held market's ladder could not be identified, so the run
-# could not tell which ladders it already holds. It did scan the markets, so
-# the scheduler logs an ERROR but counts the slot as done (a retry would most
-# likely fail the same lookup).
+# No pair bought: the run could not tell which ladders the account already
+# holds, because a held market's ladder could not be identified, or the list
+# of the account's positions was cut short or showed fewer contracts than
+# Kalshi's value of the open positions needs (it may then leave out a held
+# market). It did scan the markets, so the scheduler logs an ERROR but counts
+# the slot as done (a retry would most likely meet the same problem).
 EXIT_TIME_SERIES_SKIPPED      = 40
 # Another live trading run on this machine held the run lock (run_lock.py), so
 # this one stopped before building a client or making any request. Only a
