@@ -4,7 +4,7 @@ Author: Zachary Hoffman
 Last edited by: Zachary Hoffman
 
 Purpose:
-    Suite-wide pytest fixtures and three helpers. Seventeen autouse guards
+    Suite-wide pytest fixtures and three helpers. Nineteen autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
@@ -14,7 +14,8 @@ Purpose:
     _stale_quote_check_off_for_the_session,
     _volume_cap_off_for_the_session,
     _skip_closing_off_for_the_session,
-    _peak_memory_warning_off_for_the_session and _no_keep_awake_process, in
+    _peak_memory_warning_off_for_the_session, _no_keep_awake_process,
+    _isolate_pair_data_for_the_session and _isolate_pair_data, in
     the order described here): one answers every per-event read the backtest
     makes (each pair market's event fee override as none, its facts as no
     settlement source and no mutually_exclusive flag) and points those reads'
@@ -74,7 +75,14 @@ Purpose:
     run's last memory line into a WARNING partway through the suite; a test
     of the warning turns it on itself; and one replaces main's Popen with a
     stand-in that starts nothing, so no test that runs a real-money
-    production run through main.main() starts macOS's caffeinate.
+    production run through main.main() starts macOS's caffeinate; and two
+    point the pair database file (config.PAIR_DATA_FILE, pair_data.sqlite)
+    away from the checkout's — at an empty session directory for the whole
+    run, so class-scoped fixtures never see the real file, and at each
+    test's own tmp_path, so no test reads the real database or leaves one
+    for the next. pair_data_db writes the test pair database
+    (tests/pair_data_fixture.py: four pairs, one for each way a pair can
+    settle) at that per-test path, for a test that reads one.
     pre_toggle_defaults pins
     the live toggles for a test whose figures assume fixed values (they pin
     arithmetic, not config.py's policy); its helper, apply_pre_toggle_defaults,
@@ -98,12 +106,14 @@ Dependencies:
     live_settings and save_live_defaults, KCell and KTable (the per-category
     k table make_k_table builds), the live-run lock's
     LIVE_RUN_LOCK_FILE, LIVE_RUN_LOCK_WAIT_SECONDS and
-    LIVE_RUN_LOCK_POLL_SECONDS, the defaults server's LIVE_RUNS_DIR, and the
+    LIVE_RUN_LOCK_POLL_SECONDS, the defaults server's LIVE_RUNS_DIR, the
     live dashboard's LIVE_PORTFOLIO_LOG_FILE, LIVE_MARKS_CACHE_DIR and
-    LIVE_DASHBOARD_LOG_FILE), kalshi_betting.reporter (PROD_LOG_PATH and
-    _LOCK_PATH, the trade log the live dashboard reads), and
+    LIVE_DASHBOARD_LOG_FILE, and the pair database's PAIR_DATA_FILE and
+    PAIR_DATA_FILENAME), kalshi_betting.reporter (PROD_LOG_PATH and
+    _LOCK_PATH, the trade log the live dashboard reads),
     backtester, backtest and main (the by-value copies they bind, and
-    main's Popen). Imported by pytest, and by test modules for
+    main's Popen), and tests/pair_data_fixture.py (write_pair_data_fixture,
+    which pair_data_db calls). Imported by pytest, and by test modules for
     apply_pre_toggle_defaults, save_config_live_defaults and make_k_table.
 
 Notes:
@@ -145,6 +155,8 @@ from kalshi_betting import (
     trader,
     treasury,
 )
+
+from . import pair_data_fixture
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -735,3 +747,65 @@ def saved_live_defaults(_isolate_live_defaults):
         _isolate_live_defaults (None): The per-test redirect, set up first.
     """
     save_config_live_defaults()
+
+
+@pytest.fixture
+def pair_data_db(_isolate_pair_data) -> Path:
+    """
+    Write the test pair database where config.PAIR_DATA_FILE points, for one test.
+
+    The database is tests/pair_data_fixture.py's: four pairs, one for each way
+    a pair can settle (its module docstring says what each holds). It is
+    written to this test's own tmp_path, where the per-test redirect below
+    points config.PAIR_DATA_FILE, so pair_db.open_read_only() with no path
+    opens it. Requests _isolate_pair_data by name so the file is written only
+    after the path points at the test's tmp_path.
+
+    Args:
+        _isolate_pair_data (None): The per-test redirect, set up first.
+
+    Returns:
+        Path: The database file.
+    """
+    return pair_data_fixture.write_pair_data_fixture(config.PAIR_DATA_FILE)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_pair_data_for_the_session(tmp_path_factory):
+    """
+    Point the pair database file at an empty session directory.
+
+    In place before class-scoped fixtures run: those set up before any
+    function-scoped fixture is active (the backtester's sweep fixtures run
+    whole backtests there), so the per-test redirect below cannot cover them,
+    and no class setup can read or write the pair_data.sqlite of the checkout.
+
+    Args:
+        tmp_path_factory (pytest.TempPathFactory): pytest's session-wide
+            temporary-directory maker.
+
+    Yields:
+        None: The redirect holds until the session ends.
+    """
+    mp = pytest.MonkeyPatch()
+    mp.setattr(config, "PAIR_DATA_FILE",
+               tmp_path_factory.mktemp("pair-data") / config.PAIR_DATA_FILENAME)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_pair_data(tmp_path, monkeypatch):
+    """
+    Point the pair database file at this test's tmp_path.
+
+    config.PAIR_DATA_FILE is read when it is used (pair_db.open_read_only
+    with no path), so no test reads the checkout's pair_data.sqlite, and a
+    test that writes one there (the pair_data_db fixture) never leaves it for
+    the next.
+
+    Args:
+        tmp_path (Path): pytest's per-test temporary directory.
+        monkeypatch (pytest.MonkeyPatch): Restores the session path afterwards.
+    """
+    monkeypatch.setattr(config, "PAIR_DATA_FILE", tmp_path / config.PAIR_DATA_FILENAME)

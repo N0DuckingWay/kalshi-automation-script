@@ -54,6 +54,18 @@ eda_dashboard.html
 # Large, specific to one run, and a pickle (loading one runs code), so never shared
 /backtest_sweep.pkl.gz
 /backtest_sweep.pkl.gz.tmp
+# The pair database (config.PAIR_DATA_FILENAME): settled potential pairs, one
+# row per pair per hour. Large, and made from one checkout's market data, so
+# never shared. Also every file SQLite can leave beside it (its journal and
+# its write-ahead log files), and the temporary files a pair database is
+# written to before it is renamed into place (".pair_data.sqlite.<process
+# id>.tmp") with their journals: a write stopped part way can leave them
+/pair_data.sqlite
+/pair_data.sqlite-journal
+/pair_data.sqlite-wal
+/pair_data.sqlite-shm
+/.pair_data.sqlite.*.tmp
+/.pair_data.sqlite.*.tmp-journal
 
 # Saved live trading defaults (operator state, written by
 # config.save_live_defaults when defaults_server's confirmation page is

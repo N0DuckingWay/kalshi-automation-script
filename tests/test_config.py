@@ -11,7 +11,9 @@ before a Kelly trim (rebalance_rested, rebalance_min_days, trade_day), the value
 config.py ships, conftest's apply_pre_toggle_defaults, the V2 order path's
 self-trade-prevention value, the startup check that refuses any order path but
 "v2" (order_api_version_error), the order-write pacer's budget, the live-run
-lock's exit code, file and waits, and PROJECT_ROOT."""
+lock's exit code, file and waits, the pair database's file, format, start
+date, windows and quote age limit (with the files git leaves out for it), and
+PROJECT_ROOT."""
 import ast
 import dataclasses
 import enum
@@ -635,6 +637,46 @@ class TestKTableFileName:
         # before it is renamed into place (".<name>.<process id>.tmp")
         for name in (config.K_TABLE_FILENAME, config.BACKTEST_FILTER_NAMES_FILENAME):
             assert f"/.{name}.*.tmp" in ignored
+
+
+class TestPairDataFile:
+    """The pair database's file, its format text and what git leaves out for it."""
+
+    def test_the_name_the_path_and_the_format(self):
+        assert config.PAIR_DATA_FILENAME == "pair_data.sqlite"
+        # The file sits in the checkout's root: config.py sets the path to
+        # PROJECT_ROOT / PAIR_DATA_FILENAME (read from its source, since
+        # tests/conftest.py's guards have pointed the module's value elsewhere)
+        [assigned] = [node.value for node in ast.parse(pathlib.Path(config.__file__).read_text(
+            encoding="utf-8")).body
+            if isinstance(node, ast.Assign)
+            and [getattr(t, "id", None) for t in node.targets] == ["PAIR_DATA_FILE"]]
+        assert ast.unparse(assigned) == "PROJECT_ROOT / PAIR_DATA_FILENAME"
+        assert config.PAIR_DATA_FORMAT == "pair-data-v1"
+        assert config.PAIR_DATA_START_DATE == date(2024, 1, 1)
+
+    def test_the_tests_never_see_the_checkout_s_file(self):
+        # tests/conftest.py's per-test guard points the file at this test's own
+        # folder, so no test can read or overwrite the real database
+        assert config.PAIR_DATA_FILE != config.PROJECT_ROOT / config.PAIR_DATA_FILENAME
+        assert config.PAIR_DATA_FILE.name == config.PAIR_DATA_FILENAME
+
+    def test_the_windows_and_the_quote_age_limit(self):
+        # An hour, a day, a week and a month of 30 days, in seconds, in this order
+        assert config.PAIR_FEATURE_WINDOWS == (
+            ("1h", 3_600), ("1d", 86_400), ("1w", 604_800), ("1m", 2_592_000))
+        assert config.PAIR_FEATURE_MAX_CARRY_HOURS == 168
+
+    def test_git_ignores_the_database_and_every_file_beside_it(self):
+        ignored = (pathlib.Path(config.PROJECT_ROOT) / ".gitignore").read_text(
+            encoding="utf-8").splitlines()
+        name = config.PAIR_DATA_FILENAME
+        # The database, SQLite's journal and write-ahead log files beside it,
+        # and the temporary files (".<name>.<process id>.tmp") a database is
+        # written to before it is renamed into place, with their journals
+        for line in (f"/{name}", f"/{name}-journal", f"/{name}-wal", f"/{name}-shm",
+                     f"/.{name}.*.tmp", f"/.{name}.*.tmp-journal"):
+            assert line in ignored, line
 
 
 class TestMinPriceDiffForGap:

@@ -21,7 +21,7 @@ The full description is in `docs/claude/overview.md`.
 
 ## Where the Detail Is
 
-Every file here but `writing-for-people.md` and `known-gotchas/per-category-k.md` was moved word for word from this file, and most start with a list of their paragraphs. Read the one for the code you are changing.
+Every file here but `writing-for-people.md`, `known-gotchas/per-category-k.md` and `known-gotchas/pair-data-and-models.md` was moved word for word from this file, and most start with a list of their paragraphs. Read the one for the code you are changing.
 
 | File (under `docs/claude/`) | What it holds |
 |---|---|
@@ -46,6 +46,7 @@ Every file here but `writing-for-people.md` and `known-gotchas/per-category-k.md
 | `known-gotchas/ladders-and-held-pairs.md` | One open time-series trade per ladder (DR-76, live and backtest), adding to held pairs and lone legs (DR-77) |
 | `known-gotchas/forecast.md` | The mid-spread forecast (DR-78) |
 | `known-gotchas/per-category-k.md` | Per-category k (DR-81): a k for each Kalshi category and mid-spread band, the one rule for a pair's k, filing by category, the flags, what fails closed |
+| `known-gotchas/pair-data-and-models.md` | The pair database (`pair_data.sqlite`, settled time-series pairs hour by hour): its tables and views, contract A, what a pair paid, the columns a model may read, the read-only reader and its refusals, the test database |
 | `known-gotchas/backtest-sweeps.md` | Interval-discount calibration and `k̂`, the band × `k` sweep, the tier-floors-off family, the filter bar and scenario explorer, `BacktestSweep`'s fields, the size-cap sweep |
 | `known-gotchas/backtest-selling-and-rebalancing.md` | The Rebalance family and its selects, the backtest's take-profit rule, the Sell select's workers and chunk files, rebuilding from the saved sweep, the backtest Kelly trim and its wait, the live trim against it |
 | `known-gotchas/backtest-valuation.md` | The equity curve, open trades at market, the modeled order book, Sharpe and Sortino net of the T-bill |

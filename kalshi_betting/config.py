@@ -15,7 +15,7 @@ Dependencies:
     No project imports. Imported by _http.py, auth.py, scanner.py, strategy.py,
     trader.py, reporter.py, historical.py, backtester.py, dashboard.py,
     backtest.py, seller.py, scheduler.py, treasury.py, run_lock.py,
-    depth_model.py, live_portfolio.py and main.py — plus three standalone, human-run tools kept deliberately
+    depth_model.py, live_portfolio.py, pair_features.py, pair_db.py and main.py — plus three standalone, human-run tools kept deliberately
     outside the pipeline's import graph: the verification CLI (see
     CLAUDE.md's pipeline-isolation rule), defaults_server.py, the local pages
     that save the live defaults and start live trading runs with them, and
@@ -1371,6 +1371,39 @@ K_TABLE_FILENAME = "k_table.json"
 # page is written. Read at call time through this module's global, so tests
 # can point it elsewhere (tests/conftest.py points it at each test's tmp_path)
 K_TABLE_FILE = PROJECT_ROOT / K_TABLE_FILENAME
+
+# The pair database: one SQLite file in PROJECT_ROOT that holds settled
+# potential time-series pairs (one question at two deadlines), with one row
+# for each pair for each whole UTC hour both of its contracts were open.
+# pair_db.py defines its tables and opens it read-only (pair_db.open_read_only);
+# pair_features.py names its columns and says what each one means
+PAIR_DATA_FILENAME = "pair_data.sqlite"
+# Where pair_db.open_read_only looks when it is given no path: PROJECT_ROOT.
+# Read at call time through this module's global, so tests can point it
+# elsewhere (tests/conftest.py points it at an empty folder for the whole
+# session and at each test's tmp_path)
+PAIR_DATA_FILE = PROJECT_ROOT / PAIR_DATA_FILENAME
+# The text a pair database's meta table holds under "format".
+# pair_db.open_read_only refuses a file that holds any other text there. A
+# change to the tables, or to what a column means or how it is measured,
+# needs a new value, so an older file is refused instead of read as the new one
+PAIR_DATA_FORMAT = "pair-data-v1"
+# The first day the pair database covers: 1 January 2024. Fixed here, so the
+# span it covers never depends on how far back any one run reads
+PAIR_DATA_START_DATE = date(2024, 1, 1)
+# The windows the pair database measures each price movement and each
+# contract's trading volume over, as (column-name suffix, length in seconds):
+# the last hour, day, week (7 days) and month (30 days). Each movement or
+# volume column ends in its window's suffix (a_mid_chg_1d, a_volume_1w, ...;
+# pair_features.SNAPSHOT_COLUMNS lists them in this order)
+PAIR_FEATURE_WINDOWS: tuple[tuple[str, int], ...] = (
+    ("1h", 3_600), ("1d", 86_400), ("1w", 604_800), ("1m", 2_592_000))
+# The oldest, in hours, the candle (Kalshi's hourly price record) a pair
+# database row reads a contract's quote from may be: 168 hours, 7 days. A
+# contract whose latest candle is older counts as having no quote at that hour,
+# since a price no one has traded or moved for a week says little about the
+# price now
+PAIR_FEATURE_MAX_CARRY_HOURS = 168
 
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no
