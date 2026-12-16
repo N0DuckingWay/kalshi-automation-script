@@ -14,9 +14,9 @@ on:
     #   - "src/**/*.jsx"
 
 jobs:
-  # Same rule as the size gate in ci.yml: a PR is reviewed only when it changes
-  # more than one file or more than 50 lines (additions + deletions). Keep the
-  # two in step.
+  # A PR is reviewed only when it changes more than one file or more than 50
+  # lines (additions + deletions), Markdown (.md) files included. The size gate
+  # in ci.yml is deliberately different: it leaves out .md lines.
   gate:
     name: Size gate
     runs-on: ubuntu-latest
