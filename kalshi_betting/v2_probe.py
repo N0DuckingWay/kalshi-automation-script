@@ -119,11 +119,11 @@ Notes:
     naming the counts, as it always has. Their REMEDIES still differ, and only
     the kill test is shared: that step's ask is meant to be unfillable, so it
     folds a complete fill into the same FAIL, and it reports the account from a
-    single un-refreshed read (a residual, below). All three are stricter than
-    trader._v2_fill_status, which reads only fill_count and so cannot see a
-    surprise confined to remaining_count. A 2xx body that is not a JSON
-    OBJECT at all (`"accepted"`, `[]`, `123`, `true`, `null`) is handled one
-    step earlier, by _non_object_body_fail: the fill readers would raise
+    single un-refreshed read (a residual, below). All three read
+    remaining_count, which trader._v2_fill_status never reads, so they see a
+    surprise confined to it that the live path cannot. A 2xx body that is not
+    a JSON OBJECT at all (`"accepted"`, `[]`, `123`, `true`, `null`) is
+    handled one step earlier, by _non_object_body_fail: the fill readers would raise
     AttributeError out of a real, possibly-filled submission, killing the probe
     before it could read the position or warn about it (DR-58). That guard
     restores the position read and the warning, NOT the reduce-only close —
@@ -133,10 +133,10 @@ Notes:
     absent or unparseable leaves the probe in that same state one step later;
     in the NO buy (_step_no_mapping) and the YES buy (_step_yes_close) that
     branch also reports through _recheck_and_report_position: the ledger is
-    re-read once when the first read is flat or unreadable, and lookup-failed,
-    position-open and genuinely-flat are three distinct printed outcomes
-    (DR-60). Four other branches in that state still read the account once or
-    not at all: two in _step_unfillable_ask, and the submission-error handlers
+    re-read on the live schedule while it reads flat or unreadable, and
+    lookup-failed, position-open and genuinely-flat are three distinct printed
+    outcomes (DR-60). Four other branches in that state still read the account
+    once or not at all: two in _step_unfillable_ask, and the submission-error handlers
     of both mapping steps for any error but the kill response below
     (_step_yes_close's handlers do re-read). They are
     recorded residuals, listed in CLAUDE.md's DR-60 bullet, so none of this is
@@ -154,19 +154,41 @@ Notes:
     a flat account).
     Either way the position is read, and a read that is not exactly 0 — a
     failed lookup, or a position the kill response cannot explain, since the
-    account started flat — is read once more after
-    trader._V2_MAPPING_RECHECK_DELAY_SECONDS before the verdict
-    (_position_after_kill). A first read of exactly 0 is judged at once. Any
-    other error keeps its FAIL.
+    account started flat — is read again on the live schedule until it reads
+    flat, before the verdict (_position_after_kill). A first read of exactly 0
+    is judged at once. Any other error keeps its FAIL.
+
+    THE RE-READ SCHEDULE. Every re-read below waits on the live bot's pauses,
+    config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2 and 4 s), through the
+    live bot's one re-read loop (trader._reread_position), and stops at the
+    first reading that settles what the step asks: after a reported fill, the
+    live bot's own rule (trader._position_unsettled: read again while the
+    position reads unchanged or not as a finite number); after a close, a
+    kill or a sale, a flat reading; in the report tail
+    (_recheck_and_report_position, reached when an order or a sale raised
+    or its reply could not be read), a reading that shows a position. So a
+    ledger that lags is given the same 7 s the live bot gives it, and a verdict rests on the readings the
+    live bot would wait for. Each re-read is the retried reader. The buy
+    steps' re-reads stop at a failed lookup, but the kill check
+    (_position_after_kill), the close and sale checks and the report tail
+    (_recheck_and_report_position) keep reading through one, so when the
+    positions listing keeps failing (every read refused with HTTP 429) each
+    of them can wait about two minutes more: about 255 s in all for the kill
+    check, against about 125 s with a single re-read.
+
+    INTERRUPTING. A Ctrl-C while a buy's position is being read again (up to
+    7 s of pauses, plus the reads) stops the probe there, after the order
+    was sent: the 0.01 position may be open and no FLATTEN line is printed.
+    Check the account in the Kalshi UI after any interrupted probe.
 
     THE CLOSE RE-READ. The positions ledger can lag a fill: on the first live
     run the read straight after the NO buy's fill showed 0.0 and the re-read
     about a second later showed -0.01, and the lone read straight after a close
     that did flatten the account showed -0.01. So a position that is not
-    exactly 0 after the reduce-only close is read once more after the same
-    pause, and the close's verdict is judged on the re-read. How long the
-    ledger can lag is not known, so one re-read can still FAIL a close that
-    worked.
+    exactly 0 after the reduce-only close is read again on the same schedule
+    until it reads flat, and the close's verdict is judged on the last
+    reading. How long the ledger can lag is not known, so a ledger that lags
+    past the last pause can still FAIL a close that worked.
 
     CONFIRMATION. Nothing is submitted until the request body has been printed
     and the operator has typed "yes" — unless --yes was passed, which is for a
@@ -191,7 +213,7 @@ import json
 import logging
 import math
 import sys
-import time
+from collections.abc import Callable
 from decimal import ROUND_CEILING, Decimal
 from typing import Any
 
@@ -561,8 +583,11 @@ def _fill_counts(data: dict) -> tuple:
     """
     Read a V2 response's fill_count and remaining_count as Decimals.
 
-    Mirrors the live path's parsing (trader._parse_fixed_point: prefer the _fp
-    string variant, Decimal never float, tolerate the "order"-wrapped shape).
+    Parses as trader._parse_fixed_point does (prefer the _fp string variant,
+    Decimal never float, tolerate the "order"-wrapped shape), as the live path
+    does for the unwind's classification and for sales. The live buy legs
+    read more strictly (trader._fill_count_fields: both fields, which must
+    agree, and the status on a zero fill), which the probe does not check.
     Unparseable or absent counts return None — the caller must treat that as
     "we cannot tell what happened", never as a non-fill, exactly as
     trader._v2_fill_status raises rather than guesses on the live path.
@@ -729,12 +754,59 @@ def _position_unknown(position: Any) -> bool:
     return position is None or not math.isfinite(position)
 
 
+def _reread_on_schedule(
+    client: Any, ticker: str, observed: float | None,
+    keep_reading: Callable[[float | None], bool],
+) -> float | None:
+    """
+    Read a position again on the live bot's ledger-lag schedule, printing each re-read.
+
+    Kalshi's positions ledger can trail a fill, so while keep_reading says
+    the latest reading settles nothing, this waits the next pause of
+    config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2 and 4 s, at most 7 s
+    in all) and reads the position again, stopping at the first reading
+    keep_reading accepts. It goes through trader._reread_position, the one
+    re-read loop the live bot's buy-leg checks use, so every probe step
+    waits as long as the live bot would before its verdict. Each re-read is
+    printed as "Position after re-read: …".
+
+    The retried trader._position_count is used, as in every other probe
+    read: the probe is human-supervised with 0.01 contracts at stake and no
+    unhedged-window latency budget, so a transient 429 must not read as
+    "state unknown". Each read can therefore also spend about 62 s in
+    backoff.
+
+    Args:
+        client (Any): Authenticated prod KalshiClient.
+        ticker (str): The market to read.
+        observed (float | None): The reading already taken and printed.
+        keep_reading (Callable[[float | None], bool]): True for a reading
+            that settles nothing and should be read again. The buy steps
+            pass the live bot's own rule (trader._position_unsettled), the
+            closing and reporting reads a test of their own.
+
+    Returns:
+        float | None: The last reading: the first one keep_reading accepted,
+            or the one after the last pause. None means the lookup failed.
+    """
+    def read() -> float | None:
+        """Read the position once more and print it."""
+        # Cross-module: the account's ledger is the evidence the step judges
+        value = trader._position_count(client, ticker)
+        print(f"Position after re-read: {value}")
+        return value
+
+    # Cross-module: the live bot's one re-read loop, on its schedule; the
+    # probe judges the last reading, as the V2 NO-mapping check does
+    return trader._reread_position(read, observed, keep_reading).last
+
+
 def _recheck_and_report_position(
     client: Any, ticker: str, observed: float | None
 ) -> float | None:
     """
-    Re-read a flat-or-unreadable position once, then name which of three states
-    the account is in.
+    Re-read a flat-or-unreadable position on the live schedule, then name which
+    of three states the account is in.
 
     THE SINGLE DEFINITION of the re-read-and-report tail, so that the callers
     that do run it cannot drift apart. The mapping steps reach it from THREE places:
@@ -768,20 +840,22 @@ def _recheck_and_report_position(
     "SINGLE DEFINITION" above is about this tail's ONE implementation, never a
     claim that every such branch runs it.
 
-    The re-read fires on `None` (the lookup itself failed) as well as on an
-    exact `0`, which EXTENDS DR-21's read-after-write-lag reasoning rather than
-    restating it: DR-21's own re-read in `_step_no_mapping` fires only on an
-    exactly-zero read because a non-zero one is already the evidence that step
-    wants. Here neither `None` nor `0` is evidence of anything, and collapsing
-    `None` into "flat" is precisely the silent branch this exists to prevent.
-    A first read that already moved is evidence and is NOT re-polled.
-    A non-finite reading counts as None (_position_unknown), never as a position.
+    The re-reads go on, after each pause of
+    config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2 and 4 s), while the
+    reading is `None` (the lookup itself failed) or an exact `0`, which EXTENDS
+    DR-21's read-after-write-lag reasoning rather than restating it: DR-21's
+    own re-reads in `_step_no_mapping` stop at a failed lookup because a
+    reading that moved is the evidence that step wants. Here neither `None`
+    nor `0` is evidence of anything, and collapsing `None` into "flat" is
+    precisely the silent branch this exists to prevent. A reading that moved
+    is evidence and is NOT re-polled. A non-finite reading counts as None
+    (_position_unknown), never as a position.
 
     The retried `trader._position_count` is used deliberately (never the
     single-shot `_position_count_once`): the probe is a human-supervised tool
     with 0.01 contracts at stake and no unhedged-window latency budget, so a
     transient 429 must not read as "state unknown". This is the same choice
-    DR-21's re-read makes, and the same one that must never be copied into
+    DR-21's re-reads make, and the same one that must never be copied into
     `trader._confirm_v2_no_mapping`.
 
     Args:
@@ -790,20 +864,20 @@ def _recheck_and_report_position(
         observed (float | None): The position the caller already read AND PRINTED —
             `float` (possibly 0) or `None` when that lookup failed. The caller
             prints it because only the caller knows what to call the read;
-            this function prints only the re-read and the verdict.
+            this function prints only the re-reads and the verdict.
 
     Returns:
-        float | None: The position it judged (the re-read, if it made one). It
-            prints what it found; the caller owns the verdict, always _FAIL.
+        float | None: The position it judged (the last re-read, if it made
+            any). It prints what it found; the caller owns the verdict, always
+            _FAIL.
     """
-    if _position_unknown(observed) or observed == 0:
-        # A ledger that reads flat (or fails) straight after a submission is
-        # usually read-after-write lag, not proof of a kill — re-read ONCE
-        # before concluding anything, exactly as DR-21 established.
-        time.sleep(trader._V2_MAPPING_RECHECK_DELAY_SECONDS)
-        # Cross-module: the account's ledger is the only remaining evidence.
-        observed = trader._position_count(client, ticker)
-        print(f"Position after re-read: {observed}")
+    # A ledger that reads flat (or fails) straight after a submission is
+    # usually read-after-write lag, not proof of a kill: read it again on the
+    # live bot's schedule while it still reads flat or unknown, before
+    # concluding anything, as DR-21 established.
+    observed = _reread_on_schedule(
+        client, ticker, observed, lambda p: _position_unknown(p) or p == 0,
+    )
     if _position_unknown(observed):
         print(
             f"*** Could not read the position on {ticker}. CHECK IT MANUALLY and "
@@ -848,8 +922,8 @@ def _non_object_body_fail(client: Any, ticker: str, data: Any, label: str) -> st
     exists above the probe, so raising here resolves nothing.
 
     The position is read here and handed to `_recheck_and_report_position`,
-    which re-reads ONCE after `trader._V2_MAPPING_RECHECK_DELAY_SECONDS` when
-    that first read is flat or unreadable and then prints all three outcomes
+    which re-reads it on the live schedule (1, 2 and 4 s) while it reads flat
+    or unreadable and then prints all three outcomes
     distinctly — an unreadable position, an open position, and a genuinely flat
     account. That helper is shared with `_step_no_mapping`'s
     unreadable-fill-counts branch, which is the same epistemic state one step
@@ -874,8 +948,8 @@ def _non_object_body_fail(client: Any, ticker: str, data: Any, label: str) -> st
     stranded = trader._position_count(client, ticker)
     print(f"Position after the non-object {label} response: {stranded}")
     # Shared with _step_no_mapping's unreadable-fill-counts branch: the one
-    # definition of "re-read a flat-or-unreadable ledger once, then say which
-    # of the three states the account is in" (DR-60).
+    # definition of "re-read a flat-or-unreadable ledger, then say which of the
+    # three states the account is in" (DR-60).
     _recheck_and_report_position(client, ticker, stranded)
     return _FAIL
 
@@ -903,19 +977,20 @@ def _kill_response_text(exc: Any) -> str:
 
 def _position_after_kill(client: Any, ticker: str, label: str) -> float | None:
     """
-    Read the position after the exchange killed a fill-or-kill, re-reading once
-    unless it is exactly flat.
+    Read the position after the exchange killed a fill-or-kill, re-reading it
+    on the live schedule unless it is exactly flat.
 
     A kill response means the order was rejected before it matched, and all
     order steps refuse to run unless the account starts flat, so the expected
     read is exactly 0 — and a ledger lagging behind a fill could only show that
     flat start. A first read that is not exactly 0 — a failed lookup, or a
-    position the kill response cannot explain — is read ONCE more after
-    trader._V2_MAPPING_RECHECK_DELAY_SECONDS, and the re-read is what the
-    caller judges. When a first read that named a position is followed by a
-    flat re-read, a note says the verdict rests on the re-read, so the anomaly
-    stays in the evidence. A first read of exactly 0 is the expected answer
-    and is not re-polled. Both reads are printed.
+    position the kill response cannot explain — is read again after each pause
+    of config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2 and 4 s) until it
+    reads flat, and the last reading is what the caller judges. When a first
+    read that named a position is followed by a flat re-read, a note says the
+    verdict rests on the re-read, so the anomaly stays in the evidence. A
+    first read of exactly 0 is the expected answer and is not re-polled. Every
+    read is printed.
 
     The retried trader._position_count is used, as in every other probe read:
     the probe is human-supervised with 0.01 contracts at stake, so a transient
@@ -928,7 +1003,8 @@ def _position_after_kill(client: Any, ticker: str, label: str) -> float | None:
 
     Returns:
         float | None: The position the caller judges — the first read when it
-            is exactly 0, otherwise the re-read. None means the lookup failed.
+            is exactly 0, otherwise the last re-read. None means the lookup
+            failed.
     """
     # Cross-module: the account's ledger is the only evidence of what the
     # killed order did.
@@ -936,11 +1012,10 @@ def _position_after_kill(client: Any, ticker: str, label: str) -> float | None:
     print(f"Position after the {label} kill response: {first}")
     if first == 0:
         return first
-    # A failed lookup or an unexplained position: read once more before
-    # judging, as the DR-21 re-read does.
-    time.sleep(trader._V2_MAPPING_RECHECK_DELAY_SECONDS)
-    after = trader._position_count(client, ticker)
-    print(f"Position after re-read: {after}")
+    # A failed lookup or an unexplained position: read it again on the live
+    # bot's schedule until it reads flat, before judging, as the DR-21
+    # re-read does.
+    after = _reread_on_schedule(client, ticker, first, lambda p: p != 0)
     if first is not None and after == 0:
         print(
             f"NOTE: the first read ({first}) was not flat, although a kill response "
@@ -967,14 +1042,16 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
          fill_count/remaining_count cannot be read is the same epistemic state
          one step later — a real order, a 2xx, and no idea what it did — and
          takes the same remedy through the shared
-         _recheck_and_report_position: the ledger is refreshed once and the
-         account is reported as unreadable, open or genuinely flat, where this
+         _recheck_and_report_position: the ledger is read again on the live
+         schedule and the account is reported as unreadable, open or
+         genuinely flat, where this
          branch used to decide from one un-refreshed read and print nothing at
          all for the first two (DR-60). The verdict stays FAIL. The exchange's
          kill response — HTTP 409 fill_or_kill_insufficient_resting_volume,
          recognised by trader._is_fok_kill — is a kill like a 2xx with nothing
-         filled: the position is read (once more after a pause when it is not
-         exactly 0, _position_after_kill), NEUTRAL when flat, FAIL with a
+         filled: the position is read (and read again on the live schedule
+         when it is not exactly 0, _position_after_kill), NEUTRAL when flat,
+         FAIL with a
          FLATTEN warning otherwise. Any other error is a FAIL.
       3a. Classify the readable counts into THREE outcomes, not two: a
          complete fill, a true kill (nothing filled, the full count still
@@ -985,15 +1062,17 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
          to collapse into "not filled" and, with a lagging ledger, print
          "killed unfilled and the account is still flat" and exit NEUTRAL
          while a real fraction of a contract was open (DR-20). Judging on
-         BOTH counts is deliberately stricter than trader._v2_fill_status,
-         which reads fill_count alone — see the comment at the test.
+         BOTH counts is deliberately stricter on remaining_count than
+         trader._v2_fill_status, which never reads it — see the comment at the test.
       4. Re-read the position. PASS half one iff it went NEGATIVE, which is
          Kalshi's unified-ledger convention for a NO position. A position of
-         exactly 0 after a reported full fill is read ONCE more, after
-         trader._V2_MAPPING_RECHECK_DELAY_SECONDS, before any of the sign
-         branches run: an unmoved ledger straight after a fill is usually
-         read-after-write lag, the same assumption
-         trader._confirm_v2_no_mapping makes (DR-21). A POSITIVE position
+         exactly 0 (or one that is not a finite number) after a reported full
+         fill is read again after each pause of
+         config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2 and 4 s),
+         stopping at the first reading that moved, by the live bot's own rule
+         (trader._position_unsettled), before any of the sign branches run: an
+         unmoved ledger straight after a fill is usually read-after-write lag,
+         the same assumption trader._confirm_v2_no_mapping makes (DR-21). A POSITIVE position
          means the hypothesis is WRONG — the ask opened YES exposure — and the
          closing order is then NOT submitted, because its own mapping
          (reduce_only bid nets a NO position to flat) rests on the same
@@ -1003,9 +1082,9 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
          at the top of this market's own grid, so the close crosses whatever
          is resting on the book (see _no_close_body). PASS half two
          iff the position returns to 0. A position that is not exactly 0
-         straight after the close is read once more after
-         trader._V2_MAPPING_RECHECK_DELAY_SECONDS and the re-read is judged,
-         because the ledger can lag a fill. This is the step's SECOND submission
+         straight after the close is read again on the same schedule until it
+         reads flat, and the last reading is judged, because the ledger can
+         lag a fill. This is the step's SECOND submission
          and it needs no _non_object_body_fail guard: its 2xx body is only
          handed to _emit (typed Any — it just pretty-prints), and the verdict
          comes from trader._position_count, so there is no data.get(...) on
@@ -1113,7 +1192,7 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
         # The exchange's kill response (trader._is_fok_kill, the one definition
         # the live path reads too): nothing crossed, so the mapping is
         # unproven — the same outcome as a 2xx with nothing filled, judged on
-        # the account after one re-read of a first read that is not flat.
+        # the account, read again on the live schedule while it is not flat.
         print(f"The exchange killed the fill-or-kill NO buy: {_kill_response_text(kill)}")
         after = _position_after_kill(client, ticker, "NO buy")
         if after == 0:
@@ -1126,8 +1205,9 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
             return _NEUTRAL
         print(
             f"{_FAIL}: the exchange reported a kill but the position on {ticker} is "
-            f"{after} after a re-read (None means the lookup failed). Do not trust "
-            "either signal. *** CHECK THE ACCOUNT and FLATTEN ANY POSITION YOU FIND. ***"
+            f"{after} after 7 s of re-reads (None means the lookup failed). "
+            "Do not trust either signal. *** CHECK THE ACCOUNT and FLATTEN ANY POSITION "
+            "YOU FIND. ***"
         )
         return _FAIL
     _emit("RAW RESPONSE (NO buy)", data)
@@ -1166,36 +1246,43 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
         # count still remaining. Anything else is an invariant violation and is
         # exactly what this probe exists to catch before real size flows.
         # ATTRIBUTION, precisely, because the FAIL below quotes it: trader's
-        # _v2_fill_status reads ONLY fill_count, so it raises — rather than
-        # guess a status — on a PARTIAL or an OVER-fill, where fill_count is
-        # neither the requested count nor zero. It never reads remaining_count
-        # at all, so a STALE REMAINDER (fill_count == count with a non-zero
-        # remaining_count) books as "executed" there, and a kill whose
-        # remaining_count is not the full count books as "canceled". This test
-        # reads BOTH counts, so the probe deliberately holds a STRICTER
-        # contract than the live reader on exactly those two shapes: an
-        # unexpected remaining_count is itself a finding on the one gate that
-        # decides whether the bot stays on V2, and the sibling
+        # _v2_fill_status reads the fill count (and, on a buy leg, the
+        # status, which it refuses only on a zero fill), so it raises —
+        # rather than guess a status — on a PARTIAL or an OVER-fill, where
+        # fill_count is neither the requested count nor zero. It never reads
+        # remaining_count at all, so a STALE REMAINDER (fill_count == count
+        # with a non-zero remaining_count) books as "executed" there, and a
+        # kill whose remaining_count is not the full count books as
+        # "canceled", unless the reply's status, or its two count fields,
+        # contradict that. This test reads BOTH counts, so the probe deliberately
+        # holds a STRICTER contract than the live reader on exactly those two
+        # shapes: an unexpected remaining_count is itself a finding on the one
+        # gate that decides whether the bot stays on V2, and the sibling
         # _step_unfillable_ask has tested both counts since it was written, so
         # the two steps agree about what a kill is.
         conforming = filled or (fill == 0 and remaining == PROBE_COUNT)
 
     after = trader._position_count(client, ticker)
     print(f"Position after the NO buy: {after}")
-    if filled and after == 0:
-        # Read-after-write lag is the usual cause, exactly as
-        # trader._confirm_v2_no_mapping assumes: re-read ONCE, here, before
-        # any of the sign branches below, so a re-read that comes back
-        # positive (mapping disproven) or None (lookup failed) still takes
-        # its own branch instead of falling through (DR-21). This is
-        # deliberately NOT _recheck_and_report_position: that helper reports a
-        # terminal FAIL, while this re-read feeds the sign branches below, and
-        # its gate is narrower (`filled` truthy AND exactly zero, never None —
-        # a failed lookup here has its own `_position_unknown(after)` branch). Collapsing
+    if filled:
+        # Read-after-write lag is the usual cause of a position that has not
+        # moved, exactly as trader._confirm_v2_no_mapping assumes: read it
+        # again here, before any of the sign branches below, on the live
+        # check's own schedule and stopping rule (trader._position_unsettled:
+        # while it reads unchanged from the start or not as a finite number,
+        # stopping at the first reading that moved or a failed lookup), so
+        # the verdict rests on the reading the live bot would judge and a
+        # re-read that comes back positive (mapping disproven) or None
+        # (lookup failed) still takes its own branch instead of falling
+        # through (DR-21). This is deliberately NOT
+        # _recheck_and_report_position: that helper reports a terminal FAIL,
+        # while this re-read feeds the sign branches below, and its gate is
+        # narrower (`filled` truthy, and never on a failed first lookup,
+        # which has its own `_position_unknown(after)` branch). Collapsing
         # the two would silently change the `filled is True` path.
-        time.sleep(trader._V2_MAPPING_RECHECK_DELAY_SECONDS)
-        after = trader._position_count(client, ticker)
-        print(f"Position after re-read: {after}")
+        after = _reread_on_schedule(
+            client, ticker, after, lambda p: trader._position_unsettled(start, p),
+        )
     _report_fee(data, body["price"])
 
     if filled is None:
@@ -1258,8 +1345,8 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
     if after == 0:
         print(
             f"{_FAIL}: the response reported a complete fill but the position on {ticker} is "
-            "still 0 after a re-read. Neither signal is trustworthy — check the "
-            "account manually and FLATTEN ANY POSITION YOU FIND."
+            "still 0 after 7 s of re-reads. Neither signal is trustworthy — check "
+            "the account manually and FLATTEN ANY POSITION YOU FIND."
         )
         return _FAIL
 
@@ -1296,14 +1383,11 @@ def _step_no_mapping(client: Any, ticker: str, assume_yes: bool, dest_shard: int
 
     final = trader._position_count(client, ticker)
     print(f"Position after the close: {final}")
-    if final != 0:
-        # The positions ledger can lag a fill, so a close that really
-        # flattened the account can still read as the open position (or as a
-        # failed lookup). Re-read ONCE and judge the re-read, as the DR-21
-        # re-read after the NO buy does.
-        time.sleep(trader._V2_MAPPING_RECHECK_DELAY_SECONDS)
-        final = trader._position_count(client, ticker)
-        print(f"Position after re-read: {final}")
+    # The positions ledger can lag a fill, so a close that really flattened
+    # the account can still read as the open position (or as a failed
+    # lookup). Read it again on the live bot's schedule until it reads flat,
+    # and judge the last reading, as the DR-21 re-read after the NO buy does.
+    final = _reread_on_schedule(client, ticker, final, lambda p: p != 0)
     if final != 0:
         print(
             f"{_FAIL}: the reduce_only bid did NOT return the position to flat (position="
@@ -1335,8 +1419,8 @@ def _step_unfillable_ask(client: Any, ticker: str, assume_yes: bool, dest_shard:
     is an HTTP 409 error with the code fill_or_kill_insufficient_resting_volume
     (recognised by trader._is_fok_kill); a 2xx with nothing filled and the full
     count remaining is accepted as a kill too. After the kill response the
-    position is read, and read once more after a pause when it is not exactly
-    0 — a failed lookup, or a position the kill cannot explain
+    position is read, and read again on the live schedule while it is not
+    exactly 0 — a failed lookup, or a position the kill cannot explain
     (_position_after_kill).
 
     Args:
@@ -1420,8 +1504,8 @@ def _step_unfillable_ask(client: Any, ticker: str, assume_yes: bool, dest_shard:
     if kill is not None:
         # The exchange's kill response (trader._is_fok_kill, the one definition
         # the live path reads too) is the outcome this step expects; the
-        # account decides the verdict, after one re-read of a first read that
-        # is not flat.
+        # account decides the verdict, read again on the live schedule while
+        # it is not flat.
         print(f"The exchange killed the fill-or-kill ask: {_kill_response_text(kill)}")
         after = _position_after_kill(client, ticker, "unfillable ask")
         if after == 0:
@@ -1434,7 +1518,7 @@ def _step_unfillable_ask(client: Any, ticker: str, assume_yes: bool, dest_shard:
             return _PASS
         print(
             f"{_FAIL}: the exchange reported a kill but the position on {ticker} is "
-            f"{after} after a re-read (None means the lookup failed). "
+            f"{after} after 7 s of re-reads (None means the lookup failed). "
             "*** CHECK THE ACCOUNT. ***"
         )
         return _FAIL
@@ -1554,11 +1638,13 @@ def _step_yes_close(client: Any, ticker: str, assume_yes: bool, dest_shard: int)
          shows both a YES ask to buy from and a YES bid to sell back into.
       2. Buy 0.01 YES with a fill-or-kill bid at the top of the grid
          (_yes_buy_body), judged as _step_no_mapping judges its NO buy.
-      3. The position must then be POSITIVE (re-read once if a complete fill
-         reads 0); anything else is a FAIL and no sale is sent, since it shows
-         no YES to sell (a reduce-only ask cannot close a NO position).
+      3. The position must then be POSITIVE (read again on the live schedule
+         while a complete fill reads unchanged or not as a finite number);
+         anything else is a FAIL and no sale is sent, since it shows no YES
+         to sell (a reduce-only ask cannot close a NO position).
       4. Sell it with _yes_close_body. The position must then read exactly 0
-         (re-read once if not), else FAIL with _REMEDY.
+         (read again on the live schedule until it does), else FAIL with
+         _REMEDY.
       5. With the account flat, the sale's reply must report fill_count 0.01
          and remaining_count 0 (_sale_reply_problem), else FAIL.
 
@@ -1653,7 +1739,7 @@ def _step_yes_close(client: Any, ticker: str, assume_yes: bool, dest_shard: int)
         error = exc
     if error is not None and trader._is_fok_kill(error):
         # The kill response (trader._is_fok_kill, the live path's one definition):
-        # judged on the account, re-read once unless flat
+        # judged on the account, read again on the live schedule unless flat
         print(f"The exchange killed the fill-or-kill YES buy: {_kill_response_text(error)}")
         after = _position_after_kill(client, ticker, "YES buy")
         if after == 0:
@@ -1666,8 +1752,9 @@ def _step_yes_close(client: Any, ticker: str, assume_yes: bool, dest_shard: int)
             return _NEUTRAL
         print(
             f"{_FAIL}: the exchange reported a kill but the position on {ticker} is "
-            f"{after} after a re-read (None means the lookup failed). Do not trust "
-            "either signal. *** CHECK THE ACCOUNT and FLATTEN ANY POSITION YOU FIND. ***"
+            f"{after} after 7 s of re-reads (None means the lookup failed). "
+            "Do not trust either signal. *** CHECK THE ACCOUNT and FLATTEN ANY POSITION "
+            "YOU FIND. ***"
         )
         return _FAIL
     if error is not None:
@@ -1699,11 +1786,13 @@ def _step_yes_close(client: Any, ticker: str, assume_yes: bool, dest_shard: int)
 
     after = trader._position_count(client, ticker)
     print(f"Position after the YES buy: {after}")
-    if filled and after == 0:
-        # The ledger can lag a fill: read once more before the sign branches below
-        time.sleep(trader._V2_MAPPING_RECHECK_DELAY_SECONDS)
-        after = trader._position_count(client, ticker)
-        print(f"Position after re-read: {after}")
+    if filled:
+        # The ledger can lag a fill: read it again before the sign branches
+        # below, on the live checks' schedule and stopping rule, as the NO
+        # buy's re-read does
+        after = _reread_on_schedule(
+            client, ticker, after, lambda p: trader._position_unsettled(start, p),
+        )
     _report_fee(data, body["price"])
 
     if filled is None:
@@ -1750,8 +1839,8 @@ def _step_yes_close(client: Any, ticker: str, assume_yes: bool, dest_shard: int)
     if after == 0:
         print(
             f"{_FAIL}: the response reported a complete fill but the position on {ticker} is "
-            "still 0 after a re-read. Neither signal is trustworthy — check the "
-            "account manually and FLATTEN ANY POSITION YOU FIND."
+            "still 0 after 7 s of re-reads. Neither signal is trustworthy — check "
+            "the account manually and FLATTEN ANY POSITION YOU FIND."
         )
         return _FAIL
 
@@ -1802,11 +1891,9 @@ def _step_yes_close(client: Any, ticker: str, assume_yes: bool, dest_shard: int)
 
     final = trader._position_count(client, ticker)
     print(f"Position after the sale: {final}")
-    if final != 0:
-        # The ledger can lag a fill: read once more and judge the re-read
-        time.sleep(trader._V2_MAPPING_RECHECK_DELAY_SECONDS)
-        final = trader._position_count(client, ticker)
-        print(f"Position after re-read: {final}")
+    # The ledger can lag a fill: read it again on the live bot's schedule
+    # until it reads flat, and judge the last reading
+    final = _reread_on_schedule(client, ticker, final, lambda p: p != 0)
     if final != 0:
         print(
             f"{_FAIL}: the reduce-only ask did NOT return the position to flat — "
