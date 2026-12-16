@@ -7869,7 +7869,8 @@ class TestSaleHelpers:
         assert main._sold_tickers(flagged, dry_run=False) == {"SELL-A", "SELL-B", "SELL-C"}
 
     def test_a_value_that_did_not_fall_after_a_sale_is_refused(self, caplog):
-        held = self._positions(SELL_B=-20.0)
+        # 30 contracts held can back up to $30.00, so only the fall is tested
+        held = self._positions(SELL_B=-30.0)
         with caplog.at_level(logging.INFO):
             # Not below the $24.00 kept at the start: refused
             assert main._checked_positions_value(
@@ -7880,7 +7881,7 @@ class TestSaleHelpers:
             # A value of 0 adds nothing and is always kept
             assert main._checked_positions_value(
                 100_000, 0, held, True, value_before_sales=0) == 0
-            # With nothing sold there is nothing to compare with
+            # Before the sales (no after_sales) there is nothing to compare with
             assert main._checked_positions_value(100_000, 2_000, held, True) == 2_000
         [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert warning == (
@@ -11450,7 +11451,10 @@ class TestUntrustedPositionsBuyNoPair:
     logs one ERROR saying why and exits EXIT_TIME_SERIES_SKIPPED, as when a
     held market cannot be identified; a sale that needs a person still wins
     with EXIT_TRADES_NEED_ATTENTION. A value refused for any other reason
-    sizes on the cash alone and still buys.
+    sizes on the cash alone and still buys. The same harness checks the value
+    read after a live run's sales (SW-15): it must have fallen below the one
+    kept at the start, for every sale that sold or may have sold, a sale an
+    account read found unsold included, and with none kept it is not used.
     """
 
     _CUT_SHORT = ("No time-series pair this run: the list of the account's positions was "
@@ -11463,7 +11467,7 @@ class TestUntrustedPositionsBuyNoPair:
 
     @staticmethod
     def _run(monkeypatch, caplog, *, listings, values, sale_status=None, dry_run=False,
-             rebalance=False, sold=None):
+             rebalance=False, sold=None, decided=False):
         """
         Run _run_prod with every request stubbed and return what it did.
 
@@ -11488,6 +11492,8 @@ class TestUntrustedPositionsBuyNoPair:
             rebalance (bool): Keyword-only. Turn rebalancing on (no fills read).
             sold (int | None): Keyword-only. Contracts the sale records sold on
                 each market, in place of the count its status gives.
+            decided (bool): Keyword-only. Mark the sale as one whose count an
+                account read decided (its order raised, or its reply did not say).
 
         Returns:
             tuple[int, list, dict]: The exit code, the keywords of each call to
@@ -11539,7 +11545,9 @@ class TestUntrustedPositionsBuyNoPair:
                             lambda client, settings, held, complete: (None, None))
         if sale_status is not None:
             count = sold if sold is not None else 30 if sale_status == "sold" else 0
-            sale = _helper_sale(sale_status, {"SELL-A": count, "SELL-B": count})
+            sale = dataclasses.replace(
+                _helper_sale(sale_status, {"SELL-A": count, "SELL-B": count}),
+                decided_by_account=decided)
             monkeypatch.setattr(main, "plan_sales",
                                 lambda client, positions, labels, by_ticker, *, settings, now,
                                 fee_multipliers: [sale.plan])
@@ -11659,21 +11667,27 @@ class TestUntrustedPositionsBuyNoPair:
         assert ts_calls == [] and "compute_trade" not in seen
         assert self._errors(caplog) == [self._UNBACKED]
 
+    @pytest.mark.parametrize("start", [4_000, None],
+                             ids=["did not fall", "none kept at the start"])
     def test_a_value_that_did_not_fall_and_is_unbacked_after_the_sales_buys_no_pair(
-            self, monkeypatch, caplog):
-        # At the start 61 contracts back $40.00. The sale sells the pair's 60,
-        # and the list read after it is whole but shows nothing: HELD-X, never
-        # sold, is missing from it. The value read then ($70.00) did not fall,
-        # which alone refuses it, and it is more than even the 60 contracts
-        # just sold can be worth, so the list may leave a held market out
+            self, monkeypatch, caplog, start):
+        # At the start 61 contracts held ($40.00, or a value not read). The
+        # sale sells the pair's 60, and the list read after it is whole but
+        # shows nothing: HELD-X, never sold, is missing from it. The value
+        # read then ($70.00) did not fall, or nothing kept shows it fell,
+        # which alone refuses it; but it is also more than even the 60
+        # contracts just sold can be worth, so the list may leave a held
+        # market out, and the WARNING names that, with its figures
         code, ts_calls, seen = self._run(
-            monkeypatch, caplog, sale_status="sold", values=[4_000, 7_000],
+            monkeypatch, caplog, sale_status="sold", values=[start, 7_000],
             listings=[({"SELL-A": 30.0, "SELL-B": -30.0, "HELD-X": 1.0}, True), ({}, True)])
         assert code == EXIT_TIME_SERIES_SKIPPED
         assert ts_calls == [] and "compute_trade" not in seen
         assert self._errors(caplog) == [self._UNBACKED]
-        assert any("yet it is not below the $40.00 it was before them" in m
-                   for m in _messages(caplog))
+        assert ("Kalshi's value of the open positions ($70.00) is not used: that is more "
+                "than the 0 contract(s) held and the 60 this run's sales sold can be worth "
+                "at $1.00 each — sizing on cash alone ($1000.00) this run, as if no "
+                "position were held") in _messages(caplog)
 
     @pytest.mark.parametrize("sold, after, value", [
         (30, {}, 4_000),
@@ -11725,6 +11739,42 @@ class TestUntrustedPositionsBuyNoPair:
         assert code == EXIT_OK
         assert len(ts_calls) == 1
         assert self._errors(caplog) == []
+
+    @pytest.mark.parametrize("values, why", [
+        ([2_400, 2_400], "yet it is not below the $24.00 it was before them"),
+        ([None, 400], "no value was kept before them to show it has fallen since"),
+    ], ids=["not below the start", "none kept at the start"])
+    def test_a_sale_an_account_read_found_unsold_still_checks_the_value(
+            self, monkeypatch, caplog, values, why):
+        # The sale's order raised and a read of the account found nothing
+        # sold, so no market counts as sold; but the account can lag, so the
+        # value read after the sale must still have fallen below the one kept
+        # at the start, and with none kept it is not used: the buys are
+        # sized on the cash alone
+        code, ts_calls, seen = self._run(
+            monkeypatch, caplog, sale_status="not_sold", decided=True, values=values,
+            listings=[({"SELL-A": 30.0, "SELL-B": -30.0, "HELD-X": 5.0}, True)])
+        assert code == EXIT_OK
+        assert len(ts_calls) == 1
+        assert seen["compute_trade"] == (100_000, 100_000)
+        assert any(why in m for m in _messages(caplog))
+
+    @pytest.mark.parametrize("start, count", [(None, 5.0), (2_400, None)],
+                             ids=["not read at the start", "refused at the start"])
+    def test_with_no_value_kept_at_the_start_the_value_after_a_sale_is_not_used(
+            self, monkeypatch, caplog, start, count):
+        # No value was kept at the start (none was read, or one count could
+        # not be read), so nothing shows the value read after the sale has
+        # fallen: the buys are sized on the cash alone
+        code, ts_calls, seen = self._run(
+            monkeypatch, caplog, sale_status="sold", values=[start, 400],
+            listings=[({"SELL-A": 30.0, "SELL-B": -30.0, "HELD-X": count}, True),
+                      ({"HELD-X": 5.0}, True)])
+        assert code == EXIT_OK
+        assert len(ts_calls) == 1
+        assert seen["compute_trade"] == (100_000, 100_000)
+        assert any("no value was kept before them to show it has fallen since" in m
+                   for m in _messages(caplog))
 
     def test_a_sale_needing_a_person_still_wins(self, monkeypatch, caplog):
         # The sale's outcome is unknown and the listing after it was cut
@@ -12316,8 +12366,49 @@ class TestPositionsValueCheck:
         held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", 1.0, None, None)}
         why: list = []
         assert main._value_after_sales(10_000, 500, held, True, [], contracts_sold=4.0,
-                                       why_out=why) == (500, 10_500)
+                                       value_before_sales=600, why_out=why) == (500, 10_500)
         assert why == []
+
+    def test_a_value_with_none_kept_before_the_sales_is_refused(self, caplog):
+        # Nothing was kept at the start to show the value has fallen since,
+        # so it may still count what was sold
+        held = {"SELL-B": scanner_mod.HeldPosition("SELL-B", -20.0, None, None)}
+        with caplog.at_level(logging.WARNING):
+            assert main._checked_positions_value(
+                100_000, 800, held, True, after_sales=True) is None
+            # A value of 0, or one not read, is returned as before
+            assert main._checked_positions_value(100_000, 0, held, True, after_sales=True) == 0
+            assert main._checked_positions_value(
+                100_000, None, held, True, after_sales=True) is None
+            # With a value kept before them, one that fell is kept
+            assert main._checked_positions_value(
+                100_000, 800, held, True, after_sales=True, value_before_sales=2_400) == 800
+        assert self._warnings(caplog) == [
+            "Kalshi's value of the open positions ($8.00) is not used: this run's sales "
+            "sold, or may have sold, contracts, and no value was kept before them to show "
+            "it has fallen since, so it may still count what was sold — sizing on cash "
+            "alone ($1000.00) this run, as if no position were held"]
+
+    def test_any_value_above_zero_with_none_kept_before_the_sales_is_refused(self):
+        held = {"SELL-B": scanner_mod.HeldPosition("SELL-B", -20.0, None, None)}
+        assert main._checked_positions_value(100_000, 1, held, True, after_sales=True) is None
+
+    def test_an_unreadable_count_is_named_before_no_value_kept(self, caplog):
+        # Both reasons apply after the sales; the unreadable count tells a
+        # person more about what to check
+        held = {"SELL-B": scanner_mod.HeldPosition("SELL-B", None, None, None)}
+        with caplog.at_level(logging.WARNING):
+            assert main._checked_positions_value(
+                100_000, 800, held, True, after_sales=True) is None
+        [warning] = self._warnings(caplog)
+        assert "the contract count of 1 held market(s) could not be read" in warning
+        assert "no value was kept" not in warning
+
+    def test_value_after_sales_checks_as_after_the_sales(self):
+        # Called only after sales that sold or may have sold: with no value
+        # kept before them, the value read after them is not used
+        held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", 20.0, None, None)}
+        assert main._value_after_sales(100_000, 800, held, True, []) == (None, 100_000)
 
     def test_value_after_sales_hands_on_why_out(self):
         held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", 1.0, None, None)}
