@@ -9614,7 +9614,9 @@ def _recorded_names(value) -> list[str] | None:
 # Every compared field of a BacktestTrade, in declaration order: _list_key's
 # identity of a trade list is these values, trade by trade, plus the
 # fingerprints of the trade's marks (the prices that value an open trade at
-# market), the one field left out here because it is not compared.
+# market). Two fields are left out here because they are not compared: the
+# marks, and settled_ts (the exact moment the trade paid out, which no row
+# shows; exit_date, compared, names its day).
 # Every compared field, and the report-only fields the trade rows show
 # (left out of BacktestTrade's equality, but two lists differing in them
 # draw different rows)

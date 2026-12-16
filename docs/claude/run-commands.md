@@ -435,8 +435,8 @@ python3 -m kalshi_betting.backtest --sell-workers 4
 # dashboard step. --sell-workers applies. The flags that shape a run (--start-date, --balance,
 # --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep) are refused with it (exit 2). A missing file exits 2, a damaged one 1
-# (a file saved in an earlier format, before the one Rebalance family, before the live category filter became a list of categories to exclude or before per-category k's
-# results were saved, counts as damaged: run the backtest again)
+# (a file saved in an earlier format, before the one Rebalance family, before the live category filter became a list of categories to exclude, before per-category k's
+# results were saved or before each trade recorded the moment it paid out, counts as damaged: run the backtest again)
 python3 -m kalshi_betting.backtest --dashboard-only
 
 # The same, quickly, to check a small dashboard change: each of --no-sell-sweep,

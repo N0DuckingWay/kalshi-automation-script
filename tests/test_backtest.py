@@ -2397,7 +2397,7 @@ class TestDashboardOnly:
                                         "before skip if closing within",
                                         "before the other closing choices",
                                         "before daily rebalancing", "before per-category k",
-                                        "no fingerprint"])
+                                        "before exact payout times", "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
         if damage == "not gzip":
@@ -2444,6 +2444,10 @@ class TestDashboardOnly:
             # kalshi_category or interval_discount and its points no
             # category_k_digest
             _rewrite_header(path, format="backtest-sweep-v10")
+        elif damage == "before exact payout times":
+            # The format a run saved before each trade held settled_ts, the
+            # moment its later market paid out, which the walk pays it at
+            _rewrite_header(path, format="backtest-sweep-v11")
         elif damage == "before daily rebalancing":
             # The format a run saved before the backtest rebalanced every day:
             # its quotes held weekly checkpoints alone and nothing held the
@@ -2460,17 +2464,19 @@ class TestDashboardOnly:
         if damage in ("other format", "before tag exclusions", "before rebalance until",
                       "before until choices", "before the same-title removal",
                       "before skip if closing within", "before the other closing choices",
-                      "before daily rebalancing", "before per-category k"):
+                      "before daily rebalancing", "before per-category k",
+                      "before exact payout times"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
                    "before skip if closing within": "v7",
                    "before the other closing choices": "v8",
                    "before daily rebalancing": "v9",
-                   "before per-category k": "v10"}[damage]
+                   "before per-category k": "v10",
+                   "before exact payout times": "v11"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v11"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v12"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])

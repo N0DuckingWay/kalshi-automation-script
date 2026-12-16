@@ -174,10 +174,12 @@ Notes:
     for a leg that Monday, it fills at the candle prices (the top of the
     book). A candidate is skipped if not one contract pair fits or a win no
     longer pays after fees. A market is in the open trades of at
-    most one pair at a time (freed when that pair pays out; an add-on to a
-    held pair is another trade of that pair, with the same pay-out day), and
-    at most one time-series pair is open per ladder (one question at several
-    deadlines; a market's ladders are freed on the day it pays out). Each
+    most one pair at a time (freed at the first checkpoint at or after the
+    moment that pair pays out; an add-on to a held pair is another trade of
+    that pair, with the same payout moment), and at most one time-series
+    pair is open per ladder (one question at several deadlines; a market's
+    ladders are freed at the first checkpoint at or after the moment it pays
+    out). Each
     pair opens at most once; a time-series pair that cannot be taken one
     Monday is tried again on its next passing Monday. The live run values
     open positions at Kalshi's own price, the backtest at the held side's
@@ -215,8 +217,9 @@ Notes:
     later market of a time-series pair, still held after the earlier market
     paid out $0, with that market read at its settlement price (_lone_leg,
     config.settled_bids), as a live trim reads it. It checks at every entry
-    checkpoint, after the day's pay-outs and take-profit sales and before its
-    purchases. With add_to_held as well, a pair is rebalanced both ways.
+    checkpoint, after the payouts that landed by then and any take-profit
+    sales, and before its purchases. With add_to_held as well, a pair is
+    rebalanced both ways.
 
     Both of these are rebalances, and both follow the same rules. With
     rebalance_min_days_to_maturity set ("Rebalance until": 1 or 7), a held
@@ -1835,7 +1838,12 @@ class BacktestTrade:
         entry_date (date): The Monday the trade was entered. The entry
             prices (entry_pA..entry_nB), the tickers and event_ticker all
             come from that Monday.
-        exit_date (date): The date the later-settling market resolved; marks when cash returned.
+        exit_date (date): The date the later-settling market resolved, as
+            its settlement time is written (in that time's own offset; for
+            Kalshi's times, all written in UTC, the UTC date). The walk pays
+            the trade out at the first checkpoint at or after the exact
+            moment (settled_ts), so a payout later in the day than that
+            day's checkpoint comes back at the next checkpoint.
         entry_pA (float): YES ask price of market A at entry (the candle
             quote, the top of the book). Range: [0.01, 0.99]. The quote of the
             market-A leg.
@@ -1929,6 +1937,14 @@ class BacktestTrade:
             close dates also by the sell rule's minimum of days before
             maturity (_days_left: a position matures when its last market
             closes); None/"" on a trade constructed without them.
+        settled_ts (float | None): The exact moment the later of the two
+            markets paid out, in Unix seconds (_settlement_moment); for
+            Kalshi's times exit_date is that moment's UTC date. The walk pays
+            the trade at
+            the first checkpoint at or after it, and _sale_reach replays
+            the walk's open trades from it. A sold copy keeps it, as it
+            keeps settled_date_a/_b. Left out of equality. None on a
+            trade built without it.
         add_on (bool): True when this trade added to a pair the simulation
             still held — the same two markets, bought the same way round, while
             an earlier trade of the pair was open (only a simulation run with
@@ -2059,6 +2075,13 @@ class BacktestTrade:
     close_date_b: date | None = None
     settled_date_a: date | None = None
     settled_date_b: date | None = None
+    # The moment the later of its two markets paid out, in Unix seconds
+    # (_settlement_moment): the walk pays the trade at the first checkpoint
+    # at or after it, and _sale_reach replays that. Kept on a sold copy, as
+    # settled_date_a/_b are. Left out of equality: exit_date, which is
+    # compared, already names its day. None on a trade built without it
+    # (test fixtures)
+    settled_ts: float | None = field(default=None, compare=False)
     # Whether this trade added to a pair the simulation still held (only with
     # _simulate_at_discount(add_to_held=True)); reporting only
     add_on: bool = False
@@ -7615,16 +7638,20 @@ def _sale_reach(point: "SweepPoint", levels: Iterable[float]) -> dict[float, int
     For each level, the most days before maturity at which some position of a no-selling run would sell there.
 
     It replays the sell test on a run that never sold: at every checkpoint
-    from the first entry to the last pay-out (_sale_checkpoints) it groups
-    the trades open there — entered before it and paying out after it, the
-    trades a selling walk would hold — into positions (_positions) and
+    from the first entry to the last pay-out date (_sale_checkpoints) it
+    groups the trades open there — entered before it and not paid out by
+    it, the trades a selling walk would hold — into positions (_positions) and
     reads each at the checkpoint and the daily checks before it, as a sale
     would (_hold_readings, TAKE_PROFIT_HOLD_DAYS). For each position it
     also reads its days left before maturity (_days_left; a position with
     an unknown one is skipped, since a minimum never sells it) and records
     them against every level _reached_every_day holds at — a prefix of the
     ascending levels, since reaching a share means reaching every lower
-    one. The value kept per level is the largest such count.
+    one. The value kept per level is the largest such count. A trade has
+    paid out by a checkpoint when its exact payout moment (settled_ts) is at
+    or before the checkpoint's (_checkpoint_epoch), the walk's own test, so
+    a trade that pays out later in the day than its last checkpoint is still
+    open, and may sell, at that checkpoint.
 
     What it guarantees, for SellSweep.sold_grid: a run selling at level L
     with a minimum of N days is the no-selling run itself whenever L is not a
@@ -7638,7 +7665,9 @@ def _sale_reach(point: "SweepPoint", levels: Iterable[float]) -> dict[float, int
     and sell it there.)
 
     Args:
-        point (SweepPoint): A simulation that never sold (sell_at None).
+        point (SweepPoint): A simulation that never sold (sell_at None and
+            no trade sold, so no trim either: a sold part keeps the payout
+            moment of the trade it came from and would read as open).
         levels (Iterable[float]): The shares to test, each in (0, 1].
 
     Returns:
@@ -7647,11 +7676,19 @@ def _sale_reach(point: "SweepPoint", levels: Iterable[float]) -> dict[float, int
             when there is no trade.
 
     Raises:
-        ValueError: For a point that sold, or a bad TAKE_PROFIT_HOLD_DAYS.
+        ValueError: For a point that sold or holds a sold trade, a trade
+            with no settled_ts (every trade the walk records has one), or a
+            bad TAKE_PROFIT_HOLD_DAYS.
     """
     if point.sell_at is not None:
         raise ValueError("_sale_reach reads a run that never sold, "
                          f"not one selling at {point.sell_at!r}")
+    if any(t.sold for t in point.trades):
+        raise ValueError("_sale_reach reads a run that never sold, "
+                         "not one holding a sold trade")
+    if any(t.settled_ts is None for t in point.trades):
+        raise ValueError("_sale_reach needs each trade's payout moment (settled_ts), "
+                         "which the walk records on every trade it makes")
     hold_days = _resolve_hold_days()
     ascending = sorted(levels)
     reach: dict[float, int] = {}
@@ -7662,12 +7699,15 @@ def _sale_reach(point: "SweepPoint", levels: Iterable[float]) -> dict[float, int
     last = max(t.exit_date for t in point.trades)
     added = 0
     open_ids: list[int] = []
-    for day in _sale_checkpoints(first + timedelta(days=1), last - timedelta(days=1)):
-        # Open here: entered before this checkpoint, paying out after it
+    # Through the last pay-out date itself: a payout later that day than its
+    # checkpoint leaves the trade open there
+    for day in _sale_checkpoints(first + timedelta(days=1), last):
+        # Open here: entered before this checkpoint, not paid out by it
         while added < len(by_entry) and point.trades[by_entry[added]].entry_date < day:
             open_ids.append(by_entry[added])
             added += 1
-        open_ids = [i for i in open_ids if point.trades[i].exit_date > day]
+        cut = _checkpoint_epoch(SCHEDULED_RUN, day)
+        open_ids = [i for i in open_ids if point.trades[i].settled_ts > cut]
         if not open_ids:
             continue
         # In the order the trades were made, as the walk holds them
@@ -7785,6 +7825,38 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
     try:
         return datetime.fromisoformat(value)
     except (ValueError, TypeError):
+        return None
+
+
+def _settlement_moment(market: dict) -> datetime | None:
+    """
+    When a market paid out: its "settlement_ts" read as a UTC time.
+
+    The one reading of a settlement time that decides when a payout counts.
+    _leg_quotes marks a market whose result is known paid out at every
+    checkpoint at or after this moment (LegQuotes.paid_at_checkpoint). The cash walk of
+    _simulate_at_discount pays a trade, and frees its markets and ladders,
+    at the first checkpoint at or after it. Both read this one function, so
+    a payout can never count in one place before it counts in the other.
+    Kalshi writes its times in UTC, ending in "Z". A time written with no
+    offset (a hand-edited cache) is read as UTC.
+
+    Args:
+        market (dict): A cached market record; only "settlement_ts" is read.
+
+    Returns:
+        datetime | None: The moment, tz-aware in UTC. None when the value is
+            missing or cannot be read as a time, or when moving it to UTC
+            would pass the first or last date Python can hold. Never raises.
+    """
+    settled = _parse_iso_datetime(market.get("settlement_ts"))
+    if settled is None:
+        return None
+    if settled.tzinfo is None:
+        settled = settled.replace(tzinfo=UTC)
+    try:
+        return settled.astimezone(UTC)
+    except (OverflowError, ValueError, OSError):
         return None
 
 
@@ -9468,18 +9540,9 @@ def _leg_quotes(market: dict, candles: list[dict], start_date: date,
     if not candles:
         return None, 0
     ticker = market.get("ticker") or ""
-    settled = _parse_iso_datetime(market.get("settlement_ts"))
-    settle_ts = None
-    if settled is not None:
-        # Kalshi's times end in "Z"; a naive one (a hand-edited cache) is read
-        # as UTC, and one outside the representable range as unknown
-        if settled.tzinfo is None:
-            settled = settled.replace(tzinfo=UTC)
-        try:
-            settle_ts = settled.timestamp()
-            settled = settled.astimezone(UTC)
-        except (OverflowError, ValueError, OSError):
-            settled, settle_ts = None, None
+    # The moment it paid out, read as the cash walk reads it (None: unknown)
+    settled = _settlement_moment(market)
+    settle_ts = None if settled is None else settled.timestamp()
     result = market.get("result")
     paid_yes = (1.0 if result == "yes" else 0.0 if result == "no" else float("nan"))
     if settle_ts is None:
@@ -13410,12 +13473,17 @@ def _lone_leg_records(open_legs: dict, active_tickers: set, market_a: dict,
 
     The backtest's twin of live's lone held leg (scanner.held_pairs): exactly
     one of the pair's two markets is held, every open trade holding it has
-    had its other market pay out by `day`, and each holds the side this pair
-    buys there. The other market must be held by no open trade. Anything
-    else is no lone leg (None), and the pair is refused as before.
+    had its other market pay out by the checkpoint on `day` while its own
+    has not, and each holds the side this pair buys there. The other market
+    must be held by no open trade. Anything else is no lone leg (None), and
+    the pair is refused as before. A market has paid out by the checkpoint
+    when its exact payout moment is at or before it (_checkpoint_epoch), the
+    test the walk's release makes.
 
     Args:
-        open_legs (dict): ticker -> open leg records (see _simulate_at_discount).
+        open_legs (dict): ticker -> open leg records (see _simulate_at_discount),
+            each with "paid_out" and "partner_paid_out": the moments its own
+            market and its partner pay out, in Unix seconds.
         active_tickers (set): Tickers held by an open trade.
         market_a (dict): The pair's market A.
         market_b (dict): Its market B.
@@ -13434,8 +13502,9 @@ def _lone_leg_records(open_legs: dict, active_tickers: set, market_a: dict,
     index = held[0]
     legs = open_legs[tickers[index]]
     side = leg_sides(pair_type)[index]
+    cut = _checkpoint_epoch(SCHEDULED_RUN, day)
     # Every trade on it has had its other market pay out, and holds the side bought here
-    if all(leg["partner_paid_out"] <= day < leg["paid_out"] and leg["side"] == side
+    if all(leg["partner_paid_out"] <= cut < leg["paid_out"] and leg["side"] == side
            for leg in legs):
         return legs
     return None
@@ -13662,7 +13731,8 @@ def _simulate_at_discount(
         later checkpoints, so it is held until it pays out — unless, with
         add_to_held, an add-on brings in a market that closes later.
     Sales come before every purchase at a checkpoint: the walk pays out the
-    day's settlements (release), then sells (sell), then values the
+    settlements that landed by the checkpoint's moment (release), then sells
+    (sell), then values the
     portfolio, then takes the day's candidates, new pairs and add-ons alike.
     So a sale's proceeds are cash for that checkpoint's trades, and every
     trade there is sized on the portfolio value after the sales.
@@ -13678,8 +13748,9 @@ def _simulate_at_discount(
     trim_to_kelly sells part of a held pair when it has grown past its Kelly
     size (False, the default, never trims):
       * at every entry checkpoint from the first candidate's to the last
-        pay-out, after the day's pay-outs and any take-profit sales and
-        before the valuation the day's purchases are sized on, each open
+        pay-out, after the payouts that landed by then and any take-profit
+        sales and before the valuation the day's purchases are sized on, each
+        open
         position is checked (_kelly_trim);
       * a pair may keep min(its size cap, Kelly's share) of the portfolio
         value, each contract pair counted at what selling it returns now (the
@@ -13758,8 +13829,9 @@ def _simulate_at_discount(
     per-category k), else weekly as above; quotes of both grids are refused. A daily walk
     visits every day from the first candidate's to the last pay-out
     (_sale_stream's daily), at the run's time of day on each date:
-      * every day, after the day's pay-outs, held pairs are checked for a
-        Kelly trim and the portfolio is valued, as at a Monday;
+      * every day, after the payouts that landed by that day's checkpoint,
+        held pairs are checked for a Kelly trim and the portfolio is valued,
+        as at a Monday;
       * new pairs are still bought on Mondays alone, and take-profit sales
         (sell_at) still made on Mondays alone;
       * the qualifying days between Mondays (_rebalance_days: every entry
@@ -14181,13 +14253,22 @@ def _simulate_at_discount(
         # capital would be released on an invented day), so it is skipped.
         exit_date_a = _parse_iso_date(mA.get("settlement_ts"))
         exit_date_b = _parse_iso_date(mB.get("settlement_ts"))
-        if exit_date_a is None or exit_date_b is None:
+        # ...and the exact moment each market paid out, the one reading
+        # LegQuotes marks its payout from (_settlement_moment). The walk
+        # below pays the trade, and frees its markets and ladders, at the
+        # first checkpoint at or after these moments; the dates are for
+        # reports
+        settled_a = _settlement_moment(mA)
+        settled_b = _settlement_moment(mB)
+        if (exit_date_a is None or exit_date_b is None
+                or settled_a is None or settled_b is None):
             logging.debug(
                 "Skipping candidate %s/%s: missing or unparseable settlement_ts",
                 mA.get("ticker"), mB.get("ticker"),
             )
             continue
         exit_date   = max(exit_date_a, exit_date_b)
+        settled_ts_a, settled_ts_b = settled_a.timestamp(), settled_b.timestamp()
 
         # Belt-and-braces again: _find_entry already required a parseable
         # close_time on both legs to derive its scan window, so neither guard
@@ -14264,6 +14345,10 @@ def _simulate_at_discount(
                 # the realized one (counted per simulation, reporting only)
                 "maturity_moved": maturity_moved,
                 "settled_date_a": exit_date_a, "settled_date_b": exit_date_b,
+                # The exact moments (Unix seconds) the walk pays out and frees on:
+                # each market's own, and the later of the two, the trade's
+                "settled_ts_a": settled_ts_a, "settled_ts_b": settled_ts_b,
+                "exit_ts": max(settled_ts_a, settled_ts_b),
                 # Carried straight from _find_entry so the recorded trade
                 # reports the same gap the tier was chosen from
                 "gap_days": entry["gap_days"],
@@ -14357,7 +14442,11 @@ def _simulate_at_discount(
     #
     # As live, a market is in the open trades of at most one pair (freed when
     # that pair pays out) and at most one time-series pair is open per ladder
-    # (freed the day each market pays out). Nothing is sold before it pays
+    # (freed when each market pays out). A payout counts at the first
+    # checkpoint at or after the exact moment the market settled
+    # (_settlement_moment), as LegQuotes marks it paid: one later in the day
+    # than that day's checkpoint is cash, and frees its markets and ladders,
+    # only at the next checkpoint. Nothing is sold before it pays
     # out unless sell_at or trim_to_kelly is set (see the docstring). With add_to_held, a pair
     # still held may trade again as a new trade of its own, and a new pair may
     # add to a held leg whose partner has paid out (see the docstring).
@@ -14367,28 +14456,34 @@ def _simulate_at_discount(
     # Portfolio value at the current checkpoint; each trade that day bets a share of it
     checkpoint_date: date | None = None
     checkpoint_value = cash
-    # (exit_date, settlement receipt, trade); the trade lets a sale take its
-    # receipt back, and every list below carries it for the same reason
-    pending_exits: list[tuple[date, float, BacktestTrade]] = []
-    # Every open trade, counted in the portfolio value (at market) until it pays out
+    # (moment it pays out, settlement receipt, trade), the moment in Unix
+    # seconds (the candidate's exit_ts, also the trade's settled_ts); the
+    # trade lets a sale take its receipt back, and every list below carries
+    # it for the same reason
+    pending_exits: list[tuple[float, float, BacktestTrade]] = []
+    # Every open trade, counted in the portfolio value (at market) until it
+    # pays out (its settled_ts)
     open_trades: list[BacktestTrade] = []
-    # (exit_date, ticker, trade) for every leg of a still-open trade — the
-    # release ledger for active_tickers, kept alongside pending_exits so cash
-    # and ticker availability are always freed on exactly the same day.
-    active_until: list[tuple[date, str, BacktestTrade]] = []
+    # (moment it pays out, ticker, trade) for every leg of a still-open trade
+    # — the release ledger for active_tickers, kept alongside pending_exits
+    # so cash and ticker availability are always freed at exactly the same
+    # checkpoint.
+    active_until: list[tuple[float, str, BacktestTrade]] = []
     traded_pairs: set[int] = set()
-    # Open markets per ladder label, and when each market's labels free up
+    # Open markets per ladder label, and the moment each market's labels free
+    # up (that market's own payout)
     open_ladders: dict = {}
-    ladders_until: list[tuple[date, frozenset, BacktestTrade]] = []
+    ladders_until: list[tuple[float, frozenset, BacktestTrade]] = []
     ladder_refusals = 0
     # Adding to held pairs (filled only when add_to_held, so the off path
     # records nothing new): each open pair's trades with what each one paid
-    # (its contracts plus fees), the day it pays out, and how many ladder
-    # holds its own trades have taken
+    # (its contracts plus fees), the moment it pays out ("until", Unix
+    # seconds), and how many ladder holds its own trades have taken
     open_pairs: dict[int, dict] = {}
     # ...and each open leg by its market: the trade, the side it holds, its
-    # ladder labels, the day its market pays out and the day its partner's
-    # does — what a later add-on to a lone leg (its partner paid out) reads
+    # ladder labels, the moment its market pays out ("paid_out") and the
+    # moment its partner's does ("partner_paid_out"), both in Unix seconds
+    # — what a later add-on to a lone leg (its partner paid out) reads
     open_legs: dict[str, list[dict]] = {}
     add_ons = add_on_cap_skips = add_on_ladder_skips = 0
     # Add-ons held back because what they add to was too near maturity ("Rebalance
@@ -14464,35 +14559,44 @@ def _simulate_at_discount(
 
     def release(d: date) -> None:
         """
-        Pay out every trade that paid out by `d`, and free its markets and ladders.
+        Pay out every trade that paid out by the checkpoint on `d`, and free its markets and ladders.
+
+        A payout counts when its exact moment is at or before the checkpoint
+        (_checkpoint_epoch of `d`, 09:00 Pacific on the shipped schedule), the
+        test LegQuotes.paid_at_checkpoint makes, so a trade valued at its
+        payout is also a trade paid out. On a daily walk each day's step
+        reads its own day's checkpoint.
 
         Args:
             d (date): The checkpoint date.
         """
         nonlocal cash, pending_exits, open_trades, active_until, ladders_until
-        # Release settlement receipts from trades that exited on or before this entry
-        cash += sum(amt for ed, amt, _trade in pending_exits if ed <= d)
-        pending_exits = [row for row in pending_exits if row[0] > d]
+        cut = _checkpoint_epoch(SCHEDULED_RUN, d)
+        # Release settlement receipts from trades paid out by this checkpoint
+        cash += sum(amt for paid_at, amt, _trade in pending_exits if paid_at <= cut)
+        pending_exits = [row for row in pending_exits if row[0] > cut]
         # ...and stop counting them in the portfolio value
-        open_trades = [t for t in open_trades if t.exit_date > d]
+        open_trades = [t for t in open_trades if t.settled_ts > cut]
         # Release the tickers of those same settled trades — the position is
         # closed, so (as live) the ticker is no longer blocked. Set difference
         # is safe because the conflict filter below guarantees a ticker is in
-        # the open trades of at most one pair, which share one exit date.
-        # NOTE the `<= d` (not `< d`): a trade exiting ON date d frees its
-        # tickers for a later candidate entering that same date d. This is a
-        # deliberate symmetry with the cash rule directly above, which likewise
-        # returns that trade's settlement receipt on d — both resources are
-        # freed on exactly the same day, so a same-day re-entry is funded and
-        # unblocked together rather than one without the other.
-        active_tickers.difference_update(tk for ed, tk, _trade in active_until if ed <= d)
-        active_until = [row for row in active_until if row[0] > d]
-        # Free the ladders of markets paid out by this day
+        # the open trades of at most one pair, which share one payout moment.
+        # NOTE the `<= cut` (not `< cut`): a trade paid out by this
+        # checkpoint frees its tickers for a candidate entering at this same
+        # checkpoint. This is a deliberate symmetry with the cash rule
+        # directly above, which likewise returns that trade's settlement
+        # receipt here — both resources are freed at exactly the same
+        # checkpoint, so a same-day re-entry is funded and unblocked together
+        # rather than one without the other.
+        active_tickers.difference_update(tk for paid_at, tk, _trade in active_until
+                                         if paid_at <= cut)
+        active_until = [row for row in active_until if row[0] > cut]
+        # Free the ladders of markets paid out by this checkpoint
         if ladders_until:
             still_held = []
             for row in ladders_until:
-                ed, keys, _trade = row
-                if ed > d:
+                paid_at, keys, _trade = row
+                if paid_at > cut:
                     still_held.append(row)
                     continue
                 for key in keys:
@@ -14501,14 +14605,14 @@ def _simulate_at_discount(
                         del open_ladders[key]
             ladders_until = still_held
         if add_to_held:
-            # Release the open-pair record of trades paid out by this day, on
-            # the same schedule as their cash
-            for pid in [pid for pid, rec in open_pairs.items() if rec["until"] <= d]:
+            # Release the open-pair record of trades paid out by this
+            # checkpoint, on the same schedule as their cash
+            for pid in [pid for pid, rec in open_pairs.items() if rec["until"] <= cut]:
                 del open_pairs[pid]
             # ...and every leg whose own market has paid out
             for ticker in [t for t, legs in open_legs.items()
-                           if any(leg["paid_out"] <= d for leg in legs)]:
-                legs = [leg for leg in open_legs[ticker] if leg["paid_out"] > d]
+                           if any(leg["paid_out"] <= cut for leg in legs)]:
+                legs = [leg for leg in open_legs[ticker] if leg["paid_out"] > cut]
                 if legs:
                     open_legs[ticker] = legs
                 else:
@@ -14529,10 +14633,10 @@ def _simulate_at_discount(
         nonlocal pending_exits, open_trades, active_until, ladders_until
         pending_exits = [row for row in pending_exits if id(row[2]) not in sold_ids]
         open_trades = [t for t in open_trades if id(t) not in sold_ids]
-        freed = {tk for _ed, tk, t in active_until if id(t) in sold_ids}
+        freed = {tk for _paid_at, tk, t in active_until if id(t) in sold_ids}
         active_until = [row for row in active_until if id(row[2]) not in sold_ids]
         # A market another open trade of the pair still holds is not freed
-        active_tickers.difference_update(freed - {tk for _ed, tk, _t in active_until})
+        active_tickers.difference_update(freed - {tk for _paid_at, tk, _t in active_until})
         still_held = []
         for row in ladders_until:
             if id(row[2]) not in sold_ids:
@@ -14776,8 +14880,8 @@ def _simulate_at_discount(
                 before = trade.n
                 trades.append(_sold_copy(_split_trade(trade, pairs), d, sale))
                 # What is left pays out its own, smaller receipt...
-                pending_exits = [(ed, t.actual_payoff if t is trade else amount, t)
-                                 for ed, amount, t in pending_exits]
+                pending_exits = [(paid_at, t.actual_payoff if t is trade else amount, t)
+                                 for paid_at, amount, t in pending_exits]
                 # ...and stakes that much less of what its pair paid
                 record = open_pairs.get(pair_of[id(trade)])
                 if record is not None:
@@ -14807,12 +14911,16 @@ def _simulate_at_discount(
         # the day has no table: it still pays out, frees and sells, but
         # buys, adds to and trims nothing
         day_settings = settings_on(d)
+        # This step's checkpoint as a Unix time: a market whose payout moment
+        # is at or before it has paid out here (release, LegQuotes'
+        # paid_at_checkpoint)
+        cut = _checkpoint_epoch(SCHEDULED_RUN, d)
         if c is None:
             # A checkpoint with no candidate, visited only to sell or trim.
             # Nothing changes here unless a position sells or is trimmed, so
             # a run in which none is makes exactly the moves of one that
             # cannot (_sale_reach)
-            open_now = [t for t in open_trades if t.exit_date > d]
+            open_now = [t for t in open_trades if t.settled_ts > cut]
             sells = sell_level is not None and sale_day and any(
                 _position_sells(sell_level, position, d, hold_days, min_days)
                 for position in _positions(open_now))
@@ -14823,9 +14931,11 @@ def _simulate_at_discount(
             planned = []
             if trimming and not sells and day_settings is not None:
                 # The portfolio value a trim here is sized on: the cash after
-                # the day's pay-outs plus every open trade at market, as
+                # the payouts that landed by this checkpoint plus every open
+                # trade at market, as
                 # release() and then the valuation would make it
-                value = ((cash + sum(amount for ed, amount, _t in pending_exits if ed <= d))
+                value = ((cash + sum(amount for paid_at, amount, _t in pending_exits
+                                     if paid_at <= cut))
                          + sum(_open_value(t, d) for t in open_now))
                 planned = planned_trims(d, value, open_now, day_settings)
             if not sells and not planned:
@@ -14879,9 +14989,9 @@ def _simulate_at_discount(
             # and only while neither of its markets has paid out (live finds a
             # held pair only while it holds both)
             held = open_pairs.get(c["pair_id"]) if add_to_held else None
-            if held is None or not (c["settled_date_a"] > d and c["settled_date_b"] > d):
+            if held is None or not (c["settled_ts_a"] > cut and c["settled_ts_b"] > cut):
                 continue
-        elif add_to_held and c["settled_date_a"] > d and c["settled_date_b"] > d:
+        elif add_to_held and c["settled_ts_a"] > cut and c["settled_ts_b"] > cut:
             # A new pair on one held market whose partner has paid out may add
             # to that lone leg (live, scanner.held_pairs finds it alone)
             lone_legs = _lone_leg_records(open_legs, active_tickers, mA, mB, d,
@@ -15095,6 +15205,8 @@ def _simulate_at_discount(
             close_date_b=c["close_date_b"],
             settled_date_a=c["settled_date_a"],
             settled_date_b=c["settled_date_b"],
+            # The moment the walk pays it out (the dates above are for reports)
+            settled_ts=c["exit_ts"],
             add_on=held is not None or lone_legs is not None,
             marks=c["marks"],
             fill_price_a=fill_a,
@@ -15121,18 +15233,19 @@ def _simulate_at_discount(
         if c.get("maturity_moved"):
             maturity_moved_trades += 1
 
-        # Cash out the door: contracts plus fees; the receipt comes back at exit
+        # Cash out the door: contracts plus fees; the receipt comes back at
+        # the first checkpoint at or after the trade's payout moment
         cash -= invested
-        pending_exits.append((c["exit_date"], receipt, trade))
+        pending_exits.append((c["exit_ts"], receipt, trade))
         # Counted in the portfolio value (at market) until it pays out
         open_trades.append(trade)
 
         # Mark both tickers as active so no OVERLAPPING pair is added later;
-        # the release ledger frees them again on this trade's exit date.
+        # the release ledger frees them again when this trade pays out.
         active_tickers.add(mA["ticker"])
         active_tickers.add(mB["ticker"])
-        active_until.append((c["exit_date"], mA["ticker"], trade))
-        active_until.append((c["exit_date"], mB["ticker"], trade))
+        active_until.append((c["exit_ts"], mA["ticker"], trade))
+        active_until.append((c["exit_ts"], mB["ticker"], trade))
 
         if selling:
             # Which pair the trade belongs to, for a sale to free; a new trade
@@ -15157,7 +15270,7 @@ def _simulate_at_discount(
             # its ladder holds to its pair's record (a new record for a new
             # pair, an add-on to a lone leg included)
             if held is None:
-                held = open_pairs[c["pair_id"]] = {"trades": [], "until": c["exit_date"],
+                held = open_pairs[c["pair_id"]] = {"trades": [], "until": c["exit_ts"],
                                                    "ladders": Counter()}
             held["trades"].append((trade, invested))
             held["ladders"].update((*ladders_a, *ladders_b))
@@ -15165,16 +15278,16 @@ def _simulate_at_discount(
             # the other leg has paid out
             side_a, side_b = leg_sides(c["pair_type"])
             for market, side, keys, paid_out, partner in (
-                    (mA, side_a, ladders_a, c["settled_date_a"], c["settled_date_b"]),
-                    (mB, side_b, ladders_b, c["settled_date_b"], c["settled_date_a"])):
+                    (mA, side_a, ladders_a, c["settled_ts_a"], c["settled_ts_b"]),
+                    (mB, side_b, ladders_b, c["settled_ts_b"], c["settled_ts_a"])):
                 open_legs.setdefault(market["ticker"], []).append(
                     {"trade": trade, "ticker": market["ticker"], "side": side,
                      "ladders": keys, "paid_out": paid_out, "partner_paid_out": partner})
 
         # Each market holds its ladders until it pays out
         traded_pairs.add(c["pair_id"])
-        for keys, paid_out in ((ladders_a, c["settled_date_a"]),
-                               (ladders_b, c["settled_date_b"])):
+        for keys, paid_out in ((ladders_a, c["settled_ts_a"]),
+                               (ladders_b, c["settled_ts_b"])):
             for key in keys:
                 open_ladders[key] = open_ladders.get(key, 0) + 1
             ladders_until.append((paid_out, keys, trade))

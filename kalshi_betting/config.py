@@ -1164,7 +1164,12 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v11 adds the per-category k fields:
+# refused rather than misread. v12 adds BacktestTrade.settled_ts, the exact
+# moment (Unix seconds) a trade's later market paid out; the walk pays the
+# trade out, and frees its two markets, at the first checkpoint at or after
+# it (each market frees its ladders at its own payout moment). A v11 file
+# holds trades without it, so it is refused and the next build simulates
+# again. (v11 added the per-category k fields:
 # BacktestSweep.live_category_k (the saved live defaults' per-category k
 # table) and BacktestSweep.category_k (the per-category k results,
 # backtester.CategoryKResults), CalibrationObservation.known_on and
@@ -1174,10 +1179,10 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # SweepPoint.category_k_digest (the table a run sized from). v10 files, from
 # before, are refused: an observation unpickled from one lacks both dates,
 # so reading, comparing, hashing or printing it raises AttributeError.
-# (v10: the backtest rebalances held pairs every day, so the entries and
+# v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v11"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v12"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
