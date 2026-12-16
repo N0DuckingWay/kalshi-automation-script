@@ -207,7 +207,8 @@ class TradeResult:
                 at all, so some of this pair's NO contracts are left open for
                 a person to handle.
             "manual_review": the outcome of a leg could not be tied to this
-                order (the position read failed or moved by an unexplained
+                order (the position read failed, did not read as a finite
+                number even after a re-read, or moved by an unexplained
                 amount, the one-time check found that a NO buy did not open
                 a NO position, on this pair or on an earlier one, or the
                 pair's worker raised), so no
