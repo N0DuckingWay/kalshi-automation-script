@@ -430,7 +430,7 @@ _NOT_SENT_VERB = "Not sent:"
 # What a run that traded nothing, or ended other than cleanly, says, by exit code
 _SCHEDULED_EXITS = {
     EXIT_SKIPPED_LOW_BALANCE: "Skipped: balance below the minimum",
-    EXIT_TRADES_NEED_ATTENTION: "Needs manual review: check your positions",
+    EXIT_TRADES_NEED_ATTENTION: "Needs manual review: check positions and cash",
     EXIT_NO_TRADEABLE_SHARDS: "Nothing scanned",
     EXIT_TIME_SERIES_SKIPPED: "Bought nothing: could not tell what the account holds",
     EXIT_RUN_IN_PROGRESS: "Skipped: another run was trading",
@@ -1138,7 +1138,8 @@ class _LastRun:
     Attributes:
         finished (datetime): When it ended, timezone-aware; the newest run decides.
         verdict (str): "clean" (it finished trading with nothing left to
-            check), "attention" (a pair or sale needs a person) or "unclean" (it ended
+            check), "attention" (a pair, a sale or a collateral transfer needs
+            a person: the run exited 20) or "unclean" (it ended
             without a clean result, so orders may have been placed).
         why (str): How it ended, in words, e.g. "exit 20" or "it wrote no result".
         where (str): Which run, as plain text. A scheduled run has no run
@@ -4529,12 +4530,13 @@ def _outcome(run: _Run, exit_code: int | None, result: _Result, lines: list[str]
         return _Outcome("The run refused to start", "warn",
                         f"<p>{html.escape(error_line or 'No reason was printed.')}</p>"
                         "<p>Nothing was sent.</p>")
-    # 1: a pair or a sale needs a person
+    # 1: a pair, a sale or a collateral transfer needs a person
     if (any(t["status"] in _ATTENTION_STATUSES for t in trades)
             or any(s["status"] in _SALE_ATTENTION_STATUSES for s in record.get("sales", []))
             or exit_code == EXIT_TRADES_NEED_ATTENTION):
-        return _Outcome("Trades or sales need your attention", "banner",
-                        "<p>Check these positions in the Kalshi UI. Do not start another "
+        return _Outcome("Trades, sales or transfers need your attention", "banner",
+                        "<p>Check these positions, and each shard's cash, in the Kalshi "
+                        "UI. Do not start another "
                         "real-money run — from this page, the dashboard, a terminal or the "
                         "scheduler — until this is understood.</p>"
                         + (f"<p>{html.escape(record['message'])}</p>"

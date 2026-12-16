@@ -2315,6 +2315,11 @@ EXIT_OK                       = 0
 # The portfolio value (cash plus open positions) was under MIN_BALANCE_CENTS,
 # so the run stopped before scanning.
 EXIT_SKIPPED_LOW_BALANCE      = 10
+# A person must check the account: a trade came back rollback_failed or
+# manual_review, a sale was left unbalanced or of unknown outcome, or a
+# collateral transfer between exchange shards was accepted with no transfer ID
+# or not seen to arrive in time (trader.ensure_shard_collateral), so money may
+# be on its way between shards.
 EXIT_TRADES_NEED_ATTENTION    = 20
 # NOTHING was scanned this run. Two causes, both reported with this code
 # because the scheduler's decision is the same for either: every advertised

@@ -7596,9 +7596,10 @@ def _run_selling(exchange: _SellExchange, monkeypatch, caplog, *, dry_run: bool,
         seen["portfolio"].append(cash)
         return real_select(specs, cash, held_ladders=held_ladders)
 
-    def collateral_spy(client_, portfolio, shards, statuses, *, dry_run):
+    def collateral_spy(client_, portfolio, shards, statuses, *, dry_run, unconfirmed_out=None):
         seen["shards"].append(dict(shards))
-        return real_collateral(client_, portfolio, shards, statuses, dry_run=dry_run)
+        return real_collateral(client_, portfolio, shards, statuses, dry_run=dry_run,
+                               unconfirmed_out=unconfirmed_out)
 
     def ts_spy(client_, blocked, markets, **kwargs):
         seen["ts"].append((set(blocked), {m.ticker for m in markets},
@@ -11427,11 +11428,16 @@ class TestRunProdTimeSeriesSkippedCode:
         # manual-review code, so no later path can report EXIT_OK instead.
         tree = ast.parse(inspect.getsource(main._run_prod).lstrip())
         fn = tree.body[0]
-        assigned = [n for n in ast.walk(fn) if isinstance(n, ast.Assign)
-                    and any(isinstance(t, ast.Name) and t.id == "clean_exit"
-                            for t in n.targets)]
-        assert len(assigned) == 1
-        after = assigned[0].lineno
+        assigned = sorted((n for n in ast.walk(fn) if isinstance(n, ast.Assign)
+                           and any(isinstance(t, ast.Name) and t.id == "clean_exit"
+                                   for t in n.targets)), key=lambda n: n.lineno)
+        # Set once, then only ever raised to the manual-review code (a
+        # collateral transfer a person must check), never lowered
+        first, *later = assigned
+        assert len(later) == 1
+        assert all(isinstance(n.value, ast.Name)
+                   and n.value.id == "EXIT_TRADES_NEED_ATTENTION" for n in later)
+        after = first.lineno
         returns = [n for n in ast.walk(fn) if isinstance(n, ast.Return) and n.lineno > after]
         assert len(returns) >= 7
         for ret in returns:
@@ -11467,7 +11473,7 @@ class TestUntrustedPositionsBuyNoPair:
 
     @staticmethod
     def _run(monkeypatch, caplog, *, listings, values, sale_status=None, dry_run=False,
-             rebalance=False, sold=None, decided=False):
+             rebalance=False, sold=None, decided=False, transfers=(), funded=True):
         """
         Run _run_prod with every request stubbed and return what it did.
 
@@ -11494,6 +11500,10 @@ class TestUntrustedPositionsBuyNoPair:
                 each market, in place of the count its status gives.
             decided (bool): Keyword-only. Mark the sale as one whose count an
                 account read decided (its order raised, or its reply did not say).
+            transfers (tuple): Keyword-only. The lines the collateral step
+                reports as transfers a person must check.
+            funded (bool): Keyword-only. False: the collateral step funds no
+                trade, so nothing is traded.
 
         Returns:
             tuple[int, list, dict]: The exit code, the keywords of each call to
@@ -11576,8 +11586,13 @@ class TestUntrustedPositionsBuyNoPair:
                             lambda specs, cash, *, held_ladders: specs)
         monkeypatch.setattr(main, "pre_execution_check",
                             lambda client, portfolio, *, settings: portfolio)
-        monkeypatch.setattr(main, "ensure_shard_collateral",
-                            lambda client, portfolio, balances, statuses, *, dry_run: portfolio)
+
+        def collateral(client, portfolio, balances, statuses, *, dry_run, unconfirmed_out):
+            """Report the transfers to check; fund every trade, or none."""
+            unconfirmed_out.extend(transfers)
+            return portfolio if funded else []
+
+        monkeypatch.setattr(main, "ensure_shard_collateral", collateral)
         monkeypatch.setattr(main, "execute_trades", lambda client, portfolio, *, dry_run: [
             TradeResult(spec=s, status="simulated" if dry_run else "executed")
             for s in portfolio])
@@ -11820,6 +11835,54 @@ class TestUntrustedPositionsBuyNoPair:
         assert max(rebuilds) < refusals[0].lineno
 
 
+class TestTransfersAPersonMustCheck:
+    """
+    A production run whose collateral step reports a transfer between
+    exchange shards that a person must check (one Kalshi accepted with no
+    transfer ID, or one not seen to arrive) logs one ERROR naming it, says so
+    in its closing line and exits EXIT_TRADES_NEED_ATTENTION, whatever it
+    trades (SW-19).
+    """
+
+    _TRANSFER = "$14.00 from shard 1 to shard 0 (no transfer ID), not seen to arrive within 30s"
+
+    @staticmethod
+    def _run(monkeypatch, caplog, **kwargs):
+        """Run TestUntrustedPositionsBuyNoPair's harness with nothing held."""
+        return TestUntrustedPositionsBuyNoPair._run(
+            monkeypatch, caplog, listings=[({}, True)], values=[0], **kwargs)
+
+    def test_a_transfer_to_check_exits_20_after_trading(self, monkeypatch, caplog):
+        code, ts_calls, seen = self._run(monkeypatch, caplog, transfers=[self._TRANSFER])
+        assert code == EXIT_TRADES_NEED_ATTENTION
+        assert "compute_trade" in seen
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert errors == [
+            "Collateral transfers between exchange shards that need a person to check each "
+            "shard's cash in the Kalshi UI: $14.00 from shard 1 to shard 0 (no transfer ID), "
+            "not seen to arrive within 30s. The run ends needing a person (exit 20) unless "
+            "an error stops it first"]
+        assert _messages(caplog)[-1].endswith(
+            " Collateral transfers that need a person to check: 1 (see the ERROR above).")
+
+    def test_a_transfer_to_check_exits_20_when_nothing_could_be_funded(
+            self, monkeypatch, caplog):
+        code, _ts, _seen = self._run(monkeypatch, caplog, funded=False, transfers=[
+            self._TRANSFER, "$2.00 from shard 3 to shard 0 (transfer ID tr_2), not seen to "
+            "arrive within 30s"])
+        assert code == EXIT_TRADES_NEED_ATTENTION
+        assert ("No selected pair could be funded on its exchange shard — no trades "
+                "submitted. Collateral transfers that need a person to check: 2 (see the "
+                "ERROR above).") in _messages(caplog)
+
+    @pytest.mark.parametrize("funded", [True, False], ids=["traded", "nothing funded"])
+    def test_with_no_transfer_to_check_the_run_exits_as_before(self, monkeypatch, caplog,
+                                                               funded):
+        code, _ts, _seen = self._run(monkeypatch, caplog, funded=funded)
+        assert code == EXIT_OK
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
 class TestSizesOnPortfolioValue:
     """
     A production run sizes every Kelly fraction on the portfolio value — the
@@ -11905,7 +11968,7 @@ class TestSizesOnPortfolioValue:
         monkeypatch.setattr(main, "pre_execution_check",
                             lambda client, portfolio, *, settings: portfolio)
         monkeypatch.setattr(main, "ensure_shard_collateral",
-                            lambda client, portfolio, balances, statuses, *, dry_run: portfolio)
+                            lambda client, portfolio, balances, statuses, *, dry_run, unconfirmed_out=None: portfolio)
         monkeypatch.setattr(main, "execute_trades", lambda client, portfolio, *, dry_run: [
             TradeResult(spec=s, status="simulated" if dry_run else "executed")
             for s in portfolio])
@@ -13546,7 +13609,7 @@ class TestResultFile:
             "select_portfolio": lambda specs, cash, *, held_ladders: specs,
             "pre_execution_check": lambda client, portfolio, *, settings: portfolio,
             "ensure_shard_collateral":
-                lambda client, portfolio, balances, statuses, *, dry_run: portfolio,
+                lambda client, portfolio, balances, statuses, *, dry_run, unconfirmed_out=None: portfolio,
             "execute_trades": lambda client, portfolio, *, dry_run: [
                 TradeResult(spec=s, status=status, error=error,
                             sent=status != "simulated" if sent is None else sent)
@@ -13690,7 +13753,7 @@ class TestResultFile:
     def test_collateral(self, monkeypatch, tmp_path, caplog):
         seen, result, records = self._run(
             monkeypatch, tmp_path, caplog,
-            ensure_shard_collateral=lambda client, portfolio, balances, statuses, *, dry_run: [])
+            ensure_shard_collateral=lambda client, portfolio, balances, statuses, *, dry_run, unconfirmed_out=None: [])
         assert seen["code"] == result["exit_code"] == EXIT_OK
         assert result["message"] == (
             "No selected pair could be funded on its exchange shard — no trades submitted.")

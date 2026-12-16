@@ -2344,8 +2344,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
         int: EXIT_SKIPPED_LOW_BALANCE if the portfolio value (the cash alone
             when Kalshi's value of the open positions is refused) is below
             MIN_BALANCE_CENTS; EXIT_NO_TRADEABLE_SHARDS if nothing could be
-            scanned; EXIT_TRADES_NEED_ATTENTION if a trade or sale needs a person to
-            check it; otherwise EXIT_TIME_SERIES_SKIPPED if a held market
+            scanned; EXIT_TRADES_NEED_ATTENTION if a trade, a sale or a
+            collateral transfer between shards needs a person to check it
+            (a transfer accepted with no ID, or not seen to arrive);
+            otherwise EXIT_TIME_SERIES_SKIPPED if a held market
             could not be identified, the positions listing was cut short, or
             Kalshi's value of the open positions was more than the listed
             contracts can be worth; else EXIT_OK.
@@ -2697,7 +2699,8 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
                       "the list leaves out, and the run cannot tell which questions it "
                       "already has a trade on", untrusted)
         held_ladders = None
-    # The exit code of every clean return below
+    # The exit code of every clean return below; a collateral transfer that
+    # needs a person (further down) raises it to EXIT_TRADES_NEED_ATTENTION
     clean_exit        = (EXIT_TRADES_NEED_ATTENTION
                          if any(s.status in _SALE_ATTENTION_STATUSES for s in sales)
                          else EXIT_OK if held_ladders is not None
@@ -2882,19 +2885,34 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
         report.message = message
         return clean_exit
 
-    # Move cash onto the shards the trades use; a trade whose shard cannot be funded is dropped
+    # Move cash onto the shards the trades use; a trade whose shard cannot be
+    # funded is dropped, and a transfer a person must check is named here
+    transfers_to_check: list = []
     portfolio = ensure_shard_collateral(
         client, portfolio, shard_balances, shard_statuses, dry_run=args.dry_run,
+        unconfirmed_out=transfers_to_check,
     )
+    transfer_note = ""
+    if transfers_to_check:
+        logging.error(
+            "Collateral transfers between exchange shards that need a person to check "
+            "each shard's cash in the Kalshi UI: %s. The run ends needing a person "
+            "(exit %d) unless an error stops it first",
+            "; ".join(transfers_to_check), EXIT_TRADES_NEED_ATTENTION)
+        # A person must check the account, so the run cannot end as if all were well
+        clean_exit = EXIT_TRADES_NEED_ATTENTION
+        transfer_note = (f" Collateral transfers that need a person to check: "
+                         f"{len(transfers_to_check)} (see the ERROR above).")
     if not portfolio:
         message = (
             "No selected pair could be funded on its exchange shard — no trades submitted."
-            + sale_note
+            + sale_note + transfer_note
         )
         logging.info("%s", message)
         report.message = message
         # Never a bare return: sys.exit(None) exits 0, which would hide
-        # EXIT_TRADES_NEED_ATTENTION when a sale needs a person
+        # EXIT_TRADES_NEED_ATTENTION when a sale or a collateral transfer
+        # needs a person
         return clean_exit
 
     # Recorded before the first order is sent, so a result written after an
@@ -2980,7 +2998,7 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     n_unknown  = sum(1 for r in results if r.status == "manual_review")
     message = (f"Submitted {n_ok} of {len(results)} order pair(s) successfully. "
                f"{n_rolled} rolled back, {n_orphaned} rollback failure(s), "
-               f"{n_unknown} unknown fill state(s).{sale_note}")
+               f"{n_unknown} unknown fill state(s).{sale_note}{transfer_note}")
     logging.info("%s", message)
     report.message = message
     if n_orphaned or n_unknown:

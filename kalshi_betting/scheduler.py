@@ -1458,10 +1458,10 @@ def run_job(retries: int = 0) -> None:
     output lands in THIS daemon's log (kalshi_scheduler.log), while the bot's
     own log lines go to kalshi_arb.log through the subprocess's own handler.
     The exit code is mapped to a distinct log level/message per the EXIT_*
-    contract in config.py (BS-14): a low-balance skip and a run with trades
-    needing manual review are no longer indistinguishable from a clean run in
-    this log — previously the only signal was a WARNING inside kalshi_arb.log
-    that this scheduler process never reads. EXIT_TIME_SERIES_SKIPPED (the run
+    contract in config.py (BS-14), so a low-balance skip, and a run with
+    trades, sales or collateral transfers needing manual review, each read
+    differently from a clean run in this log, which is the only log this
+    scheduler process writes. EXIT_TIME_SERIES_SKIPPED (the run
     could not tell which ladders the account holds, so it bought no pair) is
     an ERROR that still counts the slot as done. EXIT_RUN_IN_PROGRESS (another
     live trading run held the live-run lock) counts the slot as done too and
@@ -1618,8 +1618,8 @@ def run_job(retries: int = 0) -> None:
                 logging.warning("Job skipped: balance below minimum — no trades attempted.")
             elif end.exit_code == EXIT_TRADES_NEED_ATTENTION:
                 logging.error(
-                    "Job completed but one or more trades need MANUAL REVIEW — "
-                    "check kalshi_arb.log and trade_log.xlsx.",
+                    "Job completed but one or more trades, sales or collateral transfers "
+                    "need MANUAL REVIEW — check kalshi_arb.log and trade_log.xlsx.",
                 )
             elif end.exit_code == EXIT_TIME_SERIES_SKIPPED:
                 # Slot done: the run scanned the markets, and a retry would most

@@ -8910,7 +8910,7 @@ class TestRunPage:
     # Each rule of the table, on a run read from disk: (result, headline, text on the page)
     _RULES = [
         (_result(exit_code=20, trades=[_trade("executed"), _trade("manual_review")]),
-         "Trades or sales need your attention", "Do not start another real-money run"),
+         "Trades, sales or transfers need your attention", "Do not start another real-money run"),
         (_result(exit_code=None, submission_started=True, error="KeyboardInterrupt: "),
          "The run stopped while sending orders", "Orders may have been placed"),
         (_result(exit_code=None, trades=[_trade("executed")],
@@ -9073,7 +9073,7 @@ class TestRunPage:
         app = _app()
         run_id = _memory_run(app, returncode=20, result=_result(exit_code=0))
         assert self._headline(_get(app, f"/runs/{run_id}").body) == \
-            "Trades or sales need your attention"
+            "Trades, sales or transfers need your attention"
 
     def test_a_runs_sales_are_shown_before_its_trades(self):
         # The Sales table: each position, its status in plain words, what
@@ -9105,7 +9105,7 @@ class TestRunPage:
         sale = {"title": "Pair", "status": status, "legs": [], "error": "see the log"}
         _disk_run(result=_result(exit_code=0, sales=[sale]))
         body = html.unescape(_get(_app(), "/runs/0123456789abcdef").body)
-        assert self._headline(body) == "Trades or sales need your attention"
+        assert self._headline(body) == "Trades, sales or transfers need your attention"
         assert f"<td>Pair</td><td>{word}</td><td>— (see the log)</td><td>—</td>" in body
 
     def test_badly_typed_sales_are_left_out_not_fatal(self):
@@ -9317,7 +9317,7 @@ class TestRunPage:
                           dict(self._TRIMMED["legs"][1], sold=9)])
         _disk_run(result=_result(exit_code=0, sales=[trim]))
         body = html.unescape(_get(_app(), "/runs/0123456789abcdef").body)
-        assert self._headline(body) == "Trades or sales need your attention"
+        assert self._headline(body) == "Trades, sales or transfers need your attention"
         assert ("<td>Trimmed pair (Kelly trim)</td><td>unbalanced</td>"
                 "<td>13 of 30 YES on TRIM-A, 9 of 30 NO on TRIM-B (uneven)</td><td>—</td>"
                 ) in body
