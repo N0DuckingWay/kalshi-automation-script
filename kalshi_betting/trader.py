@@ -316,11 +316,12 @@ class _Leg:
     """
     One submission leg of a pair: which market, which side, at what price.
 
-    Built only by _ordered_legs(), the single place a pair type is translated
-    into sides and prices. Every order builder, rollback-price helper and the
-    execution state machine below takes a _Leg rather than a TradeSpec, so
-    none of them can hardcode "market_a is the NO leg", which is false for a
-    time_series pair (its NO leg is market_b).
+    Built by _ordered_legs(), the single place a pair type is translated
+    into sides and prices (the V2 probe also builds one for each of its test
+    orders). The three order builders a pair uses (the NO buy, the YES buy
+    and the unwind) and the execution state machine below take a _Leg rather
+    than a TradeSpec, so none of them can hardcode "market_a is the NO leg",
+    which is false for a time_series pair (its NO leg is market_b).
 
     Attributes:
         market (Any): The market this leg trades — supplies the ticker, the
@@ -328,9 +329,11 @@ class _Leg:
             exchange_index the order routes to.
         side (str): "no" or "yes" — the side BOUGHT on this market.
         price_dollars (float): The scanned, depth-weighted per-contract price
-            of that side, in dollars (0, 1). This is the price the buy cap
-            protects and, for the NO leg, the entry the rollback floor is
-            measured from.
+            of that side, in dollars (0, 1). The buy leg's limit price is
+            built from it (_v2_limit_price), and a dry run logs it. The
+            unwind is never priced from it: it bids at the top of the
+            market's grid (_v2_top_of_grid_price), and the loss cap was
+            applied when the trade was sized (scanner.unwind_reach).
         count (int): Whole contracts on this leg — spec.x for the market_a
             leg, spec.y for the market_b leg (counts follow the MARKET).
         label (str): Human-readable "<SIDE> on <title or ticker>" for logs.
