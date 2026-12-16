@@ -7910,6 +7910,22 @@ class TestBlockers:
         body = html.unescape(_get(_app(start_process=_Starter()), "/confirm").body)
         assert "it may be hung; check Kalshi before stopping process 777" in body
 
+    @pytest.mark.parametrize("minutes", [5, config.SCHEDULER_JOB_TIMEOUT_SECONDS // 60 + 1])
+    def test_a_probe_holding_the_lock_is_named_with_how_to_finish_it(self, held_lock, minutes):
+        _save(_BASE_SETTINGS)
+        started = (datetime.now(UTC) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        config.LIVE_RUN_LOCK_FILE.write_text(json.dumps(
+            {"pid": 777, "checkout": "/elsewhere", "started_at": started,
+             "what": "the V2 probe --step no-mapping"}), encoding="utf-8")
+        body = html.unescape(_get(_app(start_process=_Starter()), "/confirm").body)
+        assert ("Another live trading run is in progress (the V2 probe --step no-mapping, "
+                "process 777 in /elsewhere, since ") in body
+        assert ("the V2 probe --step no-mapping waits for an answer in the terminal it was "
+                "started from: finish it there, answering yes at its close or sale prompt, "
+                "since stopping it at such a prompt leaves 0.01 contracts open") in body
+        # Not the advice for a hung run, which would say to stop the process
+        assert "check Kalshi before stopping" not in body
+
     def test_a_server_without_a_process_starter_refuses_every_run(self):
         _save(_BASE_SETTINGS)
         before = config.LIVE_DEFAULTS_FILE.read_bytes()
@@ -8348,7 +8364,7 @@ class TestAttention:
     @pytest.mark.parametrize("exit_code, result", [
         # It bought a pair
         (config.EXIT_OK, _traded()),
-        # It bought nothing (a held market could not be identified) but sold
+        # It bought nothing (it could not tell what the account holds) but sold
         (config.EXIT_TIME_SERIES_SKIPPED, _result(
             exit_code=config.EXIT_TIME_SERIES_SKIPPED, submission_started=True,
             sales=[{"title": "Pair", "status": "sold", "legs": [], "error": None}]))])
@@ -8910,7 +8926,7 @@ class TestRunPage:
     # Each rule of the table, on a run read from disk: (result, headline, text on the page)
     _RULES = [
         (_result(exit_code=20, trades=[_trade("executed"), _trade("manual_review")]),
-         "Trades or sales need your attention", "Do not start another real-money run"),
+         "Trades, sales or transfers need your attention", "Do not start another real-money run"),
         (_result(exit_code=None, submission_started=True, error="KeyboardInterrupt: "),
          "The run stopped while sending orders", "Orders may have been placed"),
         (_result(exit_code=None, trades=[_trade("executed")],
@@ -8938,7 +8954,7 @@ class TestRunPage:
          "Not traded: nothing could be scanned (every exchange shard was closed, or no market "
          "was read)", "Every shard is closed"),
         (_result(exit_code=50, message="Another live trading run is in progress"),
-         "Not traded: another live trading run was in progress",
+         "Not traded: another live trading run, or the V2 probe, was in progress",
          "Another live trading run is in progress"),
         (_result(exit_code=2), "The run refused to start", "No reason was printed."),
         (_result(exit_code=None, error="RuntimeError: secrets.json not found"),
@@ -9073,7 +9089,7 @@ class TestRunPage:
         app = _app()
         run_id = _memory_run(app, returncode=20, result=_result(exit_code=0))
         assert self._headline(_get(app, f"/runs/{run_id}").body) == \
-            "Trades or sales need your attention"
+            "Trades, sales or transfers need your attention"
 
     def test_a_runs_sales_are_shown_before_its_trades(self):
         # The Sales table: each position, its status in plain words, what
@@ -9105,7 +9121,7 @@ class TestRunPage:
         sale = {"title": "Pair", "status": status, "legs": [], "error": "see the log"}
         _disk_run(result=_result(exit_code=0, sales=[sale]))
         body = html.unescape(_get(_app(), "/runs/0123456789abcdef").body)
-        assert self._headline(body) == "Trades or sales need your attention"
+        assert self._headline(body) == "Trades, sales or transfers need your attention"
         assert f"<td>Pair</td><td>{word}</td><td>— (see the log)</td><td>—</td>" in body
 
     def test_badly_typed_sales_are_left_out_not_fatal(self):
@@ -9317,7 +9333,7 @@ class TestRunPage:
                           dict(self._TRIMMED["legs"][1], sold=9)])
         _disk_run(result=_result(exit_code=0, sales=[trim]))
         body = html.unescape(_get(_app(), "/runs/0123456789abcdef").body)
-        assert self._headline(body) == "Trades or sales need your attention"
+        assert self._headline(body) == "Trades, sales or transfers need your attention"
         assert ("<td>Trimmed pair (Kelly trim)</td><td>unbalanced</td>"
                 "<td>13 of 30 YES on TRIM-A, 9 of 30 NO on TRIM-B (uneven)</td><td>—</td>"
                 ) in body

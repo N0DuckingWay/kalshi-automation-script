@@ -2315,6 +2315,11 @@ EXIT_OK                       = 0
 # The portfolio value (cash plus open positions) was under MIN_BALANCE_CENTS,
 # so the run stopped before scanning.
 EXIT_SKIPPED_LOW_BALANCE      = 10
+# A person must check the account: a trade came back rollback_failed or
+# manual_review, a sale was left unbalanced or of unknown outcome, or a
+# collateral transfer between exchange shards was accepted with no transfer ID
+# or not seen to arrive in time (trader.ensure_shard_collateral), so money may
+# be on its way between shards.
 EXIT_TRADES_NEED_ATTENTION    = 20
 # NOTHING was scanned this run. Two causes, both reported with this code
 # because the scheduler's decision is the same for either: every advertised
@@ -2328,17 +2333,20 @@ EXIT_TRADES_NEED_ATTENTION    = 20
 # satisfied, and with SCHEDULER_BLIND_MAX_RETRIES at 0 it logs an ERROR and
 # leaves the retry to the next hourly run (SCHEDULER_RUN_TIMES).
 EXIT_NO_TRADEABLE_SHARDS      = 30
-# No pair bought: a held market's ladder could not be identified, so the run
-# could not tell which ladders it already holds. It did scan the markets, so
-# the scheduler logs an ERROR but counts the slot as done (a retry would most
-# likely fail the same lookup).
+# No pair bought: the run could not tell which ladders the account already
+# holds, because a held market's ladder could not be identified, or the list
+# of the account's positions was cut short or showed fewer contracts than
+# Kalshi's value of the open positions needs (it may then leave out a held
+# market). It did scan the markets, so the scheduler logs an ERROR but counts
+# the slot as done (a retry would most likely meet the same problem).
 EXIT_TIME_SERIES_SKIPPED      = 40
-# Another live trading run on this machine held the run lock (run_lock.py), so
-# this one stopped before building a client or making any request. Only a
-# production run that sends orders takes the lock, so the scheduler counts its
-# slot as done (logging an ERROR instead of a WARNING when the holder has run
-# for over SCHEDULER_JOB_TIMEOUT_SECONDS, or its start is not recorded, and may
-# be hung).
+# Another live trading run on this machine, or the V2 probe (the order check
+# the user runs by hand), held the run lock (run_lock.py), so this one stopped
+# before building a client or making any request. Only those two take the
+# lock. The scheduler counts the slot as done and does not retry it (logging
+# an ERROR instead of a WARNING when the holder has run for over
+# SCHEDULER_JOB_TIMEOUT_SECONDS, or its start is not recorded, and may be
+# hung).
 EXIT_RUN_IN_PROGRESS          = 50
 
 # ── Live run memory ───────────────────────────────────────────────────────────
@@ -2355,9 +2363,9 @@ LIVE_PEAK_RSS_WARN_MIB: float | None = 1024
 
 # ── Live run lock ─────────────────────────────────────────────────────────────
 
-# The file a production run that sends orders keeps locked while it runs
-# (run_lock.py). It lives in the user's home, not the checkout, so every
-# checkout and worktree trading this account shares it. Read at call time, so
+# The file a production run that sends orders, and the V2 probe, keep locked
+# while they run (run_lock.py). It lives in the user's home, not the
+# checkout, so every checkout and worktree trading this account shares it. Read at call time, so
 # tests point it elsewhere (tests/conftest.py).
 LIVE_RUN_LOCK_FILE = pathlib.Path.home() / ".kalshi_betting" / "live_run.lock"
 

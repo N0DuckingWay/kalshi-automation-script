@@ -7376,6 +7376,125 @@ class TestNonObject2xxTransferResponse:
         assert [r for r in caplog.records if r.levelno == logging.CRITICAL] == []
 
 
+class TestTransfersAPersonMustCheck:
+    """ensure_shard_collateral names in unconfirmed_out, one line each with its
+    amount, shards and ID, every transfer a person must check: one not seen to
+    reach its shard in time, and one Kalshi accepted with no transfer ID (its
+    reply named none, or could not be read) even when its shard's cash arrived
+    (SW-19). A refused transfer, a dry run and a transfer seen to arrive with
+    its ID add nothing."""
+
+    @staticmethod
+    def _run(monkeypatch, reply, *, landed=True, dry_run=False):
+        """
+        Fund one trade needing $15.00 on shard 0, which holds $1.00, from shard 1.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): For the stand-ins.
+            reply (Any): What the transfer POST returns, or the exception it raises.
+            landed (bool): Keyword-only. Whether the balance read after it shows shard 0 funded.
+            dry_run (bool): Keyword-only. Run as a dry run.
+
+        Returns:
+            tuple[list, list, Any, MagicMock]: The trades kept, unconfirmed_out,
+                the trade, and the POST stand-in.
+        """
+        post = (MagicMock(side_effect=reply) if isinstance(reply, BaseException)
+                else MagicMock(return_value=reply))
+        balances = MagicMock(return_value={0: 100_000 if landed else 100, 1: 100_000})
+        monkeypatch.setattr(trader, "signed_request_json", post)
+        monkeypatch.setattr(trader, "read_shard_balances", balances)
+        monkeypatch.setattr(trader, "TRANSFER_POLL_INTERVAL_SECONDS", 0.001)
+        monkeypatch.setattr(trader, "TRANSFER_SETTLE_TIMEOUT_SECONDS", 0.05)
+        spec = make_spec(shard_a=0, shard_b=0, cost_a=10.00, cost_b=5.00)
+        out: list = []
+        kept = ensure_shard_collateral(MagicMock(), [spec], {0: 100, 1: 100_000}, None,
+                                       dry_run=dry_run, unconfirmed_out=out)
+        return kept, out, spec, post
+
+    def test_a_transfer_seen_to_arrive_with_its_id_adds_nothing(self, monkeypatch):
+        kept, out, spec, post = self._run(monkeypatch, {"transfer_id": "tr_1"})
+        assert kept == [spec] and out == []
+        assert post.call_count == 1
+
+    @pytest.mark.parametrize("reply", [{}, {"transfer_id": None}, {"transfer_id": ""},
+                                       JSONDecodeError("Expecting value", "", 0), "accepted"],
+                             ids=["no id", "a null id", "an empty id", "unreadable",
+                                  "not an object"])
+    def test_a_transfer_accepted_with_no_id_is_named(self, monkeypatch, reply):
+        # The cash arrived, so the trade is kept, but nothing ties it to the transfer
+        kept, out, spec, post = self._run(monkeypatch, reply)
+        assert kept == [spec]
+        assert out == ["$14.00 from shard 1 to shard 0, accepted with no transfer ID: the "
+                       "shard's cash arrived, but nothing ties it to this transfer"]
+        assert post.call_count == 1
+
+    def test_a_transfer_not_seen_to_arrive_is_named(self, monkeypatch):
+        kept, out, _spec, _post = self._run(monkeypatch, {"transfer_id": "tr_1"},
+                                            landed=False)
+        assert kept == []
+        assert out == ["$14.00 from shard 1 to shard 0 (transfer ID tr_1), not seen to "
+                       "arrive within 0.05s"]
+
+    def test_a_transfer_with_no_id_not_seen_to_arrive_is_named_once(self, monkeypatch):
+        _kept, out, _spec, _post = self._run(monkeypatch, {}, landed=False)
+        assert out == ["$14.00 from shard 1 to shard 0 (no transfer ID), not seen to "
+                       "arrive within 0.05s"]
+
+    def test_each_transfer_into_a_shard_not_reached_is_named(self, monkeypatch):
+        # Two transfers fund shard 0 and neither is seen to arrive: each is
+        # named, with its own amount, source shard and ID
+        replies = iter([{"transfer_id": "tr_1"}, {"transfer_id": "tr_2"}])
+        monkeypatch.setattr(trader, "signed_request_json", lambda *a, **k: next(replies))
+        # Neither source shard alone holds the $14.00 shard 0 lacks
+        monkeypatch.setattr(trader, "read_shard_balances",
+                            MagicMock(return_value={0: 100, 1: 1_000, 2: 500}))
+        monkeypatch.setattr(trader, "TRANSFER_POLL_INTERVAL_SECONDS", 0.001)
+        monkeypatch.setattr(trader, "TRANSFER_SETTLE_TIMEOUT_SECONDS", 0.05)
+        spec = make_spec(shard_a=0, shard_b=0, cost_a=10.00, cost_b=5.00)
+        out: list = []
+        ensure_shard_collateral(MagicMock(), [spec], {0: 100, 1: 1_000, 2: 500}, None,
+                                unconfirmed_out=out)
+        assert out == [
+            "$10.00 from shard 1 to shard 0 (transfer ID tr_1), not seen to arrive within 0.05s",
+            "$4.00 from shard 2 to shard 0 (transfer ID tr_2), not seen to arrive within 0.05s"]
+
+    def test_only_the_shard_a_transfer_was_not_seen_to_reach_is_named(self, monkeypatch):
+        # Shard 0's transfer is accepted with an ID but never lands; shard 2's
+        # is refused, so no money moved toward it and it is not named
+        replies = iter([{"transfer_id": "tr_1"}, ApiException(status=500)])
+
+        def post(*args, **kwargs):
+            """Answer each transfer POST in turn: the first accepted, the second refused."""
+            reply = next(replies)
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
+
+        monkeypatch.setattr(trader, "signed_request_json", post)
+        monkeypatch.setattr(trader, "read_shard_balances",
+                            MagicMock(return_value={0: 100, 1: 100_000, 2: 0}))
+        monkeypatch.setattr(trader, "TRANSFER_POLL_INTERVAL_SECONDS", 0.001)
+        monkeypatch.setattr(trader, "TRANSFER_SETTLE_TIMEOUT_SECONDS", 0.05)
+        first = make_spec(shard_a=0, shard_b=0, cost_a=10.00, cost_b=5.00)
+        second = make_spec(shard_a=2, shard_b=2, cost_a=3.00, cost_b=2.00)
+        out: list = []
+        kept = ensure_shard_collateral(MagicMock(), [first, second],
+                                       {0: 100, 1: 100_000, 2: 0}, None, unconfirmed_out=out)
+        assert kept == []
+        assert out == ["$14.00 from shard 1 to shard 0 (transfer ID tr_1), not seen to "
+                       "arrive within 0.05s"]
+
+    def test_a_refused_transfer_adds_nothing(self, monkeypatch):
+        kept, out, _spec, _post = self._run(monkeypatch, ApiException(status=500))
+        assert kept == [] and out == []
+
+    def test_a_dry_run_adds_nothing(self, monkeypatch):
+        kept, out, spec, post = self._run(monkeypatch, {}, dry_run=True)
+        assert kept == [spec] and out == []
+        post.assert_not_called()
+
+
 class _FakeClock:
     """A clock and a wait for driving a _WritePacer from one thread.
 

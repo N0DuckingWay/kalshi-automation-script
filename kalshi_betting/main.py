@@ -24,7 +24,9 @@ Purpose:
     (config.CONTRACT_PAYOUT_DOLLARS), so a larger value, or one the positions
     listing cannot be checked against, is refused with a WARNING and the run
     sizes on the cash alone (_checked_positions_value). A value of 0 is always
-    kept: it adds nothing.
+    kept: it adds nothing. A value more than the listed contracts can be
+    worth, or a listing cut short, means the listing may leave out a held
+    market, so the run buys no time-series pair (exit 40).
 
     main() exits 2 before logging starts if config.ORDER_API_VERSION is not
     "v2". A production run that sends orders takes the machine-wide live-run
@@ -349,7 +351,10 @@ def _bankroll_cents(cash_cents: int, positions_value_cents: int | None) -> int:
 def _checked_positions_value(cash_cents: int, positions_value_cents: int | None,
                              held_positions: dict, listing_complete: bool, *,
                              not_shown: list | tuple = (),
-                             value_before_sales: int | None = None) -> int | None:
+                             value_before_sales: int | None = None,
+                             after_sales: bool = False,
+                             contracts_sold: float = 0.0,
+                             why_out: list | None = None) -> int | None:
     """
     Return Kalshi's value of the open positions if the contracts held can back it.
 
@@ -364,7 +369,20 @@ def _checked_positions_value(cash_cents: int, positions_value_cents: int | None,
     cash alone. The check keeps a value in the wrong unit, or otherwise too
     large, from making every trade too big. After a live run's sales it is
     also refused while a sale does not show yet (not_shown), or when it is not
-    below value_before_sales, since it may still count what was sold.
+    below value_before_sales, since it may still count what was sold; with
+    no value kept before the sales (after_sales, value_before_sales None)
+    nothing shows it has fallen, so it is refused then too.
+
+    A value more than the listed contracts can be worth also means the
+    listing may leave out a market the account holds, so _run_prod buys no
+    time-series pair that run; why_out tells it so. That is tested on its
+    own, over a listing read to its end whose every count can be read, and
+    the WARNING then names it, with the contracts counted, ahead of the
+    reasons found after the sales (a value not below the one before them,
+    or none kept before them to show it fell). After the sales the
+    bound also counts contracts_sold, the contracts the sales sold, since a
+    value that has not caught up with them yet still counts them. A value
+    or a count that is not a number (NaN) is never within the bound.
 
     Args:
         cash_cents (int): The cash on every shard together, in cents, named in the WARNING.
@@ -374,7 +392,17 @@ def _checked_positions_value(cash_cents: int, positions_value_cents: int | None,
         listing_complete (bool): Whether that listing was read to its end.
         not_shown (list | tuple): Keyword-only. Markets whose sale the listing does not show yet.
         value_before_sales (int | None): Keyword-only. The value kept at the run's start,
-            in cents, when a sale sold or may have sold contracts; else None.
+            in cents, for the check after a live run's sales; None before the
+            sales, or when no value was kept at the start.
+        after_sales (bool): Keyword-only. True for the value read after a live
+            run's sales that sold, or may have sold, contracts: with
+            value_before_sales None, a value above 0 is then refused.
+        contracts_sold (float): Keyword-only. Contracts this run's sales sold,
+            added to the listed contracts for the $1-a-contract bound; 0 before the sales.
+        why_out (list | None): Keyword-only. When given, "unbacked" is appended
+            to it when the value is more than the listed contracts can be worth
+            (over a listing read to its end whose every count can be read),
+            whatever reason refuses it; nothing is appended otherwise.
 
     Returns:
         int | None: positions_value_cents when it may count in the portfolio
@@ -384,6 +412,21 @@ def _checked_positions_value(cash_cents: int, positions_value_cents: int | None,
         # Not read, or nothing to count: nothing to check
         return positions_value_cents
     counts = [position.count for position in held_positions.values()]
+    # The contracts listed, when the listing was read to its end and every count can be read
+    listed = (sum(abs(count) for count in counts)
+              if listing_complete and None not in counts else None)
+    # Rounded to a millionth of a cent, so float noise in the sum of the
+    # counts never refuses a value that is exactly at the bound; written as
+    # "not within", so a value or count that is not a number is never within.
+    # The contracts this run's sales sold count too: a value that has not
+    # caught up with the sales still counts them
+    unbacked = listed is not None and not (
+        positions_value_cents
+        <= round((listed + contracts_sold) * CONTRACT_PAYOUT_DOLLARS * 100, 6))
+    if unbacked and why_out is not None:
+        # The listing may leave out a market the account holds, whichever
+        # reason below refuses the value
+        why_out.append("unbacked")
     if not listing_complete:
         reason = ("the list of the account's positions was cut short, so not every "
                   "contract held is known")
@@ -391,6 +434,14 @@ def _checked_positions_value(cash_cents: int, positions_value_cents: int | None,
         reason = (f"the list of the account's positions does not yet show this run's "
                   f"sales on {', '.join(not_shown)}, so the value may still count what "
                   f"was sold")
+    elif unbacked:
+        # Named ahead of the reasons below, with the contracts it counted, so
+        # a person can look for the market the listing may leave out
+        held = (f"the {count_text(listed)} contract(s) held and the "
+                f"{count_text(contracts_sold)} this run's sales sold" if contracts_sold
+                else f"the {count_text(listed)} contract(s) held")
+        reason = (f"that is more than {held} can be worth at "
+                  f"${CONTRACT_PAYOUT_DOLLARS:.2f} each")
     elif value_before_sales is not None and positions_value_cents >= value_before_sales:
         # Selling turns positions into cash, so the value should have fallen
         reason = (f"this run's sales sold, or may have sold, contracts, yet it is not "
@@ -399,14 +450,13 @@ def _checked_positions_value(cash_cents: int, positions_value_cents: int | None,
     elif None in counts:
         reason = (f"the contract count of {sum(c is None for c in counts)} held "
                   f"market(s) could not be read")
+    elif after_sales and value_before_sales is None:
+        # Nothing was kept before the sales to show the value has fallen since
+        reason = ("this run's sales sold, or may have sold, contracts, and no value was "
+                  "kept before them to show it has fallen since, so it may still count "
+                  "what was sold")
     else:
-        contracts = sum(abs(count) for count in counts)
-        # Rounded to a millionth of a cent, so float noise in the sum of the
-        # counts never refuses a value that is exactly at the bound
-        if positions_value_cents <= round(contracts * CONTRACT_PAYOUT_DOLLARS * 100, 6):
-            return positions_value_cents
-        reason = (f"that is more than the {count_text(contracts)} contract(s) held can "
-                  f"be worth at ${CONTRACT_PAYOUT_DOLLARS:.2f} each")
+        return positions_value_cents
     logging.warning(
         "Kalshi's value of the open positions ($%.2f) is not used: %s — sizing on "
         "cash alone ($%.2f) this run, as if no position were held",
@@ -789,9 +839,15 @@ def _flag_sales_sold_more(sales: list, more_sold: list, before: dict,
 def _value_after_sales(cash_cents: int, positions_value_cents: int | None,
                        held_positions: dict, listing_complete: bool,
                        not_shown: list, *,
-                       value_before_sales: int | None = None) -> tuple[int | None, int]:
+                       value_before_sales: int | None = None,
+                       contracts_sold: float = 0.0,
+                       why_out: list | None = None) -> tuple[int | None, int]:
     """
     Check the open positions' value after a live run's sales, and work out the portfolio value.
+
+    Called only after sales that sold, or may have sold, contracts, so the
+    value is checked with after_sales: it must have fallen below the value
+    kept at the start, and with none kept a value above 0 is refused.
 
     The portfolio value is the cash plus the value _checked_positions_value
     keeps, or the cash alone. The minimum-balance check is not applied again,
@@ -804,7 +860,11 @@ def _value_after_sales(cash_cents: int, positions_value_cents: int | None,
         held_positions (dict): The listing read after the sales, ticker -> HeldPosition.
         listing_complete (bool): Whether that listing was read to its end.
         not_shown (list): Passed on to _checked_positions_value.
-        value_before_sales (int | None): Keyword-only. Passed on to _checked_positions_value.
+        value_before_sales (int | None): Keyword-only. The value kept at the start
+            of the run, in cents, passed on to _checked_positions_value; None
+            when none was kept, and then any value above 0 is refused.
+        contracts_sold (float): Keyword-only. Passed on to _checked_positions_value.
+        why_out (list | None): Keyword-only. Passed on to _checked_positions_value.
 
     Returns:
         tuple[int | None, int]: The value kept (None when not read or refused)
@@ -812,7 +872,8 @@ def _value_after_sales(cash_cents: int, positions_value_cents: int | None,
     """
     checked_value_cents = _checked_positions_value(
         cash_cents, positions_value_cents, held_positions, listing_complete,
-        not_shown=not_shown, value_before_sales=value_before_sales,
+        not_shown=not_shown, value_before_sales=value_before_sales, after_sales=True,
+        contracts_sold=contracts_sold, why_out=why_out,
     )
     if positions_value_cents is not None and checked_value_cents is None:
         # Refused (its WARNING is logged): the cash alone, as at the start
@@ -1004,8 +1065,8 @@ def _no_pairs_msg(sandbox: bool = False, settings: LiveSettings | None = None, *
                        "per-category k is on and Kalshi's category listing could not "
                        "be read (see the WARNING above)")
     else:
-        time_series = ("time-series: not searched this run, because a held market "
-                       "could not be identified (see the ERROR above)")
+        time_series = ("time-series: not searched this run, because the run could not "
+                       "tell which ladders the account holds (see the ERROR above)")
     thresholds = time_series
     if rule_decided and settings.buy_min_days_to_close is not None:
         # The run's "Skip if closing within", which held back every market
@@ -2198,12 +2259,19 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     The minimum-balance check reads the portfolio value; low cash alone only
     logs a WARNING. No new time-series trade is made on a ladder (one question
     at several deadlines) the account holds, and none at all if a held market
-    cannot be identified.
+    cannot be identified or the positions listing cannot be trusted: cut
+    short (at the start, or when read again after the sales), or showing
+    fewer contracts than Kalshi's value of the open positions needs (at
+    either value check), since it may then leave out a held market.
 
     Kalshi's value of the open positions counts only if the contracts held
     can back it (_checked_positions_value, once the positions are read); a
     value refused at the start of the run leaves the cash alone as the
     portfolio value, and the minimum-balance check is applied to it again.
+    After a live run's sales that sold, or may have sold, contracts, the
+    value read again is used only when it has fallen below the one kept at
+    the start (_value_after_sales); with none kept, the buys are sized on
+    the cash alone.
 
     With settings.rebalance on, it may also add to an exact held pair
     (scanner.held_pairs: the same two markets, the same side on each) or to a
@@ -2276,9 +2344,13 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
         int: EXIT_SKIPPED_LOW_BALANCE if the portfolio value (the cash alone
             when Kalshi's value of the open positions is refused) is below
             MIN_BALANCE_CENTS; EXIT_NO_TRADEABLE_SHARDS if nothing could be
-            scanned; EXIT_TRADES_NEED_ATTENTION if a trade or sale needs a person to
-            check it; otherwise EXIT_TIME_SERIES_SKIPPED if a held market
-            could not be identified; else EXIT_OK.
+            scanned; EXIT_TRADES_NEED_ATTENTION if a trade, a sale or a
+            collateral transfer between shards needs a person to check it
+            (a transfer accepted with no ID, or not seen to arrive);
+            otherwise EXIT_TIME_SERIES_SKIPPED if a held market
+            could not be identified, the positions listing was cut short, or
+            Kalshi's value of the open positions was more than the listed
+            contracts can be worth; else EXIT_OK.
 
     Raises:
         ValueError: When settings is None and a config.py toggle is invalid.
@@ -2329,11 +2401,15 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     held_listing: dict = {}
     held_positions    = get_held_positions(client, complete_out=held_listing)
     held_tickers      = set(held_positions)
+    # Gets "unbacked" from either value check (here and after the sales) that
+    # refuses the value as more than the listed contracts can be worth: the
+    # listing may then leave out a held market, so no time-series pair is bought
+    positions_refusal: list = []
     # Kalshi's value of the open positions counts only if the contracts held
     # can back it; None when it was not read, or is refused (with a WARNING)
     checked_value_cents = _checked_positions_value(
         cash_cents, positions_value_cents, held_positions,
-        held_listing.get("complete") is True,
+        held_listing.get("complete") is True, why_out=positions_refusal,
     )
     if positions_value_cents is not None and checked_value_cents is None:
         # Refused: size on the cash alone, and apply the minimum to it again
@@ -2570,13 +2646,20 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
                               cash_before_sales if args.dry_run else cash_cents, run_note)
             if read_back or (args.dry_run and sold_tickers):
                 if not args.dry_run:
-                    # The portfolio value the buys are sized on; once contracts were, or may
-                    # have been, sold, Kalshi's value of the open positions is refused when
-                    # not below the one kept at the start (if one was kept)
+                    # The portfolio value the buys are sized on. Contracts were, or may
+                    # have been, sold (a sale whose count an account read decided counts
+                    # even at 0 sold, since the account can lag), so Kalshi's value of the
+                    # open positions is refused when not below the one kept at the start,
+                    # or when none was kept
                     checked_value_cents, portfolio_value_cents = _value_after_sales(
                         cash_cents, positions_value_cents, held_positions,
                         held_listing.get("complete") is True, not_shown,
-                        value_before_sales=checked_value_cents if sold_tickers else None)
+                        value_before_sales=checked_value_cents,
+                        # A value that has not caught up with the sales still counts
+                        # what they sold, so the $1-a-contract bound counts it too
+                        contracts_sold=sum(count for sale in sales
+                                           for count in sale.sold.values()),
+                        why_out=positions_refusal)
                     # A listing cut short may leave out a market still held, so then every
                     # market held before counts as still held (fails closed)
                     held_tickers = set(held_positions) | (
@@ -2596,7 +2679,28 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
                 else:
                     # A sold position's ladders are free; sold_tickers still blocks its markets
                     held_ladders = frozenset().union(*(held_labels[t] for t in still_held))
-    # The exit code of every clean return below
+    # A positions listing cut short (the last one read, after any sales), or a
+    # value more than the listed contracts can be worth (at either value
+    # check, even when the other passes), may leave out a market the account
+    # holds, whose ladder the run then cannot know: buy no time-series pair
+    # this run (exit 40), as when a held market cannot be identified. Set
+    # after the sales, whose read-back rebuilds held_ladders and would
+    # otherwise undo it. The sales and trims above are not changed by it: a
+    # listing cut short at the start stops them all, and a value refused at
+    # the start stops the Kelly trims while the take-profit sales go ahead
+    untrusted = ("the list of the account's positions was cut short"
+                 if held_listing.get("complete") is not True
+                 else "Kalshi's value of the open positions was more than the contracts in "
+                      "the list of the account's positions could be worth"
+                 if "unbacked" in positions_refusal
+                 else None)
+    if untrusted is not None:
+        logging.error("No time-series pair this run: %s, so the account may hold a market "
+                      "the list leaves out, and the run cannot tell which questions it "
+                      "already has a trade on", untrusted)
+        held_ladders = None
+    # The exit code of every clean return below; a collateral transfer that
+    # needs a person (further down) raises it to EXIT_TRADES_NEED_ATTENTION
     clean_exit        = (EXIT_TRADES_NEED_ATTENTION
                          if any(s.status in _SALE_ATTENTION_STATUSES for s in sales)
                          else EXIT_OK if held_ladders is not None
@@ -2613,10 +2717,14 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     if settings.rebalance:
         if held_ladders is None or held_listing.get("complete") is not True:
             logging.warning("Not adding to held pairs this run: %s",
-                            "a market the account holds could not be looked up"
-                            if held_ladders is None
-                            else "the list of the account's positions was cut short, "
-                                 "so a held market may be missing from it")
+                            "the list of the account's positions was cut short, "
+                            "so a held market may be missing from it"
+                            if held_listing.get("complete") is not True
+                            else "Kalshi's value of the open positions was more than the "
+                                 "contracts listed could be worth, so a held market may be "
+                                 "missing from the list"
+                            if "unbacked" in positions_refusal
+                            else "a market the account holds could not be looked up")
         elif held_positions and checked_value_cents is None:
             logging.warning("Not adding to held pairs this run: %s",
                             "Kalshi's value of the open positions could not be read, "
@@ -2709,7 +2817,8 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
 
     # Find time-series pairs (the run's entry rule, and no pair on a ladder we
     # hold but one adding to an exact held pair or a lone held leg); none at
-    # all when a held market could not be identified
+    # all when a held market could not be identified or the positions listing
+    # could not be trusted
     if held_ladders is None:
         candidate_pairs = []
     else:
@@ -2776,19 +2885,34 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
         report.message = message
         return clean_exit
 
-    # Move cash onto the shards the trades use; a trade whose shard cannot be funded is dropped
+    # Move cash onto the shards the trades use; a trade whose shard cannot be
+    # funded is dropped, and a transfer a person must check is named here
+    transfers_to_check: list = []
     portfolio = ensure_shard_collateral(
         client, portfolio, shard_balances, shard_statuses, dry_run=args.dry_run,
+        unconfirmed_out=transfers_to_check,
     )
+    transfer_note = ""
+    if transfers_to_check:
+        logging.error(
+            "Collateral transfers between exchange shards that need a person to check "
+            "each shard's cash in the Kalshi UI: %s. The run ends needing a person "
+            "(exit %d) unless an error stops it first",
+            "; ".join(transfers_to_check), EXIT_TRADES_NEED_ATTENTION)
+        # A person must check the account, so the run cannot end as if all were well
+        clean_exit = EXIT_TRADES_NEED_ATTENTION
+        transfer_note = (f" Collateral transfers that need a person to check: "
+                         f"{len(transfers_to_check)} (see the ERROR above).")
     if not portfolio:
         message = (
             "No selected pair could be funded on its exchange shard — no trades submitted."
-            + sale_note
+            + sale_note + transfer_note
         )
         logging.info("%s", message)
         report.message = message
         # Never a bare return: sys.exit(None) exits 0, which would hide
-        # EXIT_TRADES_NEED_ATTENTION when a sale needs a person
+        # EXIT_TRADES_NEED_ATTENTION when a sale or a collateral transfer
+        # needs a person
         return clean_exit
 
     # Recorded before the first order is sent, so a result written after an
@@ -2874,7 +2998,7 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     n_unknown  = sum(1 for r in results if r.status == "manual_review")
     message = (f"Submitted {n_ok} of {len(results)} order pair(s) successfully. "
                f"{n_rolled} rolled back, {n_orphaned} rollback failure(s), "
-               f"{n_unknown} unknown fill state(s).{sale_note}")
+               f"{n_unknown} unknown fill state(s).{sale_note}{transfer_note}")
     logging.info("%s", message)
     report.message = message
     if n_orphaned or n_unknown:

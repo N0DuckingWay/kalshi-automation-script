@@ -226,7 +226,7 @@ Notes:
     A real-money run is refused while a run started from this checkout's
     server is still going (one started before a restart of the server
     included, found by the lock its process holds on its output.log) or
-    while another live trading run holds the machine's lock (run_lock.held,
+    while another live trading run, or the V2 probe, holds the machine's lock (run_lock.held,
     a momentary check that a starting run's own wait rides out); a dry run
     only while a run started from this checkout's server is still going.
     Confirm and trade is also refused, until a box is ticked, when the newest
@@ -430,9 +430,9 @@ _NOT_SENT_VERB = "Not sent:"
 # What a run that traded nothing, or ended other than cleanly, says, by exit code
 _SCHEDULED_EXITS = {
     EXIT_SKIPPED_LOW_BALANCE: "Skipped: balance below the minimum",
-    EXIT_TRADES_NEED_ATTENTION: "Needs manual review: check your positions",
+    EXIT_TRADES_NEED_ATTENTION: "Needs manual review: check positions and cash",
     EXIT_NO_TRADEABLE_SHARDS: "Nothing scanned",
-    EXIT_TIME_SERIES_SKIPPED: "Bought nothing: a held market could not be identified",
+    EXIT_TIME_SERIES_SKIPPED: "Bought nothing: could not tell what the account holds",
     EXIT_RUN_IN_PROGRESS: "Skipped: another run was trading",
 }
 # The longest market name a trade's line shows (the whole name is its tooltip)
@@ -1138,7 +1138,8 @@ class _LastRun:
     Attributes:
         finished (datetime): When it ended, timezone-aware; the newest run decides.
         verdict (str): "clean" (it finished trading with nothing left to
-            check), "attention" (a pair or sale needs a person) or "unclean" (it ended
+            check), "attention" (a pair, a sale or a collateral transfer needs
+            a person: the run exited 20) or "unclean" (it ended
             without a clean result, so orders may have been placed).
         why (str): How it ended, in words, e.g. "exit 20" or "it wrote no result".
         where (str): Which run, as plain text. A scheduled run has no run
@@ -4529,12 +4530,13 @@ def _outcome(run: _Run, exit_code: int | None, result: _Result, lines: list[str]
         return _Outcome("The run refused to start", "warn",
                         f"<p>{html.escape(error_line or 'No reason was printed.')}</p>"
                         "<p>Nothing was sent.</p>")
-    # 1: a pair or a sale needs a person
+    # 1: a pair, a sale or a collateral transfer needs a person
     if (any(t["status"] in _ATTENTION_STATUSES for t in trades)
             or any(s["status"] in _SALE_ATTENTION_STATUSES for s in record.get("sales", []))
             or exit_code == EXIT_TRADES_NEED_ATTENTION):
-        return _Outcome("Trades or sales need your attention", "banner",
-                        "<p>Check these positions in the Kalshi UI. Do not start another "
+        return _Outcome("Trades, sales or transfers need your attention", "banner",
+                        "<p>Check these positions, and each shard's cash, in the Kalshi "
+                        "UI. Do not start another "
                         "real-money run — from this page, the dashboard, a terminal or the "
                         "scheduler — until this is understood.</p>"
                         + (f"<p>{html.escape(record['message'])}</p>"
@@ -4564,8 +4566,9 @@ def _outcome(run: _Run, exit_code: int | None, result: _Result, lines: list[str]
         return _Outcome("Orders were placed, then the run stopped with an error", "warn",
                         f"<p>{html.escape(record['error'] or 'No error was recorded.')}</p>")
     if exit_code in (EXIT_OK, EXIT_TIME_SERIES_SKIPPED):
-        note = ("<p>No time-series pair was searched: a held market could not be "
-                "identified.</p>" if exit_code == EXIT_TIME_SERIES_SKIPPED else "")
+        note = ("<p>No time-series pair was searched: the run could not tell which "
+                "ladders the account holds.</p>" if exit_code == EXIT_TIME_SERIES_SKIPPED
+                else "")
         # 7: nothing to trade
         if not trades:
             sales = record.get("sales", [])
@@ -4598,7 +4601,7 @@ def _outcome(run: _Run, exit_code: int | None, result: _Result, lines: list[str]
         EXIT_SKIPPED_LOW_BALANCE: "the portfolio value is below the minimum",
         EXIT_NO_TRADEABLE_SHARDS: ("nothing could be scanned (every exchange shard was "
                                    "closed, or no market was read)"),
-        EXIT_RUN_IN_PROGRESS: "another live trading run was in progress",
+        EXIT_RUN_IN_PROGRESS: "another live trading run, or the V2 probe, was in progress",
     }
     if exit_code in reasons:
         return _Outcome(f"Not traded: {reasons[exit_code]}", "", message)
@@ -5166,9 +5169,10 @@ class _App:
         run started from this checkout's server that is still going (_own_run,
         which also finds one started before this server restarted) blocks
         both kinds of run; and, for a real-money run only, another live
-        trading run holding the machine's lock (run_lock.held, a momentary
+        trading run or the V2 probe holding the machine's lock (run_lock.held, a momentary
         check) blocks it, with a warning once that run has held the lock for
-        over SCHEDULER_JOB_TIMEOUT_SECONDS.
+        over SCHEDULER_JOB_TIMEOUT_SECONDS, or, for the probe, with how to
+        finish it (run_lock.LockHolder.waiting_note).
 
         Args:
             dry_run (bool): Whether the run would be a dry run.
@@ -5184,14 +5188,21 @@ class _App:
             return _Notice(f"A run started from this page is still going ({link})",
                            "A run started from this page is still going "
                            f"(<a href=\"{html.escape(link)}\">{html.escape(link)}</a>)")
-        # The machine-wide lock a real-money run holds (dry runs never take it)
+        # The machine-wide lock a real-money run or the V2 probe holds (dry
+        # runs never take it)
         if not dry_run and run_lock.held():
             # Who holds it, as its record says: for the message only
             holder = run_lock.holder()
             text = f"Another live trading run is in progress ({holder.describe()})"
             page = html.escape(text)
             age = holder.age_seconds()
-            if age is not None and age > SCHEDULER_JOB_TIMEOUT_SECONDS:
+            note = holder.waiting_note()
+            if note:
+                # The V2 probe, waiting at a prompt: finishing it frees the lock,
+                # and stopping it mid-step leaves a position open
+                text += f" — {note}"
+                page += f" — <span class=\"money\">{html.escape(note)}</span>"
+            elif age is not None and age > SCHEDULER_JOB_TIMEOUT_SECONDS:
                 who = f"process {holder.pid}" if holder.pid is not None else "it"
                 hung = (f"running for over {_hang_limit_text()} — it may be hung; check "
                         f"Kalshi before stopping {who}")

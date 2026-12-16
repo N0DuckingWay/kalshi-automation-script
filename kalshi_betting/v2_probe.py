@@ -50,10 +50,10 @@ Purpose:
     decision to keep trading on the V2 order path.
 
 Dependencies:
-    Imports the auth, config, scanner and trader MODULES (module-style, so the
-    probe always calls the same functions the live path calls and tests can
-    monkeypatch them at their definition site), plus api_call_with_retry /
-    fetch_json_page / signed_request_json from _http.py.
+    Imports the auth, config, run_lock, scanner and trader MODULES
+    (module-style, so the probe always calls the same functions the live path
+    calls and tests can monkeypatch them at their definition site), plus
+    api_call_with_retry / fetch_json_page / signed_request_json from _http.py.
 
     NOTHING IMPORTS THIS MODULE. It is not referenced by main.py, scheduler.py,
     trader.py, or any other pipeline module, and tests/test_v2_probe.py asserts
@@ -69,6 +69,21 @@ Notes:
     (config.order_api_version_error, the same check main.py runs), right
     after parsing its arguments and before anything is printed, logged or
     requested.
+
+    ONE LIVE RUN AT A TIME. main() takes the machine-wide live-run lock
+    (run_lock.acquire, the lock every real-money run of main.py takes) after
+    its argument checks and before it builds a client, and holds it until the
+    step ends, its confirmation prompts included. So the probe never sends an
+    order or moves collateral while a live run trades the same account. Its
+    record names the probe and its step ("the V2 probe --step yes-close"), so
+    a run refused meanwhile, the scheduler and the defaults server name it.
+    When another process still holds the lock after config.LIVE_RUN_LOCK_WAIT_SECONDS
+    (2 s), the probe prints who holds it and exits 2 without contacting
+    Kalshi. While the probe holds it, a real-money run of main.py stops with
+    exit 50 (config.EXIT_RUN_IN_PROGRESS) and sends nothing: an hourly run of
+    the scheduler daemon that starts then skips its hour, which the scheduler
+    counts as done and does not retry. Keep a probe short, or run it between
+    scheduled runs.
 
     CANCEL YOUR RESTING ORDERS ON THE PROBE TICKER FIRST. Every order the
     probe submits carries the builders' self_trade_prevention_type
@@ -196,28 +211,33 @@ Notes:
 
     EXIT CODES: 0 = the step PASSED, 1 = something FAILED, 2 = NEUTRAL (no
     conclusion: a TRUE kill with nothing filled and the account flat, no
-    liquidity, the OPENING confirmation declined, or a skipped transfer step,
+    liquidity, the OPENING confirmation declined, a skipped transfer step,
     a --dest-shard equal to the source shard included, refused before any
-    POST — DR-22). A partial or otherwise non-conforming fill-or-kill
+    POST — DR-22, or another run holding the live-run lock, refused before
+    any request). A partial or otherwise non-conforming fill-or-kill
     response is a FAIL that names the counts and reads the account, not a
     NEUTRAL: it is the violation the probe exists to catch (DR-20). A prompt
     declined once a position is open is a FAIL too; its message says to
     flatten it by hand. Only a 0 from BOTH mapping steps (--step no-mapping
     and --step unfillable-ask) is evidence that the V2 order path may run
     unsupervised; a 0 from --step yes-close is what live selling and live
-    rebalancing wait for. A bad argument, or an ORDER_API_VERSION other than
-    "v2", also exits 2 before any step runs.
+    rebalancing wait for. A bad argument, a missing --ticker for an order
+    step, or an ORDER_API_VERSION other than "v2", also exits 2 before any
+    step runs. An error taking the live-run lock (its file cannot be made or
+    opened) ends with a traceback and exit 1, before any request: that 1 is
+    no FAIL verdict.
 """
 import argparse
 import json
 import logging
 import math
+import os
 import sys
 from collections.abc import Callable
 from decimal import ROUND_CEILING, Decimal
 from typing import Any
 
-from . import auth, config, scanner, trader
+from . import auth, config, run_lock, scanner, trader
 from ._http import api_call_with_retry, fetch_json_page, signed_request_json
 
 # The V2 minimum fractional contract count. This lives here rather than in
@@ -2127,9 +2147,12 @@ def main(argv: list | None = None) -> int:
 
     Exits 2 unless config.ORDER_API_VERSION is "v2"
     (config.order_api_version_error), before anything is printed, logged or
-    requested. Then builds a PRODUCTION client (the sandbox has neither the
-    V2 order endpoint nor shards), checks credentials with a balance read,
-    and runs the selected step. The closing line depends on the outcome:
+    requested. Then takes the machine-wide live-run lock (run_lock.acquire)
+    and holds it until the step ends, so no live run trades the account
+    meanwhile; with another run holding it, it prints who and returns 2
+    before any request. Then builds a PRODUCTION client (the sandbox has
+    neither the V2 order endpoint nor shards), checks credentials with a
+    balance read, and runs the selected step. The closing line depends on the outcome:
     _PASS_CLOSING after a PASS,
     _NEUTRAL_CLOSING after a NEUTRAL, _TRANSFER_FAIL_CLOSING after a FAIL of
     --step transfer, _ORDER_FAIL_CLOSING after a FAIL of an order step.
@@ -2139,8 +2162,9 @@ def main(argv: list | None = None) -> int:
 
     Returns:
         int: 0 when the step PASSED, 1 when it FAILED, 2 when NEUTRAL (no
-            verdict: a TRUE kill on a flat account, no liquidity, skipped, or
-            declined at the opening confirmation; a non-conforming
+            verdict: a TRUE kill on a flat account, no liquidity, skipped,
+            declined at the opening confirmation, or another run holding the
+            live-run lock; a non-conforming
             fill-or-kill response is a FAIL — DR-20). Only a 0 from BOTH
             no-mapping and unfillable-ask is evidence that the V2 order path
             may run unsupervised; a 0 from yes-close is what live selling and
@@ -2149,6 +2173,8 @@ def main(argv: list | None = None) -> int:
     Raises:
         SystemExit: Status 2 on an invalid argument or on any
             config.ORDER_API_VERSION but "v2", before anything is submitted.
+        OSError: When the live-run lock file cannot be made, opened, locked
+            or written (run_lock.acquire), before any request.
     """
     parser = argparse.ArgumentParser(
         prog="python3 -m kalshi_betting.v2_probe",
@@ -2210,29 +2236,45 @@ def main(argv: list | None = None) -> int:
         print(f"--ticker is required for --step {args.step}. Refusing to guess a market.")
         return _EXIT_CODES[_NEUTRAL]
 
-    # Prod client, deliberately: the sandbox has neither V2 orders nor shards.
-    client = auth.build_client("prod")
+    # The machine-wide lock every real-money run shares, so no live run trades
+    # the account while the probe does; None when another process still holds
+    # it after config.LIVE_RUN_LOCK_WAIT_SECONDS. The record names the probe,
+    # so a run it refuses says what is in the way
+    lock_fd = run_lock.acquire(what=f"the V2 probe --step {args.step}")
+    if lock_fd is None:
+        # The lock file's record names the run in the way
+        print(f"Another live trading run is in progress ({run_lock.holder().describe()}). "
+              f"The probe stops without contacting Kalshi, so nothing is sent. Run it "
+              f"again once that run has ended.")
+        return _EXIT_CODES[_NEUTRAL]
     try:
-        # Confirms the credentials work AND records the opening balances.
-        balances = auth.verify_auth(client)
-    except Exception as exc:
-        print(f"{_FAIL}: authentication / balance read failed: {exc}")
-        return _EXIT_CODES[_FAIL]
-    _emit("BALANCE BY SHARD, CENTS (opening)", balances)
+        # Prod client, deliberately: the sandbox has neither V2 orders nor shards.
+        client = auth.build_client("prod")
+        try:
+            # Confirms the credentials work AND records the opening balances.
+            balances = auth.verify_auth(client)
+        except Exception as exc:
+            print(f"{_FAIL}: authentication / balance read failed: {exc}")
+            return _EXIT_CODES[_FAIL]
+        _emit("BALANCE BY SHARD, CENTS (opening)", balances)
 
-    outcome = _STEPS[args.step](client, args.ticker, args.yes, args.dest_shard)
+        outcome = _STEPS[args.step](client, args.ticker, args.yes, args.dest_shard)
 
-    print(f"\n================ RESULT: {args.step} -> {outcome} ================")
-    # Closing line by outcome and step (see the *_CLOSING constants)
-    if outcome == _PASS:
-        print(_PASS_CLOSING)
-    elif outcome == _NEUTRAL:
-        print(_NEUTRAL_CLOSING)
-    elif args.step in _TICKER_STEPS:
-        print(_ORDER_FAIL_CLOSING)
-    else:
-        print(_TRANSFER_FAIL_CLOSING)
-    return _EXIT_CODES[outcome]
+        print(f"\n================ RESULT: {args.step} -> {outcome} ================")
+        # Closing line by outcome and step (see the *_CLOSING constants)
+        if outcome == _PASS:
+            print(_PASS_CLOSING)
+        elif outcome == _NEUTRAL:
+            print(_NEUTRAL_CLOSING)
+        elif args.step in _TICKER_STEPS:
+            print(_ORDER_FAIL_CLOSING)
+        else:
+            print(_TRANSFER_FAIL_CLOSING)
+        return _EXIT_CODES[outcome]
+    finally:
+        # Released once the step has ended, whatever its outcome; a live run
+        # may trade after this
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":

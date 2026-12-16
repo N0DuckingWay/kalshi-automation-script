@@ -576,8 +576,8 @@ def _isolate_live_runs(tmp_path, monkeypatch):
     Point the live-run lock and the defaults server's run folders at this test's tmp_path.
 
     config.LIVE_RUN_LOCK_FILE is read at call time (run_lock.py), so every
-    test that runs main.main() in production without --dry-run takes a lock
-    of its own, never the one in the home folder that real runs share. The
+    test that runs main.main() in production without --dry-run, or
+    v2_probe.main() past its argument checks, takes a lock of its own, never the one in the home folder that real runs share. The
     wait drops to 0.2 s and the retry interval to 0.01 s, so a test that
     holds the lock sees a second run refused quickly. The folder under
     tmp_path is not made here: run_lock.acquire() makes it, as it would the

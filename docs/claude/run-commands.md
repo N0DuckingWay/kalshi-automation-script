@@ -540,7 +540,9 @@ python3 -m kalshi_betting.scheduler
 python3 -m kalshi_betting.live_dashboard [--no-browser]             # the live dashboard alone (read-only; its Trading and Run tabs need the defaults server), without the import check
 python3 -m kalshi_betting.defaults_server [--seed] [--no-browser]   # the defaults server alone (it opens its own trading page), without the import check
 
-# Live verification of the V2 order mapping + transfer unit (~1c of real money, prod account)
+# Live verification of the V2 order mapping + transfer unit (~1c of real money, prod account).
+# It holds the live-run lock until its step ends: with a live run trading it stops (exit 2), and
+# a scheduled run that starts while it runs stops with exit 50
 python3 -m kalshi_betting.v2_probe --ticker <TICKER> [--step no-mapping|unfillable-ask|yes-close|transfer] [--dest-shard N] [--yes]
 
 # Live verification of the reduce-only ask that sells a held YES (about 1c of real money; you run

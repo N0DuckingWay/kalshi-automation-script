@@ -3077,12 +3077,49 @@ def _await_transfer_settlement(client: Any, required: dict[int, int]) -> dict[in
         time.sleep(TRANSFER_POLL_INTERVAL_SECONDS)
 
 
+def _transfers_to_check(sent: list, in_flight: list) -> list[str]:
+    """
+    Name each accepted collateral transfer a person must check, one line each.
+
+    ensure_shard_collateral calls this once its settlement poll has ended. A
+    transfer to a shard it was not seen to reach (in_flight) may still be on
+    its way; one Kalshi accepted with no transfer ID that did reach its shard
+    is named too, since nothing ties the cash that arrived to it. A transfer
+    seen to arrive with its ID is not named.
+
+    Args:
+        sent (list): Each accepted transfer as (source shard, destination
+            shard, cents, transfer ID or None), in the order sent.
+        in_flight (list): The destination shards an accepted transfer was not
+            seen to reach within config.TRANSFER_SETTLE_TIMEOUT_SECONDS.
+
+    Returns:
+        list[str]: One line per transfer to check, e.g. "$14.00 from shard 1
+            to shard 0 (transfer ID tr_1), not seen to arrive within 30s";
+            empty when there is none.
+    """
+    lines = []
+    for source, dest, cents, transfer_id in sent:
+        what = f"${cents / 100:.2f} from shard {source} to shard {dest}"
+        if dest in in_flight:
+            named = f"transfer ID {transfer_id}" if transfer_id else "no transfer ID"
+            lines.append(f"{what} ({named}), not seen to arrive within "
+                         f"{TRANSFER_SETTLE_TIMEOUT_SECONDS}s")
+        elif not transfer_id:
+            # An empty ID names it no better than none
+            lines.append(f"{what}, accepted with no transfer ID: the shard's cash "
+                         f"arrived, but nothing ties it to this transfer")
+    return lines
+
+
 def ensure_shard_collateral(
     client: Any,
     portfolio: list,
     shard_balances: dict[int, int],
     shard_statuses: dict | None,
     dry_run: bool = False,
+    *,
+    unconfirmed_out: list | None = None,
 ) -> list:
     """
     Move cash onto the shards the selected trades will draw from.
@@ -3095,12 +3132,26 @@ def ensure_shard_collateral(
     never retried, since a resent transfer moves the money twice. A sent transfer
     not seen to arrive in time is logged as CRITICAL, naming its transfer IDs.
 
+    Each transfer a person must check is named in unconfirmed_out, one line
+    per transfer (_transfers_to_check): one sent to a shard it was not seen to
+    reach in time, and one Kalshi accepted with no transfer ID (its reply named
+    none, or could not be read), even when the shard's cash did arrive, since
+    nothing then ties that cash to it. main._run_prod then exits
+    config.EXIT_TRADES_NEED_ATTENTION (20), so the scheduler and the Run page
+    say a person must look.
+
     Args:
         client (Any): A client made by auth.build_client().
         portfolio (list): The TradeSpec objects selected to trade.
         shard_balances (dict[int, int]): Each shard's cash in cents, read before this run's orders.
         shard_statuses (dict | None): scanner.fetch_shard_statuses() output; None tries every transfer.
         dry_run (bool): When True, log the plan but never send a transfer. Defaults to False.
+        unconfirmed_out (list | None): Keyword-only. When given, gets one line
+            of text for each transfer a person must check, naming its amount,
+            shards and transfer ID: one not seen to reach its shard within
+            config.TRANSFER_SETTLE_TIMEOUT_SECONDS, and one accepted with no
+            transfer ID. Nothing is added in a dry run, for a transfer refused
+            or never sent, or for one seen to arrive with its ID.
 
     Returns:
         list: The trades whose shards all hold their cash, in input order (possibly
@@ -3140,6 +3191,9 @@ def ensure_shard_collateral(
     # POST failed can never settle, and waiting on it would burn the whole
     # timeout and then miscast transfers that DID settle as in-flight.
     accepted_cents: dict[int, int] = {}
+    # Each accepted transfer as (source, dest, cents, transfer_id), for naming
+    # the ones a person must check once the settlement poll has ended
+    sent: list[tuple[int, int, int, Any]] = []
     for source, dest, cents in plan:
         if not _transfers_active(shard_statuses, source) or not _transfers_active(
             shard_statuses, dest
@@ -3163,6 +3217,7 @@ def ensure_shard_collateral(
             continue
         accepted.append(str(transfer_id))
         accepted_cents[dest] = accepted_cents.get(dest, 0) + cents
+        sent.append((source, dest, cents, transfer_id))
         logging.info(
             "Collateral transfer accepted: $%.2f shard %d→%d (transfer_id=%s) — "
             "asynchronous, awaiting settlement",
@@ -3189,6 +3244,15 @@ def ensure_shard_collateral(
         confirmed = shard_balances
 
     unfunded = _unfunded_shards(required, confirmed)
+    # The shards an accepted transfer was not seen to reach (the comment above
+    # the CRITICAL below says how that is decided); none when all are funded
+    in_flight = sorted(
+        s for s in unfunded if confirmed.get(s, 0) < awaitable.get(s, 0)
+    )
+    if unconfirmed_out is not None:
+        # One line per transfer a person must check, whether or not the
+        # shards ended up funded
+        unconfirmed_out.extend(_transfers_to_check(sent, in_flight))
     if not unfunded:
         logging.info("All shard collateral requirements confirmed funded.")
         return portfolio
@@ -3209,9 +3273,6 @@ def ensure_shard_collateral(
     # suppress this critical. The inverse (a debit) only over-reports, which
     # is the safe direction, and the settle wait's success condition already
     # carried the same aliasing.
-    in_flight = sorted(
-        s for s in unfunded if confirmed.get(s, 0) < awaitable.get(s, 0)
-    )
     if in_flight:
         logging.critical(
             "Collateral transfer(s) did not settle within %ss — MONEY IS IN FLIGHT, "

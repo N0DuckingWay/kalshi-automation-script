@@ -94,10 +94,11 @@ Notes:
     _load_state).
 
     Lock refusals: exit code EXIT_RUN_IN_PROGRESS (50) means another live
-    trading run on this machine held the live-run lock (run_lock), so the
-    scheduled run stopped before making any request. run_job() counts the
-    slot as done and never retries it, since a real-money run was already
-    trading; it logs a WARNING naming that run, or an ERROR when that run has
+    trading run on this machine, or the V2 probe, held the live-run lock
+    (run_lock), so the scheduled run stopped before making any request.
+    run_job() counts the slot as done and never retries it, leaving this
+    hour's sales and buys to the next scheduled run; it logs a WARNING naming
+    that run (with how to finish the V2 probe when that is the holder), or an ERROR when that run has
     held the lock for over SCHEDULER_JOB_TIMEOUT_SECONDS, or its start is not
     recorded, and so may be hung.
 
@@ -1458,12 +1459,14 @@ def run_job(retries: int = 0) -> None:
     output lands in THIS daemon's log (kalshi_scheduler.log), while the bot's
     own log lines go to kalshi_arb.log through the subprocess's own handler.
     The exit code is mapped to a distinct log level/message per the EXIT_*
-    contract in config.py (BS-14): a low-balance skip and a run with trades
-    needing manual review are no longer indistinguishable from a clean run in
-    this log — previously the only signal was a WARNING inside kalshi_arb.log
-    that this scheduler process never reads. EXIT_TIME_SERIES_SKIPPED is an
-    ERROR that still counts the slot as done. EXIT_RUN_IN_PROGRESS (another
-    live trading run held the live-run lock) counts the slot as done too and
+    contract in config.py (BS-14), so a low-balance skip, and a run with
+    trades, sales or collateral transfers needing manual review, each read
+    differently from a clean run in this log, which is the only log this
+    scheduler process writes. EXIT_TIME_SERIES_SKIPPED (the run
+    could not tell which ladders the account holds, so it bought no pair) is
+    an ERROR that still counts the slot as done. EXIT_RUN_IN_PROGRESS (another
+    live trading run, or the V2 probe, held the live-run lock) counts the slot
+    as done too and
     is never retried: a WARNING naming that run (run_lock.holder), or an
     ERROR when it has held the lock for over SCHEDULER_JOB_TIMEOUT_SECONDS or
     its start is not recorded, since it may then be hung and every scheduled
@@ -1617,29 +1620,36 @@ def run_job(retries: int = 0) -> None:
                 logging.warning("Job skipped: balance below minimum — no trades attempted.")
             elif end.exit_code == EXIT_TRADES_NEED_ATTENTION:
                 logging.error(
-                    "Job completed but one or more trades need MANUAL REVIEW — "
-                    "check kalshi_arb.log and trade_log.xlsx.",
+                    "Job completed but one or more trades, sales or collateral transfers "
+                    "need MANUAL REVIEW — check kalshi_arb.log and trade_log.xlsx.",
                 )
             elif end.exit_code == EXIT_TIME_SERIES_SKIPPED:
                 # Slot done: the run scanned the markets, and a retry would most
-                # likely fail the same lookup
+                # likely meet the same problem
                 logging.error(
-                    "Job bought NO pair (exit %d): a held market could not be identified, "
-                    "so the run could not tell which ladders it already holds. The slot "
-                    "counts as done — see the ERROR in kalshi_arb.log naming the market.",
+                    "Job bought NO pair (exit %d): the run could not tell which ladders "
+                    "the account already holds (a held market could not be identified, "
+                    "or the list of the account's positions was cut short or could not "
+                    "back Kalshi's value of the open positions). The slot counts as done "
+                    "— see the ERROR in kalshi_arb.log that says which.",
                     end.exit_code,
                 )
             elif end.exit_code == EXIT_RUN_IN_PROGRESS:
-                # Slot done, never retried: another real-money run held the
-                # live-run lock. The lock file's record names that run
+                # Slot done, never retried: another real-money run, or the V2
+                # probe, held the live-run lock. The lock file's record names it
                 holder = run_lock.holder()
                 age = holder.age_seconds()
+                # How to finish the V2 probe, when it is the holder (it names
+                # itself in the record); empty for a live run of main.py
+                note = holder.waiting_note()
+                probe = f" {note[0].upper()}{note[1:]}." if note else ""
                 if age is not None and age <= SCHEDULER_JOB_TIMEOUT_SECONDS:
                     logging.warning(
                         "Job did not trade (exit %d): another live trading run on this "
-                        "machine was in progress (%s). The slot counts as done — a "
-                        "real-money run was already trading, so it is not retried.",
-                        end.exit_code, holder.describe(),
+                        "machine was in progress (%s). The slot counts as done and is not "
+                        "retried, so this hour's sales and buys are left to the next "
+                        "scheduled run.%s",
+                        end.exit_code, holder.describe(), probe,
                     )
                 else:
                     logging.error(
@@ -1648,8 +1658,8 @@ def run_job(retries: int = 0) -> None:
                         "may be hung or stopped. No trade was made for this slot, and every "
                         "scheduled run will stop the same way until that run ends. Before "
                         "stopping it, check the account in the Kalshi UI: a run stopped "
-                        "mid-trade can leave a leg unhedged.",
-                        end.exit_code, holder.describe(), SCHEDULER_JOB_TIMEOUT_SECONDS,
+                        "mid-trade can leave a leg unhedged.%s",
+                        end.exit_code, holder.describe(), SCHEDULER_JOB_TIMEOUT_SECONDS, probe,
                     )
             elif end.exit_code == EXIT_NO_TRADEABLE_SHARDS:
                 # Not a satisfied slot: nothing was scanned (TS-01, VI-02). The exit

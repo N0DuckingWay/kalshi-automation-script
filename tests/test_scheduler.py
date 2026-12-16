@@ -576,10 +576,12 @@ class TestRunJobExitCodeMapping:
 
     @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_time_series_skipped_logs_error(self, mock_popen, caplog):
-        # A held market could not be identified, so the run bought no pair.
+        # The run could not tell which ladders the account holds (a held
+        # market could not be identified, or the list of its positions could
+        # not be trusted), so it bought no pair.
         # It is an ERROR of its own, never a clean run or the catch-all
         # failure, it says the slot counts as done, and it points at the line
-        # naming the market.
+        # saying which.
         mock_popen.side_effect = _each_run_ends(EXIT_TIME_SERIES_SKIPPED, stderr="noise")
 
         with caplog.at_level(logging.INFO):
@@ -590,7 +592,10 @@ class TestRunJobExitCodeMapping:
         assert matches[0].levelno == logging.ERROR
         message = matches[0].getMessage()
         assert message.startswith(f"Job bought NO pair (exit {EXIT_TIME_SERIES_SKIPPED}): "
-                                  "a held market could not be identified")
+                                  "the run could not tell which ladders the account already "
+                                  "holds (a held market could not be identified, or the list "
+                                  "of the account's positions was cut short or could not "
+                                  "back Kalshi's value of the open positions)")
         # It says once that no pair was bought
         assert "no pair is bought" not in message
         assert "The slot counts as done" in message
@@ -699,6 +704,7 @@ class TestRunInProgress:
         assert f"process 4242 in {self._CHECKOUT}, since" in message
         assert "The slot counts as done" in message
         assert "not retried" in message
+        assert message.endswith("this hour's sales and buys are left to the next scheduled run.")
         assert "noise" not in message
         assert not any(r.levelno >= logging.ERROR for r in caplog.records)
         assert not any("Job failed" in r.getMessage() for r in caplog.records)
@@ -707,6 +713,33 @@ class TestRunInProgress:
         assert state["exit_code"] == EXIT_RUN_IN_PROGRESS
         assert state["finished_at"] is not None
         assert schedule.jobs == []
+
+    @pytest.mark.parametrize(("minutes", "level"), [
+        (5, logging.WARNING), (SCHEDULER_JOB_TIMEOUT_SECONDS // 60 + 1, logging.ERROR),
+    ])
+    @patch("kalshi_betting.scheduler.subprocess.Popen")
+    def test_a_probe_holder_is_told_to_finish_it_in_its_terminal(self, mock_popen, minutes,
+                                                                 level, caplog):
+        _write_lock_holder({"pid": 4242, "checkout": self._CHECKOUT,
+                            "started_at": _utc_text(datetime.now(UTC) - timedelta(minutes=minutes)),
+                            "what": "the V2 probe --step yes-close"})
+        mock_popen.side_effect = _each_run_ends(EXIT_RUN_IN_PROGRESS)
+
+        with caplog.at_level(logging.INFO):
+            scheduler.run_job()
+
+        matches = [r for r in caplog.records if "did not trade" in r.getMessage()]
+        assert len(matches) == 1 and matches[0].levelno == level
+        message = matches[0].getMessage()
+        assert f"(the V2 probe --step yes-close, process 4242 in {self._CHECKOUT}, since" in message
+        assert message.endswith(
+            " The V2 probe --step yes-close waits for an answer in the terminal it was started "
+            "from: finish it there, answering yes at its close or sale prompt, since stopping "
+            "it at such a prompt leaves 0.01 contracts open.")
+
+    def test_a_live_run_holder_gets_no_probe_note(self, caplog):
+        # A live run of main.py names nothing in the record, so no probe advice
+        assert run_lock.LockHolder(4242, self._CHECKOUT, None).waiting_note() is None
 
     @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_a_holder_older_than_the_job_timeout_is_an_error(self, mock_popen, tmp_path, caplog):
