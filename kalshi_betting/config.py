@@ -1583,10 +1583,10 @@ CONFIRMED_FEE_MULTIPLIERS: frozenset[float] = frozenset({1.0})
 # market (holding NO is the same as being short YES). That unwind bids at the
 # top of the market's price grid (V2_ROLLBACK_BID_PRICE_DOLLARS below), so it
 # buys from every seller whatever the price; this cap is what keeps that
-# price normal. Its floor is the entry price in cents less this, kept within
-# 1..99 cents, and 1 - floor/100 dollars is the highest YES price within the
-# cap (scanner.rollback_floor_cents and scanner.unwind_loss_cap_price, the
-# one definition).
+# price normal. Its floor is the entry price, rounded up to a whole cent,
+# less this, kept within 1..99 cents, and 1 - floor/100 dollars is the
+# highest YES price within the cap (scanner.rollback_floor_cents and
+# scanner.unwind_loss_cap_price, the one definition).
 #
 # It bounds the size of every trade, live and in the backtest, where an
 # order book was read (DR-80; a pair priced with no book, such as the
@@ -3371,10 +3371,25 @@ def fee_per_pair_approx(price_a: float, price_b: float, *,
     """
     Compute a continuous approximation of the total Kalshi taker fee for one pair trade.
 
-    Used during pair filtering and Kelly sizing (before the exact integer contract
-    count is known). The exact fee formula uses ceiling rounding per leg; this
-    approximation treats the contract count as a continuous quantity, making it
-    suitable for threshold comparisons.
+    The exact fee (fee_leg_exact) rounds each leg's fee up to a whole cent for
+    its whole contract count; this approximation treats the count as a
+    continuous quantity, so it is the same per pair at every size. It is used
+    where the count is not known yet, and by design in sizing and ranking:
+      - to filter: the finder's tradeable flag (scanner.find_time_series_pairs),
+        the order-book levels left with an edge after the fee (in
+        scanner._enrich_pair, which prices each pair from its order book, and
+        in validate_pair_price, the last check before orders, which never
+        reads the exact fee), _enrich_pair's profitable flag, the backtest's
+        entry check (backtester._find_entry) and the sizers' own test that a
+        pair keeps an edge after the fee;
+      - as the fee in Kelly's payoff ratio b in all three sizers
+        (strategy._evaluate_size, the backtest's Kelly gate in
+        backtester._simulate_at_discount and dashboard._kelly_fraction; DR-62);
+      - in the return trades are ranked by (TradeSpec.profit_ratio and its
+        30-day form, select_portfolio's ranking key; the backtest's
+        profit_ratio_entry);
+      - in the Kelly trim's value of a held pair at its best bids, live
+        (seller._trim_one) and in the backtest (backtester._kelly_trim).
 
     The formula is: TAKER_FEE_RATE * (price_a*(1-price_a) + price_b*(1-price_b)),
     which sums the quadratic fee contribution of the two legs, each leg's
@@ -3397,11 +3412,22 @@ def fee_per_pair_approx(price_a: float, price_b: float, *,
 
     Returns:
         float: Approximate total taker fee per contract pair (in dollars).
-            This is an underestimate relative to the exact ceiling formula —
-            i.e. it is OPTIMISTIC (makes pairs look slightly more profitable
-            than they actually are at small sizes). That is why it must only
-            be used for filtering: final validation always re-checks with
-            fee_leg_exact() so an underestimated fee cannot admit a bad trade.
+            It is never above the exact fee per pair (equal when each leg's
+            fee comes to whole cents); the gap is at most a cent per leg
+            spread over the count, so it is largest at small sizes. It is
+            therefore OPTIMISTIC: pairs look slightly more profitable than
+            at the exact fee. Once the count n is known, fee_leg_exact sets
+            each leg's fee, rounded up to the cent, and the trade's cost,
+            its fit in the budget and its win payoff are built from that.
+            compute_trade then checks only that the exact-fee win pays
+            something, so a trade it sizes near the break-even line can
+            still have a slightly negative expected value at its exact fees
+            when n is small: a recorded residual (DR-62, in
+            docs/claude/key-patterns/sizing.md). select_portfolio's shrink
+            (strategy._spec_at_count), which re-prices a trade at a smaller
+            count, refuses one whose expected profit at the exact fees is not
+            positive, but it runs only on a trade the cash left cannot buy in
+            full, so most trades never meet that check.
     """
     if multiplier_a == 1.0 and multiplier_b == 1.0:
         return TAKER_FEE_RATE * (price_a * (1.0 - price_a) + price_b * (1.0 - price_b))
