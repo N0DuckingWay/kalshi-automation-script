@@ -1955,7 +1955,11 @@ def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
     Args:
         client (Any): The authenticated production Kalshi client, only read from.
         add_on_pairs (dict): frozenset of tickers -> HeldPair, what scanner.held_pairs
-            found the run may add to (less any pair at its cap or picked for a sale).
+            found the run may add to, less what the run already left out: with
+            "Skip if closing within" set, any held pair or lone leg with a held
+            market that closes within that many days or whose close cannot be
+            read (config.closes_far_enough); any at its size cap; and any
+            picked for a sale or a Kelly trim.
         markets_by_ticker (dict): This run's whole market list by ticker, held markets included.
         settings (LiveSettings): rebalance (off: keep nothing, read nothing),
             min_price_move, rebalance_min_days_to_maturity and rebalance_wait_days.
