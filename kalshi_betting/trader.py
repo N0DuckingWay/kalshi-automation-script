@@ -144,18 +144,36 @@ Notes:
     (tests/test_auth.py::TestClientSendsEachRequestOnce pins both).
 
     Position reads (_position_count) ARE retried, since a read cannot trade;
-    do not make reads and submissions alike in either direction. Two reads
-    are single-shot on purpose (_position_count_once), because they run while
-    a NO position may be open and unhedged and must not wait through retry
-    backoff: _confirm_v2_no_mapping's check and _execute_one's NO-leg
-    re-read. Both parse through _read_position.
+    do not make reads and submissions alike in either direction. Two checks
+    read single-shot on purpose (_position_count_once), because they run
+    while a NO position may be open and unhedged and must not wait through
+    retry backoff: _confirm_v2_no_mapping's check and _execute_one's NO-leg
+    re-reads. Both readers parse through _read_position.
 
     A position delta of ZERO across an ambiguous submission is not a confirmed
     non-fill on its own: a transport error can be raised after the exchange
     filled the order, and the ledger is read-after-write lagged. Every such
-    branch re-reads once after _V2_MAPPING_RECHECK_DELAY_SECONDS and judges the
-    re-read, so the bot no longer unwinds a live hedge (DR-63) or walks away
-    from an unhedged fill reporting a clean non-fill (DR-64).
+    branch reads the position again after each pause of
+    config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2 and 4 s), stopping at
+    the first reading that moved, and judges the last reading
+    (_reread_position, with the stopping rule _position_unsettled), so the
+    bot does not unwind a live hedge (DR-63) or walk away from an unhedged
+    fill reporting a clean non-fill (DR-64). When the last re-read failed or
+    is not a finite number but an earlier re-read was one, _execute_one's
+    two unclear-leg checks (NO and YES) judge that earlier re-read instead
+    (_unclear_leg_reading), and only when it read unchanged. So they call a
+    leg unfilled only on an unchanged reading taken at least one pause (1 s)
+    after the order, the evidence a single re-read after 1 s acted on. They
+    can act where that one re-read could not, when the 1 s reading was not a
+    finite number and a later one read unchanged, and a move the order
+    cannot explain, seen only on a later re-read, goes to manual review. The
+    V2 NO-mapping check (_confirm_v2_no_mapping) waits the same way and
+    judges its last reading only. A reading that is not a finite number (the
+    positions listing sent "nan" or an infinity) gives an unknown change
+    (_fill_delta returns None for it, never a number): it is read again like
+    an unchanged one, and when no reading after a pause was a finite number
+    the outcome is unknown, so it never leads to an unwind or a mapping
+    disproof.
 
     Money units: contract prices are DOLLARS (float, or Decimal in the
     order-price math), balances and order costs are integer CENTS, and the
@@ -218,6 +236,7 @@ from ._http import (
 )
 from .auth import read_shard_balances
 from .config import (
+    ORDER_REPLY_REPR_MAX_CHARS,
     ORDER_WRITE_BURST,
     ORDER_WRITES_PER_SECOND,
     PRICE_EPSILON,
@@ -414,12 +433,13 @@ _V2_NO_MAPPING_CONFIRMED = False
 _V2_NO_MAPPING_DISPROVEN = False
 
 # NO-leg tickers of pairs that went ahead in this process although the mapping
-# check could not read the account after their NO leg filled (the check's
-# "unknown" outcome). Such a pair sends its YES leg as usual, so if a later
-# pair then disproves the mapping, these positions rest on the same wrong
-# mapping while the pairs report "executed". The disproof's CRITICAL names
-# them so a human checks them too. Appended to from worker threads (a list
-# append is atomic under the GIL) and cleared only with the process.
+# check could not read the account, or never read it as a finite number, after
+# their NO leg filled (the check's "unknown" outcome). Such a pair sends its
+# YES leg as usual, so if a later pair then disproves the mapping, these
+# positions rest on the same wrong mapping while the pairs report "executed".
+# The disproof's CRITICAL names them so a human checks them too. Appended to
+# from worker threads (a list append is atomic under the GIL) and cleared only
+# with the process.
 _V2_UNCHECKED_NO_LEGS: list[str] = []
 
 # Beside _V2_UNCHECKED_NO_LEGS: for each of those tickers whose position read
@@ -429,16 +449,6 @@ _V2_UNCHECKED_NO_LEGS: list[str] = []
 # older contracts too. Filled from worker threads (a dict assignment is atomic
 # under the GIL) and cleared only with the process.
 _V2_UNCHECKED_BASELINES: dict[str, float] = {}
-
-# Pause before re-reading a ZERO position delta in _execute_one's two
-# ambiguous-leg branches (the human-run V2 probe reads it too): a position
-# that has not moved immediately after a fill the exchange may already have
-# processed is most often read-after-write lag in the positions ledger, not
-# evidence of a non-fill. The name is historical: the V2 NO-mapping backstop
-# used this one pause too, and now re-reads on its own schedule,
-# config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS. One second is about the lag
-# observed live and far below any price-staleness concern.
-_V2_MAPPING_RECHECK_DELAY_SECONDS = 1.0
 
 # Pacing waits this short or shorter are not logged, so an ordinary queue
 # behind a full burst does not bury the execution log.
@@ -1074,11 +1084,16 @@ def _parse_fixed_point(payload: dict, key: str) -> Decimal | None:
     """
     Read a count field that may arrive as a fixed-point string or a raw number.
 
-    The V2 responses observed in the docs carry counts both ways — `fill_count`
-    as an integer and `fill_count_fp` as a fixed-point string (Get Orders shows
-    the _fp form) — and which one a given deployment sends is not yet verified
-    live. The _fp variant is preferred when present because it is the newer,
-    non-truncating representation. Decimal(str(v)) keeps float noise out.
+    Kalshi's V2 docs show counts both ways — `fill_count` as an integer and
+    `fill_count_fp` as a fixed-point string (Get Orders shows the _fp form) —
+    while the live order replies recorded so far carry `fill_count` only, as
+    a fixed-point string (see the Fill classification note in
+    docs/claude/known-gotchas/orders-and-v2.md). The _fp variant is preferred
+    when present because it is the newer, non-truncating representation.
+    Decimal(str(v)) keeps float noise out. This lenient reader classifies the
+    unwind (_v2_fill_status) and reads sales' replies (_sale_fill_count) and
+    those of the human-run order-path probe; the buy legs read both count
+    fields, which must agree, through _fill_count_fields.
 
     Args:
         payload (dict): The order object from a V2 response.
@@ -1100,77 +1115,313 @@ def _parse_fixed_point(payload: dict, key: str) -> Decimal | None:
     return None
 
 
+def _shown_reply_value(value: Any) -> str:
+    """
+    Show a value from Kalshi's order reply in a reason or a log line, capped.
+
+    The value is whatever Kalshi sent, so its repr() is cut at
+    config.ORDER_REPLY_REPR_MAX_CHARS characters and marked "…(truncated)";
+    any plausible count or status is shown whole, exactly as repr() shows it.
+
+    Args:
+        value (Any): A count field's or the status's value, as parsed from
+            the reply's JSON.
+
+    Returns:
+        str: repr(value), cut when it is longer than the cap. Never raises.
+    """
+    text = repr(value)
+    if len(text) > ORDER_REPLY_REPR_MAX_CHARS:
+        return text[:ORDER_REPLY_REPR_MAX_CHARS] + "…(truncated)"
+    return text
+
+
+def _fill_count_fields(order: dict) -> tuple[Decimal | None, tuple[str, ...]]:
+    """
+    Read the fill count an order reply's count fields agree on, and name any
+    of them that cannot be read.
+
+    A V2 order reply can carry the fill count twice: `fill_count` (a number,
+    or a fixed-point string such as "6.00"; the live replies recorded so far
+    carry this one only, see the Fill classification note in
+    docs/claude/known-gotchas/orders-and-v2.md) and `fill_count_fp` (a
+    fixed-point string). This reads each one present. It is the one place
+    the two fields are compared: the buy legs' reader (_v2_fill_status)
+    calls it for the count, and both that reader and the unwind's
+    (_unwind_reply_check) call it through _strict_fill_count for the doubt.
+
+    A field that parses to a number that is not finite (NaN, an infinity)
+    counts like two fields that disagree, since no real count reads that
+    way: the count is None, whatever the other field says. A field that
+    cannot be parsed at all (null, a bool, text, a list or a dict) is only
+    named, and the other field's count stands.
+
+    Args:
+        order (dict): The order object from the reply.
+
+    Returns:
+        tuple[Decimal | None, tuple[str, ...]]: The count the readable fields
+            give (the one readable field's, or the two's when they agree), or
+            None when no field present can be read as a finite number, two
+            readable fields disagree, or a field parses to a number that is
+            not finite; and the names of the fields present that cannot be
+            read as a finite number, in the order fill_count_fp, fill_count.
+            Never raises.
+    """
+    counts = []
+    unreadable = []
+    not_finite = False
+    for key in ("fill_count_fp", "fill_count"):
+        if key not in order:
+            continue
+        raw = order[key]
+        value = None
+        # A bool is not a count, though str(True) would not parse anyway
+        if raw is not None and not isinstance(raw, bool):
+            try:
+                value = Decimal(str(raw))
+            except (ArithmeticError, TypeError, ValueError):
+                value = None
+        if value is None:
+            unreadable.append(key)
+        elif not value.is_finite():
+            unreadable.append(key)
+            not_finite = True
+        else:
+            counts.append(value)
+    if not_finite or not counts or (len(counts) == 2 and counts[0] != counts[1]):
+        return None, tuple(unreadable)
+    return counts[0], tuple(unreadable)
+
+
+def _strict_fill_count(order: dict) -> tuple[Decimal | None, str | None]:
+    """
+    Read an order reply's fill count, refusing any doubt between its fields.
+
+    Here a count field that is present but cannot be read as a finite
+    number, or two readable fields that disagree (_fill_count_fields), means
+    the count is unknown. The unwind's reader (_unwind_reply_check) takes its
+    count from this, since the unwind's follow-up is sized from it. The buy
+    legs (_v2_fill_status) use its reason when they refuse a reply (see
+    there). Sales read the fields leniently (_sale_fill_count, through
+    _parse_fixed_point, which takes the first readable one).
+
+    Args:
+        order (dict): The order object from the reply.
+
+    Returns:
+        tuple[Decimal | None, str | None]: The fill count both fields agree
+            on (or the one that is present) and None; or None and a short
+            plain reason, when neither field is present, either one present
+            cannot be read as a finite number, or the two differ. Never
+            raises.
+    """
+    doubt = (
+        "its fill count is missing, unreadable or given twice with two"
+        f" values (fill_count_fp={_shown_reply_value(order.get('fill_count_fp'))},"
+        f" fill_count={_shown_reply_value(order.get('fill_count'))})"
+    )
+    # The count the readable fields agree on, and the fields that cannot be read
+    count, unreadable = _fill_count_fields(order)
+    if count is None or unreadable:
+        return None, doubt
+    return count, None
+
+
+def _status_doubt(order: dict, fill: Decimal, count: int) -> str | None:
+    """
+    Say why an order reply's status does not fit its fill count, if it does not.
+
+    Every order this check serves is finished the moment it is answered:
+    the buy legs are fill-or-kill and the unwind is immediate-or-cancel, so
+    none of them can rest on the book. When the reply's order object carries
+    a `status`, it should therefore be "executed" for a fill of the whole
+    count and "canceled" for anything less. Kalshi's order statuses are
+    "resting", "canceled" and "executed" (the pinned SDK's OrderStatus, and
+    scanner._ORDER_STATUSES); any other value, or the wrong one of those
+    two, means the reply is not what the bot understands. A reply with no
+    `status` passes (the live replies recorded so far had none; see the Fill
+    classification note in docs/claude/known-gotchas/orders-and-v2.md). The
+    unwind's reader (_unwind_reply_check) does not count a reply that fails
+    this; the buy legs (_v2_fill_status) refuse a zero fill that fails it
+    and only warn about a full fill that does (see there).
+
+    Args:
+        order (dict): The order object from the reply.
+        fill (Decimal): The finite fill count read from it
+            (_fill_count_fields; on the unwind, through _strict_fill_count).
+        count (int): How many contracts the order asked for. >= 1.
+
+    Returns:
+        str | None: A short plain reason the status does not fit, or None
+            when there is no `status` or it fits. Never raises.
+    """
+    if "status" not in order:
+        return None
+    expected = "executed" if fill == count else "canceled"
+    if order["status"] == expected:
+        return None
+    return (f"its status {_shown_reply_value(order['status'])} is not {expected!r}"
+            f" for a fill of {fill} of {count}")
+
+
 def _v2_fill_status(
     data: dict, requested_count: int, *, part_fill_ok: bool = False,
+    label: str | None = None,
 ) -> str:
     """
     Read a V2 order reply as "executed" (all filled) or "canceled" (none).
 
     _execute_one branches on these two, and the unwind's reader
     (_unwind_fill_count, through _send_unwind) checks them against the reply
-    itself. A 2xx reply with a
-    fill count of zero is "canceled"; so is Kalshi's HTTP 409 kill of a
-    fill-or-kill order, which _submit_order_v2 converts before this runs.
+    itself. A 2xx reply whose fill count is the whole count is "executed",
+    and one whose fill count is zero is "canceled"; so is Kalshi's HTTP 409
+    kill of a fill-or-kill order, which _submit_order_v2 converts before
+    this runs.
 
-    Anything else (a part fill, or no readable fill count) is raised, never
-    guessed. On a buy leg it is logged at CRITICAL, and the exception sends
-    _execute_one to check the account's position. On the unwind, where a
-    part fill is a normal outcome (it is immediate-or-cancel), the caller
-    passes part_fill_ok and a fill count strictly between zero and the count
-    is logged at WARNING instead; _send_unwind then reads that count, with
-    stricter checks of its own (_unwind_fill_count), from the reply
-    _submit_order_v2 hands it. A missing or
-    out-of-range count is still CRITICAL there. Never add a part-fill status
-    here: this reader also classifies the buy legs, where a part fill must
-    raise so the position change decides.
+    A buy leg (fill-or-kill, so it fills in full or not at all) is read by
+    the count its readable count fields give (_fill_count_fields), and its
+    reply is checked with the unwind reader's two checks: that no count
+    field is present but unreadable and the two fields do not disagree
+    (_strict_fill_count), and that a `status`, if the reply sends one, fits
+    the count, "canceled" for zero and "executed" for the whole count
+    (_status_doubt). What a failed check does depends on the count, because
+    a raise sends the leg to the position check, and what that costs
+    differs:
+    - Two readable count fields that disagree, or a field that parses to a
+      number that is not finite (NaN, an infinity), always raise: the reply
+      does not say which happened, and no real count reads that way.
+    - A zero fill raises on any doubt (a status other than "canceled", or a
+      count field that cannot be read). When the reply was honest, that
+      costs four position reads and 7 s of pauses (the position, read
+      unchanged, is read again after 1, 2 and 4 s), since the position
+      check then reaches the same result; and a kill read wrongly
+      would unwind a NO leg whose YES leg had filled, or abandon a NO leg
+      that had filled.
+    - A full fill is trusted on its count, with one WARNING naming a status
+      other than "executed" or a count field that cannot be parsed at all
+      (null, a bool, text, a list or a dict). A raise there would, on the
+      NO leg, find the position moved by the whole count and unwind it, so
+      a drift in Kalshi's reply format (a status the bot does not know,
+      sent on every fill) would buy every pair's NO leg and sell it
+      straight back, so no pair would ever be completed.
+    A reply with no `status` is read on its count alone (the live replies
+    recorded so far had none; see the Fill classification note in
+    docs/claude/known-gotchas/orders-and-v2.md).
+
+    Anything else (a part fill, no readable fill count, or one of the
+    raises above) is raised, never guessed. On a buy leg it is logged at
+    CRITICAL, and the exception sends _execute_one to check the account's
+    position. On the unwind, where a part fill is a normal outcome (it is
+    immediate-or-cancel), the caller passes part_fill_ok: the count is read
+    from the first readable count field (_parse_fixed_point), and a fill
+    count strictly between zero and the count is logged at WARNING instead;
+    _send_unwind then reads that count, with the two checks above and
+    stricter ones of its own (_unwind_fill_count), from the reply
+    _submit_order_v2 hands it. A missing or out-of-range count is still
+    CRITICAL there. Never add a part-fill status here: this reader also
+    classifies the buy legs, where a part fill must raise so the position
+    change decides.
 
     Args:
         data (dict): The parsed V2 response body. The order object may be
             wrapped under an "order" key or sent flat; both are accepted.
         requested_count (int): Contract count the order asked for. >= 1.
         part_fill_ok (bool): Keyword-only. True only for the unwind
-            (_send_unwind, through _submit_order_v2): a finite fill count
+            (_send_unwind, through _submit_order_v2): the reply's two checks
+            are left to the unwind's own reader, and a finite fill count
             strictly between zero and requested_count is logged at WARNING
             rather than CRITICAL. It still raises.
+        label (str | None): Keyword-only. Which order the reply answers
+            (its ticker, side and client_order_id, from _submit_order_v2),
+            named in the CRITICAL line and in a buy leg's full-fill WARNING.
+            None names no order.
 
     Returns:
         str: "executed" when the full count filled, "canceled" when nothing did.
 
     Raises:
         ValueError: When the fill count is missing, unparseable, or is a
-            partial fill — deliberately routing a buy leg into the
-            position-lookup disambiguation path, and an unwind to
-            _send_unwind's reading of what it closed (_unwind_fill_count).
+            partial fill, or, on a buy leg, the two count fields disagree, a
+            field is not a finite number, or a zero fill comes with a status
+            other than "canceled" or a count field that cannot be read —
+            deliberately routing a buy leg into the position-lookup
+            disambiguation path, and an unwind to _send_unwind's reading of
+            what it closed (_unwind_fill_count).
     """
     inner = data.get("order")
     order = inner if isinstance(inner, dict) else data
+    # The first readable count field: the unwind is classified on it (its
+    # own reader then checks the same reply strictly), and the logs name it
     fill = _parse_fixed_point(order, "fill_count")
-    if fill is not None:
-        if fill == requested_count:
-            return "executed"
-        if fill == 0:
-            return "canceled"
-        # is_finite first: comparing a NaN Decimal with < raises
-        if part_fill_ok and fill.is_finite() and 0 < fill < requested_count:
-            logging.warning(
-                "V2 unwind closed part of its count (fill_count=%s, requested=%d):"
-                " an immediate-or-cancel order fills what is for sale and cancels"
-                " the rest",
-                fill, requested_count,
-            )
-            raise ValueError(
-                f"Unclassifiable V2 order response: fill_count={fill},"
-                f" requested={requested_count}"
-            )
+    # Which order the reply answers, for the log lines
+    named = f" for {label}" if label else ""
+    # Why a buy leg's reply is not taken at its word, when it is not
+    doubt = None
+    if part_fill_ok:
+        if fill is not None:
+            if fill == requested_count:
+                return "executed"
+            if fill == 0:
+                return "canceled"
+            # is_finite first: comparing a NaN Decimal with < raises
+            if fill.is_finite() and 0 < fill < requested_count:
+                logging.warning(
+                    "V2 unwind closed part of its count (fill_count=%s, requested=%d):"
+                    " an immediate-or-cancel order fills what is for sale and cancels"
+                    " the rest",
+                    fill, requested_count,
+                )
+                raise ValueError(
+                    f"Unclassifiable V2 order response: fill_count={fill},"
+                    f" requested={requested_count}"
+                )
+    else:
+        # The count the readable count fields give (None when two disagree,
+        # one is not a finite number, or none can be read), and the fields
+        # that cannot be read
+        count, unreadable = _fill_count_fields(order)
+        if count is not None and count in (0, requested_count):
+            # A status that does not fit the count, with its reason
+            status_doubt = _status_doubt(order, count, requested_count)
+            if count == requested_count:
+                # A full fill is trusted on its count: a raise would unwind a
+                # filled NO leg on every pair if the reply format drifted
+                doubts = [f"its {key} ({_shown_reply_value(order[key])}) cannot be"
+                          " read as a count" for key in unreadable]
+                if status_doubt is not None:
+                    doubts.append(status_doubt)
+                if doubts:
+                    logging.warning(
+                        "V2 order reply%s taken as a full fill on its readable fill"
+                        " count (fill_count=%s, requested=%d) although %s; this reply"
+                        " was not checked against the account's position",
+                        named, count, requested_count, " and ".join(doubts),
+                    )
+                return "executed"
+            # A zero fill is a kill only when nothing in the reply doubts it:
+            # when the reply was honest, the position check reaches the same
+            # result after two reads and a pause
+            if not unreadable and status_doubt is None:
+                return "canceled"
+            doubt = "; ".join(reason for reason in (
+                _strict_fill_count(order)[1] if unreadable else None, status_doubt,
+            ) if reason is not None)
+        elif count is None and ("fill_count_fp" in order or "fill_count" in order):
+            # Two readable count fields that disagree, a field that is not a
+            # finite number, or count fields none of which can be read
+            doubt = _strict_fill_count(order)[1]
+    because = f"; {doubt}" if doubt is not None else ""
     logging.critical(
-        "V2 order response could not be classified (fill_count=%s, requested=%d,"
-        " response keys=%s, order keys=%s) — raising: on a buy leg the account's"
+        "V2 order response%s could not be classified (fill_count=%s, requested=%d,"
+        " response keys=%s, order keys=%s%s) — raising: on a buy leg the account's"
         " position change decides the outcome; on the unwind the pair is"
         " reported rollback_failed.",
-        fill, requested_count, sorted(data.keys()), sorted(order.keys()),
+        named, fill, requested_count, sorted(data.keys()), sorted(order.keys()), because,
     )
     raise ValueError(
-        f"Unclassifiable V2 order response: fill_count={fill}, requested={requested_count}"
+        f"Unclassifiable V2 order response: fill_count={fill},"
+        f" requested={requested_count}{because}"
     )
 
 
@@ -1282,13 +1533,18 @@ def _submit_order_v2(
 
     Returns:
         str: "executed" (full fill) or "canceled" (killed with no fill — a 2xx
-            with a fill count of zero, or the exchange's kill response to a
-            fill_or_kill body).
+            with a fill count of zero (on a buy leg, only when the reply does
+            not contradict itself; see _v2_fill_status), or the exchange's
+            kill response to a fill_or_kill body).
 
     Raises:
         ApiException: On any other error reply, and on every error reply to
             the immediate_or_cancel unwind.
-        ValueError: A reply whose fill count is missing or partial, raised as
+        ValueError: A reply whose fill count is missing or partial, or a buy
+            leg's reply whose two count fields disagree, one of which is not
+            a finite number, or whose zero fill comes with a status other
+            than "canceled" or a count field that cannot be read (see
+            _v2_fill_status), raised as
             _UnclassifiableV2Response with the reply attached (_execute_one
             then checks the position on a buy leg; _send_unwind reads the
             count on the unwind, from reply_out). A 2xx reply that is not JSON raises
@@ -1330,7 +1586,12 @@ def _submit_order_v2(
             return "canceled"
         raise
     try:
-        return _v2_fill_status(data, requested, part_fill_ok=part_fill_ok)
+        # Classify the reply, naming the order in any line it logs
+        return _v2_fill_status(
+            data, requested, part_fill_ok=part_fill_ok,
+            label=(f"ticker={body['ticker']} side={body['side']}"
+                   f" client_order_id={body['client_order_id']}"),
+        )
     except ValueError as exc:
         # Re-raised with the same message, still a ValueError, carrying the
         # body: only the unwind's caller reads it, to count what a partial
@@ -1348,6 +1609,11 @@ def _read_position(client: Any, ticker: str) -> float:
     (an HTTP GET, which the client's connection library may send once more at
     once if the connection drops or the reply times out; auth.build_client)
     and does not swallow anything — its callers decide what a failure means.
+    A count that parses to a number that is not finite ("nan", "inf" and the
+    like) is returned as parsed, for the trader's callers to treat as unread
+    (_position_unread), and logged here at WARNING with the ticker and the
+    value as the reply gave it, once per reading, so a person can see what
+    Kalshi sent.
 
     Uses the raw-response variant + JSON parsing because the pinned SDK's
     MarketPosition model requires legacy integer fields the API stopped
@@ -1394,7 +1660,16 @@ def _read_position(client: Any, ticker: str) -> float:
         # a count
         raise ValueError(
             f"the position on {ticker} is a JSON {'true' if raw else 'false'}, not a count")
-    return float(raw)
+    count = float(raw)
+    if not math.isfinite(count):
+        # The trader treats such a reading as unread (_position_unread), never
+        # as a count
+        logging.warning(
+            "Kalshi's positions listing gave the position on %s as %r, which is"
+            " not a finite number of contracts",
+            ticker, raw,
+        )
+    return count
 
 
 def _position_count_once(client: Any, ticker: str) -> float | None:
@@ -1408,20 +1683,24 @@ def _position_count_once(client: Any, ticker: str) -> float | None:
     a kept-open connection Kalshi closes just as the request goes out (one it
     closed earlier is replaced before anything is sent). A TLS error in the
     reply is never re-sent, nor is a 429 retried, so either fails the read at
-    once: the NO leg's re-read then reads unknown, and the pair ends in
-    manual_review with the NO leg possibly unhedged.
+    once: that re-read of the NO leg then reads unknown and ends its
+    re-reads, and unless an earlier re-read read as a finite number (which
+    then decides), the pair ends in manual_review with the NO leg possibly
+    unhedged.
     It exists for callers whose latency budget is bounded by something other
     than the read — the same reasoning _await_transfer_settlement uses for its
-    single-shot balance reads. Both callers run inside the window where the NO leg may be
-    filled and is certainly unhedged, because the YES leg has not been
+    single-shot balance reads. Both callers run inside the window where the
+    NO leg may be filled and is certainly unhedged, because the YES leg has not been
     submitted yet: _confirm_v2_no_mapping's mapping check, and _execute_one's
-    ledger-lag re-read on an ambiguous NO leg. api_call_with_retry can hold a
+    ledger-lag re-reads on an ambiguous NO leg. api_call_with_retry can hold a
     single call for ~62s of sleeps during a 429 storm, and because a failing
     endpoint never latches the mapping, EVERY V2 trade in such a storm would
     pay that stall with a naked NO-leg position open. A failed read costs
     neither caller anything it cannot absorb: the mapping check proceeds
-    unlatched and re-arms, and the re-read degrades to an unknown delta, which
-    _execute_one already handles as manual_review with no order submitted.
+    unlatched and re-arms, and a failed re-read ends the re-reads: the latest
+    finite re-read before it decides (_unclear_leg_reading), and with none
+    the delta is unknown, which _execute_one handles as manual_review with
+    no order submitted.
 
     Args:
         client (Any): Authenticated KalshiClient from auth.build_client().
@@ -1496,22 +1775,33 @@ def _fill_delta(before: float | None, after: float | None) -> float | None:
     The account's absolute position is not evidence about a specific order —
     it may already hold contracts in the same ticker from an earlier run or a
     manual trade. The change across the submission is, provided both readings
-    succeeded. Either reading being None (the lookup failed after retries)
-    makes the delta unknowable, and the caller must treat that as unknown
-    state rather than as zero.
+    are counts. Either reading unread (_position_unread: the lookup failed,
+    or the positions listing sent something like "nan" or an infinity, which
+    is not a finite number) makes the delta unknowable, and the caller must
+    treat that as unknown state rather than as zero. So for any real count
+    of contracts the change this gives is a finite number or None, and no
+    caller ever compares a NaN, which makes every <, >= and == test false.
+    (Two absurd counts near the float limit, such as -1.7e308 and 1.7e308,
+    can subtract to an infinity; the buy checks then treat it as a move the
+    order cannot explain, and the sale count (_contracts_sold) as unknown.)
+    A caller that re-reads a reading that is not a finite number tells it
+    apart from a failed read with _read_but_not_a_number.
 
     Args:
         before (float | None): Signed position immediately before submission,
-            or None if that lookup failed.
+            or None if that lookup failed. A reading that is not a finite
+            number is accepted and gives None.
         after (float | None): Signed position after the ambiguous submission,
-            or None if that lookup failed.
+            or None if that lookup failed. A reading that is not a finite
+            number is accepted and gives None.
 
     Returns:
-        float | None: after - before, or None when either snapshot is missing.
-            Deltas produced by real fills are whole contracts, but callers
-            compare with _DELTA_EPS because position_fp is float-parsed.
+        float | None: after - before, or None when either reading is missing
+            or not a finite number. Deltas produced by real fills are whole
+            contracts, but callers compare with _DELTA_EPS because
+            position_fp is float-parsed.
     """
-    if before is None or after is None:
+    if _position_unread(before) or _position_unread(after):
         return None
     return after - before
 
@@ -1523,7 +1813,8 @@ def _position_unread(position: float | None) -> bool:
     A read that failed gives None, and the positions listing can send
     something like "nan", which parses to a number that is not finite. Both
     count as unread: _execute_one sends no pair whose starting position on
-    either market is unread, and the remedy texts (_flat_before) word an
+    either market is unread, _fill_delta gives an unknown change (None) when
+    either of its readings is unread, and the remedy texts (_flat_before) word an
     unread reading as they word a flat one.
 
     Args:
@@ -1534,6 +1825,258 @@ def _position_unread(position: float | None) -> bool:
         bool: True when the reading is None or not a finite number.
     """
     return position is None or not math.isfinite(position)
+
+
+def _read_but_not_a_number(position: float | None) -> bool:
+    """
+    Say whether a reading came back from Kalshi but is not a finite number.
+
+    The read itself worked, but the positions listing sent something like
+    "nan" or an infinity (_read_position logs the value it sent). Such a
+    reading says nothing about whether an order filled, any more than an
+    unchanged one does, so the checks that judge a buy leg by how its
+    position changed read it again, as they read an unchanged one again:
+    _execute_one's checks of a NO or YES leg whose reply was unclear, and
+    _confirm_v2_no_mapping. A failed read (None) is not this case: each of
+    those checks keeps its own handling of one. The sale check (_sell_leg)
+    does not read it again: it counts the sale as unknown at once, as for a
+    failed read.
+
+    Args:
+        position (float | None): A signed position as _position_count or
+            _position_count_once returned it.
+
+    Returns:
+        bool: True when the reading is a number that is not finite; False
+            for None (a failed read) and for every finite number.
+    """
+    return position is not None and not math.isfinite(position)
+
+
+def _position_unsettled(before: float | None, reading: float | None) -> bool:
+    """
+    Say whether a reading taken after a buy leg still says nothing about its fill.
+
+    This is the one stopping rule of the three checks that judge a buy leg
+    by how its position changed: _confirm_v2_no_mapping, and _execute_one's
+    checks of a NO or YES leg whose reply was unclear. A reading that has
+    not moved from the one taken before the order (a change of zero), or
+    that came back as something that is not a finite number
+    (_read_but_not_a_number), may only mean the positions ledger has not
+    caught up with a fill yet, so it is read again (_reread_position). A
+    reading that moved (a finite change that is not zero) is evidence, and a
+    failed read (None) is not read again: each check keeps its own handling
+    of one (_confirm_v2_no_mapping calls it unknown; _execute_one's checks
+    judge the latest finite re-read when there is one, _unclear_leg_reading).
+
+    Args:
+        before (float | None): The position read before the order was sent.
+        reading (float | None): A position read after it, as
+            _position_count or _position_count_once returned it.
+
+    Returns:
+        bool: True when the reading is unchanged from `before` or is not a
+            finite number; False when it moved, or the read failed. Never
+            raises.
+    """
+    delta = _fill_delta(before, reading)
+    return (delta is not None and abs(delta) < _DELTA_EPS) or _read_but_not_a_number(reading)
+
+
+@dataclass(frozen=True)
+class _Rereads:
+    """
+    What _reread_position read: its last reading, and every re-read it took.
+
+    Attributes:
+        last (float | None): The last reading taken: the first reading the
+            caller passed in when no re-read was made, otherwise the last
+            re-read. None is a failed read.
+        taken (tuple[tuple[float, float | None], ...]): Each re-read in the
+            order it was taken, as (the pause waited before it in seconds,
+            the reading). Empty when the first reading settled things.
+    """
+
+    last: float | None
+    taken: tuple[tuple[float, float | None], ...]
+
+    def latest_finite(self) -> tuple[float, float, float] | None:
+        """
+        Give the latest re-read that came back as a finite number.
+
+        Only a re-read counts, never the first reading the caller passed
+        in: _execute_one's unclear-leg checks fall back on it when a later
+        re-read failed or did not read as a finite number
+        (_unclear_leg_reading).
+
+        Returns:
+            tuple[float, float, float] | None: (the pause waited just before
+                that re-read, all the pauses waited before it since the first
+                reading, both in seconds, and its reading), or None when no
+                re-read was a finite number.
+        """
+        waited = 0.0
+        latest = None
+        for pause, reading in self.taken:
+            waited += pause
+            if reading is not None and math.isfinite(reading):
+                latest = (pause, waited, reading)
+        return latest
+
+
+def _reread_position(
+    read: Callable[[], float | None],
+    reading: float | None,
+    keep_reading: Callable[[float | None], bool],
+    *,
+    announce: Callable[[float, float | None], None] | None = None,
+) -> _Rereads:
+    """
+    Read a position again, on the ledger-lag schedule, until a reading settles it.
+
+    Kalshi's positions ledger can trail a fill (by about a second when it
+    was seen live), so a reading taken straight after an order can show
+    the order not yet. While keep_reading says the latest reading settles
+    nothing, this waits the next pause of
+    config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2 and 4 s, so at most
+    7 s in all) and reads the position again with `read`. It stops at the
+    first reading keep_reading accepts, or after the last pause, and gives
+    back that last reading for the caller to judge, with every re-read it
+    took. A first reading that keep_reading already accepts is given back at
+    once, with no pause. Each caller picks its own rule from what comes back:
+    the mapping check and the probe judge the last reading, and
+    _execute_one's unclear-leg checks judge it unless it failed or is not a
+    finite number while an earlier re-read was one (_unclear_leg_reading).
+
+    It is the one re-read loop of the three checks that judge a buy leg by
+    its position change (_confirm_v2_no_mapping and _execute_one's two
+    unclear-leg checks, all with _position_unsettled as keep_reading), and of
+    the human-run order-path probe, whose buy re-reads use
+    _position_unsettled too and whose close, kill and report re-reads stop
+    on tests of their own.
+    The caller chooses the reader: a single-shot one (_position_count_once)
+    while a NO leg may be open and unhedged, the retried one
+    (_position_count) elsewhere. Each read takes as long as the reader
+    does, on top of the pauses: a single-shot read is bounded by the
+    client's request time limit, and a retried one can spend about 62 s
+    in backoff.
+
+    Args:
+        read (Callable[[], float | None]): Reads the position once, as
+            _position_count or _position_count_once does.
+        reading (float | None): The reading already taken after the order.
+        keep_reading (Callable[[float | None], bool]): True for a reading
+            that settles nothing and should be read again.
+        announce (Callable[[float, float | None], None] | None): Keyword-
+            only. Called with the pause and the latest reading just before
+            each pause, so the caller can log why it waits. None logs
+            nothing.
+
+    Returns:
+        _Rereads: The last reading taken (the first one keep_reading
+            accepted, or the one after the last pause; None is a failed
+            read) and every re-read with the pause before it.
+    """
+    taken: list[tuple[float, float | None]] = []
+    for pause in V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS:
+        if not keep_reading(reading):
+            break
+        if announce is not None:
+            announce(pause, reading)
+        time.sleep(pause)
+        reading = read()
+        taken.append((pause, reading))
+    return _Rereads(last=reading, taken=tuple(taken))
+
+
+def _unclear_leg_reading(
+    rereads: _Rereads, before: float | None, leg: str,
+) -> tuple[float | None, str]:
+    """
+    Pick the reading an unclear buy leg is judged on: the last one, or the
+    latest unchanged re-read when the last one says nothing.
+
+    _execute_one's NO-leg and YES-leg checks judge the last reading
+    _reread_position took. When that last reading failed (None) or did not
+    read as a finite number, and the latest re-read that was a finite
+    number (taken after a pause, never the first reading) read unchanged
+    from `before`, they judge that re-read instead, exactly as they would
+    judge the last one. So the check calls the leg unfilled only on an
+    unchanged reading taken at least one pause (1 s) after the order, the
+    evidence a single re-read after 1 s acted on: a re-read that fails, or
+    comes back as "nan", after one that read unchanged does not turn that
+    reading into a manual review with the NO leg left unhedged. It can act
+    where that one re-read could not, when the 1 s reading was not a finite
+    number and a later one read unchanged; and a move the order cannot
+    explain, seen only on a later re-read, goes to manual review. The loop
+    stops at the first reading that moved, so the latest finite re-read
+    before a failed or non-finite last one is unchanged; a re-read that is
+    not unchanged is never used here, so this never acts on a move the last
+    reading did not confirm. With no such re-read the last reading stands,
+    and the caller treats it as unknown (manual review). The V2 NO-mapping
+    check does not use this: it judges its last reading only.
+
+    Args:
+        rereads (_Rereads): What _reread_position read for this leg.
+        before (float | None): The leg's position read before its order.
+        leg (str): Which leg of which pair, for the log line, e.g. "NO leg
+            (BUY NO KX-B) raised for 'Will it rain by June?'".
+
+    Returns:
+        tuple[float | None, str]: The reading to judge (the last reading, or
+            the latest finite re-read when the last one failed or is not a
+            finite number and that re-read is unchanged; None when the last
+            read failed and no such re-read exists), and a note for the
+            pair's error text: empty when the last reading is judged,
+            otherwise "; judged on the re-read 3s after the first reading
+            (the last re-read failed)" or the like, so the trade log, the
+            run's result file and the dashboard's Run tab show it.
+    """
+    last = rereads.last
+    if last is not None and math.isfinite(last):
+        return last, ""
+    fallback = rereads.latest_finite()
+    if fallback is None:
+        return last, ""
+    pause, waited, reading = fallback
+    if not _position_unsettled(before, reading):
+        # Only an unchanged reading may stand in for the last one: anything
+        # else leaves the outcome unknown
+        return last, ""
+    why = ("the last re-read failed" if last is None
+           else f"the last re-read was not a finite number: {last}")
+    logging.warning(
+        "%s: %s, so it is judged on the re-read after the %gs pause, %gs after"
+        " the first reading, which read %s",
+        leg, why, pause, waited, reading,
+    )
+    return reading, f"; judged on the re-read {waited:g}s after the first reading ({why})"
+
+
+def _reread_logger(leg: str, purpose: str) -> Callable[[float, float | None], None]:
+    """
+    Make the INFO line an unclear buy leg logs before each re-read of its position.
+
+    Args:
+        leg (str): Which leg of which pair, e.g. "NO leg (BUY NO KX-B) raised
+            for 'Will it rain by June?'".
+        purpose (str): What the reading decides, e.g. "before calling it a
+            non-fill".
+
+    Returns:
+        Callable[[float, float | None], None]: An `announce` for
+            _reread_position.
+    """
+    def announce(pause: float, reading: float | None) -> None:
+        """Log why the leg's position is read again, and after what pause."""
+        logging.info(
+            "%s and %s — reading it again in %gs %s",
+            leg,
+            ("its position did not read as a finite number"
+             if _read_but_not_a_number(reading) else "the ledger reads unchanged"),
+            pause, purpose,
+        )
+    return announce
 
 
 def _flat_before(before: float | None) -> bool:
@@ -1640,46 +2183,6 @@ def _restore_remedy(ticker: str, before: float | None) -> str:
             " account held there before this pair; do not close it to 0)")
 
 
-def _strict_unwind_fill(order: dict) -> Decimal | None:
-    """
-    Read an unwind reply's fill count, refusing any doubt between its fields.
-
-    A V2 order reply can carry the fill count twice: `fill_count` (a number,
-    or a fixed-point string such as "6.00" as on the live unwind reply of
-    2026-12-03) and `fill_count_fp` (a fixed-point string). The buy legs and
-    sales read them leniently (_parse_fixed_point takes the first readable
-    one). The unwind's follow-up is sized from this count, so here a field
-    that is present but unreadable, or two readable fields that disagree,
-    means the count is unknown. Only the unwind's reader
-    (_unwind_reply_fill) calls this.
-
-    Args:
-        order (dict): The order object from the unwind's reply.
-
-    Returns:
-        Decimal | None: The fill count both fields agree on (or the one that
-            is present), or None when neither is present, either one present
-            cannot be read as a number, or the two differ. Never raises.
-    """
-    values = []
-    for key in ("fill_count_fp", "fill_count"):
-        if key not in order:
-            continue
-        raw = order[key]
-        # A bool is not a count, though str(True) would not parse anyway
-        if raw is None or isinstance(raw, bool):
-            return None
-        try:
-            values.append(Decimal(str(raw)))
-        except (ArithmeticError, TypeError, ValueError):
-            return None
-    if not values or not all(v.is_finite() for v in values):
-        return None
-    if len(values) == 2 and values[0] != values[1]:
-        return None
-    return values[0]
-
-
 def _unwind_reply_check(
     outcome: str | BaseException, count: int, reply: Any, client_order_id: str | None,
 ) -> tuple[Decimal | None, str | None]:
@@ -1694,14 +2197,19 @@ def _unwind_reply_check(
     - a `client_order_id` in the reply must be the one this order was sent
       with;
     - the fill count must be readable, with its two fields agreeing
-      (_strict_unwind_fill), and from 0 up to `count`;
+      (_strict_fill_count), and from 0 up to `count`;
     - it must match what _submit_order_v2 made of the reply: the whole count
       for "executed", 0 for "canceled", and strictly between for the error
       it raises on a part fill (_UnclassifiableV2Response);
     - a `status` in the order object must be "executed" for a full fill and
-      "canceled" for anything less (immediate-or-cancel leaves nothing
-      resting, so "resting", "pending" or any other value means the reply
-      is not what this reader understands).
+      "canceled" for anything less (_status_doubt: immediate-or-cancel
+      leaves nothing resting, so "resting", "pending" or any other value
+      means the reply is not what this reader understands).
+    The buy legs' reader (_v2_fill_status) uses the same two checks,
+    through the same two functions: on a full fill it warns about a count
+    field that cannot be read, or a status that does not fit, but still
+    refuses two readable fields that disagree, or one that is not a finite
+    number (see there).
     `remaining_count` is not checked: what the exchange puts there after an
     immediate-or-cancel order cancels its rest is unverified.
 
@@ -1734,13 +2242,11 @@ def _unwind_reply_check(
                     f"its client_order_id {obj['client_order_id']!r} is not the"
                     f" one sent ({client_order_id})"
                 )
-        fill = _strict_unwind_fill(order)
+        # The fill count, only when its two fields do not disagree and every
+        # count field present is readable
+        fill, doubt = _strict_fill_count(order)
         if fill is None:
-            return None, (
-                "its fill count is missing, unreadable or given twice with two"
-                f" values (fill_count_fp={order.get('fill_count_fp')!r},"
-                f" fill_count={order.get('fill_count')!r})"
-            )
+            return None, doubt
         if not 0 <= fill <= count:
             return None, f"its fill count {fill} is outside 0 to {count}"
         # What _submit_order_v2 made of the same reply must agree
@@ -1751,14 +2257,10 @@ def _unwind_reply_check(
                       or (outcome == "canceled" and fill == 0))
         if not agrees:
             return None, f"its fill count {fill} does not match how the order was read"
-        # An order that is not finished is not counted
-        if "status" in order:
-            expected = "executed" if fill == count else "canceled"
-            if order["status"] != expected:
-                return None, (
-                    f"its status {order['status']!r} is not {expected!r} for a"
-                    f" fill of {fill} of {count}"
-                )
+        # An order whose status says it is not finished is not counted
+        doubt = _status_doubt(order, fill, count)
+        if doubt is not None:
+            return None, doubt
         return fill, None
     except Exception:
         return None, "the reply could not be read"
@@ -2768,7 +3270,8 @@ def _stop_run_on_v2_mapping_disproof() -> str:
     Returns:
         str: A sentence to end the disproof's CRITICAL with, naming the NO
             legs that earlier pairs of this process sent while the mapping
-            check could not read the account (_V2_UNCHECKED_NO_LEGS). Those
+            check could not read the account, or never read it as a finite
+            number (_V2_UNCHECKED_NO_LEGS). Those
             pairs went ahead as if the mapping held, so their positions rest
             on the same wrong mapping. A ticker the account already held
             before its pair reads, e.g., "KX-B (held 30 NO contracts before
@@ -2797,7 +3300,8 @@ def _note_unchecked_no_leg(ticker: str, before_no: float | None) -> None:
     Record a NO leg that went ahead without its mapping check, for a later disproof.
 
     Called by _confirm_v2_no_mapping when it cannot read the account after the
-    NO fill. The ticker joins _V2_UNCHECKED_NO_LEGS; when the position read
+    NO fill, or its last re-read there is not a finite number. The ticker
+    joins _V2_UNCHECKED_NO_LEGS; when the position read
     before the pair was not flat or unknown (_flat_before) it also goes into
     _V2_UNCHECKED_BASELINES, keeping the first reading (a ticker is traded by
     at most one pair of a run, since select_portfolio never picks one twice).
@@ -2836,22 +3340,31 @@ def _confirm_v2_no_mapping(
     Outcomes:
       * change of -no_leg.count: confirmed; remember it for the rest of the
         run and go on to the YES leg.
-      * change unknown (a read failed): warn and go on without remembering
-        it, so the next NO fill checks again. The NO leg's ticker is
-        recorded (_V2_UNCHECKED_NO_LEGS), with what that market held before
-        this pair when that was not zero (_V2_UNCHECKED_BASELINES), so that
-        if a later pair disproves the mapping its CRITICAL names this
-        position and that holding too.
-      * change of zero: read again after each pause in
+      * change unknown (a read failed, or the last re-read was not a finite
+        number, as below): warn and go on without remembering it, so the
+        next NO fill checks again. The NO leg's ticker is recorded
+        (_V2_UNCHECKED_NO_LEGS), with what that market held before this pair
+        when that was not zero (_V2_UNCHECKED_BASELINES), so that if a later
+        pair disproves the mapping its CRITICAL names this position and that
+        holding too.
+      * change of zero, or a reading that is not a finite number (the
+        positions listing sent something like "nan"; _read_but_not_a_number):
+        read again after each pause in
         config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2 and 4 s, so up
         to 7 s), since the ledger can lag behind a fill (about 1 s was seen
-        live); the first reading that moved is judged, and a failed re-read
-        is the unknown outcome above. A wrong mapping moves the position the
-        wrong way rather than not at all, so the wait costs no extra
-        wrong-side position while pairs run one at a time; it can leave this
-        NO leg unhedged up to 7 s, and only when the ledger lags.
-      * any other change, a zero that survives every re-read included:
-        disproven. Set the disproven latch (_V2_NO_MAPPING_DISPROVEN), so
+        live) and such a reading says nothing about the fill. The first
+        reading that moved is judged; a failed re-read is the unknown
+        outcome above, and so is a last re-read that is not a finite number,
+        which is never taken as a disproof. The schedule and the stopping
+        rule are the ones _execute_one's unclear-leg checks use
+        (_reread_position, _position_unsettled). A wrong mapping moves
+        the position the wrong way rather than not at all, so the wait costs
+        no extra wrong-side position while pairs run one at a time; it can
+        leave this NO leg unhedged up to 7 s, and only when the ledger lags
+        or the listing sends a reading that is not a finite number.
+      * any other change, an unchanged last re-read included (a zero that
+        survives every re-read, or one after readings that were not finite
+        numbers): disproven. Set the disproven latch (_V2_NO_MAPPING_DISPROVEN), so
         _execute_one sends nothing for any later pair of this process, and
         return manual_review: the YES leg is not sent and the NO leg is not
         unwound, since the unwind relies on the same side mapping. The
@@ -2923,8 +3436,14 @@ def _confirm_v2_no_mapping(
         return None
     # Ground truth for the mapping: how the account's own signed position
     # MOVED across the fill. Single-shot on purpose — see the docstring.
-    delta = _fill_delta(before_no, _position_count_once(client, ticker))
-    if delta is None:
+    after = _position_count_once(client, ticker)
+    delta = _fill_delta(before_no, after)
+    # A reading that came back as something that is not a finite number
+    # (Kalshi sent "nan" or an infinity) gives an unknown change (delta
+    # None), but unlike a failed read it is read again below, as an unchanged
+    # one is
+    after_not_a_number = _read_but_not_a_number(after)
+    if delta is None and not after_not_a_number:
         logging.warning(
             "Could not verify the V2 NO-leg position delta on %s — proceeding"
             " unlatched; the NO-leg fill itself was confirmed by the order"
@@ -2934,26 +3453,44 @@ def _confirm_v2_no_mapping(
         # Named in the CRITICAL if a later pair disproves the mapping
         _note_unchecked_no_leg(ticker, before_no)
         return None
-    if abs(delta) < _DELTA_EPS:
+    if _position_unsettled(before_no, after):
         # A delta of exactly zero right after a confirmed fill is ambiguous:
         # genuine disproof MOVES the position (the wrong way), while an
         # unchanged ledger can simply be read-after-write lag. Re-reading
         # after each pause in turn separates the two — without it, ledger
         # lag would falsely stop the run with this pair's real NO leg
-        # unhedged. Stops at the first re-read that moved.
-        for pause in V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS:
-            time.sleep(pause)
-            delta = _fill_delta(before_no, _position_count_once(client, ticker))
-            if delta is None:
-                logging.warning(
-                    "V2 NO-leg re-read failed on %s after a zero first delta —"
-                    " proceeding unlatched; the check re-arms on the next fill",
-                    ticker,
-                )
-                _note_unchecked_no_leg(ticker, before_no)
-                return None
-            if abs(delta) >= _DELTA_EPS:
-                break
+        # unhedged. A reading that is not a finite number says nothing either
+        # way, so it is read again the same way. Stops at the first re-read
+        # that moved or failed; otherwise the last re-read decides.
+        # Single-shot re-reads, on the schedule and rule every buy-leg check
+        # shares. Unlike the unclear-leg checks, this check judges its last
+        # reading only, so a failed or non-finite last re-read is unknown.
+        after = _reread_position(
+            lambda: _position_count_once(client, ticker), after,
+            lambda reading: _position_unsettled(before_no, reading),
+        ).last
+        delta = _fill_delta(before_no, after)
+        after_not_a_number = _read_but_not_a_number(after)
+        if delta is None and not after_not_a_number:
+            logging.warning(
+                "V2 NO-leg re-read failed on %s — proceeding unlatched; the"
+                " check re-arms on the next fill",
+                ticker,
+            )
+            _note_unchecked_no_leg(ticker, before_no)
+            return None
+        if after_not_a_number:
+            # The last re-read came back as something that is not a finite
+            # number: the change is unknown, never a disproof
+            logging.warning(
+                "V2 NO-leg position on %s did not read as a finite number on"
+                " the last re-read — proceeding unlatched; the NO-leg fill"
+                " itself was confirmed by the order response, and the check"
+                " re-arms on the next V2 NO fill",
+                ticker,
+            )
+            _note_unchecked_no_leg(ticker, before_no)
+            return None
     if abs(delta + no_leg.count) < _DELTA_EPS:
         _V2_NO_MAPPING_CONFIRMED = True
         logging.info(
@@ -3062,7 +3599,9 @@ def _unread_start_refusal(spec: TradeSpec, ticker: str) -> TradeResult:
     _execute_legs calls it when a starting read failed or did not give a
     finite number (_position_unread), before anything is sent and before any
     place on the write pacer is taken. It logs one WARNING, after the failed
-    read's own "Position lookup failed" WARNING when the read raised.
+    read's own "Position lookup failed" WARNING when the read raised, or
+    after _read_position's WARNING naming the value the reply gave when the
+    reading was not a finite number.
 
     Args:
         spec (TradeSpec): The pair that is not sent.
@@ -3103,11 +3642,22 @@ def _execute_one(client: Any, spec: TradeSpec) -> TradeResult:
     ticker CHANGED from the baselines read for both tickers before the NO
     leg was sent. Reading both first keeps retried reads out of the gap
     between the NO fill and the YES order, while the NO position is
-    unhedged. A change of zero is read again once after
-    _V2_MAPPING_RECHECK_DELAY_SECONDS, because the ledger can lag behind a
-    fill (DR-63/DR-64), and the second reading decides. The NO leg's re-read
-    is single-shot (_position_count_once); the YES leg's is retried like the
-    read beside it, since a failed re-read would leave the NO leg unhedged.
+    unhedged. A change of zero is read again after each pause of
+    config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2 and 4 s), because the
+    ledger can lag behind a fill (DR-63/DR-64): the first reading that moved
+    decides, and otherwise the reading after the last pause does
+    (_reread_position). A reading that comes back as something that is not a
+    finite number (the positions listing sent "nan" or an infinity) says no
+    more about the order than an unchanged one, so it is read again the same
+    way; a failed read is not read again. When the re-reads end on a failed
+    read or on one that is not a finite number, the latest re-read that was
+    a finite number decides instead, as the last one would have
+    (_unclear_leg_reading, which logs it); the first reading never stands in
+    for one. The NO leg's re-reads are
+    single-shot (_position_count_once), so its unhedged wait is at most 7 s
+    of pauses plus the reads; the YES leg's are retried like the read beside
+    it, since a failed re-read would leave the NO leg unhedged, so each of
+    them can also spend about 62 s in backoff.
 
     Both starting positions must be read: when either read fails or does not
     give a finite number (_position_unread), nothing is sent and the pair is
@@ -3126,25 +3676,32 @@ def _execute_one(client: Any, spec: TradeSpec) -> TradeResult:
     this does not match the held pair it adds to (...)". An ordinary pair is
     never refused there.
 
-    NO leg uncertain: zero change on both readings → "failed"; exactly
-    -no_leg.count (a held NO reads negative) → unwind; anything else →
-    "manual_review" with no order sent, since an unwind could close a
-    holding this order does not own. Every unwind is this pair's NO count,
-    so on a market the account already held it leaves the older contracts
-    as they were, and every alert about such a market names what it held
+    NO leg uncertain: zero change on the reading judged (the last re-read,
+    or the latest finite re-read when the last failed or was not a finite
+    number) → "failed"; exactly -no_leg.count (a held NO reads negative) →
+    unwind; anything else, a failed read or a reading not a finite number
+    with no finite re-read before it included → "manual_review" with no
+    order sent, since an unwind could close a holding this order does not
+    own. A pair judged on an earlier re-read says so in its error text
+    ("; judged on the re-read 3s after the first reading (the last re-read
+    failed)"). Every unwind is this pair's NO count, so on a market the
+    account already held it leaves the older contracts as they were, and every alert about such a market names what it held
     before the pair (_pre_pair_note, _restore_remedy).
 
-    YES leg uncertain: exactly +yes_leg.count → "executed"; zero on both
-    readings → unwind the NO leg; anything else, including a failed read →
-    "manual_review" with no order sent, since an unwind could undo a real
-    fill.
+    YES leg uncertain: exactly +yes_leg.count → "executed"; zero on the
+    reading judged (the last re-read, or the latest finite re-read when the
+    last failed or was not a finite number, said so in the error text) →
+    unwind the NO leg; anything else, including a failed read or a reading
+    not a finite number with no finite re-read before it → "manual_review"
+    with no order sent, since an unwind could undo a real fill.
 
     On the first NO fill of the process, _confirm_v2_no_mapping checks the
     NO leg's position change; if that disproves the side mapping, the pair
     stops at "manual_review" before the YES leg is sent. While the mapping
     is unconfirmed, an uncertain NO leg whose position made a known change
     other than 0 or -no_leg.count also counts as a disproof (a wrong mapping
-    moves it by +no_leg.count).
+    moves it by +no_leg.count); a reading that is not a finite number is no
+    known change.
 
     Once the mapping has been disproven in this process
     (_V2_NO_MAPPING_DISPROVEN), a pair is stopped first of all, before any
@@ -3247,9 +3804,10 @@ def _execute_legs(client: Any, spec: TradeSpec, writes: _PairWrites) -> TradeRes
     # sits between a confirmed NO fill and the YES order. The single-shot
     # reads are _confirm_v2_no_mapping's check (until the run's first
     # confirmation; up to three more reads over 7 s when the ledger reads
-    # unchanged) and the NO leg's re-read after a zero change (DR-64). The YES leg has no
-    # pacer wait either: it uses the place the NO leg held for it (see
-    # _PairWrites).
+    # unchanged or not as a finite number) and the NO leg's re-read after a
+    # zero change or a reading that is not a finite number (DR-64, SW-06).
+    # The YES leg has no pacer wait either: it uses the place the NO leg held
+    # for it (see _PairWrites).
     # Send nothing unless both starting positions were read: an unclear order
     # outcome is judged by how the position changed from them, which an
     # unread one would leave unknowable. Each is refused as soon as it is
@@ -3313,36 +3871,49 @@ def _execute_legs(client: Any, spec: TradeSpec, writes: _PairWrites) -> TradeRes
         # Ambiguous: the order may have filled before the exception (e.g. a
         # timeout after the fill). Attribute by delta against the baseline.
         after_no = _position_count(client, no_leg.market.ticker)
+        # Read again before deciding, while the reading is unchanged or came
+        # back as something that is not a finite number (Kalshi sent "nan" or
+        # an infinity), since neither says whether the NO leg filled: after
+        # each pause of config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2
+        # and 4 s), stopping at the first reading that moved. A failed read
+        # (None) is not read again: it is the unknown outcome below.
+        #
+        # A zero delta is only a CONFIRMED non-fill once the ledger has had a
+        # chance to catch up (DR-64). A transport error can be raised
+        # milliseconds after the exchange processed — and FILLED — the order,
+        # and the positions ledger is read-after-write lagged, so an unmoved
+        # reading is ambiguous exactly as it is in _confirm_v2_no_mapping,
+        # which waits on the same schedule. Without the re-reads the run
+        # walked away reporting "failed — nothing to unwind" while a
+        # full-size, UNHEDGED NO position was open, and no status in the
+        # EXIT_TRADES_NEED_ATTENTION set escalated it.
+        #
+        # The re-reads are _position_count_once — SINGLE-SHOT. This is the
+        # unhedged window: the YES leg has not been submitted, so if the NO
+        # leg did fill the account is one-sided while we wait (up to 7 s of
+        # pauses plus the reads), and api_call_with_retry can hold one call
+        # for ~62s of backoff. The first read above stays retried.
+        leg = f"NO leg ({no_leg.label}) raised for '{spec.pair.canonical_title}'"
+        rereads = _reread_position(
+            lambda: _position_count_once(client, no_leg.market.ticker), after_no,
+            lambda reading: _position_unsettled(before_no, reading),
+            announce=_reread_logger(leg, "before calling it a non-fill"),
+        )
+        # The last reading decides, unless it failed or is not a finite number
+        # while the latest finite re-read before it read unchanged: then that
+        # re-read decides, so a passing error on a later re-read (a 429, say)
+        # does not turn an unchanged reading into a manual review. The note
+        # saying so goes into the pair's error text.
+        after_no, judged_note = _unclear_leg_reading(rereads, before_no, leg)
+        no_leg_error = f"{no_leg_error}{judged_note}"
+        # A failed read, or one not a finite number, with no finite re-read
+        # before it leaves delta None: the unknown outcome below
         delta = _fill_delta(before_no, after_no)
         if delta is not None and abs(delta) < _DELTA_EPS:
-            # A zero delta is only a CONFIRMED non-fill once the ledger has had
-            # a chance to catch up (DR-64). A transport error can be raised
-            # milliseconds after the exchange processed — and FILLED — the
-            # order, and the positions ledger is read-after-write lagged, so an
-            # unmoved first reading is ambiguous exactly as it is in
-            # _confirm_v2_no_mapping. Without this re-read the run walked away
-            # reporting "failed — nothing to unwind" while a full-size,
-            # UNHEDGED NO position was open, and no status in the
-            # EXIT_TRADES_NEED_ATTENTION set escalated it.
-            #
-            # The re-read is _position_count_once — SINGLE-SHOT. This is the
-            # unhedged window: the YES leg has not been submitted, so if the NO
-            # leg did fill the account is one-sided while we wait, and
-            # api_call_with_retry can hold one call for ~62s of backoff. The
-            # first read above stays retried (unchanged).
-            logging.info(
-                "NO leg (%s) raised for '%s' and the ledger reads unchanged —"
-                " re-reading once after %ss before calling it a non-fill",
-                no_leg.label, spec.pair.canonical_title,
-                _V2_MAPPING_RECHECK_DELAY_SECONDS,
-            )
-            time.sleep(_V2_MAPPING_RECHECK_DELAY_SECONDS)
-            delta = _fill_delta(
-                before_no, _position_count_once(client, no_leg.market.ticker)
-            )
-        if delta is not None and abs(delta) < _DELTA_EPS:
-            # Confirmed non-fill: the position did not move at all, on two
-            # readings a short pause apart
+            # Confirmed non-fill: the position still had not moved on the
+            # reading judged (the last one, or the latest finite re-read when
+            # the last failed), and every one before it was unchanged too or
+            # not a finite number
             logging.error(
                 "NO leg (%s) submission failed for '%s' (position unchanged —"
                 " no fill): %s",
@@ -3375,7 +3946,10 @@ def _execute_legs(client: Any, spec: TradeSpec, writes: _PairWrites) -> TradeRes
         # mapping check does: otherwise every later pair whose NO POST also
         # raised would open another wrong-side position without the check
         # ever running. If the change was an unrelated trade, the cost is only
-        # the run's remaining trades.
+        # the run's remaining trades. An unknown change (delta None: a failed
+        # read, or a reading not a finite number, with no finite re-read
+        # before it) is no evidence about the mapping, so it never stops the
+        # run.
         stops_run = delta is not None and not _V2_NO_MAPPING_CONFIRMED
         stop_note = ""
         if stops_run:
@@ -3433,44 +4007,57 @@ def _execute_legs(client: Any, spec: TradeSpec, writes: _PairWrites) -> TradeRes
             # delta before rolling the NO leg back, or we'd reverse a completed
             # hedge.
             after_yes = _position_count(client, yes_leg.market.ticker)
+            # Read again before deciding, while the reading is unchanged or
+            # came back as something that is not a finite number (Kalshi sent
+            # "nan" or an infinity), since neither says whether the YES leg
+            # filled: after each pause of
+            # config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS (1, 2 and 4 s),
+            # stopping at the first reading that moved. A failed read (None)
+            # is not read again: it goes straight to manual review below.
+            #
+            # A zero delta is only a CONFIRMED non-fill once the ledger has
+            # had a chance to catch up (DR-63). The YES leg's POST can reach
+            # the exchange and FILL milliseconds before the client sees a
+            # transport error, and the positions ledger is read-after-write
+            # lagged — so an unmoved first reading looked identical to a clean
+            # non-fill and sent the reduce-only unwind of a NO leg that was,
+            # in truth, hedging a real YES fill. That sold the hedge, left a
+            # full-size naked YES position open, and reported it as
+            # "rolled_back", which means this pair's NO contracts were sold
+            # back and nothing of it is open.
+            #
+            # Retried (_position_count), unlike the NO-leg re-reads above:
+            # this read's immediate neighbour is already retried, and the
+            # decision being protected — do not sell a live hedge — is exactly
+            # the ambiguity CLAUDE.md says the retry exists to preserve. The
+            # deciding argument is what a FAILED single-shot re-read would
+            # cost: an unknown delta, hence manual_review, which leaves the NO
+            # leg unhedged INDEFINITELY — strictly worse than a bounded wait
+            # and a correct unwind. The residual is the mirror of that: in the
+            # branch where the YES leg truly did not fill, the NO leg IS
+            # unhedged and these reads hold its unwind for up to 7 s of pauses
+            # plus the reads, each of which can spend ~62s in backoff, long
+            # enough for the later market's sellers to leave and the unwind to
+            # end rollback_failed. The first read above already carried that
+            # same exposure.
+            leg = f"YES leg ({yes_leg.label}) raised for '{spec.pair.canonical_title}'"
+            rereads = _reread_position(
+                lambda: _position_count(client, yes_leg.market.ticker), after_yes,
+                lambda reading: _position_unsettled(before_yes, reading),
+                announce=_reread_logger(leg, "before rolling the NO leg back"),
+            )
+            # The last reading decides, unless it failed or is not a finite
+            # number while the latest finite re-read before it read
+            # unchanged: then that re-read decides, so a failed later re-read
+            # does not turn an unchanged reading into a manual review that
+            # leaves the NO leg unhedged. The note saying so goes into the
+            # pair's error text, and from there into the unwind's result.
+            after_yes, judged_note = _unclear_leg_reading(rereads, before_yes, leg)
+            yes_leg_error = f"{yes_leg_error}{judged_note}"
+            # A failed read, or one not a finite number, with no finite
+            # re-read before it leaves delta None: manual review below, never
+            # the rollback
             delta = _fill_delta(before_yes, after_yes)
-            if delta is not None and abs(delta) < _DELTA_EPS:
-                # A zero delta is only a CONFIRMED non-fill once the ledger has
-                # had a chance to catch up (DR-63). The YES leg's POST can reach
-                # the exchange and FILL milliseconds before the client sees a
-                # transport error, and the positions ledger is
-                # read-after-write lagged — so an unmoved first reading looked
-                # identical to a clean non-fill and sent the reduce-only unwind
-                # of a NO leg that was, in truth, hedging a real YES fill. That
-                # sold the hedge, left a full-size naked YES position open, and
-                # reported it as "rolled_back", which means this pair's NO
-                # contracts were sold back and nothing of it is open.
-                #
-                # Retried (_position_count), unlike the NO-leg re-read above:
-                # this read's immediate neighbour is already retried, and the
-                # decision being protected — do not sell a live hedge — is
-                # exactly the ambiguity CLAUDE.md says the retry exists to
-                # preserve. The deciding argument is what a FAILED single-shot
-                # re-read would cost: an unknown delta, hence manual_review,
-                # which leaves the NO leg unhedged INDEFINITELY — strictly
-                # worse than a bounded wait and a correct unwind. The residual
-                # is the mirror of that: in the branch where the YES leg truly
-                # did not fill, the NO leg IS unhedged and this read can hold
-                # its unwind for up to ~62s of backoff, long enough for the
-                # later market's sellers to leave and the unwind to end
-                # rollback_failed.
-                # The first read above already carried that same exposure.
-                logging.info(
-                    "YES leg (%s) raised for '%s' and the ledger reads"
-                    " unchanged — re-reading once after %ss before rolling the"
-                    " NO leg back",
-                    yes_leg.label, spec.pair.canonical_title,
-                    _V2_MAPPING_RECHECK_DELAY_SECONDS,
-                )
-                time.sleep(_V2_MAPPING_RECHECK_DELAY_SECONDS)
-                delta = _fill_delta(
-                    before_yes, _position_count(client, yes_leg.market.ticker)
-                )
             if delta is not None and abs(delta - yes_leg.count) < _DELTA_EPS:
                 # Moved by exactly +yes_leg.count: our YES buy filled, pair
                 # complete
@@ -3488,8 +4075,10 @@ def _execute_legs(client: Any, spec: TradeSpec, writes: _PairWrites) -> TradeRes
                     ),
                 )
             if delta is None or abs(delta) >= _DELTA_EPS:
-                # Either the lookup failed (state genuinely unknown) or the
-                # position moved by an amount this order cannot explain.
+                # Either the state is unknown (the lookup failed, or the
+                # reading was not a finite number, with no finite re-read
+                # before it) or the position moved by an amount this order
+                # cannot explain.
                 # Rolling the NO leg back here would be wrong if the YES leg
                 # actually did fill (we'd sell the hedge and be left with a
                 # naked YES position while the log says "rolled_back",
@@ -3585,7 +4174,8 @@ def execute_trades(client: Any, specs: list, dry_run: bool = False) -> list:
     rather than a count of such pairs because a killed NO leg costs only a
     round trip and must not use up the protection. The cost is paid once
     per process: usually the first pair's NO POST and mapping check (a few
-    round trips, up to 7 s more when the ledger lags), and never more than
+    round trips, up to 7 s more when the ledger lags or the listing sends a
+    reading that is not a finite number), and never more than
     the budget. A stalled order POST raises at the client's time limit
     (config.KALSHI_REQUEST_TIMEOUT_SECONDS), and holds the rest back for at
     most that or the budget, whichever is shorter.

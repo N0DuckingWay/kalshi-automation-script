@@ -1769,8 +1769,8 @@ class TestEveryRequestHasATimeLimit:
     @pytest.mark.parametrize("held_after, status, after", [
         pytest.param("-5", "rolled_back", [f"POST {V2_ORDER_PATH}"],
                      id="the order had filled: the NO leg is unwound"),
-        pytest.param("0", "failed", ["GET /trade-api/v2/portfolio/positions?ticker=TICK-B"],
-                     id="the order had not filled: the ledger is read once more"),
+        pytest.param("0", "failed", ["GET /trade-api/v2/portfolio/positions?ticker=TICK-B"] * 3,
+                     id="the order had not filled: the ledger is read again after 1, 2 and 4 s"),
     ])
     def test_a_no_leg_whose_reply_stalls_is_judged_by_its_position(
         self, built_client, wire_for, monkeypatch, held_after, status, after,
@@ -1779,7 +1779,7 @@ class TestEveryRequestHasATimeLimit:
         monkeypatch.setattr(auth, "KALSHI_REQUEST_TIMEOUT_SECONDS", (10, 0.2))
         # The NO-leg mapping is already confirmed, so its check reads nothing here
         monkeypatch.setattr(trader, "_V2_NO_MAPPING_CONFIRMED", True)
-        # The ledger-lag pause before the re-read is skipped
+        # The ledger-lag pauses before the re-reads are skipped
         monkeypatch.setattr(trader.time, "sleep", lambda seconds: None)
         unwound = _reply("201 Created", {"order": {"order_id": "ord-1", "fill_count": 5,
                                                    "remaining_count": 0, "ts_ms": 1_700_000_000_000}})
@@ -1788,7 +1788,7 @@ class TestEveryRequestHasATimeLimit:
             _positions_reply("TICK-A", "0"),       # the YES leg's market before the pair
             _STALL,                                # the NO leg's order: no reply
             _positions_reply("TICK-B", held_after),
-            unwound if status == "rolled_back" else _positions_reply("TICK-B", "0"),
+            *([unwound] if status == "rolled_back" else [_positions_reply("TICK-B", "0")] * 3),
         ])
         result = trader._execute_one(built_client, make_spec(x=5))
         assert result.status == status
