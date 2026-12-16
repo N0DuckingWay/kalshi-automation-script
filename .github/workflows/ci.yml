@@ -7,16 +7,19 @@ on:
 
 jobs:
   # Pushes to main always run CI. A PR runs it only when it changes more than
-  # one file or more than 50 lines (additions + deletions); the numbers come
-  # straight from the pull_request event payload, so no checkout is needed.
+  # one file (of any kind) or more than 50 lines (additions + deletions) in
+  # files that are not Markdown (.md); the per-file line counts come from the
+  # pull request's file list in the GitHub API, so no checkout is needed.
   # A PR whose newest commit is a clean pull of main into the branch (a merge
   # commit titled "Merge branch 'main' into ...", which is what GitHub's
   # "Update branch" button and `git merge main` write) skips CI too: main
   # already passed it, and the branch's own changes were tested on earlier
-  # pushes. A PR that changes only this file and claude-code-review.yml skips CI as well
-  # (the workflow still starts, so the required Lint and Test checks report
-  # "skipped" instead of staying "expected"). "Clean" means replaying the merge gives the same files as the
-  # commit; conflict fixes or extra edits inside it still run CI.
+  # pushes. A PR whose only non-Markdown changes are to this file and
+  # claude-code-review.yml (Markdown files alongside them are ignored) skips
+  # CI as well (the workflow still starts, so the required Lint and Test
+  # checks report "skipped" instead of staying "expected"). "Clean" means
+  # replaying the merge gives the same files as the commit; conflict fixes or
+  # extra edits inside it still run CI.
   gate:
     name: Size gate
     runs-on: ubuntu-latest
@@ -31,8 +34,6 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           FILES: ${{ github.event.pull_request.changed_files }}
-          ADDITIONS: ${{ github.event.pull_request.additions }}
-          DELETIONS: ${{ github.event.pull_request.deletions }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -42,10 +43,13 @@ jobs:
             echo "run_ci=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # A PR that touches nothing but the CI/review workflow files has no code to test.
-          OTHER=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[].filename' | grep -vxF -e '.github/workflows/ci.yml' -e '.github/workflows/claude-code-review.yml' || true)
+          # One line per changed file: name, lines added, lines deleted (tab-separated).
+          CHANGES=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | [.filename, .additions, .deletions] | @tsv')
+          # A PR whose only non-Markdown changes are to the CI/review workflow
+          # files has no code to test.
+          OTHER=$(printf '%s\n' "$CHANGES" | cut -f1 | grep -viE '\.md$' | grep -vxF -e '' -e '.github/workflows/ci.yml' -e '.github/workflows/claude-code-review.yml' || true)
           if [ -z "$OTHER" ]; then
-            echo "PR only changes the CI/review workflows; skipping CI"
+            echo "PR only changes the CI/review workflows and Markdown files; skipping CI"
             echo "run_ci=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -61,8 +65,9 @@ jobs:
             echo "run_ci=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          LINES=$((ADDITIONS + DELETIONS))
-          echo "PR changes $FILES file(s) and $LINES line(s)"
+          # Lines added plus deleted, counting only files that are not Markdown.
+          LINES=$(printf '%s\n' "$CHANGES" | awk -F'\t' 'tolower($1) !~ /\.md$/ { s += $2 + $3 } END { print s + 0 }')
+          echo "PR changes $FILES file(s) and $LINES line(s) outside Markdown files"
           if [ "$FILES" -gt 1 ] || [ "$LINES" -gt 50 ]; then
             echo "run_ci=true" >> "$GITHUB_OUTPUT"
           else
