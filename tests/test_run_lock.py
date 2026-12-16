@@ -86,6 +86,26 @@ class TestAcquire:
         finally:
             os.close(fd)
 
+    def test_a_named_holder_records_what_it_is(self):
+        fd = run_lock.acquire(what="the V2 probe --step yes-close")
+        try:
+            record = json.loads(config.LIVE_RUN_LOCK_FILE.read_text(encoding="utf-8"))
+            assert record["what"] == "the V2 probe --step yes-close"
+            assert run_lock.holder().describe().startswith(
+                f"the V2 probe --step yes-close, process {os.getpid()} in ")
+        finally:
+            os.close(fd)
+
+    def test_an_unnamed_holder_records_no_what(self):
+        # A live run of main.py names nothing, so its record keeps its three keys
+        fd = run_lock.acquire()
+        try:
+            record = json.loads(config.LIVE_RUN_LOCK_FILE.read_text(encoding="utf-8"))
+            assert sorted(record) == ["checkout", "pid", "started_at"]
+            assert run_lock.holder().what is None
+        finally:
+            os.close(fd)
+
     def test_a_new_holder_replaces_the_old_record(self):
         # A longer, stale record is cut off, not left trailing after the new one
         _write_record({"pid": 1, "checkout": "/x" * 200, "started_at": "2000-01-01T00:00:00Z"})
@@ -279,6 +299,7 @@ class TestHolder:
         {"pid": "4242", "checkout": 7, "started_at": 1},
         {"pid": True, "checkout": None, "started_at": None},
         {"pid": 4.5},
+        {"what": 7},
         {},
     ])
     def test_a_field_of_the_wrong_type_reads_as_unrecorded(self, record):
@@ -291,6 +312,19 @@ class TestHolder:
         assert run_lock.LockHolder(None, "/c", None).describe() == "another process in /c"
         assert (run_lock.LockHolder(None, None, "2026-01-01T00:00:00Z").describe()
                 == "another process, since 2026-01-01T00:00:00Z")
+
+    def test_only_a_named_holder_gets_a_waiting_note(self):
+        assert run_lock.LockHolder(7, "/c", None).waiting_note() is None
+        assert run_lock.LockHolder(7, "/c", None, "the V2 probe --step yes-close").waiting_note() == (
+            "the V2 probe --step yes-close waits for an answer in the terminal it was started "
+            "from: finish it there, answering yes at its close or sale prompt, since stopping "
+            "it at such a prompt leaves 0.01 contracts open")
+
+    def test_describe_puts_what_holds_it_first(self):
+        assert (run_lock.LockHolder(7, "/c", None, "the V2 probe --step transfer").describe()
+                == "the V2 probe --step transfer, process 7 in /c")
+        assert (run_lock.LockHolder(None, None, None, "the V2 probe --step yes-close")
+                .describe() == "the V2 probe --step yes-close, another process")
 
 
 class TestAgeSeconds:

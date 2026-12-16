@@ -29,8 +29,9 @@ Purpose:
     exactly flat after the sale.
 
 Dependencies:
-    Imports v2_probe, trader and config (the fee model); patches at each
-    function's definition site.
+    Imports v2_probe, trader, config (the fee model) and run_lock (the
+    live-run lock the probe takes); patches at each function's definition
+    site.
     Offline-only per project policy.
 
 Notes:
@@ -49,6 +50,7 @@ Notes:
 import ast
 import inspect
 import json
+import os
 import sys
 from decimal import Decimal
 from types import SimpleNamespace
@@ -57,7 +59,7 @@ from unittest.mock import MagicMock
 import pytest
 from kalshi_python_sync.exceptions import ApiException
 
-from kalshi_betting import config, scanner, trader, v2_probe
+from kalshi_betting import config, run_lock, scanner, trader, v2_probe
 from kalshi_betting.scanner import PriceRange
 
 # The pauses the probe waits before each re-read: the live bot's ledger-lag
@@ -2509,6 +2511,123 @@ class TestYesCloseDispatch:
             v2_probe.main(["--ticker", TICKER, "--step", "yes-close", "--yes"])
         assert exc_info.value.code == 2
         assert "KALSHI V2 ORDER-PATH LIVE PROBE" not in capsys.readouterr().out
+
+
+class TestProbeTakesTheLiveRunLock:
+    """
+    v2_probe.main takes the machine-wide live-run lock (run_lock.acquire)
+    after its argument checks and before it builds a client, holds it until
+    the step ends, and with the lock held elsewhere prints who holds it and
+    exits 2 without building a client (SW-20). tests/conftest.py points the
+    lock at this test's tmp_path and shortens the wait, so a second open of
+    the lock file here stands in for a live run on the machine.
+    """
+
+    def test_a_held_lock_stops_the_probe_before_any_client(self, monkeypatch, capsys):
+        holder = run_lock.acquire()
+        try:
+            monkeypatch.setattr(
+                v2_probe.auth, "build_client",
+                lambda mode: pytest.fail("must refuse before building a client"),
+            )
+            monkeypatch.setitem(v2_probe._STEPS, "no-mapping",
+                                lambda *a: pytest.fail("must refuse before any step"))
+            assert v2_probe.main(["--ticker", TICKER, "--yes"]) == 2
+        finally:
+            os.close(holder)
+        printed = capsys.readouterr().out
+        assert (f"Another live trading run is in progress (process {os.getpid()} in "
+                f"{config.PROJECT_ROOT}, since ") in printed
+        assert ("The probe stops without contacting Kalshi, so nothing is sent. Run it "
+                "again once that run has ended.") in printed
+
+    @pytest.mark.parametrize("step", sorted(v2_probe._STEPS))
+    def test_the_probe_holds_the_lock_through_its_step(self, monkeypatch, step):
+        seen = []
+        monkeypatch.setattr(v2_probe.auth, "build_client",
+                            lambda mode: seen.append(("client", run_lock.held())) or MagicMock())
+        monkeypatch.setattr(v2_probe.auth, "verify_auth", lambda c: {0: 100})
+        monkeypatch.setitem(
+            v2_probe._STEPS, step,
+            lambda *a: seen.append(("step", run_lock.held(), run_lock.holder().pid,
+                                    run_lock.holder().describe()))
+            or v2_probe._PASS)
+        assert v2_probe.main(["--ticker", TICKER, "--step", step, "--yes"]) == 0
+        # Held, by this process, from before the client until the step ended,
+        # with a record that names the probe and its step
+        assert seen == [("client", True), ("step", True, os.getpid(), (
+            f"the V2 probe --step {step}, process {os.getpid()} in {config.PROJECT_ROOT}, "
+            f"since {run_lock.holder().started_at}"))]
+        assert run_lock.held() is False
+
+    def test_a_failed_balance_read_releases_the_lock(self, monkeypatch):
+        monkeypatch.setattr(v2_probe.auth, "build_client", lambda mode: MagicMock())
+
+        def boom(client):
+            """Fail the credentials check the way a refused key would."""
+            raise RuntimeError("bad credentials")
+
+        monkeypatch.setattr(v2_probe.auth, "verify_auth", boom)
+        assert v2_probe.main(["--ticker", TICKER]) == 1
+        assert run_lock.held() is False
+
+    def test_a_step_that_raises_still_releases_the_lock(self, monkeypatch):
+        monkeypatch.setattr(v2_probe.auth, "build_client", lambda mode: MagicMock())
+        monkeypatch.setattr(v2_probe.auth, "verify_auth", lambda c: {0: 100})
+
+        def failing_step(*args):
+            """Fail the way an error inside a step would."""
+            raise RuntimeError("step failed")
+
+        monkeypatch.setitem(v2_probe._STEPS, "no-mapping", failing_step)
+        with pytest.raises(RuntimeError, match="step failed"):
+            v2_probe.main(["--ticker", TICKER])
+        assert run_lock.held() is False
+
+    def test_a_lock_file_that_cannot_be_opened_stops_before_any_client(self, monkeypatch):
+        def broken(what=None) -> int | None:
+            """Fail the way run_lock.acquire does when the lock file cannot be opened."""
+            raise PermissionError("lock folder not writable")
+
+        monkeypatch.setattr(v2_probe.run_lock, "acquire", broken)
+        monkeypatch.setattr(
+            v2_probe.auth, "build_client",
+            lambda mode: pytest.fail("must stop before building a client"),
+        )
+        with pytest.raises(PermissionError):
+            v2_probe.main(["--ticker", TICKER])
+
+    def test_a_client_that_cannot_be_built_releases_the_lock(self, monkeypatch):
+        # A missing credentials file makes auth.build_client raise; the lock
+        # is let go all the same
+        def no_key(mode):
+            """Fail the way a missing credentials file would."""
+            raise FileNotFoundError("secrets.json")
+
+        monkeypatch.setattr(v2_probe.auth, "build_client", no_key)
+        with pytest.raises(FileNotFoundError):
+            v2_probe.main(["--ticker", TICKER])
+        assert run_lock.held() is False
+
+    def test_ctrl_c_during_a_step_releases_the_lock(self, monkeypatch):
+        # Ctrl-C at a confirmation prompt raises KeyboardInterrupt, which is
+        # not an Exception; the lock is let go for it too
+        monkeypatch.setattr(v2_probe.auth, "build_client", lambda mode: MagicMock())
+        monkeypatch.setattr(v2_probe.auth, "verify_auth", lambda c: {0: 100})
+
+        def ctrl_c(*args):
+            """Stop the way Ctrl-C at a prompt would."""
+            raise KeyboardInterrupt
+
+        monkeypatch.setitem(v2_probe._STEPS, "no-mapping", ctrl_c)
+        with pytest.raises(KeyboardInterrupt):
+            v2_probe.main(["--ticker", TICKER])
+        assert run_lock.held() is False
+
+    def test_a_missing_ticker_is_refused_without_taking_the_lock(self, monkeypatch):
+        monkeypatch.setattr(v2_probe.run_lock, "acquire",
+                            lambda what=None: pytest.fail("must refuse before taking the lock"))
+        assert v2_probe.main(["--step", "no-mapping"]) == 2
 
 
 _PIPELINE_MODULES = [

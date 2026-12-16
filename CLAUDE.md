@@ -98,7 +98,7 @@ Short forms, so every session has them. The full text, with the reasons and the 
 - Keep `held_pair_kind` giving two identically worded markets no kind, and no kind to two held markets on two events that close within an hour of each other (`scanner.closes_apart`) while either one's stated deadline cannot be read, so live trimming never trims a held same-title pair, even one whose wording Kalshi respelled. Keep `main._attach_fee_multipliers` setting every market's fee multiplier right after the market fetch, before the sale block and the time-series finder.
 - Apply the cumulative-deadline rule (DR-67) in both time-series finders (`scanner.find_time_series_pairs` and `backtester._extract_pairs`), failing closed; never move it into `_can_ever_enter`, never merge its tables into `_DATE_PATTERNS`.
 - Order and tier a same-event ladder (DR-73) on its stated deadlines, never `close_time`, on both paths behind `TIME_SERIES_SAME_EVENT_LADDERS`; read its gap downstream only through `scanner.pair_gap_days`; fail closed at every step; branch on `is None` / `is SAME_DAY`, never truthiness.
-- Keep one open time-series trade per ladder (DR-76) failing closed: a held market that cannot be identified means no time-series pair that run. Hand `held_ladders` to both `find_time_series_pairs` and `select_portfolio` (both default to an empty set, so a dropped keyword refuses nothing), resolved from the market list before held markets are dropped.
+- Keep one open time-series trade per ladder (DR-76) failing closed: a held market that cannot be identified, or a positions listing cut short or showing fewer contracts than Kalshi's value of the open positions needs (SW-08), means no time-series pair that run. Hand `held_ladders` to both `find_time_series_pairs` and `select_portfolio` (both default to an empty set, so a dropped keyword refuses nothing), resolved from the market list before held markets are dropped.
 - Keep adding to held pairs (DR-77) failing closed: a `HeldPair` comes only from `scanner.held_pairs`, add only to pairs `seller.plan_add_ons` passed, and count the fees paid in a held pair's stake.
 - Size on Kalshi's positions value only when the contracts held can back it (`main._checked_positions_value`).
 - Decide the category/tag filter only in `config.trade_filter_for`; a tied tag excludes in its own category only and a plain tag under every category, and while anything is excluded a pair whose series the /series listing lacks is left out. A market whose own series is excluded (or unlisted, while anything is excluded) is never bought as either leg: one test (`main._market_exclusion`) for the fetch and the finder's list, never for sales or trims.
@@ -113,7 +113,7 @@ Short forms, so every session has them. The full text, with the reasons and the 
 - Import `defaults_server` from nothing and never let it serve the dashboard; keep every check in front of a save or a run; only the dashboard's tab page may frame its pages, and none of its pages listens for messages.
 - Let the defaults server import only `config` and `run_lock`, start a process only in `_App._start_run` (a run) and `_App._start_scheduler` (the scheduler daemon), and never stop either.
 - Write `live_defaults.json` only through `config.save_live_defaults`; add no config.py fallback to `main._resolve_live_settings`.
-- Only a real-money prod run takes the live-run lock, and it holds it until the run ends; a lock file that cannot be made or opened is exit 1, never 50.
+- Only a real-money prod run and the V2 probe take the live-run lock, each holding it until it ends (a scheduled run while the probe holds it exits 50); a lock file that cannot be made or opened is exit 1, never 50.
 - Spawn the dashboard's Sell workers only under a `__main__` guard (never fork), and publish the page with its chunk folder.
 - Import `v2_probe` from nothing in the pipeline.
 - Add no test that calls the real Kalshi API.
@@ -165,7 +165,7 @@ python3 -m kalshi_betting.scheduler
 ./start_dashboard.sh [--seed] [--no-browser]
 
 # Live check of the V2 order mapping (about 1c of real money; the user runs it). --step yes-close
-# must PASS before selling or rebalancing is turned on
+# must PASS before selling or rebalancing is turned on. It holds the live-run lock while it runs
 python3 -m kalshi_betting.v2_probe --ticker <TICKER> [--step no-mapping|unfillable-ask|yes-close|transfer] [--dest-shard N] [--yes]
 ```
 

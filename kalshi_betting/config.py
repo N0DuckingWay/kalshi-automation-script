@@ -2340,12 +2340,13 @@ EXIT_NO_TRADEABLE_SHARDS      = 30
 # market). It did scan the markets, so the scheduler logs an ERROR but counts
 # the slot as done (a retry would most likely meet the same problem).
 EXIT_TIME_SERIES_SKIPPED      = 40
-# Another live trading run on this machine held the run lock (run_lock.py), so
-# this one stopped before building a client or making any request. Only a
-# production run that sends orders takes the lock, so the scheduler counts its
-# slot as done (logging an ERROR instead of a WARNING when the holder has run
-# for over SCHEDULER_JOB_TIMEOUT_SECONDS, or its start is not recorded, and may
-# be hung).
+# Another live trading run on this machine, or the V2 probe (the order check
+# the user runs by hand), held the run lock (run_lock.py), so this one stopped
+# before building a client or making any request. Only those two take the
+# lock. The scheduler counts the slot as done and does not retry it (logging
+# an ERROR instead of a WARNING when the holder has run for over
+# SCHEDULER_JOB_TIMEOUT_SECONDS, or its start is not recorded, and may be
+# hung).
 EXIT_RUN_IN_PROGRESS          = 50
 
 # ── Live run memory ───────────────────────────────────────────────────────────
@@ -2362,9 +2363,9 @@ LIVE_PEAK_RSS_WARN_MIB: float | None = 1024
 
 # ── Live run lock ─────────────────────────────────────────────────────────────
 
-# The file a production run that sends orders keeps locked while it runs
-# (run_lock.py). It lives in the user's home, not the checkout, so every
-# checkout and worktree trading this account shares it. Read at call time, so
+# The file a production run that sends orders, and the V2 probe, keep locked
+# while they run (run_lock.py). It lives in the user's home, not the
+# checkout, so every checkout and worktree trading this account shares it. Read at call time, so
 # tests point it elsewhere (tests/conftest.py).
 LIVE_RUN_LOCK_FILE = pathlib.Path.home() / ".kalshi_betting" / "live_run.lock"
 

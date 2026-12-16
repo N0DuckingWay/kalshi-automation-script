@@ -7910,6 +7910,22 @@ class TestBlockers:
         body = html.unescape(_get(_app(start_process=_Starter()), "/confirm").body)
         assert "it may be hung; check Kalshi before stopping process 777" in body
 
+    @pytest.mark.parametrize("minutes", [5, config.SCHEDULER_JOB_TIMEOUT_SECONDS // 60 + 1])
+    def test_a_probe_holding_the_lock_is_named_with_how_to_finish_it(self, held_lock, minutes):
+        _save(_BASE_SETTINGS)
+        started = (datetime.now(UTC) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        config.LIVE_RUN_LOCK_FILE.write_text(json.dumps(
+            {"pid": 777, "checkout": "/elsewhere", "started_at": started,
+             "what": "the V2 probe --step no-mapping"}), encoding="utf-8")
+        body = html.unescape(_get(_app(start_process=_Starter()), "/confirm").body)
+        assert ("Another live trading run is in progress (the V2 probe --step no-mapping, "
+                "process 777 in /elsewhere, since ") in body
+        assert ("the V2 probe --step no-mapping waits for an answer in the terminal it was "
+                "started from: finish it there, answering yes at its close or sale prompt, "
+                "since stopping it at such a prompt leaves 0.01 contracts open") in body
+        # Not the advice for a hung run, which would say to stop the process
+        assert "check Kalshi before stopping" not in body
+
     def test_a_server_without_a_process_starter_refuses_every_run(self):
         _save(_BASE_SETTINGS)
         before = config.LIVE_DEFAULTS_FILE.read_bytes()
@@ -8938,7 +8954,7 @@ class TestRunPage:
          "Not traded: nothing could be scanned (every exchange shard was closed, or no market "
          "was read)", "Every shard is closed"),
         (_result(exit_code=50, message="Another live trading run is in progress"),
-         "Not traded: another live trading run was in progress",
+         "Not traded: another live trading run, or the V2 probe, was in progress",
          "Another live trading run is in progress"),
         (_result(exit_code=2), "The run refused to start", "No reason was printed."),
         (_result(exit_code=None, error="RuntimeError: secrets.json not found"),

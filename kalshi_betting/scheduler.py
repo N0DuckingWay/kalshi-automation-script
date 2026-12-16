@@ -94,10 +94,11 @@ Notes:
     _load_state).
 
     Lock refusals: exit code EXIT_RUN_IN_PROGRESS (50) means another live
-    trading run on this machine held the live-run lock (run_lock), so the
-    scheduled run stopped before making any request. run_job() counts the
-    slot as done and never retries it, since a real-money run was already
-    trading; it logs a WARNING naming that run, or an ERROR when that run has
+    trading run on this machine, or the V2 probe, held the live-run lock
+    (run_lock), so the scheduled run stopped before making any request.
+    run_job() counts the slot as done and never retries it, leaving this
+    hour's sales and buys to the next scheduled run; it logs a WARNING naming
+    that run (with how to finish the V2 probe when that is the holder), or an ERROR when that run has
     held the lock for over SCHEDULER_JOB_TIMEOUT_SECONDS, or its start is not
     recorded, and so may be hung.
 
@@ -1464,7 +1465,8 @@ def run_job(retries: int = 0) -> None:
     scheduler process writes. EXIT_TIME_SERIES_SKIPPED (the run
     could not tell which ladders the account holds, so it bought no pair) is
     an ERROR that still counts the slot as done. EXIT_RUN_IN_PROGRESS (another
-    live trading run held the live-run lock) counts the slot as done too and
+    live trading run, or the V2 probe, held the live-run lock) counts the slot
+    as done too and
     is never retried: a WARNING naming that run (run_lock.holder), or an
     ERROR when it has held the lock for over SCHEDULER_JOB_TIMEOUT_SECONDS or
     its start is not recorded, since it may then be hung and every scheduled
@@ -1633,16 +1635,21 @@ def run_job(retries: int = 0) -> None:
                     end.exit_code,
                 )
             elif end.exit_code == EXIT_RUN_IN_PROGRESS:
-                # Slot done, never retried: another real-money run held the
-                # live-run lock. The lock file's record names that run
+                # Slot done, never retried: another real-money run, or the V2
+                # probe, held the live-run lock. The lock file's record names it
                 holder = run_lock.holder()
                 age = holder.age_seconds()
+                # How to finish the V2 probe, when it is the holder (it names
+                # itself in the record); empty for a live run of main.py
+                note = holder.waiting_note()
+                probe = f" {note[0].upper()}{note[1:]}." if note else ""
                 if age is not None and age <= SCHEDULER_JOB_TIMEOUT_SECONDS:
                     logging.warning(
                         "Job did not trade (exit %d): another live trading run on this "
-                        "machine was in progress (%s). The slot counts as done — a "
-                        "real-money run was already trading, so it is not retried.",
-                        end.exit_code, holder.describe(),
+                        "machine was in progress (%s). The slot counts as done and is not "
+                        "retried, so this hour's sales and buys are left to the next "
+                        "scheduled run.%s",
+                        end.exit_code, holder.describe(), probe,
                     )
                 else:
                     logging.error(
@@ -1651,8 +1658,8 @@ def run_job(retries: int = 0) -> None:
                         "may be hung or stopped. No trade was made for this slot, and every "
                         "scheduled run will stop the same way until that run ends. Before "
                         "stopping it, check the account in the Kalshi UI: a run stopped "
-                        "mid-trade can leave a leg unhedged.",
-                        end.exit_code, holder.describe(), SCHEDULER_JOB_TIMEOUT_SECONDS,
+                        "mid-trade can leave a leg unhedged.%s",
+                        end.exit_code, holder.describe(), SCHEDULER_JOB_TIMEOUT_SECONDS, probe,
                     )
             elif end.exit_code == EXIT_NO_TRADEABLE_SHARDS:
                 # Not a satisfied slot: nothing was scanned (TS-01, VI-02). The exit
