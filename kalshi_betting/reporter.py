@@ -150,8 +150,11 @@ _TRADE_COLUMNS = [
     ("Ticker A",          18),
     ("Market B",          45),
     ("Ticker B",          18),
-    ("A Deadline",        12),
-    ("B Deadline",        12),
+    # Each market's close date (when it stops trading), not the deadline its
+    # question names. An existing workbook keeps its old "A Deadline" /
+    # "B Deadline" headers.
+    ("A Close",           12),
+    ("B Close",           12),
     ("pA (YES ask)",      13),
     ("pB (YES ask)",      13),
     ("nA (NO ask)",       13),
@@ -502,7 +505,7 @@ def _sale_leg_cells(leg: Any, plan: Any, sold: dict) -> list:
         sold (dict): SaleResult.sold.
 
     Returns:
-        list: [market, ticker, deadline, average bid, contracts sold], the count
+        list: [market, ticker, close date, average bid, contracts sold], the count
             blank if unknown; for a paid-out partner, PAID_OUT_MARKET, its ticker, blanks.
     """
     if leg.market is None:
@@ -991,7 +994,7 @@ def write_dev_simulation(
         ("Pair Type", 14),
         ("Market A", 45), ("Ticker A", 18),
         ("Market B", 45), ("Ticker B", 18),
-        ("A Deadline", 12), ("B Deadline", 12),
+        ("A Close", 12), ("B Close", 12),
         ("pA (YES ask)", 13), ("pB (YES ask)", 13), ("nA (NO ask)", 13),
         ("nB (NO ask)", 13),
         ("Price Diff", 12), ("Tradeable?", 12),

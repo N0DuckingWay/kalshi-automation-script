@@ -315,7 +315,7 @@ def _format_deadline(dt) -> str:
     Format a market close datetime as a "YYYY-MM-DD" string, or "?" if None.
 
     Args:
-        dt: A datetime object representing the market deadline, or None.
+        dt: The market's close time (a datetime), or None.
 
     Returns:
         str: ISO date string "YYYY-MM-DD" if dt is not None, otherwise "?".
@@ -1458,9 +1458,9 @@ def print_pairs_table(candidate_pairs: list, display_specs: dict) -> None:
     selected ones.
 
     Each row shows the two markets, each leg's outcome label and exchange
-    shard, the deadlines, the prices, whether the pair is tradeable, and for a
-    selected pair the contract counts, profit if won, monthly return and
-    Kelly fraction (the share of the portfolio value Kelly calls for). The
+    shard, each market's close date, the prices, whether the pair is tradeable,
+    and for a selected pair the contract counts, profit if won, monthly return
+    and Kelly fraction (the share of the portfolio value Kelly calls for). The
     counts of a trade that adds to a pair the account already holds are
     followed by "(adds to N held)", N being the contracts held on each market.
 
@@ -1534,7 +1534,7 @@ def print_pairs_table(candidate_pairs: list, display_specs: dict) -> None:
         "Type",
         "Market A", "Market B", "Outcome A", "Outcome B",
         "Shards",
-        "A Deadline", "B Deadline",
+        "A Close", "B Close",
         "pA (YES)", "pB (YES)", "nB (NO)",
         "Tradeable?", "Recommended Trade", "Profit (win)", "Monthly Return", "Kelly",
     ]
