@@ -1295,8 +1295,14 @@ LIVE_CANDLE_MAX_PER_REQUEST = 10_000
 LIVE_MARKS_CACHE_DIR = PROJECT_ROOT / "backtest_cache" / "live_marks"
 
 # The periods the Live trading tab shows its statistics for: (label, months
-# back from now; 0 means since the bot's first live trade).
-LIVE_DASHBOARD_PERIODS = (("All", 0), ("1Y", 12), ("6M", 6), ("3M", 3), ("1M", 1))
+# back from now, days back from now). Both 0 means since the bot's first live
+# trade. A period starts at the first daily close (midnight New York time) at
+# or after that far back, so "1D" is the day so far since the last midnight
+# and "1W" the six whole days before it plus today so far: the account's
+# history is valued only at the daily closes, at deposits and withdrawals,
+# and at the read.
+LIVE_DASHBOARD_PERIODS = (("All", 0, 0), ("1Y", 12, 0), ("6M", 6, 0), ("3M", 3, 0),
+                          ("1M", 1, 0), ("1W", 0, 7), ("1D", 0, 1))
 
 # The Live trading tab's Sharpe and Sortino need at least this many whole days
 # (one daily close to the next) in a period; with fewer they show "—".
