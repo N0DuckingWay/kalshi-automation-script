@@ -2321,6 +2321,39 @@ class TestPeriodStats:
         assert stats.first == _utc(2026, 11, 16, 5)
         assert (stats.purchases, stats.pairs, stats.mean_trade) == (1, 2, -0.2)
 
+    def test_a_week_and_a_day_back_start_at_the_first_close_after_them(self):
+        # Read at 07:00 New York time on Dec 15 (12:00 UTC). A week back is Dec 8
+        # 07:00, so 1W opens at the Dec 9 close; a day back is Dec 14 07:00, so 1D
+        # opens at the Dec 15 close: the day so far
+        read_at = _utc(2026, 12, 15, 12)
+        times = _times(read_at)
+        history = History(times, tuple(100.0 + i for i in range(len(times))), {}, {}, {}, {},
+                          (0.0,) * len(times))
+        returns = [TradeReturn("T1", T0, D(4), 0.1, D(4), True),
+                   TradeReturn("T2", _utc(2026, 12, 10), D(2), -0.2, D(2), True),
+                   TradeReturn("T3", _utc(2026, 12, 15, 6), D(3), 0.3, D(3), True)]
+        week = live_portfolio.period_stats(history, returns, None, "1W", 0, 7)
+        assert (week.first, week.last) == (_utc(2026, 12, 9, 5), read_at)
+        assert (week.purchases, week.pairs) == (2, 5)
+        assert week.whole_days == 6
+        day = live_portfolio.period_stats(history, returns, None, "1D", 0, 1)
+        assert (day.first, day.last) == (_utc(2026, 12, 15, 5), read_at)
+        assert (day.purchases, day.pairs, day.mean_trade) == (1, 3, 0.3)
+        # No whole day, so no Sharpe or Sortino; the return is the day so far
+        assert (day.whole_days, day.sharpe, day.sortino) == (0, None, None)
+        assert day.total_return == pytest.approx(history.total(-1) / history.total(-2) - 1)
+
+    def test_every_dashboard_period_reaches_back_as_its_label_says(self):
+        read_at = _utc(2026, 12, 15, 12)
+        times = _times(read_at)
+        history = History(times, (100.0,) * len(times), {}, {}, {}, {}, (0.0,) * len(times))
+        firsts = {label: live_portfolio.period_stats(history, [], None, label, months, days).first
+                  for label, months, days in config.LIVE_DASHBOARD_PERIODS}
+        # The history starts Sep 28, so 1Y, 6M and 3M reach back to its start
+        assert firsts == {"All": times[0], "1Y": times[0], "6M": times[0], "3M": times[0],
+                          "1M": _utc(2026, 11, 16, 5), "1W": _utc(2026, 12, 9, 5),
+                          "1D": _utc(2026, 12, 15, 5)}
+
 
 class TestGroupReturns:
     def test_reinvested_money_is_not_put_in_twice(self):
@@ -2862,7 +2895,7 @@ class TestBuildLiveView:
         # The banner's $100.00 against $100.0050 rebuilt just before the pair
         assert (view.cash_check.matched, view.cash_check.checked) == (1, 1)
         assert view.history.times[0] == T0 - timedelta(seconds=3, microseconds=1)
-        assert [p.label for p in view.periods] == [label for label, _ in
+        assert [p.label for p in view.periods] == [label for label, _, _ in
                                                    config.LIVE_DASHBOARD_PERIODS]
         [trade] = view.trades
         assert trade.ret == pytest.approx((-9.10 + 5.85 + 5.20) / 9.10)
