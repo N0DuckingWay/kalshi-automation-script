@@ -33,7 +33,9 @@ Dependencies:
     the function that draws charts (_plotly) and pandas inside the one that
     works out the correlations (_correlation_grid), so importing this module
     is quick. It imports neither eda nor the backtester nor any live module,
-    and nothing in the bot imports it yet.
+    and nothing in the bot imports it yet. The live dashboard
+    (live_dashboard.py) serves the page this module writes, as its Pairs
+    tab, without importing this module.
 
 Notes:
     - Three ways of counting come up. "Pair level" counts each pair once;
@@ -81,6 +83,14 @@ Notes:
       build_pair_page refuses an out_path that is the pair database itself
       (the file it reads or config.PAIR_DATA_FILE, a link to either one
       included): it logs one warning, writes nothing and returns None.
+    - The live dashboard's Pairs tab shows the page this module writes. It
+      reads the file from disk on each request, so a page written here is
+      the one the tab's frame loads next (on the tab's first visit, and
+      again after the tab has been hidden for
+      config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS). It never builds the page
+      or opens the pair database, and while there is no page file it shows
+      a short note that says so. Nothing in the bot calls build_pair_page()
+      yet.
 """
 import html
 import json

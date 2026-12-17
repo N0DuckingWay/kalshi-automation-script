@@ -8,12 +8,15 @@
 # Backtest, backtest_dashboard.html as it is; Trading, the live-defaults
 # server's trading page, where the live defaults are saved and live runs are
 # started; Scheduler, the live-defaults server's scheduler page, which starts
-# the scheduler and lists its runs; Data, eda_dashboard.html, which each backtest rebuilds (or python3
-# -m kalshi_betting.eda); and Run, the latest run's page, shown once a run
-# starts. It opens the page in the browser. The live-defaults server
-# (kalshi_betting.defaults_server) serves the pages the Trading and Run tabs
-# show; it opens nothing itself, except with --seed. If this checkout's
-# servers are already running, the page just opens again.
+# the scheduler and lists its runs; Data, eda_dashboard.html, which each
+# backtest rebuilds (or python3 -m kalshi_betting.eda); Pairs,
+# pair_data_page.html, the report on the pair database (until that file
+# exists, the tab shows a short note that there is no page yet); and Run, the
+# latest run's page, shown once a run starts. It opens the page in the
+# browser. The live-defaults server (kalshi_betting.defaults_server) serves
+# the pages the Trading, Scheduler and Run tabs show; it opens nothing
+# itself, except with --seed. If this checkout's servers are already running,
+# the page just opens again.
 # Ctrl-C stops both, and so does a SIGTERM or SIGHUP sent to this script
 # alone; stop them when you are done. A trading run the defaults server
 # started keeps going until it finishes.
@@ -40,7 +43,7 @@ usage() {
   cat <<'EOF'
 usage: start_dashboard.sh [--seed] [--no-browser]
 
-Start the live dashboard (its Live trading, Backtest, Trading, Scheduler and Data tabs) and the
+Start the live dashboard (its Live trading, Backtest, Trading, Scheduler, Data and Pairs tabs) and the
 live-defaults server (the Trading tab's pages, where the live defaults are saved and
 live runs are started) from this checkout, and open the page on its Live trading tab.
 

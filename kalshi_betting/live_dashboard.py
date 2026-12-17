@@ -5,19 +5,22 @@ Last edited by: Zachary Hoffman
 
 Purpose:
     Serves the dashboard on this computer: one tab page with the Live
-    trading, Backtest, Trading, Scheduler and Data tabs, and a Run tab that appears
-    after the first run started from the Trading tab. 127.0.0.1:8766
+    trading, Backtest, Trading, Scheduler, Data and Pairs tabs, and a Run tab that
+    appears after the first run started from the Trading tab. 127.0.0.1:8766
     (config.LIVE_DASHBOARD_PORT) serves the tab page and the Live trading
     tab's data: GET /api/live reads the account from Kalshi through
     live_portfolio on every load and answers everything the tab shows, as
     JSON (payload). 127.0.0.1:8767 (config.LIVE_BACKTEST_PORT) serves the
-    backtest page, unchanged, with the chunk files beside it, and the Data
+    backtest page, unchanged, with the chunk files beside it, the Data
     page (config.EDA_DASHBOARD_FILENAME, written by eda.py after each
-    backtest or by `python3 -m kalshi_betting.eda`); the Backtest and Data
-    tabs each load their page in a frame the first time the tab is chosen,
-    and a frame whose tab stays hidden for
+    backtest or by `python3 -m kalshi_betting.eda`) and the Pairs page
+    (config.PAIR_DATA_PAGE_FILENAME, written by pair_page.build_pair_page
+    from the pair database); the Backtest, Data and Pairs tabs each load
+    their page in a frame the first time the tab is chosen, and a frame
+    whose tab stays hidden for
     config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS is emptied, so the browser
-    frees the page, and loads again when its tab is chosen. The Trading and
+    frees the page, and loads again when its tab is chosen. A tab whose page
+    has not been built yet shows a short note saying so. The Trading and
     Run tabs show pages of the live-defaults server (defaults_server.py, on
     config.DEFAULTS_SERVER_HOST:DEFAULTS_SERVER_PORT, 127.0.0.1:8765, which
     ./start_dashboard.sh starts beside this one), each in a frame: the
@@ -41,7 +44,9 @@ Purpose:
 Dependencies:
     config (the LIVE_DASHBOARD_* and LIVE_BACKTEST_PORT settings, the Plotly
     build and its hash, PROJECT_ROOT, DASHBOARD_FILENAME,
-    DASHBOARD_FILES_DIRNAME, EDA_DASHBOARD_FILENAME, LIVE_DASHBOARD_PERIODS,
+    DASHBOARD_FILES_DIRNAME, EDA_DASHBOARD_FILENAME, PAIR_DATA_PAGE_FILENAME,
+    PAIR_DATA_FILENAME (only its name, for the note shown when there is no
+    Pairs page), LIVE_DASHBOARD_PERIODS,
     LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS, LIVE_CANDLE_DAY_ZONE,
     RISK_FREE_BILL_TERM, count_text, and DEFAULTS_SERVER_HOST,
     DEFAULTS_SERVER_PORT and TRADING_QUERY_MAX_BYTES: where the live-defaults
@@ -54,9 +59,11 @@ Dependencies:
     Sharpe and Sortino ratios subtract; RiskFreeRates and SOURCE_CACHE);
     _http (api_error_summary, the one-line description of a failed read).
     Nothing imports this module: a person runs it, or start_dashboard.sh
-    starts it as a process of its own. It does not import eda: it only
-    serves the file eda writes. Nor does it import defaults_server: it only
-    points two frames at that server's addresses.
+    starts it as a process of its own. It imports neither eda nor pair_page:
+    it only serves the files they write (it never builds a page and never
+    opens the pair database). Nor does it import defaults_server: it only
+    points three frames (Trading, Scheduler and Run) at that server's
+    addresses.
 
 Notes:
     Read-only: it sends Kalshi read-only requests only (through
@@ -68,12 +75,12 @@ Notes:
     browser, a same-origin request, and the tab page itself is refused when
     another web site sent the browser to it, so no other web page can make
     it read the account. Its own Kalshi client refuses every method but GET.
-    The backtest page and the Data page are served from the second port, a
-    different web origin, so their scripts (and the chart library they load
-    from the web) cannot read the account data; each may be framed only by
-    the tab page, in a sandboxed frame that cannot navigate the tab page,
-    open a window or send a form, and no other web site may load them or
-    the chunk files except by navigating to them.
+    The backtest page, the Data page and the Pairs page are served from the
+    second port, a different web origin, so their scripts (and the chart
+    library they load from the web) cannot read the account data; each may
+    be framed only by the tab page, in a sandboxed frame that cannot
+    navigate the tab page, open a window or send a form, and no other web
+    site may load them or the chunk files except by navigating to them.
 
     The Trading and Run frames hold the live-defaults server's own pages,
     on that server's own origin: the tab page cannot read them or press
@@ -84,8 +91,8 @@ Notes:
     server requires of a form it is sent). The page's frame-src lets any of
     its frames load that server's pages, so the backtest page could point
     its own frame at the trading page; its buttons do nothing there, since
-    the Backtest and Data frames may send no form, and neither may ever be
-    allowed to. Those pages tell the tab page what they show through the
+    the Backtest, Data and Pairs frames may send no form, and none may ever
+    be allowed to. Those pages tell the tab page what they show through the
     browser's postMessage: the trading page the proposal it shows, as the
     query that server builds for it, and a run page its run's id. The tab
     page takes a message only when both its origin and the window it came
@@ -1291,11 +1298,13 @@ _BACKTEST_ORIGIN = f"http://{config.LIVE_DASHBOARD_HOST}:{config.LIVE_BACKTEST_P
 BACKTEST_URL = f"{_BACKTEST_ORIGIN}/backtest/"
 # The Data tab's page, on the backtest page's port (the same origin and rules)
 DATA_URL = f"{_BACKTEST_ORIGIN}/eda/"
+# The Pairs tab's page, on the same port, under the same origin and rules
+PAIRS_URL = f"{_BACKTEST_ORIGIN}/pairs/"
 
 # The live-defaults server's pages, which the Trading tab (its trading page)
 # and the Run tab (the latest run's page) show in frames. They are on that
 # server's own origin, so nothing on the tab page can read them or press
-# their buttons: the tab page only points the two frames at addresses. The
+# their buttons: the tab page only points the frames at addresses. The
 # Run tab's address is RUN_URL followed by the run's id
 _DEFAULTS_ORIGIN = f"http://{config.DEFAULTS_SERVER_HOST}:{config.DEFAULTS_SERVER_PORT}"
 TRADING_URL = f"{_DEFAULTS_ORIGIN}/confirm"
@@ -1504,13 +1513,15 @@ def _no_reader() -> Any:
 
 class BacktestApp:
     """
-    127.0.0.1:8767: the backtest page and its chunk files, and the Data page, for the Backtest and Data tabs only.
+    127.0.0.1:8767: the backtest page and its chunk files, the Data page and the Pairs page, for the Backtest, Data and Pairs tabs only.
 
     It serves config.DASHBOARD_FILENAME from config.PROJECT_ROOT (read when
     called) at /backtest/, the .js files under
     config.DASHBOARD_FILES_DIRNAME beside it, which the page loads by
-    relative address, and config.EDA_DASHBOARD_FILENAME at /eda/. Every
-    answer may be framed only by the tab page.
+    relative address, config.EDA_DASHBOARD_FILENAME at /eda/ and
+    config.PAIR_DATA_PAGE_FILENAME at /pairs/. Each of those two is the only
+    file its address can ever reach. Every answer may be framed only by the
+    tab page.
     """
 
     def __init__(self, port: int | None = None) -> None:
@@ -1539,8 +1550,11 @@ class BacktestApp:
         or a short page saying there is none yet; "/backtest/<the files
         folder>/..." is a chunk file (_sidecar). "/eda" is sent on to
         "/eda/" (308) and "/eda/" is the Data page, or a short page saying
-        there is none yet. Anything else is 404. A file answers If-None-Match (its ETag) and If-Modified-Since with 304
-        when it has not changed.
+        there is none yet. "/pairs" is sent on to "/pairs/" (308) and
+        "/pairs/" is the Pairs page, or a short page saying there is none
+        yet. Anything else is 404, so no address under /eda/ or /pairs/
+        reaches any other file. A file answers If-None-Match (its ETag) and
+        If-Modified-Since with 304 when it has not changed.
 
         Args:
             request (_Request): The request.
@@ -1581,6 +1595,14 @@ class BacktestApp:
             page = config.PROJECT_ROOT / config.EDA_DASHBOARD_FILENAME
             if not page.is_file():
                 return _Response(200, _NO_DATA_HTML, _HTML_TYPE, _FRAMED_HEADERS)
+            return _file(page, _HTML_TYPE, request)
+        if path == "/pairs":
+            return _Response(308, "See /pairs/\n", _TEXT_TYPE,
+                             _FRAMED_HEADERS + (("Location", "/pairs/"),))
+        if path == "/pairs/":
+            page = config.PROJECT_ROOT / config.PAIR_DATA_PAGE_FILENAME
+            if not page.is_file():
+                return _Response(200, _NO_PAIRS_HTML, _HTML_TYPE, _FRAMED_HEADERS)
             return _file(page, _HTML_TYPE, request)
         return self.not_found()
 
@@ -1711,6 +1733,20 @@ _NO_DATA_HTML = (
     "(<code>python3 -m kalshi_betting.backtest</code>), or on its own with <code>python3 -m "
     "kalshi_betting.eda</code>; then choose the Data tab again.</p></body></html>")
 
+# What the Pairs tab shows while there is no page file. It says where the page
+# comes from (the pair database, by pair_page.build_pair_page) and that no part
+# of the bot runs that builder on its own yet. Its last words tell the reader to
+# reload the dashboard: the tab page loads the Pairs frame only on its first
+# visit and after it was emptied, so choosing the tab again would show the note
+# again
+_NO_PAIRS_HTML = (
+    '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>No Pairs page yet</title>'
+    f'</head><body style="font-family:{escape(_FONT)};color:{_INK};background:{_PLANE};'
+    'padding:24px"><p>There is no Pairs page yet. It is made from the pair database '
+    f"(<code>{escape(config.PAIR_DATA_FILENAME)}</code>) by <code>build_pair_page()</code> in "
+    "<code>kalshi_betting/pair_page.py</code>, which nothing in the bot runs on its own yet; "
+    "once a page has been made, reload the dashboard and choose the Pairs tab.</p></body></html>")
+
 
 # ---- the tab page ---------------------------------------------------------------
 
@@ -1728,6 +1764,7 @@ _SCRIPT_TEMPLATE = """
   'use strict';
   var BACKTEST_URL = __BACKTEST_URL__;
   var DATA_URL = __DATA_URL__;
+  var PAIRS_URL = __PAIRS_URL__;
   var TEXT = __TEXT__;
   var HEADERS = __HEADERS__;
   var PERIODS = __PERIODS__;
@@ -1736,9 +1773,10 @@ _SCRIPT_TEMPLATE = """
   var DATA = null;
   var CHOSEN = 0;
   // The tabs in page order, and the one shown
-  var TABS = ['live', 'backtest', 'trading', 'scheduler', 'data', 'run'];
+  var TABS = ['live', 'backtest', 'trading', 'scheduler', 'data', 'pairs', 'run'];
   var SHOWN = 'live';
-  var FRAMES = {backtest: ['backtest-frame', BACKTEST_URL], data: ['data-frame', DATA_URL]};
+  var FRAMES = {backtest: ['backtest-frame', BACKTEST_URL], data: ['data-frame', DATA_URL],
+                pairs: ['pairs-frame', PAIRS_URL]};
   var OPENED = {};
   // A frame whose tab stays hidden for UNLOAD_MS is emptied: a copy of it
   // with no address takes its place, so the browser frees the page the old
@@ -1746,7 +1784,7 @@ _SCRIPT_TEMPLATE = """
   // the frame, rather than pointing it at another address, adds no step to
   // the Back history of the browser, so Back never blanks a tab or reloads a
   // hidden page. HIDING holds the timer of each frame now hidden. Only the
-  // Backtest and Data frames are emptied this way.
+  // Backtest, Data and Pairs frames are emptied this way.
   var UNLOAD_MS = __UNLOAD_MS__;
   var HIDING = {};
   var LOADING = false;
@@ -2118,6 +2156,7 @@ def _script() -> str:
     values = {
         "__BACKTEST_URL__": json.dumps(BACKTEST_URL),
         "__DATA_URL__": json.dumps(DATA_URL),
+        "__PAIRS_URL__": json.dumps(PAIRS_URL),
         "__DEFAULTS_ORIGIN__": json.dumps(_DEFAULTS_ORIGIN),
         "__BACKTEST_ORIGIN__": json.dumps(_BACKTEST_ORIGIN),
         "__TRADING_URL__": json.dumps(TRADING_URL),
@@ -2142,7 +2181,7 @@ _SCRIPT_HASH = "sha256-" + b64encode(hashlib.sha256(_SCRIPT.encode("utf-8")).dig
 
 # The page's Content-Security-Policy: its own script (by hash) and the one
 # Plotly file, no other script; its own data only; as its only frames, the
-# backtest port's pages (the backtest page and the Data page) and the
+# backtest port's pages (the backtest page, the Data page and the Pairs page) and the
 # live-defaults server's (the trading page and the run pages); Plotly's PNG
 # download (data: and blob: images); no form of its own, and never framed
 _PAGE_CSP = (f"default-src 'none'; script-src {config.LIVE_DASHBOARD_PLOTLY_URL} "
@@ -2216,8 +2255,8 @@ summary {{ color: var(--ink-2); cursor: pointer; }}
 .notes li {{ color: var(--ink-2); margin: 4px 0; }}
 .warnings li {{ color: var(--down); margin: 4px 0; }}
 .empty {{ color: var(--ink-2); font-size: 15px; }}
-#panel-backtest iframe, #panel-data iframe, #panel-run iframe, #panel-trading iframe,
-#panel-scheduler iframe {{
+#panel-backtest iframe, #panel-data iframe, #panel-pairs iframe, #panel-run iframe,
+#panel-trading iframe, #panel-scheduler iframe {{
   display: block; width: 100%; height: calc(100vh - 48px); border: 0; background: var(--surface); }}
 .frame-note {{ display: flex; align-items: center; gap: 12px; height: 40px; margin: 0;
   padding: 0 16px; color: var(--ink-2); font-size: 14px; }}
@@ -2243,6 +2282,12 @@ _FRAME_SANDBOX = "allow-scripts allow-same-origin allow-downloads"
 # a form, for the reason the backtest page's frame must not
 _DATA_FRAME_SANDBOX = "allow-scripts allow-same-origin allow-downloads"
 
+# What the Pairs page may do in its frame: exactly what the Data page may (its
+# script and Plotly, in its own origin, and a chart's picture saved), so it is
+# the same words. It opens no window and must never be allowed to send a form
+# (allow-forms), for the reason the backtest page's frame must not
+_PAIRS_FRAME_SANDBOX = _DATA_FRAME_SANDBOX
+
 # What the trading page may do in its frame: run its scripts and send its own
 # forms, in its own origin. Without that origin the browser would send the
 # form's Origin as "null", which the live-defaults server refuses. It opens no
@@ -2257,11 +2302,11 @@ _RUN_FRAME_SANDBOX = "allow-scripts allow-same-origin"
 
 def _shell() -> str:
     """
-    The tab page: its six tabs, the Live trading panel's places, the five frames and the script.
+    The tab page: its seven tabs, the Live trading panel's places, the six frames and the script.
 
-    The tabs are Live trading, Backtest, Trading, Scheduler, Data and Run; the Run tab
-    starts hidden and the script shows it once the first run is reported.
-    The frames are the Backtest, Trading, Scheduler, Data and Run tabs' (the Trading
+    The tabs are Live trading, Backtest, Trading, Scheduler, Data, Pairs and Run; the Run
+    tab starts hidden and the script shows it once the first run is reported.
+    The frames are the Backtest, Trading, Scheduler, Data, Pairs and Run tabs' (the Trading
     frame under a one-line note with a Reload button); none is given an
     address here, the script sets each. Built once, from config: the period
     buttons from config.LIVE_DASHBOARD_PERIODS (twice: at the top, and again
@@ -2309,6 +2354,7 @@ def _shell() -> str:
 <button type="button" id="tab-trading" role="tab" aria-selected="false" aria-controls="panel-trading">Trading</button>
 <button type="button" id="tab-scheduler" role="tab" aria-selected="false" aria-controls="panel-scheduler">Scheduler</button>
 <button type="button" id="tab-data" role="tab" aria-selected="false" aria-controls="panel-data">Data</button>
+<button type="button" id="tab-pairs" role="tab" aria-selected="false" aria-controls="panel-pairs">Pairs</button>
 <button type="button" id="tab-run" role="tab" aria-selected="false" aria-controls="panel-run" hidden>Run</button>
 </div>
 <section id="panel-live" role="tabpanel" aria-labelledby="tab-live">
@@ -2350,6 +2396,9 @@ def _shell() -> str:
 </section>
 <section id="panel-data" role="tabpanel" aria-labelledby="tab-data" hidden>
 <iframe id="data-frame" title="Data" sandbox="{_DATA_FRAME_SANDBOX}"></iframe>
+</section>
+<section id="panel-pairs" role="tabpanel" aria-labelledby="tab-pairs" hidden>
+<iframe id="pairs-frame" title="Pairs" sandbox="{_PAIRS_FRAME_SANDBOX}"></iframe>
 </section>
 <section id="panel-run" role="tabpanel" aria-labelledby="tab-run" hidden>
 <iframe id="run-frame" title="Latest run" sandbox="{_RUN_FRAME_SANDBOX}"></iframe>
@@ -2879,7 +2928,8 @@ def _open_page(base: str, *, no_browser: bool) -> None:
         base (str): The tab page's address, "http://host:port".
         no_browser (bool): Whether to open nothing.
     """
-    logging.info("Open %s/ for the Live trading, Backtest, Trading, Scheduler and Data tabs", base)
+    logging.info("Open %s/ for the Live trading, Backtest, Trading, Scheduler, Data and Pairs tabs",
+                 base)
     if not no_browser:
         webbrowser.open(f"{base}/")
 
@@ -2924,7 +2974,7 @@ def _reuse_running_dashboard(parser: argparse.ArgumentParser, base: str, *,
 
 def main(argv: list[str] | None = None) -> None:
     """
-    Serve the tab page, the backtest page and the Data page until Ctrl-C, or reopen this checkout's running dashboard's page.
+    Serve the tab page, the backtest page, the Data page and the Pairs page until Ctrl-C, or reopen this checkout's running dashboard's page.
 
     It binds config.LIVE_DASHBOARD_PORT, then config.LIVE_BACKTEST_PORT, on
     config.LIVE_DASHBOARD_HOST. A port is taken when a program already
@@ -2934,7 +2984,7 @@ def main(argv: list[str] | None = None) -> None:
     anything else exits 2. Only once both are bound does it
     log, to the terminal and config.LIVE_DASHBOARD_LOG_FILE. It then starts
     downloading the T-bill yields (in the background, again daily), serves
-    the backtest and Data pages from a background thread and the tab page from this
+    the backtest, Data and Pairs pages from a background thread and the tab page from this
     one, and opens the page unless --no-browser. The Kalshi client is built
     on the first read of the account.
 
@@ -2950,9 +3000,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="python3 -m kalshi_betting.live_dashboard",
         description="Serve the dashboard's tab page: its Live trading tab (the account read "
-                    "from Kalshi on every load, read-only), its Backtest and Data tabs, and its "
-                    "Trading and Run tabs, which show the live-defaults server's pages "
-                    "(./start_dashboard.sh starts that server too). When this checkout's "
+                    "from Kalshi on every load, read-only), its Backtest, Data and Pairs tabs, "
+                    "and its Trading, Scheduler and Run tabs, which show the live-defaults "
+                    "server's pages (./start_dashboard.sh starts that server too). When this checkout's "
                     "dashboard is already running, open its page again instead.")
     parser.add_argument("--no-browser", action="store_true",
                         help="Open nothing; only log the address to open")

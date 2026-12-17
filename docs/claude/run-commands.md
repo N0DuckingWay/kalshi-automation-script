@@ -503,8 +503,13 @@ python3 -m kalshi_betting.scheduler
 # 3M and 1M, and the holdings now; see "The Live trading tab" under Key Patterns),
 # Backtest, backtest_dashboard.html as it is, Trading, the defaults server's trading page
 # (127.0.0.1:8765/confirm, where the live defaults are saved and live runs are started),
+# Scheduler, the defaults server's scheduler page (127.0.0.1:8765/scheduler, which starts
+# the scheduler and lists its runs),
 # Data, eda_dashboard.html (what backtest_cache/ holds, rebuilt at the end of each
-# backtest), and Run, the latest run's page, shown once a run starts. The Trading tab opens
+# backtest), Pairs, pair_data_page.html (the report on the pair database, which
+# pair_page.build_pair_page writes; nothing in the bot runs that on its own yet, so the tab
+# shows a short note until a page has been made), and Run, the latest run's page, shown
+# once a run starts. The Trading tab opens
 # on the live defaults in force (an outdated file's values in their new form; with none
 # saved, the seed values); its dropdowns, the backtest bar's fourteen settings, propose other
 # values (Per-category k: No, Yes for the saved table, or with none saved the backtest's
@@ -537,7 +542,7 @@ python3 -m kalshi_betting.scheduler
 # exits 2 and stops the live dashboard just started. Ctrl-C stops both servers, and so does a
 # SIGTERM or SIGHUP sent to the script alone
 ./start_dashboard.sh [--seed] [--no-browser]
-python3 -m kalshi_betting.live_dashboard [--no-browser]             # the live dashboard alone (read-only; its Trading and Run tabs need the defaults server), without the import check
+python3 -m kalshi_betting.live_dashboard [--no-browser]             # the live dashboard alone (read-only; its Trading, Scheduler and Run tabs need the defaults server), without the import check
 python3 -m kalshi_betting.defaults_server [--seed] [--no-browser]   # the defaults server alone (it opens its own trading page), without the import check
 
 # Live verification of the V2 order mapping + transfer unit (~1c of real money, prod account).
