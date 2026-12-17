@@ -531,7 +531,10 @@ backtest.py (CLI)
   │    │    │                                           open; a window over the 5,000-candle cap is paged; a
   │    │    │                                           market settled after the archive cutoff from Kalshi's
   │    │    │                                           live endpoint, any 404 retried on the other endpoint);
-  │    │    │                                           each worker also checks the full record's candle order
+  │    │    │                                           each worker keeps only the candles inside its request's
+  │    │    │                                           window (_candles_in_window, so a wider cached file gives
+  │    │    │                                           only the request's hours), then checks their full
+  │    │    │                                           records' candle order
   │    │    ├─ market_details (pair markets)           — their full records (backtest_cache/market_details.jsonl.gz,
   │    │    │                                            100 tickers a request; settled records appended),
   │    │    │                                            then each market's trades (cached when read to the
@@ -2314,11 +2317,12 @@ it was written and 1 when not; it uses no other flag but `--no-cache` (the other
 checked for a valid value, then ignored). `--no-cache` reaches the rebuild too: its market list is
 put together again in full and its candles fetched again, so the candles of markets both the
 rebuild and the backtest use are downloaded twice. No live run reads the database, and nothing
-the backtest simulates does either, but the rebuild shares the backtest's caches: its candle files
-start at the later of 2024-01-01 and each market's open, so a backtest from a later start date can
-read a few candles from before its window in them (its first checkpoint's 24-hour volume can
-differ from a run on a cache that never held them), and the sweep's "Peak RSS" lines include the
-rebuild's peak memory (`--no-pair-data` measures the sweep alone).
+the backtest simulates does either, but the rebuild shares the backtest's caches. Its candle files
+start at the later of 2024-01-01 and each market's open, so they can be wider than a backtest from
+a later start date asks for; the backtest keeps only the candles inside its own window
+(`backtester._candles_in_window`), so how wide those files are never changes its results. The
+sweep's "Peak RSS" lines include the rebuild's peak memory (`--no-pair-data` measures the sweep
+alone).
 
 **How trades fill.** Kalshi keeps no historical order books, so the backtest builds
 one. It fits a table of how many contracts typically rest near the best bid from the

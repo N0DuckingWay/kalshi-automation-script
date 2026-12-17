@@ -484,9 +484,9 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-eda
 # after (seconds, pairs, hourly rows, size in MiB, peak memory, pairs left out by reason). The
 # rebuild shares the run's process and caches: the sweep's "Peak RSS" lines include its peak (use
 # this flag to measure the sweep alone), and its candle files, from the later of 2024-01-01 and
-# each market's open, can be wider than a later --start-date asks for, so such a backtest reads the
-# extra candles too (its first checkpoint's 24-hour volume can differ from a run on a cache that
-# never held them; see known-gotchas/pair-data-and-models.md). A failed rebuild
+# each market's open, can be wider than a later --start-date asks for, but the backtest keeps only
+# the candles inside its own window (backtester._candles_in_window), so how wide those files are
+# never changes its results (see known-gotchas/pair-data-and-models.md). A failed rebuild
 # (a list with no pair, a candle fill that got no market's candles, a refused build, any other
 # error) is one WARNING ending "the old database, if any, is unchanged": the old file stays and
 # the backtest goes on, its exit code unchanged. With this flag the run logs one INFO line saying

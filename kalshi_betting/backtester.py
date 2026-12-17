@@ -10758,6 +10758,50 @@ def _candle_request(ticker: str, market: dict, window_open_ts: int,
                           series=series, live_first=live_first)
 
 
+def _candles_in_window(candles: list[dict], open_ts: int, close_ts: int) -> list[dict]:
+    """
+    Keep only the candles of one candle request's window: those ending from its start to its end.
+
+    A candle's "ts" is the end of its hour, in Unix seconds. A candle is kept
+    when open_ts <= ts <= close_ts, both ends included, as Kalshi's archive
+    endpoint returns them for a request (the measurement, and what is not
+    yet measured for the live endpoint, are in
+    docs/claude/known-gotchas/backtest-data.md). A saved file can be wider
+    than a request, because historical.fetch_candlesticks serves a file
+    whose window covers the request whole, and a backtest with an earlier
+    start date or the pair database's rebuild (which asks from
+    config.PAIR_DATA_START_DATE) may have saved it. Cut to the request's
+    window, such a file gives only the hours the request asks for, so how
+    wide a saved file is never changes what a backtest or the pair database
+    reads from it. This is the one window rule for every candle request in
+    this module: the backtest's candle worker
+    (_fetch_projected_candles), the pair database's candle fill
+    (_cache_one_candle_series) and its candle reader (potential_pairs'
+    candles_for) all keep or count candles through it. The depth model's
+    snapshot (depth_model._read_market) reads candles too, but always
+    downloads them fresh, never from a saved file.
+
+    Args:
+        candles (list[dict]): One market's candles as
+            historical.fetch_candlesticks returns them, in any order; each
+            has a whole-number "ts".
+        open_ts (int): The request's window start, Unix seconds.
+        close_ts (int): The request's window end, Unix seconds.
+
+    Returns:
+        list[dict]: The same candle dicts, in the same order, that end
+            inside the window. Empty when none does, which is always the case
+            for a window whose end comes before its start.
+
+    Raises:
+        KeyError: For a candle with no "ts"; historical.fetch_candlesticks
+            never returns one.
+        TypeError: For a candle whose "ts" is not a number;
+            historical.fetch_candlesticks never returns one.
+    """
+    return [candle for candle in candles if open_ts <= candle["ts"] <= close_ts]
+
+
 def _hour_moved(candle: dict, prev_ask: float | None, prev_bid: float | None) -> bool:
     """
     Whether one hourly candle shows any trading or any change of quote.
@@ -10799,15 +10843,20 @@ def _project_candles(candles: list[dict], *, window_open: int | None = None,
     Each candle keeps "ts", "yes_ask_close", "no_ask_close", "volume" and
     "open_interest", and gains "moved_ts". What is dropped, to save memory, is
     each side's open, high and low, the YES bid close and the traded-price
-    block: they are read here only to work out moved_ts. Every candle is kept.
+    block: they are read here only to work out moved_ts. Every candle it is
+    handed is kept; the backtest's candle worker (_fetch_projected_candles)
+    hands it only the candles inside the request's window
+    (_candles_in_window).
 
     "moved_ts" is the end of the latest hour, at or before this one, in which
     the market traded or its quote changed (_hour_moved); -1 when there is none
-    yet. It is worked out from the request's own window (window_open), so a
-    wider cached file gives the same answer: hours before the window read -1,
-    and the window's first hour counts as moved only when it traded, its price
-    moved within the hour, or the market opened in it. With no window_open
-    (a test) the first hour counts as moved.
+    yet. It is worked out from the request's own window (window_open): a
+    candle ending at or before the window's start reads -1 (one ending
+    exactly at the start is inside the window and is kept), and the window's
+    first later hour counts as moved only when it traded, its price moved
+    within the hour, or the market opened in it. So a candle's moved_ts never
+    depends on any candle before the window. With no window_open (a test)
+    the first hour counts as moved.
 
     Args:
         candles (list[dict]): One ticker's candles from fetch_candlesticks.
@@ -10833,7 +10882,9 @@ def _project_candles(candles: list[dict], *, window_open: int | None = None,
             if not out or _hour_moved(candle, prev_ask, prev_bid):
                 moved_ts = candle["ts"]
         elif candle["ts"] <= window_open:
-            # Before the request's window: only a wider cached file holds it
+            # Ending at or before the window's start (from the backtest's
+            # worker, only a candle ending exactly at it): no move is read
+            # from before the window
             moved_ts = -1
         elif first_in_window:
             first_in_window = False
@@ -10866,11 +10917,16 @@ def _fetch_projected_candles(hist_client: Any, ticker: str, open_ts: int, close_
     """
     Fetch one ticker's candles and cut them to what the backtest keeps.
 
-    The full hourly records are checked (check_out) and then cut by
-    _project_candles: each side's open, high and low, the YES bid close and the
-    traded-price block are dropped once moved_ts is worked out from them. This
-    runs on a worker thread of _fetch_candles_parallel, so the full records are
-    dropped as soon as each ticker is done.
+    First only the candles inside the request's window, from open_ts to
+    close_ts with both ends included, are kept (_candles_in_window): a saved
+    file that covers the request is served whole by fetch_candlesticks and
+    can hold earlier or later hours another request saved, and those never
+    reach the backtest, so how wide the file is never changes what it reads.
+    Those full hourly records are then checked (check_out) and cut by
+    _project_candles: each side's open, high and low, the YES bid close and
+    the traded-price block are dropped once moved_ts is worked out from them.
+    This runs on a worker thread of _fetch_candles_parallel, so the full
+    records are dropped as soon as each ticker is done.
 
     Args:
         hist_client (Any): Historical KalshiClient.
@@ -10878,11 +10934,12 @@ def _fetch_projected_candles(hist_client: Any, ticker: str, open_ts: int, close_
         open_ts (int): Window start, Unix seconds.
         close_ts (int): Window end, Unix seconds.
         use_cache (bool): Whether the candle cache may be read.
-        check_out (dict | None): When given, the full records are checked
-            (market_details.check_candles: the order of each hour's open, high,
-            low and close) before they are cut, and a ticker with failures is
-            entered as check_out[ticker] = (failure count, up to
-            INTEGRITY_MAX_EXAMPLES sentences). Each worker writes its own key.
+        check_out (dict | None): When given, the full records inside the
+            window are checked (market_details.check_candles: the order of
+            each hour's open, high, low and close) before they are cut, and
+            a ticker with failures is entered as check_out[ticker] =
+            (failure count, up to INTEGRITY_MAX_EXAMPLES sentences). Each
+            worker writes its own key.
             A data anomaly in Kalshi's own records (a candle whose close bid
             sits above its close ask, market_details.ANOMALY_NAMES) is not a
             failure and is never entered here.
@@ -10893,10 +10950,16 @@ def _fetch_projected_candles(hist_client: Any, ticker: str, open_ts: int, close_
         **endpoint: The series and live_first keywords for fetch_candlesticks, when any.
 
     Returns:
-        list[dict]: _project_candles of what fetch_candlesticks returned,
-            its moved times worked out from this request's window (open_ts).
+        list[dict]: _project_candles of the candles fetch_candlesticks
+            returned that end inside this request's window, their moved
+            times worked out from that window (open_ts).
     """
-    full = fetch_candlesticks(hist_client, ticker, open_ts, close_ts, use_cache, **endpoint)
+    # Cross-module: historical's candle reader, which returns a saved file
+    # whole, wider hours included, when its window covers this one; only
+    # this window's candles are kept
+    full = _candles_in_window(
+        fetch_candlesticks(hist_client, ticker, open_ts, close_ts, use_cache, **endpoint),
+        open_ts, close_ts)
     if check_out is not None:
         # A crossed close is Kalshi's own data, not a bad parse: kept apart
         failures, anomalies = market_details.split_candle_findings(
@@ -10927,8 +10990,13 @@ def _fetch_candles_parallel(
     built by _candle_request, which the pair database's candle fill shares:
     it runs from _candle_window_open — the later of start_date and the
     market's own open_time, floored to a candle boundary — to one day past
-    its close. Parallelism is result-neutral here for three reasons: the returned
-    mapping is only ever read by key (never iterated), so completion order
+    its close. Each worker keeps only the candles inside its ticker's
+    request window (_fetch_projected_candles, through _candles_in_window), so
+    a saved file wider than the request, which fetch_candlesticks serves
+    whole, gives only the hours the request asks for, and the run's results
+    never depend on how wide the saved files are. Parallelism is
+    result-neutral here for three reasons: the returned mapping is only ever
+    read by key (never iterated), so completion order
     cannot matter; each ticker's disk cache path is derived from its ticker, so
     two workers can never write the same file (historical._save_json_cache is an
     atomic tmp+replace, but its tmp name is derived from the destination, so a
@@ -10980,16 +11048,19 @@ def _fetch_candles_parallel(
             live endpoint first. None (default, and any corpus with no
             recorded cutoff) asks the archive first.
         check_out (dict | None): Keyword-only. When given, each worker checks
-            its ticker's full candle records before cutting them
-            (_fetch_projected_candles) and enters the failures here. Nothing
-            else changes: the candles returned are the same either way.
+            its ticker's full candle records inside the request's window
+            before cutting them (_fetch_projected_candles) and enters the
+            failures here. Nothing else changes: the candles returned are
+            the same either way.
         anomaly_out (dict | None): Keyword-only. With check_out, the tickers
             whose records hold a data anomaly (_fetch_projected_candles).
 
     Returns:
-        dict[str, list[dict]]: Ticker -> candle list (keys: ts, yes_ask_close,
-        no_ask_close, volume, moved_ts, open_interest — see _project_candles). Every key of needed_tickers is present; the value is an
-        empty list for markets with no usable (missing or unparseable) close_time.
+        dict[str, list[dict]]: Ticker -> the candles ending inside its
+        request's window (keys: ts, yes_ask_close, no_ask_close, volume,
+        moved_ts, open_interest — see _project_candles). Every key of
+        needed_tickers is present; the value is an empty list for markets
+        with no usable (missing or unparseable) close_time.
 
     Raises:
         Exception: Whatever a worker's fetch_candlesticks call raises, after
@@ -11029,7 +11100,8 @@ def _fetch_candles_parallel(
         with ThreadPoolExecutor(max_workers=CANDLESTICK_FETCH_MAX_WORKERS) as pool:
             # Returns list[dict] with keys: ts (unix int), yes_ask_close (float),
             # no_ask_close (float), volume (float or None), moved_ts, open_interest —
-            # cut from the cached per-ticker record (so a second run is much faster)
+            # cut from the cached per-ticker record (so a second run is much
+            # faster), keeping only the candles inside the request's window
             futures = {
                 pool.submit(_fetch_projected_candles, hist_client, ticker,
                             open_ts, close_ts, use_cache, check_out=check_out,
@@ -11088,12 +11160,15 @@ def _fetch_candles_parallel(
 def _cache_one_candle_series(hist_client: Any, request: _CandleRequest,
                              use_cache: bool) -> bool:
     """
-    Fetch one market's candles into the candle cache and say whether any came back.
+    Fetch one market's candles into the candle cache and say whether its window holds any.
 
     Runs on a worker thread of _fill_candle_cache. The candles themselves are
     dropped as soon as this returns: historical.fetch_candlesticks has
     already written them to the market's cache file, which is all the fill
-    is for.
+    is for. Only the candles inside the request's window count
+    (_candles_in_window, the rule candles_for reads them back by), so a
+    saved file wider than the request whose window holds no candle counts
+    as no candles, as a file saved for just that window would.
 
     Args:
         hist_client (Any): Historical KalshiClient, shared across workers.
@@ -11102,13 +11177,18 @@ def _cache_one_candle_series(hist_client: Any, request: _CandleRequest,
             read instead of asking Kalshi.
 
     Returns:
-        bool: True when at least one candle came back.
+        bool: True when at least one candle inside the request's window came
+            back.
     """
     # Cross-module: the backtest's own candle reader, which reads the
-    # market's cache file when it covers the window and otherwise fetches the
-    # window from Kalshi and caches it (an API failure reads as no candles)
-    return bool(fetch_candlesticks(hist_client, request.ticker, request.open_ts,
-                                   request.close_ts, use_cache, **request.endpoint()))
+    # market's cache file when it covers the window (served whole, wider
+    # hours included) and otherwise fetches the window from Kalshi and
+    # caches it (an API failure reads as no candles); only the window's
+    # candles count
+    return bool(_candles_in_window(
+        fetch_candlesticks(hist_client, request.ticker, request.open_ts,
+                           request.close_ts, use_cache, **request.endpoint()),
+        request.open_ts, request.close_ts))
 
 
 def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest],
@@ -11121,13 +11201,15 @@ def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest],
     time (through the candles_for reader potential_pairs hands it), so the
     run never holds every market's candles at once. CANDLESTICK_FETCH_MAX_WORKERS
     threads each run _cache_one_candle_series, which returns only whether
-    any candle came back. A worker's exception is not caught: the candle
-    reader already turns an API failure into an empty list, so anything that
-    still escapes is a defect, and the pool is torn down without working
-    through the rest of its queue first (as _fetch_candles_parallel does).
+    any candle came back inside the market's request window. A worker's
+    exception is not caught: the candle reader already turns an API failure
+    into an empty list, so anything that still escapes is a defect, and the
+    pool is torn down without working through the rest of its queue first
+    (as _fetch_candles_parallel does).
 
-    The tickers that got no candles are returned so that candles_for can
-    answer None for them without asking Kalshi again: the candle reader
+    The tickers that got no candles inside their window are returned so that
+    candles_for can answer None for them without asking Kalshi again (it
+    would keep none of their candles anyway): the candle reader
     never caches a fetch that failed (as a market neither endpoint serves
     does), so each later read of such a market would otherwise be one more
     request.
@@ -11139,8 +11221,9 @@ def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest],
             read instead of asking Kalshi.
 
     Returns:
-        frozenset[str]: The tickers of the requests that got no candles back;
-            empty when every request got some, or there were none.
+        frozenset[str]: The tickers of the requests that got no candles back
+            inside their window; empty when every request got some, or there
+            were none.
 
     Raises:
         Exception: Whatever a worker's candle read raises.
@@ -13111,10 +13194,12 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool) -> P
 
         Sends the same request the fill sent (a cached file that covers it
         is read; otherwise Kalshi is asked once more) and keeps only the
-        candles inside that request's window, so a wider file an earlier
-        backtest cached gives the same candles as a fresh request. A
-        contract the fill got no candles for is answered None at once,
-        without a request, however often the writer asks for it.
+        candles inside that request's window, by the window rule the
+        backtest's candle worker keeps candles by too (_candles_in_window),
+        so a wider file an earlier backtest cached gives only the hours the
+        request asks for. A contract the fill got no candles for is answered
+        None at once, without a request, however often the writer asks for
+        it.
 
         Args:
             ticker (str): The contract's ticker.
@@ -13133,8 +13218,9 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool) -> P
             # fill just wrote
             candles = fetch_candlesticks(hist_client, ticker, request.open_ts,
                                          request.close_ts, True, **request.endpoint())
-            kept = [c for c in candles
-                    if request.open_ts <= c["ts"] <= request.close_ts]
+            # Only the candles inside the request's window, the rule the
+            # backtest's candle worker keeps candles by too
+            kept = _candles_in_window(candles, request.open_ts, request.close_ts)
         except Exception as exc:
             logging.warning("Pair database list: candles of %s could not be read (%s: %s)",
                             ticker, type(exc).__name__, exc)

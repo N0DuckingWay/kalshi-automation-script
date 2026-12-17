@@ -2666,6 +2666,173 @@ def _names_used(source: str) -> set[str]:
     return named
 
 
+def _candle_window_problems(source: str) -> list[str]:
+    """
+    Where a backtester source breaks the one window rule for its candle requests.
+
+    The rule is one module-level function, _candles_in_window, which keeps a
+    candle when open_ts <= candle["ts"] <= close_ts (a candle's "ts" is the
+    end of its hour). The backtest's candle worker (_fetch_projected_candles)
+    applies it to what fetch_candlesticks returned, with the request's own
+    window, before it checks or projects any candle; the pair database's
+    candle reader (potential_pairs' candles_for) applies it to its read
+    before it returns a candle; and the pair database's candle fill
+    (_cache_one_candle_series), the only other function in backtester.py
+    that calls fetch_candlesticks, keeps no candle: it returns only whether
+    its read, cut to its request's window by the same rule, holds any. None
+    of the three reads a candle's "ts" itself. No function hands
+    fetch_candlesticks on uncalled.
+
+    Args:
+        source (str): backtester.py's source, or a changed copy of it.
+
+    Returns:
+        list[str]: One sentence per problem; empty when there is none.
+    """
+    problems: list[str] = []
+    tree = ast.parse(source)
+
+    def callee(call: ast.Call) -> str | None:
+        """The called name, bare or as an attribute."""
+        fn = call.func
+        return fn.id if isinstance(fn, ast.Name) else getattr(fn, "attr", None)
+
+    parent: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[id(child)] = node
+    # The innermost function each node is in: ast.walk visits a function
+    # before any function nested in it, so the nested one is written last
+    owner: dict[int, str] = {}
+    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    for func in funcs:
+        for node in ast.walk(func):
+            owner[id(node)] = func.name
+    defs: dict[str, list] = {}
+    for func in funcs:
+        defs.setdefault(func.name, []).append(func)
+
+    def own_calls(name: str, called: str) -> list[ast.Call]:
+        """The calls to `called` whose innermost function is the one named `name`."""
+        return [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                and callee(n) == called and owner.get(id(n)) == name]
+
+    def reads_ts(name: str) -> bool:
+        """Whether the function named `name` itself names the string "ts"."""
+        return any(isinstance(n, ast.Constant) and n.value == "ts"
+                   and owner.get(id(n)) == name for n in ast.walk(tree))
+
+    def bound_name(call: ast.Call) -> str | None:
+        """The one name a plain assignment binds from this call."""
+        assign = parent.get(id(call))
+        if (isinstance(assign, ast.Assign) and len(assign.targets) == 1
+                and isinstance(assign.targets[0], ast.Name)):
+            return assign.targets[0].id
+        return None
+
+    # The rule: one definition, at module level, both ends kept
+    top = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+           and n.name == "_candles_in_window"]
+    rules = defs.get("_candles_in_window", [])
+    if len(rules) != 1 or len(top) != 1:
+        problems.append(f"_candles_in_window has {len(rules)} definitions, "
+                        f"{len(top)} of them at module level")
+    else:
+        tests = [ast.unparse(n) for n in ast.walk(rules[0]) if isinstance(n, ast.Compare)]
+        if tests != ["open_ts <= candle['ts'] <= close_ts"]:
+            problems.append(f"the window rule tests {tests}")
+
+    # Who reads fetch_candlesticks, and that nothing hands it on uncalled
+    fetches = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+               and callee(n) == "fetch_candlesticks"]
+    readers = sorted({owner.get(id(call), "<module>") for call in fetches})
+    if readers != ["_cache_one_candle_series", "_fetch_projected_candles", "candles_for"]:
+        problems.append(f"fetch_candlesticks is called by {readers}")
+    for node in ast.walk(tree):
+        named = (node.id if isinstance(node, ast.Name)
+                 else node.attr if isinstance(node, ast.Attribute) else None)
+        if named == "fetch_candlesticks" and not (
+                isinstance(parent.get(id(node)), ast.Call)
+                and parent[id(node)].func is node):
+            problems.append(f"fetch_candlesticks is handed on uncalled at line {node.lineno}")
+
+    # The fill keeps no candle and counts only its window: its read, cut by
+    # the rule to its request's window, is returned only as bool(...)
+    fill = "_cache_one_candle_series"
+    reads = own_calls(fill, "fetch_candlesticks")
+    trims = own_calls(fill, "_candles_in_window")
+    if len(reads) != 1 or len(trims) != 1:
+        problems.append(f"the candle fill does not read once and trim once (calls: "
+                        f"fetch_candlesticks {len(reads)}, _candles_in_window {len(trims)})")
+    else:
+        [read], [trim] = reads, trims
+        if not trim.args or trim.args[0] is not read or trim.keywords or [
+                ast.unparse(a) for a in trim.args[1:]] != ["request.open_ts",
+                                                           "request.close_ts"]:
+            problems.append(f"the candle fill trims {ast.unparse(trim)}, not its read "
+                            "over its request's window")
+        wrapper = parent.get(id(trim))
+        if not (isinstance(wrapper, ast.Call) and callee(wrapper) == "bool"
+                and wrapper.args == [trim] and not wrapper.keywords
+                and isinstance(parent.get(id(wrapper)), ast.Return)):
+            problems.append("the candle fill keeps the candles it read")
+    if reads_ts(fill):
+        problems.append("the candle fill reads a candle's ts itself")
+
+    # The worker: the rule over the read itself, with the request's window,
+    # bound to the one name its check and its projection read
+    worker = "_fetch_projected_candles"
+    reads = own_calls(worker, "fetch_candlesticks")
+    trims = own_calls(worker, "_candles_in_window")
+    if len(reads) != 1 or len(trims) != 1:
+        problems.append(f"the worker does not read once and trim once (calls: "
+                        f"fetch_candlesticks {len(reads)}, _candles_in_window {len(trims)})")
+    else:
+        [read], [trim] = reads, trims
+        if not trim.args or trim.args[0] is not read or trim.keywords or [
+                ast.unparse(a) for a in trim.args[1:]] != ["open_ts", "close_ts"]:
+            problems.append(f"the worker trims {ast.unparse(trim)}, not its read "
+                            "over open_ts to close_ts")
+        kept = bound_name(trim)
+        assigned = [n for n in ast.walk(tree) if isinstance(n, ast.Name)
+                    and isinstance(n.ctx, ast.Store) and owner.get(id(n)) == worker
+                    and n.id == kept]
+        users = own_calls(worker, "check_candles") + own_calls(worker, "_project_candles")
+        if kept is None or len(assigned) != 1 or len(users) != 2 or any(
+                not use.args or not isinstance(use.args[0], ast.Name)
+                or use.args[0].id != kept for use in users):
+            problems.append("the worker's check and projection do not read the trimmed "
+                            "candles")
+    if reads_ts(worker):
+        problems.append("the worker reads a candle's ts itself")
+
+    # The pair database's reader: the rule over its read, and only the
+    # trimmed candles returned
+    reader = "candles_for"
+    reads = own_calls(reader, "fetch_candlesticks")
+    trims = own_calls(reader, "_candles_in_window")
+    if len(reads) != 1 or len(trims) != 1:
+        problems.append(f"the reader does not read once and trim once (calls: "
+                        f"fetch_candlesticks {len(reads)}, _candles_in_window {len(trims)})")
+    else:
+        [read], [trim] = reads, trims
+        got = bound_name(read)
+        if got is None or trim.keywords or [ast.unparse(a) for a in trim.args] != [
+                got, "request.open_ts", "request.close_ts"]:
+            problems.append(f"the reader trims {ast.unparse(trim)}, not its read over "
+                            "its request's window")
+        kept = bound_name(trim)
+        returns = [n for n in ast.walk(tree) if isinstance(n, ast.Return)
+                   and owner.get(id(n)) == reader and n.value is not None]
+        returned = {sub.id for ret in returns for sub in ast.walk(ret.value)
+                    if isinstance(sub, ast.Name)}
+        if kept is None or kept not in returned or got in returned:
+            problems.append("the reader returns candles it did not trim")
+    if reads_ts(reader):
+        problems.append("the reader reads a candle's ts itself")
+    return problems
+
+
 def _kelly_fraction_at(pair, price_a: float, price_b: float) -> float:
     """Uncapped Kelly fraction for a pair priced at (price_a, price_b).
 
@@ -3938,6 +4105,89 @@ class TestTimeSeriesKellyParity:
         for name, mutant in mutants.items():
             assert mutant != source, name
             assert _series_listing_problems(mutant), name
+
+    def test_ast_every_candle_request_keeps_only_its_own_window(self):
+        # One window rule, shared: the backtest's candle worker and the pair
+        # database's candle reader both keep a request's candles through
+        # backtester._candles_in_window (both ends kept), right after the
+        # read and before anything uses them, and neither tests a candle's
+        # "ts" itself; the candle fill, the only other reader in
+        # backtester.py, keeps none and counts only its window's
+        # (_candle_window_problems)
+        assert _candle_window_problems(inspect.getsource(backtester)) == []
+
+    def test_ast_the_window_check_catches_its_mutants(self):
+        # The check above, run on changed copies of backtester.py: each
+        # keeps a candle outside a request's window, tests the window a
+        # second way, or adds a reader the rule does not cover
+        source = inspect.getsource(backtester)
+        trim = ("    full = _candles_in_window(\n"
+                "        fetch_candlesticks(hist_client, ticker, open_ts, close_ts, use_cache,"
+                " **endpoint),\n"
+                "        open_ts, close_ts)\n")
+        whole = ("    full = fetch_candlesticks(hist_client, ticker, open_ts, close_ts,"
+                 " use_cache, **endpoint)\n")
+        project = ("    return _project_candles(full, window_open=open_ts,"
+                   " market_open=market_open)\n")
+        rule = '    return [candle for candle in candles if open_ts <= candle["ts"] <= close_ts]\n'
+        read = "            kept = _candles_in_window(candles, request.open_ts, request.close_ts)\n"
+        returned = "        return kept or None\n"
+        fill = ("    return bool(_candles_in_window(\n"
+                "        fetch_candlesticks(hist_client, request.ticker, request.open_ts,\n"
+                "                           request.close_ts, use_cache, **request.endpoint()),\n"
+                "        request.open_ts, request.close_ts))\n")
+        fill_whole = ("    return bool(fetch_candlesticks(hist_client, request.ticker,"
+                      " request.open_ts,\n"
+                      "                                   request.close_ts, use_cache,"
+                      " **request.endpoint()))\n")
+        for text in (trim, project, rule, read, returned, fill):
+            assert source.count(text) == 1, text
+        mutants = {
+            "the worker keeps the whole file": source.replace(trim, whole),
+            "the worker checks the whole file and projects the window": source.replace(
+                trim, whole).replace(project, project.replace(
+                    "_project_candles(full,",
+                    "_project_candles(_candles_in_window(full, open_ts, close_ts),")),
+            "the worker's window turned round": source.replace(
+                trim, trim.replace("        open_ts, close_ts)\n",
+                                   "        close_ts, open_ts)\n")),
+            "the worker cuts its window a second way": source.replace(
+                trim, trim + '    full = [c for c in full if c["ts"] > open_ts]\n'),
+            "the reader filters by itself": source.replace(
+                read, read.replace("_candles_in_window(candles, request.open_ts, "
+                                   "request.close_ts)",
+                                   '[c for c in candles if request.open_ts <= c["ts"]'
+                                   ' <= request.close_ts]')),
+            "the reader returns its whole read": source.replace(
+                returned, "        return candles or None\n"),
+            "the reader trims to another window": source.replace(
+                read, read.replace("request.open_ts, request.close_ts",
+                                   "request.open_ts - 3600, request.close_ts")),
+            "a window without its start": source.replace(
+                rule, rule.replace("open_ts <= candle", "open_ts < candle")),
+            "the fill keeps its read": source.replace(fill, fill.replace(
+                "return bool(_candles_in_window(", "return (_candles_in_window(")),
+            "the fill counts its whole read": source.replace(fill, fill_whole),
+            "the fill counts another window": source.replace(fill, fill.replace(
+                "        request.open_ts, request.close_ts))\n",
+                "        request.open_ts - 3600, request.close_ts))\n")),
+            "the fill counts its window a second way": source.replace(fill, fill.replace(
+                "    return bool(_candles_in_window(\n",
+                '    return bool([c for c in _candles_in_window(\n').replace(
+                "        request.open_ts, request.close_ts))\n",
+                '        request.open_ts, request.close_ts) if c["ts"] > request.open_ts])\n')),
+            "a second reader": source + (
+                "\n\ndef _peek(client, ticker):\n"
+                "    return fetch_candlesticks(client, ticker, 0, 1, True)\n"),
+            "the reader handed on uncalled": source + (
+                "\n\ndef _later(pool):\n    return pool.submit(fetch_candlesticks)\n"),
+            "a second window rule": source + (
+                "\n\ndef _candles_in_window(candles, open_ts, close_ts):\n"
+                "    return candles\n"),
+        }
+        for name, mutant in mutants.items():
+            assert mutant != source, name
+            assert _candle_window_problems(mutant), name
 
     def test_ast_backtest_band_reaches_find_entry_through_config(self):
         # The backtest band's halves each have ONE home in config: the band is

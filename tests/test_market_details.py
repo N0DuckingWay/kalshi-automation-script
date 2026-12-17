@@ -74,6 +74,16 @@ def _mlb_candles():
     return candles
 
 
+def _span(candles) -> tuple[int, int]:
+    """The window from the first candle's end to the last's, Unix seconds.
+
+    The backtest's candle worker keeps only the candles inside the window it
+    asked for (backtester._candles_in_window, both ends included), so a test
+    that hands it these candles asks for this window to keep every one."""
+    stamps = [c["ts"] for c in candles]
+    return min(stamps), max(stamps)
+
+
 def _contiguous(candles):
     """The candles with a zero-volume hour inserted for every hour the series skips.
 
@@ -1565,9 +1575,10 @@ class TestBacktesterUse:
         monkeypatch.setattr(backtester, "fetch_candlesticks", lambda *a, **k: bad)
         out: dict = {}
         with_check = backtester._fetch_projected_candles(
-            MagicMock(), "T", 0, 1, True, check_out=out)
-        without = backtester._fetch_projected_candles(MagicMock(), "T", 0, 1, True)
+            MagicMock(), "T", *_span(bad), True, check_out=out)
+        without = backtester._fetch_projected_candles(MagicMock(), "T", *_span(bad), True)
         assert with_check == without
+        assert len(with_check) == len(bad)
         assert set(out) == {"T"}
         count, examples = out["T"]
         assert count >= 1
@@ -1575,17 +1586,21 @@ class TestBacktesterUse:
         assert examples[0].startswith("candle_range: T")
 
     def test_a_clean_series_leaves_the_check_out_empty(self, monkeypatch):
-        monkeypatch.setattr(backtester, "fetch_candlesticks",
-                            lambda *a, **k: _mlb_candles())
+        candles = _mlb_candles()
+        monkeypatch.setattr(backtester, "fetch_candlesticks", lambda *a, **k: candles)
         out: dict = {}
-        backtester._fetch_projected_candles(MagicMock(), "T", 0, 1, True, check_out=out)
+        kept = backtester._fetch_projected_candles(MagicMock(), "T", *_span(candles), True,
+                                                   check_out=out)
         assert out == {}
+        # Every candle was checked, none left outside the window asked for
+        assert len(kept) == len(candles)
 
     def test_the_failures_are_capped_per_ticker(self, monkeypatch):
         bad = [dict(c, yes_ask_ohl=(0.6, 0.7, 0.9)) for c in _mlb_candles()]
         monkeypatch.setattr(backtester, "fetch_candlesticks", lambda *a, **k: bad)
         out: dict = {}
-        backtester._fetch_projected_candles(MagicMock(), "T", 0, 1, True, check_out=out)
+        backtester._fetch_projected_candles(MagicMock(), "T", *_span(bad), True,
+                                            check_out=out)
         count, examples = out["T"]
         assert count > config.INTEGRITY_MAX_EXAMPLES
         assert len(examples) == config.INTEGRITY_MAX_EXAMPLES
@@ -1682,7 +1697,14 @@ class TestBacktesterUse:
               "settlement_ts": "2026-02-14T12:00:00+00:00"}
         monkeypatch.setattr(backtester, "fetch_all_settled_markets",
                             lambda *a, **k: [dict(da), dict(db)])
-        full = _mlb_candles()
+        # The saved game's hours, moved by whole hours to start on Jan 5,
+        # inside the pair's candle windows (from the Jan 1 start to a day past
+        # each close): the backtest keeps only the candles inside the window
+        # it asked for
+        saved = _mlb_candles()
+        shift = _span(saved)[0] - int(datetime(2026, 1, 5, tzinfo=UTC).timestamp())
+        assert shift % 3600 == 0
+        full = [dict(c, ts=c["ts"] - shift) for c in saved]
         monkeypatch.setattr(backtester, "fetch_candlesticks", lambda *a, **k: full)
         exchange.markets = {t: _market(t, volume_fp="0.00", status="finalized")
                             for t in ("DA", "DB")}

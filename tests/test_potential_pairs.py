@@ -1142,6 +1142,28 @@ class TestCacheFilesAndTheFill:
         assert len(made) == 4
         assert [ref() for ref in made] == [None] * 4
 
+    def test_only_candles_inside_the_request_s_window_count(self, monkeypatch):
+        # A saved file wider than the request is served whole; a market whose
+        # file holds candles only outside the window counts as unserved, as a
+        # file saved for just that window would (backtester._candles_in_window,
+        # both ends inside)
+        open_ts, close_ts = 100 * 3600, 200 * 3600
+        served = {"START": [{"ts": open_ts - 3600}, {"ts": open_ts}],
+                  "END": [{"ts": close_ts}, {"ts": close_ts + 3600}],
+                  "BEFORE": [{"ts": open_ts - 7200}, {"ts": open_ts - 1}],
+                  "AFTER": [{"ts": close_ts + 1}],
+                  "NONE": []}
+
+        def fetch(hist_client, ticker, open_, close, use_cache=True, **endpoint):
+            assert (open_, close) == (open_ts, close_ts)
+            return served[ticker]
+
+        monkeypatch.setattr(backtester, "fetch_candlesticks", fetch)
+        requests = [backtester._CandleRequest(t, open_ts, close_ts, "", False)
+                    for t in served]
+        assert backtester._fill_candle_cache(MagicMock(), requests, True) == frozenset(
+            {"BEFORE", "AFTER", "NONE"})
+
     def test_a_worker_s_exception_reaches_the_caller(self, monkeypatch):
         def fetch(*_a, **_k):
             raise KeyError("a defect")
