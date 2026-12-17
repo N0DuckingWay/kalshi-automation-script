@@ -12,8 +12,8 @@ config.py ships, conftest's apply_pre_toggle_defaults, the V2 order path's
 self-trade-prevention value, the startup check that refuses any order path but
 "v2" (order_api_version_error), the order-write pacer's budget, the live-run
 lock's exit code, file and waits, the pair database's file, format, start
-date, windows and quote age limit (with the files git leaves out for it), and
-PROJECT_ROOT."""
+date, windows and quote age limit (with the files git leaves out for it) and
+its writer's candle cache and insert batch sizes, and PROJECT_ROOT."""
 import ast
 import dataclasses
 import enum
@@ -640,7 +640,10 @@ class TestKTableFileName:
 
 
 class TestPairDataFile:
-    """The pair database's file, its format text and what git leaves out for it."""
+    """
+    The pair database's file, its format text, what git leaves out for it and
+    its writer's two sizes.
+    """
 
     def test_the_name_the_path_and_the_format(self):
         assert config.PAIR_DATA_FILENAME == "pair_data.sqlite"
@@ -666,6 +669,18 @@ class TestPairDataFile:
         assert config.PAIR_FEATURE_WINDOWS == (
             ("1h", 3_600), ("1d", 86_400), ("1w", 604_800), ("1m", 2_592_000))
         assert config.PAIR_FEATURE_MAX_CARRY_HOURS == 168
+        # The range, in dollars, both YES asks of a buyable pair lie in and a
+        # candle's NO ask is read in (tests/test_pair_features.py checks it
+        # against the prices the backtest's entry step writes out, the floor
+        # the candle fetch writes out and the fetch's NO-ask cap,
+        # config.CANDLE_NO_ASK_CEILING)
+        assert config.PAIR_FEATURE_QUOTE_RANGE == (0.01, 0.99)
+
+    def test_the_writer_s_cache_and_batch_sizes(self):
+        # pair_db.write_pair_data holds at most 64 contracts' candles at once and
+        # inserts 5,000 hourly rows at a time
+        assert config.PAIR_DATA_LEG_CACHE_SIZE == 64
+        assert config.PAIR_DATA_INSERT_BATCH_ROWS == 5_000
 
     def test_git_ignores_the_database_and_every_file_beside_it(self):
         ignored = (pathlib.Path(config.PROJECT_ROOT) / ".gitignore").read_text(

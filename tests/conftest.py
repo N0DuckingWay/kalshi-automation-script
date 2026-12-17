@@ -4,7 +4,7 @@ Author: Zachary Hoffman
 Last edited by: Zachary Hoffman
 
 Purpose:
-    Suite-wide pytest fixtures and three helpers. Nineteen autouse guards
+    Suite-wide pytest fixtures and three helpers. Twenty-one autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
@@ -15,7 +15,8 @@ Purpose:
     _volume_cap_off_for_the_session,
     _skip_closing_off_for_the_session,
     _peak_memory_warning_off_for_the_session, _no_keep_awake_process,
-    _isolate_pair_data_for_the_session and _isolate_pair_data, in
+    _isolate_pair_data_for_the_session, _isolate_pair_data,
+    _isolate_cache_folders_for_the_session and _isolate_cache_folders, in
     the order described here): one answers every per-event read the backtest
     makes (each pair market's event fee override as none, its facts as no
     settlement source and no mutually_exclusive flag) and points those reads'
@@ -80,7 +81,14 @@ Purpose:
     away from the checkout's — at an empty session directory for the whole
     run, so class-scoped fixtures never see the real file, and at each
     test's own tmp_path, so no test reads the real database or leaves one
-    for the next. pair_data_db writes the test pair database
+    for the next; and two point the backtest's cache folder
+    (historical.CACHE_DIR, backtest_cache/) and its candle cache folder
+    (historical._CANDLES_DIR, candlesticks_v3/ inside it) away from the
+    checkout's the same two ways, so no test reads the candles or settled
+    markets a real backtest cached, or writes into them; a test that points
+    either folder somewhere itself still wins. SHIPPED_CACHE_DIR and
+    SHIPPED_CANDLES_DIR keep the two folders as the package ships them, for a
+    test of those paths. pair_data_db writes the test pair database
     (tests/pair_data_fixture.py: four pairs, one for each way a pair can
     settle) at that per-test path, for a test that reads one.
     pre_toggle_defaults pins
@@ -93,10 +101,11 @@ Purpose:
     cell, for a test that turns per-category k on.
 
 Dependencies:
-    Imports kalshi_betting.historical (its cache paths, and
-    _fetch_event_fee_override and _fetch_event_facts, which the session
-    guard replaces),
-    kalshi_betting.treasury (its _RATES_CACHE path and _get_json),
+    Imports kalshi_betting.historical (its cache paths, CACHE_DIR and
+    _CANDLES_DIR among them, and _fetch_event_fee_override and
+    _fetch_event_facts, which the session guard replaces),
+    kalshi_betting.treasury (its _RATES_CACHE path, its CACHE_DIR binding
+    and _get_json),
     kalshi_betting.market_details (its request function and three cache
     locations), kalshi_betting.trader (its _WritePacer, _ORDER_WRITE_PACER,
     _V2_NO_MAPPING_DISPROVEN, _V2_UNCHECKED_NO_LEGS and
@@ -114,7 +123,8 @@ Dependencies:
     backtester, backtest and main (the by-value copies they bind, and
     main's Popen), and tests/pair_data_fixture.py (write_pair_data_fixture,
     which pair_data_db calls). Imported by pytest, and by test modules for
-    apply_pre_toggle_defaults, save_config_live_defaults and make_k_table.
+    apply_pre_toggle_defaults, save_config_live_defaults, make_k_table and
+    SHIPPED_CACHE_DIR / SHIPPED_CANDLES_DIR.
 
 Notes:
     Before DR-51 four tests in test_historical.py (TestFetchAllSettledMarkets'
@@ -809,3 +819,76 @@ def _isolate_pair_data(tmp_path, monkeypatch):
         monkeypatch (pytest.MonkeyPatch): Restores the session path afterwards.
     """
     monkeypatch.setattr(config, "PAIR_DATA_FILE", tmp_path / config.PAIR_DATA_FILENAME)
+
+
+# The backtest's cache folder (backtest_cache/) and its candle cache folder
+# inside it (candlesticks_v3/), as the package ships them: read when this
+# file is imported, before either guard below moves them, so a test of the
+# shipped paths (test_historical.py's TestCandleCacheV3) checks these, never
+# the guards' folders
+SHIPPED_CACHE_DIR = historical.CACHE_DIR
+SHIPPED_CANDLES_DIR = historical._CANDLES_DIR
+
+
+def _point_cache_folders(mp: pytest.MonkeyPatch, folder: Path) -> None:
+    """
+    Point the backtest's cache folder and candle cache folder inside folder.
+
+    historical.CACHE_DIR (the settled-market files, the day files, the
+    depth snapshots and the rest of backtest_cache/) and
+    historical._CANDLES_DIR (each market's hourly candles) are read when they
+    are used, so moving both moves every read and write of either, and both
+    keep their shipped names, so the candle folder stays inside the cache
+    folder as it ships. treasury binds CACHE_DIR by value too (its rates
+    file's path, which _isolate_treasury_rates moves on its own); that
+    binding moves with the others so no module keeps the checkout's folder.
+
+    Args:
+        mp (pytest.MonkeyPatch): The patcher that undoes the move.
+        folder (Path): The temporary folder the cache folder goes in.
+    """
+    cache = folder / SHIPPED_CACHE_DIR.name
+    mp.setattr(historical, "CACHE_DIR", cache)
+    mp.setattr(historical, "_CANDLES_DIR", cache / SHIPPED_CANDLES_DIR.name)
+    mp.setattr(treasury, "CACHE_DIR", cache)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_cache_folders_for_the_session(tmp_path_factory):
+    """
+    Point the backtest's cache folders at an empty session directory.
+
+    In place before class-scoped fixtures run: those set up before any
+    function-scoped fixture is active (the backtester's sweep fixtures run
+    whole backtests there), so no class setup can read the checkout's
+    backtest_cache/ (its settled markets, its candles) or write into it.
+
+    Args:
+        tmp_path_factory (pytest.TempPathFactory): pytest's session-wide
+            temporary-directory maker.
+
+    Yields:
+        None: The redirect holds until the session ends.
+    """
+    mp = pytest.MonkeyPatch()
+    _point_cache_folders(mp, tmp_path_factory.mktemp("backtest-cache"))
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cache_folders(tmp_path, monkeypatch):
+    """
+    Point the backtest's cache folders at this test's tmp_path.
+
+    So no test reads the candles or settled markets a real backtest cached
+    in the checkout, and none writes there (a test that reaches the candle
+    fill or the settled-market fetch without stubbing it writes into its own
+    tmp_path). A test that points either folder somewhere itself still wins,
+    since its own patch comes after this one.
+
+    Args:
+        tmp_path (Path): pytest's per-test temporary directory.
+        monkeypatch (pytest.MonkeyPatch): Restores the session folders afterwards.
+    """
+    _point_cache_folders(monkeypatch, tmp_path)

@@ -3462,10 +3462,14 @@ class TestIsolation:
         loaded = set(json.loads(done.stdout.strip().splitlines()[-1]))
         assert "kalshi_betting.live_dashboard" in loaded
         # Nor the Data page's builder, nor the backtest that runs it, nor the Pairs
-        # page's builder or the pair database's reader and columns: the Data and Pairs
-        # tabs serve the pages they write, from disk, and never read the database
+        # page's builder: the Data and Pairs tabs serve the pages they write, from
+        # disk. The pair database's own modules (pair_db, pair_features) are not in
+        # this list: the backtester, which the dashboard already loads, imports them
+        # for its list of potential pairs, so they are loaded here without the
+        # dashboard asking; test_it_never_opens_the_pair_database checks that the
+        # dashboard's own imports never name them
         for name in ("trader", "main", "scheduler", "run_lock", "defaults_server", "v2_probe",
-                     "eda", "backtest", "pair_page", "pair_db", "pair_features"):
+                     "eda", "backtest", "pair_page"):
             assert f"kalshi_betting.{name}" not in loaded, name
 
     def test_it_never_opens_the_pair_database(self):
@@ -3480,6 +3484,15 @@ class TestIsolation:
             elif isinstance(node, ast.ImportFrom) and not node.level:
                 imported.add((node.module or "").split(".")[0])
         assert not imported & {"sqlite3", "pandas", "numpy", "plotly", "sklearn", "xgboost"}
+        # Nor does it import the Pairs page's builder or the pair database's modules,
+        # by an absolute or a relative import, at module level or inside a function
+        named = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                named |= {(node.module or "").split(".")[-1]} | {alias.name for alias in node.names}
+            elif isinstance(node, ast.Import):
+                named |= {alias.name.split(".")[-1] for alias in node.names}
+        assert not named & {"pair_page", "pair_db", "pair_features"}
         used = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
                 and isinstance(node.value, ast.Name) and node.value.id == "config"
                 and node.attr.startswith("PAIR_")}

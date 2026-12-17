@@ -5057,7 +5057,9 @@ class TestMovedTimesFromTheWindow:
     -1, and the first candle after it counts as moved only when it traded,
     its own range left its close on either side, or it is the market's
     opening hour; every later candle is compared with the previous closes.
-    Every candle is kept."""
+    Every candle _project_candles is handed is kept; the backtest's candle
+    worker hands it only the candles inside the request's window
+    (TestAWiderCachedFileReadsLikeAFreshOne)."""
 
     HOUR = 3600
     WINDOW = 100 * 3600
@@ -5102,21 +5104,23 @@ class TestMovedTimesFromTheWindow:
             self, monkeypatch):
         # The critic's case: start_date is a Monday, the market opened weeks
         # earlier, its quote is flat and nothing trades. A fresh fetch starts
-        # at the window; a cached file from an earlier, longer run holds the
-        # weeks before it too. Same moved times over the window, same verdict
+        # at the window, with the candle ending exactly at its start; a
+        # cached file from an earlier, longer run holds the weeks before it
+        # too. Same candles and moved times over the window, same verdict
         start = date(2026, 1, 5)
         window = int(datetime(2026, 1, 5, tzinfo=UTC).timestamp())
-        before = [_full_candle(window - h * self.HOUR) for h in range(24 * 21, -1, -1)]
-        after = [_full_candle(window + h * self.HOUR) for h in range(1, 24 * 3)]
+        before = [_full_candle(window - h * self.HOUR) for h in range(24 * 21, 0, -1)]
+        after = [_full_candle(window + h * self.HOUR) for h in range(0, 24 * 3)]
         market = {"ticker": "M", "open_time": "2025-12-01T00:00:00Z",
                   "close_time": "2026-02-01T00:00:00Z",
                   "settlement_ts": "2026-02-01T12:00:00Z", "result": "yes"}
-        verdicts = []
+        verdicts, outs = [], []
         for served in (after, before + after):
             monkeypatch.setattr(backtester, "fetch_candlesticks",
                                 lambda *_a, _s=served, **_k: _s)
             out = _fetch_candles_parallel(MagicMock(), {"M": market}, start, True)["M"]
-            in_window = [c["moved_ts"] for c in out if c["ts"] > window]
+            outs.append(out)
+            in_window = [c["moved_ts"] for c in out if c["ts"] >= window]
             assert in_window == [-1] * len(after)
             quotes, _ = backtester._leg_quotes(market, out, start, stale_max_age=_STALE_LIMIT)
             verdicts.append(backtester._quote_is_fresh(quotes, start))
@@ -5124,6 +5128,261 @@ class TestMovedTimesFromTheWindow:
         # first-candle rule read it fresh from the fresh fetch and stale from
         # the cache
         assert verdicts == [False, False]
+        # And the cached file's weeks before the window never reach the run:
+        # the two read alike, candle for candle, from the one ending exactly
+        # at the window's start
+        assert outs[0][0]["ts"] == window
+        assert outs[1] == outs[0]
+
+
+class TestCandlesInWindow:
+    """_candles_in_window, the one window rule for a candle request, keeps a
+    candle when the window's start <= its "ts" (the end of its hour, Unix
+    seconds) <= the window's end: both ends are kept, one second outside
+    either is dropped, and the candle dicts and their order are kept as they
+    were."""
+
+    OPEN = 100 * 3600
+    CLOSE = 200 * 3600
+
+    def test_both_ends_are_kept_and_one_second_outside_either_is_dropped(self):
+        candles = [{"ts": t} for t in (self.OPEN - 1, self.OPEN, self.OPEN + 1,
+                                       self.CLOSE - 1, self.CLOSE, self.CLOSE + 1)]
+        kept = backtester._candles_in_window(candles, self.OPEN, self.CLOSE)
+        assert [c["ts"] for c in kept] == [self.OPEN, self.OPEN + 1, self.CLOSE - 1,
+                                           self.CLOSE]
+        # The same dicts, not copies
+        assert all(any(k is c for c in candles) for k in kept)
+
+    def test_the_order_is_kept_and_the_input_is_not_changed(self):
+        candles = [{"ts": self.CLOSE, "volume": 1.0}, {"ts": self.OPEN - 3600},
+                   {"ts": self.OPEN, "volume": 2.0}]
+        before = copy.deepcopy(candles)
+        assert backtester._candles_in_window(candles, self.OPEN, self.CLOSE) == [
+            candles[0], candles[2]]
+        assert candles == before
+
+    def test_an_empty_list_keeps_nothing(self):
+        assert backtester._candles_in_window([], self.OPEN, self.CLOSE) == []
+
+    def test_a_window_whose_end_comes_before_its_start_keeps_nothing(self):
+        candles = [{"ts": t} for t in (self.OPEN - 1, self.OPEN, 150 * 3600, self.CLOSE,
+                                       self.CLOSE + 1)]
+        assert backtester._candles_in_window(candles, self.CLOSE, self.OPEN) == []
+        assert backtester._candles_in_window(candles, self.OPEN, self.OPEN - 1) == []
+        # A window of one instant keeps the candle ending at that instant
+        assert backtester._candles_in_window(candles, self.OPEN, self.OPEN) == [candles[1]]
+
+
+class TestAWiderCachedFileReadsLikeAFreshOne:
+    """historical.fetch_candlesticks serves a saved file whose window covers
+    the request whole, so the file can hold hours before or after the
+    request's window that an earlier backtest or the pair database's rebuild
+    saved. The backtest's candle worker (_fetch_projected_candles) keeps only
+    the candles inside the window: a file wider at the start, at the end or
+    at both gives exactly the candles, moved times, integrity failures and
+    data anomalies a file covering just the window gives, and a file
+    covering just the window reads exactly as the worker read it before it
+    cut anything (the projection and the checks of the whole file)."""
+
+    HOUR = 3600
+    # The request's window: its start and end, Unix seconds, ten hours apart
+    OPEN = 1_000 * 3600
+    CLOSE = 1_010 * 3600
+    # The market opened two days before the window: no candle is its opening hour
+    MARKET_OPEN = 952 * 3600
+
+    def _inside(self) -> list[dict]:
+        """The window's candles: one ending at each end of it, a quiet first
+        hour after the start, a trade, an hour whose YES ask high sits below
+        its open (an integrity failure) and one whose YES bid closes above
+        its YES ask (a data anomaly)."""
+        return [
+            _full_candle(self.OPEN),
+            _full_candle(self.OPEN + self.HOUR),
+            _full_candle(self.OPEN + 2 * self.HOUR, volume=3.0),
+            _full_candle(self.OPEN + 3 * self.HOUR, ask_ohl=(0.50, 0.45, 0.48)),
+            _full_candle(self.OPEN + 4 * self.HOUR, ask=0.40, bid=0.45),
+            _full_candle(self.CLOSE),
+        ]
+
+    def _before(self) -> list[dict]:
+        """Hours before the window, one of them ending one second before its
+        start: a trade, a failure and an anomaly."""
+        return [
+            _full_candle(self.OPEN - 3 * self.HOUR, volume=9.0),
+            _full_candle(self.OPEN - 2 * self.HOUR, ask_ohl=(0.50, 0.45, 0.48)),
+            _full_candle(self.OPEN - 1, ask=0.40, bid=0.45),
+        ]
+
+    def _after(self) -> list[dict]:
+        """Hours after the window, the first ending one second after its end:
+        a trade, a failure and an anomaly."""
+        return [
+            _full_candle(self.CLOSE + 1, volume=9.0),
+            _full_candle(self.CLOSE + self.HOUR, ask_ohl=(0.50, 0.45, 0.48)),
+            _full_candle(self.CLOSE + 2 * self.HOUR, ask=0.40, bid=0.45),
+        ]
+
+    def _worker(self, monkeypatch, served: list[dict]) -> tuple[list[dict], dict, dict]:
+        """The worker's candles, integrity failures and data anomalies when the
+        candle reader serves `served` for the window."""
+        monkeypatch.setattr(backtester, "fetch_candlesticks",
+                            lambda *_a, **_k: copy.deepcopy(served))
+        failures, anomalies = {}, {}
+        out = backtester._fetch_projected_candles(
+            MagicMock(), "T", self.OPEN, self.CLOSE, True, check_out=failures,
+            anomaly_out=anomalies, market_open=self.MARKET_OPEN)
+        return out, failures, anomalies
+
+    @pytest.mark.parametrize("wider", ["at the start", "at the end", "at both ends"])
+    def test_a_wider_file_gives_what_a_file_of_just_the_window_gives(self, monkeypatch,
+                                                                     wider):
+        exact = self._worker(monkeypatch, self._inside())
+        served = ((self._before() if wider != "at the end" else []) + self._inside()
+                  + (self._after() if wider != "at the start" else []))
+        assert self._worker(monkeypatch, served) == exact
+        # Not vacuous: kept whole, the outside hours would add candles and
+        # findings
+        assert len(_project_candles(served, window_open=self.OPEN)) > len(exact[0])
+        assert (len(market_details.check_candles(served))
+                > len(market_details.check_candles(self._inside())))
+
+    def test_a_file_of_just_the_window_reads_as_it_did_before_the_cut(self, monkeypatch):
+        inside = self._inside()
+        out, failures, anomalies = self._worker(monkeypatch, inside)
+        # What the worker made of the whole file before it cut anything
+        old = _project_candles(inside, window_open=self.OPEN, market_open=self.MARKET_OPEN)
+        assert repr(out) == repr(old)
+        old_failures, old_anomalies = market_details.split_candle_findings(
+            market_details.check_candles(inside, ticker="T"))
+        limit = backtester.INTEGRITY_MAX_EXAMPLES
+        assert failures == {"T": (len(old_failures), old_failures[:limit])}
+        assert anomalies == {"T": (len(old_anomalies), old_anomalies[:limit])}
+        # Every candle of the window, both ends included; the one ending at
+        # its start reads -1, as does the quiet first hour after it
+        assert [c["ts"] for c in out] == [c["ts"] for c in inside]
+        assert [c["moved_ts"] for c in out] == [
+            -1, -1, self.OPEN + 2 * self.HOUR, self.OPEN + 3 * self.HOUR,
+            self.OPEN + 4 * self.HOUR, self.CLOSE]
+        # The failing hour's YES ask high is below both its open and its close
+        assert failures["T"][0] == 2 and anomalies["T"][0] == 1
+
+
+class TestAWiderCandleCacheChangesNoBacktest:
+    """The same backtest from a later start date, run once on a candle cache
+    whose files an earlier backtest saved (wider than this run's requests)
+    and once on a cache whose files cover exactly its own requests, buys the
+    same trades and draws the same equity curve. The wider files hold a
+    large traded volume in the 24 hours before the first checkpoint, before
+    this run's window opens, which the modeled order book would read; it
+    never reaches the run. Through the real historical.fetch_candlesticks
+    and its cache files, with Kalshi's candle endpoint stubbed: the run on
+    the wider cache asks Kalshi nothing, its files being served whole."""
+
+    _EARLY = date(2025, 12, 29)   # the earlier backtest's start date, a Monday
+    _LATE = date(2026, 1, 5)      # this backtest's start date, a Monday
+
+    @staticmethod
+    def _markets() -> list[dict]:
+        """The time-series fixture's two markets, both opened weeks before
+        either start date."""
+        markets = _time_series_markets()
+        for m in markets:
+            m["open_time"] = "2025-12-01T00:00:00+00:00"
+        return markets
+
+    @classmethod
+    def _served(cls, ticker: str) -> list[tuple[int, str, str, str | None]]:
+        """The hours Kalshi's endpoint holds for a market: (hour end, YES ask
+        close, YES bid close, volume; None for an hour with no volume)."""
+        ask, bid = {"SA": ("0.30", "0.28"), "SB": ("0.60", "0.58")}[ticker]
+        return [
+            # Inside the earlier backtest's window only
+            (_at(cls._EARLY, 9), ask, bid, "50"),
+            # In the 24 hours before the later run's first checkpoint (Monday
+            # 09:00 Pacific, 17:00 UTC), but before its window opens (00:00 UTC)
+            (_at(cls._LATE, 0) - 4 * 3600, ask, bid, "400"),
+            # The first checkpoint's quote, inside both windows, its volume unread
+            (_at(cls._LATE, 9), ask, bid, None),
+        ]
+
+    def _endpoint(self, calls: list[tuple]):
+        """Kalshi's candle endpoint: the market's hours inside the window asked for."""
+        def endpoint(_client, path, **params):
+            ticker = path.split("/")[-2]
+            start, end = params["start_ts"], params["end_ts"]
+            calls.append((path, start, end))
+            body = {"candlesticks": [
+                {"end_period_ts": t, "yes_ask": {"close": ask}, "yes_bid": {"close": bid},
+                 **({} if volume is None else {"volume": volume})}
+                for t, ask, bid, volume in self._served(ticker) if start <= t <= end]}
+            return SimpleNamespace(status=200, data=json.dumps(body).encode())
+        return endpoint
+
+    def _setup(self, monkeypatch) -> list[tuple]:
+        """Stub the settled markets and the endpoint; the calls the endpoint gets."""
+        calls: list[tuple] = []
+        monkeypatch.setattr(backtester, "fetch_all_settled_markets",
+                            lambda *a, **k: self._markets())
+        monkeypatch.setattr(historical, "_signed_raw_get", self._endpoint(calls))
+        monkeypatch.setattr(historical.time, "sleep", lambda _s: None)
+        return calls
+
+    @staticmethod
+    def _run(monkeypatch, folder, start: date):
+        """One backtest from `start` with a depth model, on the candle cache in `folder`."""
+        monkeypatch.setattr(historical, "_CANDLES_DIR", folder)
+        return run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
+                                  start_date=start, initial_balance=1000.0, sweep=False,
+                                  depth_model=_walk_model()).primary
+
+    @staticmethod
+    def _saved(folder, ticker: str) -> dict:
+        """A market's saved candle file."""
+        return historical._load_gz_json_cache(
+            folder / f"{ticker}{historical._CANDLE_FILE_SUFFIX}")
+
+    def test_the_same_trades_and_curve_on_a_wider_cache(self, monkeypatch, tmp_path):
+        calls = self._setup(monkeypatch)
+        wide, exact = tmp_path / "wide", tmp_path / "exact"
+        late_open = backtester._day_start_ts(self._LATE)
+        # The earlier backtest saves wider files
+        self._run(monkeypatch, wide, self._EARLY)
+        for ticker in ("SA", "SB"):
+            saved = self._saved(wide, ticker)
+            assert saved["open_ts"] == backtester._day_start_ts(self._EARLY)
+            assert [c["ts"] < late_open for c in saved["candles"]] == [True, True, False]
+        calls.clear()
+        on_wide = self._run(monkeypatch, wide, self._LATE)
+        # Served whole from the wider files: Kalshi is asked nothing
+        assert calls == []
+        on_exact = self._run(monkeypatch, exact, self._LATE)
+        assert calls and {start for _path, start, _end in calls} == {late_open}
+        for ticker in ("SA", "SB"):
+            assert self._saved(exact, ticker)["open_ts"] == late_open
+        assert len(on_exact.trades) == 1
+        assert [astuple(t) for t in on_wide.trades] == [astuple(t) for t in on_exact.trades]
+        pd.testing.assert_frame_equal(on_wide.equity_df, on_exact.equity_df,
+                                      check_exact=True)
+        # The 24-hour volume inside the window is unread, so the trade fills
+        # at the top of the book; the wider files' 400 contracts before the
+        # window would have given it a modeled book to walk
+        assert not on_wide.trades[0].book_walked
+
+    def test_the_parallel_fetch_hands_back_the_same_candles(self, monkeypatch, tmp_path):
+        self._setup(monkeypatch)
+        wide, exact = tmp_path / "wide", tmp_path / "exact"
+        markets = {m["ticker"]: m for m in self._markets()}
+        monkeypatch.setattr(historical, "_CANDLES_DIR", wide)
+        _fetch_candles_parallel(MagicMock(), markets, self._EARLY, True)
+        from_wide = _fetch_candles_parallel(MagicMock(), markets, self._LATE, True)
+        monkeypatch.setattr(historical, "_CANDLES_DIR", exact)
+        from_exact = _fetch_candles_parallel(MagicMock(), markets, self._LATE, True)
+        # Ticker by ticker: the workers finish in any order
+        assert {t: repr(from_wide[t]) for t in markets} == {
+            t: repr(from_exact[t]) for t in markets}
+        assert all(len(series) == 1 for series in from_exact.values())
 
 
 class TestFetchCandlesParallel:
@@ -12460,6 +12719,11 @@ class TestTheBacktestFindsNoSameTitlePair:
 _SS1_START = date(2026, 1, 1)
 
 
+def _ss1_keep(m: dict) -> bool:
+    """The backtest's eligibility test at _SS1_START, as both passes take it."""
+    return _can_ever_enter(m, _SS1_START)
+
+
 def _ss1_record(ticker, event_ticker, title, *, subtitle="", event_title="",
                 close="2026-02-20", eligible=True):
     """A cached-shape market record; `eligible=False` spans no Monday."""
@@ -12626,9 +12890,10 @@ class TestGroupableSubset:
 
     @staticmethod
     def _subset(markets):
+        keep = _ss1_keep
         index = backtester._index_eligible_keys(
-            markets, _SS1_START, backtester._OutcomeLabelTally())
-        return backtester._materialize_groupable(markets, _SS1_START, index)
+            markets, keep, backtester._OutcomeLabelTally())
+        return backtester._materialize_groupable(markets, keep, index)
 
     @staticmethod
     def _patch(monkeypatch, corpus):
@@ -12859,19 +13124,21 @@ class TestGroupableSubset:
         assert [m["ticker"] for g in _old_group_by_normalized_title(second).values()
                 for m in g] == ["A", "B", "C"]
         corpus = _DriftingCorpus(first, second)
+        keep = _ss1_keep
         index = backtester._index_eligible_keys(
-            corpus, _SS1_START, backtester._OutcomeLabelTally())
+            corpus, keep, backtester._OutcomeLabelTally())
         assert index.keep == bytes([1, 1, 0])
         with pytest.raises(RuntimeError, match="eligible record 2 is 'C'"):
-            backtester._materialize_groupable(corpus, _SS1_START, index)
+            backtester._materialize_groupable(corpus, keep, index)
 
     def test_the_count_mismatch_names_both_counts(self):
         first = [_ss1_record("A", "EA-1", "Q"), _ss1_record("B", "EB-1", "Q")]
         corpus = _DriftingCorpus(first, first[:1])
+        keep = _ss1_keep
         index = backtester._index_eligible_keys(
-            corpus, _SS1_START, backtester._OutcomeLabelTally())
+            corpus, keep, backtester._OutcomeLabelTally())
         with pytest.raises(RuntimeError, match="found 2 eligible markets and the second 1"):
-            backtester._materialize_groupable(corpus, _SS1_START, index)
+            backtester._materialize_groupable(corpus, keep, index)
 
     def test_drift_among_ineligible_records_is_not_a_misalignment(self, monkeypatch):
         # Positions are counted among ELIGIBLE records only, so a second walk
@@ -13019,8 +13286,8 @@ class TestPrepareCandidatesOverASettledCorpus:
         corpus = self._corpus(tmp_path, template)
         real_index = backtester._index_eligible_keys
 
-        def index_then_replace(markets, start_date, census):
-            index = real_index(markets, start_date, census)
+        def index_then_replace(markets, keep, census):
+            index = real_index(markets, keep, census)
             self._corpus(tmp_path, [m for m in template if m["ticker"] != "SB"])
             return index
 
@@ -31127,9 +31394,19 @@ class TestRunBacktestSkipClosing:
     makes no trade when its earlier market is worded "by February 1" (5 days
     7 hours later, and Jan 26 is the window's only Monday), and one when
     worded "by February 4" (8 days 7 hours; that window also reaches Feb 2,
-    2 days 7 hours before, which the rule removes)."""
+    2 days 7 hours before, which the rule removes). The fixture's quotes are
+    on a candle inside the run's own candle window, at 09:00 UTC on Jan 26,
+    since the backtest reads no candle from before its start date."""
 
     _START = date(2026, 1, 20)
+
+    @staticmethod
+    def _candles() -> dict[str, list[dict]]:
+        """The time-series fixture's quotes on one candle per market, ending
+        at 09:00 UTC on Jan 26, before that Monday's checkpoint."""
+        moment = _at(date(2026, 1, 26), 9)
+        return {"SA": [_candle(moment, _PARITY_PA, _PARITY_NA)],
+                "SB": [_candle(moment, _PARITY_PB, _PARITY_NB)]}
 
     @staticmethod
     def _markets(deadline: date) -> list[dict]:
@@ -31142,7 +31419,7 @@ class TestRunBacktestSkipClosing:
 
     def _patch(self, monkeypatch, deadline: date) -> None:
         markets = self._markets(deadline)
-        candles = _parity_candles()
+        candles = self._candles()
         monkeypatch.setattr(backtester, "fetch_all_settled_markets", lambda *a, **k: markets)
         monkeypatch.setattr(backtester, "fetch_candlesticks",
                             lambda _c, ticker, *a, **k: candles[ticker])

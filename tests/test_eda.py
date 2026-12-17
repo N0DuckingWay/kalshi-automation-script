@@ -1137,6 +1137,15 @@ class TestInventory:
         assert rows["event_titles.json"]["description"] == \
             eda.INVENTORY_DESCRIPTIONS["event_titles.json"]
 
+    def test_the_pair_database_s_corpus_has_its_own_line(self):
+        # The fetch names each corpus after its download filter's name
+        pair_data = (f"settled_markets_{config.PAIR_DATA_START_DATE}_"
+                     f"{config.PAIR_DATA_PREFILTER_TAG}_nomve.jsonl.gz")
+        assert eda._describe(pair_data, False) == eda.INVENTORY_PAIR_DATA_CORPUS_DESCRIPTION
+        assert str(config.PAIR_DATA_START_DATE) in eda.INVENTORY_PAIR_DATA_CORPUS_DESCRIPTION
+        assert eda._describe("settled_markets_2026-01-01_checkpoint-v3_nomve.jsonl.gz",
+                             False) == eda.INVENTORY_CORPUS_DESCRIPTION
+
     def test_the_depth_folder_is_one_scandir_pass(self, tmp_path, monkeypatch):
         self._tree(tmp_path)
         calls = []

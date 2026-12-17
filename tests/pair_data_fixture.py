@@ -5,7 +5,8 @@ Last edited by: Zachary Hoffman
 
 Purpose:
     Writes the test pair database: a small SQLite file in the pair database's
-    own layout (kalshi_betting/pair_db.py's create_layout), so tests can read
+    own layout (kalshi_betting/pair_db.py's create_tables and finish_layout,
+    the two steps its writer runs), so tests can read
     a realistic one without building a real one. A pair here is a time-series
     pair: YES on contract A, whose wording states the earlier deadline, and NO
     on contract B, the later one. It holds four pairs of eight contracts, one
@@ -45,8 +46,12 @@ Purpose:
     each contract's fee multiplier) and break-even follow from the quotes;
     both mid spreads come from config.time_series_mid_spread; a movement is
     the value at the hour minus the value one window earlier; a volume sums
-    the candles in the window. Hours to deadline are measured to the start
-    (00:00 UTC) of the day after the stated deadline, this file's own choice.
+    the candles in the window; a pair is buyable when both YES asks lie
+    within config.PAIR_FEATURE_QUOTE_RANGE, neither quote is crossed, the
+    Kelly gate's mid spread is above 0 and cost plus fee is below $1. Hours
+    to deadline are measured to the start (00:00 UTC) of the day after the
+    stated deadline, the moment pair_features.deadline_end_ts gives, worked
+    out separately here so the tests can check one against the other.
     The one-hot columns are named here as leg, kind and Kalshi's label in
     lower case (a_cat_crypto, b_tag_spacex), one for every category and tag
     some pair's contract carries, and every pair has its one-hot row. The
@@ -57,10 +62,11 @@ Purpose:
 
 Dependencies:
     Imports kalshi_betting.config (the format, the start date, the windows,
-    the quote age limit, the fee and mid-spread formulas, PRICE_EPSILON),
-    pair_db (create_layout, OnehotColumn, the meta keys), pair_features (the
-    snapshot column names, model_input_columns) and scanner (the pair
-    finder's grouping key). tests/conftest.py imports it for the
+    the quote age limit, the buyable quote range, the fee and mid-spread
+    formulas, PRICE_EPSILON),
+    pair_db (create_tables, finish_layout, OnehotColumn, the meta keys),
+    pair_features (the snapshot column names, model_input_columns) and
+    scanner (the pair finder's grouping key). tests/conftest.py imports it for the
     pair_data_db fixture, and the tests import it to compare what they read
     with what was written.
 
@@ -317,10 +323,22 @@ META_VALUES: dict[str, str] = {
     "impossible": "1",
     "deadline_unread": "2",
     "same_day_deadlines": "1",
-    "never_open_together": "3",
+    "duplicate": "2",
+    "no_close_time": "0",
+    "no_settlement_time": "1",
+    "bad_result": "0",
     "no_candles": "1",
+    "never_open_together": "3",
     "reordered_from_raw_list": "1",
     "grouped_records": "21",
+    "corpus_file": "settled_markets_2024-01-01_pair-data-v1_nomve.jsonl.gz",
+    "corpus_assembled_at": "2025-07-01T11:40:00Z",
+    "archive_cutoff": "2025-05-01T00:00:00Z",
+    "corpus_records": "180",
+    "eligible_records": "40",
+    "groups": "6",
+    "potential_pairs": "14",
+    "candle_fill_failures": "1",
     "peak_memory_mib": "143",
 }
 
@@ -461,7 +479,7 @@ def _volume(contract: Contract, hour: int, seconds: int) -> float | None:
 def _deadline_ts(day: date) -> int:
     """
     The instant this file measures hours to a stated deadline to: 00:00 UTC
-    on the day after it.
+    on the day after it, the moment pair_features.deadline_end_ts gives.
 
     Args:
         day (date): The stated deadline.
@@ -471,6 +489,20 @@ def _deadline_ts(day: date) -> int:
     """
     after = day + timedelta(days=1)
     return int(datetime(after.year, after.month, after.day, tzinfo=UTC).timestamp())
+
+
+def _in_quote_range(quote: _Quote) -> bool:
+    """
+    Whether a quote's YES ask lies within config.PAIR_FEATURE_QUOTE_RANGE.
+
+    Args:
+        quote (_Quote): The quote.
+
+    Returns:
+        bool: True when it does.
+    """
+    low, high = config.PAIR_FEATURE_QUOTE_RANGE
+    return low - config.PRICE_EPSILON <= quote.yes_ask <= high + config.PRICE_EPSILON
 
 
 def _not_crossed(quote: _Quote) -> bool:
@@ -489,7 +521,9 @@ def _not_crossed(quote: _Quote) -> bool:
 def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None]]:
     """
     Work out a pair's hourly rows: every whole hour from the first both
-    contracts have a candle, up to but not including the first of their closes.
+    contracts have a candle, up to but not including the first of their
+    closes and settlements (every contract here settles after it closes, so
+    that is the first close).
 
     Args:
         a (Contract): Contract A (the earlier stated deadline).
@@ -500,7 +534,7 @@ def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None
             name of pair_features.SNAPSHOT_COLUMNS.
     """
     start = max(a.candles[0].ts, b.candles[0].ts)
-    end = min(a.close_ts, b.close_ts)
+    end = min(a.close_ts, b.close_ts, a.settlement_ts, b.settlement_ts)
     rows = []
     for hour in range(start, end, _HOUR):
         qa, qb = _quote(a, hour), _quote(b, hour)
@@ -542,6 +576,7 @@ def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None
         row["b_hours_to_deadline"] = (_deadline_ts(b.stated_deadline) - hour) / _HOUR
         row["buyable"] = int(
             qa is not None and qb is not None and _not_crossed(qa) and _not_crossed(qb)
+            and _in_quote_range(qa) and _in_quote_range(qb)
             and spreads["gate_mid_spread"] > config.PRICE_EPSILON
             and row["break_even"] < 1.0 - config.PRICE_EPSILON)
         assert set(row) == {"ts", *pair_features.SNAPSHOT_COLUMNS}
@@ -620,8 +655,11 @@ def write_pair_data_fixture(path: Path) -> Path:
     names = tuple(column.name for column in columns)
     conn = sqlite3.connect(path)
     try:
-        # The pair database's one definition of its tables and views
-        pair_db.create_layout(conn, columns)
+        # The pair database's one definition of its tables and views, made
+        # in the same two steps its writer runs: the tables whose columns are
+        # fixed, then the one-hot table, the time index and both views
+        pair_db.create_tables(conn)
+        pair_db.finish_layout(conn, columns)
         with conn:
             conn.executemany(
                 "INSERT INTO contracts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
