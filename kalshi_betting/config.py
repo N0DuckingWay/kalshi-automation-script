@@ -1416,7 +1416,10 @@ PAIR_DATA_START_DATE = date(2024, 1, 1)
 # changes: a filter made looser under the old name would be served a cached
 # list missing the markets it now keeps. A new name makes the next backtest
 # run put those settled markets together again in full from the cached day
-# files (about 3 hours), so the rename stays a person's decision: tests/test_potential_pairs.py's
+# files (the first time, on 17 December 2026, it took about 33 minutes while
+# also downloading every archive day file again and looking up 843,310 event
+# titles),
+# so the rename stays a person's decision: tests/test_potential_pairs.py's
 # TestTheDownloadFilterName pins one SHA-256 over the code of
 # _could_ever_pair and of every scanner function and table it reaches
 # (comments and docstrings left out) beside this name, and fails on any

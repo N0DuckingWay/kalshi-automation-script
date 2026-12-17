@@ -10763,9 +10763,8 @@ def _candles_in_window(candles: list[dict], open_ts: int, close_ts: int) -> list
     Keep only the candles of one candle request's window: those ending from its start to its end.
 
     A candle's "ts" is the end of its hour, in Unix seconds. A candle is kept
-    when open_ts <= ts <= close_ts, both ends included, as Kalshi's archive
-    endpoint returns them for a request (the measurement, and what is not
-    yet measured for the live endpoint, are in
+    when open_ts <= ts <= close_ts, both ends included, as both of Kalshi's
+    candle endpoints return them for a request (measured; see
     docs/claude/known-gotchas/backtest-data.md). A saved file can be wider
     than a request, because historical.fetch_candlesticks serves a file
     whose window covers the request whole, and a backtest with an earlier
