@@ -4420,8 +4420,12 @@ class TestTimeSeriesKellyParity:
         # live_portfolio
         # eda is reporting only (the backtest's Data page): khat_view imports
         # backtester and dashboard inside the function, and nothing imports eda
+        # model_page is reporting only (the Models page): it imports backtester
+        # and dashboard at module level to read the models' results and work
+        # out the same money figures the backtest page shows, and nothing
+        # imports it yet
         band_readers = {"config", "backtester", "backtest", "dashboard", "live_portfolio",
-                        "live_dashboard", "eda"}
+                        "live_dashboard", "eda", "model_page"}
         names = {m.name for m in pkgutil.iter_modules(kalshi_betting.__path__)}
         # A rename must fail here, not silently shrink the allowlist
         assert band_readers <= names, band_readers - names

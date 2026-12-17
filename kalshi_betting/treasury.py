@@ -18,8 +18,10 @@ Dependencies:
     (api_call_with_retry) and historical (cache helpers). Imported by
     backtest (load_risk_free_rates), dashboard (RiskFreeRates,
     SOURCE_CACHE, day_numbers), live_portfolio (RiskFreeRates, for the Live
-    trading tab's ratios) and live_dashboard (load_risk_free_rates,
-    RiskFreeRates, SOURCE_CACHE), the last two only reading.
+    trading tab's ratios), live_dashboard (load_risk_free_rates,
+    RiskFreeRates, SOURCE_CACHE) and model_page (RiskFreeRates, only as the
+    type of the yields the Models page is handed), the last three only
+    reading.
 
 Notes:
     Cash-management bills are filtered out. A date before the first auction

@@ -1,0 +1,2151 @@
+"""
+File: model_page.py
+Author: Zachary Hoffman
+Last edited by: Claude
+
+Purpose:
+    The Models page: a reporting-only look at how four kinds of model (Logit,
+    Random forest, XGBoost and Neural network), each forecasting the chance
+    that a time-series pair pays $1, did against the saved live settings on
+    the backtest's history. The backtest will test every model month by month
+    and keep the results as one backtester.ModelResults (only the tests'
+    fixture builds one so far); build_model_page() turns that object into one
+    self-contained HTML file.
+
+    The page has six sections. The first, "Models and your saved settings",
+    has two menus, From (the first day of a tested month) and Rows (all
+    hours, or only the Monday 9am hours the backtest buys at), a table with a
+    column for each model and for the saved settings (the forecast scores
+    first, then the money a replay of each column made), notes under the
+    table that say what was counted and what every column ran with, and two
+    charts side by side (account value and profit). Below it come "Hourly
+    entry check" (would each model have bought a pair at some hour, and did
+    those pairs pay), "Calibration" (each model's forecast against how often
+    its pairs paid, as a chart), "Top 20 input columns" (what each model
+    leaned on most), "By month" (how each month's model did and what it
+    trained on, and the pairs left out of training) and "How to read this
+    page" (plain notes, the final model files and the kinds of model with no
+    results). A page with no results, results of the wrong shape or no tested
+    month says so in words.
+
+    build_model_page() never raises and never changes the results it is
+    given. A section that cannot be built gives one warning line in its place
+    while the others still draw, and a page that cannot be written leaves any
+    earlier page as it was.
+
+    Nothing calls build_model_page() yet: the backtest will build the page
+    after its own, and the dashboard's Models tab will show it.
+
+Dependencies:
+    The standard library, backtester (the results' classes and
+    model_results_problems, the one check of their shape), config (the model
+    constants and the pinned chart library), dashboard (_point_kpis, the one
+    definition of the money figures: trades, win rate, return, end value, max
+    drawdown, Sharpe and Sortino ratios), glossary (the Terms link and
+    section) and treasury (RiskFreeRates, the Treasury bill yields the two
+    ratios subtract). plotly.graph_objects is imported inside one function
+    (_plotly), not at the top of the module, so a failed import is caught for
+    one build and a test can stand in for it; dashboard loads plotly anyway.
+    It imports no module that places orders, serves the dashboard or trains a
+    model. Only backtest.py will import it.
+
+Notes:
+    - The figures are never worked out here, except for the profit chart's
+      percent (a replay's value over its first value) and the page's text.
+      The forecast scores are read from the results; the money figures come
+      from each column's replay through dashboard._point_kpis, the function
+      the backtest page uses, so the two pages define them once.
+    - The two row sets ("all" hours and "monday") hold the same replays, so
+      the money rows and the charts depend on the From menu alone; only the
+      forecast rows and the "Counted" line change with Rows.
+    - Every view and every From month's charts are written into the page, and
+      all but the default are hidden. The page's one script only switches
+      them: it writes the hidden attribute, never text, and asks Plotly to
+      resize the charts it reveals (a chart drawn while hidden has no width).
+      Without the script, or without Plotly, the default view still shows.
+    - A chart gets plain Python lists, never numpy arrays: plotly 6 would
+      write an array as base64 text, which the older Plotly the page loads
+      from the CDN (config.LIVE_DASHBOARD_PLOTLY_URL) cannot read.
+    - Every string that comes from the results is escaped wherever it lands,
+      a title attribute and Plotly's text included.
+    - The page is written beside its final name and renamed into place, in a
+      folder that must already exist.
+    - The six sections are the rows of _SECTIONS, in page order, each with
+      the id and heading its SEC_* and HEADING_* constants give. Only the
+      first has menus; the rest are plain tables, notes and one chart. A
+      page with no tested month builds only the sections marked
+      without_views: the first (which says no month was tested) and the last
+      (which still lists the kinds of model with no results).
+    - To add a section: write build(ctx, reg) -> str, add its _Section to
+      _SECTIONS in page order and, if it has no use for a page with no
+      tested month, leave without_views False.
+"""
+import html
+import json
+import logging
+import math
+import numbers
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from . import backtester, config, dashboard, glossary, treasury
+
+# ─── Page text ────────────────────────────────────────────────────────────────
+
+PAGE_TITLE = "Models"
+NOT_AVAILABLE = "n/a"
+FACTS_SEPARATOR = " · "
+FACTS_DATA = "Data through {day}"
+FACTS_TRAINED = "trained {moment} UTC"
+FACTS_FIRST = "first tested month {month}"
+NO_RESULTS = "There are no model results yet, so there is nothing to show."
+BAD_SHAPE = ("The saved model results do not have the shape this page expects, so it shows "
+             "nothing. Problems found: {total}.")
+BAD_SHAPE_MORE = "{more} more are not listed."
+BAD_SHAPE_LISTED = 5
+PAGE_FAILED = "The page could not be put together ({reason})."
+SECTION_FAILED = "The {section} section could not be built ({reason})."
+CHARTS_UNAVAILABLE = "the chart library could not be loaded"
+CHARTS_FAILED = "The charts from {month} could not be drawn ({reason})."
+NOTHING_TESTED = "No month was tested, so there are no results to compare."
+NOT_TRAINED_HEADERS = ("Model", "Why it has no results")
+
+# The sections, in page order: each has an id ("sec-<id>") and a heading. All
+# six are listed here so each id and heading has one definition; _SECTIONS says
+# which of them the page builds
+SEC_COMPARE, HEADING_COMPARE = "compare", "Models and your saved settings"
+SEC_ENTRY, HEADING_ENTRY = "entry", "Hourly entry check"
+SEC_CALIBRATION, HEADING_CALIBRATION = "calibration", "Calibration"
+SEC_INPUTS, HEADING_INPUTS = "inputs", "Top 20 input columns"
+SEC_MONTHS, HEADING_MONTHS = "months", "By month"
+SEC_NOTES, HEADING_NOTES = "notes", "How to read this page"
+
+# The menus. The first From month is the default and is marked as covering
+# every tested month; the row sets' words follow config.MODEL_ROW_SETS
+FROM_LABEL = "From"
+ROWS_LABEL = "Rows"
+FROM_ALL_SUFFIX = " (all tested months)"
+ROW_LABELS = {"all": "All hours", "monday": "Mondays 9am"}
+ROWS_HELP = ("All hours counts every hour in which a pair could be bought (a fixed-rate sample "
+             "of those hours). Mondays 9am counts only the weekly Monday 9am Pacific hour the "
+             "backtest buys at.")
+
+# The metrics table
+METRIC_HEADER = "Metric"
+SAVED_MARK = " (saved)"
+SAVED_READ = "Your saved settings, read {day}"
+SAVED_TRADES_MODEL = "Your saved settings trade this model"
+RANGE_TITLE = "90% range: {low} to {high}, from resampling whole events"
+NO_RANGE_TITLE = "No 90% range: too few events"
+PRECISION_MISSING = "{na}: the forecast never said buy in these hours"
+NO_FIGURE = "{na}: not enough rows"
+
+# The notes under the table
+HOW_COUNTED = ("The forecast rows count the hours of the Rows menu. Each model's forecast comes "
+               "from a model trained only on earlier pairs (walk-forward testing, explained "
+               "under How to read this page).{saved} Precision and Recall count an hour as one "
+               "the forecast would buy when it beats the pair's break-even, its cost plus fee. "
+               "Hover over a forecast figure to see its 90% range.")
+# Added to the line above when the saved settings have a column of their own
+HOW_COUNTED_SAVED = (" The saved settings' column is scored on the chance those settings "
+                     "forecast, not on a trained model.")
+MONEY_ROWS_FIXED = ("The money rows, Trades to Sortino ratio, come from each column's replay "
+                    "from the From month on, so they do not change with Rows.")
+COUNTED = "Counted: {rows} from {events}."
+COUNTED_WHY = ("Pairs on one event settle together, so the events, not the rows, are the "
+               "number of separate outcomes behind each figure.")
+NO_ROWS_COUNTED = "No rows counted in this view, so every forecast figure is n/a."
+SETTINGS_HEAD = "Every column ran with these settings."
+# Where kept_settings["source"] says the settings came from, in words
+SETTINGS_SOURCES = {
+    "saved live defaults": "your saved live settings",
+    "the run's own": "this backtest run's own choices (no saved live settings were used)",
+}
+SAVED_BAND_NOTE = ("The last column is your saved settings as they were on {day} (not as they "
+                   "are now); it trades with the same size cap, rebalancing and exclusions "
+                   "as the models.")
+SAVED_MODEL_NOTE = ("{model} is your saved model. Its money rows replay each month's "
+                    "walk-forward model (see How to read this page), not the saved model "
+                    "file, which was trained on later data.")
+SAVED_MODEL_MISSING = ("Your saved settings trade the {model} model, which has no results here. "
+                       "Reason: {why}")
+NOTHING_SAVED = ("No live settings are saved, so there is no saved-settings column. Save them "
+                 "on the Trading tab, and the next full backtest adds a column for them.")
+TBILL_NET = ("Sharpe and Sortino are net of the 8-week Treasury bill yield on the money in open "
+             "trades.")
+TBILL_NONE = ("Sharpe and Sortino are not net of any Treasury bill yield: no rates were "
+              "available.")
+
+# Under each month's charts
+SET_ASIDE_NONE = "From {start}, the 14-day settlement rule set aside no pairs."
+SET_ASIDE_ONE = ("From {start}, the 14-day settlement rule set aside 1 pair: its later "
+                 "deadline plus 14 days falls after the last day of data ({end}), so it has "
+                 "not settled for certain.")
+SET_ASIDE_MANY = ("From {start}, the 14-day settlement rule set aside {pairs:,} pairs: their "
+                  "later deadline plus 14 days falls after the last day of data ({end}), so "
+                  "they have not all settled.")
+SET_ASIDE_SAVED = "Your saved settings would have made {trades} in them."
+SET_ASIDE_MODEL = ("The models are tested only on the pairs the rule keeps, so there is no "
+                   "saved-settings count.")
+CHARTS_START = ("Every line starts with nothing held on the first day of the month, from the "
+                "same starting value.")
+PROFIT_MISSING = "Profit is not drawn for {columns}: its account started with no money."
+
+# The lower sections: what a section says when a kind of model has nothing in it
+NO_FIGURES_FOR = "No {what} for {models}."
+
+# The hourly entry check
+ENTRY_EMPTY = "No hourly entry check was saved for any model, so there is nothing to show here."
+ENTRY_LEAD = ("The replays behind the money rows buy new pairs only at the weekly Monday 9am "
+              "checkpoint, but a live run looks at the market every hour. This check goes "
+              "through every pair of the tested months hour by hour and asks whether each "
+              "model's forecast ever beat the pair's break-even (its cost plus fee), and "
+              "whether the pairs it would have bought paid.")
+ENTRY_SETS = (("all", "All pairs"),
+              ("monday_eligible", "Open at a Monday 9am checkpoint"),
+              ("short_lived", "Open only between checkpoints"))
+ENTRY_HEADERS = ("Model", "Which pairs", "Pairs", "Events", "Would buy", "Of those, paid",
+                 "Of those, % paid", "Mean forecast")
+ENTRY_TIPS = {
+    2: "The pairs of the tested months in this group.",
+    3: "The events those pairs belong to. Pairs on one event settle together.",
+    4: "The pairs with an hour in which the forecast beat the pair's break-even, its cost "
+       "plus fee.",
+    5: "Of the pairs it would have bought, how many paid $1.",
+    6: "The pairs that paid divided by the pairs it would have bought. n/a when it would "
+       "have bought none.",
+    7: "The average forecast at each bought pair's first hour that beat break-even. n/a "
+       "when it would have bought none.",
+}
+ENTRY_NOTE = ("A pair counts once, at the first hour whose forecast beat its break-even. Of "
+              "those, % paid is the number of pairs that paid divided by the number it would "
+              "have bought, so it differs from the Share paid row at the top of the page, "
+              "which counts every hour of its view. Mean forecast is the average forecast at "
+              "those first hours: a model that forecasts fairly has a Mean forecast close to "
+              "the share of those pairs that paid. Pairs open at some Monday 9am checkpoint are the ones the replays "
+              "could buy; the rest were open only between checkpoints. One event's pairs can "
+              "fall in both groups, so the groups' events need not add up to the events of all "
+              "pairs.")
+ENTRY_MISSING = "hourly entry check"
+
+# Calibration
+CALIBRATION_EMPTY = ("No calibration figures were saved for any model, so there is nothing to "
+                     "show here.")
+CALIBRATION_LEAD = ("This calibration curve plots each model's forecast against how often its "
+                    "pairs paid, one point for each tenth of the tested months' sampled hours "
+                    "(the hours the All hours view scores) put in order of forecast: points on "
+                    "the dashed diagonal were forecast fairly, points above it paid more often "
+                    "than forecast and points below it less often.")
+CALIBRATION_HOVER_NOTE = ("Hover over a point to see its rows and the events they come from: a "
+                          "tenth with few events rests on few separate outcomes.")
+CALIBRATION_CHART = "Share paid against forecast, by tenth of the hours"
+CALIBRATION_DIAGONAL = "Forecast equals share paid"
+CALIBRATION_HOVER = ("Forecast %{x:.1%}<br>Share paid %{y:.1%}<br>%{customdata[0]:,} rows from "
+                     "%{customdata[1]:,} events<extra>%{fullData.name}</extra>")
+CALIBRATION_MISSING = "calibration figures"
+
+# The top input columns
+INPUTS_EMPTY = "No input columns were saved for any model, so there is nothing to show here."
+INPUTS_LEAD = ("The 20 input columns each model leaned on most, heaviest first. The names are "
+               "the pair database's own column names, and a weight is the column's share of "
+               "the model's total importance. What a model leaned on is not proof that leaning "
+               "on it paid.")
+INPUTS_RANK = "Rank"
+INPUTS_COLUMN = "Column"
+INPUTS_WEIGHT = "Weight"
+INPUTS_MISSING = "input columns"
+
+# By month
+MONTHS_EMPTY = ("No month-by-month figures were saved for any model, so there is nothing to "
+                "show here.")
+MONTHS_LEAD = ("For each model, the model trained for each tested month, scored on that month's "
+               "own hours, and what it learned from. Calibration events are the newest events "
+               "kept back from its training to calibrate it, and Calibrated says whether it "
+               "was calibrated on them.")
+MONTHS_HEADERS = ("Month", "Accuracy ratio", "Brier score", "Hours scored", "Training pairs",
+                  "Training events", "Calibration events", "Calibrated")
+MONTHS_TIPS = {
+    3: "The hours of the month the model was scored on.",
+    4: "The settled pairs the model learned from.",
+    5: "The events those pairs belong to.",
+    6: "The newest events kept back from training to calibrate the model.",
+    7: "Whether the model was calibrated on its calibration events.",
+}
+MONTHS_MISSING = "month-by-month figures"
+LEFT_OUT_HEADING = "Pairs left out of training"
+LEFT_OUT_EMPTY = "No pairs were left out of any month's training."
+# One column for each of config.MODEL_OUTCOMES: its header and what it means
+LEFT_OUT_COLUMNS = {
+    "yes/yes": ("Both YES", "Both contracts settled YES: the pair pays $1."),
+    "no/no": ("Both NO", "Both contracts settled NO: the pair pays $1."),
+    "no/yes": ("A NO and B YES",
+               "The earlier contract (A) settled NO and the later one (B) YES, so the event "
+               "happened between the two deadlines: the pair pays $0."),
+}
+LEFT_OUT_NOTE = ("For each tested month, these pairs' later deadline passed at least {days} "
+                 "days before the month began, but a contract of the pair had not settled by "
+                 "then, so the month's model could not learn from them. A is the contract "
+                 "with the earlier deadline and B the later one; each pair is counted by how "
+                 "it settled.")
+YES_NO = {True: "Yes", False: "No"}
+
+# How to read this page
+NOTES_WALK = ("Walk-forward testing. A model is trained at the start of each tested month on "
+              "the pairs whose later deadline passed at least {days} days before that month "
+              "began, with both contracts settled. It is calibrated on its newest events, then "
+              "tested on that month's hours only. Every row counts equally, and the rows "
+              "cover only hours in which the pair could be bought.")
+NOTES_MONDAY = ("The Monday checkpoint. The money rows replay the backtest's own simulator, "
+                "which buys new pairs at the weekly Monday 9am Pacific checkpoint. Every "
+                "model column trades from its first tested month, with nothing held before "
+                "the From month.")
+NOTES_EVENTS = ("Few separate outcomes. Pairs on one event settle together, so the models "
+                "learn from few outcomes{about}. Expect modest results and wide ranges.")
+NOTES_EVENTS_ABOUT = " (about {events:,} training events for the latest tested month's model)"
+FINAL_HEADING = "The final model files"
+FINAL_NONE = "No final model file was built."
+FINAL_LEAD = ("A final model file is built the same way as each tested month's model, but at "
+              "the latest date (the last day of data) instead of the start of a month. This "
+              "page lists the files; it does not trade with them.")
+FINAL_HEADERS = ("Model", "File", "Trained (UTC)", "Data through")
+NOT_TRAINED_HEADING = "Models with no results"
+NOT_TRAINED_LEAD = "These kinds of model have no results on this page, for the reason shown."
+
+# ─── Chart looks ──────────────────────────────────────────────────────────────
+
+# Okabe-Ito colours, which stay apart for readers who see colour differently,
+# one for each kind of model in every chart and every month; the saved
+# settings' column is a dark grey dashed line
+_KIND_COLORS = {"logit": "#0072B2", "random_forest": "#E69F00", "xgboost": "#009E73",
+                "neural_network": "#CC79A7"}
+_SAVED_COLOR = "#4d4d4d"
+_INK = "#0b0b0b"
+_GRID = "#e1e0d9"
+_PLOT_CONFIG = {"displaylogo": False, "responsive": True}
+# The plot's height in pixels
+_CHART_HEIGHT = 380
+_MONEY_FORMAT = "%{x|%b %-d, %Y}<br>%{y:$,.0f}<extra>%{fullData.name}</extra>"
+_PROFIT_FORMAT = "%{x|%b %-d, %Y}<br>%{y:.1f}%<extra>%{fullData.name}</extra>"
+# The longest reason shown for a failure
+_REASON_MAX_CHARS = 200
+# The settlement rule's days, as the results' layout states them
+_SETTLE_DAYS = 14
+
+# The class of a table row that begins a group of rows
+_GROUP_START = ' class="group-start"'
+# The most input columns the page lists for a model
+_TOP_COLUMNS = 20
+
+_MONTH_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                "Dec")
+_SCRIPT_ID = "model-page-script"
+
+_CSS = """
+body { font-family: sans-serif; color: #0b0b0b; background: #ffffff; margin: 0;
+       padding: 0 16px 48px 16px; }
+main { max-width: 1200px; margin: 0 auto; }
+[hidden] { display: none !important; }
+h1 { font-size: 26px; margin: 20px 0 4px 0; }
+h2 { font-size: 22px; margin: 40px 0 8px 0; padding-bottom: 8px;
+     border-bottom: 2px solid #E0E0E0; scroll-margin-top: 16px; }
+h3 { font-size: 16px; margin: 16px 0 2px 0; }
+p { font-size: 14px; line-height: 1.4; margin: 6px 0; }
+.note { color: #52514e; font-size: 13px; }
+.warn { background: #fff4d6; border: 1px solid #eda100; padding: 8px 12px;
+        border-radius: 4px; }
+.menus { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 28px;
+         margin: 12px 0 4px 0; }
+.menus label { font-size: 14px; font-weight: bold; margin-right: 8px; }
+.menus select { font-size: 14px; padding: 4px 8px; }
+.scroll { overflow-x: auto; }
+table { font-size: 14px; border-collapse: collapse; margin: 12px 0; width: 100%; }
+caption { text-align: left; color: #52514e; font-size: 13px; padding: 4px 0; }
+th { padding: 6px 12px; text-align: left; background: #E3F2FD; }
+td { padding: 5px 12px; vertical-align: top; border-top: 1px solid #E0E0E0; }
+td.num, th.num { text-align: right; }
+th[title], td[title] { cursor: help; }
+tr.money-start th, tr.money-start td, tr.group-start td { border-top: 2px solid #9e9e9e; }
+th.group { text-align: center; border-left: 1px solid #ffffff; }
+.sub { display: block; font-size: 11px; font-weight: normal; color: #52514e; }
+.chart-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.chart-grid > div { min-width: 0; }
+@media (max-width: 899px) { .chart-grid { grid-template-columns: 1fr; } }
+.chart-one { max-width: 760px; }
+ul.how { margin: 8px 0; padding-left: 22px; }
+ul.how li { font-size: 14px; line-height: 1.4; margin: 6px 0; }
+"""
+
+# The page's one script. It only switches views: it writes the hidden attribute,
+# never any text, and asks Plotly to resize the charts of a view it reveals (a
+# chart drawn while hidden has no width). It still switches views if Plotly did
+# not load; it only skips the resize. It reads the menus once when it starts,
+# so a browser that kept a menu at its old choice still shows the matching
+# view. __CONFIG__ is replaced by the panels the sections registered.
+_SCRIPT = """(function () {
+  var cfg = __CONFIG__;
+  function byId(id) { return document.getElementById(id); }
+  function resize(ids) {
+    if (typeof Plotly === 'undefined' || !Plotly.Plots) { return; }
+    ids.forEach(function (id) {
+      var el = byId(id);
+      if (el) { try { Plotly.Plots.resize(el); } catch (e) { /* a chart that is not drawn */ } }
+    });
+  }
+  function apply(panel) {
+    var chosen = panel.selects.map(function (id) {
+      var el = byId(id);
+      return el ? el.value : '';
+    });
+    panel.views.forEach(function (view) {
+      var div = byId(view.div);
+      if (!div) { return; }
+      var key = view.use.map(function (i) { return chosen[i]; }).join('|');
+      var match = key === view.key.join('|');
+      div.hidden = !match;
+      if (match) { resize(view.charts); }
+    });
+  }
+  cfg.panels.forEach(function (panel) {
+    panel.selects.forEach(function (id) {
+      var el = byId(id);
+      if (el) { el.addEventListener('change', function () { apply(panel); }); }
+    });
+    apply(panel);
+  });
+})();"""
+
+
+# ─── Small helpers ────────────────────────────────────────────────────────────
+
+def _esc(value: Any) -> str:
+    """
+    Escape a value for use as HTML text or inside a double-quoted attribute.
+
+    Args:
+        value (Any): Anything; it is shown as text.
+
+    Returns:
+        str: The text with &, <, > and quotes escaped.
+    """
+    return html.escape(str(value), quote=True)
+
+
+def _plot_text(value: Any) -> str:
+    """
+    Make a name safe to hand to Plotly as a label or hover text.
+
+    Plotly reads a few HTML tags in its labels (bold, line breaks). A column's
+    name can come from the saved settings, so < and > are written as entities,
+    which Plotly shows as the plain characters, and & is written as an entity
+    too so it is read as an ampersand.
+
+    Args:
+        value (Any): The text.
+
+    Returns:
+        str: The text with &, < and > escaped (quotes are left alone).
+    """
+    return html.escape(str(value), quote=False)
+
+
+def _one_line(exc: BaseException) -> str:
+    """
+    Describe an exception on one short line.
+
+    Args:
+        exc (BaseException): The exception.
+
+    Returns:
+        str: "<type>: <first line of its message>", at most _REASON_MAX_CHARS long.
+    """
+    message = str(exc).strip()
+    text = message.splitlines()[0] if message else ""
+    line = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+    return line[:_REASON_MAX_CHARS]
+
+
+def _plotly() -> Any:
+    """
+    Import plotly's graph objects.
+
+    Imported here, not at the top of the module, so a failure to load it is
+    caught for one build (the page then says its charts are unavailable) and a
+    test can stand in for it. The dashboard module loads plotly when it is
+    imported, so this does not keep plotly out of the process.
+
+    Returns:
+        module: plotly.graph_objects.
+    """
+    import plotly.graph_objects as go  # local: only a page that draws charts needs it
+    return go
+
+
+def _real(value: Any) -> float | None:
+    """
+    Read a value as a finite real number.
+
+    Args:
+        value (Any): Anything.
+
+    Returns:
+        float | None: The number as a float, or None for None, a bool, text, a
+            NaN or an infinity.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _is_day(value: Any) -> bool:
+    """
+    Whether a value is a calendar day (a date that carries no time of day).
+
+    Args:
+        value (Any): Anything.
+
+    Returns:
+        bool: True for a datetime.date that is not a datetime.
+    """
+    return isinstance(value, date) and not isinstance(value, datetime)
+
+
+def _month_text(day: date) -> str:
+    """
+    Write a day's month as "Sep 2026" (English, whatever the computer's language).
+
+    Args:
+        day (date): A day.
+
+    Returns:
+        str: The month's short name and the year.
+    """
+    return f"{_MONTH_NAMES[day.month - 1]} {day.year}"
+
+
+def _day_text(day: date, through: Any = None) -> str:
+    """
+    Write a day as "Dec 17", with the year when it is not the data's year.
+
+    Args:
+        day (date): The day.
+        through (Any): The last day of data, or None; the year is left out when
+            the day is in the same year as it.
+
+    Returns:
+        str: For example "Dec 17", or "Dec 17, 2025" when the data's year is not 2025.
+    """
+    text = f"{_MONTH_NAMES[day.month - 1]} {day.day}"
+    if _is_day(through) and through.year == day.year:
+        return text
+    return f"{text}, {day.year}"
+
+
+def _full_day_text(day: date) -> str:
+    """
+    Write a day with its year, as "Dec 17, 2026" (English, whatever the computer's language).
+
+    Args:
+        day (date): A day.
+
+    Returns:
+        str: The day's month name, day of the month and year.
+    """
+    return f"{_MONTH_NAMES[day.month - 1]} {day.day}, {day.year}"
+
+
+def _moment_text(moment: datetime) -> str:
+    """
+    Write a moment as "Dec 17, 2026 15:20", to the minute, in the zone it is held in.
+
+    Args:
+        moment (datetime): A moment; the results hold theirs in UTC.
+
+    Returns:
+        str: The day with its year, then the hour and minute.
+    """
+    return f"{_full_day_text(moment)} {moment.hour:02d}:{moment.minute:02d}"
+
+
+def _noun(count: int, word: str) -> str:
+    """
+    Write a count and its noun, with a thousands comma.
+
+    Args:
+        count (int): The count.
+        word (str): The singular noun.
+
+    Returns:
+        str: For example "1 row" or "45,880 rows".
+    """
+    return f"{count:,} {word}" if count == 1 else f"{count:,} {word}s"
+
+
+def _note(text: str, css: str = "note") -> str:
+    """
+    A paragraph.
+
+    Args:
+        text (str): Its text, escaped here.
+        css (str): Its class: "note" (grey) or "warn" (amber box).
+
+    Returns:
+        str: HTML.
+    """
+    return f'<p class="{css}">{_esc(text)}</p>'
+
+
+def _num_class(index: int, numeric: tuple) -> str:
+    """
+    The class attribute of a cell in a column that may be right-aligned.
+
+    Args:
+        index (int): The column's index.
+        numeric (tuple): The indexes of the columns to right-align.
+
+    Returns:
+        str: ' class="num"' for a numeric column, else "".
+    """
+    return ' class="num"' if index in numeric else ""
+
+
+def _tip(text: str | None) -> str:
+    """
+    The title attribute that gives a cell its hover text.
+
+    Args:
+        text (str | None): The hover text, or None for none.
+
+    Returns:
+        str: ' title="..."' with the text escaped, or "" for none.
+    """
+    return f' title="{_esc(text)}"' if text else ""
+
+
+def _table(headers: tuple, rows: list[list[str]], *, numeric: tuple = (),
+           tips: dict[int, str] | None = None, starts: tuple = ()) -> str:
+    """
+    A table whose every cell is escaped.
+
+    Args:
+        headers (tuple): Column headers.
+        rows (list[list[str]]): Rows of cell text.
+        numeric (tuple): Indexes of columns to right-align.
+        tips (dict[int, str] | None): Hover text for the headers, by column
+            index; None for none.
+        starts (tuple): Indexes of the rows that begin a new group, which get
+            a line above them.
+
+    Returns:
+        str: HTML for the table.
+    """
+    tips = tips or {}
+    head = "".join(f'<th scope="col"{_num_class(i, numeric)}{_tip(tips.get(i))}>{_esc(h)}</th>'
+                   for i, h in enumerate(headers))
+    body = "".join(
+        f'<tr{_GROUP_START if n in starts else ""}>'
+        + "".join(f"<td{_num_class(i, numeric)}>{_esc(c)}</td>" for i, c in enumerate(row))
+        + "</tr>"
+        for n, row in enumerate(rows))
+    return f'<div class="scroll"><table><tr>{head}</tr>{body}</table></div>'
+
+
+# ─── How each figure is written ───────────────────────────────────────────────
+
+def _rounded(value: float, digits: int) -> float:
+    """
+    Round a number, turning a negative zero into zero.
+
+    Args:
+        value (float): The number.
+        digits (int): The decimals to keep.
+
+    Returns:
+        float: The rounded number; never -0.0, so a tiny negative figure is not
+            written "-0.00".
+    """
+    result = round(value, digits)
+    return 0.0 if result == 0 else result
+
+
+def _two(value: float) -> str:
+    """
+    Write a figure with 2 decimals.
+
+    Args:
+        value (float): The figure.
+
+    Returns:
+        str: For example "0.31".
+    """
+    return f"{_rounded(value, 2):.2f}"
+
+
+def _three(value: float) -> str:
+    """
+    Write a figure with 3 decimals.
+
+    Args:
+        value (float): The figure.
+
+    Returns:
+        str: For example "0.187".
+    """
+    return f"{_rounded(value, 3):.3f}"
+
+
+def _share(value: float) -> str:
+    """
+    Write a share between 0 and 1 as a percent with 1 decimal.
+
+    Args:
+        value (float): The share.
+
+    Returns:
+        str: For example "42.3%".
+    """
+    return f"{_rounded(value * 100, 1):.1f}%"
+
+
+def _signed_share(value: float) -> str:
+    """
+    Write a change as a signed percent with 1 decimal.
+
+    Args:
+        value (float): The change as a fraction (0.123 is 12.3%).
+
+    Returns:
+        str: For example "+12.3%" or "-4.2%"; "0.0%" for no change.
+    """
+    percent = _rounded(value * 100, 1)
+    return "0.0%" if percent == 0 else f"{percent:+.1f}%"
+
+
+def _dollars(value: float) -> str:
+    """
+    Write dollars with a thousands comma and no cents.
+
+    Args:
+        value (float): The amount.
+
+    Returns:
+        str: For example "$1,123" or "-$50".
+    """
+    whole = round(value)
+    return f"-${-whole:,}" if whole < 0 else f"${whole:,}"
+
+
+def _whole(value: float) -> str:
+    """
+    Write a count with a thousands comma.
+
+    Args:
+        value (float): The count.
+
+    Returns:
+        str: For example "1,234".
+    """
+    return f"{round(value):,}"
+
+
+@dataclass(frozen=True)
+class _Row:
+    """
+    One row of the metrics table.
+
+    Attributes:
+        key (str): The row's key: a config.MODEL_METRICS name for a forecast
+            row, a _point_kpis key for a money row.
+        label (str): The row's label.
+        write (Callable[[float], str]): Writes a figure of this row.
+        tip (str): The row label's hover text: what the row means.
+        missing (str): The hover text of a forecast cell with no value (empty
+            for a money row, which never has one to explain).
+        needs_trades (bool): For a money row, True when the replay's figure
+            means nothing without a trade, so it reads n/a for a replay that
+            made none.
+    """
+    key: str
+    label: str
+    write: Callable[[float], str]
+    tip: str
+    missing: str = ""
+    needs_trades: bool = False
+
+
+# The forecast rows, in the order of config.MODEL_METRICS (a test holds them equal)
+_FORECAST_ROWS = (
+    _Row("accuracy_ratio", "Accuracy ratio", _two,
+         "How well the forecast ranks the pairs that paid above the pairs that did not: "
+         "1 is a perfect ranking, 0 a coin flip and below 0 worse than a coin flip.",
+         NO_FIGURE.format(na=NOT_AVAILABLE)),
+    _Row("precision", "Precision", _share,
+         "Of the hours in which the forecast would have bought the pair (it beat the pair's "
+         "cost plus fee), the share whose pair paid.",
+         PRECISION_MISSING.format(na=NOT_AVAILABLE)),
+    _Row("recall", "Recall", _share,
+         "Of the hours whose pair paid, the share in which the forecast would have bought "
+         "the pair.",
+         NO_FIGURE.format(na=NOT_AVAILABLE)),
+    _Row("brier_score", "Brier score", _three,
+         "The average squared gap between the forecast chance and the result (1 if the pair "
+         "paid, 0 if not). 0 is perfect; lower is better.",
+         NO_FIGURE.format(na=NOT_AVAILABLE)),
+    _Row("log_loss", "Log loss", _three,
+         "Like the Brier score, but a confident forecast that turns out wrong costs far more. "
+         "0 is perfect; lower is better.",
+         NO_FIGURE.format(na=NOT_AVAILABLE)),
+    _Row("share_paid", "Share paid", _share,
+         "Of the hours counted, the share whose pair paid. It is the same in every column: "
+         "the base rate the other rows are read against.",
+         NO_FIGURE.format(na=NOT_AVAILABLE)),
+)
+
+# The money rows, worked out from each column's replay (dashboard._point_kpis)
+_MONEY_ROWS = (
+    _Row("trades", "Trades", _whole,
+         "How many trades the replay made from the From month on."),
+    _Row("win_rate", "Win rate", _share,
+         "The share of those trades that made money after fees.", needs_trades=True),
+    _Row("total_return", "Return", _signed_share,
+         "How much the account grew or shrank from the first day of the From month to the "
+         "last day of data."),
+    _Row("final_balance", "End value", _dollars,
+         "The account's value on the last day of data, in dollars. Every column starts with "
+         "the same amount."),
+    _Row("max_drawdown", "Max drawdown", _share,
+         "The biggest fall of the account from a high point to a later low.",
+         needs_trades=True),
+    _Row("sharpe", "Sharpe ratio", _two,
+         "Return per unit of risk: average daily return, less the Treasury bill yield when "
+         "one is known, divided by how much it varies, scaled to a year.", needs_trades=True),
+    _Row("sortino", "Sortino ratio", _two,
+         "Like the Sharpe ratio, but only the days that fell short of the Treasury bill "
+         "yield count as risk.", needs_trades=True),
+)
+
+
+# ─── What every section reads ─────────────────────────────────────────────────
+
+@dataclass
+class _Build:
+    """
+    What one build gives every section.
+
+    Attributes:
+        results (Any): The backtester.ModelResults, already checked by
+            backtester.model_results_problems.
+        risk_free (Any): The treasury.RiskFreeRates the Sharpe and Sortino
+            subtract, or None.
+        go (Any): plotly.graph_objects, or None when it could not be imported.
+        starts (list[date]): The From months, oldest first: each tested
+            month that has a view for every row set.
+        money (dict[date, dict[str, dict]]): For each From month already
+            worked out, each column's money figures (dashboard._point_kpis),
+            kept so the month's two views share one reading.
+        drew (bool): Whether a section drew a chart that is not in one of the
+            menus' views, so the page must load Plotly even when no menu has
+            a panel.
+    """
+    results: Any
+    risk_free: Any
+    go: Any
+    starts: list[date]
+    money: dict[date, dict[str, dict]] = field(default_factory=dict)
+    drew: bool = False
+
+
+class _Reg:
+    """What the sections tell the page script: the panels of views its menus switch."""
+
+    def __init__(self) -> None:
+        """Start with no panels."""
+        self.panels: list[dict] = []
+
+    def panel(self, selects: list[str], views: list[dict]) -> None:
+        """
+        Register menus and the views they choose between.
+
+        Args:
+            selects (list[str]): The ids of the menus (select elements), in
+                the order their choices make a key.
+            views (list[dict]): One entry for each view: "div" (its id),
+                "use" (which of the menus its key reads, by position),
+                "key" (the choices that show it, one for each menu used) and
+                "charts" (the ids of the charts inside it, which are resized
+                when it is shown).
+        """
+        self.panels.append({"selects": selects, "views": views})
+
+    def absorb(self, other: "_Reg") -> None:
+        """
+        Take another registry's panels.
+
+        Args:
+            other (_Reg): A finished section's registry.
+        """
+        self.panels.extend(other.panels)
+
+    def script_html(self) -> str:
+        """
+        The page's script, or nothing when no section registered a panel.
+
+        Returns:
+            str: A script element holding _SCRIPT with the panels as JSON
+                (with "</" written "<\\/", so no text can end the element), or "".
+        """
+        if not self.panels:
+            return ""
+        config_json = json.dumps({"panels": self.panels},
+                                 separators=(",", ":")).replace("</", "<\\/")
+        return f'<script id="{_SCRIPT_ID}">{_SCRIPT.replace("__CONFIG__", config_json)}</script>'
+
+
+@dataclass(frozen=True)
+class _Section:
+    """
+    One section of the page.
+
+    Attributes:
+        sec_id (str): Its short name; its HTML id is "sec-<sec_id>".
+        heading (str): Its heading.
+        build (Callable[[_Build, _Reg], str]): Draws its body as HTML, and
+            registers with the _Reg any menus and views its script switches.
+        needs_charts (bool): Whether it draws only charts, so it cannot be
+            built without plotly.
+        without_views (bool): Whether it is still built on a page with no
+            tested month (it then says so itself).
+    """
+    sec_id: str
+    heading: str
+    build: Callable[[_Build, _Reg], str]
+    needs_charts: bool
+    without_views: bool
+
+
+# ─── The first section: models and your saved settings ────────────────────────
+
+def _view_at(ctx: _Build, start: date, row_set: str) -> Any:
+    """
+    One view of the results.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        start (date): The From month's first day.
+        row_set (str): One of config.MODEL_ROW_SETS.
+
+    Returns:
+        backtester.ModelView: The view for that month and row set.
+    """
+    return ctx.results.views[(start, row_set)]
+
+
+def _money_figures(ctx: _Build, start: date) -> dict[str, dict]:
+    """
+    Work out each column's money figures for one From month.
+
+    Both row sets of a month hold the same replays, so the figures are worked
+    out once from the first row set's view and shared.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        start (date): The From month's first day.
+
+    Returns:
+        dict[str, dict]: Column -> dashboard._point_kpis' figures for its replay.
+    """
+    if start not in ctx.money:
+        view = _view_at(ctx, start, config.MODEL_ROW_SETS[0])
+        # The backtest page's own figures (trades, win rate, return, end value,
+        # max drawdown and the T-bill-net ratios), so they are defined once
+        ctx.money[start] = {column: dashboard._point_kpis(view.replays[column],
+                                                          risk_free=ctx.risk_free)
+                            for column in view.columns}
+    return ctx.money[start]
+
+
+def _saved_kind_column(results: Any, columns: tuple) -> str | None:
+    """
+    The column that stands for the saved settings when they trade a model.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+        columns (tuple): A view's columns.
+
+    Returns:
+        str | None: The saved model's column name, or None when the saved
+            settings do not trade a model, or trade one that has no column.
+    """
+    name = config.MODEL_NAMES.get(results.saved_model_kind)
+    return name if name in columns else None
+
+
+def _header_cell(results: Any, column: str, marked: str | None) -> str:
+    """
+    One column's header cell.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+        column (str): The column's name.
+        marked (str | None): The model column marked "(saved)", if any.
+
+    Returns:
+        str: HTML: the name, with a second small line for the saved settings'
+            column (the day they were read) or the marked model's column.
+    """
+    sub = ""
+    if column == results.saved_name:
+        day = _day_text(results.saved_read_on, results.data_through)
+        sub = f'<span class="sub">{_esc(SAVED_READ.format(day=day))}</span>'
+    elif column == marked:
+        sub = f'<span class="sub">{_esc(SAVED_TRADES_MODEL)}</span>'
+    name = column + SAVED_MARK if column == marked else column
+    return f'<th scope="col" class="num">{_esc(name)}{sub}</th>'
+
+
+def _forecast_cell(row: _Row, cell: tuple, rows_counted: int) -> str:
+    """
+    One forecast cell: the figure and, on hover, its 90% range.
+
+    Args:
+        row (_Row): The forecast row.
+        cell (tuple): (value, low, high) from the view's metrics.
+        rows_counted (int): The view's rows; with none, every cell is empty
+            for that reason.
+
+    Returns:
+        str: HTML for the cell: "n/a" for a value that is not a number.
+    """
+    value, low, high = cell
+    number = _real(value)
+    if number is None:
+        why = NO_FIGURE.format(na=NOT_AVAILABLE) if rows_counted == 0 else row.missing
+        return f'<td class="num" title="{_esc(why)}">{NOT_AVAILABLE}</td>'
+    low_number, high_number = _real(low), _real(high)
+    if low_number is None or high_number is None:
+        hover = NO_RANGE_TITLE
+    else:
+        hover = RANGE_TITLE.format(low=row.write(low_number), high=row.write(high_number))
+    return f'<td class="num" title="{_esc(hover)}">{_esc(row.write(number))}</td>'
+
+
+def _money_cell(row: _Row, figures: dict) -> str:
+    """
+    One money cell.
+
+    Args:
+        row (_Row): The money row.
+        figures (dict): The column's dashboard._point_kpis figures.
+
+    Returns:
+        str: HTML for the cell: "n/a" for a figure that is not a number, and
+            for one that means nothing because the replay made no trade.
+    """
+    number = _real(figures.get(row.key))
+    if number is None or (row.needs_trades and not figures.get("trades")):
+        return f'<td class="num">{NOT_AVAILABLE}</td>'
+    return f'<td class="num">{_esc(row.write(number))}</td>'
+
+
+def _metrics_table(ctx: _Build, view: Any, money: dict[str, dict]) -> str:
+    """
+    The table of one view: the forecast rows, then the money rows.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        view (backtester.ModelView): The view.
+        money (dict[str, dict]): Each column's money figures.
+
+    Returns:
+        str: HTML for the table, one column for each of the view's columns.
+    """
+    marked = _saved_kind_column(ctx.results, view.columns)
+    head = (f'<th scope="col">{_esc(METRIC_HEADER)}</th>'
+            + "".join(_header_cell(ctx.results, column, marked) for column in view.columns))
+    lines = []
+    for row in _FORECAST_ROWS:
+        cells = "".join(_forecast_cell(row, view.metrics[row.key][column], view.rows)
+                        for column in view.columns)
+        lines.append(f'<tr><th scope="row" title="{_esc(row.tip)}">{_esc(row.label)}</th>'
+                     f"{cells}</tr>")
+    for number, row in enumerate(_MONEY_ROWS):
+        cells = "".join(_money_cell(row, money[column]) for column in view.columns)
+        css = ' class="money-start"' if number == 0 else ""
+        lines.append(f'<tr{css}><th scope="row" title="{_esc(row.tip)}">{_esc(row.label)}</th>'
+                     f"{cells}</tr>")
+    return f'<div class="scroll"><table><tr>{head}</tr>{"".join(lines)}</table></div>'
+
+
+def _times(count: int, unit: str) -> str:
+    """
+    Write a number of days or cents with its unit.
+
+    Args:
+        count (int | float): The number.
+        unit (str): The singular unit.
+
+    Returns:
+        str: For example "1 day", "7 days" or "12.5 cents".
+    """
+    return f"{count:g} {unit}" if count == 1 else f"{count:g} {unit}s"
+
+
+def _settings_note(results: Any) -> str:
+    """
+    What every column ran with, in words.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+
+    Returns:
+        str: Plain text: the size cap, the rebalancing, what is excluded, where
+            these settings came from and the first tested month.
+    """
+    kept = results.kept_settings
+    cap = _real(kept["size_cap"])
+    sentences = [SETTINGS_HEAD]
+    if cap is None or cap >= 1.0:
+        sentences.append("No size cap.")
+    else:
+        sentences.append(f"Size cap: {round(cap * 100, 2):g}% of the portfolio value per trade.")
+    if kept["rebalance"]:
+        move = _real(kept["min_price_move"])
+        parts = ["Rebalancing: on",
+                 "after any price move" if move is None else
+                 f"after a price move of at least {_times(round(move * 100, 2), 'cent')}"]
+        until = kept["rebalance_min_days_to_maturity"]
+        parts.append("until maturity" if until is None
+                     else f"until {_times(until, 'day')} before maturity")
+        wait = kept["rebalance_wait_days"]
+        parts.append("no wait" if not wait else f"wait {_times(wait, 'day')} after a trade")
+        sentences.append(", ".join(parts) + ".")
+    else:
+        sentences.append("Rebalancing: off.")
+    excluded = []
+    if kept["exclude_categories"]:
+        excluded.append("categories " + ", ".join(kept["exclude_categories"]))
+    if kept["exclude_tags"]:
+        excluded.append("tags " + ", ".join(kept["exclude_tags"]))
+    sentences.append("Excluded: " + "; ".join(excluded) + "." if excluded
+                     else "Nothing excluded.")
+    sentences.append(f"Settings from: {SETTINGS_SOURCES.get(kept['source'], kept['source'])}.")
+    if _is_day(results.first_month):
+        sentences.append(f"First tested month: {_month_text(results.first_month)}.")
+    return " ".join(sentences)
+
+
+def _saved_note(results: Any, columns: tuple) -> str:
+    """
+    What the saved settings are on this page, in words.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+        columns (tuple): The view's columns.
+
+    Returns:
+        str: One of four sentences: the saved settings have a column of their
+            own, they trade a model that has a column, they trade a model that
+            has no results, or nothing is saved.
+    """
+    if results.saved_name is not None:
+        day = _day_text(results.saved_read_on, results.data_through)
+        return SAVED_BAND_NOTE.format(day=day)
+    kind = results.saved_model_kind
+    if kind is not None:
+        model = config.MODEL_NAMES[kind]
+        if model in columns:
+            return SAVED_MODEL_NOTE.format(model=model)
+        why = str(results.not_trained[kind]).strip()
+        # The reason is a sentence of its own: close this one with a full stop
+        # only when the reason does not already end with one
+        return SAVED_MODEL_MISSING.format(model=model, why=why) + ("" if why.endswith(".")
+                                                                   else ".")
+    return NOTHING_SAVED
+
+
+def _view_notes(ctx: _Build, view: Any) -> str:
+    """
+    The notes under one view's table, each only when it applies.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        view (backtester.ModelView): The view.
+
+    Returns:
+        str: HTML: how the rows are read, the money-rows line, what was
+            counted, what every column ran with, what the saved settings are
+            and how the two ratios treat the Treasury bill yield.
+    """
+    if view.rows == 0:
+        counted = NO_ROWS_COUNTED
+    else:
+        counted = (COUNTED.format(rows=_noun(view.rows, "row"),
+                                  events=_noun(view.events, "event")) + " " + COUNTED_WHY)
+    rates = getattr(ctx.risk_free, "auctions", None)
+    how = HOW_COUNTED.format(saved=HOW_COUNTED_SAVED if ctx.results.saved_name is not None
+                             else "")
+    return "".join(_note(text) for text in (
+        how, MONEY_ROWS_FIXED, counted, _settings_note(ctx.results),
+        _saved_note(ctx.results, view.columns), TBILL_NET if rates else TBILL_NONE))
+
+
+def _view_block(ctx: _Build, start: date, row_set: str, shown: bool) -> tuple[str, dict]:
+    """
+    One view: its table and the notes under it.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        start (date): The From month's first day.
+        row_set (str): One of config.MODEL_ROW_SETS.
+        shown (bool): True for the view the page opens on; every other view
+            is hidden in the markup.
+
+    Returns:
+        tuple[str, dict]: The block's HTML and the entry the script's
+            registry needs for it.
+    """
+    view = _view_at(ctx, start, row_set)
+    div = f"view-{start.isoformat()}-{row_set}"
+    body = _metrics_table(ctx, view, _money_figures(ctx, start)) + _view_notes(ctx, view)
+    hidden = "" if shown else " hidden"
+    entry = {"div": div, "use": [0, 1], "key": [start.isoformat(), row_set], "charts": []}
+    return f'<div id="{div}" class="view"{hidden}>{body}</div>', entry
+
+
+def _column_style(column: str) -> tuple[str, str]:
+    """
+    A column's line colour and dash, the same in every chart and every month.
+
+    Args:
+        column (str): The column's name.
+
+    Returns:
+        tuple[str, str]: (colour, dash): one fixed colour for each kind of
+            model, solid; dark grey, dashed, for any other column (the saved
+            settings').
+    """
+    for kind, name in config.MODEL_NAMES.items():
+        if name == column:
+            return _KIND_COLORS[kind], "solid"
+    return _SAVED_COLOR, "dash"
+
+
+def _equity_lines(view: Any) -> list[tuple[str, list[str], list[float]]]:
+    """
+    Each column's daily account value, as plain lists.
+
+    Args:
+        view (backtester.ModelView): A view of the month (the replays are the
+            same in both of its row sets).
+
+    Returns:
+        list[tuple[str, list[str], list[float]]]: For each column in the
+            view's order: its name, its dates as ISO text and its portfolio
+            values in dollars.
+    """
+    lines = []
+    for column in view.columns:
+        curve = view.replays[column].equity_df
+        dates = [str(day)[:10] for day in curve["date"]]
+        values = [float(value) for value in curve["portfolio_value"]]
+        lines.append((column, dates, values))
+    return lines
+
+
+def _chart(go: Any, title: str, traces: list, chart_id: str, *, y_title: str,
+           y_ticks: dict, x_axis: dict | None = None) -> str:
+    """
+    One chart: a heading and the figure.
+
+    The figure carries no copy of Plotly itself (the page loads it once) and
+    no template, which keeps each chart small.
+
+    Args:
+        go (Any): plotly.graph_objects.
+        title (str): The heading above the chart.
+        traces (list): The figure's traces; every list in them must be a
+            plain Python list (see this module's Notes).
+        chart_id (str): The chart's div id.
+        y_title (str): The y axis title.
+        y_ticks (dict): Extra y axis settings (the tick format).
+        x_axis (dict | None): Extra x axis settings for a chart whose x axis
+            is not a date axis (its title, range and tick format); None gives
+            the date axis the account charts use.
+
+    Returns:
+        str: HTML.
+    """
+    bottom = {"gridcolor": _GRID, "automargin": True}
+    fig = go.Figure(data=traces)
+    fig.update_layout(
+        template="none", height=_CHART_HEIGHT, margin={"l": 64, "r": 16, "t": 12, "b": 80},
+        paper_bgcolor="#ffffff", plot_bgcolor="#ffffff", font={"color": _INK, "size": 12},
+        legend={"orientation": "h", "yanchor": "top", "y": -0.18, "x": 0},
+        xaxis={"type": "date", **bottom} if x_axis is None else {**bottom, **x_axis},
+        yaxis={"gridcolor": _GRID, "title": {"text": y_title}, **y_ticks})
+    figure = fig.to_html(full_html=False, include_plotlyjs=False, div_id=chart_id,
+                         config=_PLOT_CONFIG, default_height=f"{_CHART_HEIGHT}px",
+                         default_width="100%")
+    return f'<div class="chart"><h3>{_esc(title)}</h3>{figure}</div>'
+
+
+def _charts_block(ctx: _Build, start: date, shown: bool) -> tuple[str, dict]:
+    """
+    One From month's two charts side by side, and the lines under them.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        start (date): The From month's first day.
+        shown (bool): True for the month the page opens on.
+
+    Returns:
+        tuple[str, dict]: The block's HTML and the entry the script's registry
+            needs for it (the ids of its two charts).
+    """
+    iso = start.isoformat()
+    view = _view_at(ctx, start, config.MODEL_ROW_SETS[0])
+    account_id, profit_id = f"chart-account-{iso}", f"chart-profit-{iso}"
+    marked = _saved_kind_column(ctx.results, view.columns)
+    try:
+        if ctx.go is None:
+            raise RuntimeError(CHARTS_UNAVAILABLE)
+        go = ctx.go
+        money, percent, skipped = [], [], []
+        for column, dates, values in _equity_lines(view):
+            color, dash = _column_style(column)
+            name = _plot_text(column + SAVED_MARK if column == marked else column)
+            line = {"color": color, "dash": dash, "width": 2}
+            money.append(go.Scatter(x=dates, y=values, mode="lines", name=name, line=line,
+                                    hovertemplate=_MONEY_FORMAT))
+            if values and values[0] > 0:
+                gains = [round((value / values[0] - 1.0) * 100.0, 4) for value in values]
+                percent.append(go.Scatter(x=dates, y=gains, mode="lines", name=name, line=line,
+                                          hovertemplate=_PROFIT_FORMAT))
+            else:
+                skipped.append(column)
+        grid = ('<div class="chart-grid">'
+                + _chart(go, "Account value", money, account_id, y_title="Dollars",
+                         y_ticks={"tickprefix": "$", "tickformat": ",.0f"})
+                + _chart(go, "Profit", percent, profit_id, y_title="Percent",
+                         y_ticks={"ticksuffix": "%"})
+                + "</div>")
+        if skipped:
+            grid += _note(PROFIT_MISSING.format(columns=", ".join(skipped)))
+        charts = [account_id, profit_id]
+    except Exception as exc:
+        logging.warning("Models page: the charts from %s could not be drawn", start,
+                        exc_info=True)
+        grid = _note(CHARTS_FAILED.format(month=_month_text(start), reason=_one_line(exc)),
+                     "warn")
+        charts = []
+    lines = [_note(line) for line in _set_aside_lines(ctx, start, view)]
+    hidden = "" if shown else " hidden"
+    entry = {"div": f"charts-{iso}", "use": [0], "key": [iso], "charts": charts}
+    return f'<div id="charts-{iso}" class="view"{hidden}>{grid}{"".join(lines)}</div>', entry
+
+
+def _set_aside_lines(ctx: _Build, start: date, view: Any) -> list[str]:
+    """
+    The lines under one month's charts: the pairs the 14-day rule set aside.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        start (date): The From month's first day.
+        view (backtester.ModelView): A view of the month (both row sets agree
+            on the figures read here).
+
+    Returns:
+        list[str]: Plain sentences: how many pairs the settlement rule set
+            aside in that stretch, what the saved settings would have traded
+            in them (when it is known), and where every line starts.
+    """
+    results = ctx.results
+    first = _day_text(start, results.data_through)
+    last = _day_text(results.data_through, results.data_through)
+    pairs = view.set_aside_pairs
+    if pairs == 0:
+        lines = [SET_ASIDE_NONE.format(start=first)]
+    elif pairs == 1:
+        lines = [SET_ASIDE_ONE.format(start=first, end=last)]
+    else:
+        lines = [SET_ASIDE_MANY.format(start=first, pairs=pairs, end=last)]
+    if view.saved_trades_set_aside is not None:
+        lines.append(SET_ASIDE_SAVED.format(trades=_noun(view.saved_trades_set_aside, "trade")))
+    elif results.saved_model_kind is not None:
+        lines.append(SET_ASIDE_MODEL)
+    return lines + [CHARTS_START]
+
+
+def _menus_html(starts: list[date]) -> str:
+    """
+    The two menus and the help under them.
+
+    Args:
+        starts (list[date]): The From months, oldest first.
+
+    Returns:
+        str: HTML: From (one option for each tested month, the first marked
+            as covering every tested month and chosen) and Rows.
+    """
+    from_options = "".join(
+        f'<option value="{day.isoformat()}"{" selected" if number == 0 else ""}>'
+        f"{_esc(_month_text(day) + (FROM_ALL_SUFFIX if number == 0 else ''))}</option>"
+        for number, day in enumerate(starts))
+    row_options = "".join(
+        f'<option value="{_esc(row_set)}"{" selected" if number == 0 else ""}>'
+        f"{_esc(ROW_LABELS[row_set])}</option>"
+        for number, row_set in enumerate(config.MODEL_ROW_SETS))
+    return (
+        '<div class="menus">'
+        f'<span><label for="sel-from">{_esc(FROM_LABEL)}</label>'
+        f'<select id="sel-from" autocomplete="off">{from_options}</select></span>'
+        f'<span><label for="sel-rows">{_esc(ROWS_LABEL)}</label>'
+        f'<select id="sel-rows" autocomplete="off">{row_options}</select></span></div>'
+        + _note(ROWS_HELP))
+
+
+def _not_trained_table(results: Any) -> str:
+    """
+    A table of the kinds of model with no results, and why.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+
+    Returns:
+        str: HTML for the table, one row for each kind in
+            results.not_trained, in the model kinds' order; "" when every
+            kind was trained.
+    """
+    rows = [[config.MODEL_NAMES[kind], results.not_trained[kind]]
+            for kind in config.MODEL_KINDS if kind in results.not_trained]
+    return _table(NOT_TRAINED_HEADERS, rows) if rows else ""
+
+
+def _compare_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "Models and your saved settings" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Where the section registers its menus and views.
+
+    Returns:
+        str: HTML for the body: the menus, every view and every month's
+            charts (all but the default hidden), or, with no tested month,
+            one line saying so (the kinds of model with no results are
+            listed by the last section, which a page with no tested month
+            still shows).
+    """
+    if not ctx.starts:
+        return _note(NOTHING_TESTED)
+    first = ctx.starts[0]
+    tables, charts, views = [], [], []
+    for start in ctx.starts:
+        for row_set in config.MODEL_ROW_SETS:
+            html_text, entry = _view_block(ctx, start, row_set,
+                                           start == first and row_set == config.MODEL_ROW_SETS[0])
+            tables.append(html_text)
+            views.append(entry)
+        html_text, entry = _charts_block(ctx, start, start == first)
+        charts.append(html_text)
+        views.append(entry)
+    reg.panel(["sel-from", "sel-rows"], views)
+    return _menus_html(ctx.starts) + "".join(tables) + "".join(charts)
+
+
+# ─── The lower sections ───────────────────────────────────────────────────────
+
+def _trained_kinds(results: Any) -> list[str]:
+    """
+    The kinds of model that were trained.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+
+    Returns:
+        list[str]: The kinds that have a final model file, in the order of
+            config.MODEL_KINDS.
+    """
+    named = {entry[0] for entry in results.final_models}
+    return [kind for kind in config.MODEL_KINDS if kind in named]
+
+
+def _kinds_with(results: Any, table: dict) -> list[str]:
+    """
+    The trained kinds a per-kind table has something for.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+        table (dict): One of its per-kind tables (entry_check, calibration,
+            importance or history).
+
+    Returns:
+        list[str]: The trained kinds, in the order of config.MODEL_KINDS, whose
+            entry in the table is not empty.
+    """
+    return [kind for kind in _trained_kinds(results) if table.get(kind)]
+
+
+def _missing_note(results: Any, kinds: list[str], what: str) -> str:
+    """
+    A line naming the trained kinds a table has nothing for.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+        kinds (list[str]): The kinds the table does hold (_kinds_with).
+        what (str): What the table holds, in a few words ("calibration figures").
+
+    Returns:
+        str: HTML: one line such as "No calibration figures for Neural
+            network.", or "" when the table holds something for every trained kind.
+    """
+    absent = [config.MODEL_NAMES[kind] for kind in _trained_kinds(results)
+              if kind not in kinds]
+    if not absent:
+        return ""
+    return _note(NO_FIGURES_FOR.format(what=what, models=", ".join(absent)))
+
+
+def _count_text(value: Any) -> str:
+    """
+    Write a count with a thousands comma.
+
+    Args:
+        value (Any): The count.
+
+    Returns:
+        str: For example "1,234", or "n/a" when it is not a number.
+    """
+    number = _real(value)
+    return NOT_AVAILABLE if number is None else _whole(number)
+
+
+def _figure_text(value: Any, write: Callable[[float], str]) -> str:
+    """
+    Write a figure that may be missing.
+
+    Args:
+        value (Any): The figure.
+        write (Callable[[float], str]): Writes a figure that is a number.
+
+    Returns:
+        str: The figure as `write` writes it, or "n/a" when it is None or not
+            a finite number.
+    """
+    number = _real(value)
+    return NOT_AVAILABLE if number is None else write(number)
+
+
+# ── Hourly entry check ──
+
+def _entry_rows(results: Any, kinds: list[str]) -> tuple[list[list[str]], tuple]:
+    """
+    The rows of the hourly entry check: three rows for each kind of model.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+        kinds (list[str]): The kinds to list, in table order.
+
+    Returns:
+        tuple[list[list[str]], tuple]: The rows of cell text, and the indexes
+            of the rows that begin a kind's group (all but the first kind's).
+    """
+    rows: list[list[str]] = []
+    starts = []
+    for kind in kinds:
+        if rows:
+            starts.append(len(rows))
+        for key, label in ENTRY_SETS:
+            part = results.entry_check[kind][key]
+            bought, paid = _real(part["bought"]), _real(part["paid"])
+            share = (NOT_AVAILABLE if not bought or paid is None
+                     else _share(paid / bought))
+            rows.append([config.MODEL_NAMES[kind], label, _count_text(part["pairs"]),
+                         _count_text(part["events"]), _count_text(part["bought"]),
+                         _count_text(part["paid"]), share,
+                         _figure_text(part["mean_p"], _share)])
+    return rows, tuple(starts)
+
+
+def _entry_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "Hourly entry check" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: what the check asks, one table with three
+            rows for each model, and how to read it; or one line saying there
+            is no check to show.
+    """
+    results = ctx.results
+    kinds = _kinds_with(results, results.entry_check)
+    if not kinds:
+        return _note(ENTRY_EMPTY)
+    rows, starts = _entry_rows(results, kinds)
+    return (_note(ENTRY_LEAD)
+            + _table(ENTRY_HEADERS, rows, numeric=tuple(range(2, len(ENTRY_HEADERS))),
+                     tips=ENTRY_TIPS, starts=starts)
+            + _note(ENTRY_NOTE) + _missing_note(results, kinds, ENTRY_MISSING))
+
+
+# ── Calibration ──
+
+def _calibration_traces(go: Any, results: Any, kinds: list[str]) -> list:
+    """
+    One line with markers for each model: its forecast against its share paid.
+
+    Args:
+        go (Any): plotly.graph_objects.
+        results (Any): The backtester.ModelResults.
+        kinds (list[str]): The kinds to draw, in legend order.
+
+    Returns:
+        list: One trace for each kind, in the kind's colour, with each tenth's
+            rows and events in its hover text. Plain lists only.
+    """
+    traces = []
+    for kind in kinds:
+        points = []
+        for tenth in results.calibration[kind]:
+            figures = [_real(value) for value in tenth]
+            if None not in figures:
+                points.append(figures)
+        color = _KIND_COLORS[kind]
+        traces.append(go.Scatter(
+            x=[point[0] for point in points], y=[point[1] for point in points],
+            mode="lines+markers", name=_plot_text(config.MODEL_NAMES[kind]),
+            line={"color": color, "width": 2}, marker={"color": color, "size": 7},
+            customdata=[[round(point[2]), round(point[3])] for point in points],
+            hovertemplate=CALIBRATION_HOVER))
+    return traces
+
+
+def _calibration_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "Calibration" section.
+
+    Args:
+        ctx (_Build): What the build gives every section; its chart library
+            must have loaded (the section is built only then).
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: how to read the chart, the chart (one line for
+            each model against a dashed diagonal), or one line saying there
+            are no calibration figures to show.
+    """
+    results = ctx.results
+    kinds = _kinds_with(results, results.calibration)
+    if not kinds:
+        return _note(CALIBRATION_EMPTY)
+    go = ctx.go
+    traces = _calibration_traces(go, results, kinds)
+    # A forecast that matches what happened sits on this line
+    traces.append(go.Scatter(x=[0, 1], y=[0, 1], mode="lines", name=CALIBRATION_DIAGONAL,
+                             line={"color": "#9e9e9e", "dash": "dash", "width": 1},
+                             hoverinfo="skip"))
+    percent = {"range": [0, 1], "tickformat": ".0%"}
+    chart = _chart(go, CALIBRATION_CHART, traces, "chart-calibration", y_title="Share paid",
+                   y_ticks=percent, x_axis={"title": {"text": "Mean forecast"}, **percent})
+    # This chart sits in no menu's view, so the page must still load Plotly for it
+    ctx.drew = True
+    return (_note(CALIBRATION_LEAD) + _note(CALIBRATION_HOVER_NOTE)
+            + f'<div class="chart-one">{chart}</div>'
+            + _missing_note(results, kinds, CALIBRATION_MISSING))
+
+
+# ── Top 20 input columns ──
+
+def _inputs_table(results: Any, kinds: list[str]) -> str:
+    """
+    The input columns each model leaned on most: rank down the side, two columns for each model.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+        kinds (list[str]): The kinds to list, in table order.
+
+    Returns:
+        str: HTML for the table: a rank from 1 down, and for each kind the
+            column's name and its weight as a percent; a cell is blank where a
+            kind lists fewer columns than the rows below.
+    """
+    lists = {kind: list(results.importance[kind])[:_TOP_COLUMNS] for kind in kinds}
+    depth = max(len(columns) for columns in lists.values())
+    top = f'<th scope="col" rowspan="2">{_esc(INPUTS_RANK)}</th>' + "".join(
+        f'<th scope="colgroup" colspan="2" class="group">{_esc(config.MODEL_NAMES[kind])}</th>'
+        for kind in kinds)
+    second = "".join(f'<th scope="col">{_esc(INPUTS_COLUMN)}</th>'
+                     f'<th scope="col" class="num">{_esc(INPUTS_WEIGHT)}</th>' for _ in kinds)
+    lines = []
+    for place in range(depth):
+        cells = ""
+        for kind in kinds:
+            if place < len(lists[kind]):
+                name, weight = lists[kind][place]
+                cells += (f"<td>{_esc(name)}</td>"
+                          f'<td class="num">{_esc(_figure_text(weight, _share))}</td>')
+            else:
+                cells += "<td></td><td></td>"
+        lines.append(f'<tr><td class="num">{place + 1}</td>{cells}</tr>')
+    return (f'<div class="scroll"><table><tr>{top}</tr><tr>{second}</tr>'
+            f'{"".join(lines)}</table></div>')
+
+
+def _inputs_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "Top 20 input columns" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: what the columns and weights are, one table of
+            them, or one line saying there is none to show.
+    """
+    results = ctx.results
+    kinds = _kinds_with(results, results.importance)
+    if not kinds:
+        return _note(INPUTS_EMPTY)
+    return (_note(INPUTS_LEAD) + _inputs_table(results, kinds)
+            + _missing_note(results, kinds, INPUTS_MISSING))
+
+
+# ── By month ──
+
+def _history_row(entry: tuple) -> list[str]:
+    """
+    One tested month of one model's history, as table cells.
+
+    Args:
+        entry (tuple): (month, accuracy ratio, Brier score, rows, training
+            pairs, training events, calibration events, calibrated).
+
+    Returns:
+        list[str]: The cells, "n/a" for a figure that is missing.
+    """
+    month, ratio, brier, rows, pairs, events, calibration_events, calibrated = entry
+    return [_month_text(month) if _is_day(month) else NOT_AVAILABLE,
+            _figure_text(ratio, _two), _figure_text(brier, _three), _count_text(rows),
+            _count_text(pairs), _count_text(events), _count_text(calibration_events),
+            YES_NO.get(calibrated, NOT_AVAILABLE)]
+
+
+def _left_out_table(results: Any) -> str:
+    """
+    The pairs left out of each tested month's training, by how they settled.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+
+    Returns:
+        str: HTML for the table: a row for each month in settle_dropped (oldest
+            first) and a column for each of config.MODEL_OUTCOMES; an outcome a
+            month does not list counts 0.
+    """
+    headers = ("Month", *(LEFT_OUT_COLUMNS[outcome][0] for outcome in config.MODEL_OUTCOMES))
+    tips = {number: LEFT_OUT_COLUMNS[outcome][1]
+            for number, outcome in enumerate(config.MODEL_OUTCOMES, start=1)}
+    rows = [[_month_text(month),
+             *(_count_text(results.settle_dropped[month].get(outcome, 0))
+               for outcome in config.MODEL_OUTCOMES)]
+            for month in sorted(results.settle_dropped)]
+    return _table(headers, rows, numeric=tuple(range(1, len(headers))), tips=tips)
+
+
+def _months_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "By month" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: a small table for each model (its accuracy
+            ratio, Brier score and training for each tested month), then the
+            pairs left out of training; each part says so in one line when it
+            has nothing to show.
+    """
+    results = ctx.results
+    kinds = _kinds_with(results, results.history)
+    if kinds:
+        parts = [_note(MONTHS_LEAD)]
+        for kind in kinds:
+            parts.append(f"<h3>{_esc(config.MODEL_NAMES[kind])}</h3>")
+            parts.append(_table(MONTHS_HEADERS,
+                                [_history_row(entry) for entry in results.history[kind]],
+                                numeric=tuple(range(1, 7)), tips=MONTHS_TIPS))
+        parts.append(_missing_note(results, kinds, MONTHS_MISSING))
+    else:
+        parts = [_note(MONTHS_EMPTY)]
+    parts.append(f"<h3>{_esc(LEFT_OUT_HEADING)}</h3>")
+    if results.settle_dropped:
+        parts.append(_left_out_table(results))
+        parts.append(_note(LEFT_OUT_NOTE.format(days=_SETTLE_DAYS)))
+    else:
+        parts.append(_note(LEFT_OUT_EMPTY))
+    return "".join(parts)
+
+
+# ── How to read this page ──
+
+def _latest_training_events(results: Any) -> int | None:
+    """
+    How many events the newest tested month's model learned from.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+
+    Returns:
+        int | None: The training events of the latest month in the history of
+            the first trained kind that has one, or None when no kind has a
+            history.
+    """
+    for kind in _kinds_with(results, results.history):
+        newest = results.history[kind][-1]
+        # An entry of the wrong shape gives no count, never a failed section
+        events = _real(newest[5]) if isinstance(newest, tuple) and len(newest) == 8 else None
+        if events is not None:
+            return round(events)
+    return None
+
+
+def _final_files_table(results: Any) -> str:
+    """
+    The final model files, one row for each trained kind.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+
+    Returns:
+        str: HTML for the table: model, file name, when it was trained (UTC)
+            and the last day of data it learned from.
+    """
+    rows = []
+    for kind, file, _digest, trained_at, data_through in results.final_models:
+        rows.append([config.MODEL_NAMES.get(kind, str(kind)), file,
+                     _moment_text(trained_at) if isinstance(trained_at, datetime)
+                     else NOT_AVAILABLE,
+                     _full_day_text(data_through) if _is_day(data_through)
+                     else NOT_AVAILABLE])
+    return _table(FINAL_HEADERS, rows)
+
+
+def _notes_section(ctx: _Build, reg: _Reg) -> str:
+    """
+    The "How to read this page" section.
+
+    Args:
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): Unused: the section has no menu.
+
+    Returns:
+        str: HTML for the body: with a tested month, three plain notes (how
+            walk-forward testing works, the Monday checkpoint and pairs that
+            resolve together); always the final model files and, when any kind
+            of model has no results, those kinds with their reasons.
+    """
+    results = ctx.results
+    parts = []
+    if ctx.starts:
+        events = _latest_training_events(results)
+        about = "" if events is None else NOTES_EVENTS_ABOUT.format(events=events)
+        notes = (NOTES_WALK.format(days=_SETTLE_DAYS), NOTES_MONDAY,
+                 NOTES_EVENTS.format(about=about))
+        parts.append('<ul class="how">' + "".join(f"<li>{_esc(text)}</li>" for text in notes)
+                     + "</ul>")
+    parts.append(f"<h3>{_esc(FINAL_HEADING)}</h3>")
+    if results.final_models:
+        parts.append(_note(FINAL_LEAD) + _final_files_table(results))
+    else:
+        parts.append(_note(FINAL_NONE))
+    # Shown on every page that has such a kind, even one with no tested month
+    reasons = _not_trained_table(results)
+    if reasons:
+        parts.append(f"<h3>{_esc(NOT_TRAINED_HEADING)}</h3>" + _note(NOT_TRAINED_LEAD) + reasons)
+    return "".join(parts)
+
+
+# ─── The page ─────────────────────────────────────────────────────────────────
+
+# The sections the page builds, in page order. A page with no tested month
+# builds only the sections marked without_views: the first, which says no
+# month was tested, and the last, which still lists the final model files and
+# the kinds of model with no results. Only the calibration section draws
+# nothing but charts, so it needs the chart library
+_SECTIONS: tuple[_Section, ...] = (
+    _Section(SEC_COMPARE, HEADING_COMPARE, _compare_section, False, True),
+    _Section(SEC_ENTRY, HEADING_ENTRY, _entry_section, False, False),
+    _Section(SEC_CALIBRATION, HEADING_CALIBRATION, _calibration_section, True, False),
+    _Section(SEC_INPUTS, HEADING_INPUTS, _inputs_section, False, False),
+    _Section(SEC_MONTHS, HEADING_MONTHS, _months_section, False, False),
+    _Section(SEC_NOTES, HEADING_NOTES, _notes_section, False, True),
+)
+
+
+def _section_html(section: _Section, ctx: _Build, reg: _Reg) -> str:
+    """
+    One section of the page; a section that cannot be built says so and the rest go on.
+
+    Args:
+        section (_Section): The section.
+        ctx (_Build): What the build gives every section.
+        reg (_Reg): The page's registry; the section's panels are added only
+            when it builds.
+
+    Returns:
+        str: HTML for the section: its heading and either its body or one
+            warning that names it and says why it could not be built.
+    """
+    sub = _Reg()
+    try:
+        if section.needs_charts and ctx.go is None:
+            raise RuntimeError(CHARTS_UNAVAILABLE)
+        body = section.build(ctx, sub)
+        reg.absorb(sub)
+    except Exception as exc:
+        logging.warning("Models page: the %s section could not be built", section.heading,
+                        exc_info=True)
+        body = _note(SECTION_FAILED.format(section=section.heading, reason=_one_line(exc)),
+                     "warn")
+    return (f'<section id="sec-{_esc(section.sec_id)}"><h2>{_esc(section.heading)}</h2>'
+            f"{body}</section>")
+
+
+def _facts_line(results: Any) -> str:
+    """
+    The line under the title: when the data ends, when the models were trained, the first month.
+
+    Args:
+        results (Any): The backtester.ModelResults.
+
+    Returns:
+        str: For example "Data through Dec 17, 2026 · trained Dec 17, 2026 15:20 UTC · first
+            tested month Sep 2026", with only the parts that exist; "" when none does.
+    """
+    parts = []
+    if _is_day(results.data_through):
+        parts.append(FACTS_DATA.format(day=_full_day_text(results.data_through)))
+    moment = results.trained_at
+    if isinstance(moment, datetime):
+        parts.append(FACTS_TRAINED.format(moment=_moment_text(moment)))
+    if _is_day(results.first_month):
+        parts.append(FACTS_FIRST.format(month=_month_text(results.first_month)))
+    return FACTS_SEPARATOR.join(parts)
+
+
+def _page_html(body: str, *, facts: str = "", script: str = "", plotly: bool = False) -> str:
+    """
+    Wrap a page's body in the page chrome.
+
+    Args:
+        body (str): The sections (or the one message).
+        facts (str): The line under the title, or "" for none.
+        script (str): The page's script element, or "".
+        plotly (bool): Whether the page draws charts, so it loads Plotly.
+
+    Returns:
+        str: The whole page: the head (Plotly from the CDN, pinned, when
+            asked), the title, the facts line and the Terms link, then the
+            body, the Terms section and the script.
+    """
+    chart_library = (
+        # The same pinned Plotly the other pages load, so the browser fetches it once
+        f'<script src="{_esc(config.LIVE_DASHBOARD_PLOTLY_URL)}" '
+        f'integrity="{_esc(config.LIVE_DASHBOARD_PLOTLY_SRI)}" crossorigin="anonymous">'
+        "</script>" if plotly else "")
+    facts_html = f'<p class="note" id="facts">{_esc(facts)}</p>' if facts else ""
+    return (
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{_esc(PAGE_TITLE)}</title>{chart_library}<style>{_CSS}</style></head>"
+        f"<body><main><h1>{_esc(PAGE_TITLE)}</h1>{facts_html}"
+        # The link to the Terms section the page ends with
+        f"<p>{glossary.terms_link_html(glossary.PAGE_MODELS)}</p>"
+        f"{body}"
+        # The dictionary's own terms for this page
+        f"{glossary.terms_section_html(glossary.PAGE_MODELS)}"
+        f"</main>{script}</body></html>\n")
+
+
+def _message_page(message: str, *, items: list[str] | None = None, css: str = "warn") -> str:
+    """
+    A page that only says why it shows nothing.
+
+    It still ends with the Terms, so the Terms link works.
+
+    Args:
+        message (str): The sentence.
+        items (list[str] | None): Lines to list under it, or None.
+        css (str): The sentence's class: "note" (grey) or "warn" (amber box).
+
+    Returns:
+        str: The page's HTML.
+    """
+    listing = ("<ul>" + "".join(f"<li>{_esc(item)}</li>" for item in items) + "</ul>"
+               if items else "")
+    return _page_html(_note(message, css) + listing)
+
+
+def _unreadable_page(problems: list[str]) -> str:
+    """
+    A page that says the results do not have the shape it expects, and lists the first problems.
+
+    Args:
+        problems (list[str]): Every problem model_results_problems found.
+
+    Returns:
+        str: The page's HTML.
+    """
+    listed = problems[:BAD_SHAPE_LISTED]
+    if len(problems) > len(listed):
+        listed = listed + [BAD_SHAPE_MORE.format(more=len(problems) - len(listed))]
+    return _message_page(BAD_SHAPE.format(total=len(problems)), items=listed)
+
+
+def _fallback_page(reason: str) -> str:
+    """
+    A page that only says the build failed.
+
+    Args:
+        reason (str): One line saying why.
+
+    Returns:
+        str: HTML.
+    """
+    return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+            f"<title>{_esc(PAGE_TITLE)}</title><style>{_CSS}</style></head><body><main>"
+            f"<h1>{_esc(PAGE_TITLE)}</h1>{_note(PAGE_FAILED.format(reason=reason), 'warn')}"
+            "</main></body></html>\n")
+
+
+def _tested_months(results: Any) -> list[date]:
+    """
+    The From months of the results: each tested month that has a view for every row set.
+
+    Args:
+        results (Any): The backtester.ModelResults, already checked.
+
+    Returns:
+        list[date]: The months' first days, oldest first.
+    """
+    months = {key[0] for key in results.views}
+    return sorted(month for month in months
+                  if all((month, row_set) in results.views for row_set in config.MODEL_ROW_SETS))
+
+
+def _render(results: Any, risk_free: Any) -> str:
+    """
+    Draw the whole page from results.
+
+    Args:
+        results (Any): The backtester.ModelResults, or None.
+        risk_free (Any): The treasury.RiskFreeRates, or None.
+
+    Returns:
+        str: The page's HTML: a message for no results, or for results whose
+            shape is wrong, else every section.
+    """
+    if results is None:
+        return _message_page(NO_RESULTS, css="note")
+    # The layout's one shape check: it never raises, and a problem here means
+    # the page cannot rely on the fields it reads below
+    problems = backtester.model_results_problems(results)
+    if problems:
+        logging.warning("Models page: the results do not have the expected shape (%d problems)",
+                        len(problems))
+        return _unreadable_page(problems)
+    go = None
+    try:
+        go = _plotly()
+    except Exception:
+        logging.warning("Models page: plotly could not be imported", exc_info=True)
+    ctx = _Build(results=results, risk_free=risk_free, go=go, starts=_tested_months(results))
+    reg = _Reg()
+    body = "".join(_section_html(section, ctx, reg) for section in _SECTIONS
+                   if ctx.starts or section.without_views)
+    return _page_html(body, facts=_facts_line(results), script=reg.script_html(),
+                      plotly=go is not None and (bool(reg.panels) or ctx.drew))
+
+
+def _write_page(out: Path, text: str) -> Path:
+    """
+    Write the page beside its final name and rename it into place.
+
+    The temporary file is ".<page name>.<process id>.tmp" in the page's own
+    folder, which .gitignore lists, so a write stopped part way leaves nothing
+    git would add. The folder must already exist.
+
+    Args:
+        out (Path): The page's path.
+        text (str): Its HTML.
+
+    Returns:
+        Path: `out`.
+
+    Raises:
+        OSError: When the folder or file cannot be written; any earlier page
+            is left as it was. Whatever is raised, the temporary file is removed.
+    """
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return out
+
+
+def build_model_page(results: "backtester.ModelResults | None", *,
+                     risk_free_rates: "treasury.RiskFreeRates | None",
+                     out_path: Path | str) -> Path | None:
+    """
+    Build the Models page from the models' results and write it.
+
+    Reporting only, and it never raises: it reads the results and never
+    changes them, and it writes one file, `out_path`, through a temporary file
+    beside it. It writes a page in every case but one: no results gives a page
+    that says so, results that fail backtester.model_results_problems give a
+    page that lists the first problems, and results with no tested month give
+    a page that says so and lists the kinds of model with no results. A section
+    that fails is logged as one WARNING with its traceback and named on the
+    page, and the other sections still draw. A page that cannot be written is
+    logged and gives None, and any earlier page is left as it was.
+
+    Args:
+        results (backtester.ModelResults | None): The results, or None when
+            there are none yet.
+        risk_free_rates (treasury.RiskFreeRates | None): The Treasury bill
+            yields the Sharpe and Sortino ratios subtract on the money in
+            open trades; None subtracts nothing, and the page says so.
+        out_path (Path | str): Where to write the page; its folder must exist.
+
+    Returns:
+        Path | None: The page's path, or None when it could not be written.
+    """
+    out: Path | None = None
+    try:
+        out = Path(out_path)
+        text = _render(results, risk_free_rates)
+    except Exception as exc:
+        logging.warning("Models page: the page could not be put together", exc_info=True)
+        if out is None:
+            return None
+        text = _fallback_page(_one_line(exc))
+    try:
+        return _write_page(out, text)
+    except Exception:
+        logging.warning("Models page: the page could not be written to %s", out, exc_info=True)
+        return None

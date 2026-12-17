@@ -1,0 +1,1821 @@
+"""
+File: test_model_page.py
+Author: Zachary Hoffman
+Last edited by: Claude
+
+Purpose:
+    Tests for model_page.py, the Models page builder. Every page is built from
+    the test results in tests/model_results_fixture.py, under pytest's tmp_path
+    only. They cover what the page says (the menus and their options, the
+    metrics table's rows, columns and cells, the notes under it, the lines
+    under each month's charts), that its figures agree with the fixture and
+    with dashboard._point_kpis (with and without Treasury bill rates), the
+    charts (their lines, colours and point counts), the page's script under a
+    JavaScript runtime (tests/js/model_harness.js; skipped when there is
+    none), that the builder never raises, never changes its input and leaves
+    no temporary file, that the module imports no module that places orders,
+    the page's file names in .gitignore and config, and that every term the
+    Models page's Terms section lists is used on the page.
+
+Dependencies:
+    model_page, backtester, config, dashboard, glossary, treasury, and the
+    fixture in tests/model_results_fixture.py. The JavaScript test runs
+    node, or macOS's jsc, when one is installed.
+
+Notes:
+    - Each distinct page is built once for the whole module (a build draws
+      nine charts), so the content tests read the same text.
+    - The tests read the page through small parsers of the page's own markup
+      (_blocks, _rows), not through the module's helpers, so they would catch
+      a helper and its caller agreeing on a wrong figure.
+"""
+import ast
+import copy
+import dataclasses
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import UTC, date, datetime
+from html import unescape
+from pathlib import Path
+from typing import NamedTuple
+
+import pandas as pd
+import pytest
+
+from kalshi_betting import backtester, config, dashboard, glossary, model_page, treasury
+
+from . import model_results_fixture as fx
+
+FORECAST_LABELS = ["Accuracy ratio", "Precision", "Recall", "Brier score", "Log loss",
+                   "Share paid"]
+MONEY_LABELS = ["Trades", "Win rate", "Return", "End value", "Max drawdown", "Sharpe ratio",
+                "Sortino ratio"]
+ALL_LABELS = FORECAST_LABELS + MONEY_LABELS
+# Fixed, so the T-bill rate is high enough to change a Sharpe ratio
+RATES = treasury.RiskFreeRates(((date(2026, 1, 1), 0.60),), treasury.SOURCE_API,
+                               datetime(2026, 12, 17, 12, 0, tzinfo=UTC))
+NO_RATES = treasury.RiskFreeRates((), treasury.SOURCE_UNAVAILABLE, None)
+
+
+# ─── Reading the page ─────────────────────────────────────────────────────────
+
+class Cell(NamedTuple):
+    """One table cell: its tag ("th" or "td"), its text lines, its hover text and its class."""
+    tag: str
+    parts: tuple
+    title: str
+    css: str
+
+    @property
+    def text(self) -> str:
+        """The cell's lines joined by one space."""
+        return " ".join(self.parts)
+
+
+class Block(NamedTuple):
+    """One view or charts block of the page."""
+    kind: str
+    iso: str
+    rows: str | None
+    hidden: bool
+    html: str
+
+
+_BLOCK = re.compile(r'<div id="(view|charts)-(\d{4}-\d\d-\d\d)(?:-(all|monday))?" '
+                    r'class="view"( hidden)?>')
+
+
+def _blocks(page: str) -> dict:
+    """Every view and charts block, keyed (kind, iso, rows)."""
+    marks = list(_BLOCK.finditer(page))
+    found = {}
+    for number, mark in enumerate(marks):
+        end = (marks[number + 1].start() if number + 1 < len(marks)
+               else page.index("</section>", mark.end()))
+        found[(mark.group(1), mark.group(2), mark.group(3))] = Block(
+            mark.group(1), mark.group(2), mark.group(3), bool(mark.group(4)),
+            page[mark.end():end])
+    return found
+
+
+def _rows(block_html: str) -> list[list[Cell]]:
+    """The first table of a block as rows of cells."""
+    table = re.search(r"<table>(.*?)</table>", block_html, re.S).group(1)
+    rows = []
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", table, re.S):
+        cells = []
+        for tag, attrs, inner in re.findall(r"<t([hd])([^>]*)>(.*?)</t[hd]>", tr, re.S):
+            title = re.search(r'title="([^"]*)"', attrs)
+            css = re.search(r'class="([^"]*)"', attrs)
+            parts = tuple(unescape(p).strip() for p in re.split(r"<[^>]+>", inner)
+                          if p.strip())
+            cells.append(Cell(f"t{tag}", parts, unescape(title.group(1)) if title else "",
+                              css.group(1) if css else ""))
+        rows.append(cells)
+    return rows
+
+
+def _notes(block_html: str) -> list[str]:
+    """The paragraphs of a block, as plain text."""
+    return [unescape(p) for p in re.findall(r'<p class="(?:note|warn)">(.*?)</p>', block_html,
+                                            re.S)]
+
+
+def _section(page: str, sec_id: str) -> str:
+    """The inside of one section of the page, from its heading to its end."""
+    found = re.search(rf'<section id="sec-{sec_id}">(.*?)</section>', page, re.S)
+    assert found, sec_id
+    return found.group(1)
+
+
+def _tables(section_html: str) -> list[list[list[Cell]]]:
+    """Every table of a section as rows of cells."""
+    return [_rows(f"<table>{inner}</table>")
+            for inner in re.findall(r"<table>(.*?)</table>", section_html, re.S)]
+
+
+def _headings(section_html: str) -> list[str]:
+    """The small headings (h3) of a section as plain text."""
+    return [unescape(h) for h in re.findall(r"<h3>(.*?)</h3>", section_html, re.S)]
+
+
+def _visible_text(page: str) -> str:
+    """The page's text outside scripts and styles."""
+    text = re.sub(r"<(script|style)\b.*?</\1>", " ", page, flags=re.S)
+    return unescape(re.sub(r"<[^>]+>", " ", text))
+
+
+def _script_config(page: str) -> dict:
+    """The panels the page's script was given."""
+    script = re.search(r'<script id="model-page-script">(.*?)</script>', page, re.S).group(1)
+    return json.loads(re.search(r"var cfg = (\{.*?\});\n", script, re.S).group(1))
+
+
+def _figure(page: str, chart_id: str) -> tuple[list, dict]:
+    """A Plotly figure's traces and layout, read from the page's own script."""
+    call = re.search(r'Plotly\.newPlot\(\s*"' + re.escape(chart_id) + r'"\s*,', page)
+    decoder = json.JSONDecoder()
+    at = call.end()
+    parts = []
+    for _ in range(2):
+        while page[at] in " ,\n\t":
+            at += 1
+        value, at = decoder.raw_decode(page, at)
+        parts.append(value)
+    return parts[0], parts[1]
+
+
+# ─── Expected figures ─────────────────────────────────────────────────────────
+
+def _two(value): return f"{value:.2f}"
+def _three(value): return f"{value:.3f}"
+def _pct(value): return f"{value * 100:.1f}%"
+
+
+_FORECAST_WRITE = {"accuracy_ratio": _two, "precision": _pct, "recall": _pct,
+                   "brier_score": _three, "log_loss": _three, "share_paid": _pct}
+
+
+def _expected_money(kpis: dict) -> list[str]:
+    """The seven money cells of one column, from dashboard._point_kpis' figures."""
+    trades = kpis["trades"]
+
+    def signed(value):
+        percent = round(value * 100, 1)
+        return "0.0%" if percent == 0 else f"{percent:+.1f}%"
+
+    def ratio(value):
+        return model_page.NOT_AVAILABLE if not trades else _two(value)
+
+    return [f"{trades:,}",
+            _pct(kpis["win_rate"]) if trades else "n/a",
+            signed(kpis["total_return"]),
+            f"${round(kpis['final_balance']):,}",
+            _pct(kpis["max_drawdown"]) if trades else "n/a",
+            ratio(kpis["sharpe"]), ratio(kpis["sortino"])]
+
+
+# ─── Pages built once for the module ──────────────────────────────────────────
+
+def _build(path: Path, results, *, rates=None) -> str:
+    """Build a page at `path` and read it back."""
+    assert model_page.build_model_page(results, risk_free_rates=rates, out_path=path) == path
+    return path.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def pages(tmp_path_factory):
+    """Every distinct page the content tests read, built once."""
+    folder = tmp_path_factory.mktemp("model_pages")
+    return {
+        "band": _build(folder / "band.html", fx.model_results(saved="band")),
+        "band_rates": _build(folder / "band_rates.html", fx.model_results(saved="band"),
+                             rates=RATES),
+        "category_k": _build(folder / "category_k.html", fx.model_results(saved="category_k")),
+        "model": _build(folder / "model.html", fx.model_results(saved="model")),
+        "none": _build(folder / "none.html", fx.model_results(saved=None)),
+        "two": _build(folder / "two.html",
+                      fx.model_results(saved="band", trained=("logit", "random_forest"))),
+        "missing_saved_kind": _build(
+            folder / "missing.html",
+            fx.model_results(saved="model", trained=("logit", "random_forest"))),
+        "empty": _build(folder / "empty.html", fx.model_results(saved="band", trained=())),
+    }
+
+
+# ─── What the page says ───────────────────────────────────────────────────────
+
+class TestPage:
+    def test_it_is_a_whole_page_with_the_title_and_the_facts_line(self, pages):
+        page = pages["band"]
+        assert page.startswith("<!DOCTYPE html>") and page.rstrip().endswith("</html>")
+        assert "<title>Models</title>" in page and "<h1>Models</h1>" in page
+        facts = re.search(r'<p class="note" id="facts">(.*?)</p>', page).group(1)
+        assert unescape(facts) == ("Data through Dec 17, 2026 · trained Dec 17, 2026 15:20 UTC"
+                                   " · first tested month Sep 2026")
+
+    def test_it_has_a_terms_link_and_the_models_terms_section(self, pages):
+        page = pages["band"]
+        assert glossary.terms_link_html(glossary.PAGE_MODELS) in page
+        assert glossary.terms_section_html(glossary.PAGE_MODELS) in page
+        assert page.index(f'id="{glossary.TERMS_ANCHOR}"') > page.index('id="sec-compare"')
+
+    def test_it_builds_the_sections_it_lists_in_order_with_their_headings(self, pages):
+        ids = re.findall(r'<section id="sec-([a-z]+)"><h2>(.*?)</h2>', pages["band"])
+        assert ids == [(s.sec_id, s.heading) for s in model_page._SECTIONS]
+        assert ids[0] == ("compare", "Models and your saved settings")
+
+    def test_the_section_ids_and_headings_are_pinned(self):
+        assert [(model_page.SEC_COMPARE, model_page.HEADING_COMPARE),
+                (model_page.SEC_ENTRY, model_page.HEADING_ENTRY),
+                (model_page.SEC_CALIBRATION, model_page.HEADING_CALIBRATION),
+                (model_page.SEC_INPUTS, model_page.HEADING_INPUTS),
+                (model_page.SEC_MONTHS, model_page.HEADING_MONTHS),
+                (model_page.SEC_NOTES, model_page.HEADING_NOTES)] == [
+            ("compare", "Models and your saved settings"),
+            ("entry", "Hourly entry check"), ("calibration", "Calibration"),
+            ("inputs", "Top 20 input columns"), ("months", "By month"),
+            ("notes", "How to read this page")]
+
+    def test_the_menus_and_their_options(self, pages):
+        page = pages["band"]
+        from_select = re.search(r'<select id="sel-from" autocomplete="off">(.*?)</select>', page)
+        options = re.findall(r'<option value="([^"]+)"( selected)?>(.*?)</option>',
+                             from_select.group(1))
+        assert [(v, bool(s), unescape(label)) for v, s, label in options] == [
+            ("2026-09-01", True, "Sep 2026 (all tested months)"),
+            ("2026-10-01", False, "Oct 2026"), ("2026-11-01", False, "Nov 2026"),
+            ("2026-12-01", False, "Dec 2026")]
+        rows_select = re.search(r'<select id="sel-rows" autocomplete="off">(.*?)</select>', page)
+        assert re.findall(r'<option value="([^"]+)"( selected)?>(.*?)</option>',
+                          rows_select.group(1)) == [("all", " selected", "All hours"),
+                                                    ("monday", "", "Mondays 9am")]
+        # Each menu has a visible label tied to it
+        assert '<label for="sel-from">From</label>' in page
+        assert '<label for="sel-rows">Rows</label>' in page
+        assert page.count("(all tested months)") == 1
+
+    def test_only_the_default_view_and_charts_are_shown(self, pages):
+        blocks = _blocks(pages["band"])
+        assert len(blocks) == 4 * 2 + 4
+        shown = sorted(key for key, block in blocks.items() if not block.hidden)
+        assert shown == [("charts", "2026-09-01", None), ("view", "2026-09-01", "all")]
+        for month in fx.MONTHS:
+            for row_set in config.MODEL_ROW_SETS:
+                assert ("view", month.isoformat(), row_set) in blocks
+
+    def test_the_metrics_table_rows_and_their_order(self, pages):
+        assert [r.key for r in model_page._FORECAST_ROWS] == list(config.MODEL_METRICS)
+        for name in ("band", "model", "none", "two", "category_k"):
+            for block in _blocks(pages[name]).values():
+                if block.kind != "view":
+                    continue
+                rows = _rows(block.html)
+                assert [row[0].text for row in rows[1:]] == ALL_LABELS
+                assert all(row[0].tag == "th" and row[0].title for row in rows[1:])
+                assert rows[0][0].text == "Metric"
+
+    def test_a_line_separates_the_forecast_rows_from_the_money_rows(self, pages):
+        block = _blocks(pages["band"])[("view", "2026-09-01", "all")]
+        starts = re.findall(r'<tr class="money-start"><th scope="row"[^>]*>(.*?)</th>',
+                            block.html)
+        assert starts == ["Trades"]
+
+    @pytest.mark.parametrize("saved, columns", [
+        ("band", ["Logit", "Random forest", "XGBoost", "Neural network", fx.BAND_NAME]),
+        ("category_k", ["Logit", "Random forest", "XGBoost", "Neural network",
+                        fx.CATEGORY_K_NAME]),
+        ("none", ["Logit", "Random forest", "XGBoost", "Neural network"]),
+        ("two", ["Logit", "Random forest", fx.BAND_NAME]),
+    ])
+    def test_the_columns(self, pages, saved, columns):
+        for block in _blocks(pages[saved]).values():
+            if block.kind == "view":
+                header = _rows(block.html)[0]
+                assert [cell.parts[0] for cell in header[1:]] == columns
+                assert all(cell.css == "num" for cell in header[1:])
+
+    def test_the_saved_settings_header_says_when_they_were_read(self, pages):
+        header = _rows(_blocks(pages["band"])[("view", "2026-09-01", "all")].html)[0]
+        assert header[-1].parts == (fx.BAND_NAME, "Your saved settings, read Dec 17")
+        assert all(len(cell.parts) == 1 for cell in header[1:-1])
+
+    def test_a_saved_model_s_column_is_marked_and_no_column_is_added(self, pages):
+        header = _rows(_blocks(pages["model"])[("view", "2026-09-01", "all")].html)[0]
+        names = [cell.parts[0] for cell in header[1:]]
+        assert names == ["Logit", "Random forest", "XGBoost (saved)", "Neural network"]
+        assert header[3].parts == ("XGBoost (saved)", "Your saved settings trade this model")
+        assert all(len(cell.parts) == 1 for i, cell in enumerate(header[1:]) if i != 2)
+
+    @pytest.mark.parametrize("month", fx.MONTHS)
+    def test_forecast_cells_agree_with_the_fixture_in_every_view(self, pages, month):
+        results = fx.model_results(saved="band")
+        for row_set in config.MODEL_ROW_SETS:
+            view = results.views[(month, row_set)]
+            block = _blocks(pages["band"])[("view", month.isoformat(), row_set)]
+            rows = _rows(block.html)
+            for row, key in zip(rows[1:7], config.MODEL_METRICS, strict=True):
+                for cell, column in zip(row[1:], view.columns, strict=True):
+                    value, low, high = view.metrics[key][column]
+                    if value is None:
+                        assert cell.text == "n/a", (month, row_set, key, column)
+                        continue
+                    write = _FORECAST_WRITE[key]
+                    assert cell.text == write(value), (month, row_set, key, column)
+                    if low is None or high is None:
+                        assert cell.title == "No 90% range: too few events"
+                    else:
+                        assert cell.title == (f"90% range: {write(low)} to {write(high)}, "
+                                              "from resampling whole events")
+
+    def test_some_cells_carry_a_range_and_some_say_there_is_none(self, pages):
+        titles = set()
+        for block in _blocks(pages["band"]).values():
+            if block.kind == "view":
+                for row in _rows(block.html)[1:7]:
+                    titles.update(cell.title for cell in row[1:])
+        assert any(t.startswith("90% range: ") for t in titles)
+        assert "No 90% range: too few events" in titles
+        assert "n/a: not enough rows" in titles
+        assert "n/a: the forecast never said buy in these hours" in titles
+
+    def test_a_forecast_that_never_said_buy_is_told_apart_from_too_few_rows(self, pages):
+        results = fx.model_results(saved="band")
+        december = results.views[(fx.MONTHS[3], "all")]
+        assert december.metrics["precision"]["Neural network"][0] is None
+        rows = _rows(_blocks(pages["band"])[("view", "2026-12-01", "all")].html)
+        assert rows[2][0].text == "Precision"
+        # Precision: the Neural network's cell has no value though rows were counted
+        assert rows[2][4].text == "n/a"
+        assert rows[2][4].title == "n/a: the forecast never said buy in these hours"
+        # With no rows at all every forecast cell says so
+        monday = _rows(_blocks(pages["band"])[("view", "2026-12-01", "monday")].html)
+        assert all(cell.text == "n/a" and cell.title == "n/a: not enough rows"
+                   for row in monday[1:7] for cell in row[1:])
+
+    @pytest.mark.parametrize("name, rates", [("band", None), ("band_rates", RATES)])
+    @pytest.mark.parametrize("month", fx.MONTHS)
+    def test_money_cells_agree_with_the_backtest_page_s_figures(self, pages, name, rates, month):
+        results = fx.model_results(saved="band")
+        for row_set in config.MODEL_ROW_SETS:
+            view = results.views[(month, row_set)]
+            rows = _rows(_blocks(pages[name])[("view", month.isoformat(), row_set)].html)
+            for index, column in enumerate(view.columns, start=1):
+                kpis = dashboard._point_kpis(view.replays[column], risk_free=rates)
+                got = [row[index].text for row in rows[7:]]
+                assert got == _expected_money(kpis), (month, row_set, column)
+
+    def test_the_two_row_sets_of_a_month_show_the_same_money(self, pages):
+        for month in fx.MONTHS:
+            money = [[c.text for row in _rows(_blocks(pages["band"])[
+                ("view", month.isoformat(), row_set)].html)[7:] for c in row[1:]]
+                for row_set in config.MODEL_ROW_SETS]
+            assert money[0] == money[1]
+
+    def test_treasury_rates_change_the_ratios_but_not_the_rest(self, pages):
+        plain = _rows(_blocks(pages["band"])[("view", "2026-09-01", "all")].html)
+        rated = _rows(_blocks(pages["band_rates"])[("view", "2026-09-01", "all")].html)
+        labels = [row[0].text for row in plain]
+        for index, label in enumerate(labels):
+            same = [c.text for c in plain[index]] == [c.text for c in rated[index]]
+            assert same == (label not in ("Sharpe ratio", "Sortino ratio")), label
+
+    def test_the_t_bill_line_follows_the_rates(self, pages, tmp_path):
+        net = "net of the 8-week Treasury bill yield"
+        none = "not net of any Treasury bill yield: no rates were available"
+        assert any(net in n for n in _notes(pages["band_rates"]))
+        assert any(none in n for n in _notes(pages["band"]))
+        # Rates that hold no auction count as no rates
+        page = _build(tmp_path / "no_rates.html", fx.model_results(saved=None), rates=NO_RATES)
+        assert any(none in n for n in _notes(page))
+
+    def test_money_cells_that_mean_nothing_without_a_trade_say_n_a(self, tmp_path, monkeypatch):
+        flat = {"trades": 0, "win_rate": None, "mean_per_trade": None, "median_per_trade": None,
+                "total_return": 0.0, "final_balance": 1000.0, "max_drawdown": 0.0,
+                "sharpe": 0.0, "sortino": 0.0}
+        monkeypatch.setattr(dashboard, "_point_kpis", lambda point, *, risk_free=None: dict(flat))
+        page = _build(tmp_path / "flat.html", fx.model_results(saved="band"))
+        rows = _rows(_blocks(page)[("view", "2026-09-01", "all")].html)
+        got = {row[0].text: {c.text for c in row[1:]} for row in rows[7:]}
+        assert got == {"Trades": {"0"}, "Win rate": {"n/a"}, "Return": {"0.0%"},
+                       "End value": {"$1,000"}, "Max drawdown": {"n/a"},
+                       "Sharpe ratio": {"n/a"}, "Sortino ratio": {"n/a"}}
+
+    def test_a_money_figure_that_is_not_a_number_says_n_a(self, tmp_path, monkeypatch):
+        odd = {"trades": 3, "win_rate": float("nan"), "mean_per_trade": 0.0,
+               "median_per_trade": 0.0, "total_return": float("inf"), "final_balance": None,
+               "max_drawdown": -0.0, "sharpe": float("-inf"), "sortino": -0.001}
+        monkeypatch.setattr(dashboard, "_point_kpis", lambda point, *, risk_free=None: dict(odd))
+        page = _build(tmp_path / "odd.html", fx.model_results(saved="band"))
+        rows = _rows(_blocks(page)[("view", "2026-09-01", "all")].html)
+        got = {row[0].text: {c.text for c in row[1:]} for row in rows[7:]}
+        assert got == {"Trades": {"3"}, "Win rate": {"n/a"}, "Return": {"n/a"},
+                       "End value": {"n/a"}, "Max drawdown": {"0.0%"},
+                       "Sharpe ratio": {"n/a"}, "Sortino ratio": {"0.00"}}
+
+    def test_the_counted_line_for_every_view(self, pages):
+        results = fx.model_results(saved="band")
+        for month in fx.MONTHS:
+            for row_set in config.MODEL_ROW_SETS:
+                view = results.views[(month, row_set)]
+                notes = _notes(_blocks(pages["band"])[("view", month.isoformat(),
+                                                       row_set)].html)
+                counted = [n for n in notes if n.startswith(("Counted:", "No rows counted"))]
+                assert len(counted) == 1
+                if view.rows == 0:
+                    assert counted[0] == ("No rows counted in this view, so every forecast "
+                                          "figure is n/a.")
+                else:
+                    assert counted[0].startswith(
+                        f"Counted: {view.rows:,} rows from {view.events:,} events. ")
+                    assert "settle together" in counted[0]
+
+    def test_a_count_of_one_is_not_written_as_a_plural(self, tmp_path):
+        results = fx.model_results(saved="band")
+        for row_set in config.MODEL_ROW_SETS:
+            view = results.views[(fx.MONTHS[0], row_set)]
+            view.rows, view.events = 1, 1
+        page = _build(tmp_path / "one.html", results)
+        notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
+        assert any(n.startswith("Counted: 1 row from 1 event. ") for n in notes)
+
+    def test_the_settings_under_the_table(self, pages):
+        def settings(page):
+            notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
+            return next(n for n in notes if n.startswith("Every column ran with"))
+
+        assert settings(pages["band"]) == (
+            "Every column ran with these settings. Size cap: 10% of the portfolio value per "
+            "trade. Rebalancing: on, after a price move of at least 5 cents, until 7 days "
+            "before maturity, wait 3 days after a trade. Excluded: categories Sports. "
+            "Settings from: your saved live settings. First tested month: Sep 2026.")
+        run_own = settings(pages["none"])
+        assert "Rebalancing: off." in run_own and "Nothing excluded." in run_own
+        assert ("Settings from: this backtest run's own choices (no saved live settings were "
+                "used).") in run_own
+
+    @pytest.mark.parametrize("changes, expected", [
+        ({"size_cap": 1.0}, "No size cap."),
+        ({"size_cap": 0.05}, "Size cap: 5% of the portfolio value per trade."),
+        ({"rebalance": True, "min_price_move": None,
+          "rebalance_min_days_to_maturity": None, "rebalance_wait_days": 0},
+         "Rebalancing: on, after any price move, until maturity, no wait."),
+        ({"rebalance": True, "min_price_move": 0.01, "rebalance_min_days_to_maturity": 1,
+          "rebalance_wait_days": 1},
+         "Rebalancing: on, after a price move of at least 1 cent, until 1 day before "
+         "maturity, wait 1 day after a trade."),
+        ({"exclude_tags": ("Soccer",)}, "Excluded: categories Sports; tags Soccer."),
+    ])
+    def test_each_kept_setting_is_worded(self, tmp_path, changes, expected):
+        results = fx.model_results(saved="band")
+        results.kept_settings.update(changes)
+        assert not backtester.model_results_problems(results)
+        page = _build(tmp_path / "s.html", results)
+        notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
+        assert any(expected in n for n in notes), expected
+
+    def test_what_the_saved_settings_are_in_each_of_the_four_cases(self, pages):
+        def saved_note(page):
+            notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
+            matches = [n for n in notes if "saved" in n.lower() and "Every column" not in n
+                       and "Sharpe" not in n and "forecast rows" not in n]
+            assert len(matches) == 1, matches
+            return matches[0]
+
+        assert saved_note(pages["band"]).startswith(
+            "The last column is your saved settings as they were on Dec 17 (not as they are now)")
+        assert saved_note(pages["category_k"]).startswith("The last column is your saved")
+        model = saved_note(pages["model"])
+        assert model.startswith("XGBoost is your saved model.")
+        assert "walk-forward model" in model and "not the saved model file" in model
+        assert saved_note(pages["missing_saved_kind"]) == (
+            "Your saved settings trade the XGBoost model, which has no results here. "
+            "Reason: The XGBoost model was not trained: its library could not be loaded.")
+        assert saved_note(pages["none"]) == (
+            "No live settings are saved, so there is no saved-settings column. Save them on "
+            "the Trading tab, and the next full backtest adds a column for them.")
+
+    def test_the_how_counted_note_describes_the_saved_column_only_when_there_is_one(self, pages):
+        def how(page):
+            notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
+            return next(n for n in notes if n.startswith("The forecast rows count"))
+
+        for name in ("band", "category_k"):
+            text = how(pages[name])
+            assert ("The saved settings' column is scored on the chance those settings "
+                    "forecast, not on a trained model.") in text, name
+        for name in ("model", "none", "missing_saved_kind"):
+            assert "saved settings" not in how(pages[name]), name
+        # It says the training rule once, by pointing to the notes, not by restating it
+        assert "walk-forward testing, explained under How to read this page" in how(pages["band"])
+        assert "settled before" not in how(pages["band"])
+
+    def test_a_saved_model_that_was_not_trained_marks_no_column(self, pages):
+        header = _rows(_blocks(pages["missing_saved_kind"])[("view", "2026-09-01", "all")].html)[0]
+        assert [c.parts for c in header[1:]] == [("Logit",), ("Random forest",)]
+
+    def test_the_saved_read_day_names_its_year_when_it_is_not_the_data_s(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.saved_read_on = date(2025, 12, 30)
+        page = _build(tmp_path / "year.html", results)
+        header = _rows(_blocks(page)[("view", "2026-09-01", "all")].html)[0]
+        assert header[-1].parts[1] == "Your saved settings, read Dec 30, 2025"
+
+    def test_the_lines_under_each_month_s_charts(self, pages):
+        results = fx.model_results(saved="band")
+        for month in fx.MONTHS:
+            view = results.views[(month, "all")]
+            notes = _notes(_blocks(pages["band"])[("charts", month.isoformat(), None)].html)
+            first = f"{model_page._MONTH_NAMES[month.month - 1]} {month.day}"
+            assert notes[0] == (
+                f"From {first}, the 14-day settlement rule set aside {view.set_aside_pairs:,} "
+                "pairs: their later deadline plus 14 days falls after the last day of data "
+                "(Dec 17), so they have not all settled.")
+            assert notes[1] == (f"Your saved settings would have made "
+                                f"{view.saved_trades_set_aside} trades in them.")
+            assert notes[2] == ("Every line starts with nothing held on the first day of the "
+                                "month, from the same starting value.")
+
+    def test_a_model_run_has_no_saved_trade_count_and_says_why(self, pages):
+        notes = _notes(_blocks(pages["model"])[("charts", "2026-09-01", None)].html)
+        assert notes[1] == ("The models are tested only on the pairs the rule keeps, so there "
+                            "is no saved-settings count.")
+        assert not any("would have made" in n for n in notes)
+        # With nothing saved there is nothing to say about a saved count at all
+        notes = _notes(_blocks(pages["none"])[("charts", "2026-09-01", None)].html)
+        assert len(notes) == 2 and "would have made" not in " ".join(notes)
+
+    @pytest.mark.parametrize("pairs, trades, first, second", [
+        (0, 0, "From Sep 1, the 14-day settlement rule set aside no pairs.",
+         "Your saved settings would have made 0 trades in them."),
+        (1, 1, "From Sep 1, the 14-day settlement rule set aside 1 pair: its later deadline "
+               "plus 14 days falls after the last day of data (Dec 17), so it has not settled "
+               "for certain.",
+         "Your saved settings would have made 1 trade in them.")])
+    def test_the_set_aside_lines_for_zero_and_one(self, tmp_path, pairs, trades, first, second):
+        results = fx.model_results(saved="band")
+        for row_set in config.MODEL_ROW_SETS:
+            view = results.views[(fx.MONTHS[0], row_set)]
+            view.set_aside_pairs, view.saved_trades_set_aside = pairs, trades
+        page = _build(tmp_path / "aside.html", results)
+        notes = _notes(_blocks(page)[("charts", "2026-09-01", None)].html)
+        assert notes[:2] == [first, second]
+
+    def test_a_page_with_two_trained_models(self, pages):
+        page = pages["two"]
+        assert [c.parts[0] for c in _rows(_blocks(page)[("view", "2026-09-01", "all")].html)[0]
+                [1:]] == ["Logit", "Random forest", fx.BAND_NAME]
+        assert "sec-compare" in page and _script_config(page)["panels"]
+
+    def test_a_page_with_no_trained_model_says_so_and_lists_each_reason(self, pages):
+        page = pages["empty"]
+        text = _visible_text(page)
+        assert "No month was tested, so there are no results to compare." in text
+        # The reasons are listed once, by the last section (the first one only says
+        # that no month was tested)
+        assert page.count("<table>") == 1
+        assert "<table>" not in _section(page, "compare")
+        rows = _rows(_section(page, "notes"))
+        assert [row[0].text for row in rows] == ["Model", "Logit", "Random forest", "XGBoost",
+                                                 "Neural network"]
+        assert all(row[1].text.endswith("its library could not be loaded.")
+                   for row in rows[1:])
+        assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "notes"]
+        # No menus, no charts, no script and no chart library
+        assert "sel-from" not in page and "model-page-script" not in page
+        assert "Plotly.newPlot" not in page and config.LIVE_DASHBOARD_PLOTLY_URL not in page
+        assert glossary.terms_section_html(glossary.PAGE_MODELS) in page
+        # The facts line holds only what exists
+        facts = re.search(r'<p class="note" id="facts">(.*?)</p>', page).group(1)
+        assert unescape(facts) == "Data through Dec 17, 2026 · trained Dec 17, 2026 15:20 UTC"
+
+    def test_every_model_term_is_used_on_the_page(self, pages):
+        page = pages["band"]
+        body = _visible_text(page[:page.index(f'id="{glossary.TERMS_ANCHOR}"')]).lower()
+        used_as = {"Total return": "return", "Brier score (models)": "brier score",
+                   "Log loss (models)": "log loss", "Share paid (models)": "share paid",
+                   "Rebalance": "rebalancing:", "Event": "events",
+                   "Saved settings": "saved settings", "Size cap": "size cap:",
+                   "Walk-forward testing": "walk-forward testing",
+                   "14-day settlement rule": "14-day settlement rule",
+                   "90% range": "90% range", "Break-even": "break-even",
+                   "Calibration curve (reliability chart)": "calibration curve"}
+        for name, _, _ in glossary.terms_for(glossary.PAGE_MODELS):
+            assert used_as.get(name, name).lower() in body, name
+
+    def test_the_other_pages_term_lists_are_untouched(self):
+        data = [t for t, _, _ in glossary.terms_for(glossary.PAGE_DATA)]
+        backtest = [t for t, _, _ in glossary.terms_for(glossary.PAGE_BACKTEST)]
+        for own in ("Accuracy ratio", "Precision", "Recall", "Brier score (models)",
+                    "Log loss (models)", "Share paid (models)", "Break-even", "Event",
+                    "90% range", "14-day settlement rule", "Walk-forward testing",
+                    "Saved settings", "Hourly entry check"):
+            assert own not in data and own not in backtest, own
+
+
+# ─── Charts ───────────────────────────────────────────────────────────────────
+
+class TestCharts:
+    _COLORS = {"Logit": "#0072B2", "Random forest": "#E69F00", "XGBoost": "#009E73",
+               "Neural network": "#CC79A7"}
+
+    def test_the_two_charts_sit_side_by_side_and_stack_on_a_narrow_page(self, pages):
+        page = pages["band"]
+        assert ".chart-grid { display: grid; grid-template-columns: 1fr 1fr;" in page
+        assert ".chart-grid > div { min-width: 0; }" in page
+        assert "@media (max-width: 899px) { .chart-grid { grid-template-columns: 1fr; } }" in page
+        assert "[hidden] { display: none !important; }" in page
+        # The grid is an inner element, never the one that is hidden
+        assert page.count('<div class="chart-grid">') == 4
+        block = _blocks(page)[("charts", "2026-09-01", None)]
+        assert block.html.startswith('<div class="chart-grid">')
+
+    def test_there_is_one_line_for_each_column_in_both_charts_of_every_month(self, pages):
+        results = fx.model_results(saved="band")
+        for month in fx.MONTHS:
+            iso = month.isoformat()
+            view = results.views[(month, "all")]
+            for chart in ("account", "profit"):
+                traces, _ = _figure(pages["band"], f"chart-{chart}-{iso}")
+                assert [t["name"] for t in traces] == list(view.columns)
+                assert all(t["mode"] == "lines" for t in traces)
+
+    def test_each_kind_of_model_keeps_its_colour_and_the_saved_settings_are_dashed(self, pages):
+        traces, _ = _figure(pages["band"], "chart-account-2026-09-01")
+        by_name = {t["name"]: t["line"] for t in traces}
+        for name, color in self._COLORS.items():
+            assert by_name[name]["color"] == color and by_name[name]["dash"] == "solid"
+        assert by_name[fx.BAND_NAME]["color"] == "#4d4d4d"
+        assert by_name[fx.BAND_NAME]["dash"] == "dash"
+        # The same colours in the other chart and the other months
+        traces, _ = _figure(pages["band"], "chart-profit-2026-12-01")
+        assert {t["name"]: t["line"]["color"] for t in traces if t["name"] in self._COLORS} \
+            == self._COLORS
+
+    def test_a_saved_model_keeps_its_colour_and_is_marked_in_the_legend(self, pages):
+        traces, _ = _figure(pages["model"], "chart-account-2026-09-01")
+        by_name = {t["name"]: t["line"] for t in traces}
+        assert list(by_name) == ["Logit", "Random forest", "XGBoost (saved)", "Neural network"]
+        assert by_name["XGBoost (saved)"] == {"color": "#009E73", "dash": "solid", "width": 2}
+
+    def test_the_account_chart_draws_the_replays_account_value_day_by_day(self, pages):
+        results = fx.model_results(saved="band")
+        for month in fx.MONTHS:
+            view = results.views[(month, "all")]
+            traces, layout = _figure(pages["band"], f"chart-account-{month.isoformat()}")
+            for trace, column in zip(traces, view.columns, strict=True):
+                curve = view.replays[column].equity_df
+                assert len(trace["x"]) == len(trace["y"]) == len(curve)
+                assert trace["x"] == [str(d)[:10] for d in curve["date"]]
+                assert trace["y"] == pytest.approx([float(v) for v in curve["portfolio_value"]])
+            assert layout["xaxis"]["type"] == "date"
+            assert layout["height"] == 380 and layout["yaxis"]["tickprefix"] == "$"
+
+    def test_the_profit_chart_starts_at_zero_and_ends_at_the_percent_gained(self, pages):
+        results = fx.model_results(saved="band")
+        for month in fx.MONTHS:
+            view = results.views[(month, "all")]
+            traces, layout = _figure(pages["band"], f"chart-profit-{month.isoformat()}")
+            for trace, column in zip(traces, view.columns, strict=True):
+                values = [float(v) for v in view.replays[column].equity_df["portfolio_value"]]
+                assert len(trace["y"]) == len(values)
+                assert trace["y"][0] == 0.0
+                assert trace["y"][-1] == pytest.approx((values[-1] / values[0] - 1) * 100,
+                                                       abs=1e-3)
+            assert layout["yaxis"]["ticksuffix"] == "%"
+
+    def test_every_line_starts_from_the_same_value_on_the_first_day_of_its_month(self, pages):
+        for month in fx.MONTHS:
+            traces, _ = _figure(pages["band"], f"chart-account-{month.isoformat()}")
+            assert all(t["y"][0] == pytest.approx(fx.START_BALANCE) for t in traces)
+
+    def test_hover_text_reads_the_line_s_name_from_plotly_not_the_template(self, pages):
+        traces, _ = _figure(pages["band"], "chart-account-2026-09-01")
+        for trace in traces:
+            assert "%{fullData.name}" in trace["hovertemplate"]
+            assert trace["name"] not in trace["hovertemplate"]
+        assert "$,.0f" in traces[0]["hovertemplate"]
+        profit, _ = _figure(pages["band"], "chart-profit-2026-09-01")
+        assert "%{y:.1f}%" in profit[0]["hovertemplate"]
+
+    def test_the_figures_hold_plain_lists_not_numpy_arrays(self, pages):
+        for name in ("band", "model"):
+            assert "bdata" not in pages[name]
+
+    def test_the_legend_sits_under_each_chart_and_the_chart_fills_its_column(self, pages):
+        page = pages["band"]
+        _, layout = _figure(page, "chart-account-2026-09-01")
+        assert layout["legend"]["orientation"] == "h"
+        assert layout["legend"]["y"] < 0
+        assert 'style="height:380px; width:100%;"' in page
+
+    def test_the_page_loads_the_pinned_chart_library_once_for_every_chart(self, pages):
+        page = pages["band"]
+        tag = (f'<script src="{config.LIVE_DASHBOARD_PLOTLY_URL}" '
+               f'integrity="{config.LIVE_DASHBOARD_PLOTLY_SRI}" crossorigin="anonymous"></script>')
+        assert page.count(tag) == 1
+        assert page.index(tag) < page.index("Plotly.newPlot")
+        # Eight in the menus' views (two for each month) and the calibration chart
+        assert page.count('class="plotly-graph-div"') == 9
+
+    def test_the_script_s_panels_match_the_markup(self, pages):
+        for name in ("band", "model", "none", "two"):
+            page = pages[name]
+            cfg = _script_config(page)
+            assert len(cfg["panels"]) == 1
+            panel = cfg["panels"][0]
+            assert panel["selects"] == ["sel-from", "sel-rows"]
+            assert all(f'<select id="{sid}"' in page for sid in panel["selects"])
+            blocks = _blocks(page)
+            ids = {f"{b.kind}-{b.iso}" + (f"-{b.rows}" if b.rows else "") for b in blocks.values()}
+            assert {v["div"] for v in panel["views"]} == ids
+            for view in panel["views"]:
+                assert all(0 <= i < len(panel["selects"]) for i in view["use"])
+                assert len(view["key"]) == len(view["use"])
+                # A table has no chart in it; a month's charts block holds its two
+                iso = view["key"][0]
+                assert view["charts"] == ([f"chart-account-{iso}", f"chart-profit-{iso}"]
+                                          if view["div"].startswith("charts-") else [])
+                for chart in view["charts"]:
+                    assert f'<div id="{chart}"' in page
+            # A view's choices say which month, and for a table which rows
+            keys = {tuple(v["key"]) for v in panel["views"] if len(v["key"]) == 2}
+            assert keys == {(m.isoformat(), r) for m in fx.MONTHS
+                            for r in config.MODEL_ROW_SETS}
+
+    def test_a_chart_that_cannot_be_drawn_leaves_the_tables_and_says_so(self, tmp_path,
+                                                                        monkeypatch, caplog):
+        class Broken:
+            def __getattr__(self, name):
+                raise RuntimeError("no chart for you")
+        monkeypatch.setattr(model_page, "_plotly", lambda: Broken())
+        with caplog.at_level(logging.WARNING):
+            page = _build(tmp_path / "broken.html", fx.model_results(saved="band"))
+        blocks = _blocks(page)
+        assert _rows(blocks[("view", "2026-09-01", "all")].html)[0][0].text == "Metric"
+        notes = _notes(blocks[("charts", "2026-09-01", None)].html)
+        assert notes[0] == "The charts from Sep 2026 could not be drawn (RuntimeError: no chart for you)."
+        assert sum("the charts from" in r.getMessage() for r in caplog.records) == 4
+
+    def test_without_the_chart_library_the_tables_still_show(self, tmp_path, monkeypatch, caplog):
+        def refuse():
+            raise ImportError("no plotly")
+        monkeypatch.setattr(model_page, "_plotly", refuse)
+        with caplog.at_level(logging.WARNING):
+            page = _build(tmp_path / "noplotly.html", fx.model_results(saved="band"))
+        assert config.LIVE_DASHBOARD_PLOTLY_URL not in page
+        assert _rows(_blocks(page)[("view", "2026-09-01", "all")].html)[0][0].text == "Metric"
+        assert "the chart library could not be loaded" in _notes(
+            _blocks(page)[("charts", "2026-09-01", None)].html)[0]
+        assert any("plotly could not be imported" in r.getMessage() for r in caplog.records)
+
+    def test_a_column_whose_account_started_with_nothing_has_no_profit_line(self, tmp_path,
+                                                                           monkeypatch):
+        results = fx.model_results(saved="band")
+        view = results.views[(fx.MONTHS[0], "all")]
+        curve = view.replays["Logit"].equity_df
+        curve.loc[curve.index[0], "portfolio_value"] = 0.0
+        # The shape check would refuse such a curve; the chart code must still cope
+        monkeypatch.setattr(backtester, "model_results_problems", lambda r: [])
+        page = _build(tmp_path / "zero.html", results)
+        traces, _ = _figure(page, "chart-profit-2026-09-01")
+        assert "Logit" not in [t["name"] for t in traces]
+        notes = _notes(_blocks(page)[("charts", "2026-09-01", None)].html)
+        assert any(n == "Profit is not drawn for Logit: its account started with no money."
+                   for n in notes)
+
+
+# ─── The lower sections ───────────────────────────────────────────────────────
+
+_SECTION_IDS = ["compare", "entry", "calibration", "inputs", "months", "notes"]
+_ENTRY_SETS = [("all", "All pairs"), ("monday_eligible", "Open at a Monday 9am checkpoint"),
+               ("short_lived", "Open only between checkpoints")]
+_MONTH_TEXT = {date(2026, 9, 1): "Sep 2026", date(2026, 10, 1): "Oct 2026",
+               date(2026, 11, 1): "Nov 2026", date(2026, 12, 1): "Dec 2026"}
+_HOSTILE = '<script>alert(1)</script>&"\'<img src=x onerror=alert(2)>'
+
+
+def _expected_entry_rows(results, kinds) -> list[list[str]]:
+    """The hourly entry check's rows, worked out from the fixture's own counts."""
+    rows = []
+    for kind in kinds:
+        for key, label in _ENTRY_SETS:
+            part = results.entry_check[kind][key]
+            bought, paid = part["bought"], part["paid"]
+            rows.append([
+                config.MODEL_NAMES[kind], label, f"{part['pairs']:,}", f"{part['events']:,}",
+                f"{bought:,}", f"{paid:,}", f"{paid / bought * 100:.1f}%" if bought else "n/a",
+                "n/a" if part["mean_p"] is None else f"{part['mean_p'] * 100:.1f}%"])
+    return rows
+
+
+def _expected_history(results, kind) -> list[list[str]]:
+    """One model's month-by-month rows, worked out from the fixture's own entries."""
+    rows = []
+    for month, ratio, brier, hours, pairs, events, calibration, calibrated in \
+            results.history[kind]:
+        rows.append([_MONTH_TEXT[month], "n/a" if ratio is None else f"{ratio:.2f}",
+                     "n/a" if brier is None else f"{brier:.3f}", f"{hours:,}", f"{pairs:,}",
+                     f"{events:,}", f"{calibration:,}", "Yes" if calibrated else "No"])
+    return rows
+
+
+class TestLowerSections:
+    def test_the_sections_follow_the_plan_with_their_flags(self):
+        assert [(s.sec_id, s.needs_charts, s.without_views) for s in model_page._SECTIONS] == [
+            ("compare", False, True), ("entry", False, False), ("calibration", True, False),
+            ("inputs", False, False), ("months", False, False), ("notes", False, True)]
+
+    def test_every_section_is_on_the_page_in_order(self, pages):
+        for name in ("band", "model", "none", "two"):
+            assert re.findall(r'<section id="sec-([a-z]+)">', pages[name]) == _SECTION_IDS
+
+    # ── Hourly entry check ──
+
+    def test_the_entry_check_has_three_rows_for_each_model_that_agree_with_the_fixture(
+            self, pages):
+        results = fx.model_results(saved="band")
+        rows = _rows(_section(pages["band"], "entry"))
+        assert [c.text for c in rows[0]] == [
+            "Model", "Which pairs", "Pairs", "Events", "Would buy", "Of those, paid",
+            "Of those, % paid", "Mean forecast"]
+        assert [[c.text for c in row] for row in rows[1:]] == _expected_entry_rows(
+            results, config.MODEL_KINDS)
+        assert len(rows) == 1 + 4 * 3
+        # Every figure column is right-aligned and every one but the first two has a hover
+        assert [c.css for c in rows[0]] == ["", ""] + ["num"] * 6
+        assert all(c.title for c in rows[0][2:]) and not rows[0][0].title
+        assert all(c.css == "num" for row in rows[1:] for c in row[2:])
+
+    def test_the_entry_check_marks_where_each_model_s_rows_begin(self, pages):
+        section = _section(pages["band"], "entry")
+        assert section.count('<tr class="group-start">') == 3
+        rows = re.findall(r"<tr[^>]*>.*?</tr>", section, re.S)
+        marked = [number for number, row in enumerate(rows) if "group-start" in row]
+        assert marked == [4, 7, 10]
+
+    def test_the_entry_check_says_what_it_asks_and_how_to_read_it(self, pages):
+        section = _section(pages["band"], "entry")
+        notes = _notes(section)
+        assert "look" in notes[0] and "every hour" in notes[0]
+        assert "Monday 9am checkpoint" in notes[0] and "break-even" in notes[0]
+        assert "(its cost plus fee)" in notes[0]
+        assert ("Of those, % paid is the number of pairs that paid divided by the number it "
+                "would have bought") in notes[1]
+        assert "once, at the first hour" in notes[1]
+        assert len(notes) == 2
+
+    def test_a_model_that_would_never_buy_has_n_a_for_its_share_and_forecast(self, tmp_path):
+        results = fx.model_results(saved="band")
+        for part in results.entry_check["logit"].values():
+            part.update(bought=0, bought_events=0, paid=0, mean_p=None)
+        assert not backtester.model_results_problems(results)
+        rows = _rows(_section(_build(tmp_path / "x.html", results), "entry"))
+        logit = [[c.text for c in row] for row in rows[1:4]]
+        assert [row[4:] for row in logit] == [["0", "0", "n/a", "n/a"]] * 3
+        assert [[c.text for c in row] for row in rows[1:]] == _expected_entry_rows(
+            results, config.MODEL_KINDS)
+
+    def test_two_trained_models_have_six_rows(self, pages):
+        results = fx.model_results(saved="band", trained=("logit", "random_forest"))
+        rows = _rows(_section(pages["two"], "entry"))
+        assert [[c.text for c in row] for row in rows[1:]] == _expected_entry_rows(
+            results, ["logit", "random_forest"])
+
+    # ── Calibration ──
+
+    def test_the_calibration_chart_has_a_line_for_each_model_and_a_diagonal(self, pages):
+        results = fx.model_results(saved="band")
+        traces, layout = _figure(pages["band"], "chart-calibration")
+        assert [t["name"] for t in traces] == [*(config.MODEL_NAMES[k] for k in config.MODEL_KINDS),
+                                               "Forecast equals share paid"]
+        for trace, kind in zip(traces, config.MODEL_KINDS, strict=False):
+            tenths = results.calibration[kind]
+            assert len(tenths) == 10
+            assert trace["x"] == [t[0] for t in tenths]
+            assert trace["y"] == [t[1] for t in tenths]
+            assert trace["customdata"] == [[t[2], t[3]] for t in tenths]
+            assert trace["mode"] == "lines+markers"
+            color = TestCharts._COLORS[config.MODEL_NAMES[kind]]
+            assert trace["line"]["color"] == color and trace["marker"]["color"] == color
+            assert "%{customdata[0]:,} rows" in trace["hovertemplate"]
+            assert "%{customdata[1]:,} events" in trace["hovertemplate"]
+            assert "%{fullData.name}" in trace["hovertemplate"]
+        diagonal = traces[-1]
+        assert diagonal["x"] == [0, 1] and diagonal["y"] == [0, 1]
+        assert diagonal["line"]["dash"] == "dash" and diagonal["hoverinfo"] == "skip"
+        assert diagonal["mode"] == "lines"
+
+    def test_the_calibration_chart_s_axes_run_from_0_to_100_percent(self, pages):
+        _, layout = _figure(pages["band"], "chart-calibration")
+        assert layout["xaxis"]["range"] == [0, 1] and layout["yaxis"]["range"] == [0, 1]
+        assert layout["xaxis"]["tickformat"] == ".0%" and layout["yaxis"]["tickformat"] == ".0%"
+        assert layout["xaxis"]["title"]["text"] == "Mean forecast"
+        assert layout["yaxis"]["title"]["text"] == "Share paid"
+        # A forecast is not a date, so this chart must not take the account charts' date axis
+        assert "type" not in layout["xaxis"]
+        assert layout["height"] == 380 and layout["legend"]["orientation"] == "h"
+
+    def test_the_calibration_section_says_how_to_read_the_chart(self, pages):
+        section = _section(pages["band"], "calibration")
+        notes = _notes(section)
+        assert len(notes) == 2 and "dashed diagonal" in notes[0]
+        assert "points above it paid more often than forecast" in notes[0]
+        assert "points below it less often" in notes[0]
+        assert "rows and the events" in notes[1]
+        assert section.count('<div class="chart-one">') == 1
+        assert section.count('class="plotly-graph-div"') == 1
+        assert "bdata" not in section
+
+    def test_the_calibration_chart_is_in_no_menu_view(self, pages):
+        panels = _script_config(pages["band"])["panels"]
+        assert len(panels) == 1
+        assert all("chart-calibration" not in view["charts"] for view in panels[0]["views"])
+        assert pages["band"].count('id="chart-calibration"') == 1
+
+    def test_the_calibration_chart_alone_still_loads_the_chart_library(self, tmp_path,
+                                                                        monkeypatch):
+        keep = tuple(s for s in model_page._SECTIONS if s.sec_id == "calibration")
+        monkeypatch.setattr(model_page, "_SECTIONS", keep)
+        page = _build(tmp_path / "x.html", fx.model_results(saved="band"))
+        assert page.count(f'<script src="{config.LIVE_DASHBOARD_PLOTLY_URL}"') == 1
+        assert "model-page-script" not in page
+        assert _figure(page, "chart-calibration")[0]
+
+    def test_a_model_with_no_calibration_is_named_under_the_chart(self, tmp_path):
+        results = fx.model_results(saved="band")
+        del results.calibration["neural_network"]
+        section = _section(_build(tmp_path / "x.html", results), "calibration")
+        assert _notes(section)[-1] == "No calibration figures for Neural network."
+        traces, _ = _figure(_build(tmp_path / "y.html", results), "chart-calibration")
+        assert [t["name"] for t in traces] == ["Logit", "Random forest", "XGBoost",
+                                               "Forecast equals share paid"]
+
+    def test_without_any_calibration_the_section_says_so_and_draws_no_chart(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.calibration = {}
+        section = _section(_build(tmp_path / "x.html", results), "calibration")
+        assert _notes(section) == ["No calibration figures were saved for any model, so there "
+                                   "is nothing to show here."]
+        assert "plotly-graph-div" not in section
+
+    # ── Top 20 input columns ──
+
+    def test_the_input_columns_table_agrees_with_the_fixture(self, pages):
+        results = fx.model_results(saved="band")
+        rows = _rows(_section(pages["band"], "inputs"))
+        assert [c.text for c in rows[0]] == ["Rank", "Logit", "Random forest", "XGBoost",
+                                             "Neural network"]
+        assert [c.text for c in rows[1]] == ["Column", "Weight"] * 4
+        assert len(rows) == 2 + 20
+        for place, row in enumerate(rows[2:]):
+            assert row[0].text == str(place + 1)
+            expected = []
+            for kind in config.MODEL_KINDS:
+                name, weight = results.importance[kind][place]
+                expected += [name, f"{weight * 100:.1f}%"]
+            assert [c.text for c in row[1:]] == expected
+            assert [c.css for c in row[1:]] == ["", "num"] * 4
+
+    def test_the_input_columns_section_says_what_the_names_and_weights_are(self, pages):
+        notes = _notes(_section(pages["band"], "inputs"))
+        assert len(notes) == 1
+        assert "pair database's own column names" in notes[0]
+        assert "share of the model's total importance" in notes[0]
+
+    def test_a_model_that_lists_fewer_columns_has_blank_cells(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.importance["logit"] = results.importance["logit"][:5]
+        rows = _rows(_section(_build(tmp_path / "x.html", results), "inputs"))
+        assert len(rows) == 2 + 20
+        assert [c.text for c in rows[2 + 4][1:3]] != ["", ""]
+        for row in rows[2 + 5:]:
+            assert [c.text for c in row[1:3]] == ["", ""]
+            assert all(c.text for c in row[3:])
+
+    def test_a_list_longer_than_twenty_is_cut_at_twenty(self, tmp_path):
+        results = fx.model_results(saved="band")
+        names = [f"column_{n:02d}" for n in range(25)]
+        results.importance["logit"] = tuple((n, 0.04 - 0.001 * i) for i, n in enumerate(names))
+        assert not backtester.model_results_problems(results)
+        rows = _rows(_section(_build(tmp_path / "x.html", results), "inputs"))
+        assert len(rows) == 2 + 20 and rows[-1][1].text == "column_19"
+
+    def test_a_missing_or_empty_list_is_named_or_said(self, tmp_path):
+        results = fx.model_results(saved="band")
+        del results.importance["xgboost"]
+        section = _section(_build(tmp_path / "x.html", results), "inputs")
+        assert _notes(section)[-1] == "No input columns for XGBoost."
+        assert [c.text for c in _rows(section)[0]] == ["Rank", "Logit", "Random forest",
+                                                       "Neural network"]
+        results.importance = {}
+        section = _section(_build(tmp_path / "y.html", results), "inputs")
+        assert _notes(section) == ["No input columns were saved for any model, so there is "
+                                   "nothing to show here."]
+        assert "<table>" not in section
+
+    # ── By month ──
+
+    def test_by_month_has_a_table_for_each_model_that_agrees_with_the_fixture(self, pages):
+        results = fx.model_results(saved="band")
+        section = _section(pages["band"], "months")
+        tables = _tables(section)
+        assert _headings(section) == ["Logit", "Random forest", "XGBoost", "Neural network",
+                                      "Pairs left out of training"]
+        assert len(tables) == 5
+        for rows, kind in zip(tables, config.MODEL_KINDS, strict=False):
+            assert [c.text for c in rows[0]] == [
+                "Month", "Accuracy ratio", "Brier score", "Hours scored", "Training pairs",
+                "Training events", "Calibration events", "Calibrated"]
+            assert [[c.text for c in row] for row in rows[1:]] == _expected_history(results,
+                                                                                    kind)
+            assert [c.css for c in rows[0]] == [""] + ["num"] * 6 + [""]
+        # Neural network's September model was not calibrated
+        assert tables[3][1][-1].text == "No" and tables[3][2][-1].text == "Yes"
+
+    def test_by_month_headers_say_what_the_training_counts_are(self, pages):
+        rows = _tables(_section(pages["band"], "months"))[0]
+        assert [bool(c.title) for c in rows[0]] == [False, False, False, True, True, True, True,
+                                                   True]
+        notes = _notes(_section(pages["band"], "months"))
+        assert "newest events kept back from its training to calibrate it" in notes[0]
+
+    def test_a_month_without_a_score_says_n_a(self, tmp_path):
+        results = fx.model_results(saved="band")
+        month, _, _, *rest = results.history["logit"][0]
+        results.history["logit"] = ((month, None, None, *rest), *results.history["logit"][1:])
+        assert not backtester.model_results_problems(results)
+        rows = _tables(_section(_build(tmp_path / "x.html", results), "months"))[0]
+        assert [c.text for c in rows[1][1:3]] == ["n/a", "n/a"]
+        assert [[c.text for c in row] for row in rows[1:]] == _expected_history(results, "logit")
+
+    def test_the_pairs_left_out_of_training_are_counted_by_how_they_settled(self, pages):
+        results = fx.model_results(saved="band")
+        section = _section(pages["band"], "months")
+        rows = _tables(section)[-1]
+        assert [c.text for c in rows[0]] == ["Month", "Both YES", "Both NO", "A NO and B YES"]
+        assert all(c.title for c in rows[0][1:])
+        assert "pays $0" in rows[0][3].title and "pays $1" in rows[0][1].title
+        expected = [[_MONTH_TEXT[month], *(f"{results.settle_dropped[month][o]:,}"
+                                           for o in config.MODEL_OUTCOMES)]
+                    for month in sorted(results.settle_dropped)]
+        assert [[c.text for c in row] for row in rows[1:]] == expected
+        assert [c.css for c in rows[0]] == [""] + ["num"] * 3
+        note = _notes(section)[-1]
+        assert "later deadline passed at least 14 days before the month began" in note
+        assert "had not settled by then" in note and "counted by how it settled" in note
+
+    def test_every_outcome_the_layout_names_has_a_column(self):
+        assert set(model_page.LEFT_OUT_COLUMNS) == set(config.MODEL_OUTCOMES)
+
+    def test_an_outcome_a_month_does_not_list_counts_zero(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.settle_dropped[fx.MONTHS[1]] = {"no/no": 4}
+        assert not backtester.model_results_problems(results)
+        rows = _tables(_section(_build(tmp_path / "x.html", results), "months"))[-1]
+        assert [c.text for c in rows[2]] == ["Oct 2026", "0", "4", "0"]
+
+    def test_by_month_says_so_when_there_is_nothing_to_show(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.history = {}
+        results.settle_dropped = {}
+        section = _section(_build(tmp_path / "x.html", results), "months")
+        assert _notes(section) == [
+            "No month-by-month figures were saved for any model, so there is nothing to show "
+            "here.", "No pairs were left out of any month's training."]
+        assert "<table>" not in section
+        assert _headings(section) == ["Pairs left out of training"]
+
+    def test_a_model_with_no_history_is_named(self, tmp_path):
+        results = fx.model_results(saved="band")
+        del results.history["neural_network"]
+        section = _section(_build(tmp_path / "x.html", results), "months")
+        assert _notes(section)[-2] == "No month-by-month figures for Neural network."
+        assert _headings(section)[:3] == ["Logit", "Random forest", "XGBoost"]
+        assert "Neural network" not in _headings(section)
+
+    # ── How to read this page ──
+
+    def test_the_notes_say_how_the_models_are_tested(self, pages):
+        section = _section(pages["band"], "notes")
+        bullets = [unescape(b) for b in re.findall(r"<li>(.*?)</li>", section, re.S)]
+        assert len(bullets) == 3
+        walk, monday, events = bullets
+        assert walk.startswith("Walk-forward testing.")
+        assert "later deadline passed at least 14 days before that month began" in walk
+        assert "calibrated on its newest events" in walk and "that month's hours only" in walk
+        assert "Every row counts equally" in walk and "could be bought" in walk
+        assert "weekly Monday 9am Pacific checkpoint" in monday
+        assert "trades from its first tested month" in monday
+        assert "nothing held before the From month" in monday
+        assert "Pairs on one event settle together" in events
+        assert "(about 318 training events for the latest tested month's model)" in events
+        assert "modest results and wide ranges" in events
+
+    def test_the_events_note_uses_the_newest_month_of_the_first_model_with_a_history(
+            self, tmp_path):
+        results = fx.model_results(saved="band")
+        del results.history["logit"]
+        month, ratio, brier, rows, pairs, _, calibration, calibrated = \
+            results.history["random_forest"][-1]
+        results.history["random_forest"] = (
+            *results.history["random_forest"][:-1],
+            (month, ratio, brier, rows, pairs, 4_321, calibration, calibrated))
+        assert not backtester.model_results_problems(results)
+        section = _section(_build(tmp_path / "x.html", results), "notes")
+        assert "about 4,321 training events" in section
+        results.history = {}
+        assert not backtester.model_results_problems(results)
+        section = _section(_build(tmp_path / "y.html", results), "notes")
+        assert "about" not in section and "Pairs on one event settle together" in section
+
+    def test_the_final_model_files_are_listed_and_not_said_to_trade(self, pages):
+        results = fx.model_results(saved="band")
+        section = _section(pages["band"], "notes")
+        rows = _tables(section)[0]
+        assert [c.text for c in rows[0]] == ["Model", "File", "Trained (UTC)", "Data through"]
+        assert [[c.text for c in row] for row in rows[1:]] == [
+            [config.MODEL_NAMES[kind], file, "Dec 17, 2026 15:20", "Dec 17, 2026"]
+            for kind, file, _digest, _moment, _day in results.final_models]
+        assert _headings(section) == ["The final model files"]
+        lead = _notes(section)[0]
+        assert "built the same way as each tested month's model" in lead
+        assert "does not trade with them" in lead
+        # Nothing trades with these files yet, so the page must not say any run does
+        assert "live" not in section.lower()
+
+    def test_the_kinds_with_no_results_are_always_listed(self, pages):
+        for name, kinds in (("two", ["XGBoost", "Neural network"]),
+                            ("missing_saved_kind", ["XGBoost", "Neural network"]),
+                            ("empty", ["Logit", "Random forest", "XGBoost", "Neural network"])):
+            section = _section(pages[name], "notes")
+            assert "Models with no results" in _headings(section), name
+            rows = _tables(section)[-1]
+            assert [c.text for c in rows[0]] == ["Model", "Why it has no results"]
+            assert [row[0].text for row in rows[1:]] == kinds, name
+            assert all(row[1].text.endswith("its library could not be loaded.")
+                       for row in rows[1:])
+        # Every model was trained: nothing to list
+        assert "Models with no results" not in pages["band"]
+
+    def test_a_page_with_trained_models_and_no_tested_month_still_has_the_notes(self, tmp_path):
+        results = fx.model_results(saved="band", trained=("logit", "random_forest"))
+        results.views = {}
+        results.first_month = None
+        results.history = dict.fromkeys(results.history, ())
+        results.settle_dropped = {}
+        assert not backtester.model_results_problems(results)
+        page = _build(tmp_path / "x.html", results)
+        assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "notes"]
+        assert "No month was tested" in _section(page, "compare")
+        section = _section(page, "notes")
+        assert "<li>" not in section
+        tables = _tables(section)
+        assert [row[0].text for row in tables[0][1:]] == ["Logit", "Random forest"]
+        assert [row[0].text for row in tables[1][1:]] == ["XGBoost", "Neural network"]
+
+    def test_a_page_with_no_final_model_file_says_so(self, tmp_path):
+        page = _build(tmp_path / "x.html", fx.model_results(saved="band", trained=()))
+        section = _section(page, "notes")
+        assert _notes(section)[0] == "No final model file was built."
+        assert "<li>" not in section
+
+    # ── Terms ──
+
+    def test_the_calibration_curve_and_the_hourly_entry_check_are_in_the_terms(self, pages):
+        names = [name for name, _, _ in glossary.terms_for(glossary.PAGE_MODELS)]
+        assert "Calibration curve (reliability chart)" in names
+        assert names[-1] == "Hourly entry check"
+        assert "<h2>Hourly entry check</h2>" in pages["band"]
+
+    # ── A section that fails, a hostile string ──
+
+    @pytest.mark.parametrize("sec_id", ["entry", "calibration", "inputs", "months", "notes"])
+    def test_a_lower_section_that_fails_is_named_and_the_others_still_draw(
+            self, tmp_path, monkeypatch, caplog, sec_id):
+        def boom(ctx, reg):
+            raise ValueError("this section broke")
+        headings = {s.sec_id: s.heading for s in model_page._SECTIONS}
+        monkeypatch.setattr(model_page, "_SECTIONS", tuple(
+            dataclasses.replace(s, build=boom) if s.sec_id == sec_id else s
+            for s in model_page._SECTIONS))
+        with caplog.at_level(logging.WARNING):
+            page = _build(tmp_path / "x.html", fx.model_results(saved="band"))
+        assert f"The {headings[sec_id]} section could not be built (ValueError: this section " \
+               "broke)." in _visible_text(page)
+        assert re.findall(r'<section id="sec-([a-z]+)">', page) == _SECTION_IDS
+        assert sum(f"the {headings[sec_id]} section could not be built" in m
+                   for m in _warnings(caplog)) == 1
+        for other in _SECTION_IDS:
+            if other != sec_id:
+                assert "could not be built" not in _section(page, other), other
+        # The menus' script and tables are not lost with a lower section
+        assert _rows(_blocks(page)[("view", "2026-09-01", "all")].html)[0][0].text == "Metric"
+
+    @pytest.mark.parametrize("sec_id, field, value", [
+        ("entry", "entry_check", {"logit": {"all": 1}}),
+        ("calibration", "calibration", {"logit": (5,)}),
+        ("inputs", "importance", {"logit": (("only a name",),)}),
+        ("months", "history", {"logit": ("bad",)}),
+    ])
+    def test_a_lower_section_whose_figures_are_unusable_fails_alone(
+            self, tmp_path, monkeypatch, sec_id, field, value):
+        results = fx.model_results(saved="band")
+        setattr(results, field, value)
+        # The shape check would refuse these figures; the section must still cope
+        monkeypatch.setattr(backtester, "model_results_problems", lambda r: [])
+        page = _build(tmp_path / "x.html", results)
+        assert "could not be built" in _section(page, sec_id)
+        for other in _SECTION_IDS:
+            if other != sec_id:
+                assert "could not be built" not in _section(page, other), other
+
+    def test_the_chart_library_missing_leaves_every_other_lower_section(self, tmp_path,
+                                                                        monkeypatch):
+        def refuse():
+            raise ImportError("no plotly")
+        monkeypatch.setattr(model_page, "_plotly", refuse)
+        page = _build(tmp_path / "x.html", fx.model_results(saved="band"))
+        assert "The Calibration section could not be built (RuntimeError: the chart library " \
+               "could not be loaded)." in _visible_text(page)
+        assert len(_tables(_section(page, "entry"))) == 1
+        assert len(_tables(_section(page, "inputs"))) == 1
+        assert len(_tables(_section(page, "months"))) == 5
+        assert len(_tables(_section(page, "notes"))) == 1
+
+    def test_hostile_strings_in_the_lower_sections_are_escaped(self, tmp_path, monkeypatch):
+        results = fx.model_results(saved="band", trained=("logit", "random_forest"))
+        results.importance["logit"] = ((_HOSTILE, 0.5), *results.importance["logit"][1:])
+        results.not_trained = dict.fromkeys(results.not_trained, _HOSTILE)
+        kind, _file, digest, trained_at, through = results.final_models[0]
+        results.final_models = ((kind, _HOSTILE, digest, trained_at, through),
+                                *results.final_models[1:])
+        # The shape check would refuse a file name like this; the page must still escape it
+        monkeypatch.setattr(backtester, "model_results_problems", lambda r: [])
+        page = _build(tmp_path / "x.html", results)
+        assert "<script>alert" not in page and "<img src=x" not in page
+        assert "onerror=alert(2)>" not in page.replace("&gt;", "")
+        assert page.count("<script") == page.count("</script>")
+        shown = "&lt;script&gt;alert(1)&lt;/script&gt;"
+        assert shown in _section(page, "inputs")
+        notes = _section(page, "notes")
+        assert notes.count(shown) == 1 + 2
+        assert [row[1].text for row in _tables(notes)[0][1:2]] == [_HOSTILE]
+
+    def test_the_lower_sections_do_not_change_the_results(self, tmp_path):
+        results = fx.model_results(saved="band")
+        before = copy.deepcopy(results)
+        _build(tmp_path / "x.html", results, rates=RATES)
+        assert _same(results, before)
+
+
+# ─── The page's script ────────────────────────────────────────────────────────
+
+_HARNESS = Path(__file__).parent / "js" / "model_harness.js"
+_JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
+
+
+def _js_runtime() -> str | None:
+    """node when installed (CI's runners have it), else macOS's JavaScriptCore shell; None when neither is."""
+    node = shutil.which("node")
+    if node:
+        return node
+    return str(_JSC) if _JSC.exists() else None
+
+
+def _run_page_script(tmp_path: Path, page: str, steps: list, *, values: dict | None = None,
+                     plotly: bool = True) -> dict:
+    """
+    Run the page's own script under tests/js/model_harness.js.
+
+    Args:
+        tmp_path (Path): Where the assembled program is written.
+        page (str): The page's HTML; its ids, hidden elements, menu choices and
+            script are read from it.
+        steps (list): The harness's steps: ["choose", id, value] and ["snap", name].
+        values (dict | None): Menu choices to start from in place of the ones the
+            markup selects (a browser that kept an old choice).
+        plotly (bool): Whether the chart library loaded.
+
+    Returns:
+        dict: The snapshots the steps took, by name: {"hidden": {id: bool}, "resized": [id]}.
+    """
+    runtime = _js_runtime()
+    if runtime is None:
+        pytest.skip("no JavaScript runtime (node or jsc) to run the page script with")
+    ids = sorted(set(re.findall(r'\bid="([^"]+)"', page)))
+    hidden = re.findall(r'<[a-z]+ id="([^"]+)"[^>]*\shidden>', page)
+    chosen = {}
+    for sid, inner in re.findall(r'<select id="([^"]+)"[^>]*>(.*?)</select>', page, re.S):
+        options = re.findall(r'<option value="([^"]+)"( selected)?>', inner)
+        chosen[sid] = next((v for v, s in options if s), options[0][0])
+    chosen.update(values or {})
+    script = re.search(r'<script id="model-page-script">(.*?)</script>', page, re.S).group(1)
+    program = "\n".join([
+        _HARNESS.read_text(encoding="utf-8"),
+        *(f"__IDS[{json.dumps(i)}] = true;" for i in ids),
+        *(f"__HIDDEN[{json.dumps(i)}] = true;" for i in hidden),
+        *(f"__VALUES[{json.dumps(i)}] = {json.dumps(v)};" for i, v in chosen.items()),
+        f"__NO_PLOTLY = {json.dumps(not plotly)};",
+        "__install();",
+        script,
+        f"__step({json.dumps(steps)});",
+    ])
+    path = tmp_path / "page_run.js"
+    path.write_text(program, encoding="utf-8")
+    done = subprocess.run([runtime, str(path)], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def _shown(snapshot: dict, kind: str) -> list[str]:
+    """The ids of the shown (not hidden) view or charts blocks in a snapshot."""
+    return sorted(i for i, hidden in snapshot["hidden"].items()
+                  if i.startswith(f"{kind}-") and not hidden)
+
+
+class TestScript:
+    def test_it_opens_on_the_first_month_and_all_hours(self, tmp_path, pages):
+        snaps = _run_page_script(tmp_path, pages["band"], [["snap", "start"]])
+        assert _shown(snaps["start"], "view") == ["view-2026-09-01-all"]
+        assert _shown(snaps["start"], "charts") == ["charts-2026-09-01"]
+        assert snaps["start"]["resized"] == ["chart-account-2026-09-01",
+                                             "chart-profit-2026-09-01"]
+
+    def test_choosing_a_month_shows_one_table_and_one_pair_of_charts(self, tmp_path, pages):
+        for month in ("2026-10-01", "2026-11-01", "2026-12-01"):
+            snaps = _run_page_script(tmp_path, pages["band"], [
+                ["snap", "start"], ["choose", "sel-from", month], ["snap", "after"]])
+            assert _shown(snaps["after"], "view") == [f"view-{month}-all"]
+            assert _shown(snaps["after"], "charts") == [f"charts-{month}"]
+            assert snaps["after"]["resized"] == [f"chart-account-{month}", f"chart-profit-{month}"]
+
+    def test_choosing_the_rows_changes_the_table_and_not_the_charts(self, tmp_path, pages):
+        snaps = _run_page_script(tmp_path, pages["band"], [
+            ["snap", "start"], ["choose", "sel-rows", "monday"], ["snap", "after"]])
+        assert _shown(snaps["after"], "view") == ["view-2026-09-01-monday"]
+        assert _shown(snaps["after"], "charts") == ["charts-2026-09-01"]
+
+    def test_both_menus_together_pick_one_table(self, tmp_path, pages):
+        snaps = _run_page_script(tmp_path, pages["band"], [
+            ["choose", "sel-from", "2026-11-01"], ["choose", "sel-rows", "monday"],
+            ["snap", "a"], ["choose", "sel-from", "2026-10-01"], ["snap", "b"],
+            ["choose", "sel-rows", "all"], ["snap", "c"]])
+        assert _shown(snaps["a"], "view") == ["view-2026-11-01-monday"]
+        assert _shown(snaps["b"], "view") == ["view-2026-10-01-monday"]
+        assert _shown(snaps["c"], "view") == ["view-2026-10-01-all"]
+        assert _shown(snaps["c"], "charts") == ["charts-2026-10-01"]
+
+    def test_a_browser_that_kept_an_old_choice_still_shows_the_matching_view(self, tmp_path,
+                                                                             pages):
+        snaps = _run_page_script(tmp_path, pages["band"], [["snap", "start"]],
+                                 values={"sel-from": "2026-12-01", "sel-rows": "monday"})
+        assert _shown(snaps["start"], "view") == ["view-2026-12-01-monday"]
+        assert _shown(snaps["start"], "charts") == ["charts-2026-12-01"]
+
+    def test_it_asks_plotly_to_resize_only_the_charts_it_reveals(self, tmp_path, pages):
+        snaps = _run_page_script(tmp_path, pages["band"], [
+            ["snap", "start"], ["choose", "sel-rows", "monday"], ["snap", "rows"],
+            ["choose", "sel-from", "2026-10-01"], ["snap", "month"]])
+        # Each change asks for the charts now shown, and only those, to be resized
+        assert snaps["rows"]["resized"] == ["chart-account-2026-09-01",
+                                            "chart-profit-2026-09-01"]
+        assert snaps["month"]["resized"] == ["chart-account-2026-10-01",
+                                             "chart-profit-2026-10-01"]
+
+    def test_it_works_when_the_chart_library_did_not_load(self, tmp_path, pages):
+        snaps = _run_page_script(tmp_path, pages["band"], [
+            ["snap", "start"], ["choose", "sel-from", "2026-11-01"], ["snap", "after"]],
+            plotly=False)
+        assert snaps["start"]["resized"] == [] and snaps["after"]["resized"] == []
+        assert _shown(snaps["after"], "view") == ["view-2026-11-01-all"]
+        assert _shown(snaps["after"], "charts") == ["charts-2026-11-01"]
+
+    def test_the_script_only_switches_views(self, pages):
+        script = re.search(r'<script id="model-page-script">(.*?)</script>', pages["band"],
+                           re.S).group(1)
+        for word in ("innerHTML", "eval(", "document.write", "textContent", "outerHTML",
+                     "Function("):
+            assert word not in script, word
+        assert "'" not in re.sub(r"'[^']*'", "", script)
+        assert script.isascii()
+
+
+# ─── Never raises ─────────────────────────────────────────────────────────────
+
+def _same(a, b) -> bool:
+    """Whether two results hold the same figures all the way down (dataclasses, dicts, frames)."""
+    if isinstance(a, pd.DataFrame):
+        return isinstance(b, pd.DataFrame) and a.equals(b)
+    if dataclasses.is_dataclass(a) and not isinstance(a, type):
+        return type(a) is type(b) and all(_same(getattr(a, f.name), getattr(b, f.name))
+                                          for f in dataclasses.fields(a))
+    if isinstance(a, dict):
+        return (isinstance(b, dict) and list(a) == list(b)
+                and all(_same(a[k], b[k]) for k in a))
+    if isinstance(a, (list, tuple)):
+        return (type(a) is type(b) and len(a) == len(b)
+                and all(_same(x, y) for x, y in zip(a, b, strict=True)))
+    return bool(a == b) or (a != a and b != b)
+
+
+def _warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING and r.getMessage().startswith("Models page:")]
+
+
+class TestNeverRaises:
+    @pytest.mark.parametrize("results", [None, "text", 5, {}, [], object(), 3.5])
+    def test_results_of_the_wrong_kind_get_a_page_that_says_so(self, tmp_path, results, caplog):
+        out = tmp_path / "wrong.html"
+        with caplog.at_level(logging.WARNING):
+            assert model_page.build_model_page(results, risk_free_rates=None, out_path=out) == out
+        text = _visible_text(out.read_text(encoding="utf-8"))
+        if results is None:
+            assert "There are no model results yet, so there is nothing to show." in text
+            assert not _warnings(caplog)
+        else:
+            assert "do not have the shape this page expects" in text
+        assert "Terms" in text
+
+    def test_no_results_page_makes_no_claim_about_how_results_are_made(self, tmp_path):
+        page = _build(tmp_path / "none.html", None)
+        assert "backtest" not in _visible_text(page.split(f'id="{glossary.TERMS_ANCHOR}"')[0]) \
+            .lower()
+
+    def test_a_view_missing_a_column_gives_the_wrong_shape_page(self, tmp_path):
+        results = fx.model_results(saved="band")
+        del results.views[(fx.MONTHS[1], "all")].metrics["precision"]["Logit"]
+        text = _visible_text(_build(tmp_path / "x.html", results))
+        assert "do not have the shape this page expects" in text
+        assert "Problems found: " in text
+        assert "sel-from" not in text
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_a_curve_with_a_value_that_is_not_a_number_gives_the_wrong_shape_page(self, tmp_path,
+                                                                                  bad):
+        results = fx.model_results(saved="band")
+        curve = results.views[(fx.MONTHS[0], "all")].replays["Logit"].equity_df
+        curve.loc[curve.index[2], "portfolio_value"] = bad
+        page = _build(tmp_path / "x.html", results)
+        assert "do not have the shape this page expects" in _visible_text(page)
+
+    def test_an_empty_curve_gives_the_wrong_shape_page(self, tmp_path):
+        results = fx.model_results(saved="band")
+        point = results.views[(fx.MONTHS[0], "all")].replays["Logit"]
+        point.equity_df = point.equity_df.iloc[0:0]
+        page = _build(tmp_path / "x.html", results)
+        assert "do not have the shape this page expects" in _visible_text(page)
+
+    def test_the_wrong_shape_page_lists_the_first_five_problems_and_how_many_more(
+            self, tmp_path, monkeypatch):
+        problems = [f"problem {n} <b>&" for n in range(12)]
+        monkeypatch.setattr(backtester, "model_results_problems", lambda r: list(problems))
+        page = _build(tmp_path / "x.html", fx.model_results())
+        items = [unescape(i) for i in re.findall(r"<li>(.*?)</li>", page)]
+        assert items == problems[:5] + ["7 more are not listed."]
+        assert "Problems found: 12." in _visible_text(page)
+        assert "<b>" not in page.split("<main>")[1].split('id="terms"')[0]
+
+    def test_a_field_deleted_from_the_results(self, tmp_path):
+        for field in ("views", "kept_settings", "not_trained", "trained_at", "data_through"):
+            results = fx.model_results()
+            delattr(results, field)
+            page = _build(tmp_path / f"{field}.html", results)
+            assert "do not have the shape this page expects" in _visible_text(page), field
+
+    def test_hostile_strings_are_escaped_wherever_they_land(self, tmp_path):
+        hostile = '<script>alert(1)</script>&"\'<img src=x onerror=alert(2)>'
+        results = fx.model_results(saved="band")
+        old = results.saved_name
+        results.saved_name = hostile
+        for view in results.views.values():
+            view.columns = tuple(hostile if c == old else c for c in view.columns)
+            for table in view.metrics.values():
+                table[hostile] = table.pop(old)
+            view.replays[hostile] = view.replays.pop(old)
+            view.trades_excluded[hostile] = view.trades_excluded.pop(old)
+        results.kept_settings["exclude_categories"] = (hostile,)
+        results.kept_settings["exclude_tags"] = (hostile,)
+        assert not backtester.model_results_problems(results), \
+            backtester.model_results_problems(results)
+        page = _build(tmp_path / "hostile.html", results)
+        assert "<script>alert" not in page and "<img src=x" not in page
+        assert "onerror=alert(2)>" not in page.replace("&gt;", "")
+        assert page.count("<script") == page.count("</script>")
+        # The text shows as text
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+        header = _rows(_blocks(page)[("view", "2026-09-01", "all")].html)[0]
+        assert header[-1].parts[0] == hostile
+
+    @pytest.mark.parametrize("trained, saved", [(("logit", "random_forest"), "model"),
+                                                ((), "band")])
+    def test_hostile_reasons_for_a_model_with_no_results_are_escaped(self, tmp_path, trained,
+                                                                     saved):
+        hostile = '"><script>alert(3)</script>'
+        results = fx.model_results(saved=saved, trained=trained)
+        results.not_trained = dict.fromkeys(results.not_trained, hostile)
+        assert not backtester.model_results_problems(results)
+        page = _build(tmp_path / "hostile2.html", results)
+        assert "<script>alert" not in page
+        assert "&lt;script&gt;alert(3)&lt;/script&gt;" in page
+
+    def test_a_missing_folder_gives_none_and_one_warning(self, tmp_path, caplog):
+        out = tmp_path / "missing" / "model.html"
+        with caplog.at_level(logging.WARNING):
+            assert model_page.build_model_page(fx.model_results(), risk_free_rates=None,
+                                               out_path=out) is None
+        assert len(_warnings(caplog)) == 1 and "could not be written" in _warnings(caplog)[0]
+        assert not (tmp_path / "missing").exists()
+
+    @pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                        reason="a read-only folder stops only a user that is not root")
+    def test_a_read_only_folder_gives_none_and_one_warning(self, tmp_path, caplog):
+        folder = tmp_path / "locked"
+        folder.mkdir()
+        folder.chmod(0o500)
+        try:
+            with caplog.at_level(logging.WARNING):
+                assert model_page.build_model_page(fx.model_results(), risk_free_rates=None,
+                                                   out_path=folder / "model.html") is None
+        finally:
+            folder.chmod(0o700)
+        assert len(_warnings(caplog)) == 1
+        assert list(folder.iterdir()) == []
+
+    def test_a_write_that_fails_leaves_the_earlier_page_and_no_temporary_file(
+            self, tmp_path, monkeypatch, caplog):
+        out = tmp_path / "model.html"
+        _build(out, fx.model_results(saved=None))
+        before = out.read_text(encoding="utf-8")
+
+        def refuse(src, dst):
+            raise OSError("disk full")
+        monkeypatch.setattr(model_page.os, "replace", refuse)
+        with caplog.at_level(logging.WARNING):
+            assert model_page.build_model_page(fx.model_results(saved="band"),
+                                               risk_free_rates=None, out_path=out) is None
+        assert out.read_text(encoding="utf-8") == before
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["model.html"]
+        assert len(_warnings(caplog)) == 1
+
+    def test_a_good_write_leaves_no_temporary_file_and_a_second_build_overwrites(self, tmp_path):
+        out = tmp_path / "model.html"
+        first = _build(out, fx.model_results(saved=None))
+        second = _build(out, fx.model_results(saved="band"))
+        assert first != second and fx.BAND_NAME in second and fx.BAND_NAME not in first
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["model.html"]
+
+    def test_the_temporary_file_is_named_as_gitignore_expects(self, tmp_path, monkeypatch):
+        seen = []
+        real = os.replace
+
+        def spy(src, dst):
+            seen.append(Path(src).name)
+            real(src, dst)
+        monkeypatch.setattr(model_page.os, "replace", spy)
+        _build(tmp_path / "model_dashboard.html", None)
+        assert seen == [f".model_dashboard.html.{os.getpid()}.tmp"]
+
+    def test_the_output_path_may_be_a_string(self, tmp_path):
+        out = tmp_path / "s.html"
+        assert model_page.build_model_page(None, risk_free_rates=None,
+                                           out_path=str(out)) == out
+
+    def test_an_output_path_that_is_not_a_path_gives_none(self, tmp_path):
+        assert model_page.build_model_page(None, risk_free_rates=None, out_path=None) is None
+
+    def test_a_section_that_fails_is_named_and_the_rest_still_draw(self, tmp_path, monkeypatch,
+                                                                  caplog):
+        def boom(ctx, reg):
+            raise ValueError("this section broke\nsecond line")
+        extra = model_page._Section("extra", "Extra <section>", lambda ctx, reg: "<p>ok</p>",
+                                    False, True)
+        broken = model_page._Section(model_page.SEC_COMPARE, model_page.HEADING_COMPARE, boom,
+                                     False, True)
+        monkeypatch.setattr(model_page, "_SECTIONS", (broken, extra))
+        with caplog.at_level(logging.WARNING):
+            page = _build(tmp_path / "x.html", fx.model_results())
+        text = _visible_text(page)
+        assert ("The Models and your saved settings section could not be built "
+                "(ValueError: this section broke).") in text
+        assert "<p>ok</p>" in page and "<h2>Extra &lt;section&gt;</h2>" in page
+        assert "second line" not in page
+        assert "model-page-script" not in page
+        assert any("the Models and your saved settings section could not be built" in m
+                   for m in _warnings(caplog))
+
+    def test_a_failing_section_registers_none_of_its_views(self, tmp_path, monkeypatch):
+        def half(ctx, reg):
+            reg.panel(["sel-x"], [{"div": "x", "use": [0], "key": ["a"], "charts": []}])
+            raise RuntimeError("late")
+        monkeypatch.setattr(model_page, "_SECTIONS", (
+            model_page._Section("compare", "Models", half, False, True),))
+        page = _build(tmp_path / "x.html", fx.model_results())
+        assert "model-page-script" not in page and "sel-x" not in page
+
+    def test_a_section_that_needs_charts_is_replaced_by_a_note_without_them(self, tmp_path,
+                                                                           monkeypatch):
+        def refuse():
+            raise ImportError("no plotly")
+        monkeypatch.setattr(model_page, "_plotly", refuse)
+        monkeypatch.setattr(model_page, "_SECTIONS", (
+            model_page._Section("charty", "Charty", lambda ctx, reg: "zz-built", True, True),))
+        text = _visible_text(_build(tmp_path / "x.html", fx.model_results()))
+        assert "The Charty section could not be built (RuntimeError: the chart library could " \
+               "not be loaded)." in text and "zz-built" not in text
+
+    def test_a_section_that_needs_a_tested_month_is_left_out_of_a_page_without_one(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(model_page, "_SECTIONS", (
+            *model_page._SECTIONS,
+            model_page._Section("later", "Later section", lambda ctx, reg: "<p>x</p>", False,
+                                False)))
+        page = _build(tmp_path / "x.html", fx.model_results(trained=()))
+        assert "Later section" not in page and "Models and your saved settings" in page
+        page = _build(tmp_path / "y.html", fx.model_results())
+        assert "Later section" in page
+
+    def test_the_input_is_not_changed(self, tmp_path):
+        results = fx.model_results(saved="band")
+        before = copy.deepcopy(results)
+        _build(tmp_path / "x.html", results, rates=RATES)
+        assert _same(results, before)
+        assert not backtester.model_results_problems(results)
+
+    def test_a_failure_in_the_whole_build_gives_a_page_that_says_so(self, tmp_path, monkeypatch,
+                                                                    caplog):
+        def boom(results, risk_free):
+            raise RuntimeError("nothing works")
+        monkeypatch.setattr(model_page, "_render", boom)
+        with caplog.at_level(logging.WARNING):
+            page = _build(tmp_path / "x.html", fx.model_results())
+        assert "The page could not be put together (RuntimeError: nothing works)." in \
+            _visible_text(page)
+        assert len(_warnings(caplog)) == 1
+
+
+# ─── Isolation ────────────────────────────────────────────────────────────────
+
+class TestIsolation:
+    _ORDER_PATH = {"trader", "main", "scheduler", "seller", "run_lock", "defaults_server",
+                   "v2_probe", "live_dashboard", "live_portfolio", "scanner", "strategy",
+                   "auth", "reporter", "_http", "historical", "market_details", "depth_model",
+                   "eda", "pair_page", "pair_db", "pair_features", "backtest"}
+
+    @staticmethod
+    def _tree():
+        return ast.parse(Path(model_page.__file__).read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _names(node):
+        """The module names one import statement brings in."""
+        if isinstance(node, ast.Import):
+            return [alias.name for alias in node.names]
+        if node.level:
+            return [alias.name for alias in node.names]
+        return [node.module or ""]
+
+    def test_module_level_imports_are_the_stdlib_and_five_project_modules(self):
+        project, others = set(), set()
+        for node in self._tree().body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for name in self._names(node):
+                    if isinstance(node, ast.ImportFrom) and node.level:
+                        project.add(name)
+                    else:
+                        others.add(name.split(".")[0])
+        assert project == {"backtester", "config", "dashboard", "glossary", "treasury"}
+        assert others <= set(sys.stdlib_module_names), others
+        assert not project & self._ORDER_PATH
+
+    def test_function_level_imports_are_only_the_chart_library(self):
+        found = {}
+        for func in ast.walk(self._tree()):
+            if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names = {n for node in ast.walk(func) if isinstance(node, (ast.Import, ast.ImportFrom))
+                         for n in self._names(node)}
+                if names:
+                    found[func.name] = names
+        assert found == {"_plotly": {"plotly.graph_objects"}}
+
+    def test_no_order_path_module_is_named_in_any_import(self):
+        named = set()
+        for node in ast.walk(self._tree()):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                named.update(n.split(".")[-1] for n in self._names(node))
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    named.add(node.module.split(".")[-1])
+        assert not named & self._ORDER_PATH, named & self._ORDER_PATH
+
+    def test_it_loads_no_module_by_a_name_it_builds_at_run_time(self):
+        # An import statement is what the pins above read, so a module brought in by
+        # __import__, importlib, eval or exec would pass them: none is used
+        found = set()
+        for node in ast.walk(self._tree()):
+            if isinstance(node, ast.Name) and node.id in {"__import__", "importlib", "eval",
+                                                          "exec", "import_module"}:
+                found.add(node.id)
+            if isinstance(node, ast.Attribute) and node.attr in {"import_module", "__import__"}:
+                found.add(node.attr)
+        assert not found, found
+
+    def test_it_reads_no_trading_state_and_writes_only_its_own_page(self):
+        text = Path(model_page.__file__).read_text(encoding="utf-8")
+        for word in ("live_defaults", "secrets.json", "pair_data.sqlite", "backtest_cache",
+                     "requests", "urllib", "subprocess", "socket"):
+            assert word not in text, word
+
+    def test_importing_it_loads_no_module_that_places_orders_or_trains_a_model(self):
+        # backtester and dashboard are imported at module level, and they bring
+        # scanner, strategy, plotly and yfinance with them; the point here is that
+        # nothing that sends orders, serves a dashboard or trains a model comes too
+        root = str(Path(model_page.__file__).parent.parent)
+        code = (f"import sys; sys.path.insert(0, {root!r}); import kalshi_betting.model_page; "
+                "banned = ('trader', 'main', 'scheduler', 'seller', 'run_lock', "
+                "'defaults_server', 'v2_probe', 'live_dashboard', 'live_portfolio', 'eda', "
+                "'pair_page'); "
+                "bad = [m for m in sys.modules if m.startswith('kalshi_betting.') and "
+                "m.split('.')[1] in banned]; "
+                "bad += [m for m in ('sklearn', 'xgboost', 'joblib', 'torch') if m in sys.modules]; "
+                "print(bad); sys.exit(1 if bad else 0)")
+        done = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True,
+                              text=True)
+        assert done.returncode == 0, done.stdout + done.stderr
+
+    def test_only_the_backtest_may_import_it(self):
+        package = Path(model_page.__file__).parent
+        importers = set()
+        for path in package.glob("*.py"):
+            if path.name == "model_page.py":
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                named = self._names(node) if isinstance(node, (ast.Import, ast.ImportFrom)) else []
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    named = [*named, node.module]
+                if any(name.split(".")[-1] == "model_page" for name in named):
+                    importers.add(path.name)
+        # Nothing builds the page yet; the commit that has the backtest build it
+        # after each run makes this "importers == {backtest.py}"
+        assert importers <= {"backtest.py"}, importers
+
+
+# ─── Files and constants ──────────────────────────────────────────────────────
+
+class TestFiles:
+    def test_the_config_constant(self):
+        assert config.MODEL_PAGE_FILENAME == "model_dashboard.html"
+        assert Path(config.MODEL_PAGE_FILENAME).suffix == ".html"
+        assert config.MODEL_PAGE_FILENAME not in (config.EDA_DASHBOARD_FILENAME,
+                                                  config.DASHBOARD_FILENAME)
+
+    def test_the_page_and_its_temporary_file_are_in_gitignore(self):
+        ignored = (Path(config.PROJECT_ROOT) / ".gitignore").read_text(
+            encoding="utf-8").splitlines()
+        name = config.MODEL_PAGE_FILENAME
+        for line in (f"/{name}", f"/.{name}.*.tmp"):
+            assert line in ignored, line
+
+    def test_git_ignores_the_page_and_the_file_a_stopped_build_leaves(self):
+        git = shutil.which("git")
+        if git is None:
+            pytest.skip("git is not installed")
+        root = str(config.PROJECT_ROOT)
+        name = config.MODEL_PAGE_FILENAME
+        for path in (name, f".{name}.12345.tmp"):
+            done = subprocess.run([git, "check-ignore", "-q", "--no-index", path], cwd=root,
+                                  capture_output=True)
+            assert done.returncode == 0, path
+        # And a name it must not hide
+        done = subprocess.run([git, "check-ignore", "-q", "--no-index", "model_page.py"],
+                              cwd=root, capture_output=True)
+        assert done.returncode == 1
+
+    def test_the_glossary_has_a_models_page(self):
+        assert glossary.PAGE_MODELS == "models" and glossary.PAGE_MODELS in glossary.PAGES
+        assert glossary.terms_for(glossary.PAGE_MODELS)

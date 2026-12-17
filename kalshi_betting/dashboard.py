@@ -516,7 +516,8 @@ Dependencies:
     treasury.py. Uses plotly, numpy, pandas, and yfinance (all external).
     Called by backtest.py after run_backtest_sweep() completes;
     live_portfolio.py imports its _sharpe and _sortino, so the Live trading
-    tab's ratios are this page's own.
+    tab's ratios are this page's own, and model_page.py calls its
+    _point_kpis, so the Models page's money rows are too.
 
 Notes:
     The HTML file loads Plotly.js from the CDN (cdn.plot.ly), pinned by its

@@ -1521,6 +1521,15 @@ MODEL_ROW_SETS: tuple[str, ...] = ("all", "monday")
 # deadlines, so it has no entry. ModelResults.settle_dropped counts pairs by these
 MODEL_OUTCOMES: tuple[str, ...] = ("yes/yes", "no/no", "no/yes")
 
+# The Models page's file name, for the project's root beside the backtest and
+# Data pages. model_page.build_model_page writes the page to whatever path its
+# caller gives it, and the callers read this name to make that path: the
+# backtest, which will write the page after its own, and the dashboard's
+# Models tab, which will serve it (neither does yet). model_page.py and the
+# backtester never read it, so it is not one of the five constants above, and
+# changing it leaves the backtest's code fingerprint alone.
+MODEL_PAGE_FILENAME = "model_dashboard.html"
+
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no
 # limit, so a slow reader is never cut off part way.
