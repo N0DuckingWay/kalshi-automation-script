@@ -850,8 +850,13 @@ class TestSessionGuard:
 
 # The day every test build says its data was gathered on
 _DATA_THROUGH = date(2025, 7, 1)
-# Every test build's provenance: the caller's facts the writer stores in meta
-_PROVENANCE = {"grouped_records": 21}
+# Every test build's provenance: the caller's facts the writer stores in meta,
+# one for each of pair_db.PROVENANCE_KEYS
+_PROVENANCE = {"grouped_records": 21,
+               "corpus_file": "settled_markets_2024-01-01_pair-data-v1_nomve.jsonl.gz",
+               "corpus_assembled_at": "2025-07-01T11:40:00Z", "archive_cutoff": "",
+               "corpus_records": 180, "eligible_records": 40, "groups": 6,
+               "potential_pairs": 4, "candle_fill_failures": 0}
 # Kalshi's list of series for the test database's contracts: every series but
 # pair 2's contract B's, which the list lacks
 _FIXTURE_SERIES = {c.series: (c.category, c.tags) for c in fx.CONTRACTS
@@ -1131,7 +1136,10 @@ class TestWriterAgainstTheTestDatabase:
         assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", meta["built_at"])
         assert json.loads(meta["model_input_columns"]) == list(
             pair_features.model_input_columns(names))
-        assert meta["grouped_records"] == "21"
+        # The caller's facts, each written out as text (an empty time stays empty)
+        assert {key: meta[key] for key in pair_db.PROVENANCE_KEYS} == {
+            key: str(value) for key, value in _PROVENANCE.items()}
+        assert meta["grouped_records"] == "21" and meta["archive_cutoff"] == ""
         # Only the impossible pair is set aside, and nothing was reordered
         assert {key: meta[key] for key in pair_db.LEFT_OUT_KEYS} == {
             **dict.fromkeys(pair_db.LEFT_OUT_KEYS, "0"), "impossible": "1"}
@@ -1824,9 +1832,13 @@ class TestWriterRefusesBadInput:
         {"pairs": ["not a pair"]},
         {"data_through": datetime(2025, 7, 1, tzinfo=UTC)},
         {"provenance": {}},
-        {"provenance": {"grouped_records": 21, "extra": 1}},
-        {"provenance": {"grouped_records": True}},
-        {"provenance": {"grouped_records": 2.5}},
+        {"provenance": {"grouped_records": 21}},
+        {"provenance": {**_PROVENANCE, "extra": 1}},
+        {"provenance": {key: value for key, value in _PROVENANCE.items()
+                        if key != "candle_fill_failures"}},
+        {"provenance": {**_PROVENANCE, "grouped_records": True}},
+        {"provenance": {**_PROVENANCE, "grouped_records": 2.5}},
+        {"provenance": {**_PROVENANCE, "corpus_assembled_at": None}},
         {"series_categories": [("KXBTCREACH", ("Crypto", ()))]},
     ])
     def test_an_argument_of_the_wrong_kind(self, tmp_path, change):
@@ -2003,4 +2015,8 @@ class TestLayoutSteps:
         # The caller's keys are meta keys, and every left-out count has one
         assert set(pair_db.PROVENANCE_KEYS) <= set(pair_db.META_KEYS)
         assert not set(pair_db.PROVENANCE_KEYS) & set(pair_db.LEFT_OUT_KEYS)
-        assert len(pair_db.META_KEYS) == 17
+        assert len(pair_db.META_KEYS) == 25
+        assert pair_db.PROVENANCE_KEYS == (
+            "grouped_records", "corpus_file", "corpus_assembled_at", "archive_cutoff",
+            "corpus_records", "eligible_records", "groups", "potential_pairs",
+            "candle_fill_failures")

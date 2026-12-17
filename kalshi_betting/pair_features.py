@@ -804,7 +804,8 @@ def stated_order(deadline_1: date | None, deadline_2: date | None) -> tuple[int,
     deadlines are the last days the two contracts' wording includes, as
     the bot's readers read them (scanner.stated_deadline). pair_db's writer
     orders every potential pair with it (pair_db._ordered_pairs, on each
-    PotentialLeg's stated_deadline).
+    PotentialLeg's stated_deadline, which backtester.potential_pairs reads
+    with the backtest's own reader, backtester._stated_deadline_dict).
 
     Args:
         deadline_1 (date | None): The first contract's stated deadline;

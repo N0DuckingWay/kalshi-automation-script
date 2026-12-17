@@ -13,6 +13,15 @@ Purpose:
     settlement outcomes, deduplicates overlapping pairs by priority, and builds
     a daily equity curve. Results feed into dashboard.py for visualization.
 
+    It also builds the pair database's list of potential pairs
+    (potential_pairs): every potential time-series pair among the markets
+    settled since config.PAIR_DATA_START_DATE, found through the same
+    fetch, grouping, pairing and fee steps as the backtest's own list
+    (_search_settled_pairs) but with a wider filter, with its candle cache
+    filled and a reader that hands one contract's candles back at a time.
+    pair_db.write_pair_data builds the pair database from it; nothing in
+    the bot calls it yet.
+
 Dependencies:
     Imports time_series_group_key (the single definition of the time-series
     grouping key, shared with the live scanner), event_series (the single
@@ -81,6 +90,9 @@ Dependencies:
     SCHEDULED_RUN and ScheduledRun (the backtest's weekly moment, whose UTC
     moments are the entry checkpoints; tests patch backtester.SCHEDULED_RUN, never
     config.*), SETTLED_PREFILTER_CACHE_TAG (the prefilter's version name),
+    PAIR_DATA_START_DATE and PAIR_DATA_PREFILTER_TAG (the pair database's
+    first day and its download filter's version name, both bound by value,
+    so tests patch backtester's binding),
     SHORT_DEADLINE_GAP_DAYS, TIME_SERIES_INTERVAL_PROB_DISCOUNT and
     TIME_SERIES_SAME_EVENT_LADDERS, KTable (the per-category k table, which
     types BacktestSweep.live_category_k and CategoryKResults.table and which
@@ -149,7 +161,10 @@ Dependencies:
     dashboard.py's k-hat breakdown does by category, tag and spread band)
     plus run_backtest() and run_backtest_sweep() (called by backtest.py).
     Imports log_peak_rss from memory_use.py, the one definition of the
-    "Peak RSS" memory lines, which live runs log too.
+    "Peak RSS" memory lines, which live runs log too, and PotentialLeg and
+    PotentialPair from pair_db.py (the records potential_pairs builds its
+    list of; pair_db never imports this module). Exports PotentialPairList
+    and potential_pairs, which nothing in the package calls yet.
 
 Notes:
     The backtester works in two passes. A pair can pass the entry checks on
@@ -427,7 +442,8 @@ Notes:
     run's own results never read, and returns their results on demand
     (CloseSweep, BacktestSweep.close_sweep).
 
-    Before grouping, _prepare_candidates() filters markets through
+    Before grouping, _prepare_candidates() filters markets (through
+    _search_settled_pairs, the steps the pair database's list shares) with
     _can_ever_enter(), a cheap per-market PREFILTER that drops only markets no
     entry checkpoint can reach, given Kalshi's observed candle behaviour (that
     function gives the argument): they can never appear in any entered pair,
@@ -463,6 +479,24 @@ Notes:
     cannot read its file or ends on a different record count
     (historical.SettledCorpusError, a RuntimeError).
 
+    The pair database's list (potential_pairs) takes the same steps with
+    two filters of its own instead of _can_ever_enter. _could_ever_pair is
+    its download filter: run while the corpus is put together, before event
+    titles are filled in, it drops only a market whose own title or outcome
+    label already rules out every pair, and its version name
+    (config.PAIR_DATA_PREFILTER_TAG) gives that corpus a cache file of its
+    own beside the backtest's. _could_pair_exactly is the exact test both
+    passes apply: a market worded as a cumulative deadline that names a
+    date, the one-market half of the rule _extract_pairs applies to every
+    pair, so no pair is lost. The list therefore also holds pairs no Monday
+    checkpoint can reach, such as two markets that open and close within
+    one week. It reads no scheduled close: the pair database orders a pair
+    by the deadlines its wording states and ends its rows at the recorded
+    closes. Its candles are fetched into the candle cache by
+    _fill_candle_cache, each market with the request _candle_request builds
+    for the backtest's own fetch too, so a later backtest from
+    config.PAIR_DATA_START_DATE or after reads them from the cache.
+
     Time-series pairs buy YES on the earlier-closing contract (market A) and
     NO on the later one (market B) — scanner.leg_sides is the only source of
     truth for the sides, and _settlement_receipt pays by side. Their
@@ -491,6 +525,7 @@ import math
 import numbers
 import re
 import statistics
+import time
 from array import array
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -531,6 +566,8 @@ from .config import (
     MAX_DEADLINE_GAP_DAYS,
     MIN_ACTIVE_PRICE_DOLLARS,
     MIN_PRICE_MOVES,
+    PAIR_DATA_PREFILTER_TAG,
+    PAIR_DATA_START_DATE,
     PRICE_EPSILON,
     REBALANCE_MATURITY_DAYS,
     REBALANCE_MIN_DAYS_SINCE_TRADE,
@@ -607,6 +644,7 @@ from .historical import (
     usable_candle_ask,
 )
 from .memory_use import log_peak_rss
+from .pair_db import PotentialLeg, PotentialPair
 from .scanner import (
     DEADLINE_CUMULATIVE,
     DEADLINE_SNAPSHOT,
@@ -8422,7 +8460,8 @@ def _extract_pairs(
 
     The pair type is NOT a parameter: every pair returned is a time-series
     pair, and _prepare_candidates attaches the "time_series" label to each
-    returned tuple itself. Each group's key is returned as the pair's
+    returned tuple itself (potential_pairs, the pair database's list, needs
+    no label). Each group's key is returned as the pair's
     canonical title and as its group_key.
 
     Members are sorted ascending by close_time and swept with a two-pointer
@@ -8471,9 +8510,9 @@ def _extract_pairs(
     even then, since `seen` holds only pairs already returned for the group
     and so refuses nothing but a repeat of one. And a grouping with NO group
     of two or more members reaches this function as an empty dict, so
-    _prepare_candidates logs the grouping's size on every run before calling
-    it; between that line and these, every zero "Potential pairs" count has a
-    logged cause.
+    _search_settled_pairs logs the grouping's size on every run before
+    calling it; between that line and these, every zero "Potential pairs"
+    count has a logged cause.
 
     Each refusal is counted where it fires, so a corpus whose candidates are
     all refused — the shape a combo-heavy window takes, where identically
@@ -8651,8 +8690,8 @@ def _extract_pairs(
     # Whether this CALL saw any group at all. With no group the ladder
     # sub-pass never runs, so its always-logged count below stays silent
     # rather than logging a "ladder candidates: 0" that reads as the pass
-    # having run and found nothing; _prepare_candidates' "Groups of two or
-    # more markets" line explains an empty grouping instead.
+    # having run and found nothing; _search_settled_pairs' line counting the
+    # groups of two or more markets explains an empty grouping instead.
     saw_time_series_group = False
     for key, members in groups.items():
         canon = key
@@ -10593,6 +10632,130 @@ def _settled_after(settled: datetime | None, cutoff_ts: int | None) -> bool:
         return False
 
 
+def _day_start_ts(day: date) -> int:
+    """
+    The Unix second at which a day starts: its 00:00 UTC.
+
+    Args:
+        day (date): The day.
+
+    Returns:
+        int: Unix seconds of 00:00 UTC on that day.
+    """
+    return int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
+
+
+@dataclass(frozen=True)
+class _CandleRequest:
+    """
+    One market's request for its hourly candles, as both candle readers send it.
+
+    The backtest's candle fetch (_fetch_candles_parallel) and the pair
+    database's candle-cache fill (_fill_candle_cache, and the candles_for
+    reader potential_pairs hands the database writer) each build a market's
+    request with _candle_request, so both follow one rule: the window opens
+    at the later of that run's first day (00:00 UTC) and the market's own
+    open, floored to the hour, and closes one day past its recorded close,
+    and the endpoint asked first follows that run's corpus's archive
+    cutoff. The two windows open at different days when the runs start on
+    different days (the backtest at its start date, the database at
+    config.PAIR_DATA_START_DATE), so a backtest whose start date is that day
+    or later asks for a window the database's fill already covered.
+
+    Attributes:
+        ticker (str): The market's ticker.
+        open_ts (int): Where the window opens, Unix seconds
+            (_candle_window_open).
+        close_ts (int): Where the window closes, Unix seconds: one day past
+            the market's recorded close, so its last candle is included.
+        series (str): The market's series ticker (historical.series_ticker
+            of its event ticker); empty when it has no event ticker.
+        live_first (bool): Whether to ask Kalshi's live candle endpoint
+            before the archive: True when the market settled at or after the
+            archive cutoff the corpus was put together under.
+    """
+    ticker: str
+    open_ts: int
+    close_ts: int
+    series: str
+    live_first: bool
+
+    def endpoint(self) -> dict:
+        """
+        The series and live_first keywords for historical.fetch_candlesticks.
+
+        Returns:
+            dict: Empty for a market with no series, which is asked of the
+                archive only; else {"series": ..., "live_first": ...}.
+        """
+        if not self.series:
+            return {}
+        return {"series": self.series, "live_first": self.live_first}
+
+
+def _candle_request(ticker: str, market: dict, window_open_ts: int,
+                    cutoff_ts: int | None) -> _CandleRequest | None:
+    """
+    Build one market's candle request, or None when it has no close to end it at.
+
+    The window runs from _candle_window_open (the later of window_open_ts and
+    the market's own open_time, floored to the hour) to one day past its
+    recorded close_time. A market with no series is asked of the archive
+    only; one with a series is asked of the live endpoint first when it
+    settled at or after the archive cutoff (_settled_after), since the
+    archive answers 404 for it. A 404 from the endpoint asked first asks the
+    other, so the routing saves requests and changes no result.
+
+    A missing close_time gives None silently: there is no window to ask
+    for. A close_time that is present but cannot be read gives None with a
+    WARNING naming the market, since an empty candle list would otherwise
+    look like a market that never traded.
+
+    Args:
+        ticker (str): The market's ticker.
+        market (dict): Its settled-market record (historical._market_to_dict
+            form); reads close_time, open_time, event_ticker and
+            settlement_ts.
+        window_open_ts (int): The earliest any request opens, Unix seconds:
+            00:00 UTC of the backtest's start date, or of
+            config.PAIR_DATA_START_DATE for the pair database.
+        cutoff_ts (int | None): Kalshi's archive cutoff, Unix seconds; None
+            when not known (then the archive is asked first).
+
+    Returns:
+        _CandleRequest | None: The request, or None when close_time is
+            missing or cannot be read.
+    """
+    close_time = market.get("close_time")
+    if not close_time:
+        return None
+    close_dt = _parse_iso_datetime(close_time)
+    if close_dt is None:
+        # A malformed timestamp yields no requestable window, exactly like a
+        # missing one: the market gets no candles rather than stopping a
+        # multi-hour run. Logged, because an empty series is otherwise
+        # indistinguishable from "this market genuinely has no price history"
+        logging.warning(
+            "Unparseable close_time %r for %s — fetching no candles for it",
+            close_time, ticker,
+        )
+        return None
+    # close_ts: one day past market close to include the final candle
+    close_ts = int(close_dt.timestamp()) + _DAY_SECONDS
+    # Open at the market's own open when it opened after the window began:
+    # it has no candles before then, so asking for them only costs requests
+    open_ts = _candle_window_open(market, window_open_ts, close_ts)
+    # Which endpoint to ask first: the live API for a market settled at or
+    # after the archive cutoff (the archive answers 404 for it). Used only
+    # with a series, so a market with no event ticker gets the archive-only
+    # call
+    series = series_ticker(market.get("event_ticker") or "")
+    live_first = bool(series) and _settled_after(
+        _parse_iso_datetime(market.get("settlement_ts")), cutoff_ts)
+    return _CandleRequest(ticker=ticker, open_ts=open_ts, close_ts=close_ts,
+                          series=series, live_first=live_first)
+
+
 def _hour_moved(candle: dict, prev_ask: float | None, prev_bid: float | None) -> bool:
     """
     Whether one hourly candle shows any trading or any change of quote.
@@ -10758,9 +10921,11 @@ def _fetch_candles_parallel(
 
     One fetch per ticker (one HTTP request, or more for a window longer than
     one request serves — historical.fetch_candlesticks pages it), spread
-    across CANDLESTICK_FETCH_MAX_WORKERS threads. Each ticker's request runs
-    from _candle_window_open — the later of start_date and the market's own
-    open_time, floored to a candle boundary — to one day past its close. Parallelism is result-neutral here for three reasons: the returned
+    across CANDLESTICK_FETCH_MAX_WORKERS threads. Each ticker's request is
+    built by _candle_request, which the pair database's candle fill shares:
+    it runs from _candle_window_open — the later of start_date and the
+    market's own open_time, floored to a candle boundary — to one day past
+    its close. Parallelism is result-neutral here for three reasons: the returned
     mapping is only ever read by key (never iterated), so completion order
     cannot matter; each ticker's disk cache path is derived from its ticker, so
     two workers can never write the same file (historical._save_json_cache is an
@@ -10832,44 +10997,21 @@ def _fetch_candles_parallel(
 
     # Start of the backtest window: the earliest any request opens. Depends
     # only on start_date, so it is computed once.
-    window_open_ts = int(datetime(start_date.year, start_date.month, start_date.day,
-                                  tzinfo=UTC).timestamp())
+    window_open_ts = _day_start_ts(start_date)
 
     # Split the work first: no-close_time markets resolve without any HTTP, so
     # they never occupy a worker slot.
     work: list[tuple[str, int, int, dict]] = []
     for ticker, m in needed_tickers.items():
-        close_time = m.get("close_time")
-        if not close_time:
+        # The window and endpoint routing the pair database's candle fill
+        # uses too; None when the market has no readable close (logged there
+        # when the close cannot be read)
+        request = _candle_request(ticker, m, window_open_ts, cutoff_ts)
+        if request is None:
             candles_by_ticker[ticker] = []
             continue
-        close_dt = _parse_iso_datetime(close_time)
-        if close_dt is None:
-            # A malformed timestamp yields no requestable window, exactly like a
-            # missing one — resolve the ticker to an empty series instead of
-            # raising on the main thread and killing a multi-hour run. Logged
-            # (not silent) because an empty series is otherwise indistinguishable
-            # from "this market genuinely has no price history".
-            logging.warning(
-                "Unparseable close_time %r for %s — fetching no candles for it",
-                close_time, ticker,
-            )
-            candles_by_ticker[ticker] = []
-            continue
-        # close_ts: one day past market close to include the final candle
-        close_ts = int(close_dt.timestamp()) + _DAY_SECONDS
-        # Open at the market's own open when it opened after the window began:
-        # it has no candles before then, so asking for them only costs requests.
-        open_ts = _candle_window_open(m, window_open_ts, close_ts)
-        # Which endpoint to ask first: the live API for a market settled at or
-        # after the archive cutoff (the archive answers 404 for it). Passed
-        # only with a series, so a market with no event ticker gets exactly
-        # the archive-only call it always got.
-        series = series_ticker(m.get("event_ticker") or "")
-        endpoint: dict = {}
-        if series:
-            settled = _parse_iso_datetime(m.get("settlement_ts"))
-            endpoint = {"series": series, "live_first": _settled_after(settled, cutoff_ts)}
+        open_ts, close_ts = request.open_ts, request.close_ts
+        endpoint = request.endpoint()
         # The market's own open, for the moved time of its opening hour
         opened = _parse_iso_datetime(m.get("open_time"))
         if opened is not None and opened.tzinfo is None:
@@ -10941,6 +11083,91 @@ def _fetch_candles_parallel(
     return candles_by_ticker
 
 
+def _cache_one_candle_series(hist_client: Any, request: _CandleRequest,
+                             use_cache: bool) -> bool:
+    """
+    Fetch one market's candles into the candle cache and say whether any came back.
+
+    Runs on a worker thread of _fill_candle_cache. The candles themselves are
+    dropped as soon as this returns: historical.fetch_candlesticks has
+    already written them to the market's cache file, which is all the fill
+    is for.
+
+    Args:
+        hist_client (Any): Historical KalshiClient, shared across workers.
+        request (_CandleRequest): The market's request (_candle_request).
+        use_cache (bool): Whether a cached file that covers the window may be
+            read instead of asking Kalshi.
+
+    Returns:
+        bool: True when at least one candle came back.
+    """
+    # Cross-module: the backtest's own candle reader, which reads the
+    # market's cache file when it covers the window and otherwise fetches the
+    # window from Kalshi and caches it (an API failure reads as no candles)
+    return bool(fetch_candlesticks(hist_client, request.ticker, request.open_ts,
+                                   request.close_ts, use_cache, **request.endpoint()))
+
+
+def _fill_candle_cache(hist_client: Any, requests: Sequence[_CandleRequest],
+                       use_cache: bool) -> frozenset[str]:
+    """
+    Fill the candle cache for many markets at once, holding none of their candles.
+
+    The pair database's candle step: potential_pairs calls it for every
+    market of its list before the database writer reads them back one at a
+    time (through the candles_for reader potential_pairs hands it), so the
+    run never holds every market's candles at once. CANDLESTICK_FETCH_MAX_WORKERS
+    threads each run _cache_one_candle_series, which returns only whether
+    any candle came back. A worker's exception is not caught: the candle
+    reader already turns an API failure into an empty list, so anything that
+    still escapes is a defect, and the pool is torn down without working
+    through the rest of its queue first (as _fetch_candles_parallel does).
+
+    The tickers that got no candles are returned so that candles_for can
+    answer None for them without asking Kalshi again: the candle reader
+    never caches a fetch that failed (as a market neither endpoint serves
+    does), so each later read of such a market would otherwise be one more
+    request.
+
+    Args:
+        hist_client (Any): Historical KalshiClient.
+        requests (Sequence[_CandleRequest]): One request per market.
+        use_cache (bool): Whether a cached file that covers a window may be
+            read instead of asking Kalshi.
+
+    Returns:
+        frozenset[str]: The tickers of the requests that got no candles back;
+            empty when every request got some, or there were none.
+
+    Raises:
+        Exception: Whatever a worker's candle read raises.
+    """
+    if not requests:
+        return frozenset()
+    empty: set[str] = set()
+    # A progress line at about every tenth of the markets
+    step = max(1, len(requests) // 10)
+    with ThreadPoolExecutor(max_workers=CANDLESTICK_FETCH_MAX_WORKERS) as pool:
+        futures = {pool.submit(_cache_one_candle_series, hist_client, request, use_cache):
+                   request.ticker for request in requests}
+        done = 0
+        try:
+            for future in as_completed(futures):
+                if not future.result():
+                    empty.add(futures[future])
+                done += 1
+                if done % step == 0 and done < len(requests):
+                    logging.info("  Pair database list: candle cache progress: %d / %d",
+                                 done, len(requests))
+        except BaseException:
+            # Without this the executor's exit would work through every
+            # still-queued market before the error reached the caller
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+    return frozenset(empty)
+
+
 # ─── Main backtest loop ───────────────────────────────────────────────────────
 
 @dataclass
@@ -10950,13 +11177,14 @@ class _OutcomeLabelTally:
 
     The COUNTING half of the census. _report_outcome_label_coverage is the
     logging half, and _log_outcome_label_coverage composes the two over any
-    iterable. They are separable because _prepare_candidates must count inside
-    its first pass over the corpus — the census may not cost a pass of its own,
-    and since SS-1 _prepare_candidates walks the corpus rather than building
-    an eligible list of its own to hand over —
-    while the census's log lines must still appear where they always have:
-    after the "Peak RSS before grouping" line and the RAM-budget warning, which
-    can only be written once both of _prepare_candidates' passes are done.
+    iterable. They are separable because _search_settled_pairs (the pair
+    search of the backtest's _prepare_candidates and of the pair database's
+    potential_pairs) must count inside its first pass over the corpus — the
+    census may not cost a pass of its own, and since SS-1 the search walks
+    the corpus rather than building an eligible list of its own to hand
+    over — while the census's log lines must still appear where they always
+    have: after the "Peak RSS before grouping" line and the RAM-budget
+    warning, which can only be written once both passes are done.
 
     Holds counts only, never a record, so a tally kept across the two passes
     pins nothing alive (TS-07).
@@ -11028,7 +11256,7 @@ def _report_outcome_label_coverage(tally: _OutcomeLabelTally) -> OutcomeLabelCov
             corpus, total 0 with both fractions None (undefined, not zero),
             below_floor False and all three phrasing counts 0. Holds no
             reference to any record, so it is safe to keep past
-            _prepare_candidates' release of the corpus and the groupable
+            _search_settled_pairs' release of the corpus and the groupable
             subset.
     """
     total = tally.total
@@ -11169,8 +11397,9 @@ def _log_outcome_label_coverage(markets: Iterable[dict]) -> OutcomeLabelCoverage
 
     This function is the one-shot composition of the census's two halves —
     _OutcomeLabelTally counts, _report_outcome_label_coverage logs and returns
-    — for a caller holding a whole iterable. _prepare_candidates uses the two
-    halves directly instead (SS-1): it feeds the tally inside its FIRST pass
+    — for a caller holding a whole iterable. _search_settled_pairs (the
+    backtest's and the pair database's pair search) uses the two halves
+    directly instead (SS-1): it feeds the tally inside its FIRST pass
     over the corpus, so the census never costs a pass of its own, and reports
     at the position this census has always logged from. Both routes run the
     same counting and the same reporting code, so they cannot disagree.
@@ -11199,10 +11428,11 @@ def _log_outcome_label_coverage(markets: Iterable[dict]) -> OutcomeLabelCoverage
 @dataclass(frozen=True)
 class _EligibleKeyIndex:
     """
-    What _prepare_candidates' first pass over the corpus learned, compactly.
+    What the first pass over the corpus learned, compactly.
 
-    One entry per ELIGIBLE record (a record passing _can_ever_enter), in the
-    order the corpus yielded them — the positional contract the second pass,
+    One entry per ELIGIBLE record (a record its caller's `keep` test passes:
+    _can_ever_enter for the backtest, _could_pair_exactly for the pair
+    database's list), in the order the corpus yielded them — the positional contract the second pass,
     _materialize_groupable, reads back. Holds no record, only fixed-width
     numbers per eligible record, which is the whole point on a corpus of
     millions (SS-1). While the first pass builds it, it holds two int64
@@ -11216,7 +11446,7 @@ class _EligibleKeyIndex:
     Attributes:
         total (int): Every record the first pass walked, eligible or not — the
             figure "Markets to analyze" reports.
-        eligible (int): Records that passed _can_ever_enter.
+        eligible (int): Records that passed the caller's `keep` test.
         groupable (int): Eligible records whose time-series key hash is
             shared with another eligible record — how many the second pass
             will materialize.
@@ -11319,11 +11549,17 @@ def _corpus_identity(m: dict) -> int:
 
 
 def _index_eligible_keys(
-    markets: Iterable[dict], start_date: date, census: _OutcomeLabelTally,
+    markets: Iterable[dict], keep: Callable[[dict], bool],
+    census: _OutcomeLabelTally,
 ) -> _EligibleKeyIndex:
     """
     First pass over the corpus: count it, prefilter it, census it, and hash
     every eligible record's time-series grouping key.
+
+    A record is eligible when `keep` passes it. The backtest passes
+    _can_ever_enter at its start date (the record could be entered at some
+    Monday checkpoint); the pair database's list passes _could_pair_exactly
+    (its wording could make one leg of a time-series pair).
 
     The key is the same _ts_group_key the grouping function groups on,
     computed once per eligible record here — the SAME per-record cost the
@@ -11343,8 +11579,9 @@ def _index_eligible_keys(
             _materialize_groupable, so it must re-iterate IDENTICALLY — a list,
             or any re-iterable that yields the same records in the same order
             on every walk (fresh dict objects each walk are fine).
-        start_date (date): The backtest start date _can_ever_enter tests
-            against.
+        keep (Callable[[dict], bool]): The eligibility test, called once per
+            record; it must never raise and must give the same answer for the
+            same record on the second pass.
         census (_OutcomeLabelTally): Fed every eligible record, in order, so
             the outcome-label census costs no pass of its own.
 
@@ -11358,7 +11595,7 @@ def _index_eligible_keys(
     ts_valid = bytearray()
     for m in markets:
         total += 1
-        if not _can_ever_enter(m, start_date):
+        if not keep(m):
             continue
         census.add(m)
         identities.append(_corpus_identity(m))
@@ -11367,18 +11604,19 @@ def _index_eligible_keys(
         # either; its placeholder hash is masked out by the validity flag.
         ts_hashes.append(hash(ts_key) if ts_key else 0)
         ts_valid.append(1 if ts_key else 0)
-    keep = _shared_key_mask(ts_hashes, ts_valid)
+    shared = _shared_key_mask(ts_hashes, ts_valid)
     return _EligibleKeyIndex(
         total=total,
         eligible=len(identities),
-        groupable=int(keep.sum()),
-        keep=keep.tobytes(),
+        groupable=int(shared.sum()),
+        keep=shared.tobytes(),
         identities=identities,
     )
 
 
 def _materialize_groupable(
-    markets: Iterable[dict], start_date: date, index: _EligibleKeyIndex,
+    markets: Iterable[dict], keep: Callable[[dict], bool],
+    index: _EligibleKeyIndex,
 ) -> list[dict]:
     """
     Second pass over the corpus: keep exactly the eligible records the first
@@ -11402,8 +11640,8 @@ def _materialize_groupable(
 
     Args:
         markets (Iterable[dict]): The same corpus _index_eligible_keys walked.
-        start_date (date): The same start date, re-applied through
-            _can_ever_enter so the eligible positions line up.
+        keep (Callable[[dict], bool]): The same eligibility test the first
+            pass used, re-applied so the eligible positions line up.
         index (_EligibleKeyIndex): The first pass's result.
 
     Returns:
@@ -11419,12 +11657,12 @@ def _materialize_groupable(
             a subset chosen for a different corpus.
     """
     groupable: list[dict] = []
-    keep = index.keep
+    flags = index.keep
     identities = index.identities
     expected = index.eligible
     position = 0
     for m in markets:
-        if not _can_ever_enter(m, start_date):
+        if not keep(m):
             continue
         if position < expected:
             if _corpus_identity(m) != identities[position]:
@@ -11438,7 +11676,7 @@ def _materialize_groupable(
                     f"applied to this corpus; refusing to continue rather than "
                     f"group the wrong records"
                 )
-            if keep[position]:
+            if flags[position]:
                 groupable.append(m)
         position += 1
     if position != expected:
@@ -11869,6 +12107,331 @@ def _apply_scheduled_closes(needed_tickers: dict, details: dict, rules: dict | N
     return used
 
 
+@dataclass(frozen=True)
+class _PairSearch:
+    """
+    What the steps both pair lists share found: the pairs, and the counts along the way.
+
+    _search_settled_pairs returns it to its two callers, the backtest's
+    _prepare_candidates and the pair database's potential_pairs.
+
+    Attributes:
+        pairs (list[tuple[dict, dict, str, str]]): _extract_pairs' pairs, in
+            its order: (market A, market B, canonical title, group key), each
+            market a settled-market record with its listed fee multiplier
+            already written on it (_LISTED_FEE_KEY, when not 1.0).
+        corpus_provenance (CorpusProvenance | None): What the corpus says
+            about itself (when it was put together, the archive cutoff then);
+            None for a corpus handed over as a plain list (a test).
+        corpus_file (str): The name of the corpus's cache file
+            (settled_markets_<start date>_<tag>[_nomve].jsonl.gz); empty for
+            a plain list.
+        label_coverage (OutcomeLabelCoverage): The outcome-label census over
+            the eligible records.
+        total (int): Every record the corpus held.
+        eligible (int): The records that passed the caller's `keep` test.
+        groups (int): Groups of two or more markets sharing one time-series
+            key, the groups pairs are looked for in.
+        grouped_records (int): The markets in those groups.
+        fee_multipliers (dict): Series ticker -> listed fee multiplier, as
+            the fee attachment read them.
+    """
+    pairs: list
+    corpus_provenance: CorpusProvenance | None
+    corpus_file: str
+    label_coverage: OutcomeLabelCoverage
+    total: int
+    eligible: int
+    groups: int
+    grouped_records: int
+    fee_multipliers: dict
+
+
+def _search_settled_pairs(
+    hist_client: Any,
+    live_client: Any,
+    start_date: date,
+    use_cache: bool,
+    *,
+    download_filter: Callable[[dict], bool],
+    download_tag: str,
+    keep: Callable[[dict], bool],
+    same_event_ladders: bool | None,
+    fee_multipliers: dict | None,
+    pair_database: bool,
+) -> _PairSearch:
+    """
+    Find every time-series pair among the settled markets: the steps both pair lists share.
+
+    The backtest (_prepare_candidates) and the pair database
+    (potential_pairs) each look for pairs among the settled markets with
+    their own filters, through these steps in this order:
+
+      1. The corpus fetch: historical.fetch_all_settled_markets from
+         start_date, with the caller's download filter, which leaves a
+         market out while the corpus is put together, and its version name
+         (download_tag), which names the corpus's own cache file.
+      2. Pass 1 (_index_eligible_keys): count the corpus, apply `keep`,
+         census the records it keeps and hash each one's grouping key.
+      3. Pass 2 (_materialize_groupable): keep, in corpus order, every
+         record whose key another kept record shares, refusing a corpus
+         that does not read back the same way twice.
+      4. Grouping (_group_by_normalized_title) on the live finder's key.
+      5. Pair extraction (_extract_pairs), with every pairing rule.
+      6. The fee attachment: each pair market's listed fee multiplier (its
+         event's override, else its series') written on its record
+         (_LISTED_FEE_KEY, only when not 1.0), where every later fee reads it.
+
+    The corpus is walked twice (passes 1 and 2) and released before
+    grouping; only the records some group needs are held from then on.
+
+    The two callers' log lines differ (pair_database), so a backtest log
+    that also builds the pair database's list never mixes up the two: the
+    backtest keeps the lines it has always logged, and the pair database's
+    lines each begin "Pair database list:". Lines logged by the steps
+    themselves (the fetch, the census, the pairing rules' counts, the fee
+    reads) are the same for both.
+
+    Args:
+        hist_client (Any): Signed client for the archive and live endpoints.
+        live_client (Any): Client for the fetch and the event fee overrides.
+        start_date (date): The earliest settlement date the corpus holds.
+        use_cache (bool): Whether the corpus's cache file may be reused.
+        download_filter (Callable[[dict], bool]): Keyword-only. The fetch's
+            prefilter: a market it rejects is never put in the corpus. Must
+            be pure, safe on worker threads and never raise.
+        download_tag (str): Keyword-only. The download filter's version
+            name, in the corpus's cache file name and meta block.
+        keep (Callable[[dict], bool]): Keyword-only. The eligibility test
+            both passes apply once event titles are filled in; never raises.
+        same_event_ladders (bool | None): Keyword-only. Handed to
+            _extract_pairs as given (None: its module default at call time).
+        fee_multipliers (dict | None): Keyword-only. Series ticker -> fee
+            multiplier; None reads the cached copy only
+            (historical.load_series_fee_multipliers(None)).
+        pair_database (bool): Keyword-only. True for the pair database's
+            list (its own log lines), False for the backtest's.
+
+    Returns:
+        _PairSearch: The pairs and the counts along the way.
+
+    Raises:
+        RuntimeError: Out of _materialize_groupable, when the corpus did not
+            read back the same way on its two walks; or as
+            historical.SettledCorpusError (a subclass) when its cache file
+            cannot be read.
+    """
+    # Every settled market from start_date on (the cache file when it can
+    # be reused). The download filter is applied while the corpus is put
+    # together, so a market it rejects is never held or cached; its version
+    # name is in the cache file's name, so each filter has its own file
+    markets = fetch_all_settled_markets(
+        hist_client, live_client, start_date, use_cache,
+        prefilter=download_filter, prefilter_tag=download_tag,
+    )
+    # What the corpus says about itself — when it was put together, cache
+    # or fresh, and the archive cutoff then — taken now, before `markets` is
+    # released, for the dashboard header (DR-13) and the database's meta.
+    # Read by TYPE, never by attribute probing: a plain list (a test stub) has
+    # no provenance, and a MagicMock would answer any attribute with nonsense.
+    is_file = isinstance(markets, SettledCorpus)
+    corpus_provenance = markets.provenance if is_file else None
+    corpus_file = markets.path.name if is_file else ""
+    # Pass 1 of the two walks the docstring describes; the corpus may be any
+    # re-iterable of market dicts (a test stub's list is resident until the
+    # `del markets` below). The keep test is re-applied even where it is the
+    # download filter itself (the backtest's): it costs no extra walk, and
+    # keeps the guarantee beside the O(n^2) pairing that needs it.
+    census = _OutcomeLabelTally()
+    key_index = _index_eligible_keys(markets, keep, census)
+    total, eligible_count = key_index.total, key_index.eligible
+    if pair_database:
+        logging.info(
+            "Pair database list: %d settled markets read from %s; %d of them are "
+            "worded as a cumulative deadline that names a date ('by <date>'), the "
+            "only markets a time-series pair can be made of",
+            total, corpus_file or "a list held in memory", eligible_count,
+        )
+    else:
+        # What the corpus is (eligible markets, when the fetch prefiltered it)
+        # and what the prefilter rejected — during assembly, as the corpus
+        # recorded it, and in the re-check just run (M9)
+        _log_corpus_prefilter(total, eligible_count, corpus_provenance)
+
+    # Pass 2: materialize the groupable subset, in corpus order. Raises if the
+    # corpus did not iterate identically twice, which would misalign the
+    # positional keep flags.
+    groupable = _materialize_groupable(markets, keep, key_index)
+    if not pair_database:
+        logging.info(
+            "Groupable subset: materializing %d of %d eligible markets — the rest "
+            "share no grouping key with any other eligible market, so the "
+            "grouping would drop them as single-member groups",
+            len(groupable), eligible_count,
+        )
+    # Nothing below reads the corpus or the first pass's index: `groupable`
+    # holds every record grouping needs, and the census has its counts. For a
+    # corpus held as a list (a test stub) this is
+    # what lets every eligible record that shares no key be collected BEFORE
+    # the group maps are built, rather than after pair extraction; for a
+    # streamed SettledCorpus it only drops a small handle.
+    del markets, key_index
+
+    # Logged BEFORE the RAM-budget warning below so the two read in causal
+    # order: this line is what the fetch — or, on a cache hit, the cache load —
+    # and the two passes have ALREADY cost, the groupable subset included, and
+    # the warning that follows names that subset's share of it and what
+    # grouping is about to add on top. Shared with the live run's memory lines
+    log_peak_rss("before grouping the pair database's list" if pair_database
+                 else "before grouping")
+
+    # Everything from here to the end of pair extraction is held live at once:
+    # the groupable subset, the group map over it, and the candidate-pair
+    # list referencing those same dicts. The subset is ALREADY resident when
+    # this fires — the second pass has just materialized it — so this is a
+    # budget line covering money already spent plus money about to be spent,
+    # not a forecast issued ahead of the whole cost. It is keyed on the
+    # GROUPABLE count, not the eligible one, because the subset is what stays
+    # resident from here on: the corpus was released just above.
+    #
+    # A fetched corpus is never resident (a legacy settled_markets_*.json
+    # cache, the one format handed over as a list, is no longer served), so
+    # the groupable count is what this warning has to cover. It deliberately carries only THIS
+    # run's numbers; the historical measurements live in config.py beside
+    # BACKTEST_RECORD_BYTES_ESTIMATE, where a reader is prompted to keep them
+    # current, rather than in a string emitted on every run (TS-07). Advisory
+    # only: nothing is capped or dropped.
+    if len(groupable) > BACKTEST_MARKETS_RAM_WARN:
+        logging.warning(
+            "%d groupable markets (of %d eligible) are materialized for "
+            "grouping: their records alone are roughly %.1f GB and are already "
+            "resident — the peak RSS line above covers them; grouping and pair "
+            "extraction add the group maps and the pair lists on top of them",
+            len(groupable), eligible_count,
+            len(groupable) * BACKTEST_RECORD_BYTES_ESTIMATE / 1e9,
+        )
+
+    # Report the census of the two fields the grouping key below is built
+    # from. It was COUNTED over every eligible record during pass 1 and is
+    # only logged here, at the position it has always logged from. A cache
+    # predating the 2026-08-14 yes_sub_title ingest fix carries subtitle=None
+    # on nearly every record, which makes the time-series key collapse to the
+    # pre-DR-01 strike-blind title-only form — silently, with the run's pair
+    # counts, trades, return and empirical k-hat all still reported as if it
+    # had grouped correctly (DR-66). Advisory: it logs and changes nothing.
+    #
+    # The measurement is carried out of this function (DR-66b) so the dashboard
+    # can render the same caveat beside the k-hat card it recommends a
+    # real-money constant from. It is scalars only (counts, fractions and one
+    # verdict) with no reference to any record here, so holding it costs
+    # nothing and the release of the subset below is unaffected.
+    label_coverage = _report_outcome_label_coverage(census)
+
+    # Group the groupable subset into potential time-series pairs using the
+    # same key as the live scanner. Every member of every group of two or
+    # more is in the subset, in its original relative order, so this map —
+    # keys, members, member order and insertion order — is exactly the map
+    # the whole eligible list would have produced.
+    ts_groups = _group_by_normalized_title(groupable)
+    group_count = len(ts_groups)
+    grouped_records = sum(len(v) for v in ts_groups.values())
+    # The grouping's size, logged on EVERY run, zero included (M10). A
+    # grouping with no group of two or more members reaches _extract_pairs as
+    # an empty dict, and every per-candidate line there is silent at zero —
+    # so without this line an empty grouping and one whose every candidate
+    # was refused would read the same ("Potential pairs: 0 ..." and nothing
+    # else), absence of a warning being the only signal (DR-66). Linear in
+    # the number of groups; the groupable-subset line above counts the
+    # markets that share a key, this one what those keys actually grouped.
+    if pair_database:
+        logging.info(
+            "Pair database list: %d groups of two or more markets (%d markets) — "
+            "pairs form only inside a group",
+            group_count, grouped_records,
+        )
+    else:
+        logging.info(
+            "Groups of two or more markets: %d time-series (%d markets) — pairs "
+            "form only inside a group",
+            group_count, grouped_records,
+        )
+    # Each series' fee multiplier, carried on the result and filed onto each
+    # pair market's record below (with its event's override), where _find_entry,
+    # the Kelly gate, the live sizer, every sale and trim fee and the pair
+    # database's contracts read it
+    if fee_multipliers is None:
+        fee_multipliers = load_series_fee_multipliers(None)
+    # The ladder flag is passed on unresolved; the call resolves it at call
+    # time, as every later _find_entry call does
+    ts_pairs = _extract_pairs(ts_groups, same_event_ladders=same_event_ladders)
+    # Release the group map AND the groupable subset together, before the
+    # candle reads start, rather than at function exit. Nothing below reads
+    # either — the pair list carries the market dicts it needs. Dropping the
+    # group map alone frees no record dicts at all: `groupable` still
+    # references every one of them, so both names have to go for the
+    # groupable records that landed in no candidate pair to become
+    # collectable. (The corpus itself was released right after the second
+    # pass, above.)
+    #
+    # This lowers RESIDENCY across the candle reads and every later
+    # _find_entry sweep (_entries_for_band). It does NOT lower the run's peak
+    # RSS, which is a high-water mark already reached by the time this
+    # statement runs.
+    del ts_groups, groupable
+    # Log the memory grouping and pair extraction have cost so far
+    log_peak_rss("after the pair database's pair extraction" if pair_database
+                 else "after pair extraction")
+
+    if pair_database:
+        logging.info("Pair database list: %d potential time-series pairs", len(ts_pairs))
+    else:
+        logging.info("Potential pairs: %d time-series", len(ts_pairs))
+
+    # Each pair market's series' listed fee multiplier, written on its record
+    # (only when not 1.0, so a market listing none is the record it always
+    # was): every later fee on the market reads it there
+    # (_charged_fee_multiplier), in this process and in a Sell worker's
+    pair_markets = [m for mA, mB, _, _ in ts_pairs for m in (mA, mB)]
+    # Cross-module: each pair market's event's fee override (cached; one
+    # read-only GET per new event), the events of reduced series first, since
+    # an override there can raise the fee back; an event not read is unknown
+    fee_overrides = load_event_fee_overrides(
+        live_client, {m.get("event_ticker") for m in pair_markets},
+        first={m.get("event_ticker") for m in pair_markets
+               if _fee_multiplier_of(m, fee_multipliers) != 1.0})
+    listed_by_ticker: dict[str, float] = {}
+    for m in pair_markets:
+        # Cross-module: the event's override, else the series'; an override not
+        # known is the full fee (scanner.listed_fee_multiplier)
+        listed = listed_fee_multiplier(
+            _fee_multiplier_of(m, fee_multipliers),
+            fee_overrides.get(m.get("event_ticker"), EVENT_FEE_OVERRIDE_UNKNOWN))
+        if listed != 1.0:
+            m[_LISTED_FEE_KEY] = listed
+        else:
+            # A record reused from an earlier call never keeps a stale reduced key
+            m.pop(_LISTED_FEE_KEY, None)
+        listed_by_ticker[m["ticker"]] = listed
+    listed_multipliers = list(listed_by_ticker.values())
+    # Cross-module: one line naming the pair markets whose series lists a fee
+    # multiplier that is not confirmed, so is charged in full (silent at zero)
+    unconfirmed = unconfirmed_fee_multipliers_text(listed_multipliers)
+    if unconfirmed is not None:
+        logging.info(unconfirmed)
+
+    return _PairSearch(
+        pairs=ts_pairs,
+        corpus_provenance=corpus_provenance,
+        corpus_file=corpus_file,
+        label_coverage=label_coverage,
+        total=total,
+        eligible=eligible_count,
+        groups=group_count,
+        grouped_records=grouped_records,
+        fee_multipliers=fee_multipliers,
+    )
+
+
 def _prepare_candidates(
     hist_client: Any,
     live_client,
@@ -11892,8 +12455,14 @@ def _prepare_candidates(
     traded, not on the spread band or k, so one call can feed an entry pass
     per band through _entries_for_band().
 
-    It looks for time-series pairs only (one question at two deadlines):
-    one grouping (_group_by_normalized_title) and one _extract_pairs call.
+    It looks for time-series pairs only (one question at two deadlines),
+    through _search_settled_pairs, the steps the pair database's list
+    (potential_pairs) shares: the fetch, one grouping
+    (_group_by_normalized_title), one _extract_pairs call and the fee
+    attachment. Its filter is _can_ever_enter at start_date, both while the
+    corpus is put together and in both passes over it. Everything after
+    those steps (the scheduled-close rules, the candles, the side data and
+    the extra-data report) is the backtest's own.
 
     The corpus (the settled markets the fetch returns, normally streamed off
     disk) is walked TWICE: _index_eligible_keys counts it, prefilters it,
@@ -11983,7 +12552,8 @@ def _prepare_candidates(
             was not properly excluded by the eligibility prefilter — this is
             treated as a real defect (a market that should never have reached
             this stage), not degraded into "no price history".
-        RuntimeError: Propagates out of _materialize_groupable when the
+        RuntimeError: Propagates out of _materialize_groupable (through
+            _search_settled_pairs) when the
             corpus did not iterate identically on its two walks (a different
             eligible count, or a different ticker at some eligible position):
             the groupable subset is chosen by position, so continuing would
@@ -12050,156 +12620,33 @@ def _prepare_candidates(
         # from a corpus that WAS censused and held zero records.
         return None
 
-    # Fetch all settled markets from start_date onward (uses disk cache if
-    # available). The eligibility predicate below is handed to the fetch so
-    # ineligible markets are dropped during assembly rather than materialized
-    # and cached first — result-neutral, since both passes below would
-    # discard exactly those records anyway, but it keeps peak memory and the
-    # assembled cache proportional to what the backtest can actually use.
-    # The cache tag names the prefilter's version and schedule; bump
-    # config.SETTLED_PREFILTER_CACHE_TAG whenever _can_ever_enter changes.
-    markets = fetch_all_settled_markets(
+    # The steps the pair database's list shares: the settled-market fetch,
+    # the two passes, the grouping, pair extraction and the fee attachment.
+    # The eligibility predicate is handed to the fetch so ineligible markets
+    # are dropped during assembly rather than materialized and cached first —
+    # result-neutral, since both passes would discard exactly those records
+    # anyway, but it keeps peak memory and the assembled cache proportional
+    # to what the backtest can actually use. The cache tag names the
+    # prefilter's version and schedule; bump config.SETTLED_PREFILTER_CACHE_TAG
+    # whenever _can_ever_enter changes.
+    search = _search_settled_pairs(
         hist_client, live_client, start_date, use_cache,
-        prefilter=lambda m: _can_ever_enter(m, start_date),
-        prefilter_tag=_prefilter_cache_tag(),
+        download_filter=lambda m: _can_ever_enter(m, start_date),
+        download_tag=_prefilter_cache_tag(),
+        keep=lambda m: _can_ever_enter(m, start_date),
+        same_event_ladders=same_event_ladders,
+        fee_multipliers=fee_multipliers,
+        pair_database=False,
     )
-    # What the corpus says about itself — assembly time, cache or fresh, and
-    # the archive cutoff as of assembly — taken now, before `markets` is
-    # released, for the dashboard header (DR-13).
-    # Read by TYPE, never by attribute probing: a plain list (a test stub) has
-    # no provenance, and a MagicMock would answer any attribute with nonsense.
-    corpus_provenance = (
-        markets.provenance if isinstance(markets, SettledCorpus) else None
-    )
-    # Pass 1 of the two walks the docstring describes; the corpus may be any
-    # re-iterable of market dicts (a test stub's list is resident until the
-    # `del markets` below). The prefilter is re-applied
-    # although the fetch already applied it: it is idempotent, costs no extra
-    # walk, and keeps the guarantee beside the O(n^2) pairing that needs it.
-    census = _OutcomeLabelTally()
-    key_index = _index_eligible_keys(markets, start_date, census)
-    # What the corpus is (eligible markets, when the fetch prefiltered it) and
-    # what the prefilter rejected — during assembly, as the corpus recorded
-    # it, and in the re-check just run (M9)
-    _log_corpus_prefilter(key_index.total, key_index.eligible, corpus_provenance)
-
-    # Pass 2: materialize the groupable subset, in corpus order. Raises if the
-    # corpus did not iterate identically twice, which would misalign the
-    # positional keep flags.
-    groupable = _materialize_groupable(markets, start_date, key_index)
-    eligible_count = key_index.eligible
-    logging.info(
-        "Groupable subset: materializing %d of %d eligible markets — the rest "
-        "share no grouping key with any other eligible market, so the "
-        "grouping would drop them as single-member groups",
-        len(groupable), eligible_count,
-    )
-    # Nothing below reads the corpus or the first pass's index: `groupable`
-    # holds every record grouping needs, and the census has its counts. For a
-    # corpus held as a list (a test stub) this is
-    # what lets every eligible record that shares no key be collected BEFORE
-    # the group maps are built, rather than after pair extraction; for a
-    # streamed SettledCorpus it only drops a small handle.
-    del markets, key_index
-
-    # Logged BEFORE the RAM-budget warning below so the two read in causal
-    # order: this line is what the fetch — or, on a cache hit, the cache load —
-    # and the two passes have ALREADY cost, the groupable subset included, and
-    # the warning that follows names that subset's share of it and what
-    # grouping is about to add on top. Shared with the live run's memory lines
-    log_peak_rss("before grouping")
-
-    # Everything from here to the end of pair extraction is held live at once:
-    # the groupable subset, the group map over it, and the candidate-pair
-    # list referencing those same dicts. The subset is ALREADY resident when
-    # this fires — the second pass has just materialized it — so this is a
-    # budget line covering money already spent plus money about to be spent,
-    # not a forecast issued ahead of the whole cost. It is keyed on the
-    # GROUPABLE count, not the eligible one, because the subset is what stays
-    # resident from here on: the corpus was released just above.
-    #
-    # A fetched corpus is never resident (a legacy settled_markets_*.json
-    # cache, the one format handed over as a list, is no longer served), so
-    # the groupable count is what this warning has to cover. It deliberately carries only THIS
-    # run's numbers; the historical measurements live in config.py beside
-    # BACKTEST_RECORD_BYTES_ESTIMATE, where a reader is prompted to keep them
-    # current, rather than in a string emitted on every run (TS-07). Advisory
-    # only: nothing is capped or dropped.
-    if len(groupable) > BACKTEST_MARKETS_RAM_WARN:
-        logging.warning(
-            "%d groupable markets (of %d eligible) are materialized for "
-            "grouping: their records alone are roughly %.1f GB and are already "
-            "resident — the peak RSS line above covers them; grouping and pair "
-            "extraction add the group maps and the pair lists on top of them",
-            len(groupable), eligible_count,
-            len(groupable) * BACKTEST_RECORD_BYTES_ESTIMATE / 1e9,
-        )
-
-    # Report the census of the two fields the grouping key below is built
-    # from. It was COUNTED over every eligible record during pass 1 and is
-    # only logged here, at the position it has always logged from. A cache
-    # predating the 2026-08-14 yes_sub_title ingest fix carries subtitle=None
-    # on nearly every record, which makes the time-series key collapse to the
-    # pre-DR-01 strike-blind title-only form — silently, with the run's pair
-    # counts, trades, return and empirical k-hat all still reported as if it
-    # had grouped correctly (DR-66). Advisory: it logs and changes nothing.
-    #
-    # The measurement is carried out of this function (DR-66b) so the dashboard
-    # can render the same caveat beside the k-hat card it recommends a
-    # real-money constant from. It is scalars only (counts, fractions and one
-    # verdict) with no reference to any record here, so holding it costs
-    # nothing and the release of the subset below is unaffected.
-    label_coverage = _report_outcome_label_coverage(census)
-
-    # Group the groupable subset into potential time-series pairs using the
-    # same key as the live scanner. Every member of every group of two or
-    # more is in the subset, in its original relative order, so this map —
-    # keys, members, member order and insertion order — is exactly the map
-    # the whole eligible list would have produced.
-    ts_groups    = _group_by_normalized_title(groupable)
-    # The grouping's size, logged on EVERY run, zero included (M10). A
-    # grouping with no group of two or more members reaches _extract_pairs as
-    # an empty dict, and every per-candidate line there is silent at zero —
-    # so without this line an empty grouping and one whose every candidate
-    # was refused would read the same ("Potential pairs: 0 ..." and nothing
-    # else), absence of a warning being the only signal (DR-66). Linear in
-    # the number of groups; the groupable-subset line above counts the
-    # markets that share a key, this one what those keys actually grouped.
-    logging.info(
-        "Groups of two or more markets: %d time-series (%d markets) — pairs "
-        "form only inside a group",
-        len(ts_groups), sum(len(v) for v in ts_groups.values()),
-    )
-    # Each series' fee multiplier, carried on the result and filed onto each
-    # pair market's record below (with its event's override), where _find_entry,
-    # the Kelly gate, the live sizer and every sale and trim fee read it
-    if fee_multipliers is None:
-        fee_multipliers = load_series_fee_multipliers(None)
-    # The scheduled-close switch; on, the rules learned per series
+    ts_pairs = search.pairs
+    corpus_provenance = search.corpus_provenance
+    label_coverage = search.label_coverage
+    fee_multipliers = search.fee_multipliers
+    # The scheduled-close switch; on, the rules learned per series (the
+    # pair database never reads a scheduled close, so this stays here)
     scheduled_on = bool(BACKTEST_SCHEDULED_CLOSE if scheduled_close is None
                         else scheduled_close)
     close_rules = market_details.load_close_rules(hist_client) if scheduled_on else {}
-    # The ladder flag is passed on unresolved; the call resolves it at call
-    # time, as every later _find_entry call does
-    ts_pairs     = _extract_pairs(ts_groups, same_event_ladders=same_event_ladders)
-    # Release the group map AND the groupable subset together, before the
-    # candlestick pool spawns CANDLESTICK_FETCH_MAX_WORKERS threads rather than
-    # at function exit. Nothing below reads either — the pair list carries the
-    # market dicts it needs. Dropping the group map alone frees no record
-    # dicts at all: `groupable` still references every one of them, so both
-    # names have to go for the groupable records that landed in no candidate
-    # pair to become collectable. (The corpus itself was released right after
-    # the second pass, above.)
-    #
-    # This lowers RESIDENCY across the candlestick fetch and every later
-    # _find_entry sweep (_entries_for_band). It does NOT lower the run's peak
-    # RSS, which is a high-water mark already reached by the time this
-    # statement runs.
-    del ts_groups, groupable
-    # Log the memory grouping and pair extraction have cost so far
-    log_peak_rss("after pair extraction")
-
-    logging.info("Potential pairs: %d time-series", len(ts_pairs))
 
     # Collect only the tickers that actually appear in a potential pair to avoid
     # fetching candlesticks for thousands of unrelated markets
@@ -12207,37 +12654,7 @@ def _prepare_candidates(
     for mA, mB, _, _ in ts_pairs:
         needed_tickers[mA["ticker"]] = mA
         needed_tickers[mB["ticker"]] = mB
-    # Each pair market's series' listed fee multiplier, written on its record
-    # (only when not 1.0, so a market listing none is the record it always
-    # was): every later fee on the market reads it there
-    # (_charged_fee_multiplier), in this process and in a Sell worker's
     pair_markets = [m for mA, mB, _, _ in ts_pairs for m in (mA, mB)]
-    # Cross-module: each pair market's event's fee override (cached; one
-    # read-only GET per new event), the events of reduced series first, since
-    # an override there can raise the fee back; an event not read is unknown
-    fee_overrides = load_event_fee_overrides(
-        live_client, {m.get("event_ticker") for m in pair_markets},
-        first={m.get("event_ticker") for m in pair_markets
-               if _fee_multiplier_of(m, fee_multipliers) != 1.0})
-    listed_by_ticker: dict[str, float] = {}
-    for m in pair_markets:
-        # Cross-module: the event's override, else the series'; an override not
-        # known is the full fee (scanner.listed_fee_multiplier)
-        listed = listed_fee_multiplier(
-            _fee_multiplier_of(m, fee_multipliers),
-            fee_overrides.get(m.get("event_ticker"), EVENT_FEE_OVERRIDE_UNKNOWN))
-        if listed != 1.0:
-            m[_LISTED_FEE_KEY] = listed
-        else:
-            # A record reused from an earlier call never keeps a stale reduced key
-            m.pop(_LISTED_FEE_KEY, None)
-        listed_by_ticker[m["ticker"]] = listed
-    listed_multipliers = list(listed_by_ticker.values())
-    # Cross-module: one line naming the pair markets whose series lists a fee
-    # multiplier that is not confirmed, so is charged in full (silent at zero)
-    unconfirmed = unconfirmed_fee_multipliers_text(listed_multipliers)
-    if unconfirmed is not None:
-        logging.info(unconfirmed)
 
     logging.info("Fetching candlesticks for %d markets (cached per ticker)...", len(needed_tickers))
 
@@ -12321,6 +12738,414 @@ def _prepare_candidates(
         extra_data_report=extra_data_report,
         buy_min_days_to_close=buy_min_days,
     )
+
+
+# ─── The pair database's list of potential pairs ─────────────────────────────
+
+def _could_ever_pair(m: dict) -> bool:
+    """
+    The pair database's download filter: could this settled market's wording make a pair?
+
+    Run by the settled-market fetch on each market while the pair
+    database's corpus is put together, BEFORE the event titles are filled
+    in, so it judges the market's wording with its event title left blank:
+    verdict and deadline spans from _deadline_profile_dict (scanner's
+    deadline_profile) over the record with its event title blanked. It
+    rejects a market only when that verdict is known (anything but
+    scanner.DEADLINE_UNKNOWN) and is not a cumulative deadline
+    ("by <date>", scanner.DEADLINE_CUMULATIVE) naming a date; every other
+    market is kept, including one it cannot read at all.
+
+    This never rejects a market _could_pair_exactly would keep once the
+    event title is in. The verdict comes from the first of the subtitle,
+    the title and the event title that names a deadline shape, and its
+    spans only from that same field (DR-69). So a verdict the subtitle or
+    title decided is the same with the real event title in place, and a
+    record whose verdict is unknown without its event title (the only case
+    the event title could decide) is kept. config.PAIR_DATA_PREFILTER_TAG
+    names this filter's version in the corpus's cache file: give it a new
+    name whenever this function changes, or the wording rules it reads a
+    market through (scanner.deadline_profile) change what it keeps.
+
+    Args:
+        m (dict): A settled-market record (historical._market_to_dict form).
+
+    Returns:
+        bool: False only when the market's own wording rules out every
+            time-series pair; True otherwise. Never raises.
+    """
+    try:
+        verdict, spans = _deadline_profile_dict(dict(m, event_title=""))
+    except Exception:
+        # A record this cannot read is kept: the exact test, run once the
+        # event titles are in, decides it
+        return True
+    if verdict == DEADLINE_UNKNOWN:
+        return True
+    return verdict == DEADLINE_CUMULATIVE and bool(spans)
+
+
+def _could_pair_exactly(m: dict) -> bool:
+    """
+    The pair database's exact test: is this market worded as a dated cumulative deadline?
+
+    Run in both passes over the pair database's corpus (_index_eligible_keys
+    and _materialize_groupable), once the event titles are in. True only
+    when the market's verdict (_deadline_profile_dict) is a cumulative
+    deadline ("by <date>", scanner.DEADLINE_CUMULATIVE) and its deciding
+    field names at least one date. That is the one-market half of
+    scanner.cumulative_deadline_pair, which _extract_pairs applies to every
+    pair it forms (on two events or on one event's ladder), so dropping a
+    market this refuses loses no pair _extract_pairs could form: its rules
+    compare two markets at a time, so no other pair depends on it.
+
+    Args:
+        m (dict): A settled-market record (historical._market_to_dict form).
+
+    Returns:
+        bool: True when the market can be one leg of a time-series pair by
+            its wording.
+    """
+    verdict, spans = _deadline_profile_dict(m)
+    return verdict == DEADLINE_CUMULATIVE and bool(spans)
+
+
+@dataclass(frozen=True)
+class PotentialPairList:
+    """
+    The pair database's list of potential pairs, with what the database writer needs beside it.
+
+    potential_pairs builds it; pair_db.write_pair_data takes its four
+    fields (pairs, candles_for, provenance and data_through).
+
+    Attributes:
+        pairs (tuple[PotentialPair, ...]): Every potential time-series pair
+            among the markets settled since config.PAIR_DATA_START_DATE, in
+            _extract_pairs' order, leg_1 being its market A. Each contract
+            is one PotentialLeg object, shared by every pair that names it.
+        candles_for (Callable[[str], list[dict] | None]): Reads one
+            contract's hourly candles back from the candle cache the build
+            filled: the candle dicts historical.fetch_candlesticks stores
+            (with "yes_bid_close" and "open_interest"), or None when it has
+            none or they cannot be read.
+        provenance (dict[str, str | int]): The facts about the market data
+            the pairs were found in, keyed by exactly
+            pair_db.PROVENANCE_KEYS, in the forms pair_db.META_KEYS gives.
+        data_through (date): The UTC day the settled markets were gathered:
+            nothing in the list is from after it.
+    """
+    pairs: tuple[PotentialPair, ...]
+    candles_for: Callable[[str], list[dict] | None]
+    provenance: dict
+    data_through: date
+
+
+def _unix_seconds(moment: datetime | None) -> int | None:
+    """
+    A time as a whole number of Unix seconds, reading a time with no offset as UTC.
+
+    Args:
+        moment (datetime | None): The time; None for unknown.
+
+    Returns:
+        int | None: Unix seconds, truncated to the whole second; None when
+            moment is None or lies outside the range a timestamp can hold.
+    """
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    try:
+        return int(moment.timestamp())
+    except (OverflowError, ValueError, OSError):
+        return None
+
+
+def _utc_text(moment: datetime | None) -> str:
+    """
+    A time written as the pair database's meta table writes one: YYYY-MM-DDTHH:MM:SSZ in UTC.
+
+    Args:
+        moment (datetime | None): The time; one with no offset is read as UTC.
+
+    Returns:
+        str: The UTC time to the second, or empty text when moment is None
+            or cannot be moved to UTC.
+    """
+    if moment is None:
+        return ""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    try:
+        return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, ValueError, OSError):
+        return ""
+
+
+def _text_or_none(value: Any) -> str | None:
+    """
+    A wording field as text, or None when the record holds anything else there.
+
+    Args:
+        value (Any): The field's value in a settled-market record.
+
+    Returns:
+        str | None: The value when it is text, else None.
+    """
+    return value if isinstance(value, str) else None
+
+
+def _potential_leg(m: dict) -> PotentialLeg | None:
+    """
+    One settled contract as the pair database writer takes it, read with the backtester's own readers.
+
+    Every field comes from a reader the backtest itself uses, never a second
+    parse: the stated deadline from _stated_deadline_dict over the record's
+    _deadline_profile_dict (the reading _extract_pairs and _find_entry
+    order a ladder on); the settlement time from _settlement_moment; the
+    open and recorded close times from _parse_iso_datetime (a time with no
+    offset read as UTC); the fee multiplier from _charged_fee_multiplier,
+    after _search_settled_pairs has written the listed one on the record;
+    and the series from historical.series_ticker of the event ticker.
+
+    A time written with no offset is read as UTC here, while the candle
+    request for the same market (_candle_request, unchanged from the
+    backtest's) reads such a time in the machine's own time zone. Kalshi's
+    records write every time with an offset ("Z"), so the two agree on
+    real data.
+
+    Args:
+        m (dict): A pair market's settled-market record.
+
+    Returns:
+        PotentialLeg | None: The contract, or None when its ticker or event
+            ticker is missing (a PotentialLeg needs both, and its series).
+    """
+    ticker = m.get("ticker")
+    event_ticker = m.get("event_ticker")
+    if not isinstance(ticker, str) or not isinstance(event_ticker, str):
+        return None
+    # Cross-module: the series part of the event ticker, the literal prefix
+    # the database files a contract's category and tag under
+    series = series_ticker(event_ticker)
+    if not ticker or not series:
+        return None
+    # The writer's record of one contract (pair_db.PotentialLeg), which checks
+    # its own fields as it is made: ValueError on a time that is not a whole
+    # number of seconds or a fee multiplier that is not a finite number >= 0
+    return PotentialLeg(
+        ticker=ticker,
+        event_ticker=event_ticker,
+        series=series,
+        event_title=_text_or_none(m.get("event_title")),
+        title=_text_or_none(m.get("title")),
+        subtitle=_text_or_none(m.get("subtitle")),
+        result=m.get("result"),
+        stated_deadline=_stated_deadline_dict(m, _deadline_profile_dict(m)),
+        open_ts=_unix_seconds(_parse_iso_datetime(m.get("open_time"))),
+        close_ts=_unix_seconds(_parse_iso_datetime(m.get("close_time"))),
+        settlement_ts=_unix_seconds(_settlement_moment(m)),
+        fee_multiplier=_charged_fee_multiplier(m),
+    )
+
+
+def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool) -> PotentialPairList:
+    """
+    Build the pair database's list of every potential time-series pair, and fill its candle cache.
+
+    The list pair_db.write_pair_data builds the pair database from. It reads
+    every market settled since config.PAIR_DATA_START_DATE and finds pairs
+    through _search_settled_pairs, the steps the backtest's own pair list
+    takes, with the database's own two filters in place of the backtest's
+    Monday filter (_can_ever_enter): _could_ever_pair while the corpus is
+    put together (its own cache file, named by config.PAIR_DATA_PREFILTER_TAG,
+    so it never replaces the backtest's) and _could_pair_exactly in both
+    passes. The list therefore also holds the pairs the backtest can never
+    enter, such as two markets that open and close between two of its
+    Monday checkpoints. Same-event ladders follow config as it ships them
+    (TIME_SERIES_SAME_EVENT_LADDERS), and the series' fee multipliers are
+    the cached copy as it stands (historical.load_series_fee_multipliers(None),
+    no request), as _prepare_candidates reads them when it is handed none;
+    backtest.py itself first reads them with upgrade=True, which can add a
+    missing fee block to that same cached file. No scheduled close is
+    read: the database orders a pair by the deadlines its wording states
+    and ends its rows at the recorded closes.
+
+    Each contract is built once (_potential_leg) and the same object handed
+    to every pair that names it. A pair with a contract that has no ticker
+    or no event ticker is left out, with one WARNING naming how many.
+
+    Then the candle cache is filled for every contract of the list
+    (_fill_candle_cache), each with the request the backtest builds
+    (_candle_request): from the later of 00:00 UTC of
+    config.PAIR_DATA_START_DATE and the market's own open (floored to the
+    hour) to one day past its recorded close, routed by the corpus's
+    archive cutoff. The candles are not kept; the candles_for reader this
+    returns reads one contract's back at a time, and answers None, with no
+    request, for a contract the fill got no candles for.
+
+    data_through is the UTC day the corpus was put together (its
+    assembled_at), or, when the corpus does not record that, the UTC day
+    read once the pair search, and so the fetch, has returned.
+
+    Args:
+        hist_client (Any): Signed client for the archive and live endpoints.
+        live_client (Any): Client for the fetch and the event fee overrides.
+        use_cache (bool): Keyword-only. Whether the corpus's cache file and
+            the candle cache may be reused.
+
+    Returns:
+        PotentialPairList: The pairs, the candle reader, the provenance
+            facts for the database's meta table and data_through.
+
+    Raises:
+        RuntimeError: Out of _search_settled_pairs, when the corpus did not
+            read back the same way twice or its cache file cannot be read.
+        Exception: Whatever a candle-cache worker raises, out of
+            _fill_candle_cache (a defect: the candle reader turns an API
+            failure into no candles).
+    """
+    logging.info(
+        "Pair database list: reading every market settled since %s, through the "
+        "download filter %s (its own cache file, apart from the backtest's)",
+        PAIR_DATA_START_DATE, PAIR_DATA_PREFILTER_TAG,
+    )
+    search = _search_settled_pairs(
+        hist_client, live_client, PAIR_DATA_START_DATE, use_cache,
+        download_filter=_could_ever_pair,
+        download_tag=PAIR_DATA_PREFILTER_TAG,
+        keep=_could_pair_exactly,
+        same_event_ladders=None,
+        fee_multipliers=None,
+        pair_database=True,
+    )
+    provenance_in = search.corpus_provenance
+    assembled_at = None if provenance_in is None else provenance_in.assembled_at
+    archive_cutoff = None if provenance_in is None else provenance_in.archive_cutoff
+    # The day the data was gathered: the corpus's own record of when it was
+    # put together, else today's UTC date read now, after the fetch returned
+    # (a fetch can run past midnight UTC, so never the day it started)
+    if assembled_at is None:
+        data_through = datetime.now(UTC).date()
+    else:
+        aware = assembled_at if assembled_at.tzinfo else assembled_at.replace(tzinfo=UTC)
+        data_through = aware.astimezone(UTC).date()
+
+    # One PotentialLeg per contract, handed to every pair that names it. A
+    # second, different record of a ticker (a corpus defect) gets its own
+    # leg, so the writer sees the two differ and refuses the build
+    legs: dict[str, tuple[dict, PotentialLeg]] = {}
+    built: list[PotentialPair] = []
+    left_out = 0
+    for mA, mB, _canon, group_key in search.pairs:
+        pair_legs = []
+        for m in (mA, mB):
+            ticker = m.get("ticker")
+            known = legs.get(ticker) if isinstance(ticker, str) else None
+            if known is not None and known[0] is m:
+                leg = known[1]
+            else:
+                leg = _potential_leg(m)
+                if leg is not None and known is None:
+                    legs[leg.ticker] = (m, leg)
+                elif leg is not None and leg == known[1]:
+                    leg = known[1]
+            pair_legs.append(leg)
+        if None in pair_legs:
+            left_out += 1
+            continue
+        # The writer's record of one pair (pair_db.PotentialPair), leg_1 being
+        # the pair finder's market A, unchanged, so the writer can count the
+        # pairs it stores the other way round
+        built.append(PotentialPair(leg_1=pair_legs[0], leg_2=pair_legs[1],
+                                   group_key=group_key))
+    if left_out:
+        logging.warning(
+            "Pair database list: %d potential pairs left out because a contract has "
+            "no ticker or no event ticker", left_out,
+        )
+    # The counts for the database's meta table, taken before the search's
+    # records are released: the legs hold every field the writer reads, and
+    # the candle requests below are built from the records kept in `legs`
+    pairs = tuple(built)
+    counts = {"grouped_records": search.grouped_records, "corpus_records": search.total,
+              "eligible_records": search.eligible, "groups": search.groups}
+    corpus_file = search.corpus_file
+    del built, search
+
+    # One candle request per contract of the list, built as the backtest
+    # builds its own; a contract with no readable close gets none
+    window_open_ts = _day_start_ts(PAIR_DATA_START_DATE)
+    cutoff_ts = _unix_seconds(archive_cutoff)
+    needed = {leg.ticker for pair in pairs for leg in (pair.leg_1, pair.leg_2)}
+    requests: dict[str, _CandleRequest] = {}
+    for ticker in sorted(needed):
+        request = _candle_request(ticker, legs[ticker][0], window_open_ts, cutoff_ts)
+        if request is not None:
+            requests[ticker] = request
+    del legs
+    started = time.monotonic()
+    # The tickers the fill got no candles for, so candles_for never asks
+    # Kalshi for them again (the candle reader caches only a fetch that
+    # succeeded)
+    unserved = _fill_candle_cache(hist_client, list(requests.values()), use_cache)
+    candle_failures = len(unserved) + len(needed) - len(requests)
+    logging.info(
+        "Pair database list: candle cache filled for %d markets in %.0f s; %d got "
+        "no candles (none served, or no close time to end a request at)",
+        len(needed), time.monotonic() - started, candle_failures,
+    )
+
+    def candles_for(ticker: str) -> list[dict] | None:
+        """
+        Read one contract's hourly candles back from the candle cache.
+
+        Sends the same request the fill sent (a cached file that covers it
+        is read; otherwise Kalshi is asked once more) and keeps only the
+        candles inside that request's window, so a wider file an earlier
+        backtest cached gives the same candles as a fresh request. A
+        contract the fill got no candles for is answered None at once,
+        without a request, however often the writer asks for it.
+
+        Args:
+            ticker (str): The contract's ticker.
+
+        Returns:
+            list[dict] | None: The candle dicts historical.fetch_candlesticks
+                stores, or None when the contract has no request, the fill
+                got no candles for it, no candle came back or the read
+                raised. Never raises.
+        """
+        request = requests.get(ticker)
+        if request is None or ticker in unserved:
+            return None
+        try:
+            # Cross-module: the backtest's candle reader, from the cache the
+            # fill just wrote
+            candles = fetch_candlesticks(hist_client, ticker, request.open_ts,
+                                         request.close_ts, True, **request.endpoint())
+            kept = [c for c in candles
+                    if request.open_ts <= c["ts"] <= request.close_ts]
+        except Exception as exc:
+            logging.warning("Pair database list: candles of %s could not be read (%s: %s)",
+                            ticker, type(exc).__name__, exc)
+            return None
+        return kept or None
+
+    # Every fact pair_db.PROVENANCE_KEYS names, in the forms META_KEYS gives
+    provenance = {
+        "grouped_records": counts["grouped_records"],
+        "corpus_file": corpus_file,
+        "corpus_assembled_at": _utc_text(assembled_at),
+        "archive_cutoff": _utc_text(archive_cutoff),
+        "corpus_records": counts["corpus_records"],
+        "eligible_records": counts["eligible_records"],
+        "groups": counts["groups"],
+        "potential_pairs": len(pairs),
+        "candle_fill_failures": candle_failures,
+    }
+    return PotentialPairList(pairs=pairs, candles_for=candles_for,
+                             provenance=provenance, data_through=data_through)
 
 
 def _exact_label(value: float, spec: str) -> str:

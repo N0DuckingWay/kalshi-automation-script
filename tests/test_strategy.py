@@ -3326,6 +3326,12 @@ class TestTimeSeriesKellyParity:
         # exactly that divergence.
         assert _function_calls(scanner, "deadline_profile", "_deciding_field")
         assert _function_calls(scanner, "deadline_phrasing", "_deciding_field")
+        # The pair database's two filters read a market's wording through
+        # the pair finder's own field extraction, so the exact test agrees
+        # with the pair finder and the download filter drops only a market
+        # the pair finder would refuse
+        assert _function_calls(backtester, "_could_ever_pair", "_deadline_profile_dict")
+        assert _function_calls(backtester, "_could_pair_exactly", "_deadline_profile_dict")
 
     def test_ast_cumulative_deadline_pair_is_defined_through_refusal(self):
         # DR-72: cumulative_deadline_pair() is `deadline_pair_refusal(...) is
@@ -3376,6 +3382,12 @@ class TestTimeSeriesKellyParity:
         # _extract_pairs formed.
         assert _function_calls(backtester, "_find_entry", "same_event_ladder")
         assert _function_calls(backtester, "_find_entry", "_stated_deadline_dict")
+        # The pair database's contracts carry the deadline the same reader
+        # reads (backtester._potential_leg, which potential_pairs builds
+        # every contract with), over the same profile
+        assert _function_calls(backtester, "_potential_leg", "_stated_deadline_dict")
+        assert _function_calls(backtester, "_potential_leg", "_deadline_profile_dict")
+        assert _function_calls(backtester, "potential_pairs", "_potential_leg")
         # The pair database orders a pair's two contracts through the same
         # helper (pair_features.stated_order only reshapes its answer, and
         # pair_columns checks a pair's order with it), so a stored pair's A
@@ -3706,9 +3718,13 @@ class TestTimeSeriesKellyParity:
         # close only, never the realized one: see the pin below
         assert readers == {"_find_entry", "_simulate_at_discount", "_apply_scheduled_closes",
                            "_buy_rule_close"}
+        # ... and neither does the pair database's list, which orders a pair
+        # on its stated deadlines and ends its rows at the recorded closes
         for name in ("_can_ever_enter", "_checkpoint_floor", "_fetch_candles_parallel",
                      "_candle_window_open", "_extract_pairs", "_attach_leg_quotes",
-                     "_leg_quotes", "_prepare_candidates"):
+                     "_leg_quotes", "_prepare_candidates", "_search_settled_pairs",
+                     "_candle_request", "_fill_candle_cache", "_potential_leg",
+                     "potential_pairs"):
             assert not _calls_to(functions[name], "_maturity_close"), name
         # The private key is read by _maturity_close and written only by
         # _write_scheduled_close (and popped with the switch off)
@@ -3730,6 +3746,11 @@ class TestTimeSeriesKellyParity:
         # The rule is the one market_details defines
         assert _function_calls(backtester, "_write_scheduled_close", "scheduled_close")
         assert _function_calls(backtester, "_prepare_candidates", "load_close_rules")
+        # The rules are learned for the backtest only, after the pair search
+        # both lists share
+        assert not _function_calls(backtester, "_search_settled_pairs", "load_close_rules")
+        assert not _function_calls(backtester, "potential_pairs", "load_close_rules")
+        assert not _function_calls(backtester, "potential_pairs", "_apply_scheduled_closes")
 
     def test_ast_the_buy_rule_never_reads_the_recorded_close(self):
         # "Skip if closing within" judges a settled market on its scheduled
@@ -3778,16 +3799,23 @@ class TestTimeSeriesKellyParity:
         assert _calls_to(counted, "_maturity_close") == scheduled_only
 
     def test_ast_the_backtest_looks_for_time_series_pairs_only(self):
-        # The backtest finds no same-title pairs: _prepare_candidates groups
-        # the settled markets once, on the time-series key, and extracts pairs
-        # from that one grouping in one _extract_pairs call
+        # The backtest finds no same-title pairs: its pair search
+        # (_search_settled_pairs, which the pair database's list shares)
+        # groups the settled markets once, on the time-series key, and
+        # extracts pairs from that one grouping in one _extract_pairs call
         tree = ast.parse(inspect.getsource(backtester))
-        prepare = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
-                       and node.name == "_prepare_candidates")
-        [extract] = _calls_to(prepare, "_extract_pairs")
-        [grouping] = _calls_to(prepare, "_group_by_normalized_title")
+        defs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        search = defs["_search_settled_pairs"]
+        [extract] = _calls_to(search, "_extract_pairs")
+        [grouping] = _calls_to(search, "_group_by_normalized_title")
         assert grouping.lineno < extract.lineno
         assert [ast.unparse(arg) for arg in extract.args] == ["ts_groups"]
+        # Both pair lists go through that one search, once each, and neither
+        # groups or pairs on its own
+        for caller in ("_prepare_candidates", "potential_pairs"):
+            assert len(_calls_to(defs[caller], "_search_settled_pairs")) == 1, caller
+            assert not _calls_to(defs[caller], "_extract_pairs"), caller
+            assert not _calls_to(defs[caller], "_group_by_normalized_title"), caller
         # ... and nothing in the backtester names the same-title search, its
         # close gate, its sport and competition check, the series_labels
         # filing that check read the /series listing through, or the

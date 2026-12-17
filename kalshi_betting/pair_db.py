@@ -41,8 +41,9 @@ Dependencies:
     the list of columns a model may read, the one-hot name check and every
     column's computation), memory_use (the writer's peak memory), numpy and
     the standard library. It never imports the backtester. Imported by
-    tests/pair_data_fixture.py and the tests; no part of the bot calls
-    write_pair_data yet.
+    backtester (PotentialLeg and PotentialPair, which potential_pairs
+    builds its list of), tests/pair_data_fixture.py and the tests; no part
+    of the bot calls write_pair_data yet.
 
 Notes:
     Every pair has exactly one row in pair_onehot, the impossible pairs
@@ -114,13 +115,17 @@ LEFT_OUT_KEYS = ("impossible", "deadline_unread", "same_day_deadlines", "duplica
                  "never_open_together")
 # The meta keys whose values write_pair_data's caller hands it (its
 # provenance argument): facts about the market data the pairs were found in,
-# which the writer itself never sees
-PROVENANCE_KEYS = ("grouped_records",)
+# which the writer itself never sees. backtester.potential_pairs works out
+# every one of them (PotentialPairList.provenance)
+PROVENANCE_KEYS = ("grouped_records", "corpus_file", "corpus_assembled_at",
+                   "archive_cutoff", "corpus_records", "eligible_records", "groups",
+                   "potential_pairs", "candle_fill_failures")
 
 # Every key of the meta table, with its plain meaning. Each value is stored
-# as text, in the form its meaning gives: a name (the format), a whole number
-# written out, a date or time in ISO form, or a JSON list (the peak memory is
-# empty text when the system does not report it)
+# as text, in the form its meaning gives: a name (the format, or a file
+# name), a whole number written out, a date or time in ISO form, or a JSON
+# list (the peak memory, the corpus file's name and its two times are empty
+# text when not known)
 META_KEYS: dict[str, str] = {
     FORMAT_KEY: ("The database's format, config.PAIR_DATA_FORMAT when it was "
                  "built; a reader refuses any other."),
@@ -155,8 +160,38 @@ META_KEYS: dict[str, str] = {
         "How many pairs are stored in the opposite order from the backtest's raw "
         "list of pairs, which orders a pair on two events by their actual closes; "
         "this database orders every pair by its stated deadlines."),
-    "grouped_records": ("How many settled contracts passed the wording test and "
-                        "were grouped to look for pairs."),
+    "grouped_records": ("How many settled contracts were in a group of two or more "
+                        "that share one question and outcome label, the groups pairs "
+                        "are looked for in (every one of them passed the wording test "
+                        "eligible_records counts)."),
+    "corpus_file": ("The name of the file of settled contracts the pairs were found "
+                    "in, in the backtest's cache folder (backtest_cache); empty when "
+                    "they were not read from a file."),
+    "corpus_assembled_at": ("When that file was put together or last brought up to "
+                            "date: a UTC time, YYYY-MM-DDTHH:MM:SSZ; empty when the "
+                            "file does not record it. It holds no contract that "
+                            "settled after this time."),
+    "archive_cutoff": ("Kalshi's archive cutoff when that file was put together or "
+                       "last brought up to date (contracts that settled before it come "
+                       "from Kalshi's archive, later ones from its live listing): a UTC "
+                       "time, YYYY-MM-DDTHH:MM:SSZ; empty when the file does not record "
+                       "it."),
+    "corpus_records": ("How many settled contracts the pairs were looked for in (that "
+                       "file's, or a list's when no file was read): every contract with "
+                       "a yes or no result that settled from the start date on, one "
+                       "record per ticker, combo markets left out while "
+                       "config.INCLUDE_MVE_MARKETS is off, less those whose own title "
+                       "or outcome label already rules out every pair."),
+    "eligible_records": ("How many of those contracts are worded as a cumulative "
+                         "deadline that names a date ('by <date>'), the wording test: "
+                         "only such contracts can make a time-series pair."),
+    "groups": ("How many groups there are of two or more contracts that passed the "
+               "wording test and share one question and outcome label."),
+    "potential_pairs": ("How many potential pairs the list the database was built from "
+                        "held, before the writer left any out."),
+    "candle_fill_failures": ("How many of that list's contracts got no hourly candles "
+                             "when the candle cache was filled: none were served, or "
+                             "the contract has no close time to end a request at."),
     "peak_memory_mib": (
         "The most memory the process that built the database had held in RAM "
         "by the end of the build (its peak resident set size, which counts "

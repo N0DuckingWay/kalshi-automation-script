@@ -12460,6 +12460,11 @@ class TestTheBacktestFindsNoSameTitlePair:
 _SS1_START = date(2026, 1, 1)
 
 
+def _ss1_keep(m: dict) -> bool:
+    """The backtest's eligibility test at _SS1_START, as both passes take it."""
+    return _can_ever_enter(m, _SS1_START)
+
+
 def _ss1_record(ticker, event_ticker, title, *, subtitle="", event_title="",
                 close="2026-02-20", eligible=True):
     """A cached-shape market record; `eligible=False` spans no Monday."""
@@ -12626,9 +12631,10 @@ class TestGroupableSubset:
 
     @staticmethod
     def _subset(markets):
+        keep = _ss1_keep
         index = backtester._index_eligible_keys(
-            markets, _SS1_START, backtester._OutcomeLabelTally())
-        return backtester._materialize_groupable(markets, _SS1_START, index)
+            markets, keep, backtester._OutcomeLabelTally())
+        return backtester._materialize_groupable(markets, keep, index)
 
     @staticmethod
     def _patch(monkeypatch, corpus):
@@ -12859,19 +12865,21 @@ class TestGroupableSubset:
         assert [m["ticker"] for g in _old_group_by_normalized_title(second).values()
                 for m in g] == ["A", "B", "C"]
         corpus = _DriftingCorpus(first, second)
+        keep = _ss1_keep
         index = backtester._index_eligible_keys(
-            corpus, _SS1_START, backtester._OutcomeLabelTally())
+            corpus, keep, backtester._OutcomeLabelTally())
         assert index.keep == bytes([1, 1, 0])
         with pytest.raises(RuntimeError, match="eligible record 2 is 'C'"):
-            backtester._materialize_groupable(corpus, _SS1_START, index)
+            backtester._materialize_groupable(corpus, keep, index)
 
     def test_the_count_mismatch_names_both_counts(self):
         first = [_ss1_record("A", "EA-1", "Q"), _ss1_record("B", "EB-1", "Q")]
         corpus = _DriftingCorpus(first, first[:1])
+        keep = _ss1_keep
         index = backtester._index_eligible_keys(
-            corpus, _SS1_START, backtester._OutcomeLabelTally())
+            corpus, keep, backtester._OutcomeLabelTally())
         with pytest.raises(RuntimeError, match="found 2 eligible markets and the second 1"):
-            backtester._materialize_groupable(corpus, _SS1_START, index)
+            backtester._materialize_groupable(corpus, keep, index)
 
     def test_drift_among_ineligible_records_is_not_a_misalignment(self, monkeypatch):
         # Positions are counted among ELIGIBLE records only, so a second walk
@@ -13019,8 +13027,8 @@ class TestPrepareCandidatesOverASettledCorpus:
         corpus = self._corpus(tmp_path, template)
         real_index = backtester._index_eligible_keys
 
-        def index_then_replace(markets, start_date, census):
-            index = real_index(markets, start_date, census)
+        def index_then_replace(markets, keep, census):
+            index = real_index(markets, keep, census)
             self._corpus(tmp_path, [m for m in template if m["ticker"] != "SB"])
             return index
 

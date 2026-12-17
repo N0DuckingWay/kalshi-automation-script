@@ -331,6 +331,14 @@ META_VALUES: dict[str, str] = {
     "never_open_together": "3",
     "reordered_from_raw_list": "1",
     "grouped_records": "21",
+    "corpus_file": "settled_markets_2024-01-01_pair-data-v1_nomve.jsonl.gz",
+    "corpus_assembled_at": "2025-07-01T11:40:00Z",
+    "archive_cutoff": "2025-05-01T00:00:00Z",
+    "corpus_records": "180",
+    "eligible_records": "40",
+    "groups": "6",
+    "potential_pairs": "14",
+    "candle_fill_failures": "1",
     "peak_memory_mib": "143",
 }
 

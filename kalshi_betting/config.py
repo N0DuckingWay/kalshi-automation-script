@@ -1390,8 +1390,27 @@ PAIR_DATA_FILE = PROJECT_ROOT / PAIR_DATA_FILENAME
 # needs a new value, so an older file is refused instead of read as the new one
 PAIR_DATA_FORMAT = "pair-data-v1"
 # The first day the pair database covers: 1 January 2024. Fixed here, so the
-# span it covers never depends on how far back any one run reads
+# span it covers never depends on how far back any one run reads.
+# backtester.potential_pairs reads the settled markets from this day on and
+# opens every candle request at 00:00 UTC of it at the earliest
 PAIR_DATA_START_DATE = date(2024, 1, 1)
+# The version name of the pair database's download filter,
+# backtester._could_ever_pair (a settled market is kept unless its title or
+# outcome label already rules out every pair). The settled markets the
+# database's list of potential pairs is built from are cached under this
+# name, in the file's name and in its meta block:
+#   backtest_cache/settled_markets_<start date>_pair-data-v1[_nomve].jsonl.gz
+# so that list has a cache file of its own and never replaces the backtest's,
+# which is named by SETTLED_PREFILTER_CACHE_TAG. Give it a new name whenever
+# _could_ever_pair changes, or the wording rules it reads a market through
+# (scanner.deadline_profile and the patterns behind it) change what it keeps,
+# as SETTLED_PREFILTER_CACHE_TAG gets one whenever backtester._can_ever_enter
+# changes: a filter made looser under the old name would be served a cached
+# list missing the markets it now keeps. Its text matches PAIR_DATA_FORMAT's
+# by chance only: the two name different things and are renamed apart (a
+# new database format leaves the cached markets as they are, and a new name
+# here leaves the database's format as it is)
+PAIR_DATA_PREFILTER_TAG = "pair-data-v1"
 # The windows the pair database measures each price movement and each
 # contract's trading volume over, as (column-name suffix, length in seconds):
 # the last hour, day, week (7 days) and month (30 days). Each movement or
