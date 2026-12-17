@@ -45,8 +45,12 @@ Purpose:
     each contract's fee multiplier) and break-even follow from the quotes;
     both mid spreads come from config.time_series_mid_spread; a movement is
     the value at the hour minus the value one window earlier; a volume sums
-    the candles in the window. Hours to deadline are measured to the start
-    (00:00 UTC) of the day after the stated deadline, this file's own choice.
+    the candles in the window; a pair is buyable when both YES asks lie
+    within config.PAIR_FEATURE_QUOTE_RANGE, neither quote is crossed, the
+    Kelly gate's mid spread is above 0 and cost plus fee is below $1. Hours
+    to deadline are measured to the start (00:00 UTC) of the day after the
+    stated deadline, the moment pair_features.deadline_end_ts gives, worked
+    out separately here so the tests can check one against the other.
     The one-hot columns are named here as leg, kind and Kalshi's label in
     lower case (a_cat_crypto, b_tag_spacex), one for every category and tag
     some pair's contract carries, and every pair has its one-hot row. The
@@ -57,7 +61,8 @@ Purpose:
 
 Dependencies:
     Imports kalshi_betting.config (the format, the start date, the windows,
-    the quote age limit, the fee and mid-spread formulas, PRICE_EPSILON),
+    the quote age limit, the buyable quote range, the fee and mid-spread
+    formulas, PRICE_EPSILON),
     pair_db (create_layout, OnehotColumn, the meta keys), pair_features (the
     snapshot column names, model_input_columns) and scanner (the pair
     finder's grouping key). tests/conftest.py imports it for the
@@ -461,7 +466,7 @@ def _volume(contract: Contract, hour: int, seconds: int) -> float | None:
 def _deadline_ts(day: date) -> int:
     """
     The instant this file measures hours to a stated deadline to: 00:00 UTC
-    on the day after it.
+    on the day after it, the moment pair_features.deadline_end_ts gives.
 
     Args:
         day (date): The stated deadline.
@@ -471,6 +476,20 @@ def _deadline_ts(day: date) -> int:
     """
     after = day + timedelta(days=1)
     return int(datetime(after.year, after.month, after.day, tzinfo=UTC).timestamp())
+
+
+def _in_quote_range(quote: _Quote) -> bool:
+    """
+    Whether a quote's YES ask lies within config.PAIR_FEATURE_QUOTE_RANGE.
+
+    Args:
+        quote (_Quote): The quote.
+
+    Returns:
+        bool: True when it does.
+    """
+    low, high = config.PAIR_FEATURE_QUOTE_RANGE
+    return low - config.PRICE_EPSILON <= quote.yes_ask <= high + config.PRICE_EPSILON
 
 
 def _not_crossed(quote: _Quote) -> bool:
@@ -542,6 +561,7 @@ def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None
         row["b_hours_to_deadline"] = (_deadline_ts(b.stated_deadline) - hour) / _HOUR
         row["buyable"] = int(
             qa is not None and qb is not None and _not_crossed(qa) and _not_crossed(qb)
+            and _in_quote_range(qa) and _in_quote_range(qb)
             and spreads["gate_mid_spread"] > config.PRICE_EPSILON
             and row["break_even"] < 1.0 - config.PRICE_EPSILON)
         assert set(row) == {"ts", *pair_features.SNAPSHOT_COLUMNS}

@@ -666,6 +666,12 @@ class TestPairDataFile:
         assert config.PAIR_FEATURE_WINDOWS == (
             ("1h", 3_600), ("1d", 86_400), ("1w", 604_800), ("1m", 2_592_000))
         assert config.PAIR_FEATURE_MAX_CARRY_HOURS == 168
+        # The range, in dollars, both YES asks of a buyable pair lie in and a
+        # candle's NO ask is read in (tests/test_pair_features.py checks it
+        # against the prices the backtest's entry step writes out, the floor
+        # the candle fetch writes out and the fetch's NO-ask cap,
+        # config.CANDLE_NO_ASK_CEILING)
+        assert config.PAIR_FEATURE_QUOTE_RANGE == (0.01, 0.99)
 
     def test_git_ignores_the_database_and_every_file_beside_it(self):
         ignored = (pathlib.Path(config.PROJECT_ROOT) / ".gitignore").read_text(

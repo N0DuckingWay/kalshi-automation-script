@@ -1404,6 +1404,17 @@ PAIR_FEATURE_WINDOWS: tuple[tuple[str, int], ...] = (
 # since a price no one has traded or moved for a week says little about the
 # price now
 PAIR_FEATURE_MAX_CARRY_HOURS = 168
+# The lowest and highest price, in dollars, of a candle quote the backtest's
+# entry step can buy on: backtester._find_entry skips a Monday on which either
+# contract's YES ask lies outside $0.01-$0.99 as settled or illiquid, and
+# historical.fetch_candlesticks always stores a candle's NO ask inside the same
+# range. The pair database counts a pair as buyable at an hour only when both
+# YES asks lie inside it (pair_features.snapshot_columns), and reads a
+# candle's NO ask outside it as missing (pair_features.leg_history).
+# _find_entry writes both prices out itself; the candle fetch writes out the
+# $0.01 floor and caps at CANDLE_NO_ASK_CEILING, the same value as the top
+# here. tests/test_pair_features.py checks that each matches this pair
+PAIR_FEATURE_QUOTE_RANGE: tuple[float, float] = (0.01, 0.99)
 
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no
@@ -3290,13 +3301,18 @@ def time_series_mid_spread(yes_ask_a: float, no_ask_a: float,
     of one quantity. The dashboard's Kelly scatter and spread calibration
     work it out from each trade's entry quotes (dashboard._entry_mid_spread),
     and dashboard._kelly_fraction from its own four quotes when it is handed
-    none. The entry rules (the spread rule, the band, the floors) read the
-    YES-ask gap instead.
+    none. The pair database's hourly table (pair_features.snapshot_columns)
+    works out both of its mid spreads with it: mid_spread on each contract's
+    real YES bid (1 minus the bid in the NO ask's place), gate_mid_spread on
+    the NO asks as the candles store them. The entry rules (the spread rule,
+    the band, the floors) read the YES-ask gap instead.
 
     Args:
         yes_ask_a (float): The earlier market's (market A's) best YES ask, in
             dollars. Earlier and later as the pair orders its legs: by
-            close_time, or by stated deadline for a same-event ladder (DR-73).
+            close_time, or by stated deadline for a same-event ladder (DR-73);
+            the pair database (pair_features) orders every pair by its
+            stated deadlines.
         no_ask_a (float): The earlier market's best NO ask, in dollars: 1.0
             when it has no YES bid (live enrichment); never above 0.99 on
             backtest candle quotes.
@@ -3445,7 +3461,10 @@ def fee_per_pair_approx(price_a: float, price_b: float, *,
     and the multipliers in the same MARKET order,
     scanner.leg_fee_multipliers(pair): multiplier_a is market A's, whichever
     side is bought there. With both multipliers 1.0 the arithmetic is exactly
-    the formula above, operation for operation.
+    the formula above, operation for operation. The formula is plain
+    arithmetic, so the pair database's hourly fee column
+    (pair_features.snapshot_columns) passes it numpy arrays of every hour's
+    asks at once.
 
     Args:
         price_a (float): Cost in dollars of the side bought on the first leg.

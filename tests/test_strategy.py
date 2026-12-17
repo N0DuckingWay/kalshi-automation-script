@@ -28,6 +28,7 @@ from kalshi_betting import (
     dashboard,
     historical,
     main,
+    pair_features,
     scanner,
     seller,
     strategy,
@@ -3032,7 +3033,9 @@ class TestTimeSeriesKellyParity:
         # one enrichment wrote on the pair (scanner.pair_mid_spread); enrichment,
         # the backtest's candidates and Kelly gate, the k-hat calibration, and
         # the dashboard's scatter and spread calibration work it out with
-        # config.time_series_mid_spread, the one definition
+        # config.time_series_mid_spread, the one definition, and so does the
+        # pair database's hourly table (pair_features), for both of its mid
+        # spreads
         assert _function_calls(strategy, "_kelly_p_at", "pair_mid_spread")
         assert _function_calls(strategy, "compute_trade", "pair_mid_spread")
         for module, func in ((scanner, "_enrich_pair"), (backtester, "_candidate_pair"),
@@ -3130,6 +3133,14 @@ class TestTimeSeriesKellyParity:
             ("dashboard", "_kelly_fraction"): [["pA", "nA", "pB", "nB"]],
             ("dashboard", "_entry_mid_spread"): [["t.entry_pA", "t.entry_nA", "t.entry_pB",
                                                   "t.entry_nB"]],
+            # The pair database's mid spread, at each hour and one window
+            # earlier, on the real YES bids (a NO ask of 1 minus each) ...
+            ("pair_features", "_pair_spreads"): [["qa.yes_ask", "1.0 - qa.yes_bid",
+                                                  "qb.yes_ask", "1.0 - qb.yes_bid"]],
+            # ... and its gate_mid_spread on the NO asks as the candles store
+            # them, as the backtest's Kelly gate reads them
+            ("pair_features", "snapshot_columns"): [["qa.yes_ask", "qa.no_ask", "qb.yes_ask",
+                                                     "qb.no_ask"]],
         }
 
     def test_ast_compute_trade_prices_through_kelly_helper(self):
@@ -3364,6 +3375,31 @@ class TestTimeSeriesKellyParity:
         # _extract_pairs formed.
         assert _function_calls(backtester, "_find_entry", "same_event_ladder")
         assert _function_calls(backtester, "_find_entry", "_stated_deadline_dict")
+        # The pair database orders a pair's two contracts through the same
+        # helper (pair_features.stated_order only reshapes its answer, and
+        # pair_columns checks a pair's order with it), so a stored pair's A
+        # and B are the ones the bot would trade
+        assert _function_calls(pair_features, "stated_order", "same_event_ladder")
+        assert _function_calls(pair_features, "pair_columns", "stated_order")
+        # Every reader of the shared order, anywhere in the package: the two
+        # finders and the entry step, the cross-event check, the held-pair
+        # reader and the pair database. A new reader is added here on purpose
+        import pkgutil
+
+        import kalshi_betting
+        readers = set()
+        for name in sorted(m.name for m in pkgutil.iter_modules(kalshi_betting.__path__)):
+            module = importlib.import_module(f"kalshi_betting.{name}")
+            for node in ast.walk(ast.parse(inspect.getsource(module))):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _calls_to(
+                        node, "same_event_ladder"):
+                    readers.add((name, node.name))
+        assert readers == {("scanner", "find_time_series_pairs"),
+                           ("scanner", "cross_event_deadline_check"),
+                           ("scanner", "held_pair_kind"),
+                           ("backtester", "_extract_pairs"),
+                           ("backtester", "_find_entry"),
+                           ("pair_features", "stated_order")}
 
     def test_ast_every_finder_checks_cross_event_stated_deadlines_one_way(self):
         # SW-09: a cross-event pair is checked against the deadlines its
@@ -4108,8 +4144,11 @@ class TestTimeSeriesKellyParity:
         assert band_readers <= names, band_readers - names
         walked = sorted(names - band_readers)
         # The live pipeline and the defaults server are in scope (the walk
-        # cannot pass by finding nothing to walk)
-        assert {"scanner", "strategy", "trader", "main", "defaults_server"} <= set(walked), walked
+        # cannot pass by finding nothing to walk), and so is pair_features,
+        # which works out the pair database's columns and may sit on the live
+        # path: it names no toggle constant and imports no band reader
+        assert {"scanner", "strategy", "trader", "main", "defaults_server",
+                "pair_features"} <= set(walked), walked
         # An exemption names a walked module and only saved-file internals,
         # each with a stated shape (importable or print-only, not both)
         assert set(self._SAVED_FILE_EXEMPT) <= set(walked), self._SAVED_FILE_EXEMPT
@@ -4847,8 +4886,8 @@ class TestTimeSeriesKellyParity:
                          if isinstance(node, ast.Call)
                          and getattr(node.func, "id", getattr(node.func, "attr", None))
                          in ("fee_leg_exact", "fee_per_pair_approx"))
-        # The calls exist (32 in eight modules), so the walk is not vacuous
-        assert found >= 30
+        # The calls exist (32 in nine modules), so the walk is not vacuous
+        assert found >= 32
         # The check catches a call that leaves a multiplier out
         assert self._fee_call_problems("fee_leg_exact(n, p)\n") == ["fee_leg_exact at line 1"]
         assert self._fee_call_problems(

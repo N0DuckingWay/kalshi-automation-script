@@ -19,28 +19,53 @@ Purpose:
     category or tag, 0 when not). Never an outcome, a ticker, a time or how
     long the pair lasted, since any of those could give the outcome away.
 
+    It also computes every one of those columns, as the one definition of
+    each: leg_history turns one contract's hourly candles (Kalshi's hourly
+    price records) into arrays, pair_hours lists the hours a pair has rows
+    for, snapshot_columns works out every hourly column for all of a pair's
+    hours at once, pair_columns gives the two pair facts, onehot_row the
+    one-hot values, pair_paid what the pair paid, stated_order which of two
+    stated deadlines comes first and deadline_end_ts the instant a stated
+    deadline ends. Today only the tests call them.
+
 Dependencies:
     Imports config (the movement windows, PAIR_FEATURE_WINDOWS; the quote age
-    limit, PAIR_FEATURE_MAX_CARRY_HOURS; and the candles' highest NO ask,
-    CANDLE_NO_ASK_CEILING, which the meanings name) and the standard library.
-    pair_db.py imports it for the column names, the list of columns a model
-    may read and the one-hot name check; tests/pair_data_fixture.py and the
-    tests import it too.
+    limit, PAIR_FEATURE_MAX_CARRY_HOURS; the range of a buyable quote,
+    PAIR_FEATURE_QUOTE_RANGE; the candles' highest NO ask,
+    CANDLE_NO_ASK_CEILING; PRICE_EPSILON; and the two formulas it shares with
+    the bot, time_series_mid_spread and fee_per_pair_approx), historical (its
+    rule for a usable YES ask, usable_candle_ask), scanner (the order of two
+    stated deadlines, same_event_ladder and SAME_DAY), numpy and the standard
+    library. pair_db.py imports it for the column names, the list of columns
+    a model may read and the one-hot name check; tests/pair_data_fixture.py
+    and the tests import it too.
 
 Notes:
     SNAPSHOT_COLUMNS and COLUMN_MEANINGS are built once, when the module is
     imported, from config.PAIR_FEATURE_WINDOWS: patching the windows in a
-    test afterwards changes neither. A meaning says what the column holds,
-    including how it is measured, which is part of what the column is; a
-    change to either needs a new config.PAIR_DATA_FORMAT. One-hot column names
-    are checked here (checked_onehot_names) before anything uses them,
-    including before pair_db builds any SQL from them. Nothing here imports
-    the backtest or the dashboards, so the live trading path may import it.
+    test afterwards changes neither, and snapshot_columns refuses to run on
+    windows changed since import (a new name or a new length). A meaning
+    says what the column holds, including how it is measured, which is part
+    of what the column is; a change to either needs a new
+    config.PAIR_DATA_FORMAT.
+    One-hot column names are checked here (checked_onehot_names) before
+    anything uses them, including before pair_db builds any SQL from them.
+    Nothing here imports the backtest, the depth model or the dashboards, so
+    the live trading path may import it. A missing value is NaN (not a
+    number) in the arrays this module returns, which SQLite stores as empty
+    (NULL).
 """
+import math
+import numbers
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, fields
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
-from . import config
+import numpy as np
+
+from . import config, historical, scanner
 
 # The two prices each contract has at an hour, from its latest hourly candle,
 # and the NO ask the backtest reads beside them
@@ -100,6 +125,12 @@ def _snapshot_columns() -> tuple[str, ...]:
             "buyable")
 
 
+# The movement and volume windows as config.py gives them when this module
+# is imported: SNAPSHOT_COLUMNS' names and COLUMN_MEANINGS' window lengths
+# are built from them, so snapshot_columns refuses to run once config's
+# windows differ
+_IMPORT_WINDOWS: tuple[tuple[str, int], ...] = tuple(config.PAIR_FEATURE_WINDOWS)
+
 # The snapshots table's columns after its key (pair_id, the pair, and ts, the
 # hour), in table order. Every one is a REAL, a number that may be missing,
 # except buyable, a 0 or 1 that is always there
@@ -144,27 +175,34 @@ def _leg_meanings(leg: str) -> dict[str, str]:
     which = "the earlier" if leg == "a" else "the later"
     who = f"contract {name} ({which} stated deadline)"
     ceiling = f"${config.CANDLE_NO_ASK_CEILING:.2f}"
+    low, high = (f"${price:.2f}" for price in config.PAIR_FEATURE_QUOTE_RANGE)
     carry = config.PAIR_FEATURE_MAX_CARRY_HOURS
     return {
         f"{leg}_yes_ask": (
             f"The best YES ask of {who} at this hour, in dollars per contract "
             "(0.45 is 45 cents): the price to buy YES, from its latest hourly "
-            "candle (Kalshi's hourly price record). Empty (NULL) when the "
-            "contract has no quote at this hour."),
+            "candle (Kalshi's hourly price record) that ended at or before this "
+            "hour, the one candle all its quotes and its open interest at this "
+            "hour come from. Empty (NULL) when the contract has no quote at this "
+            "hour, or when that candle's YES ask is missing or is not a price "
+            "above $0 and below $1 (an ask of $1 means nobody sells YES)."),
         f"{leg}_yes_bid": (
             f"The best YES bid of {who} at this hour, in dollars per contract, "
-            "from the candle's own bid, so a real bid of 1 cent is kept. Empty "
-            "(NULL) when nobody bids YES, or when the contract has no quote at "
-            "this hour."),
+            "from the same candle's own bid, so a real bid of 1 cent is kept. "
+            "Empty (NULL) when nobody bids YES (the candle's bid is $0), when "
+            "the candle's bid is missing or is not a price above $0 and below "
+            "$1, or when the contract has no quote at this hour."),
         f"{leg}_no_ask": (
             f"The NO ask of {who} at this hour, in dollars per contract, exactly "
-            "as the backtest reads it from the candle: 1 minus the YES bid, held "
-            f"to at least 1 cent and at most {ceiling}, and {ceiling} when nobody "
-            "bids YES. Empty (NULL) when the contract has no quote at this hour."),
+            "as the backtest reads it from the same candle: 1 minus the YES bid, "
+            f"held to at least {low} and at most {ceiling}, and {ceiling} when "
+            "nobody bids YES. Empty (NULL) when the contract has no quote at this "
+            f"hour, or when the candle's NO ask is missing or outside {low} to "
+            f"{high} (the candle fetch always stores one inside)."),
         f"{leg}_quote_age_h": (
-            f"Hours from the latest candle of {who} at or before this hour to "
-            "this hour: how old its quotes are. Empty (NULL) when it has no "
-            f"candle at or before this hour. A candle more than {carry} hours "
+            f"Hours from the end of the latest candle of {who} at or before this "
+            "hour to this hour: how old its quotes are. Empty (NULL) when it has "
+            f"no candle at or before this hour. A candle more than {carry} hours "
             f"({_window_words(carry * _SECONDS_PER_HOUR)}) old counts as missing: "
             "the contract then has no quote at this hour, so its quotes, its "
             "open interest and everything built from them are empty (NULL), "
@@ -174,13 +212,16 @@ def _leg_meanings(leg: str) -> dict[str, str]:
             "YES bid, in dollars. Empty (NULL) when either is missing, as when "
             "nobody bids YES."),
         f"{leg}_open_interest": (
-            f"How many contracts of {who} were held open at this hour, from its "
-            "latest candle. Empty (NULL) when the contract has no quote at this "
-            "hour or the candle does not say."),
+            f"How many contracts of {who} were held open at the end of the "
+            "candle its quotes at this hour come from. Empty (NULL) when the "
+            "contract has no quote at this hour, or the candle does not give a "
+            "number of at least 0."),
         f"{leg}_hours_to_deadline": (
-            f"Hours from this hour to the deadline the wording of {who} states. "
-            "Read from the wording, never from the market's recorded close, "
-            "which can give the outcome away."),
+            f"Hours from this hour to the end of the deadline the wording of {who} "
+            "states: 00:00 UTC on the day after the last day the deadline "
+            "includes. Read from the wording, never from the market's recorded "
+            "close, which can give the outcome away. Below 0 once that moment "
+            "has passed."),
         f"{leg}_resolved_yes": f"1 when {who} settled YES, 0 when it settled NO.",
         f"{leg}_title": f"The title of {who} on Kalshi: the question it asks.",
         f"{leg}_category": (
@@ -205,9 +246,12 @@ def _window_meanings(suffix: str, seconds: int) -> dict[str, str]:
     """
     words = _window_words(seconds)
     earlier = f"one {words}" if " " not in words else words
+    carry = config.PAIR_FEATURE_MAX_CARRY_HOURS
     moved = (f"over the last {words}: its value at this hour minus its value "
-             f"{earlier} earlier, in dollars. Empty (NULL) when either value "
-             "is missing.")
+             f"{earlier} earlier, in dollars, each read by the same rules at its "
+             "own moment (from the latest candles at or before that moment, "
+             f"none more than {carry} hours old). Empty (NULL) when either "
+             "value is missing.")
     meanings = {
         f"a_mid_chg_{suffix}": (
             "How much the mid of contract A (the earlier stated deadline), "
@@ -223,10 +267,12 @@ def _window_meanings(suffix: str, seconds: int) -> dict[str, str]:
                       ("b", "B (the later stated deadline)")):
         meanings[f"{leg}_volume_{suffix}"] = (
             f"How many contracts of contract {name} traded over the last "
-            f"{words}: the sum of its hourly candles' volumes in that window, "
-            "up to and including this hour. 0 when it has earlier candles but "
-            "none in the window; empty (NULL) when it has no candle at or before "
-            "this hour, or no candle in the window says its volume.")
+            f"{words}: the sum of the volumes of its hourly candles that ended "
+            f"after the moment {earlier} earlier and up to and including this "
+            "hour, skipping a candle that does not give its volume. 0 when it "
+            "has earlier candles but none in the window; empty (NULL) when it "
+            "has no candle at or before this hour, or no candle in the window "
+            "gives its volume.")
     return meanings
 
 
@@ -245,6 +291,7 @@ def _column_meanings() -> dict[str, str]:
         dict[str, str]: Column name to meaning.
     """
     ceiling = f"${config.CANDLE_NO_ASK_CEILING:.2f}"
+    low, high = (f"${price:.2f}" for price in config.PAIR_FEATURE_QUOTE_RANGE)
     meanings = {
         # The meta table: facts about the whole database
         "key": ("The name of one fact about the whole database, in the meta "
@@ -339,9 +386,9 @@ def _column_meanings() -> dict[str, str]:
         "ts": (
             "The whole UTC hour the row describes, in Unix seconds. Every value "
             "in the row is read from candles (Kalshi's hourly price records) at "
-            "or before this hour. A pair's rows run from the first hour both "
-            "contracts have a candle and stop before the first of the two "
-            "contracts' recorded closes."),
+            "or before this hour. A pair's rows run from the first whole hour by "
+            "which both contracts have a candle and stop before the first of the "
+            "two contracts' recorded closes."),
         "ask_spread": (
             "Contract B's YES ask minus contract A's, in dollars: the gap the "
             "bot's entry rule reads. Empty (NULL) when either YES ask is "
@@ -374,10 +421,13 @@ def _column_meanings() -> dict[str, str]:
             "break even. A pair pays $1 or $0, so below $1 leaves room for a "
             "profit. Empty (NULL) when the cost is."),
         "buyable": (
-            "1 when the pair could be bought at this hour by these rules: "
-            "neither contract's quote is crossed (its YES ask plus its NO ask "
-            "is not below $1), gate_mid_spread is above 0, and cost plus fee is "
-            "below $1. 0 otherwise, including when a contract has no quote."),
+            "1 when the pair could be bought at this hour by these rules: both "
+            "contracts have a YES ask and a NO ask, both YES asks lie between "
+            f"{low} and {high} (the backtest's entry step skips a quote outside "
+            "them as settled or illiquid), neither contract's quote is crossed "
+            "(its YES ask plus its NO ask is not below $1), gate_mid_spread is "
+            "above 0, and cost plus fee is below $1. 0 otherwise, including when "
+            "a contract has no quote."),
         # The onehot_columns table: what each one-hot column stands for
         "name": (
             "The name of a one-hot column in the pair_onehot table and the "
@@ -469,3 +519,742 @@ def model_input_columns(onehot_names: Iterable[str]) -> tuple[str, ...]:
         ValueError: If a one-hot name fails checked_onehot_names.
     """
     return SNAPSHOT_COLUMNS + PAIR_INPUT_COLUMNS + checked_onehot_names(onehot_names)
+
+
+@dataclass(frozen=True, eq=False)
+class LegHistory:
+    """
+    One contract's hourly candles as arrays, ready for pair_hours and
+    snapshot_columns.
+
+    Each array has one entry per candle, oldest first, and no two candles
+    share an end time. A value a candle does not give, or gives in a form
+    that is not a usable number, is NaN (not a number). leg_history builds
+    it from candles. Building one any other way gets the same checks: the
+    order is what keeps every hourly row from reading a candle that ended
+    after its hour, so a LegHistory whose end times are out of order, or
+    whose arrays differ in length or number type, is refused (ValueError).
+    Each array is kept as a read-only copy, so nothing can change it
+    afterwards. Two LegHistory objects are equal only when they are the
+    same object (arrays have no single true-or-false answer to "equal"),
+    and either can be a dictionary key.
+
+    Attributes:
+        ts (np.ndarray): When each candle's hour ended, in Unix seconds
+            (UTC), as 64-bit whole numbers, ascending.
+        yes_ask (np.ndarray): The YES ask at the hour's end, in dollars; NaN
+            unless it is a price above $0 and below $1.
+        yes_bid (np.ndarray): The YES bid at the hour's end, in dollars; NaN
+            unless it is a price above $0 and below $1 (a bid of $0 means
+            nobody bids YES).
+        no_ask (np.ndarray): The NO ask as the candle stores it, in dollars;
+            NaN unless it lies within config.PAIR_FEATURE_QUOTE_RANGE.
+        volume (np.ndarray): Contracts traded in the hour; NaN unless the
+            candle gives a finite number.
+        open_interest (np.ndarray): Contracts held open at the hour's end;
+            NaN unless the candle gives a finite number of at least 0.
+    """
+    ts: np.ndarray
+    yes_ask: np.ndarray
+    yes_bid: np.ndarray
+    no_ask: np.ndarray
+    volume: np.ndarray
+    open_interest: np.ndarray
+
+    def __post_init__(self) -> None:
+        """
+        Check the arrays, then keep a read-only copy of each.
+
+        Raises:
+            ValueError: If a field is not a one-dimensional numpy array of
+                its number type (64-bit whole numbers for ts, 64-bit floats
+                for the rest), the arrays differ in length, or ts is not in
+                strictly ascending order.
+        """
+        length = self.ts.size if isinstance(self.ts, np.ndarray) else None
+        for field in fields(self):
+            value = getattr(self, field.name)
+            dtype = np.dtype(np.int64 if field.name == "ts" else np.float64)
+            if not isinstance(value, np.ndarray) or value.ndim != 1 or value.dtype != dtype:
+                raise ValueError(f"LegHistory.{field.name} must be a one-dimensional numpy "
+                                 f"array of {dtype}, not {value!r}")
+            if value.size != length:
+                raise ValueError("LegHistory's arrays must hold one entry per candle, "
+                                 "so all the same length")
+            copy = value.copy()
+            copy.flags.writeable = False
+            # A frozen dataclass sets its own fields this way, here only
+            object.__setattr__(self, field.name, copy)
+        # Compared pairwise rather than by differences, which could overflow
+        if not bool(np.all(self.ts[1:] > self.ts[:-1])):
+            raise ValueError("LegHistory.ts must be strictly ascending: oldest candle "
+                             "first, no two ending at one moment")
+
+
+def _candle_ts(raw: Any) -> int | None:
+    """
+    Read a candle's end time as a whole number of Unix seconds.
+
+    Args:
+        raw (Any): The candle's "ts" value, normally an int.
+
+    Returns:
+        int | None: The time; None for anything that is not a whole number
+            a 64-bit integer can hold (True and False included), so the
+            candle is dropped.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
+        return None
+    try:
+        whole = int(raw)
+    except (OverflowError, ValueError):
+        # Infinity or NaN
+        return None
+    if whole != raw or not -2**63 <= whole < 2**63:
+        return None
+    return whole
+
+
+def _price(raw: Any) -> float:
+    """
+    Read a candle's price field as a finite number of dollars, or NaN.
+
+    Read with float(), as the backtest's entry step reads a candle's asks
+    (backtester._find_entry), so a number written as text reads too.
+
+    Args:
+        raw (Any): The field's value.
+
+    Returns:
+        float: The number; NaN when it is missing, True or False, not a
+            number, or infinite.
+    """
+    if isinstance(raw, bool):
+        return math.nan
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+    return value if math.isfinite(value) else math.nan
+
+
+def _count(raw: Any) -> float:
+    """
+    Read a candle's volume or open interest as a finite number, or NaN.
+
+    A count must be a real number (an int or a float; never True, False or
+    text) and finite: the rule depth_model.volume_24h reads a candle's
+    volume with, written again here because a module on the live path may
+    not import the backtest-only depth model.
+
+    Args:
+        raw (Any): The field's value.
+
+    Returns:
+        float: The number; NaN for anything else.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
+        return math.nan
+    try:
+        value = float(raw)
+    except OverflowError:
+        # An integer too large to hold as a float
+        return math.nan
+    return value if math.isfinite(value) else math.nan
+
+
+def _candle_values(candle: Mapping) -> tuple[float, float, float, float, float]:
+    """
+    Read one candle's quotes, volume and open interest by this module's rules.
+
+    Args:
+        candle (Mapping): One candle as historical.fetch_candlesticks stores
+            it ("yes_ask_close", "yes_bid_close", "no_ask_close", "volume",
+            "open_interest"; any may be missing).
+
+    Returns:
+        tuple[float, float, float, float, float]: The YES ask, YES bid, NO
+            ask, volume and open interest, each NaN where unusable.
+    """
+    epsilon = config.PRICE_EPSILON
+    low, high = config.PAIR_FEATURE_QUOTE_RANGE
+    # The shared rule for a usable candle YES ask (above $0 and below $1),
+    # handed the field as a finite number or NaN, so a value float() cannot
+    # hold (a huge whole number) reads as NaN rather than raising
+    yes_ask = historical.usable_candle_ask(_price(candle.get("yes_ask_close")), "yes")
+    yes_bid = _price(candle.get("yes_bid_close"))
+    if not epsilon < yes_bid < 1.0 - epsilon:
+        yes_bid = math.nan
+    no_ask = _price(candle.get("no_ask_close"))
+    if not low - epsilon <= no_ask <= high + epsilon:
+        no_ask = math.nan
+    open_interest = _count(candle.get("open_interest"))
+    if not open_interest >= 0.0:
+        open_interest = math.nan
+    return yes_ask, yes_bid, no_ask, _count(candle.get("volume")), open_interest
+
+
+def leg_history(candles: Iterable[Mapping]) -> LegHistory:
+    """
+    Turn one contract's hourly candles into a LegHistory.
+
+    A candle is one hour of a market's price record, as
+    historical.fetch_candlesticks stores it: a dict whose "ts" is when its
+    hour ended (Unix seconds). Each field is read here by the rules the
+    pair database's meanings (COLUMN_MEANINGS) give: the YES ask by
+    historical.usable_candle_ask, the rule the backtest shares for a usable
+    candle ask (a price above $0 and below $1); the YES bid from the
+    candle's own "yes_bid_close", kept when above $0 and below $1, so a
+    real 1-cent bid is kept and a bid of $0 (nobody bids) is NaN; the NO ask
+    exactly as stored in "no_ask_close", as the backtest's entry step and
+    Kelly gate read it (the candle fetch stores 1 minus the YES bid, held
+    within $0.01-$0.99, so a candle with no YES bid reads
+    config.CANDLE_NO_ASK_CEILING), NaN outside config.PAIR_FEATURE_QUOTE_RANGE;
+    the volume and open interest when they are finite numbers, the open
+    interest also at least 0. Every price is compared with
+    config.PRICE_EPSILON of room. Older cached candles may lack
+    "yes_bid_close" or "open_interest": those read as NaN.
+
+    A candle that is not a dict, or whose "ts" is not a whole number, is
+    dropped. When two candles end at the same moment, the one later in the
+    list is kept, as the backtest's latest-candle lookup
+    (backtester._candles_at_or_before) reads the later of two such candles.
+
+    Args:
+        candles (Iterable[Mapping]): The contract's candles, in any order.
+
+    Returns:
+        LegHistory: The candles as arrays, oldest first; every array empty
+            when no candle has a readable end time.
+    """
+    kept: dict[int, tuple[float, float, float, float, float]] = {}
+    for candle in candles:
+        if not isinstance(candle, Mapping):
+            continue
+        ts = _candle_ts(candle.get("ts"))
+        if ts is None:
+            continue
+        # A later candle with the same end time replaces an earlier one
+        kept[ts] = _candle_values(candle)
+    order = sorted(kept)
+    yes_ask, yes_bid, no_ask, volume, open_interest = (
+        zip(*(kept[ts] for ts in order), strict=True) if order else ((),) * 5)
+    # LegHistory checks the arrays and keeps read-only copies
+    return LegHistory(ts=np.array(order, dtype=np.int64),
+                      yes_ask=np.array(yes_ask, dtype=np.float64),
+                      yes_bid=np.array(yes_bid, dtype=np.float64),
+                      no_ask=np.array(no_ask, dtype=np.float64),
+                      volume=np.array(volume, dtype=np.float64),
+                      open_interest=np.array(open_interest, dtype=np.float64))
+
+
+def _whole_number(value: Any) -> bool:
+    """
+    Whether a value is a whole number (an int or a numpy integer, not True or False).
+
+    Args:
+        value (Any): The value.
+
+    Returns:
+        bool: True for a whole number.
+    """
+    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+
+
+def deadline_end_ts(deadline: date) -> int:
+    """
+    The moment a stated deadline ends: 00:00 UTC on the day after it.
+
+    A contract's stated deadline is the last calendar day its wording
+    includes ("by Mar 14, 2025" includes Mar 14). Each contract's hours to
+    deadline (snapshot_columns) are measured to this moment, and this one
+    helper is the only place it is worked out, so every reader measures to
+    the same moment. It is a fixed UTC moment, so a daylight-saving change
+    anywhere moves nothing. Never the market's recorded close, which can
+    give the outcome away.
+
+    Args:
+        deadline (date): The stated deadline: exactly a date, never a
+            datetime.
+
+    Returns:
+        int: The moment, in Unix seconds.
+
+    Raises:
+        ValueError: If deadline is not exactly a date.
+    """
+    # Exactly a date: a datetime passes isinstance(x, date) but names a moment
+    if type(deadline) is not date:
+        raise ValueError(f"a stated deadline must be a date, not {deadline!r}")
+    after = deadline + timedelta(days=1)
+    return int(datetime(after.year, after.month, after.day, tzinfo=UTC).timestamp())
+
+
+def stated_order(deadline_1: date | None, deadline_2: date | None) -> tuple[int, int] | None:
+    """
+    Say which of two contracts' stated deadlines comes first.
+
+    It only reshapes the answer of scanner.same_event_ladder, the one
+    definition of that order which the live pair finder and the backtest
+    share, so the pair database orders a pair exactly as they do. The
+    deadlines are the last days the two contracts' wording includes, as
+    the bot's readers read them (scanner.stated_deadline).
+
+    Args:
+        deadline_1 (date | None): The first contract's stated deadline;
+            None, or anything that is not exactly a date, when unread.
+        deadline_2 (date | None): The second contract's.
+
+    Returns:
+        tuple[int, int] | None: (0, 1) when the first contract's deadline is
+            the earlier, so it is contract A; (1, 0) when the second's is;
+            None when either cannot be read or both name the same day.
+    """
+    # (swap, gap in days) for two different days, where swap means the second
+    # is the earlier; SAME_DAY for one day; None when either is unread
+    ladder = scanner.same_event_ladder(deadline_1, deadline_2)
+    if ladder is None or ladder is scanner.SAME_DAY:
+        return None
+    swap, _gap_days = ladder
+    return (1, 0) if swap else (0, 1)
+
+
+def pair_columns(deadline_a: date, deadline_b: date, *, same_event: bool) -> dict[str, int]:
+    """
+    Work out the two facts about a whole pair that a model may read.
+
+    Args:
+        deadline_a (date): Contract A's stated deadline, exactly a date.
+        deadline_b (date): Contract B's, exactly a date and later than A's.
+        same_event (bool): True when both contracts are listed under one
+            Kalshi event (rungs of one deadline ladder).
+
+    Returns:
+        dict[str, int]: "ladder" (1 for two rungs of one event's ladder, 0
+            for two events) and "gap_days" (calendar days from A's stated
+            deadline to B's, above 0), the keys of PAIR_INPUT_COLUMNS.
+
+    Raises:
+        ValueError: If a deadline is not exactly a date, A's deadline is not
+            earlier than B's, or same_event is not True or False.
+    """
+    # The pair's order must be the one the bot's shared rule gives
+    if stated_order(deadline_a, deadline_b) != (0, 1):
+        raise ValueError(
+            f"contract A's stated deadline must be a date earlier than contract B's: "
+            f"{deadline_a!r}, {deadline_b!r}")
+    if not isinstance(same_event, bool):
+        raise ValueError(f"same_event must be True or False, not {same_event!r}")
+    return {"ladder": int(same_event), "gap_days": (deadline_b - deadline_a).days}
+
+
+def pair_hours(a: LegHistory, b: LegHistory, *, end_ts: int) -> np.ndarray:
+    """
+    List the hours a pair has rows for.
+
+    Every whole UTC hour (a multiple of 3,600 seconds) from the first whole
+    hour at or after the moment both contracts have a candle (the later of
+    the two first candles' end times), up to but not including end_ts.
+
+    Args:
+        a (LegHistory): Contract A's candles.
+        b (LegHistory): Contract B's candles.
+        end_ts (int): Unix seconds; the caller passes the first of the two
+            contracts' recorded closes, so no row reads anything from the
+            moment either market closed onward (on a pair of two events that
+            can be B's close).
+
+    Returns:
+        np.ndarray: The hours, in Unix seconds, ascending, as 64-bit whole
+            numbers; empty when either contract has no candle or no whole
+            hour falls before end_ts.
+
+    Raises:
+        ValueError: If end_ts is not a whole number.
+    """
+    if not _whole_number(end_ts):
+        raise ValueError(f"end_ts must be a whole number of seconds, not {end_ts!r}")
+    if a.ts.size == 0 or b.ts.size == 0:
+        return np.empty(0, dtype=np.int64)
+    both = int(max(a.ts[0], b.ts[0]))
+    # Rounded up to a whole hour
+    first = -(-both // _SECONDS_PER_HOUR) * _SECONDS_PER_HOUR
+    return np.arange(first, int(end_ts), _SECONDS_PER_HOUR, dtype=np.int64)
+
+
+@dataclass(frozen=True, eq=False)
+class _Quotes:
+    """
+    One contract's quotes at many moments, each read from its latest candle
+    at or before that moment. Equal only to itself, as LegHistory is.
+
+    Attributes:
+        yes_ask (np.ndarray): The YES ask, in dollars; NaN when missing.
+        yes_bid (np.ndarray): The YES bid, in dollars; NaN when missing.
+        no_ask (np.ndarray): The NO ask, in dollars; NaN when missing.
+        open_interest (np.ndarray): Contracts held open; NaN when missing.
+        age_h (np.ndarray): Hours from that candle's end to the moment, past
+            the age limit too; NaN when no candle ended at or before it.
+    """
+    yes_ask: np.ndarray
+    yes_bid: np.ndarray
+    no_ask: np.ndarray
+    open_interest: np.ndarray
+    age_h: np.ndarray
+
+    @property
+    def mid(self) -> np.ndarray:
+        """
+        The contract's price: halfway between its YES ask and YES bid.
+
+        Returns:
+            np.ndarray: The mid, in dollars; NaN without a bid or an ask.
+        """
+        return (self.yes_ask + self.yes_bid) / 2.0
+
+
+def _quotes_at(leg: LegHistory, moments: np.ndarray) -> _Quotes:
+    """
+    Read one contract's quotes at many moments.
+
+    At each moment every quote comes from ONE candle: the latest that ended
+    at or before the moment, as the backtest's entry step reads a Monday
+    (backtester._find_entry, through _candles_at_or_before). When that
+    candle is more than config.PAIR_FEATURE_MAX_CARRY_HOURS old, the
+    contract has no quote then: its YES ask, YES bid, NO ask and open
+    interest are all NaN, while the age still says how old the candle is.
+
+    Args:
+        leg (LegHistory): The contract's candles.
+        moments (np.ndarray): The moments, in Unix seconds (64-bit whole
+            numbers).
+
+    Returns:
+        _Quotes: The quotes at each moment.
+    """
+    if leg.ts.size == 0:
+        # No candle at all: every value missing at every moment, each in an
+        # array of its own
+        return _Quotes(*(np.full(moments.shape, np.nan) for _ in range(5)))
+    # The position of each moment's latest candle: one less than how many
+    # candles ended at or before it (-1 when none did)
+    latest = np.searchsorted(leg.ts, moments, side="right") - 1
+    found = latest >= 0
+    position = np.where(found, latest, 0)
+    age_seconds = np.where(found, moments - leg.ts[position], 0)
+    limit_seconds = config.PAIR_FEATURE_MAX_CARRY_HOURS * _SECONDS_PER_HOUR
+    fresh = found & (age_seconds <= limit_seconds)
+
+    def pick(values: np.ndarray) -> np.ndarray:
+        """
+        Take one field from each moment's candle, NaN where there is no fresh one.
+
+        Args:
+            values (np.ndarray): The field, one value per candle.
+
+        Returns:
+            np.ndarray: The field at each moment.
+        """
+        return np.where(fresh, values[position], np.nan)
+
+    return _Quotes(yes_ask=pick(leg.yes_ask), yes_bid=pick(leg.yes_bid),
+                   no_ask=pick(leg.no_ask), open_interest=pick(leg.open_interest),
+                   age_h=np.where(found, age_seconds / _SECONDS_PER_HOUR, np.nan))
+
+
+def _pair_spreads(qa: _Quotes, qb: _Quotes) -> dict[str, np.ndarray]:
+    """
+    Work out the pair's three spreads (contract B minus contract A) at many moments.
+
+    Args:
+        qa (_Quotes): Contract A's quotes.
+        qb (_Quotes): Contract B's quotes, at the same moments.
+
+    Returns:
+        dict[str, np.ndarray]: "ask_spread" (at the YES asks), "bid_spread"
+            (at the YES bids) and "mid_spread" (at the mids, from the real
+            YES bids: a NO ask of 1 minus each YES bid), each NaN where a
+            quote it needs is missing.
+    """
+    return {
+        "ask_spread": qb.yes_ask - qa.yes_ask,
+        "bid_spread": qb.yes_bid - qa.yes_bid,
+        # The bot's one definition of the mid spread, the time-series
+        # forecast's input, on the real bids
+        "mid_spread": config.time_series_mid_spread(qa.yes_ask, 1.0 - qa.yes_bid,
+                                                    qb.yes_ask, 1.0 - qb.yes_bid),
+    }
+
+
+def _volumes(leg: LegHistory, moments: np.ndarray, seconds: int) -> np.ndarray:
+    """
+    Sum one contract's traded volume over a window ending at each of many moments.
+
+    The window holds the candles that ended after (moment - seconds) and at
+    or before the moment; a candle with no readable volume is skipped. The
+    result is NaN when no candle ended at or before the moment, or when
+    every candle in the window lacks a volume, and 0.0 when the contract has
+    earlier candles but none in the window. This is depth_model.volume_24h's
+    rule, written again here because a module on the live path may not
+    import the backtest-only depth model (tests/test_pair_features.py checks
+    that the two agree). Each window's volumes are added up on their own, so
+    a sum is exact for whole numbers of contracts and, for fractions, as
+    close as adding just that window's volumes, however large the volumes
+    before the window were.
+
+    Args:
+        leg (LegHistory): The contract's candles.
+        moments (np.ndarray): The windows' ends, in Unix seconds.
+        seconds (int): The window's length, in seconds.
+
+    Returns:
+        np.ndarray: Contracts traded in each window, as described above.
+    """
+    # Each window is the candles at positions [starts, ends)
+    ends = np.searchsorted(leg.ts, moments, side="right")
+    starts = np.searchsorted(leg.ts, moments - seconds, side="right")
+    readable = ~np.isnan(leg.volume)
+    # A running count of readable volumes, with a leading 0, gives how many
+    # each window holds (whole numbers, so exact)
+    counts = np.concatenate(([0], np.cumsum(readable, dtype=np.int64)))
+    held = counts[ends] - counts[starts]
+    sums = np.zeros(moments.shape)
+    if moments.size:
+        # np.add.reduceat over the positions (start, end, start, end, ...)
+        # adds up each window by itself at the even places. A 0 appended
+        # after the last candle lets an end point just past it; a window
+        # with no candle gets one candle's volume there instead, replaced
+        # below. A sum past the largest float reads as infinity, as adding
+        # the volumes one by one would give
+        values = np.append(np.where(readable, leg.volume, 0.0), 0.0)
+        with np.errstate(over="ignore"):
+            sums = np.add.reduceat(values, np.stack((starts, ends), axis=1).ravel())[::2]
+    sums = np.where(held > 0, sums, np.nan)
+    sums = np.where(starts >= ends, 0.0, sums)
+    return np.where(ends == 0, np.nan, sums)
+
+
+def snapshot_columns(a: LegHistory, b: LegHistory, hours: np.ndarray, *,
+                     deadline_a_ts: int, deadline_b_ts: int,
+                     fee_multiplier_a: float, fee_multiplier_b: float
+                     ) -> dict[str, np.ndarray]:
+    """
+    Work out every hourly column of a pair, for all of its hours at once.
+
+    The one definition of each column of the pair database's hourly table,
+    by the meanings COLUMN_MEANINGS gives. Contract A is YES (the earlier
+    stated deadline) and contract B is NO (the later one). At each hour:
+
+    - Each contract's quotes (YES ask, YES bid, NO ask) and open interest
+      come from one candle, its latest at or before the hour, carried
+      forward at most config.PAIR_FEATURE_MAX_CARRY_HOURS; past that they
+      are NaN, and its quote age still holds the candle's age.
+    - A contract's price is its mid, (YES ask + YES bid) / 2, NaN without a
+      bid. mid_spread comes from config.time_series_mid_spread on the real
+      bids (a NO ask of 1 minus each YES bid); gate_mid_spread from the same
+      formula on the NO asks as the candles store them, as the backtest's
+      Kelly gate reads them. ask_spread and bid_spread are B minus A at the
+      YES asks and at the YES bids; each width is a contract's YES ask minus
+      its YES bid.
+    - cost is A's YES ask plus B's NO ask; fee is config.fee_per_pair_approx
+      of those two prices, each contract charged its own fee multiplier;
+      break_even is cost plus fee.
+    - A movement over a window of config.PAIR_FEATURE_WINDOWS is the value
+      at the hour minus the value one window earlier, the earlier value read
+      by the same rules at that earlier moment (its own candles, its own age
+      limit), NaN when either is.
+    - A volume sums the candles that ended in the window (hour - window,
+      hour] (_volumes).
+    - Hours to deadline run to each contract's deadline_end_ts.
+    - buyable is 1 exactly when both YES asks and both NO asks are there,
+      both YES asks lie within config.PAIR_FEATURE_QUOTE_RANGE (the
+      backtest's entry step skips a quote outside it), neither contract's
+      book is crossed (YES ask plus NO ask below $1, as the backtest's Kelly
+      gate tests it), gate_mid_spread is above 0 and break_even is below $1;
+      every comparison has config.PRICE_EPSILON of room, and a missing
+      value never passes one.
+
+    Nothing reads a candle that ended after the hour.
+
+    Args:
+        a (LegHistory): Contract A's candles.
+        b (LegHistory): Contract B's candles.
+        hours (np.ndarray): The hours, in Unix seconds, as whole numbers
+            (pair_hours lists a pair's).
+        deadline_a_ts (int): The moment contract A's stated deadline ends,
+            in Unix seconds (deadline_end_ts).
+        deadline_b_ts (int): The same for contract B.
+        fee_multiplier_a (float): The share of Kalshi's standard taker fee
+            charged on contract A's trades (1.0 is the full fee, 0 none); at
+            least 0.
+        fee_multiplier_b (float): The same for contract B.
+
+    Returns:
+        dict[str, np.ndarray]: Exactly the names of SNAPSHOT_COLUMNS, in
+            that order, each an array as long as hours: 64-bit floats with
+            NaN for a missing value, but buyable, 0 or 1 as 64-bit whole
+            numbers.
+
+    Raises:
+        ValueError: If a or b is not a LegHistory, hours is not a list of
+            whole numbers, a deadline moment is not a whole number, a fee
+            multiplier is not a finite number of at least 0, or
+            config.PAIR_FEATURE_WINDOWS has changed since this module was
+            imported (SNAPSHOT_COLUMNS and COLUMN_MEANINGS describe the
+            windows it had then).
+    """
+    if tuple(config.PAIR_FEATURE_WINDOWS) != _IMPORT_WINDOWS:
+        raise ValueError("config.PAIR_FEATURE_WINDOWS has changed since import, so "
+                         "SNAPSHOT_COLUMNS and COLUMN_MEANINGS no longer describe it")
+    if not isinstance(a, LegHistory) or not isinstance(b, LegHistory):
+        raise ValueError("a and b must be LegHistory (leg_history builds one)")
+    moments = np.asarray(hours)
+    if moments.ndim != 1 or not (moments.size == 0 or np.issubdtype(moments.dtype, np.integer)):
+        raise ValueError("hours must be a flat list of whole numbers of seconds")
+    moments = moments.astype(np.int64)
+    for name, value in (("deadline_a_ts", deadline_a_ts), ("deadline_b_ts", deadline_b_ts)):
+        if not _whole_number(value):
+            raise ValueError(f"{name} must be a whole number of seconds, not {value!r}")
+    for name, value in (("fee_multiplier_a", fee_multiplier_a),
+                        ("fee_multiplier_b", fee_multiplier_b)):
+        # A negative multiplier would give a negative fee and could mark a
+        # pair buyable that Kalshi's fee would not leave room for
+        if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+                or not math.isfinite(value) or value < 0):
+            raise ValueError(f"{name} must be a finite number of at least 0, not {value!r}")
+    epsilon = config.PRICE_EPSILON
+    low, high = config.PAIR_FEATURE_QUOTE_RANGE
+
+    qa, qb = _quotes_at(a, moments), _quotes_at(b, moments)
+    spreads = _pair_spreads(qa, qb)
+    columns: dict[str, np.ndarray] = {}
+    for leg, quotes in (("a", qa), ("b", qb)):
+        columns[f"{leg}_yes_ask"] = quotes.yes_ask
+        columns[f"{leg}_yes_bid"] = quotes.yes_bid
+        columns[f"{leg}_no_ask"] = quotes.no_ask
+        columns[f"{leg}_quote_age_h"] = quotes.age_h
+        columns[f"{leg}_width"] = quotes.yes_ask - quotes.yes_bid
+        columns[f"{leg}_open_interest"] = quotes.open_interest
+    columns.update(spreads)
+    # The mid spread as the backtest's Kelly gate reads it: on the NO asks as
+    # the candles store them, where no YES bid reads as the ceiling
+    gate = config.time_series_mid_spread(qa.yes_ask, qa.no_ask, qb.yes_ask, qb.no_ask)
+    columns["gate_mid_spread"] = gate
+    cost = qa.yes_ask + qb.no_ask
+    # The bot's approximate fee for one pair, each contract at its own multiplier
+    fee = config.fee_per_pair_approx(qa.yes_ask, qb.no_ask, multiplier_a=fee_multiplier_a,
+                                     multiplier_b=fee_multiplier_b)
+    columns["cost"], columns["fee"], columns["break_even"] = cost, fee, cost + fee
+    for suffix, seconds in config.PAIR_FEATURE_WINDOWS:
+        earlier = moments - seconds
+        pa, pb = _quotes_at(a, earlier), _quotes_at(b, earlier)
+        then = _pair_spreads(pa, pb)
+        columns[f"a_mid_chg_{suffix}"] = qa.mid - pa.mid
+        columns[f"b_mid_chg_{suffix}"] = qb.mid - pb.mid
+        for spread in ("mid_spread", "ask_spread", "bid_spread"):
+            columns[f"{spread}_chg_{suffix}"] = spreads[spread] - then[spread]
+        columns[f"a_volume_{suffix}"] = _volumes(a, moments, seconds)
+        columns[f"b_volume_{suffix}"] = _volumes(b, moments, seconds)
+    columns["a_hours_to_deadline"] = (int(deadline_a_ts) - moments) / _SECONDS_PER_HOUR
+    columns["b_hours_to_deadline"] = (int(deadline_b_ts) - moments) / _SECONDS_PER_HOUR
+    # Each test is written so that NaN fails it (every comparison with NaN
+    # is False), so a missing value never reads as buyable
+    with np.errstate(invalid="ignore"):
+        buyable = np.ones(moments.shape, dtype=bool)
+        for quotes in (qa, qb):
+            buyable &= ~np.isnan(quotes.yes_ask) & ~np.isnan(quotes.no_ask)
+            buyable &= (quotes.yes_ask >= low - epsilon) & (quotes.yes_ask <= high + epsilon)
+            # Not crossed: a YES ask plus NO ask below $1 is a crossed book
+            buyable &= quotes.yes_ask + quotes.no_ask >= 1.0 - epsilon
+        buyable &= (gate > epsilon) & (cost + fee < 1.0 - epsilon)
+    columns["buyable"] = buyable.astype(np.int64)
+    return {name: columns[name] for name in SNAPSHOT_COLUMNS}
+
+
+def onehot_row(onehot: Iterable[Any],
+               leg_labels: Mapping[str, tuple[str | None, tuple[str, ...]]]) -> np.ndarray:
+    """
+    Give one pair's 0 or 1 for each one-hot column.
+
+    A one-hot column stands for one Kalshi category or tag on one contract
+    of the pair; it holds 1 when that contract's series carries it, matched
+    exactly in Kalshi's own words, and 0 when not.
+
+    Args:
+        onehot (Iterable[Any]): The database's one-hot columns, in table
+            order: the same pair_db.OnehotColumn list pair_db.create_layout
+            takes, each with .name, .kind ("category" or "tag"), .leg ("a" or
+            "b") and .label (Kalshi's words).
+        leg_labels (Mapping[str, tuple[str | None, tuple[str, ...]]]): For
+            exactly "a" and "b", the contract's (category, tags), a tuple of
+            two: its series' Kalshi category, None when Kalshi's list of
+            series lacks it, and its tags as a tuple, list, set or frozenset
+            of text.
+
+    Returns:
+        np.ndarray: One 0 or 1 per one-hot column, in onehot's order, as
+            64-bit whole numbers.
+
+    Raises:
+        ValueError: If leg_labels does not hold exactly "a" and "b", a
+            leg's labels are not a tuple of two, a category is neither text
+            nor None, the tags are not a tuple, list, set or frozenset (a
+            single string, None or a generator included) or hold anything
+            but text, or a column has a kind other than "category" or "tag"
+            or a leg other than "a" or "b".
+    """
+    if set(leg_labels) != {"a", "b"}:
+        raise ValueError(f"leg_labels must hold exactly 'a' and 'b', not {sorted(leg_labels)}")
+    carried: dict[str, tuple[str | None, frozenset[str]]] = {}
+    for leg, labels in leg_labels.items():
+        if not isinstance(labels, tuple) or len(labels) != 2:
+            raise ValueError(f"leg {leg}'s labels must be (category, tags), not {labels!r}")
+        category, tags = labels
+        if category is not None and not isinstance(category, str):
+            raise ValueError(f"leg {leg}'s category must be text or None, not {category!r}")
+        # Only a finished collection: a single string would be matched letter
+        # by letter, and a generator would be used up by the check below and
+        # leave no tag to match
+        if (not isinstance(tags, (tuple, list, set, frozenset))
+                or not all(isinstance(tag, str) for tag in tags)):
+            raise ValueError(f"leg {leg}'s tags must be a tuple, list, set or frozenset "
+                             f"of text, not {tags!r}")
+        carried[leg] = (category, frozenset(tags))
+    values = []
+    for column in onehot:
+        if column.leg not in carried:
+            raise ValueError(f"one-hot column {column.name!r} has leg {column.leg!r}")
+        category, tags = carried[column.leg]
+        if column.kind == "category":
+            values.append(int(category is not None and column.label == category))
+        elif column.kind == "tag":
+            values.append(int(column.label in tags))
+        else:
+            raise ValueError(f"one-hot column {column.name!r} has kind {column.kind!r}")
+    return np.array(values, dtype=np.int64)
+
+
+def pair_paid(result_a: str, result_b: str) -> int | None:
+    """
+    What the pair (YES on contract A, NO on contract B) paid per pair of contracts.
+
+    Args:
+        result_a (str): How contract A settled: "yes" or "no".
+        result_b (str): How contract B settled: "yes" or "no".
+
+    Returns:
+        int | None: 1 when the pair pays $1 (both settled YES, or both NO),
+            0 when it pays $0 (A NO and B YES: the event happened between
+            the two deadlines); None for A YES with B NO, which nested
+            deadlines rule out.
+
+    Raises:
+        ValueError: If a result is not "yes" or "no".
+    """
+    for result in (result_a, result_b):
+        if not isinstance(result, str) or result not in ("yes", "no"):
+            raise ValueError(f"a contract's result must be 'yes' or 'no', not {result!r}")
+    a, b = result_a == "yes", result_b == "yes"
+    if a and not b:
+        return None
+    return 0 if (b and not a) else 1

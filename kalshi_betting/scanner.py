@@ -67,7 +67,9 @@ Dependencies:
     the side already held on each held market.
     historical.py imports event_series too, so the backtest's event-title
     lookup budget tells a combo ticker from any other exactly as the
-    one-series rule does (DR-51).
+    one-series rule does (DR-51). pair_features.py reads same_event_ladder
+    and SAME_DAY, so the pair database orders a pair's two contracts by the
+    same stated deadlines the live finder and the backtest do.
     The unwind's arithmetic (DR-80): rollback_floor_cents (the lowest NO
     price a trade is sized to unwind at), unwind_loss_cap_price (the highest
     YES price the unwind may pay) and unwind_reach (how many NO contracts the
