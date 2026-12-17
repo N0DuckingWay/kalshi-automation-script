@@ -215,12 +215,15 @@ _FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
 CASH = "Cash"
 MORE_CATEGORIES = "More categories"
 
-# The six statistic cards: (key, label), in page order
-CARD_LABELS = (("return", "Total return"), ("pnl", "Profit"), ("sharpe", "Sharpe"),
-               ("sortino", "Sortino"), ("mean", "Mean trade"), ("median", "Median trade"))
+# The seven statistic cards: (key, label), in page order. The first, the
+# account's value now, is the same for every period
+CARD_LABELS = (("value", "Portfolio value"), ("return", "Total return"), ("pnl", "Profit"),
+               ("sharpe", "Sharpe"), ("sortino", "Sortino"), ("mean", "Mean trade"),
+               ("median", "Median trade"))
 
 # What each card's label says when pointed at (each value has a tooltip of its own)
 _CARD_HINTS = {
+    "value": "What the account is worth now, in US dollars: cash plus holdings",
     "return": "Growth over the period, with deposits and withdrawals taken out",
     "pnl": "Dollars gained or lost over the period",
     "sharpe": "Return for each unit of day-to-day swing, scaled to a year",
@@ -805,12 +808,17 @@ def _bars(rows: list[_GroupRow]) -> dict:
     return {"data": data, "layout": layout}
 
 
-def _cards(stats: live_portfolio.PeriodStats) -> dict[str, dict[str, str]]:
+def _cards(stats: live_portfolio.PeriodStats, value: Decimal) -> dict[str, dict[str, str]]:
     """
-    The six cards' text, color and tooltip for one period.
+    The seven cards' text, color and tooltip for one period.
+
+    The Portfolio value card shows the account's value now whatever the
+    period, never colored as a gain or a loss.
 
     Args:
         stats (live_portfolio.PeriodStats): The period's figures.
+        value (Decimal): The account's value now in dollars: the cash plus
+            the holdings at today's value (the holdings table's Total row).
 
     Returns:
         dict[str, dict[str, str]]: Each card's {"text", "tone", "title"},
@@ -829,6 +837,9 @@ def _cards(stats: live_portfolio.PeriodStats) -> dict[str, dict[str, str]]:
     trade_note = ("each pair counted once: cash back plus value now, less what it cost, over "
                   "what it cost (fees, sales and payouts included; open pairs at today's value)")
     texts = {
+        "value": (_money(value),
+                  "The cash plus every holding at today's value (the Total row of the holdings "
+                  "table), as of this read; the same whatever the period"),
         "return": (_pct(stats.total_return),
                    "Time-weighted: each step's return chained, with deposits and withdrawals "
                    f"taken out, over {span}, {length}"),
@@ -849,7 +860,7 @@ def _cards(stats: live_portfolio.PeriodStats) -> dict[str, dict[str, str]]:
                    f"{trade_note}" if stats.purchases
                    else "The bot bought no contract pair in this period"),
     }
-    return {key: {"text": text, "tone": _tone(text), "title": title}
+    return {key: {"text": text, "tone": "flat" if key == "value" else _tone(text), "title": title}
             for key, (text, title) in ((k, texts[k]) for k, _ in CARD_LABELS)}
 
 
@@ -895,7 +906,8 @@ def _period(view: live_portfolio.LiveView, stats: live_portfolio.PeriodStats,
     return {
         "label": stats.label,
         "note": _range_note(stats.first, stats.last),
-        "cards": _cards(stats),
+        # The value card shows the same Total as the holdings table's last row
+        "cards": _cards(stats, view.cash + view.holdings_value),
         "trades": _trades_note(stats),
         "range": [_chart_time(stats.first), _chart_time(stats.last)],
         "groups": _bars(rows),
@@ -2320,7 +2332,7 @@ def _shell() -> str:
     periods = "".join(
         f'<button type="button" id="period-{i}" aria-pressed="{"true" if i == 0 else "false"}">'
         f"{escape(label)}</button>"
-        for i, (label, _) in enumerate(config.LIVE_DASHBOARD_PERIODS))
+        for i, (label, _, _) in enumerate(config.LIVE_DASHBOARD_PERIODS))
     cards = "".join(
         f'<div class="card"><div class="card-label" title="{escape(_CARD_HINTS[key])}">'
         f'{escape(label)}</div><div class="card-value flat" id="card-{key}">—</div></div>'
@@ -2332,7 +2344,7 @@ def _shell() -> str:
     holdings_periods = "".join(
         f'<button type="button" id="holdings-period-{i}" '
         f'aria-pressed="{"true" if i == 0 else "false"}">{escape(label)}</button>'
-        for i, (label, _) in enumerate(config.LIVE_DASHBOARD_PERIODS))
+        for i, (label, _, _) in enumerate(config.LIVE_DASHBOARD_PERIODS))
     group_head = "".join(f"<th>{name}</th>" for name in ("Category", "Return", "Profit", "Put in"))
     # The Trading tab's one line: whose page it shows, and what starts that server
     trading_note = (f"Trading uses the live-defaults server ({config.DEFAULTS_SERVER_HOST}:"

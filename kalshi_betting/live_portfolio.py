@@ -2633,37 +2633,41 @@ def holding_returns(ledger: Ledger, marks: Marks, group_of: Callable[[str], str]
     return tuple(out)
 
 
-def _months_before(moment: datetime, months: int) -> datetime:
+def _months_before(moment: datetime, months: int, days: int = 0) -> datetime:
     """
-    The moment some months before another, on New York's calendar.
+    The moment some months and days before another, on New York's calendar.
 
     The daily closes are midnights in config.LIVE_CANDLE_DAY_ZONE, so a
-    month back is counted on that zone's wall clock (pandas' DateOffset, so
-    March 31 less one month is February 28 or 29): between 8 pm and midnight
-    New York time the UTC date is already the next day's. A wall time a
-    clock change skips is read as zoneinfo reads it.
+    month or a day back is counted on that zone's wall clock (pandas'
+    DateOffset, so March 31 less one month is February 28 or 29, and a day
+    back across a clock change is the same wall time the day before): between
+    8 pm and midnight New York time the UTC date is already the next day's. A
+    wall time a clock change skips is read as zoneinfo reads it.
 
     Args:
         moment (datetime): An aware moment.
         months (int): How many months back.
+        days (int): How many days back, on top of the months.
 
     Returns:
-        datetime: The moment that many months earlier, in UTC.
+        datetime: The moment that much earlier, in UTC.
     """
     local = moment.astimezone(_KALSHI_DAY).replace(tzinfo=None)
-    earlier = (pd.Timestamp(local) - pd.DateOffset(months=months)).to_pydatetime()
+    earlier = (pd.Timestamp(local) - pd.DateOffset(months=months, days=days)).to_pydatetime()
     return earlier.replace(tzinfo=_KALSHI_DAY).astimezone(UTC)
 
 
 def period_stats(history: History, returns: list[TradeReturn],
-                 risk_free: treasury.RiskFreeRates | None, label: str, months: int) -> PeriodStats:
+                 risk_free: treasury.RiskFreeRates | None, label: str, months: int,
+                 days: int = 0) -> PeriodStats:
     """
     Work out one period's figures.
 
     The period runs from the first daily close at or after `months` months
-    before the read, counted on New York's calendar as the daily closes are
-    (the history's start for 0, or when the history is shorter), to the
-    read. The total return chains each moment-to-moment return, taking out
+    and `days` days before the read, counted on New York's calendar as the
+    daily closes are (the history's start when both are 0, or when the
+    history is shorter), to the read: one day back is the day so far since
+    the last midnight New York time. The total return chains each moment-to-moment return, taking out
     the deposits and withdrawals: each lands at a moment of its own
     (build_history), so it is taken out at the end of the step it lands in.
     Sharpe and Sortino are the backtest page's own (dashboard._sharpe and
@@ -2681,7 +2685,8 @@ def period_stats(history: History, returns: list[TradeReturn],
         returns (list[TradeReturn]): Every purchase's return, from trade_returns.
         risk_free (treasury.RiskFreeRates | None): The T-bill yields, or None.
         label (str): The period's label.
-        months (int): How many months back the period reaches; 0 for all of it.
+        months (int): How many months back the period reaches; 0 with days 0 for all of it.
+        days (int): How many days back it reaches, on top of the months.
 
     Returns:
         PeriodStats: The figures.
@@ -2689,7 +2694,7 @@ def period_stats(history: History, returns: list[TradeReturn],
     times, now = history.times, history.times[-1]
     closes = [_is_close(moment) for moment in times]
     a, end = 0, len(times) - 1
-    if months and times[0] < (cut := _months_before(now, months)):
+    if (months or days) and times[0] < (cut := _months_before(now, months, days)):
         after_cut = [i for i, moment in enumerate(times) if moment >= cut]   # the read at least
         a = next((i for i in after_cut if closes[i]), after_cut[0])
     growth, pnl = 1.0, 0.0
@@ -3127,8 +3132,8 @@ def build_live_view(client: Any, *, risk_free: treasury.RiskFreeRates | None,
     history = None if start is None else build_history(account, ledger, marks, group_of, start)
     returns = trade_returns(trades, ledger, marks)
     periods = None if history is None else tuple(
-        period_stats(history, returns, risk_free, label, months)
-        for label, months in config.LIVE_DASHBOARD_PERIODS)
+        period_stats(history, returns, risk_free, label, months, days)
+        for label, months, days in config.LIVE_DASHBOARD_PERIODS)
     holdings = _holdings(ledger, marks, markets, group_of)
     group_order = _group_order(history, holdings)
     holdings = _sorted_holdings(holdings, group_order)

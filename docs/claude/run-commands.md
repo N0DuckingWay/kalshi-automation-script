@@ -499,8 +499,8 @@ python3 -m kalshi_betting.scheduler
 # servers from this checkout and opens http://127.0.0.1:8766/ on the Live trading tab. The
 # live dashboard (127.0.0.1:8766 and :8767, read-only) serves the tab page: Live trading,
 # the account read from Kalshi on every load (value by category over time, returns
-# by category, Total return, Profit, Sharpe, Sortino, Mean and Median trade for All, 1Y, 6M,
-# 3M and 1M, and the holdings now; see "The Live trading tab" under Key Patterns),
+# by category, the portfolio value now, Total return, Profit, Sharpe, Sortino, Mean and Median
+# trade for All, 1Y, 6M, 3M, 1M, 1W and 1D, and the holdings now; see "The Live trading tab" under Key Patterns),
 # Backtest, backtest_dashboard.html as it is, Trading, the defaults server's trading page
 # (127.0.0.1:8765/confirm, where the live defaults are saved and live runs are started),
 # Scheduler, the defaults server's scheduler page (127.0.0.1:8765/scheduler, which starts

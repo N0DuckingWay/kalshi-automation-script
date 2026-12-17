@@ -1204,8 +1204,10 @@ page; clicking it again loads the page again, at the backtest's own scenario
 from Kalshi each time the page loads or Refresh is clicked, and shows, from
 the bot's first live trade (Sep 28, 2026):
 
-- Total return, Profit, Sharpe, Sortino, Mean trade and Median trade, for
-  All, 1Y, 6M, 3M and 1M.
+- The portfolio value now (cash plus holdings, in US dollars), then Total
+  return, Profit, Sharpe, Sortino, Mean trade and Median trade, for All, 1Y,
+  6M, 3M, 1M, 1W (the last week) and 1D (the day so far, since midnight New
+  York time).
 - The account's value over time, stacked by category: Cash, up to six
   categories in colors of their own, "More categories" for the rest (a lone
   seventh keeps its own name, in gray), and "Other bets" (anything the bot did
