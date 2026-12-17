@@ -32,7 +32,8 @@ Dependencies:
     Imports config (PAIR_DATA_FILE and PAIR_DATA_FORMAT), pair_features (the
     snapshot column names, the list of columns a model may read and the
     one-hot name check) and the standard library. It never imports the
-    backtester. Imported by tests/pair_data_fixture.py and the tests.
+    backtester. Imported by pair_page.py (which opens a database with
+    open_read_only), tests/pair_data_fixture.py and the tests.
 
 Notes:
     Every pair has exactly one row in pair_onehot, the impossible pairs
@@ -557,8 +558,9 @@ def open_read_only(path: Path | str | None = None) -> sqlite3.Connection:
     or write-ahead log left beside it, or a file in write-ahead-log mode, is
     refused (_refuse_unsafe_file): SQLite may treat a file left beside it as
     part of the database, and opening a file in write-ahead-log mode
-    creates files beside it. The tests
-    (tests/test_pair_db.py) open the test database with it.
+    creates files beside it. The Pairs page (pair_page.build_pair_page) opens
+    the database with it, and the tests (tests/test_pair_db.py) open the test
+    database with it.
 
     Args:
         path (Path | str | None): The database file. None (the default)

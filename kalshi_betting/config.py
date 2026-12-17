@@ -1142,6 +1142,24 @@ EDA_KHAT_SPREAD_BIN = 0.05
 # saved its k figures until one does).
 EDA_KHAT_VERSION = 1
 
+# ─── The Pairs page (pair_page.py; reporting only) ────────────────────────────
+# Nothing that trades, sizes or backtests reads any of these; pair_page.py
+# reads all of them. PAIR_DATA_PAGE_FILENAME names the Pairs page that
+# pair_page.build_pair_page writes under PROJECT_ROOT, beside
+# EDA_DASHBOARD_FILENAME: it explores the pair database (PAIR_DATA_FILE) and
+# says plainly when there is none. Read at call time.
+PAIR_DATA_PAGE_FILENAME = "pair_data_page.html"
+# How many hourly rows of the pair database the page's distributions,
+# percentiles and correlations read, at most: the real database holds millions
+# of rows, so the page reads every K-th hour of each pair, with K the whole
+# number that brings the rows read down to about this many (K is 1, and every
+# row is read, when the database holds no more than this). Each such row
+# counts once, whatever its pair; the page says how many rows it read.
+PAIR_PAGE_SAMPLE_ROWS = 200_000
+# How many tags the page's tags chart draws: the tags that appear on the most
+# pairs, a pair counted once for a tag whichever of its two contracts carries it.
+PAIR_PAGE_TOP_TAGS = 25
+
 # A build folder under DASHBOARD_FILES_DIRNAME still marked as being written
 # (its ".writing" file) is left alone while the mark is younger than this many
 # seconds — another backtest may be building its page at the same time — and
