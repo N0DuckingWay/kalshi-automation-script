@@ -966,8 +966,10 @@ def _who_mid_chart(ctx: _Build) -> str:
             "spread, in bands 0.1 wide (dollars). The bar text and hover give the pairs in "
             f"each band. {k_note}")
     if bins.missing:
-        note += (f" {_count(bins.missing)} pair{'' if bins.missing == 1 else 's'} that paid "
-                 "or lost never has a mid spread and is not drawn.")
+        one = bins.missing == 1
+        note += (f" {_count(bins.missing)} pair{'' if one else 's'} that paid or lost "
+                 f"never {'has' if one else 'have'} a mid spread and "
+                 f"{'is' if one else 'are'} not drawn.")
     return _chart(
         ctx.go, "Share paid by mid spread", note, traces, "who-mid",
         x_title="Mid spread at the pair's first hour that has one (dollars)",
@@ -1115,8 +1117,10 @@ def _spread_chart(ctx: _Build, chart_id: str, title: str, column: str, what: str
     note = (f"First hour, pair level: each pair counts once, at its first hourly row; {what} "
             "(dollars), in bins $0.05 wide.")
     if bins.missing:
-        note += (f" {_count(bins.missing)} pair{'' if bins.missing == 1 else 's'} that paid or "
-                 "lost has no value at its first hour and is not drawn.")
+        one = bins.missing == 1
+        note += (f" {_count(bins.missing)} pair{'' if one else 's'} that paid or lost "
+                 f"{'has' if one else 'have'} no value at {'its' if one else 'their'} first "
+                 f"hour and {'is' if one else 'are'} not drawn.")
     return _chart(ctx.go, title, note, _stacked_traces(ctx.go, labels, bins.paid, bins.lost, hover),
                   chart_id, x_title="Spread at the pair's first hour (dollars)",
                   y_title="Pairs", layout={"barmode": "stack"})

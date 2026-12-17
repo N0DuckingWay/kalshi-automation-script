@@ -665,6 +665,18 @@ class TestWhoPays:
                                  50.0)
         assert "1 pair that paid or lost never has a mid spread" in kwargs["note"]
 
+    def test_the_note_agrees_with_the_count_of_pairs_with_no_mid_spread(self, tmp_path,
+                                                                        monkeypatch):
+        specs = [_Spec(1, rows=[{"mid_spread": None}]),
+                 _Spec(0, rows=[{"mid_spread": None}]),
+                 _Spec(1, rows=[{"mid_spread": 0.3}])]
+        _, charts = _build(tmp_path, monkeypatch, _small(tmp_path, specs))
+        note = charts["who-mid"][1]["note"]
+        # More than one pair: plural nouns and verbs all through the sentence
+        assert ("2 pairs that paid or lost never have a mid spread and are not drawn."
+                in note)
+        assert "never has" not in note and "is not drawn" not in note
+
     def test_the_hours_chart_counts_every_hourly_row_once_with_its_pairs(self, fixture_page):
         _, charts, _ = fixture_page
         (bar,), kwargs = charts["who-hours"]
@@ -745,6 +757,18 @@ class TestSpreads:
         assert paid[index["under -0.20"]] + lost[index["under -0.20"]] == 1
         assert paid[index["1.00 or more"]] + lost[index["1.00 or more"]] == 2
         assert "1 pair that paid or lost has no value at its first hour" in kwargs["note"]
+
+    def test_the_note_agrees_with_the_count_of_pairs_with_no_value_at_the_first_hour(
+            self, tmp_path, monkeypatch):
+        specs = [_Spec(1, rows=[{"ask_spread": None}]),
+                 _Spec(0, rows=[{"ask_spread": None}]),
+                 _Spec(1, rows=[{"ask_spread": 0.3}])]
+        _, charts = _build(tmp_path, monkeypatch, _small(tmp_path, specs))
+        note = charts["spreads-ask"][1]["note"]
+        # More than one pair: plural nouns, verbs and pronoun all through the sentence
+        assert ("2 pairs that paid or lost have no value at their first hour and are not "
+                "drawn." in note)
+        assert "has no value" not in note and "value at its first hour" not in note
 
     def test_the_width_chart_puts_contract_a_and_b_side_by_side(self, fixture_page):
         _, charts, _ = fixture_page
