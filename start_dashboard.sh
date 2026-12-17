@@ -10,8 +10,9 @@
 # started; Scheduler, the live-defaults server's scheduler page, which starts
 # the scheduler and lists its runs; Data, eda_dashboard.html, which each
 # backtest rebuilds (or python3 -m kalshi_betting.eda); Pairs,
-# pair_data_page.html, the report on the pair database (until that file
-# exists, the tab shows a short note that there is no page yet); and Run, the
+# pair_data_page.html, the report on the pair database, which each backtest
+# also rebuilds (or python3 -m kalshi_betting.backtest --pair-data-only; until
+# that file exists, the tab shows a short note that there is no page yet); and Run, the
 # latest run's page, shown once a run starts. It opens the page in the
 # browser. The live-defaults server (kalshi_betting.defaults_server) serves
 # the pages the Trading, Scheduler and Run tabs show; it opens nothing

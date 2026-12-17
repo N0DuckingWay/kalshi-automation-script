@@ -32,10 +32,11 @@ Dependencies:
     column names and their meanings). plotly.graph_objects is imported inside
     the function that draws charts (_plotly) and pandas inside the one that
     works out the correlations (_correlation_grid), so importing this module
-    is quick. It imports neither eda nor the backtester nor any live module,
-    and nothing in the bot imports it yet. The live dashboard
-    (live_dashboard.py) serves the page this module writes, as its Pairs
-    tab, without importing this module.
+    is quick. It imports neither eda nor the backtester nor any live module.
+    Only backtest.py imports it, to build the page at the end of each backtest
+    and after --pair-data-only. The live dashboard (live_dashboard.py) serves
+    the page this module writes, as its Pairs tab, without importing this
+    module.
 
 Notes:
     - Three ways of counting come up. "Pair level" counts each pair once;
@@ -89,8 +90,10 @@ Notes:
       again after the tab has been hidden for
       config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS). It never builds the page
       or opens the pair database, and while there is no page file it shows
-      a short note that says so. Nothing in the bot calls build_pair_page()
-      yet.
+      a short note that says so. backtest.py calls build_pair_page() as
+      the last step of a full run and of --dashboard-only, and right after the
+      rebuild of --pair-data-only (skipped with --no-pair-page); nothing else
+      calls it.
 """
 import html
 import json
@@ -119,6 +122,7 @@ DATABASE_UNREADABLE = "The pair database could not be read ({reason})."
 CHARTS_UNAVAILABLE = "the chart library could not be loaded"
 SECTION_FAILED = "The {section} section could not be built ({reason})."
 NOT_AVAILABLE = "—"
+NOT_RECORDED = "not recorded"
 NO_CATEGORY = "No category listed"
 NOTHING_TO_DRAW = ("No pair has paid or lost yet, so there is nothing to draw here "
                    "(an impossible pair is left out).")
@@ -146,10 +150,15 @@ SEC_OVER_TIME, HEADING_OVER_TIME = "over-time", "Over time"
 SEC_COLUMNS, HEADING_COLUMNS = "columns", "Columns"
 SEC_CORRELATIONS, HEADING_CORRELATIONS = "correlations", "Correlations"
 
-# Meta counts the Overview lists besides pair_db.LEFT_OUT_KEYS: how many pairs
-# were stored in the opposite order from the backtest's raw list, and how many
-# settled contracts were grouped to look for pairs
-_EXTRA_META_KEYS = ("reordered_from_raw_list", "grouped_records")
+# The facts the Overview lists under "How the pairs were found", besides the
+# pairs left out (pair_db.LEFT_OUT_KEYS): how many pairs are stored in the
+# opposite order from the backtest's raw list, then what the build recorded
+# about where the pairs were looked for (pair_db.PROVENANCE_KEYS). Three of
+# those are text, not counts: the file of settled contracts, and the two UTC
+# times that file records (each is empty text when the file does not record it)
+_FOUND_KEYS = ("reordered_from_raw_list", *pair_db.PROVENANCE_KEYS)
+_FOUND_TEXT_KEYS = frozenset({"corpus_file"})
+_FOUND_TIME_KEYS = frozenset({"corpus_assembled_at", "archive_cutoff"})
 
 # ─── Chart looks ──────────────────────────────────────────────────────────────
 
@@ -731,13 +740,38 @@ def _meta_count(meta: dict[str, str], key: str) -> str:
         key (str): The fact to read.
 
     Returns:
-        str: The count with thousands separators; "not recorded" when the
+        str: The count with thousands separators; NOT_RECORDED when the
             key is missing or its text is not a whole number.
     """
     try:
         return f"{int(meta[key]):,}"
     except (KeyError, ValueError, TypeError):
-        return "not recorded"
+        return NOT_RECORDED
+
+
+def _meta_found(meta: dict[str, str], key: str) -> str:
+    """
+    Read one of the facts listed under "How the pairs were found" from the meta table's text.
+
+    Each is a count, a file name or a UTC time, and the same fact may be
+    missing, or empty text where the build could not record it, so each is
+    written in its own form and says NOT_RECORDED when it is not there.
+
+    Args:
+        meta (dict[str, str]): The meta table, key to value.
+        key (str): One of _FOUND_KEYS.
+
+    Returns:
+        str: A count with thousands separators, a UTC time written like every
+            other time on the page, or the stored text of a file name; or
+            NOT_RECORDED.
+    """
+    if key in _FOUND_TIME_KEYS:
+        # An empty time is "not known", never a time written as nothing
+        return _meta_time(meta, key) if meta.get(key) else NOT_RECORDED
+    if key in _FOUND_TEXT_KEYS:
+        return meta.get(key) or NOT_RECORDED
+    return _meta_count(meta, key)
 
 
 def _meta_time(meta: dict[str, str], key: str) -> str:
@@ -811,8 +845,8 @@ def _overview_section(ctx: _Build) -> str:
     # pair_db gives its key, so the page never words them a second time
     left_out = [[key.replace("_", " "), _meta_count(meta, key), pair_db.META_KEYS.get(key, "")]
                 for key in pair_db.LEFT_OUT_KEYS]
-    found = [[key.replace("_", " "), _meta_count(meta, key), pair_db.META_KEYS.get(key, "")]
-             for key in _EXTRA_META_KEYS]
+    found = [[key.replace("_", " "), _meta_found(meta, key), pair_db.META_KEYS.get(key, "")]
+             for key in _FOUND_KEYS]
     return (
         _note(OVERVIEW_INTRO)
         + _table(("Fact", "Value"), facts)
@@ -822,7 +856,11 @@ def _overview_section(ctx: _Build) -> str:
                 "of every share on this page and of the data a model is given.")
         + _table(("Left out", "Pairs", "What it counts"), left_out, numeric=(1,))
         + "<h3>How the pairs were found</h3>"
-        + _table(("Count", "Number", "What it counts"), found, numeric=(1,)))
+        + _note("These were recorded when the database was built: the file of settled "
+                "contracts the pairs were looked for in and when it was put together, how "
+                "many contracts and groups of them there were, and how many potential pairs "
+                "were found before any was left out.")
+        + _table(("Recorded fact", "Value", "What it is"), found))
 
 
 # ─── Who pays ─────────────────────────────────────────────────────────────────

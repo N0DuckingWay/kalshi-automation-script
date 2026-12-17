@@ -1398,18 +1398,24 @@ class TestPairsPageRoute(_FramedPageRoutes):
     route = "/pairs"
     name_in_config = "PAIR_DATA_PAGE_FILENAME"
     no_page_words = ("There is no Pairs page yet", config.PAIR_DATA_FILENAME,
-                     "build_pair_page()", "kalshi_betting/pair_page.py",
-                     "which nothing in the bot runs on its own yet",
+                     "python3 -m kalshi_betting.backtest",
+                     "python3 -m kalshi_betting.backtest --pair-data-only",
                      "reload the dashboard and choose the Pairs tab")
     other_route = "/eda"
     other_name_in_config = "EDA_DASHBOARD_FILENAME"
 
-    def test_the_note_names_no_command_that_does_not_exist(self, checkout):
-        # Only the builder's own name: the note offers no command line to run
+    def test_the_note_names_only_commands_that_exist(self, checkout):
+        # The note offers the backtest, which builds the page at its end, and the
+        # backtest's flag that rebuilds the database and then the page: both the
+        # command and the flag must be there in the backtest's own parser
+        from kalshi_betting import backtest  # here only, to read its options
+
         (checkout / config.PAIR_DATA_PAGE_FILENAME).unlink()
         body = _backtest("/pairs/").body
-        assert "python3" not in body
         assert "<title>No Pairs page yet</title>" in body
+        options = {option for action in backtest._build_parser()._actions
+                   for option in action.option_strings}
+        assert "--pair-data-only" in options and "--pair-data-only" in body
 
 
 # ---- the socket side --------------------------------------------------------------

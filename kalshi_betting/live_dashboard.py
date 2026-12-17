@@ -1746,18 +1746,20 @@ _NO_DATA_HTML = (
     "kalshi_betting.eda</code>; then choose the Data tab again.</p></body></html>")
 
 # What the Pairs tab shows while there is no page file. It says where the page
-# comes from (the pair database, by pair_page.build_pair_page) and that no part
-# of the bot runs that builder on its own yet. Its last words tell the reader to
-# reload the dashboard: the tab page loads the Pairs frame only on its first
-# visit and after it was emptied, so choosing the tab again would show the note
-# again
+# comes from (the end of each backtest, or a run of the backtest that only
+# rebuilds the pair database and then builds the page) and that the pair
+# database is what it reports on. Its last words tell the reader to reload the
+# dashboard: the tab page loads the Pairs frame only on its first visit and
+# after it was emptied, so choosing the tab again would show the note again
 _NO_PAIRS_HTML = (
     '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>No Pairs page yet</title>'
     f'</head><body style="font-family:{escape(_FONT)};color:{_INK};background:{_PLANE};'
-    'padding:24px"><p>There is no Pairs page yet. It is made from the pair database '
-    f"(<code>{escape(config.PAIR_DATA_FILENAME)}</code>) by <code>build_pair_page()</code> in "
-    "<code>kalshi_betting/pair_page.py</code>, which nothing in the bot runs on its own yet; "
-    "once a page has been made, reload the dashboard and choose the Pairs tab.</p></body></html>")
+    'padding:24px"><p>There is no Pairs page yet. It reports on the pair database '
+    f"(<code>{escape(config.PAIR_DATA_FILENAME)}</code>) and is built at the end of each "
+    "backtest (<code>python3 -m kalshi_betting.backtest</code>), or on its own, right after "
+    "the database is rebuilt, with <code>python3 -m kalshi_betting.backtest "
+    "--pair-data-only</code>; then reload the dashboard and choose the Pairs tab."
+    "</p></body></html>")
 
 
 # ---- the tab page ---------------------------------------------------------------

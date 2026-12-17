@@ -495,20 +495,94 @@ class TestOverview:
             assert row[1] == f"{int(fx.META_VALUES[key]):,}", key
             assert row[2] == pair_db.META_KEYS[key], key
 
-    def test_the_counts_that_are_not_pairs_left_out_are_in_a_table_of_their_own(
+    def test_how_the_pairs_were_found_lists_every_recorded_fact_with_its_meaning(
             self, fixture_page):
-        # reordered_from_raw_list and grouped_records are not pairs left out
-        # (the second counts settled contracts), so they are not in that table
+        # Not pairs left out (some count settled contracts or groups of them, one is
+        # a file name and two are times), so they have a table of their own: the
+        # reorder count, then every key the build records about where the pairs
+        # were looked for
         _, _, dom = fixture_page
         left_out = {row[0] for row in _table_after(dom, "Left out")[1:]}
-        table = _table_after(dom, "Count")
-        assert table[0] == ["Count", "Number", "What it counts"]
-        keys = ["reordered_from_raw_list", "grouped_records"]
+        table = _table_after(dom, "Recorded fact")
+        assert table[0] == ["Recorded fact", "Value", "What it is"]
+        keys = ["reordered_from_raw_list", *pair_db.PROVENANCE_KEYS]
+        assert len(keys) == 10
         assert [row[0] for row in table[1:]] == [k.replace("_", " ") for k in keys]
         assert not left_out & {row[0] for row in table[1:]}
+        shown = {"corpus_file": fx.META_VALUES["corpus_file"],
+                 "corpus_assembled_at": "2025-07-01 11:40 UTC",
+                 "archive_cutoff": "2025-05-01 00:00 UTC"}
         for key, row in zip(keys, table[1:], strict=True):
-            assert row[1] == f"{int(fx.META_VALUES[key]):,}", key
+            # A file name as stored, a time written like every other, else a count
+            expected = shown.get(key) or f"{int(fx.META_VALUES[key]):,}"
+            assert row[1] == expected, key
             assert row[2] == pair_db.META_KEYS[key], key
+
+    def test_the_recorded_facts_are_all_the_databases_provenance_keys_and_one_more(self):
+        # A key the build starts recording is shown here or the test says so; the
+        # three that are text are a file name and two times, every other is a count
+        assert pair_page._FOUND_KEYS == ("reordered_from_raw_list", *pair_db.PROVENANCE_KEYS)
+        text = pair_page._FOUND_TEXT_KEYS | pair_page._FOUND_TIME_KEYS
+        assert text == {"corpus_file", "corpus_assembled_at", "archive_cutoff"}
+        assert text <= set(pair_db.PROVENANCE_KEYS)
+
+    def test_the_value_column_is_not_right_aligned(self, fixture_page):
+        # A file name and two times sit in it beside counts, so it is left-aligned
+        text, _, _ = fixture_page
+        start = text.index("<th>Recorded fact</th>")
+        table = text[text.rindex("<table", 0, start):text.index("</table>", start)]
+        assert "class=num" not in table
+
+    @pytest.mark.parametrize("key", ["corpus_file", "corpus_assembled_at", "archive_cutoff"])
+    @pytest.mark.parametrize("how", ["empty", "missing"])
+    def test_a_text_fact_the_build_could_not_record_reads_not_recorded(
+            self, tmp_path, monkeypatch, pair_data_db, key, how):
+        conn = sqlite3.connect(pair_data_db)
+        with conn:
+            if how == "empty":
+                conn.execute("UPDATE meta SET value = '' WHERE key = ?", (key,))
+            else:
+                conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+        conn.close()
+        text, _ = _build(tmp_path, monkeypatch, pair_data_db)
+        by_key = {row[0]: row[1] for row in _table_after(_Dom(text), "Recorded fact")[1:]}
+        assert by_key[key.replace("_", " ")] == "not recorded"
+
+    def test_a_count_that_is_missing_or_not_a_number_reads_not_recorded_here_too(
+            self, tmp_path, monkeypatch, pair_data_db):
+        conn = sqlite3.connect(pair_data_db)
+        with conn:
+            conn.execute("DELETE FROM meta WHERE key = 'candle_fill_failures'")
+            conn.execute("UPDATE meta SET value = 'many' WHERE key = 'groups'")
+        conn.close()
+        text, _ = _build(tmp_path, monkeypatch, pair_data_db)
+        by_key = {row[0]: row[1] for row in _table_after(_Dom(text), "Recorded fact")[1:]}
+        assert by_key["candle fill failures"] == "not recorded"
+        assert by_key["groups"] == "not recorded"
+        # The others are untouched
+        assert by_key["potential pairs"] == f"{int(fx.META_VALUES['potential_pairs']):,}"
+
+    def test_a_corpus_time_that_is_not_a_time_is_shown_as_stored(
+            self, tmp_path, monkeypatch, pair_data_db):
+        conn = sqlite3.connect(pair_data_db)
+        with conn:
+            conn.execute("UPDATE meta SET value = 'last Tuesday' WHERE key = 'archive_cutoff'")
+        conn.close()
+        text, _ = _build(tmp_path, monkeypatch, pair_data_db)
+        by_key = {row[0]: row[1] for row in _table_after(_Dom(text), "Recorded fact")[1:]}
+        assert by_key["archive cutoff"] == "last Tuesday"
+
+    def test_a_hostile_corpus_file_name_is_shown_as_text(self, tmp_path, monkeypatch,
+                                                         pair_data_db):
+        evil = "<script>alert(1)</script>.jsonl.gz"
+        conn = sqlite3.connect(pair_data_db)
+        with conn:
+            conn.execute("UPDATE meta SET value = ? WHERE key = 'corpus_file'", (evil,))
+        conn.close()
+        text, _ = _build(tmp_path, monkeypatch, pair_data_db)
+        assert evil not in text
+        by_key = {row[0]: row[1] for row in _table_after(_Dom(text), "Recorded fact")[1:]}
+        assert by_key["corpus file"] == evil
 
     def test_the_overview_opens_by_saying_what_a_pair_and_an_hourly_row_are(self, fixture_page):
         text, _, _ = fixture_page
@@ -2051,11 +2125,15 @@ class TestIsolation:
             if path.name == "pair_page.py":
                 continue
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
-                        name.split(".")[-1] == "pair_page" or name == "pair_page"
-                        for name in self._names(node)):
+                # "from . import pair_page" names it among the imported names,
+                # "from .pair_page import build_pair_page" in the module's own name
+                named = self._names(node) if isinstance(node, (ast.Import, ast.ImportFrom)) else []
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    named = [*named, node.module]
+                if any(name.split(".")[-1] == "pair_page" for name in named):
                     importers.add(path.name)
-        assert importers <= {"backtest.py"}, importers
+        # backtest.py builds the page at the end of each backtest; nothing else may
+        assert importers == {"backtest.py"}, importers
 
 
 # ─── Files ────────────────────────────────────────────────────────────────────

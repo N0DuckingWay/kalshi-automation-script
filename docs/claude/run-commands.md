@@ -442,7 +442,8 @@ python3 -m kalshi_betting.backtest --sell-workers 4
 # dashboard step. --sell-workers applies. The flags that shape a run (--start-date, --balance,
 # --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep, the scheduled-close, stale-quote, volume-cap and "Skip if closing
-# within" flags, --no-pair-data and --pair-data-only) are refused with it (exit 2). A missing file exits 2, a damaged one 1
+# within" flags, --no-pair-data and --pair-data-only) are refused with it (exit 2). It ends by
+# building the Data page, then the Pairs page, as a full run does (--no-eda and --no-pair-page skip them). A missing file exits 2, a damaged one 1
 # (a file saved in an earlier format, before the one Rebalance family, before the live category filter became a list of categories to exclude, before per-category k's
 # results were saved or before each trade recorded the moment it paid out, counts as damaged: run the backtest again)
 python3 -m kalshi_betting.backtest --dashboard-only
@@ -472,6 +473,17 @@ python3 -m kalshi_betting.backtest --dashboard-only --accept-changed-simulator
 python3 -m kalshi_betting.backtest --no-eda
 python3 -m kalshi_betting.backtest --dashboard-only --no-eda
 
+# A backtest (or a --dashboard-only rebuild, or a --pair-data-only run) without building the
+# Pairs page at its end. By default the Pairs page (pair_data_page.html, the report on the pair
+# database that the live dashboard's Pairs tab shows) is built last, after the Data page, from
+# the pair database as it is then (a full run has just rebuilt it unless --no-pair-data), and
+# drawn with the run's own k (a --dashboard-only rebuild: the saved run's k; --pair-data-only:
+# config.TIME_SERIES_INTERVAL_PROB_DISCOUNT). It reads the database read-only and takes seconds
+# on the real one (about 9 s, measured 2026-12-17). A failure there is one WARNING and changes
+# neither the exit code nor the pages built before it; with no database the page says so
+python3 -m kalshi_betting.backtest --no-pair-page
+python3 -m kalshi_betting.backtest --dashboard-only --no-pair-page
+
 # A backtest without rebuilding the pair database (pair_data.sqlite in the repo root,
 # config.PAIR_DATA_FILE: every potential time-series pair settled since 2024-01-01,
 # config.PAIR_DATA_START_DATE, one row per pair per hour; see
@@ -495,10 +507,12 @@ python3 -m kalshi_betting.backtest --no-pair-data
 
 # Rebuild the pair database and stop: builds the two clients, reads Kalshi's series listing and
 # the fee multipliers as a full run does, rebuilds the database and exits — no account read, no
-# depth model, no backtest, no saved inputs, no page. Exits 0 when the database was written and 1
+# depth model, no backtest, no saved inputs, no backtest page and no Data page, but then the
+# Pairs page, built from the database just written (--no-pair-page skips it; the other pages are
+# left as they were). Exits 0 when the database was written and 1
 # (with "backtest: the pair database was not rebuilt; kalshi_backtest.log says why") when it was
 # not. It always covers every market settled since 2024-01-01; --no-cache is the only other flag
-# it uses (it puts the list's markets together again and fetches their candles again, as above),
+# it uses besides --no-pair-page (it puts the list's markets together again and fetches their candles again, as above),
 # and every other run flag (--start-date, --balance, the sweep flags) is still checked for a valid
 # value first, as on a full run (a bad one is exit 2), then ignored. Not with --no-pair-data or
 # --dashboard-only (exit 2)
@@ -552,8 +566,8 @@ python3 -m kalshi_betting.scheduler
 # the scheduler and lists its runs),
 # Data, eda_dashboard.html (what backtest_cache/ holds, rebuilt at the end of each
 # backtest), Pairs, pair_data_page.html (the report on the pair database, which
-# pair_page.build_pair_page writes; nothing in the bot runs that on its own yet, so the tab
-# shows a short note until a page has been made), and Run, the latest run's page, shown
+# pair_page.build_pair_page writes, at the end of each backtest or after --pair-data-only; the
+# tab shows a short note until a page has been made), and Run, the latest run's page, shown
 # once a run starts. The Trading tab opens
 # on the live defaults in force (an outdated file's values in their new form; with none
 # saved, the seed values); its dropdowns, the backtest bar's fourteen settings, propose other
