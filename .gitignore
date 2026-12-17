@@ -33,6 +33,12 @@ backtest_dashboard*.html
 # The exploratory Data page (config.EDA_DASHBOARD_FILENAME): rebuilt by
 # `python3 -m kalshi_betting.eda` and at the end of each backtest
 eda_dashboard.html
+# The Pairs page (config.PAIR_DATA_PAGE_FILENAME), which pair_page.build_pair_page
+# writes to explore the pair database, and the temporary file it is written to
+# before it is renamed into place (".pair_data_page.html.<process id>.tmp"); a
+# write stopped part way can leave one behind
+/pair_data_page.html
+/.pair_data_page.html.*.tmp
 # The dashboard's chunk files (config.DASHBOARD_FILES_DIRNAME): every scenario's
 # chunk but the run's own, and the Sell select's, one folder per build, kept
 # beside the page

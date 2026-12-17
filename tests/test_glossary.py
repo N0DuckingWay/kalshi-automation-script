@@ -11,8 +11,10 @@ Purpose:
     figures and the Rebalance wait match config's, the Rebalance, Min. price
     movement and "Rebalance until" entries sit after Size cap on the backtest
     page alone, the Per-category k entry sits just before Spread band on the
-    backtest page alone and names what it holds, and the module imports only
-    the standard library.
+    backtest page alone and names what it holds, the Pairs page lists the five
+    terms it shares with the others and the terms of its own, its Quote age
+    entry names config's limit, and the module imports only the standard
+    library.
 """
 
 import ast
@@ -38,7 +40,9 @@ class TestTerms:
         assert len(names) == len(set(names))
 
     def test_the_dictionary_stays_brief(self):
-        assert 15 <= len(glossary.TERMS) <= 35
+        # Room for the three pages' terms together: the backtest page's, the
+        # Data page's and the Pairs page's
+        assert 15 <= len(glossary.TERMS) <= 60
 
     def test_the_renamed_terms_are_named_as_asked(self):
         names = {entry[0] for entry in glossary.TERMS}
@@ -126,6 +130,12 @@ class TestTerms:
         assert any(abs(move - 0.10) < config.PRICE_EPSILON
                    for move in config.MIN_PRICE_MOVES)
 
+    def test_the_quote_age_entry_names_the_limit_config_holds(self):
+        # The entry types out the 168 hours (this module imports only the
+        # standard library), so config's limit and the entry move together
+        text = {t: m for t, m, _, _ in glossary.TERMS}["Quote age"]
+        assert f"more than {config.PAIR_FEATURE_MAX_CARRY_HOURS} hours old" in text
+
 
 class TestPages:
     def test_a_page_lists_only_its_own_terms(self):
@@ -146,6 +156,56 @@ class TestPages:
         assert "Favourite–longshot gap" not in backtest
         assert "Brier score" in backtest and "Brier score" in data
 
+    def test_the_pairs_page_lists_its_five_shared_terms_and_its_own(self):
+        pairs = [t for t, _, _ in glossary.terms_for(glossary.PAGE_PAIRS)]
+        # The five terms it shares with the other pages, in the order the
+        # dictionary lists them
+        shared = ["Time-series pair", "Ladder / cross-event pair", "In-between outcome",
+                  "Mid spread", "k"]
+        assert [t for t in pairs if t in shared] == shared
+        # The terms tagged for it alone, in display order
+        own = ["Contract A and contract B", "Pair paid", "Share paid", "Impossible pair",
+               "Hourly row", "Ask spread and bid spread", "Bid-ask width", "Quote age",
+               "Open interest", "Hours to deadline", "Buyable", "Correlation"]
+        assert [t for t in pairs if t not in shared] == own
+        pages = {entry[0]: entry[3] for entry in glossary.TERMS}
+        for name in own:
+            assert pages[name] == (glossary.PAGE_PAIRS,), name
+        # The shared five are shown on all three pages
+        for name in shared:
+            assert set(pages[name]) == set(glossary.PAGES), name
+
+    def test_the_pairs_page_shows_none_of_the_other_pages_own_terms(self):
+        pairs = {t for t, _, _ in glossary.terms_for(glossary.PAGE_PAIRS)}
+        others = ({t for t, _, _ in glossary.terms_for(glossary.PAGE_BACKTEST)}
+                  | {t for t, _, _ in glossary.terms_for(glossary.PAGE_DATA)})
+        # Only the five shared terms appear on the Pairs page and another page
+        assert pairs & others == {"Time-series pair", "Ladder / cross-event pair",
+                                  "In-between outcome", "Mid spread", "k"}
+        assert "Sharpe ratio" not in pairs and "Share settled Yes" not in pairs
+        assert "Share paid" not in others and "Correlation" not in others
+
+    def test_the_other_two_pages_gain_none_of_the_pairs_pages_own_terms(self):
+        own = {entry[0] for entry in glossary.TERMS if entry[3] == (glossary.PAGE_PAIRS,)}
+        assert len(own) == 12
+        for page in (glossary.PAGE_BACKTEST, glossary.PAGE_DATA):
+            assert not own & {t for t, _, _ in glossary.terms_for(page)}, page
+
+    def test_the_backtest_and_data_pages_keep_the_terms_they_had(self):
+        # Adding the Pairs page changed neither page's list: 32 terms on the
+        # backtest page and 13 on the Data page, as before
+        assert len(glossary.terms_for(glossary.PAGE_BACKTEST)) == 32
+        assert len(glossary.terms_for(glossary.PAGE_DATA)) == 13
+
+    def test_the_pairs_page_section_lists_its_terms(self):
+        section = glossary.terms_section_html(glossary.PAGE_PAIRS)
+        assert section.count(f'id="{glossary.TERMS_ANCHOR}"') == 1
+        assert section.count("<tr><td") == len(glossary.terms_for(glossary.PAGE_PAIRS))
+        assert "Share paid" in section and "Hourly row" in section
+        assert "Sharpe ratio" not in section and "Share settled Yes" not in section
+        link = glossary.terms_link_html(glossary.PAGE_PAIRS)
+        assert f'href="#{glossary.TERMS_ANCHOR}"' in link and ">Terms</a>" in link
+
     def test_display_order_follows_the_tuple(self):
         names = [t for t, _, _ in glossary.terms_for(glossary.PAGE_BACKTEST)]
         order = [entry[0] for entry in glossary.TERMS if entry[0] in names]
@@ -156,6 +216,13 @@ class TestPages:
     def test_an_unknown_page_is_refused(self, call):
         with pytest.raises(ValueError):
             call("elsewhere")
+
+    @pytest.mark.parametrize("call", [glossary.terms_for, glossary.terms_link_html,
+                                      glossary.terms_section_html])
+    def test_the_three_pages_are_accepted(self, call):
+        assert glossary.PAGES == ("backtest", "data", "pairs")
+        for page in glossary.PAGES:
+            assert call(page)
 
 
 class TestRendering:
