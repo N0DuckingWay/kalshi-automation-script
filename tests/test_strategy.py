@@ -28,6 +28,8 @@ from kalshi_betting import (
     dashboard,
     historical,
     main,
+    pair_db,
+    pair_features,
     scanner,
     seller,
     strategy,
@@ -2664,6 +2666,173 @@ def _names_used(source: str) -> set[str]:
     return named
 
 
+def _candle_window_problems(source: str) -> list[str]:
+    """
+    Where a backtester source breaks the one window rule for its candle requests.
+
+    The rule is one module-level function, _candles_in_window, which keeps a
+    candle when open_ts <= candle["ts"] <= close_ts (a candle's "ts" is the
+    end of its hour). The backtest's candle worker (_fetch_projected_candles)
+    applies it to what fetch_candlesticks returned, with the request's own
+    window, before it checks or projects any candle; the pair database's
+    candle reader (potential_pairs' candles_for) applies it to its read
+    before it returns a candle; and the pair database's candle fill
+    (_cache_one_candle_series), the only other function in backtester.py
+    that calls fetch_candlesticks, keeps no candle: it returns only whether
+    its read, cut to its request's window by the same rule, holds any. None
+    of the three reads a candle's "ts" itself. No function hands
+    fetch_candlesticks on uncalled.
+
+    Args:
+        source (str): backtester.py's source, or a changed copy of it.
+
+    Returns:
+        list[str]: One sentence per problem; empty when there is none.
+    """
+    problems: list[str] = []
+    tree = ast.parse(source)
+
+    def callee(call: ast.Call) -> str | None:
+        """The called name, bare or as an attribute."""
+        fn = call.func
+        return fn.id if isinstance(fn, ast.Name) else getattr(fn, "attr", None)
+
+    parent: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[id(child)] = node
+    # The innermost function each node is in: ast.walk visits a function
+    # before any function nested in it, so the nested one is written last
+    owner: dict[int, str] = {}
+    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    for func in funcs:
+        for node in ast.walk(func):
+            owner[id(node)] = func.name
+    defs: dict[str, list] = {}
+    for func in funcs:
+        defs.setdefault(func.name, []).append(func)
+
+    def own_calls(name: str, called: str) -> list[ast.Call]:
+        """The calls to `called` whose innermost function is the one named `name`."""
+        return [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                and callee(n) == called and owner.get(id(n)) == name]
+
+    def reads_ts(name: str) -> bool:
+        """Whether the function named `name` itself names the string "ts"."""
+        return any(isinstance(n, ast.Constant) and n.value == "ts"
+                   and owner.get(id(n)) == name for n in ast.walk(tree))
+
+    def bound_name(call: ast.Call) -> str | None:
+        """The one name a plain assignment binds from this call."""
+        assign = parent.get(id(call))
+        if (isinstance(assign, ast.Assign) and len(assign.targets) == 1
+                and isinstance(assign.targets[0], ast.Name)):
+            return assign.targets[0].id
+        return None
+
+    # The rule: one definition, at module level, both ends kept
+    top = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+           and n.name == "_candles_in_window"]
+    rules = defs.get("_candles_in_window", [])
+    if len(rules) != 1 or len(top) != 1:
+        problems.append(f"_candles_in_window has {len(rules)} definitions, "
+                        f"{len(top)} of them at module level")
+    else:
+        tests = [ast.unparse(n) for n in ast.walk(rules[0]) if isinstance(n, ast.Compare)]
+        if tests != ["open_ts <= candle['ts'] <= close_ts"]:
+            problems.append(f"the window rule tests {tests}")
+
+    # Who reads fetch_candlesticks, and that nothing hands it on uncalled
+    fetches = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+               and callee(n) == "fetch_candlesticks"]
+    readers = sorted({owner.get(id(call), "<module>") for call in fetches})
+    if readers != ["_cache_one_candle_series", "_fetch_projected_candles", "candles_for"]:
+        problems.append(f"fetch_candlesticks is called by {readers}")
+    for node in ast.walk(tree):
+        named = (node.id if isinstance(node, ast.Name)
+                 else node.attr if isinstance(node, ast.Attribute) else None)
+        if named == "fetch_candlesticks" and not (
+                isinstance(parent.get(id(node)), ast.Call)
+                and parent[id(node)].func is node):
+            problems.append(f"fetch_candlesticks is handed on uncalled at line {node.lineno}")
+
+    # The fill keeps no candle and counts only its window: its read, cut by
+    # the rule to its request's window, is returned only as bool(...)
+    fill = "_cache_one_candle_series"
+    reads = own_calls(fill, "fetch_candlesticks")
+    trims = own_calls(fill, "_candles_in_window")
+    if len(reads) != 1 or len(trims) != 1:
+        problems.append(f"the candle fill does not read once and trim once (calls: "
+                        f"fetch_candlesticks {len(reads)}, _candles_in_window {len(trims)})")
+    else:
+        [read], [trim] = reads, trims
+        if not trim.args or trim.args[0] is not read or trim.keywords or [
+                ast.unparse(a) for a in trim.args[1:]] != ["request.open_ts",
+                                                           "request.close_ts"]:
+            problems.append(f"the candle fill trims {ast.unparse(trim)}, not its read "
+                            "over its request's window")
+        wrapper = parent.get(id(trim))
+        if not (isinstance(wrapper, ast.Call) and callee(wrapper) == "bool"
+                and wrapper.args == [trim] and not wrapper.keywords
+                and isinstance(parent.get(id(wrapper)), ast.Return)):
+            problems.append("the candle fill keeps the candles it read")
+    if reads_ts(fill):
+        problems.append("the candle fill reads a candle's ts itself")
+
+    # The worker: the rule over the read itself, with the request's window,
+    # bound to the one name its check and its projection read
+    worker = "_fetch_projected_candles"
+    reads = own_calls(worker, "fetch_candlesticks")
+    trims = own_calls(worker, "_candles_in_window")
+    if len(reads) != 1 or len(trims) != 1:
+        problems.append(f"the worker does not read once and trim once (calls: "
+                        f"fetch_candlesticks {len(reads)}, _candles_in_window {len(trims)})")
+    else:
+        [read], [trim] = reads, trims
+        if not trim.args or trim.args[0] is not read or trim.keywords or [
+                ast.unparse(a) for a in trim.args[1:]] != ["open_ts", "close_ts"]:
+            problems.append(f"the worker trims {ast.unparse(trim)}, not its read "
+                            "over open_ts to close_ts")
+        kept = bound_name(trim)
+        assigned = [n for n in ast.walk(tree) if isinstance(n, ast.Name)
+                    and isinstance(n.ctx, ast.Store) and owner.get(id(n)) == worker
+                    and n.id == kept]
+        users = own_calls(worker, "check_candles") + own_calls(worker, "_project_candles")
+        if kept is None or len(assigned) != 1 or len(users) != 2 or any(
+                not use.args or not isinstance(use.args[0], ast.Name)
+                or use.args[0].id != kept for use in users):
+            problems.append("the worker's check and projection do not read the trimmed "
+                            "candles")
+    if reads_ts(worker):
+        problems.append("the worker reads a candle's ts itself")
+
+    # The pair database's reader: the rule over its read, and only the
+    # trimmed candles returned
+    reader = "candles_for"
+    reads = own_calls(reader, "fetch_candlesticks")
+    trims = own_calls(reader, "_candles_in_window")
+    if len(reads) != 1 or len(trims) != 1:
+        problems.append(f"the reader does not read once and trim once (calls: "
+                        f"fetch_candlesticks {len(reads)}, _candles_in_window {len(trims)})")
+    else:
+        [read], [trim] = reads, trims
+        got = bound_name(read)
+        if got is None or trim.keywords or [ast.unparse(a) for a in trim.args] != [
+                got, "request.open_ts", "request.close_ts"]:
+            problems.append(f"the reader trims {ast.unparse(trim)}, not its read over "
+                            "its request's window")
+        kept = bound_name(trim)
+        returns = [n for n in ast.walk(tree) if isinstance(n, ast.Return)
+                   and owner.get(id(n)) == reader and n.value is not None]
+        returned = {sub.id for ret in returns for sub in ast.walk(ret.value)
+                    if isinstance(sub, ast.Name)}
+        if kept is None or kept not in returned or got in returned:
+            problems.append("the reader returns candles it did not trim")
+    if reads_ts(reader):
+        problems.append("the reader reads a candle's ts itself")
+    return problems
+
+
 def _kelly_fraction_at(pair, price_a: float, price_b: float) -> float:
     """Uncapped Kelly fraction for a pair priced at (price_a, price_b).
 
@@ -3032,7 +3201,9 @@ class TestTimeSeriesKellyParity:
         # one enrichment wrote on the pair (scanner.pair_mid_spread); enrichment,
         # the backtest's candidates and Kelly gate, the k-hat calibration, and
         # the dashboard's scatter and spread calibration work it out with
-        # config.time_series_mid_spread, the one definition
+        # config.time_series_mid_spread, the one definition, and so does the
+        # pair database's hourly table (pair_features), for both of its mid
+        # spreads
         assert _function_calls(strategy, "_kelly_p_at", "pair_mid_spread")
         assert _function_calls(strategy, "compute_trade", "pair_mid_spread")
         for module, func in ((scanner, "_enrich_pair"), (backtester, "_candidate_pair"),
@@ -3130,6 +3301,14 @@ class TestTimeSeriesKellyParity:
             ("dashboard", "_kelly_fraction"): [["pA", "nA", "pB", "nB"]],
             ("dashboard", "_entry_mid_spread"): [["t.entry_pA", "t.entry_nA", "t.entry_pB",
                                                   "t.entry_nB"]],
+            # The pair database's mid spread, at each hour and one window
+            # earlier, on the real YES bids (a NO ask of 1 minus each) ...
+            ("pair_features", "_pair_spreads"): [["qa.yes_ask", "1.0 - qa.yes_bid",
+                                                  "qb.yes_ask", "1.0 - qb.yes_bid"]],
+            # ... and its gate_mid_spread on the NO asks as the candles store
+            # them, as the backtest's Kelly gate reads them
+            ("pair_features", "snapshot_columns"): [["qa.yes_ask", "qa.no_ask", "qb.yes_ask",
+                                                     "qb.no_ask"]],
         }
 
     def test_ast_compute_trade_prices_through_kelly_helper(self):
@@ -3314,6 +3493,12 @@ class TestTimeSeriesKellyParity:
         # exactly that divergence.
         assert _function_calls(scanner, "deadline_profile", "_deciding_field")
         assert _function_calls(scanner, "deadline_phrasing", "_deciding_field")
+        # The pair database's two filters read a market's wording through
+        # the pair finder's own field extraction, so the exact test agrees
+        # with the pair finder and the download filter drops only a market
+        # the pair finder would refuse
+        assert _function_calls(backtester, "_could_ever_pair", "_deadline_profile_dict")
+        assert _function_calls(backtester, "_could_pair_exactly", "_deadline_profile_dict")
 
     def test_ast_cumulative_deadline_pair_is_defined_through_refusal(self):
         # DR-72: cumulative_deadline_pair() is `deadline_pair_refusal(...) is
@@ -3364,6 +3549,40 @@ class TestTimeSeriesKellyParity:
         # _extract_pairs formed.
         assert _function_calls(backtester, "_find_entry", "same_event_ladder")
         assert _function_calls(backtester, "_find_entry", "_stated_deadline_dict")
+        # The pair database's contracts carry the deadline the same reader
+        # reads (backtester._potential_leg, which potential_pairs builds
+        # every contract with), over the same profile
+        assert _function_calls(backtester, "_potential_leg", "_stated_deadline_dict")
+        assert _function_calls(backtester, "_potential_leg", "_deadline_profile_dict")
+        assert _function_calls(backtester, "potential_pairs", "_potential_leg")
+        # The pair database orders a pair's two contracts through the same
+        # helper (pair_features.stated_order only reshapes its answer, and
+        # pair_columns checks a pair's order with it), so a stored pair's A
+        # and B are the ones the bot would trade. Its writer orders every
+        # potential pair with stated_order, never by its own comparison
+        assert _function_calls(pair_features, "stated_order", "same_event_ladder")
+        assert _function_calls(pair_features, "pair_columns", "stated_order")
+        assert _function_calls(pair_db, "_ordered_pairs", "stated_order")
+        assert _function_calls(pair_db, "write_pair_data", "_ordered_pairs")
+        # Every reader of the shared order, anywhere in the package: the two
+        # finders and the entry step, the cross-event check, the held-pair
+        # reader and the pair database. A new reader is added here on purpose
+        import pkgutil
+
+        import kalshi_betting
+        readers = set()
+        for name in sorted(m.name for m in pkgutil.iter_modules(kalshi_betting.__path__)):
+            module = importlib.import_module(f"kalshi_betting.{name}")
+            for node in ast.walk(ast.parse(inspect.getsource(module))):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _calls_to(
+                        node, "same_event_ladder"):
+                    readers.add((name, node.name))
+        assert readers == {("scanner", "find_time_series_pairs"),
+                           ("scanner", "cross_event_deadline_check"),
+                           ("scanner", "held_pair_kind"),
+                           ("backtester", "_extract_pairs"),
+                           ("backtester", "_find_entry"),
+                           ("pair_features", "stated_order")}
 
     def test_ast_every_finder_checks_cross_event_stated_deadlines_one_way(self):
         # SW-09: a cross-event pair is checked against the deadlines its
@@ -3666,9 +3885,14 @@ class TestTimeSeriesKellyParity:
         # close only, never the realized one: see the pin below
         assert readers == {"_find_entry", "_simulate_at_discount", "_apply_scheduled_closes",
                            "_buy_rule_close"}
+        # ... and neither does the pair database's list, which orders a pair
+        # on its stated deadlines and ends its rows at the first of the
+        # recorded closes and settlements
         for name in ("_can_ever_enter", "_checkpoint_floor", "_fetch_candles_parallel",
                      "_candle_window_open", "_extract_pairs", "_attach_leg_quotes",
-                     "_leg_quotes", "_prepare_candidates"):
+                     "_leg_quotes", "_prepare_candidates", "_search_settled_pairs",
+                     "_candle_request", "_fill_candle_cache", "_potential_leg",
+                     "potential_pairs"):
             assert not _calls_to(functions[name], "_maturity_close"), name
         # The private key is read by _maturity_close and written only by
         # _write_scheduled_close (and popped with the switch off)
@@ -3690,6 +3914,11 @@ class TestTimeSeriesKellyParity:
         # The rule is the one market_details defines
         assert _function_calls(backtester, "_write_scheduled_close", "scheduled_close")
         assert _function_calls(backtester, "_prepare_candidates", "load_close_rules")
+        # The rules are learned for the backtest only, after the pair search
+        # both lists share
+        assert not _function_calls(backtester, "_search_settled_pairs", "load_close_rules")
+        assert not _function_calls(backtester, "potential_pairs", "load_close_rules")
+        assert not _function_calls(backtester, "potential_pairs", "_apply_scheduled_closes")
 
     def test_ast_the_buy_rule_never_reads_the_recorded_close(self):
         # "Skip if closing within" judges a settled market on its scheduled
@@ -3738,16 +3967,23 @@ class TestTimeSeriesKellyParity:
         assert _calls_to(counted, "_maturity_close") == scheduled_only
 
     def test_ast_the_backtest_looks_for_time_series_pairs_only(self):
-        # The backtest finds no same-title pairs: _prepare_candidates groups
-        # the settled markets once, on the time-series key, and extracts pairs
-        # from that one grouping in one _extract_pairs call
+        # The backtest finds no same-title pairs: its pair search
+        # (_search_settled_pairs, which the pair database's list shares)
+        # groups the settled markets once, on the time-series key, and
+        # extracts pairs from that one grouping in one _extract_pairs call
         tree = ast.parse(inspect.getsource(backtester))
-        prepare = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
-                       and node.name == "_prepare_candidates")
-        [extract] = _calls_to(prepare, "_extract_pairs")
-        [grouping] = _calls_to(prepare, "_group_by_normalized_title")
+        defs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        search = defs["_search_settled_pairs"]
+        [extract] = _calls_to(search, "_extract_pairs")
+        [grouping] = _calls_to(search, "_group_by_normalized_title")
         assert grouping.lineno < extract.lineno
         assert [ast.unparse(arg) for arg in extract.args] == ["ts_groups"]
+        # Both pair lists go through that one search, once each, and neither
+        # groups or pairs on its own
+        for caller in ("_prepare_candidates", "potential_pairs"):
+            assert len(_calls_to(defs[caller], "_search_settled_pairs")) == 1, caller
+            assert not _calls_to(defs[caller], "_extract_pairs"), caller
+            assert not _calls_to(defs[caller], "_group_by_normalized_title"), caller
         # ... and nothing in the backtester names the same-title search, its
         # close gate, its sport and competition check, the series_labels
         # filing that check read the /series listing through, or the
@@ -3869,6 +4105,89 @@ class TestTimeSeriesKellyParity:
         for name, mutant in mutants.items():
             assert mutant != source, name
             assert _series_listing_problems(mutant), name
+
+    def test_ast_every_candle_request_keeps_only_its_own_window(self):
+        # One window rule, shared: the backtest's candle worker and the pair
+        # database's candle reader both keep a request's candles through
+        # backtester._candles_in_window (both ends kept), right after the
+        # read and before anything uses them, and neither tests a candle's
+        # "ts" itself; the candle fill, the only other reader in
+        # backtester.py, keeps none and counts only its window's
+        # (_candle_window_problems)
+        assert _candle_window_problems(inspect.getsource(backtester)) == []
+
+    def test_ast_the_window_check_catches_its_mutants(self):
+        # The check above, run on changed copies of backtester.py: each
+        # keeps a candle outside a request's window, tests the window a
+        # second way, or adds a reader the rule does not cover
+        source = inspect.getsource(backtester)
+        trim = ("    full = _candles_in_window(\n"
+                "        fetch_candlesticks(hist_client, ticker, open_ts, close_ts, use_cache,"
+                " **endpoint),\n"
+                "        open_ts, close_ts)\n")
+        whole = ("    full = fetch_candlesticks(hist_client, ticker, open_ts, close_ts,"
+                 " use_cache, **endpoint)\n")
+        project = ("    return _project_candles(full, window_open=open_ts,"
+                   " market_open=market_open)\n")
+        rule = '    return [candle for candle in candles if open_ts <= candle["ts"] <= close_ts]\n'
+        read = "            kept = _candles_in_window(candles, request.open_ts, request.close_ts)\n"
+        returned = "        return kept or None\n"
+        fill = ("    return bool(_candles_in_window(\n"
+                "        fetch_candlesticks(hist_client, request.ticker, request.open_ts,\n"
+                "                           request.close_ts, use_cache, **request.endpoint()),\n"
+                "        request.open_ts, request.close_ts))\n")
+        fill_whole = ("    return bool(fetch_candlesticks(hist_client, request.ticker,"
+                      " request.open_ts,\n"
+                      "                                   request.close_ts, use_cache,"
+                      " **request.endpoint()))\n")
+        for text in (trim, project, rule, read, returned, fill):
+            assert source.count(text) == 1, text
+        mutants = {
+            "the worker keeps the whole file": source.replace(trim, whole),
+            "the worker checks the whole file and projects the window": source.replace(
+                trim, whole).replace(project, project.replace(
+                    "_project_candles(full,",
+                    "_project_candles(_candles_in_window(full, open_ts, close_ts),")),
+            "the worker's window turned round": source.replace(
+                trim, trim.replace("        open_ts, close_ts)\n",
+                                   "        close_ts, open_ts)\n")),
+            "the worker cuts its window a second way": source.replace(
+                trim, trim + '    full = [c for c in full if c["ts"] > open_ts]\n'),
+            "the reader filters by itself": source.replace(
+                read, read.replace("_candles_in_window(candles, request.open_ts, "
+                                   "request.close_ts)",
+                                   '[c for c in candles if request.open_ts <= c["ts"]'
+                                   ' <= request.close_ts]')),
+            "the reader returns its whole read": source.replace(
+                returned, "        return candles or None\n"),
+            "the reader trims to another window": source.replace(
+                read, read.replace("request.open_ts, request.close_ts",
+                                   "request.open_ts - 3600, request.close_ts")),
+            "a window without its start": source.replace(
+                rule, rule.replace("open_ts <= candle", "open_ts < candle")),
+            "the fill keeps its read": source.replace(fill, fill.replace(
+                "return bool(_candles_in_window(", "return (_candles_in_window(")),
+            "the fill counts its whole read": source.replace(fill, fill_whole),
+            "the fill counts another window": source.replace(fill, fill.replace(
+                "        request.open_ts, request.close_ts))\n",
+                "        request.open_ts - 3600, request.close_ts))\n")),
+            "the fill counts its window a second way": source.replace(fill, fill.replace(
+                "    return bool(_candles_in_window(\n",
+                '    return bool([c for c in _candles_in_window(\n').replace(
+                "        request.open_ts, request.close_ts))\n",
+                '        request.open_ts, request.close_ts) if c["ts"] > request.open_ts])\n')),
+            "a second reader": source + (
+                "\n\ndef _peek(client, ticker):\n"
+                "    return fetch_candlesticks(client, ticker, 0, 1, True)\n"),
+            "the reader handed on uncalled": source + (
+                "\n\ndef _later(pool):\n    return pool.submit(fetch_candlesticks)\n"),
+            "a second window rule": source + (
+                "\n\ndef _candles_in_window(candles, open_ts, close_ts):\n"
+                "    return candles\n"),
+        }
+        for name, mutant in mutants.items():
+            assert mutant != source, name
+            assert _candle_window_problems(mutant), name
 
     def test_ast_backtest_band_reaches_find_entry_through_config(self):
         # The backtest band's halves each have ONE home in config: the band is
@@ -4108,8 +4427,11 @@ class TestTimeSeriesKellyParity:
         assert band_readers <= names, band_readers - names
         walked = sorted(names - band_readers)
         # The live pipeline and the defaults server are in scope (the walk
-        # cannot pass by finding nothing to walk)
-        assert {"scanner", "strategy", "trader", "main", "defaults_server"} <= set(walked), walked
+        # cannot pass by finding nothing to walk), and so is pair_features,
+        # which works out the pair database's columns and may sit on the live
+        # path: it names no toggle constant and imports no band reader
+        assert {"scanner", "strategy", "trader", "main", "defaults_server",
+                "pair_features"} <= set(walked), walked
         # An exemption names a walked module and only saved-file internals,
         # each with a stated shape (importable or print-only, not both)
         assert set(self._SAVED_FILE_EXEMPT) <= set(walked), self._SAVED_FILE_EXEMPT
@@ -4847,8 +5169,8 @@ class TestTimeSeriesKellyParity:
                          if isinstance(node, ast.Call)
                          and getattr(node.func, "id", getattr(node.func, "attr", None))
                          in ("fee_leg_exact", "fee_per_pair_approx"))
-        # The calls exist (32 in eight modules), so the walk is not vacuous
-        assert found >= 30
+        # The calls exist (32 in nine modules), so the walk is not vacuous
+        assert found >= 32
         # The check catches a call that leaves a multiplier out
         assert self._fee_call_problems("fee_leg_exact(n, p)\n") == ["fee_leg_exact at line 1"]
         assert self._fee_call_problems(

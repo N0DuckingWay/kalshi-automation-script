@@ -10,14 +10,17 @@ Purpose:
     kept, after pair finding and once at the end of the run, so a growing
     market count shows up in the log long before a small machine runs out
     of memory and kills a run. The backtest logs it around its grouping
-    and pairing step. Both paths use this one definition, so a line means
-    the same thing everywhere.
+    and pairing step, the pair database's list of potential pairs
+    (backtester.potential_pairs) around its own, and the pair database's
+    writer once it has written the database. Every path uses this one
+    definition, so a line means the same thing everywhere.
 
 Dependencies:
     Imports the standard library only. Imported by main.py (the live run's
-    lines) and backtester.py (the backtest's lines); it imports nothing
-    from the project, so a live module can use it without pulling in the
-    backtest.
+    lines), backtester.py (the backtest's lines and the two of the pair
+    database's list of potential pairs) and pair_db.py (the pair database
+    writer's line); it imports nothing from the project, so a live module
+    can use it without pulling in the backtest.
 
 Notes:
     resource.getrusage reports ru_maxrss in BYTES on macOS and in KILOBYTES

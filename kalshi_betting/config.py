@@ -15,7 +15,7 @@ Dependencies:
     No project imports. Imported by _http.py, auth.py, scanner.py, strategy.py,
     trader.py, reporter.py, historical.py, backtester.py, dashboard.py,
     backtest.py, seller.py, scheduler.py, treasury.py, run_lock.py,
-    depth_model.py, live_portfolio.py and main.py — plus three standalone, human-run tools kept deliberately
+    depth_model.py, live_portfolio.py, pair_features.py, pair_db.py and main.py — plus three standalone, human-run tools kept deliberately
     outside the pipeline's import graph: the verification CLI (see
     CLAUDE.md's pipeline-isolation rule), defaults_server.py, the local pages
     that save the live defaults and start live trading runs with them, and
@@ -1377,6 +1377,100 @@ K_TABLE_FILENAME = "k_table.json"
 # page is written. Read at call time through this module's global, so tests
 # can point it elsewhere (tests/conftest.py points it at each test's tmp_path)
 K_TABLE_FILE = PROJECT_ROOT / K_TABLE_FILENAME
+
+# The pair database: one SQLite file in PROJECT_ROOT that holds settled
+# potential time-series pairs (one question at two deadlines), with one row
+# for each pair for each whole UTC hour both of its contracts were open.
+# pair_db.py defines its tables, writes a whole database (pair_db.write_pair_data)
+# and opens it read-only (pair_db.open_read_only); pair_features.py names its
+# columns, says what each one means and works each one out
+PAIR_DATA_FILENAME = "pair_data.sqlite"
+# Where the pair database is: PROJECT_ROOT. Every full backtest run writes it
+# here (backtest._refresh_pair_data hands this path to pair_db.write_pair_data
+# as its out), and pair_db.open_read_only looks here when it is given no path.
+# Read at call time through this module's global, so tests can point it
+# elsewhere (tests/conftest.py points it at an empty folder for the whole
+# session and at each test's tmp_path)
+PAIR_DATA_FILE = PROJECT_ROOT / PAIR_DATA_FILENAME
+# The text a pair database's meta table holds under "format".
+# pair_db.open_read_only refuses a file that holds any other text there. A
+# change to the tables, or to what a column means or how it is measured,
+# needs a new value, so an older file is refused instead of read as the new one
+PAIR_DATA_FORMAT = "pair-data-v1"
+# The first day the pair database covers: 1 January 2024. Fixed here, so the
+# span it covers never depends on how far back any one run reads.
+# backtester.potential_pairs reads the settled markets from this day on and
+# opens every candle request at 00:00 UTC of it at the earliest
+PAIR_DATA_START_DATE = date(2024, 1, 1)
+# The version name of the pair database's download filter,
+# backtester._could_ever_pair (a settled market is kept unless its title or
+# outcome label already rules out every pair). The settled markets the
+# database's list of potential pairs is built from are cached under this
+# name, in the file's name and in its meta block:
+#   backtest_cache/settled_markets_<start date>_pair-data-v1[_nomve].jsonl.gz
+# so that list has a cache file of its own and never replaces the backtest's,
+# which is named by SETTLED_PREFILTER_CACHE_TAG. Give it a new name whenever
+# _could_ever_pair changes, or the wording rules it reads a market through
+# (scanner.deadline_profile and the patterns behind it) change what it keeps,
+# as SETTLED_PREFILTER_CACHE_TAG gets one whenever backtester._can_ever_enter
+# changes: a filter made looser under the old name would be served a cached
+# list missing the markets it now keeps. A new name makes the next backtest
+# run put those settled markets together again in full from the cached day
+# files (the first time, on 17 December 2026, it took about 33 minutes while
+# also downloading every archive day file again and looking up 843,310 event
+# titles),
+# so the rename stays a person's decision: tests/test_potential_pairs.py's
+# TestTheDownloadFilterName pins one SHA-256 over the code of
+# _could_ever_pair and of every scanner function and table it reaches
+# (comments and docstrings left out) beside this name, and fails on any
+# change to that code until someone updates the pinned hash, and renames
+# this too when the change can make the filter keep a market it used to
+# drop. Its text matches PAIR_DATA_FORMAT's by chance only: the two name
+# different things and are renamed apart (a new database format leaves the
+# cached markets as they are, and a new name here leaves the database's
+# format as it is)
+PAIR_DATA_PREFILTER_TAG = "pair-data-v1"
+# The windows the pair database measures each price movement and each
+# contract's trading volume over, as (column-name suffix, length in seconds):
+# the last hour, day, week (7 days) and month (30 days). Each movement or
+# volume column ends in its window's suffix (a_mid_chg_1d, a_volume_1w, ...;
+# pair_features.SNAPSHOT_COLUMNS lists them in this order)
+PAIR_FEATURE_WINDOWS: tuple[tuple[str, int], ...] = (
+    ("1h", 3_600), ("1d", 86_400), ("1w", 604_800), ("1m", 2_592_000))
+# The oldest, in hours, the candle (Kalshi's hourly price record) a pair
+# database row reads a contract's quote from may be: 168 hours, 7 days. A
+# contract whose latest candle is older counts as having no quote at that hour,
+# since a price no one has traded or moved for a week says little about the
+# price now
+PAIR_FEATURE_MAX_CARRY_HOURS = 168
+# The lowest and highest price, in dollars, of a candle quote the backtest's
+# entry step can buy on: backtester._find_entry skips a Monday on which either
+# contract's YES ask lies outside $0.01-$0.99 as settled or illiquid, and
+# historical.fetch_candlesticks always stores a candle's NO ask inside the same
+# range. The pair database counts a pair as buyable at an hour only when both
+# YES asks lie inside it (pair_features.snapshot_columns), and reads a
+# candle's NO ask outside it as missing (pair_features.leg_history).
+# _find_entry writes both prices out itself; the candle fetch writes out the
+# $0.01 floor and caps at CANDLE_NO_ASK_CEILING, the same value as the top
+# here. tests/test_pair_features.py checks that each matches this pair
+PAIR_FEATURE_QUOTE_RANGE: tuple[float, float] = (0.01, 0.99)
+# How many contracts' candles the pair database's writer (pair_db.write_pair_data)
+# holds at once: 64. The contract used longest ago is dropped first, so the
+# writer never holds every market's candles, and each contract's candles are
+# read once while it stays held. The writer works through the pairs sorted by
+# ticker, so the rungs of one event's ladder, which share contracts, usually
+# come one after another: 64 is enough that a ladder's contracts usually stay
+# held while its pairs are written (a pair with a contract from elsewhere
+# sorted among them can push a rung out, to be read again)
+PAIR_DATA_LEG_CACHE_SIZE = 64
+# How many rows the pair database's writer inserts at a time: 5,000. Enough
+# rows for a quick insert, few enough to keep memory small. In the snapshots
+# table (the hourly rows), fewer than twice this many rows wait at once, and
+# a row held as Python numbers takes about 1.7 KB, so they stay under about
+# 17 MB. The same size batches the pair_onehot rows (one per pair, one value
+# per one-hot column): with the roughly 870 one-hot columns Kalshi's
+# categories and tags can give, a batch is about 35 MB
+PAIR_DATA_INSERT_BATCH_ROWS = 5_000
 
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no
@@ -3263,13 +3357,18 @@ def time_series_mid_spread(yes_ask_a: float, no_ask_a: float,
     of one quantity. The dashboard's Kelly scatter and spread calibration
     work it out from each trade's entry quotes (dashboard._entry_mid_spread),
     and dashboard._kelly_fraction from its own four quotes when it is handed
-    none. The entry rules (the spread rule, the band, the floors) read the
-    YES-ask gap instead.
+    none. The pair database's hourly table (pair_features.snapshot_columns)
+    works out both of its mid spreads with it: mid_spread on each contract's
+    real YES bid (1 minus the bid in the NO ask's place), gate_mid_spread on
+    the NO asks as the candles store them. The entry rules (the spread rule,
+    the band, the floors) read the YES-ask gap instead.
 
     Args:
         yes_ask_a (float): The earlier market's (market A's) best YES ask, in
             dollars. Earlier and later as the pair orders its legs: by
-            close_time, or by stated deadline for a same-event ladder (DR-73).
+            close_time, or by stated deadline for a same-event ladder (DR-73);
+            the pair database (pair_features) orders every pair by its
+            stated deadlines.
         no_ask_a (float): The earlier market's best NO ask, in dollars: 1.0
             when it has no YES bid (live enrichment); never above 0.99 on
             backtest candle quotes.
@@ -3418,7 +3517,10 @@ def fee_per_pair_approx(price_a: float, price_b: float, *,
     and the multipliers in the same MARKET order,
     scanner.leg_fee_multipliers(pair): multiplier_a is market A's, whichever
     side is bought there. With both multipliers 1.0 the arithmetic is exactly
-    the formula above, operation for operation.
+    the formula above, operation for operation. The formula is plain
+    arithmetic, so the pair database's hourly fee column
+    (pair_features.snapshot_columns) passes it numpy arrays of every hour's
+    asks at once.
 
     Args:
         price_a (float): Cost in dollars of the side bought on the first leg.

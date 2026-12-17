@@ -1686,7 +1686,8 @@ INVENTORY_DESCRIPTIONS = {
                   "from Kalshi's live listing."),
     historical._CANDLES_DIR.name: ("Hourly price candles (each side's open, high, low and close, "
                                    "hourly volume, open interest) for the markets the backtest "
-                                   "priced, one gzipped file per market."),
+                                   "priced and every market of the pair database, one gzipped "
+                                   "file per market."),
     "candlesticks": ("The older plain-JSON candle cache, which an older checkout of the bot "
                      "reads and writes; no longer read here."),
     "market_details.jsonl.gz": ("Each pair market's full record (its timing fields, strikes and "
@@ -1721,6 +1722,12 @@ INVENTORY_DESCRIPTIONS = {
 # single-document form of the same.
 INVENTORY_CORPUS_DESCRIPTION = ("An assembled set of settled markets for one backtest start "
                                 "date, already filtered to markets that could be traded.")
+# The pair database's own corpus (backtester.potential_pairs), told apart by
+# the download filter's name, config.PAIR_DATA_PREFILTER_TAG, in its file name
+INVENTORY_PAIR_DATA_CORPUS_DESCRIPTION = (
+    f"The pair database's own set of settled markets since {config.PAIR_DATA_START_DATE}, "
+    "kept by its wider wording filter, so it also holds markets no backtest week could "
+    "trade.")
 INVENTORY_LEGACY_CORPUS_DESCRIPTION = ("The older single-document form of an assembled set "
                                        "of settled markets; no longer read.")
 _CORPUS_PREFIX = "settled_markets_"
@@ -1873,6 +1880,9 @@ def _describe(name: str, is_dir: bool) -> str:
         return INVENTORY_DESCRIPTIONS[name]
     if not is_dir and name.startswith(_CORPUS_PREFIX):
         if name.endswith(_CORPUS_SUFFIX):
+            # The fetch names a corpus after its download filter's name
+            if f"_{config.PAIR_DATA_PREFILTER_TAG}" in name:
+                return INVENTORY_PAIR_DATA_CORPUS_DESCRIPTION
             return INVENTORY_CORPUS_DESCRIPTION
         if name.endswith(_LEGACY_CORPUS_SUFFIX):
             return INVENTORY_LEGACY_CORPUS_DESCRIPTION
@@ -2190,10 +2200,11 @@ HEADING_LADDERS = "Deadline ladders and k"
 HEADING_QUALITY = "Data quality"
 
 INVENTORY_HEADERS = ("Item", "Files", "Size", "Dates", "What it is")
-INVENTORY_NOTE = ("Assembled corpora are filtered to the markets the backtest could trade, "
-                  "and candle files cover only the markets the backtest priced, so neither "
-                  "is the whole exchange. The day files are the unfiltered record of what "
-                  "settled.")
+INVENTORY_NOTE = ("Assembled corpora are filtered to the markets the backtest could trade "
+                  "(the pair database's own to those its wider wording filter keeps), and "
+                  "candle files cover only the markets the backtest priced and the pair "
+                  "database's markets, so neither is the whole exchange. The day files are "
+                  "the unfiltered record of what settled.")
 INVENTORY_EMPTY = "The cache folder holds nothing."
 INVENTORY_DATES = "{first} to {last}"
 INVENTORY_START = "starts {value}"

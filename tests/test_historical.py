@@ -17,6 +17,8 @@ import pytest
 
 from kalshi_betting import config, historical
 
+from .conftest import SHIPPED_CACHE_DIR, SHIPPED_CANDLES_DIR
+
 
 def _read_slice_file(path) -> list[dict]:
     """Read a day-slice file's records with no help from historical.py.
@@ -3180,8 +3182,17 @@ class TestCandleCacheV3:
             use_cache=use_cache, rate_limit_sleep=0.0)
 
     def test_the_shipped_cache_folder_and_version(self):
-        assert historical._CANDLES_DIR == historical.CACHE_DIR / "candlesticks_v3"
+        # As the package ships them, before conftest's guards moved both
+        # folders into this test's tmp_path
+        assert SHIPPED_CACHE_DIR == config.PROJECT_ROOT / "backtest_cache"
+        assert SHIPPED_CANDLES_DIR == SHIPPED_CACHE_DIR / "candlesticks_v3"
         assert historical.CANDLESTICK_CACHE_FIELDS_VERSION == 3
+
+    def test_no_test_reads_the_shipped_folders(self, tmp_path):
+        # conftest's per-test guard: both folders sit in this test's own
+        # tmp_path, the candle folder inside the cache folder as it ships
+        assert historical.CACHE_DIR == tmp_path / SHIPPED_CACHE_DIR.name
+        assert historical._CANDLES_DIR == historical.CACHE_DIR / SHIPPED_CANDLES_DIR.name
 
     def test_a_fetch_is_cached_gzipped_and_reread_with_no_request(self, tmp_path, monkeypatch):
         get = MagicMock(return_value=_candle_payload("candles_archive_6h.json"))

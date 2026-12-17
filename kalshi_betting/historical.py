@@ -74,6 +74,8 @@ Dependencies:
     recent_candles, seller.py's never-cached candle fetch. For seller.plan_trims:
     ask_before (a side's price at a past moment, which seller.plan_add_ons reads
     too) and candle_reads_bid (whether a candle could show a given best bid).
+    usable_candle_ask is also read by eda.py (the Data page's prices) and by
+    pair_features.py (each YES ask in the pair database).
 
 Notes:
     Historical market data only exists on the production API — the sandbox does

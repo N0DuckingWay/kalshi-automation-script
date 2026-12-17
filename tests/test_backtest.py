@@ -79,9 +79,24 @@ with at most config.EDA_MAX_WORKERS workers; --no-eda skips it on both paths;
 and one that raises, or writes nothing, is a WARNING that changes neither the
 exit code nor the backtest page.
 
+And the pair database: every full run rebuilds it (_refresh_pair_data) once,
+after the /series listing and fee multipliers are read and before the sweep,
+with the two clients the run built and its own use_cache; --no-pair-data
+skips it; --pair-data-only rebuilds it and stops (no account read, no sweep,
+no page, no saved inputs), exiting 0 when it was written and 1 when it was
+not; the two flags together are a parser error, and --dashboard-only refuses
+either. Run for real over two rain markets served by
+test_potential_pairs.py's stubs, the rebuild writes the database the
+read-only reader opens, at config.PAIR_DATA_FILE, with one line before and
+one after; an empty list, a list whose markets got no candles, a build the
+writer refuses and any other error are each one WARNING that keeps the old
+database as it was; and a run whose rebuild fails builds the same page and
+returns as before.
+
 Fully offline: run_backtest_sweep, generate_dashboard, build_eda_page, both client builders,
-read_account_balance, load_risk_free_rates and load_depth_model are monkeypatched, so no network
-call, no credential read and no real backtest happen. PROJECT_ROOT is redirected at tmp_path and
+read_account_balance, load_risk_free_rates, load_depth_model and the pair database's rebuild
+(or, where it runs for real, the settled-market fetch and candle reads beneath it) are
+monkeypatched, so no network call, no credential read and no real backtest happen. PROJECT_ROOT is redirected at tmp_path and
 logging.basicConfig is stubbed, so the run's RotatingFileHandler can neither
 write into the repo root nor leak a handler onto the root logger for the rest
 of the session.
@@ -105,7 +120,7 @@ import pandas as pd
 import pytest
 from kalshi_python_sync.exceptions import ApiException
 
-from kalshi_betting import backtest, backtester, config, dashboard
+from kalshi_betting import backtest, backtester, config, dashboard, pair_db
 from kalshi_betting.auth import AccountBalance
 from kalshi_betting.backtester import (
     BacktestSweep,
@@ -126,9 +141,11 @@ from kalshi_betting.config import (
     time_series_spread_too_wide,
 )
 from kalshi_betting.depth_model import DepthModel
+from kalshi_betting.pair_db import PairDataSummary
 from kalshi_betting.treasury import SOURCE_API, RiskFreeRates
 
 from . import test_backtester as _tb
+from . import test_potential_pairs as _tp
 from .conftest import apply_pre_toggle_defaults, save_config_live_defaults
 
 
@@ -167,8 +184,14 @@ def cli(monkeypatch, tmp_path):
     "result" — the BacktestSweep the stub returned, so a test can assert
     identity rather than equality. "account" is what the account read returns
     (an AccountBalance, or an exception to raise), "balance_reads" the client
-    each read was handed, and "live_client" the one production live client
-    main() builds.
+    each read was handed, and "live_client" and "hist_client" the one
+    production live client and the one historical client main() builds.
+    "pair_data" lists each pair-database rebuild's arguments (the two
+    clients and the keyword arguments), and "pair_data_result" is what the
+    rebuild returns (a PairDataSummary, None for one not rebuilt, or an
+    exception to raise). "order" lists, in order, the depth model's load
+    ("load_depth_model"), the rebuild ("pair_data") and the sweep
+    ("run_backtest_sweep").
     """
     calls: dict = {"result": _sweep()}
 
@@ -207,7 +230,8 @@ def cli(monkeypatch, tmp_path):
     # handler opens it eagerly, so redirect the root before main() runs.
     monkeypatch.setattr(backtest, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(backtest.logging, "basicConfig", _no_basic_config)
-    monkeypatch.setattr(backtest, "build_historical_client", lambda: MagicMock())
+    calls["hist_client"] = MagicMock()
+    monkeypatch.setattr(backtest, "build_historical_client", lambda: calls["hist_client"])
     calls["live_client"] = MagicMock()
     monkeypatch.setattr(backtest, "build_prod_live_client", lambda: calls["live_client"])
     # The account read a run given no --balance makes, never a real one: $116.15
@@ -250,7 +274,38 @@ def cli(monkeypatch, tmp_path):
         return calls["depth_model"]
 
     monkeypatch.setattr(backtest, "load_depth_model", _fake_load_depth_model)
+    # Never the real pair-database rebuild (it would read the settled markets
+    # and their candles and write pair_data.sqlite): each call is recorded
+    calls["pair_data"] = []
+    calls["pair_data_result"] = _pair_data_summary(tmp_path)
+
+    def _fake_refresh(hist_client, live_client, **kwargs):
+        calls["pair_data"].append(((hist_client, live_client), kwargs))
+        calls["order"].append("pair_data")
+        if isinstance(calls["pair_data_result"], BaseException):
+            raise calls["pair_data_result"]
+        return calls["pair_data_result"]
+
+    monkeypatch.setattr(backtest, "_refresh_pair_data", _fake_refresh)
     return calls
+
+
+def _pair_data_summary(folder: Path) -> PairDataSummary:
+    """
+    What a pair-database rebuild returns: a made-up summary of 3 pairs.
+
+    Args:
+        folder (Path): The folder the database is said to be in.
+
+    Returns:
+        PairDataSummary: 3 pairs (1 impossible) of 6 contracts, 120 hourly
+            rows, 2,500,000 bytes, 1 pair left out for want of candles.
+    """
+    left_out = dict.fromkeys(pair_db.LEFT_OUT_KEYS, 0)
+    left_out.update(impossible=1, no_candles=1)
+    return PairDataSummary(path=folder / config.PAIR_DATA_FILENAME, pairs=3, contracts=6,
+                           rows=120, size_bytes=2_500_000, left_out=left_out, reordered=0,
+                           seconds=4.0, peak_mib=310.0)
 
 
 def _run(monkeypatch, *argv: str) -> None:
@@ -1279,7 +1334,7 @@ class TestDepthModel:
 
     def test_it_is_loaded_before_the_fetch(self, cli, monkeypatch):
         _run(monkeypatch)
-        assert cli["order"] == ["load_depth_model", "run_backtest_sweep"]
+        assert cli["order"] == ["load_depth_model", "pair_data", "run_backtest_sweep"]
 
     def test_the_echo_names_a_walked_book(self, cli, monkeypatch, caplog):
         cli["depth_model"] = _depth_model(snapshots=3, ladders=4_120)
@@ -1832,6 +1887,396 @@ class TestDataPage:
                    for r in caplog.records)
 
 
+class TestPairDataFlags:
+    """Every full run rebuilds the pair database after the series reads and
+    before the sweep, with the run's own use_cache; --no-pair-data skips it;
+    --pair-data-only rebuilds it and stops (exit 0 when written, 1 when not);
+    the two together are refused, and so is --dashboard-only with either."""
+
+    def test_a_full_run_rebuilds_it_once_between_the_series_reads_and_the_sweep(
+            self, cli, monkeypatch):
+        def categories(client):
+            cli["order"].append("load_series_categories")
+            return cli["series_categories"]
+
+        def fees(client, **kwargs):
+            cli["order"].append("load_series_fee_multipliers")
+            return cli["fee_multipliers"]
+
+        monkeypatch.setattr(backtest, "load_series_categories", categories)
+        monkeypatch.setattr(backtest, "load_series_fee_multipliers", fees)
+        _run(monkeypatch)
+        # The two clients the run built, the listing it read and its own use_cache
+        assert cli["pair_data"] == [((cli["hist_client"], cli["live_client"]),
+                                     {"series_categories": cli["series_categories"],
+                                      "use_cache": True})]
+        assert cli["pair_data"][0][1]["series_categories"] is cli["series_categories"]
+        assert cli["order"] == ["load_depth_model", "load_series_categories",
+                                "load_series_fee_multipliers", "pair_data",
+                                "run_backtest_sweep"]
+        # The run goes on as before: its sweep, its page
+        assert cli["dashboard"][1]["sweep"] is cli["result"]
+
+    def test_no_cache_reaches_the_rebuild(self, cli, monkeypatch):
+        _run(monkeypatch, "--no-cache")
+        [(_clients, kwargs)] = cli["pair_data"]
+        assert kwargs["use_cache"] is False
+        assert cli["sweep_kwargs"]["use_cache"] is False
+
+    def test_no_pair_data_skips_it(self, cli, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--no-pair-data")
+        assert cli["pair_data"] == []
+        assert cli["order"] == ["load_depth_model", "run_backtest_sweep"]
+        assert "dashboard" in cli
+        assert (f"Pair database: not rebuilt this run (--no-pair-data); "
+                f"{config.PAIR_DATA_FILE} is left as it was") in caplog.messages
+
+    @pytest.mark.parametrize(("flags", "use_cache"), [((), True), (("--no-cache",), False)],
+                             ids=["cache", "no cache"])
+    def test_pair_data_only_rebuilds_it_and_stops(self, cli, monkeypatch, tmp_path, flags,
+                                                  use_cache):
+        reads: list = []
+
+        def fees(client, **kwargs):
+            reads.append((client, kwargs))
+            return cli["fee_multipliers"]
+
+        monkeypatch.setattr(backtest, "load_series_fee_multipliers", fees)
+        _run(monkeypatch, "--pair-data-only", *flags)    # returns: exit 0
+        assert cli["pair_data"] == [((cli["hist_client"], cli["live_client"]),
+                                     {"series_categories": cli["series_categories"],
+                                      "use_cache": use_cache})]
+        # The fee multipliers read as a full run reads them, since the list
+        # reads them from the file that read brings up to date
+        assert reads == [(cli["live_client"], {"upgrade": True})]
+        # Nothing else: no account read, no depth model, no sweep, no page,
+        # no saved inputs
+        assert cli["order"] == ["pair_data"]
+        assert cli["balance_reads"] == []
+        assert "sweep_kwargs" not in cli and "dashboard" not in cli
+        assert cli["pages"] == [] and cli["eda"] == []
+        assert not (tmp_path / config.BACKTEST_SWEEP_FILENAME).exists()
+
+    def test_pair_data_only_exits_1_when_the_database_was_not_rebuilt(self, cli, monkeypatch):
+        cli["pair_data_result"] = None
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--pair-data-only")
+        # A message (exit 1), never argparse's 2
+        assert exc.value.code == ("backtest: the pair database was not rebuilt; "
+                                  "kalshi_backtest.log says why")
+        assert len(cli["pair_data"]) == 1 and "sweep_kwargs" not in cli
+
+    def test_the_two_flags_together_are_refused(self, cli, monkeypatch, capsys, tmp_path):
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--no-pair-data", "--pair-data-only")
+        assert exc.value.code == 2
+        assert "not allowed with argument" in capsys.readouterr().err
+        assert cli["pair_data"] == [] and cli["order"] == []
+        # Refused before logging is configured
+        assert not (tmp_path / "kalshi_backtest.log").exists()
+
+    @pytest.mark.parametrize("flag", ["--no-pair-data", "--pair-data-only"])
+    def test_dashboard_only_refuses_either(self, rebuild, monkeypatch, capsys, flag):
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--dashboard-only", flag)
+        assert exc.value.code == 2
+        err = " ".join(capsys.readouterr().err.split())
+        assert (f"{flag} cannot be used with --dashboard-only: the page is rebuilt from the "
+                "saved run, with that run's settings") in err
+
+    def test_the_help_names_the_file_and_what_each_flag_does(self, monkeypatch, capsys):
+        skip = _option_help(monkeypatch, capsys, "--no-pair-data", "--pair-data-only")
+        only = _option_help(monkeypatch, capsys, "--pair-data-only", "--dashboard-only")
+        assert config.PAIR_DATA_FILENAME in skip
+        assert str(config.PAIR_DATA_START_DATE) in skip and str(config.PAIR_DATA_START_DATE) in only
+        assert "A failed rebuild is one WARNING" in skip
+        assert "Exits 0 when the database was written and 1 when it was not" in only
+
+
+# The real rebuild, kept before the cli fixture puts its stand-in in its place
+_REAL_REFRESH = backtest._refresh_pair_data
+# Kalshi's /series listing for the two rain markets of _tp._rain_pair
+_RAIN_SERIES = {"KXRAINA": ("Climate and Weather", ("Rain",)),
+                "KXRAINB": ("Climate and Weather", ("Rain",))}
+
+
+def _rebuild_warnings(caplog) -> list[logging.LogRecord]:
+    """
+    The WARNING records the pair database's rebuild logged.
+
+    Args:
+        caplog: pytest's log capture.
+
+    Returns:
+        list[logging.LogRecord]: Every WARNING whose message starts "Pair database".
+    """
+    return [r for r in caplog.records
+            if r.levelno == logging.WARNING and r.getMessage().startswith("Pair database")]
+
+
+def _empty_list(**provenance) -> backtester.PotentialPairList:
+    """
+    A list of potential pairs holding no pair.
+
+    Args:
+        **provenance: Its provenance.
+
+    Returns:
+        backtester.PotentialPairList: The list.
+    """
+    return backtester.PotentialPairList(pairs=(), candles_for=lambda ticker: None,
+                                        provenance=provenance, data_through=date(2026, 3, 6))
+
+
+class TestRefreshPairData:
+    """_refresh_pair_data, run for real: it writes the database the reader opens,
+    from the list of potential pairs, and anything that goes wrong is one WARNING,
+    None and the old database as it was."""
+
+    @pytest.fixture
+    def rain(self, monkeypatch):
+        """
+        Serve the two rain markets, with candles, from the stubbed fetch.
+
+        Returns:
+            _tp._Served: The stubs, recording every fetch and candle read.
+        """
+        records = _tp._rain_pair()
+        monkeypatch.setattr(backtester, "PAIR_DATA_START_DATE", _tp._START)
+        return _tp._Served(monkeypatch, records,
+                           candles={m["ticker"]: _tp._candles(m) for m in records})
+
+    @pytest.fixture
+    def old_database(self):
+        """
+        Put an old database where the rebuild writes.
+
+        Returns:
+            bytes: Its bytes.
+        """
+        config.PAIR_DATA_FILE.write_bytes(b"the old database")
+        return b"the old database"
+
+    def _refresh(self, use_cache: bool = True):
+        """
+        Run the real rebuild with the rain markets' listing.
+
+        Args:
+            use_cache (bool): Handed on.
+
+        Returns:
+            pair_db.PairDataSummary | None: What it returns.
+        """
+        return _REAL_REFRESH(MagicMock(), MagicMock(), series_categories=_RAIN_SERIES,
+                             use_cache=use_cache)
+
+    def test_it_writes_the_database_the_reader_opens(self, rain, tmp_path, caplog):
+        caplog.set_level(logging.INFO)
+        summary = self._refresh()
+        # Where conftest points config.PAIR_DATA_FILE: this test's tmp_path
+        assert config.PAIR_DATA_FILE == tmp_path / config.PAIR_DATA_FILENAME
+        assert summary.path == config.PAIR_DATA_FILE and summary.pairs == 1
+        conn = pair_db.open_read_only()
+        try:
+            pair = tuple(conn.execute("SELECT ticker_a, ticker_b, pair_paid FROM pairs").fetchone())
+            categories = {row[0] for row in conn.execute("SELECT category FROM contracts")}
+            rows = conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
+        finally:
+            conn.close()
+        assert pair == ("RAIN10", "RAIN20", 1)
+        # The listing it was handed reached the contracts
+        assert categories == {"Climate and Weather"}
+        assert rows == summary.rows > 0
+        # The settled markets were read under the download filter's own name
+        assert [f["tag"] for f in rain.fetches] == [config.PAIR_DATA_PREFILTER_TAG]
+        messages = [r.getMessage() for r in caplog.records]
+        before = next(i for i, m in enumerate(messages)
+                      if m.startswith(f"Pair database: rebuilding {config.PAIR_DATA_FILE} "
+                                      f"from every market settled since "
+                                      f"{config.PAIR_DATA_START_DATE}"))
+        assert "--no-pair-data skips this" in messages[before]
+        assert "(from the cache when it holds them)" in messages[before]
+        [after] = [m for m in messages if m.startswith("Pair database rebuilt in ")]
+        # The size in MiB, as the writer's own line gives it
+        assert f", {summary.size_bytes / (1024 * 1024):.1f} MiB; " in after
+        assert re.fullmatch(
+            rf"Pair database rebuilt in \d+ s: {re.escape(str(config.PAIR_DATA_FILE))} holds "
+            rf"1 pairs \(0 impossible, kept out of the modelling view\) and {summary.rows} "
+            rf"hourly rows, \d+\.\d MiB; peak memory (\d+ MiB|not reported); pairs left out: "
+            r"deadline unread 0, same day deadlines 0, duplicate 0, no close time 0, no "
+            r"settlement time 0, bad result 0, no candles 0, never open together 0", after)
+        assert before < messages.index(after)
+        # (The list's own search may warn about the two markets' missing
+        # outcome labels; the rebuild adds no WARNING of its own)
+        assert _rebuild_warnings(caplog) == []
+
+    def test_the_candles_are_fetched_as_the_run_says(self, rain, caplog):
+        caplog.set_level(logging.INFO)
+        self._refresh(use_cache=False)
+        # The fill asks with the run's own use_cache; reading back always
+        # reads the cache the fill just wrote
+        assert {call[3] for call in rain.candle_calls} == {False, True}
+        assert {call[3] for call in rain.candle_calls[:2]} == {False}
+        # The first line says what a --no-cache rebuild reads
+        [before] = [m for m in caplog.messages if m.startswith("Pair database: rebuilding")]
+        assert ("the settled markets (put together again in full: --no-cache), their hourly "
+                "candles (fetched again into the candle cache), then the file") in before
+        assert "from the cache when it holds them" not in before
+
+    def test_the_writer_is_handed_exactly_the_list_s_four_fields(self, monkeypatch):
+        # A list whose date and provenance no default could give: the writer
+        # must receive these very objects, never a date or counts of its own
+        leg = SimpleNamespace(ticker="A")
+        later = SimpleNamespace(ticker="B")
+        pairs = (SimpleNamespace(leg_1=leg, leg_2=later),)
+
+        def candles_for(ticker):
+            """
+            Stand in for the list's candle reader (never called here).
+
+            Args:
+                ticker (str): A contract's ticker.
+            """
+
+        provenance = {key: f"made-up {key}" for key in pair_db.PROVENANCE_KEYS}
+        provenance["candle_fill_failures"] = 0
+        listed = backtester.PotentialPairList(pairs=pairs, candles_for=candles_for,
+                                              provenance=provenance,
+                                              data_through=date(2025, 3, 10))
+        monkeypatch.setattr(backtest, "potential_pairs", lambda *a, **k: listed)
+        handed: list = []
+        summary = PairDataSummary(
+            path=config.PAIR_DATA_FILE, pairs=1, contracts=2, rows=3, size_bytes=4,
+            left_out=dict.fromkeys(pair_db.LEFT_OUT_KEYS, 0), reordered=0, seconds=0.0,
+            peak_mib=None)
+
+        def write(*args, **kwargs):
+            handed.append((args, kwargs))
+            return summary
+
+        monkeypatch.setattr(backtest, "write_pair_data", write)
+        assert self._refresh() is summary
+        [(args, kwargs)] = handed
+        assert args[0] is listed.pairs and args[1] is listed.candles_for
+        assert kwargs["data_through"] is listed.data_through
+        assert kwargs["provenance"] is listed.provenance
+        assert kwargs["series_categories"] is _RAIN_SERIES
+        assert kwargs["out"] == config.PAIR_DATA_FILE
+        assert set(kwargs) == {"series_categories", "data_through", "out", "provenance"}
+
+    @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(3)],
+                             ids=["interrupt", "exit"])
+    def test_an_interrupt_or_an_exit_still_stops_the_run(self, monkeypatch, old_database,
+                                                         stop):
+        # Only errors are caught: Ctrl-C (or anything that asks the process
+        # to exit) during the rebuild stops the run, the old file kept
+        def stopped(*args, **kwargs):
+            raise stop
+
+        monkeypatch.setattr(backtest, "potential_pairs", stopped)
+        with pytest.raises(type(stop)):
+            self._refresh()
+        assert config.PAIR_DATA_FILE.read_bytes() == old_database
+
+    def test_an_empty_list_keeps_the_old_database(self, monkeypatch, old_database, caplog):
+        monkeypatch.setattr(backtest, "potential_pairs",
+                            lambda *a, **k: _empty_list(candle_fill_failures=0))
+        assert self._refresh() is None
+        assert config.PAIR_DATA_FILE.read_bytes() == old_database
+        assert [r.getMessage() for r in _rebuild_warnings(caplog)] == [
+            "Pair database not rebuilt: the list of potential pairs is empty (no settled "
+            "market formed one); the old database, if any, is unchanged"]
+
+    def test_a_list_with_no_candles_keeps_the_old_database(self, monkeypatch, old_database,
+                                                           caplog):
+        # The fill got candles for neither market: every pair would be left out
+        records = _tp._rain_pair()
+        monkeypatch.setattr(backtester, "PAIR_DATA_START_DATE", _tp._START)
+        _tp._Served(monkeypatch, records)
+        assert self._refresh() is None
+        assert config.PAIR_DATA_FILE.read_bytes() == old_database
+        assert [r.getMessage() for r in _rebuild_warnings(caplog)] == [
+            "Pair database not rebuilt: the candle fill got candles for none of the list's 2 "
+            "markets, so every pair would be left out; the old database, if any, is unchanged"]
+
+    def test_a_refused_build_keeps_the_old_database(self, rain, old_database, caplog):
+        # A journal SQLite left beside the old database: the writer refuses
+        side = config.PAIR_DATA_FILE.with_name(config.PAIR_DATA_FILENAME + "-journal")
+        side.write_bytes(b"left by SQLite")
+        assert self._refresh() is None
+        assert config.PAIR_DATA_FILE.read_bytes() == old_database
+        [warning] = _rebuild_warnings(caplog)
+        assert warning.getMessage().startswith("Pair database not rebuilt: the build was "
+                                               "refused (")
+        assert side.name in warning.getMessage()
+        assert warning.getMessage().endswith("; the old database, if any, is unchanged")
+
+    def test_any_other_error_keeps_the_old_database(self, monkeypatch, old_database, caplog):
+        def fails(*args, **kwargs):
+            raise RuntimeError("the archive could not be read")
+
+        monkeypatch.setattr(backtest, "potential_pairs", fails)
+        assert self._refresh() is None
+        assert config.PAIR_DATA_FILE.read_bytes() == old_database
+        [warning] = _rebuild_warnings(caplog)
+        assert warning.getMessage() == (
+            "Pair database not rebuilt (RuntimeError: the archive could not be read); the old "
+            "database, if any, is unchanged")
+        # With the traceback, for whoever reads the log
+        assert warning.exc_info is not None
+
+    @pytest.mark.parametrize(("flags", "use_cache"), [((), True), (("--no-cache",), False)],
+                             ids=["cache", "no cache"])
+    def test_a_run_hands_its_use_cache_to_the_list(self, cli, monkeypatch, flags, use_cache):
+        monkeypatch.setattr(backtest, "_refresh_pair_data", _REAL_REFRESH)
+        asked: list = []
+
+        def listed(hist_client, live_client, *, use_cache):
+            asked.append((hist_client, live_client, use_cache))
+            return _empty_list(candle_fill_failures=0)
+
+        monkeypatch.setattr(backtest, "potential_pairs", listed)
+        _run(monkeypatch, *flags)
+        assert asked == [(cli["hist_client"], cli["live_client"], use_cache)]
+
+    def test_a_failed_rebuild_changes_nothing_else_in_the_run(self, cli, monkeypatch, caplog,
+                                                             tmp_path):
+        # The same run twice, once with a rebuild that raises: the same sweep,
+        # the same page, the same return (exit 0), one WARNING more
+        def write_page(*args, **kwargs):
+            cli["pages"].append("backtest")
+            page = tmp_path / "dashboard.html"
+            page.write_text(f"<html>{kwargs['sweep'].primary.k}</html>", encoding="utf-8")
+            return page
+
+        monkeypatch.setattr(backtest, "generate_dashboard", write_page)
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        page = (tmp_path / "dashboard.html").read_text(encoding="utf-8")
+        warnings_before = [r.getMessage() for r in caplog.records
+                           if r.levelno == logging.WARNING]
+        caplog.clear()
+        monkeypatch.setattr(backtest, "_refresh_pair_data", _REAL_REFRESH)
+
+        def fails(*args, **kwargs):
+            raise RuntimeError("the archive could not be read")
+
+        monkeypatch.setattr(backtest, "potential_pairs", fails)
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)    # returns: exit 0
+        assert (tmp_path / "dashboard.html").read_text(encoding="utf-8") == page
+        assert cli["sweep_kwargs"]["use_cache"] is True
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        added = list(warnings)
+        for message in warnings_before:
+            added.remove(message)
+        assert added == ["Pair database not rebuilt (RuntimeError: the archive could not be "
+                         "read); the old database, if any, is unchanged"]
+        messages = [r.getMessage() for r in caplog.records]
+        assert messages[-2] == "Open the HTML file in a browser to view the interactive charts."
+
+
 class TestSummaryBlock:
     """A default run's summary block is unchanged: it reports the PRIMARY
     point, exactly as the plain run_backtest() path used to."""
@@ -2242,7 +2687,7 @@ def rebuild(cli, monkeypatch, tmp_path):
 
     for name in ("build_historical_client", "build_prod_live_client", "read_account_balance",
                  "run_backtest_sweep", "load_series_categories",
-                 "load_series_fee_multipliers", "load_depth_model"):
+                 "load_series_fee_multipliers", "load_depth_model", "_refresh_pair_data"):
         monkeypatch.setattr(backtest, name, forbidden(name))
     return cli
 
@@ -2541,7 +2986,7 @@ class TestDashboardOnly:
         ["--same-event-ladders"], ["--no-same-event-ladders"], ["--spread-min", "0.1"],
         ["--spread-max", "0.9"], ["--no-band-sweep"],
         ["--buy-min-days-to-close", "3"], ["--buy-min-days-to-close", "0"],
-        ["--no-buy-min-days-to-close"],
+        ["--no-buy-min-days-to-close"], ["--no-pair-data"], ["--pair-data-only"],
     ])
     def test_a_flag_that_shapes_a_run_is_refused(self, rebuild, monkeypatch, capsys, argv):
         with pytest.raises(SystemExit) as exc:
