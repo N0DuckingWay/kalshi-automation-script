@@ -150,8 +150,8 @@ def _view(groups: dict[str, float] | None = None, *, holdings=None, warnings=(),
             if holdings is None else tuple(holdings))
     hist = _history(groups) if history else None
     periods = None if hist is None else tuple(
-        live_portfolio.period_stats(hist, [], None, label, months)
-        for label, months in config.LIVE_DASHBOARD_PERIODS)
+        live_portfolio.period_stats(hist, [], None, label, months, days)
+        for label, months, days in config.LIVE_DASHBOARD_PERIODS)
     order = live_portfolio._group_order(hist, list(held))
     view = LiveView(READ, D("90.9050"), D("12.25"), held, order, hist, periods, (),
                     CashCheck(22, 22, D("0.0075"), ()), None, False, tuple(warnings))
@@ -182,13 +182,13 @@ def _stats(**changes) -> PeriodStats:
 # ---- payload -----------------------------------------------------------------------
 
 class TestCards:
-    """The six cards' text, color and tooltip."""
+    """The seven cards' text, color and tooltip."""
 
     def test_each_card_is_formatted_and_colored_by_its_sign(self):
-        cards = live_dashboard._cards(_stats())
+        cards = live_dashboard._cards(_stats(), D("102.3850"))
         assert list(cards) == [key for key, _ in live_dashboard.CARD_LABELS]
         assert {k: (c["text"], c["tone"]) for k, c in cards.items()} == {
-            "return": ("+12.3%", "up"), "pnl": ("+$4.56", "up"), "sharpe": ("1.23", "up"),
+            "value": ("$102.39", "flat"), "return": ("+12.3%", "up"), "pnl": ("+$4.56", "up"), "sharpe": ("1.23", "up"),
             "sortino": ("2.50", "up"), "mean": ("+5.0%", "up"), "median": ("-2.0%", "down")}
         assert "9 whole days" in cards["sharpe"]["title"]
         assert "312 contract pairs" in cards["mean"]["title"]
@@ -205,9 +205,9 @@ class TestCards:
     def test_losses_and_missing_figures(self):
         cards = live_dashboard._cards(_stats(
             total_return=-0.0412, pnl=-4.56, sharpe=None, sortino=-0.5, whole_days=1,
-            mean_trade=None, median_trade=None, purchases=0, pairs=D(0)))
+            mean_trade=None, median_trade=None, purchases=0, pairs=D(0)), D(0))
         assert {k: (c["text"], c["tone"]) for k, c in cards.items()} == {
-            "return": ("-4.1%", "down"), "pnl": ("-$4.56", "down"), "sharpe": ("—", "flat"),
+            "value": ("$0.00", "flat"), "return": ("-4.1%", "down"), "pnl": ("-$4.56", "down"), "sharpe": ("—", "flat"),
             "sortino": ("-0.50", "down"), "mean": ("—", "flat"), "median": ("—", "flat")}
         assert "needs at least 2 whole days" in cards["sharpe"]["title"]
         assert "this period has 1 whole day" in cards["sharpe"]["title"]
@@ -220,7 +220,7 @@ class TestCards:
         stats = _view().periods[0]
         assert stats.whole_days == 9
         assert (stats.sharpe is not None, stats.sortino is not None) == (shown, shown)
-        title = live_dashboard._cards(stats)["sharpe"]["title"]
+        title = live_dashboard._cards(stats, D(100))["sharpe"]["title"]
         if shown:
             assert title.endswith("; over 9 whole days")
         else:
@@ -228,7 +228,8 @@ class TestCards:
                                   "this period has 9 whole days")
 
     def test_a_figure_that_rounds_to_zero_is_not_colored(self):
-        cards = live_dashboard._cards(_stats(total_return=-0.00004, pnl=0.004, sharpe=-0.001))
+        cards = live_dashboard._cards(_stats(total_return=-0.00004, pnl=0.004, sharpe=-0.001),
+                                      D(100))
         assert (cards["return"]["text"], cards["return"]["tone"]) == ("0.0%", "flat")
         assert (cards["pnl"]["text"], cards["pnl"]["tone"]) == ("$0.00", "flat")
         assert (cards["sharpe"]["text"], cards["sharpe"]["tone"]) == ("0.00", "flat")
@@ -246,16 +247,21 @@ class TestCards:
     def test_cards_and_tones_per_period(self):
         out = payload(_view())
         assert [p["label"] for p in out["periods"]] == [
-            label for label, _ in config.LIVE_DASHBOARD_PERIODS]
-        for stats, period in zip(_view().periods, out["periods"], strict=True):
-            assert period["cards"] == live_dashboard._cards(stats)
+            label for label, _, _ in config.LIVE_DASHBOARD_PERIODS]
+        view = _view()
+        for stats, period in zip(view.periods, out["periods"], strict=True):
+            # Every period's value card is the holdings table's Total: cash plus holdings
+            assert period["cards"] == live_dashboard._cards(stats,
+                                                            view.cash + view.holdings_value)
+            assert period["cards"]["value"]["text"] == out["holdings"]["foot"][-1]["cells"][4]
             assert period["trades"] == live_dashboard._trades_note(stats)
             assert period["range"] == [live_dashboard._chart_time(stats.first),
                                        live_dashboard._chart_time(stats.last)]
         # Every value gains 1% a moment, so every period's return is a gain
         assert out["periods"][0]["cards"]["return"]["tone"] == "up"
         # A 1M period over a 10-day history is the whole history
-        assert out["periods"][-1]["note"] == out["periods"][0]["note"] == (
+        labels = [p["label"] for p in out["periods"]]
+        assert out["periods"][labels.index("1M")]["note"] == out["periods"][0]["note"] == (
             "Sep 28 – Oct 8, 2026 (10 days)")
 
 
@@ -513,7 +519,7 @@ class TestHoldings:
         # The buttons sit between the heading and the table, labelled as the top row
         between = page.split("<h2>Holdings now</h2>", 1)[1].split('<table id="holdings-table">')[0]
         assert 'id="live-holdings-periods"' in between and 'id="live-holdings-range"' in between
-        for i, (label, _) in enumerate(config.LIVE_DASHBOARD_PERIODS):
+        for i, (label, _, _) in enumerate(config.LIVE_DASHBOARD_PERIODS):
             pressed = "true" if i == 0 else "false"
             assert f'id="holdings-period-{i}" aria-pressed="{pressed}">{label}</button>' in between
 
@@ -739,7 +745,7 @@ class TestPageApp:
         assert _hidden_at_start() == ["tab-run", "live-warnings", "live-empty",
                                       "live-holdings-empty", "panel-backtest", "panel-trading",
                                       "panel-scheduler", "panel-data", "panel-run"]
-        for i, (label, _) in enumerate(config.LIVE_DASHBOARD_PERIODS):
+        for i, (label, _, _) in enumerate(config.LIVE_DASHBOARD_PERIODS):
             pressed = "true" if i == 0 else "false"
             assert f'id="period-{i}" aria-pressed="{pressed}">{label}</button>' in page
         for key, label in live_dashboard.CARD_LABELS:
@@ -1847,8 +1853,8 @@ class TestPageScript:
         assert el["live-range"]["text"] == first["note"]
         assert el["live-trades"]["text"] == first["trades"]
         assert [el[f"period-{i}"]["attrs"]["aria-pressed"]
-                for i in range(len(data["periods"]))] == ["true", "false", "false", "false",
-                                                          "false"]
+                for i in range(len(data["periods"]))] == ["true"] + ["false"] * (
+                    len(config.LIVE_DASHBOARD_PERIODS) - 1)
         assert [(p["call"], p["id"]) for p in snap["plots"]] == [
             ("react", "live-area"), ("react", "live-groups"), ("relayout", "live-area")]
         assert snap["plots"][0]["data"] == data["area"]["data"]
@@ -1863,8 +1869,8 @@ class TestPageScript:
         assert el["live-holdings-range"]["text"] == first["note"]
         assert el["live-holdings-periods"]["hidden"] is False
         assert [el[f"holdings-period-{i}"]["attrs"]["aria-pressed"]
-                for i in range(len(data["periods"]))] == ["true", "false", "false", "false",
-                                                          "false"]
+                for i in range(len(data["periods"]))] == ["true"] + ["false"] * (
+                    len(config.LIVE_DASHBOARD_PERIODS) - 1)
         assert _cells(snap, "live-group-rows") == [r["cells"] for r in first["group_rows"]]
         assert [r["text"] for r in el["live-notes"]["rows"]] == data["notes"]
         assert [r["text"] for r in el["live-warnings"]["rows"]] == data["warnings"]
