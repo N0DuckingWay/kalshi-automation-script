@@ -1375,8 +1375,9 @@ K_TABLE_FILE = PROJECT_ROOT / K_TABLE_FILENAME
 # The pair database: one SQLite file in PROJECT_ROOT that holds settled
 # potential time-series pairs (one question at two deadlines), with one row
 # for each pair for each whole UTC hour both of its contracts were open.
-# pair_db.py defines its tables and opens it read-only (pair_db.open_read_only);
-# pair_features.py names its columns and says what each one means
+# pair_db.py defines its tables, writes a whole database (pair_db.write_pair_data)
+# and opens it read-only (pair_db.open_read_only); pair_features.py names its
+# columns, says what each one means and works each one out
 PAIR_DATA_FILENAME = "pair_data.sqlite"
 # Where pair_db.open_read_only looks when it is given no path: PROJECT_ROOT.
 # Read at call time through this module's global, so tests can point it
@@ -1415,6 +1416,23 @@ PAIR_FEATURE_MAX_CARRY_HOURS = 168
 # $0.01 floor and caps at CANDLE_NO_ASK_CEILING, the same value as the top
 # here. tests/test_pair_features.py checks that each matches this pair
 PAIR_FEATURE_QUOTE_RANGE: tuple[float, float] = (0.01, 0.99)
+# How many contracts' candles the pair database's writer (pair_db.write_pair_data)
+# holds at once: 64. The contract used longest ago is dropped first, so the
+# writer never holds every market's candles, and each contract's candles are
+# read once while it stays held. The writer works through the pairs sorted by
+# ticker, so the rungs of one event's ladder, which share contracts, usually
+# come one after another: 64 is enough that a ladder's contracts usually stay
+# held while its pairs are written (a pair with a contract from elsewhere
+# sorted among them can push a rung out, to be read again)
+PAIR_DATA_LEG_CACHE_SIZE = 64
+# How many rows the pair database's writer inserts at a time: 5,000. Enough
+# rows for a quick insert, few enough to keep memory small. In the snapshots
+# table (the hourly rows), fewer than twice this many rows wait at once, and
+# a row held as Python numbers takes about 1.7 KB, so they stay under about
+# 17 MB. The same size batches the pair_onehot rows (one per pair, one value
+# per one-hot column): with the roughly 870 one-hot columns Kalshi's
+# categories and tags can give, a batch is about 35 MB
+PAIR_DATA_INSERT_BATCH_ROWS = 5_000
 
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no

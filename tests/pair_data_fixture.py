@@ -5,7 +5,8 @@ Last edited by: Zachary Hoffman
 
 Purpose:
     Writes the test pair database: a small SQLite file in the pair database's
-    own layout (kalshi_betting/pair_db.py's create_layout), so tests can read
+    own layout (kalshi_betting/pair_db.py's create_tables and finish_layout,
+    the two steps its writer runs), so tests can read
     a realistic one without building a real one. A pair here is a time-series
     pair: YES on contract A, whose wording states the earlier deadline, and NO
     on contract B, the later one. It holds four pairs of eight contracts, one
@@ -63,9 +64,9 @@ Dependencies:
     Imports kalshi_betting.config (the format, the start date, the windows,
     the quote age limit, the buyable quote range, the fee and mid-spread
     formulas, PRICE_EPSILON),
-    pair_db (create_layout, OnehotColumn, the meta keys), pair_features (the
-    snapshot column names, model_input_columns) and scanner (the pair
-    finder's grouping key). tests/conftest.py imports it for the
+    pair_db (create_tables, finish_layout, OnehotColumn, the meta keys),
+    pair_features (the snapshot column names, model_input_columns) and
+    scanner (the pair finder's grouping key). tests/conftest.py imports it for the
     pair_data_db fixture, and the tests import it to compare what they read
     with what was written.
 
@@ -322,8 +323,12 @@ META_VALUES: dict[str, str] = {
     "impossible": "1",
     "deadline_unread": "2",
     "same_day_deadlines": "1",
-    "never_open_together": "3",
+    "duplicate": "2",
+    "no_close_time": "0",
+    "no_settlement_time": "1",
+    "bad_result": "0",
     "no_candles": "1",
+    "never_open_together": "3",
     "reordered_from_raw_list": "1",
     "grouped_records": "21",
     "peak_memory_mib": "143",
@@ -640,8 +645,11 @@ def write_pair_data_fixture(path: Path) -> Path:
     names = tuple(column.name for column in columns)
     conn = sqlite3.connect(path)
     try:
-        # The pair database's one definition of its tables and views
-        pair_db.create_layout(conn, columns)
+        # The pair database's one definition of its tables and views, made
+        # in the same two steps its writer runs: the tables whose columns are
+        # fixed, then the one-hot table, the time index and both views
+        pair_db.create_tables(conn)
+        pair_db.finish_layout(conn, columns)
         with conn:
             conn.executemany(
                 "INSERT INTO contracts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

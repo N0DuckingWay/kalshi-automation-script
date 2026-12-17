@@ -26,7 +26,8 @@ Purpose:
     hours at once, pair_columns gives the two pair facts, onehot_row the
     one-hot values, pair_paid what the pair paid, stated_order which of two
     stated deadlines comes first and deadline_end_ts the instant a stated
-    deadline ends. Today only the tests call them.
+    deadline ends. pair_db.write_pair_data builds the pair database with
+    them, and the tests call them too.
 
 Dependencies:
     Imports config (the movement windows, PAIR_FEATURE_WINDOWS; the quote age
@@ -37,8 +38,9 @@ Dependencies:
     rule for a usable YES ask, usable_candle_ask), scanner (the order of two
     stated deadlines, same_event_ladder and SAME_DAY), numpy and the standard
     library. pair_db.py imports it for the column names, the list of columns
-    a model may read and the one-hot name check; tests/pair_data_fixture.py
-    and the tests import it too.
+    a model may read and the one-hot name check, and its writer
+    (write_pair_data) for every column's computation;
+    tests/pair_data_fixture.py and the tests import it too.
 
 Notes:
     SNAPSHOT_COLUMNS and COLUMN_MEANINGS are built once, when the module is
@@ -299,7 +301,8 @@ def _column_meanings() -> dict[str, str]:
                 "meaning of its own."),
         "value": ("That fact's value, stored as text: a name (such as the "
                   "format, pair-data-v1), a whole number written out, a date or "
-                  "time in ISO form, or a JSON list."),
+                  "time in ISO form, or a JSON list; empty only where that "
+                  "fact's own meaning says it may be."),
         # The contracts table: one row per contract
         "ticker": "The contract's Kalshi ticker: its unique market name on Kalshi.",
         "event_ticker": (
@@ -504,8 +507,9 @@ def model_input_columns(onehot_names: Iterable[str]) -> tuple[str, ...]:
     pair_paid, impossible), a time (label_known_ts, a contract's open, close
     or settlement time) or how long the pair lasted (first_ts, last_ts,
     hours). pair_db.create_layout lists the modelling view's columns in its
-    order; the tests (tests/test_pair_features.py) and the test database's
-    meta table (tests/pair_data_fixture.py) use it too.
+    order, and pair_db.write_pair_data stores it in the meta table; the tests
+    (tests/test_pair_features.py) and the test database's meta table
+    (tests/pair_data_fixture.py) use it too.
 
     Args:
         onehot_names (Iterable[str]): The database's one-hot column names, in
@@ -798,7 +802,9 @@ def stated_order(deadline_1: date | None, deadline_2: date | None) -> tuple[int,
     definition of that order which the live pair finder and the backtest
     share, so the pair database orders a pair exactly as they do. The
     deadlines are the last days the two contracts' wording includes, as
-    the bot's readers read them (scanner.stated_deadline).
+    the bot's readers read them (scanner.stated_deadline). pair_db's writer
+    orders every potential pair with it (pair_db._ordered_pairs, on each
+    PotentialLeg's stated_deadline).
 
     Args:
         deadline_1 (date | None): The first contract's stated deadline;

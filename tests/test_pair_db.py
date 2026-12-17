@@ -24,37 +24,78 @@ Purpose:
     pair_features.COLUMN_MEANINGS gives one meaning for
     every column SQLite reports and none for a column that does not exist;
     the tables' checks refuse an inconsistent row, including a number of the
-    wrong kind; create_layout refuses a bad one-hot column before any SQL
-    runs; and class-scoped fixtures, which set up before any per-test
-    fixture, see conftest's session folder, never the checkout's file.
+    wrong kind; create_layout refuses a bad one-hot column, and one-hot
+    columns that would make a view wider than SQLite allows, before any SQL
+    runs, and its two steps (create_tables, then finish_layout) make the
+    same layout; and class-scoped fixtures, which set up before any
+    per-test fixture, see conftest's session folder, never the checkout's
+    file.
+
+    The writer, write_pair_data: given the test database's own contracts
+    and candles it writes the test database again, statement for
+    statement, row for row and value for value (so it adds nothing of its
+    own to a column), and one pair's rows equal pair_features'
+    snapshot_columns; a missing bid reads back as NULL, every number is
+    stored as its column's kind, every hourly row has its pair and each
+    pair's first and last hours and count match its rows; the views and
+    the reader read what it wrote; a pair's rows stop before contract B's
+    close when B's market closes first, each contract is charged its own
+    fee multiplier, and a missing value is bound as None; contract A is
+    the earlier stated deadline whatever the raw list's order, and only
+    the stored pairs given B-first are counted as reordered; each reason a
+    pair is left out is counted once, under the first it fails, the stored
+    pairs are numbered from 1, and an impossible pair is stored and
+    counted; one-hot names, their clash suffixes and the mapping back to
+    Kalshi's words; the same input gives the same tables, in any order and
+    at any batch size; each contract's candles are read once while held,
+    and a cache of two drops the contract used longest ago; a failure part
+    way (an error or an interrupt), the rename failing, a journal,
+    write-ahead log or shared-memory file beside the database, too many
+    one-hot columns, candles or a series entry of the wrong kind leaves
+    the old database untouched and nothing else behind, no journal is
+    written during the build, and the new file is in SQLite's ordinary
+    mode; bad input, two different records of one contract and a time
+    after the day the data was gathered are refused before anything is
+    written; and it logs one line at the start, one with its peak memory
+    and one at the end.
 
 Dependencies:
-    Imports kalshi_betting.config, pair_db and pair_features, and
-    tests/pair_data_fixture.py (the test database's contents). The
-    pair_data_db fixture (tests/conftest.py) writes the test database at
-    config.PAIR_DATA_FILE, which conftest's autouse guard points at each
-    test's tmp_path.
+    Imports kalshi_betting.config, pair_db, pair_features and scanner (the
+    pair finder's grouping key), tests/pair_data_fixture.py (the test
+    database's contents) and tests/test_pair_features.py (the columns a
+    model must never read, and the test database's candles as the candle
+    fetch stores them). The pair_data_db fixture (tests/conftest.py) writes
+    the test database at config.PAIR_DATA_FILE, which conftest's autouse
+    guard points at each test's tmp_path.
 
 Notes:
     A test that changes a database works on its own copy, written with
     pair_data_fixture.write_pair_data_fixture into tmp_path, through an
     ordinary writable connection; the reader under test is always
-    pair_db.open_read_only.
+    pair_db.open_read_only. The writer's tests write into tmp_path too,
+    never at config.PAIR_DATA_FILE itself (which conftest points at
+    tmp_path / "pair_data.sqlite"): a test whose file is named
+    pair_data.sqlite puts it in a subfolder of its own.
 """
 import ast
+import dataclasses
 import inspect
 import json
+import logging
+import math
 import os
 import re
 import sqlite3
+from datetime import UTC, date, datetime
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from kalshi_betting import config, pair_db, pair_features
+from kalshi_betting import config, pair_db, pair_features, scanner
 
 from . import pair_data_fixture as fx
-from .test_pair_features import NEVER_MODEL_INPUTS
+from .test_pair_features import NEVER_MODEL_INPUTS, _fixture_candles
 
 _TABLES = ("meta", "contracts", "pairs", "snapshots", "onehot_columns", "pair_onehot")
 _VIEWS = ("pair_hours", "modelling")
@@ -749,7 +790,10 @@ class TestFixtureValues:
 
 
 class TestImports:
-    """pair_db imports config, pair_features and the standard library only, never the backtester."""
+    """
+    pair_db imports config, memory_use, pair_features, numpy and the standard
+    library only, never the backtester.
+    """
 
     def test_its_package_imports(self):
         tree = ast.parse(inspect.getsource(pair_db))
@@ -763,7 +807,7 @@ class TestImports:
             elif isinstance(node, ast.Import):
                 package |= {alias.name for alias in node.names
                             if alias.name.startswith("kalshi_betting")}
-        assert package == {"config", "pair_features"}
+        assert package == {"config", "memory_use", "pair_features"}
 
     def test_the_guard_keeps_the_checkout_s_file_out_of_reach(self):
         assert config.PAIR_DATA_FILE.parent != config.PROJECT_ROOT
@@ -798,3 +842,1165 @@ class TestSessionGuard:
         assert file_at_class_setup.parent.name.startswith("pair-data")
         # ... and the test body sees its own folder instead
         assert config.PAIR_DATA_FILE == tmp_path / config.PAIR_DATA_FILENAME
+
+
+# ---------------------------------------------------------------------------
+# The writer, pair_db.write_pair_data
+# ---------------------------------------------------------------------------
+
+# The day every test build says its data was gathered on
+_DATA_THROUGH = date(2025, 7, 1)
+# Every test build's provenance: the caller's facts the writer stores in meta
+_PROVENANCE = {"grouped_records": 21}
+# Kalshi's list of series for the test database's contracts: every series but
+# pair 2's contract B's, which the list lacks
+_FIXTURE_SERIES = {c.series: (c.category, c.tags) for c in fx.CONTRACTS
+                   if c.category is not None}
+# 2025-03-01 00:00 UTC, in Unix seconds: the start of the hand-made contracts
+_T = 1_740_787_200
+_HOUR = 3_600
+
+
+def _leg_of(contract: fx.Contract) -> pair_db.PotentialLeg:
+    """
+    Make a test-database contract into the record the writer takes.
+
+    Args:
+        contract (fx.Contract): The contract.
+
+    Returns:
+        pair_db.PotentialLeg: The same contract.
+    """
+    return pair_db.PotentialLeg(
+        contract.ticker, contract.event_ticker, contract.series, contract.event_title,
+        contract.title, contract.subtitle, contract.result, contract.stated_deadline,
+        contract.open_ts, contract.close_ts, contract.settlement_ts, contract.fee_multiplier)
+
+
+def _fixture_pairs(flip: tuple[int, ...] = ()) -> list[pair_db.PotentialPair]:
+    """
+    The test database's four pairs as potential pairs, contract A first
+    unless flipped.
+
+    Args:
+        flip (tuple[int, ...]): Positions (0 to 3) of the pairs given with
+            contract B first, as the raw list gives a pair on two events
+            whose later deadline closed first.
+
+    Returns:
+        list[pair_db.PotentialPair]: The pairs, in the test database's order.
+    """
+    pairs = []
+    for position, (a, b) in enumerate(fx.PAIRS):
+        legs = (_leg_of(b), _leg_of(a)) if position in flip else (_leg_of(a), _leg_of(b))
+        # The key the pair finder groups the two on, as the test database stores it
+        key = scanner.time_series_group_key(f"{a.event_title} | {a.title}", a.subtitle)
+        pairs.append(pair_db.PotentialPair(*legs, key))
+    return pairs
+
+
+def _fixture_candles_for(calls: list[str] | None = None):
+    """
+    Read the test database's contracts' candles, as candles_for.
+
+    Args:
+        calls (list[str] | None): When given, every ticker asked for is
+            appended to it.
+
+    Returns:
+        Callable[[str], list[dict] | None]: The reader; None for a ticker
+            the test database lacks.
+    """
+    by_ticker = {c.ticker: _fixture_candles(c) for c in fx.CONTRACTS}
+
+    def candles_for(ticker: str) -> list[dict] | None:
+        """
+        Give one contract's candles.
+
+        Args:
+            ticker (str): The contract.
+
+        Returns:
+            list[dict] | None: Its candles, or None.
+        """
+        if calls is not None:
+            calls.append(ticker)
+        return by_ticker.get(ticker)
+
+    return candles_for
+
+
+def _write(path: Path, pairs, candles_for, *, series=None,
+           provenance=None) -> pair_db.PairDataSummary:
+    """
+    Run the writer with this file's defaults.
+
+    Args:
+        path (Path): Where the database goes.
+        pairs: The potential pairs.
+        candles_for: The candle reader.
+        series: Kalshi's list of series; the test database's by default.
+        provenance: The caller's facts; _PROVENANCE by default.
+
+    Returns:
+        pair_db.PairDataSummary: What was written.
+    """
+    return pair_db.write_pair_data(
+        pairs, candles_for, series_categories=_FIXTURE_SERIES if series is None else series,
+        data_through=_DATA_THROUGH, out=path,
+        provenance=_PROVENANCE if provenance is None else provenance)
+
+
+def _hand_candles(start: int, count: int, *, ask: float = 0.30, bid: float = 0.28) -> list[dict]:
+    """
+    Make hourly candles as historical.fetch_candlesticks stores them.
+
+    Args:
+        start (int): The first candle's end, Unix seconds.
+        count (int): How many, one an hour.
+        ask (float): Every candle's YES ask, in dollars.
+        bid (float): Every candle's YES bid, in dollars.
+
+    Returns:
+        list[dict]: The candles.
+    """
+    return [{"ts": start + i * _HOUR, "yes_ask_close": ask, "yes_bid_close": bid,
+             "no_ask_close": round(1 - bid, 2), "volume": 10, "open_interest": 100}
+            for i in range(count)]
+
+
+def _hand_leg(ticker: str, deadline, *, event: str | None = None, series: str = "KXHAND",
+              result: str = "no", close: int | None = _T + 30 * _HOUR,
+              settlement: int | None = _T + 31 * _HOUR, fee: float = 1.0
+              ) -> pair_db.PotentialLeg:
+    """
+    Make one hand-made contract.
+
+    Args:
+        ticker (str): Its ticker.
+        deadline: Its stated deadline (a date, or None when unread).
+        event (str | None): Its event's ticker; its own ticker by default.
+        series (str): Its series' ticker.
+        result (str): How it settled.
+        close (int | None): Its recorded close, Unix seconds.
+        settlement (int | None): Its settlement, Unix seconds.
+        fee (float): The share of Kalshi's standard fee it is charged.
+
+    Returns:
+        pair_db.PotentialLeg: The contract.
+    """
+    return pair_db.PotentialLeg(
+        ticker, event or ticker, series, "Will it happen?", f"Will it happen by {deadline}?",
+        f"By {deadline}", result, deadline, _T - 10 * 24 * _HOUR, close, settlement, fee)
+
+
+def _hand_pair(leg_1: pair_db.PotentialLeg, leg_2: pair_db.PotentialLeg) -> pair_db.PotentialPair:
+    """
+    Pair two hand-made contracts under one group key.
+
+    Args:
+        leg_1 (pair_db.PotentialLeg): The raw list's first contract.
+        leg_2 (pair_db.PotentialLeg): The other.
+
+    Returns:
+        pair_db.PotentialPair: The pair.
+    """
+    return pair_db.PotentialPair(leg_1, leg_2, "will it happen? | will it happen?")
+
+
+def _dump(path: Path) -> dict:
+    """
+    Read every table of a pair database, for comparing two builds.
+
+    Args:
+        path (Path): The database.
+
+    Returns:
+        dict: Table name to its rows in key order; meta as a dict without
+            built_at and peak_memory_mib, which differ between builds.
+    """
+    conn = pair_db.open_read_only(path)
+    try:
+        order = {"contracts": "ticker", "pairs": "pair_id", "snapshots": "pair_id, ts",
+                 "onehot_columns": "rowid", "pair_onehot": "pair_id"}
+        dumped = {table: conn.execute(f"SELECT * FROM {table} ORDER BY {key}").fetchall()
+                  for table, key in order.items()}
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    finally:
+        conn.close()
+    dumped["meta"] = {k: v for k, v in meta.items() if k not in ("built_at", "peak_memory_mib")}
+    return dumped
+
+
+def _folder(path: Path) -> list[str]:
+    """
+    List the names of the files in a database's folder.
+
+    Args:
+        path (Path): The database file.
+
+    Returns:
+        list[str]: The names, sorted.
+    """
+    return sorted(p.name for p in path.parent.iterdir())
+
+
+class TestWriterAgainstTheTestDatabase:
+    """
+    The writer, given the test database's contracts and candles, writes the
+    test database: the same layout, contracts, pairs, hourly rows and one-hot
+    columns, so it adds nothing of its own to any value.
+    """
+
+    @pytest.fixture
+    def both(self, tmp_path):
+        """
+        Write the test database and the writer's database from the same contracts.
+
+        Args:
+            tmp_path (Path): The test's folder.
+
+        Returns:
+            tuple[Path, Path, pair_db.PairDataSummary]: The test database,
+                the written one and the writer's summary.
+        """
+        fixture = fx.write_pair_data_fixture(tmp_path / "fixture.sqlite")
+        written = tmp_path / "written" / "pair_data.sqlite"
+        written.parent.mkdir()
+        summary = _write(written, _fixture_pairs(), _fixture_candles_for())
+        return fixture, written, summary
+
+    def test_the_same_layout_statement_for_statement(self, both):
+        fixture, written, _ = both
+        layouts = []
+        for path in (fixture, written):
+            conn = pair_db.open_read_only(path)
+            try:
+                layouts.append((
+                    conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master "
+                                 "ORDER BY rowid").fetchall(),
+                    {name: _columns(conn, name) for name in (*_TABLES, *_VIEWS)}))
+            finally:
+                conn.close()
+        assert layouts[0] == layouts[1]
+
+    def test_the_same_contracts_pairs_rows_and_one_hot_columns(self, both):
+        fixture, written, summary = both
+        got, want = pair_db.open_read_only(written), pair_db.open_read_only(fixture)
+        try:
+            assert _rows(got, "SELECT * FROM contracts ORDER BY ticker") == _rows(
+                want, "SELECT * FROM contracts ORDER BY ticker")
+            assert _rows(got, "SELECT * FROM onehot_columns ORDER BY rowid") == _rows(
+                want, "SELECT * FROM onehot_columns ORDER BY rowid")
+            # The pairs, their hourly rows and their one-hot rows, matched by
+            # tickers, since the two number their pairs in different orders
+            for table, sql in (
+                    ("pairs", "SELECT * FROM pairs ORDER BY ticker_a"),
+                    ("snapshots", "SELECT p.ticker_a AS _a, s.* FROM snapshots AS s JOIN pairs "
+                                  "AS p USING (pair_id) ORDER BY p.ticker_a, s.ts"),
+                    ("pair_onehot", "SELECT p.ticker_a AS _a, o.* FROM pair_onehot AS o JOIN "
+                                    "pairs AS p USING (pair_id) ORDER BY p.ticker_a")):
+                mine, theirs = _rows(got, sql), _rows(want, sql)
+                for row in (*mine, *theirs):
+                    row.pop("pair_id")
+                # Equal values, exactly: both come from the same formulas
+                assert mine == theirs, table
+            # pair_id counts from 1 in (ticker_a, ticker_b) order
+            assert [tuple(row) for row in got.execute(
+                "SELECT pair_id, ticker_a FROM pairs ORDER BY pair_id")] == [
+                (1, "KXBTCREACH-25-MAR14"), (2, "KXETHREACH-25MAY09"),
+                (3, "KXGOVSHUT-25FEB14"), (4, "KXSTARSHIP-25-JUN01")]
+        finally:
+            got.close()
+            want.close()
+        assert (summary.pairs, summary.contracts, summary.rows) == (4, 8, 52)
+
+    def test_the_meta_table(self, both):
+        fixture, written, summary = both
+        conn = pair_db.open_read_only(written)
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta ORDER BY rowid").fetchall())
+            # One-hot columns read from the database, in its order
+            names = _onehot_names(conn)
+        finally:
+            conn.close()
+        assert list(meta) == list(pair_db.META_KEYS)
+        assert meta["format"] == config.PAIR_DATA_FORMAT
+        assert meta["start_date"] == config.PAIR_DATA_START_DATE.isoformat()
+        assert meta["data_through"] == "2025-07-01"
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", meta["built_at"])
+        assert json.loads(meta["model_input_columns"]) == list(
+            pair_features.model_input_columns(names))
+        assert meta["grouped_records"] == "21"
+        # Only the impossible pair is set aside, and nothing was reordered
+        assert {key: meta[key] for key in pair_db.LEFT_OUT_KEYS} == {
+            **dict.fromkeys(pair_db.LEFT_OUT_KEYS, "0"), "impossible": "1"}
+        assert meta["reordered_from_raw_list"] == "0"
+        assert summary.left_out == {key: int(meta[key]) for key in pair_db.LEFT_OUT_KEYS}
+        if summary.peak_mib is None:
+            assert meta["peak_memory_mib"] == ""
+        else:
+            assert meta["peak_memory_mib"] == f"{summary.peak_mib:.0f}"
+
+    def test_the_summary(self, both):
+        _, written, summary = both
+        assert summary.path == written
+        assert summary.size_bytes == written.stat().st_size
+        assert summary.reordered == 0 and summary.seconds >= 0
+
+    def test_one_written_pair_s_rows_are_snapshot_columns(self, both):
+        # The government shutdown pair, whose contract A loses its YES bid
+        _, written, _ = both
+        a, b = fx.PAIRS[1]
+        leg_a = pair_features.leg_history(_fixture_candles(a))
+        leg_b = pair_features.leg_history(_fixture_candles(b))
+        hours = pair_features.pair_hours(leg_a, leg_b, end_ts=min(a.close_ts, b.close_ts))
+        columns = pair_features.snapshot_columns(
+            leg_a, leg_b, hours, deadline_a_ts=pair_features.deadline_end_ts(a.stated_deadline),
+            deadline_b_ts=pair_features.deadline_end_ts(b.stated_deadline),
+            fee_multiplier_a=a.fee_multiplier, fee_multiplier_b=b.fee_multiplier)
+        conn = pair_db.open_read_only(written)
+        try:
+            rows = _rows(conn, "SELECT s.* FROM snapshots AS s JOIN pairs AS p USING (pair_id) "
+                               "WHERE p.ticker_a = ? ORDER BY ts", a.ticker)
+        finally:
+            conn.close()
+        assert [row["ts"] for row in rows] == hours.tolist()
+        for i, row in enumerate(rows):
+            for name in pair_features.SNAPSHOT_COLUMNS:
+                value = columns[name][i]
+                assert row[name] == (None if np.isnan(value) else value), (row["ts"], name)
+
+    def test_a_missing_bid_reads_back_as_null(self, both):
+        _, written, _ = both
+        conn = pair_db.open_read_only(written)
+        try:
+            kinds = conn.execute(
+                "SELECT typeof(a_yes_bid), typeof(a_width), typeof(mid_spread) FROM snapshots "
+                "AS s JOIN pairs AS p USING (pair_id) WHERE p.ticker_a = 'KXGOVSHUT-25FEB14' "
+                "ORDER BY ts DESC LIMIT 6").fetchall()
+        finally:
+            conn.close()
+        assert kinds == [("null", "null", "null")] * 6
+
+    def test_every_number_is_stored_as_a_number_of_its_column_s_kind(self, both):
+        _, written, _ = both
+        conn = pair_db.open_read_only(written)
+        try:
+            for table in _TABLES:
+                for _, name, declared, *_rest in conn.execute(f'PRAGMA table_info("{table}")'):
+                    if declared not in ("REAL", "INTEGER"):
+                        continue
+                    kinds = {row[0] for row in conn.execute(
+                        f'SELECT DISTINCT typeof("{name}") FROM {table}')}
+                    assert kinds <= {declared.lower(), "null"}, (table, name, kinds)
+        finally:
+            conn.close()
+
+    def test_every_hourly_row_has_its_pair_and_the_pair_s_hours_match(self, both):
+        _, written, _ = both
+        conn = pair_db.open_read_only(written)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM snapshots WHERE pair_id NOT IN "
+                                "(SELECT pair_id FROM pairs)").fetchone() == (0,)
+            for pair_id, first, last, hours in conn.execute(
+                    "SELECT pair_id, first_ts, last_ts, hours FROM pairs").fetchall():
+                assert conn.execute("SELECT MIN(ts), MAX(ts), COUNT(*) FROM snapshots "
+                                    "WHERE pair_id = ?", (pair_id,)).fetchone() == (
+                    first, last, hours)
+        finally:
+            conn.close()
+
+    def test_the_views_read_the_written_pairs(self, both):
+        _, written, _ = both
+        conn = pair_db.open_read_only(written)
+        try:
+            # The impossible pair (Ethereum, pair_id 2 here) is kept in pairs
+            # and left out of modelling, which holds no category or tag text
+            assert conn.execute("SELECT pair_id FROM pairs WHERE impossible = 1").fetchall() == [
+                (2,)]
+            assert {row[0] for row in conn.execute("SELECT DISTINCT pair_id FROM modelling")} == {
+                1, 3, 4}
+            for text in ("category", "tags", "a_category", "b_category", "a_tags", "b_tags",
+                         "title", "a_title", "b_title", "label", "kind"):
+                assert text not in _columns(conn, "modelling"), text
+            # pair_hours joins both titles, categories, tags and outcomes
+            rows = _rows(conn, "SELECT DISTINCT pair_id, ticker_a, a_title, b_title, a_category, "
+                               "a_tags, b_category, b_tags, a_resolved_yes, b_resolved_yes, "
+                               "pair_paid FROM pair_hours ORDER BY pair_id")
+        finally:
+            conn.close()
+        by_a = {a.ticker: (a, b) for a, b in fx.PAIRS}
+        for row in rows:
+            a, b = by_a[row["ticker_a"]]
+            assert (row["a_title"], row["b_title"]) == (a.title, b.title)
+            assert (row["a_category"], row["b_category"]) == (a.category, b.category)
+            assert (json.loads(row["a_tags"]), json.loads(row["b_tags"])) == (
+                list(a.tags), list(b.tags))
+            assert (row["a_resolved_yes"], row["b_resolved_yes"]) == (
+                int(a.result == "yes"), int(b.result == "yes"))
+        assert [row["pair_paid"] for row in rows] == [1, None, 1, 0]
+
+
+class TestWriterHandsEachContractItsOwnFacts:
+    """
+    The writer hands pair_features each contract's own close and fee
+    multiplier, and binds every value as a plain Python value.
+    """
+
+    def test_rows_stop_before_contract_b_s_close_when_b_closes_first(self, tmp_path):
+        # Two events: B's market closes 10 hours in, A's 30 hours in, and both
+        # have candles for 40 hours, past both closes
+        a = _hand_leg("EARLY-A", date(2025, 3, 5), close=_T + 30 * _HOUR)
+        b = _hand_leg("LATE-B", date(2025, 3, 12), close=_T + 10 * _HOUR)
+        path = tmp_path / "db.sqlite"
+        summary = _write(path, [_hand_pair(a, b)], lambda ticker: _hand_candles(_T, 40))
+        conn = pair_db.open_read_only(path)
+        try:
+            pair = conn.execute("SELECT ticker_a, last_ts, hours FROM pairs").fetchone()
+            latest = conn.execute("SELECT MAX(ts) FROM snapshots").fetchone()[0]
+        finally:
+            conn.close()
+        # One row an hour from the first candle, stopping before B's close:
+        # no row reads a quote from after the first of the two closes
+        assert pair == ("EARLY-A", _T + 9 * _HOUR, 10)
+        assert latest < b.close_ts and summary.rows == 10
+
+    def test_each_contract_is_charged_its_own_fee_multiplier(self, tmp_path):
+        a = _hand_leg("FEE-A", date(2025, 3, 5), event="FEE", fee=1.0)
+        b = _hand_leg("FEE-B", date(2025, 3, 12), event="FEE", fee=0.5)
+        path = tmp_path / "db.sqlite"
+        _write(path, [_hand_pair(a, b)], lambda ticker: _hand_candles(_T, 3))
+        leg = pair_features.leg_history(_hand_candles(_T, 3))
+        hours = pair_features.pair_hours(leg, leg, end_ts=_T + 30 * _HOUR)
+
+        def columns(multiplier_a: float, multiplier_b: float) -> dict[str, np.ndarray]:
+            """
+            Work out the pair's hourly columns with the given fee multipliers.
+
+            Args:
+                multiplier_a (float): Contract A's fee multiplier.
+                multiplier_b (float): Contract B's fee multiplier.
+
+            Returns:
+                dict[str, np.ndarray]: pair_features.snapshot_columns' columns.
+            """
+            return pair_features.snapshot_columns(
+                leg, leg, hours, deadline_a_ts=pair_features.deadline_end_ts(a.stated_deadline),
+                deadline_b_ts=pair_features.deadline_end_ts(b.stated_deadline),
+                fee_multiplier_a=multiplier_a, fee_multiplier_b=multiplier_b)
+
+        conn = pair_db.open_read_only(path)
+        try:
+            stored = [row[0] for row in conn.execute("SELECT fee FROM snapshots ORDER BY ts")]
+            multipliers = dict(conn.execute("SELECT ticker, fee_multiplier FROM contracts"))
+        finally:
+            conn.close()
+        assert multipliers == {"FEE-A": 1.0, "FEE-B": 0.5}
+        own, swapped = columns(1.0, 0.5)["fee"].tolist(), columns(0.5, 1.0)["fee"].tolist()
+        assert stored == own and own != swapped
+
+    def test_a_missing_value_is_bound_as_none_and_numbers_as_plain_python(self):
+        floats = pair_db._bindable(np.array([0.25, np.nan, 1.0]))
+        assert floats == [0.25, None, 1.0]
+        assert [type(value) for value in floats] == [float, type(None), float]
+        whole = pair_db._bindable(np.array([0, 1, 1], dtype=np.int64))
+        assert whole == [0, 1, 1] and all(type(value) is int for value in whole)
+
+
+class TestWriterOrder:
+    """Contract A is the earlier stated deadline, whatever the raw list's order."""
+
+    def test_a_cross_event_pair_in_either_raw_order(self, tmp_path):
+        # The government shutdown pair is on two events: given B-first, it is
+        # still stored A-first, and counted as reordered
+        straight = _write(tmp_path / "straight.sqlite", _fixture_pairs(), _fixture_candles_for())
+        flipped = _write(tmp_path / "flipped.sqlite", _fixture_pairs(flip=(1,)),
+                         _fixture_candles_for())
+        assert (straight.reordered, flipped.reordered) == (0, 1)
+        first, second = _dump(tmp_path / "straight.sqlite"), _dump(tmp_path / "flipped.sqlite")
+        assert first.pop("meta")["reordered_from_raw_list"] == "0"
+        assert second.pop("meta")["reordered_from_raw_list"] == "1"
+        assert first == second
+        conn = pair_db.open_read_only(tmp_path / "flipped.sqlite")
+        try:
+            assert conn.execute("SELECT ticker_b FROM pairs WHERE ticker_a = "
+                                "'KXGOVSHUT-25FEB14'").fetchone() == ("KXGOVSHUTLATE-25FEB28",)
+        finally:
+            conn.close()
+
+    def test_both_raw_orders_in_one_list_store_the_pair_once(self, tmp_path):
+        flipped, straight = _fixture_pairs(flip=(1,))[1], _fixture_pairs()[1]
+        summary = _write(tmp_path / "db.sqlite", [flipped, straight], _fixture_candles_for())
+        # The first is kept, B-first in the raw list; the second is a duplicate
+        assert (summary.pairs, summary.reordered, summary.left_out["duplicate"]) == (1, 1, 1)
+
+    def test_only_stored_pairs_count_as_reordered(self, tmp_path):
+        # Two pairs given B-first: one is stored, the other has no candles
+        stored_a, stored_b = _hand_leg("KEPT-A", date(2025, 3, 5)), _hand_leg(
+            "KEPT-B", date(2025, 3, 12))
+        lost_a, lost_b = _hand_leg("LOST-A", date(2025, 3, 5)), _hand_leg(
+            "LOST-B", date(2025, 3, 12))
+        summary = _write(tmp_path / "db.sqlite",
+                         [_hand_pair(stored_b, stored_a), _hand_pair(lost_b, lost_a)],
+                         lambda ticker: None if ticker == "LOST-A" else _hand_candles(_T, 3))
+        assert (summary.pairs, summary.left_out["no_candles"], summary.reordered) == (1, 1, 1)
+
+    def test_the_input_order_changes_nothing(self, tmp_path):
+        _write(tmp_path / "one.sqlite", _fixture_pairs(), _fixture_candles_for())
+        _write(tmp_path / "two.sqlite", _fixture_pairs()[::-1], _fixture_candles_for())
+        assert _dump(tmp_path / "one.sqlite") == _dump(tmp_path / "two.sqlite")
+
+
+class TestWriterLeftOut:
+    """Each reason a pair is left out, counted once under the first it fails."""
+
+    def test_each_reason(self, tmp_path):
+        mar5, mar12 = date(2025, 3, 5), date(2025, 3, 12)
+        good_a, good_b = _hand_leg("GOOD-A", mar5, event="GOOD"), _hand_leg("GOOD-B", mar12,
+                                                                            event="GOOD")
+        pairs = [
+            _hand_pair(good_a, good_b),
+            # The same two contracts again, in the other order
+            _hand_pair(good_b, good_a),
+            _hand_pair(_hand_leg("UNREAD-A", None), _hand_leg("UNREAD-B", mar12)),
+            # An unread deadline AND no close time: counted under the first only
+            _hand_pair(_hand_leg("BOTH-A", None, close=None), _hand_leg("BOTH-B", mar12)),
+            _hand_pair(_hand_leg("SAME-A", mar5), _hand_leg("SAME-B", mar5)),
+            _hand_pair(_hand_leg("CLOSE-A", mar5, close=None), _hand_leg("CLOSE-B", mar12)),
+            _hand_pair(_hand_leg("SETTLE-A", mar5), _hand_leg("SETTLE-B", mar12, settlement=None)),
+            _hand_pair(_hand_leg("VOID-A", mar5), _hand_leg("VOID-B", mar12, result="void")),
+            _hand_pair(_hand_leg("NONE-A", mar5), _hand_leg("NONE-B", mar12)),
+            _hand_pair(_hand_leg("EMPTY-A", mar5), _hand_leg("EMPTY-B", mar12)),
+            # B's only candle has no end time, so B has no candle to use
+            _hand_pair(_hand_leg("NOTS-A", mar5), _hand_leg("NOTS-B", mar12)),
+            # B's candles start after both markets closed
+            _hand_pair(_hand_leg("APART-A", mar5), _hand_leg("APART-B", mar12)),
+            # A settled YES and B NO: stored, and counted as impossible
+            _hand_pair(_hand_leg("IMP-A", mar5, event="IMP", result="yes"),
+                       _hand_leg("IMP-B", mar12, event="IMP")),
+        ]
+        candles = {"NONE-A": None, "EMPTY-B": [], "NOTS-B": [{"yes_ask_close": 0.30}],
+                   "APART-B": _hand_candles(_T + 40 * _HOUR, 5)}
+
+        def candles_for(ticker):
+            """
+            Give a hand-made contract's candles.
+
+            Args:
+                ticker (str): The contract.
+
+            Returns:
+                list[dict] | None: A day of hourly candles, unless set otherwise above.
+            """
+            return candles.get(ticker, _hand_candles(_T, 24))
+
+        path = tmp_path / "db.sqlite"
+        summary = _write(path, pairs, candles_for)
+        assert summary.left_out == {
+            "impossible": 1, "deadline_unread": 2, "same_day_deadlines": 1, "duplicate": 1,
+            "no_close_time": 1, "no_settlement_time": 1, "bad_result": 1, "no_candles": 3,
+            "never_open_together": 1}
+        # Every pair is stored or counted under one reason; the impossible
+        # pair is stored, so its count is not one of the reasons
+        reasons = {key: count for key, count in summary.left_out.items() if key != "impossible"}
+        assert summary.pairs + sum(reasons.values()) == len(pairs)
+        # One row an hour from the first candle until the close, 30 hours
+        # later, for each of the two stored pairs
+        assert (summary.pairs, summary.contracts, summary.rows) == (2, 4, 60)
+        conn = pair_db.open_read_only(path)
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+            # Numbered from 1 among the stored pairs, though pairs that sort
+            # before them (APART-A, EMPTY-A) were left out for their candles
+            assert conn.execute("SELECT pair_id, ticker_a, ticker_b, ladder, gap_days, impossible "
+                                "FROM pairs ORDER BY pair_id").fetchall() == [
+                (1, "GOOD-A", "GOOD-B", 1, 7, 0), (2, "IMP-A", "IMP-B", 1, 7, 1)]
+            assert sorted(row[0] for row in conn.execute("SELECT ticker FROM contracts")) == [
+                "GOOD-A", "GOOD-B", "IMP-A", "IMP-B"]
+        finally:
+            conn.close()
+        assert {key: int(meta[key]) for key in pair_db.LEFT_OUT_KEYS} == summary.left_out
+
+    @pytest.mark.parametrize("case", [
+        "no close and no settlement time", "no settlement time and a bad result",
+        "no close time and a bad result", "same-day deadlines listed twice",
+        "an unread deadline listed twice", "a repeat of a pair with no close time",
+        "a bad result and no candles"])
+    def test_a_pair_failing_two_reasons_counts_under_the_first(self, tmp_path, case):
+        mar5, mar12 = date(2025, 3, 5), date(2025, 3, 12)
+        no_close = _hand_leg("X-A", mar5, close=None)
+        unread = _hand_leg("X-A", None)
+        same_day = _hand_leg("X-A", mar5)
+        later = _hand_leg("X-B", mar12)
+        cases = {
+            "no close and no settlement time": (
+                [_hand_pair(no_close, _hand_leg("X-B", mar12, settlement=None))],
+                {"no_close_time": 1}),
+            "no settlement time and a bad result": (
+                [_hand_pair(_hand_leg("X-A", mar5, settlement=None),
+                            _hand_leg("X-B", mar12, result="void"))],
+                {"no_settlement_time": 1}),
+            "no close time and a bad result": (
+                [_hand_pair(no_close, _hand_leg("X-B", mar12, result="void"))],
+                {"no_close_time": 1}),
+            # A pair left out before the repeat test is left out again on
+            # its second listing, never counted as a repeat
+            "same-day deadlines listed twice": (
+                [_hand_pair(same_day, _hand_leg("X-B", mar5)),
+                 _hand_pair(_hand_leg("X-B", mar5), same_day)],
+                {"same_day_deadlines": 2}),
+            "an unread deadline listed twice": (
+                [_hand_pair(unread, later), _hand_pair(later, unread)],
+                {"deadline_unread": 2}),
+            # A pair left out after the repeat test: its first listing counts
+            # under its own reason, its second as a repeat
+            "a repeat of a pair with no close time": (
+                [_hand_pair(no_close, later), _hand_pair(later, no_close)],
+                {"no_close_time": 1, "duplicate": 1}),
+            "a bad result and no candles": (
+                [_hand_pair(_hand_leg("X-A", mar5), _hand_leg("X-B", mar12, result="void"))],
+                {"bad_result": 1}),
+        }
+        pairs, counted = cases[case]
+        summary = _write(tmp_path / "db.sqlite", pairs,
+                         lambda ticker: None if case.endswith("no candles") else
+                         _hand_candles(_T, 24))
+        assert summary.left_out == {**dict.fromkeys(pair_db.LEFT_OUT_KEYS, 0), **counted}
+        assert summary.pairs == 0
+
+    def test_no_pair_left_still_writes_a_database(self, tmp_path):
+        path = tmp_path / "db.sqlite"
+        summary = _write(path, [], _fixture_candles_for())
+        assert (summary.pairs, summary.rows) == (0, 0)
+        conn = pair_db.open_read_only(path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM pairs").fetchone() == (0,)
+            assert _columns(conn, "pair_onehot") == ["pair_id"]
+        finally:
+            conn.close()
+
+
+class TestWriterOneHot:
+    """One-hot names, their clash suffixes and the mapping back to Kalshi's words."""
+
+    def test_names_clashes_and_the_mapping_back(self, tmp_path):
+        a = _hand_leg("OIL-A", date(2025, 3, 5), event="OIL", series="KXOILA")
+        b = _hand_leg("OIL-B", date(2025, 3, 12), event="OIL", series="KXOILB")
+        series = {
+            "KXOILA": ("Climate and Weather", ("Oil/Gas", "Oil & Gas", "Oil Gas 2", "!!!", "Café")),
+            # No category (""), an empty tag name and a repeated tag
+            "KXOILB": ("", ("Oil & Gas", "", "Oil & Gas")),
+        }
+        path = tmp_path / "db.sqlite"
+        _write(path, [_hand_pair(a, b)], lambda ticker: _hand_candles(_T, 3), series=series)
+        conn = pair_db.open_read_only(path)
+        try:
+            listed = conn.execute("SELECT name, kind, leg, label FROM onehot_columns "
+                                  "ORDER BY rowid").fetchall()
+            row = _rows(conn, "SELECT * FROM pair_onehot")
+            contracts = dict(conn.execute("SELECT ticker, tags FROM contracts").fetchall())
+            categories = dict(conn.execute("SELECT ticker, category FROM contracts").fetchall())
+            pair_category = conn.execute("SELECT category FROM pairs").fetchone()[0]
+            assert _columns(conn, "pair_onehot")[1:] == [name for name, *_ in listed]
+        finally:
+            conn.close()
+        # Sorted by leg, kind and label; "Oil & Gas" keeps its name, "Oil Gas 2"
+        # gets its own, and "Oil/Gas" skips "_2", already given, for "_3"
+        assert listed == [
+            ("a_cat_climate_and_weather", "category", "a", "Climate and Weather"),
+            ("a_tag_x", "tag", "a", "!!!"),
+            ("a_tag_caf", "tag", "a", "Café"),
+            ("a_tag_oil_gas", "tag", "a", "Oil & Gas"),
+            ("a_tag_oil_gas_2", "tag", "a", "Oil Gas 2"),
+            ("a_tag_oil_gas_3", "tag", "a", "Oil/Gas"),
+            ("b_tag_oil_gas", "tag", "b", "Oil & Gas"),
+        ]
+        assert row == [{"pair_id": 1, **{name: 1 for name, *_ in listed}}]
+        assert json.loads(contracts["OIL-A"]) == ["Oil/Gas", "Oil & Gas", "Oil Gas 2", "!!!",
+                                                  "Café"]
+        assert json.loads(contracts["OIL-B"]) == ["Oil & Gas"]
+        assert categories == {"OIL-A": "Climate and Weather", "OIL-B": None}
+        assert pair_category == "Climate and Weather"
+
+    def test_a_writer_built_layout_matches_the_fixture_s_one_hot_columns_aside(self, tmp_path):
+        a = _hand_leg("OIL-A", date(2025, 3, 5), event="OIL", series="KXOILA")
+        b = _hand_leg("OIL-B", date(2025, 3, 12), event="OIL", series="KXOILA")
+        written = tmp_path / "db.sqlite"
+        _write(written, [_hand_pair(a, b)], lambda ticker: _hand_candles(_T, 3),
+               series={"KXOILA": ("Energy", ("Oil",))})
+        fixture = fx.write_pair_data_fixture(tmp_path / "fixture.sqlite")
+        layouts = []
+        for path in (written, fixture):
+            conn = pair_db.open_read_only(path)
+            try:
+                onehot = set(_onehot_names(conn))
+                sql = dict(conn.execute("SELECT name, sql FROM sqlite_master").fetchall())
+                layouts.append((
+                    {name: text for name, text in sql.items()
+                     if name not in ("pair_onehot", "modelling")},
+                    {name: [c for c in _columns(conn, name) if c not in onehot]
+                     for name in (*_TABLES, *_VIEWS)}))
+            finally:
+                conn.close()
+        assert layouts[0] == layouts[1]
+
+
+class TestWriterDeterminism:
+    """The same input gives the same tables, whatever the batch size."""
+
+    def test_two_builds_give_the_same_tables(self, tmp_path):
+        _write(tmp_path / "one.sqlite", _fixture_pairs(), _fixture_candles_for())
+        _write(tmp_path / "two.sqlite", _fixture_pairs(), _fixture_candles_for())
+        assert _dump(tmp_path / "one.sqlite") == _dump(tmp_path / "two.sqlite")
+
+    @pytest.mark.parametrize("batch", [1, 3])
+    def test_the_batch_size_changes_nothing(self, tmp_path, monkeypatch, batch):
+        _write(tmp_path / "one.sqlite", _fixture_pairs(), _fixture_candles_for())
+        monkeypatch.setattr(config, "PAIR_DATA_INSERT_BATCH_ROWS", batch)
+        _write(tmp_path / "two.sqlite", _fixture_pairs(), _fixture_candles_for())
+        assert _dump(tmp_path / "one.sqlite") == _dump(tmp_path / "two.sqlite")
+
+
+class TestWriterCandleCache:
+    """Each contract's candles are read once while held, and no more are held than allowed."""
+
+    @staticmethod
+    def _ladder() -> list[pair_db.PotentialPair]:
+        """
+        A ladder of four rungs of one event: its six pairs, in a shuffled order.
+
+        Returns:
+            list[pair_db.PotentialPair]: The pairs.
+        """
+        rungs = [_hand_leg(f"LAD-R{n}", date(2025, 3, n), event="LAD") for n in range(1, 5)]
+        pairs = [_hand_pair(rungs[i], rungs[j]) for i in range(4) for j in range(i + 1, 4)]
+        return [pairs[k] for k in (4, 0, 5, 2, 1, 3)]
+
+    def test_each_rung_is_read_once(self, tmp_path):
+        calls = []
+        summary = _write(tmp_path / "db.sqlite", self._ladder(),
+                         lambda ticker: calls.append(ticker) or _hand_candles(_T, 3))
+        assert summary.pairs == 6
+        assert sorted(calls) == ["LAD-R1", "LAD-R2", "LAD-R3", "LAD-R4"]
+
+    def test_a_cache_of_two_drops_the_contract_used_longest_ago(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(config, "PAIR_DATA_LEG_CACHE_SIZE", 2)
+        calls = []
+        summary = _write(tmp_path / "db.sqlite", self._ladder(),
+                         lambda ticker: calls.append(ticker) or _hand_candles(_T, 3))
+        assert summary.pairs == 6
+        # The pairs in ticker order (R1-R2, R1-R3, R1-R4, R2-R3, R2-R4, R3-R4),
+        # each contract read again only once it was dropped
+        assert calls == ["LAD-R1", "LAD-R2", "LAD-R3", "LAD-R4", "LAD-R2", "LAD-R3", "LAD-R4",
+                         "LAD-R3"]
+
+    def test_unreadable_candles_are_not_read_again(self, tmp_path):
+        calls = []
+        summary = _write(tmp_path / "db.sqlite", self._ladder(),
+                         lambda ticker: calls.append(ticker) or (
+                             None if ticker == "LAD-R1" else _hand_candles(_T, 3)))
+        assert calls.count("LAD-R1") == 1
+        assert (summary.pairs, summary.left_out["no_candles"]) == (3, 3)
+
+
+class TestWriterSafeSwap:
+    """A failure leaves the old database untouched and nothing else behind."""
+
+    @pytest.fixture
+    def old(self, tmp_path):
+        """
+        Put an old database where the tests write, in a folder of its own.
+
+        Args:
+            tmp_path (Path): The test's folder.
+
+        Returns:
+            tuple[Path, bytes]: The file and its bytes.
+        """
+        folder = tmp_path / "root"
+        folder.mkdir()
+        path = fx.write_pair_data_fixture(folder / "pair_data.sqlite")
+        return path, path.read_bytes()
+
+    def test_candles_for_raising_part_way(self, old):
+        path, before = old
+        read = []
+
+        def candles_for(ticker):
+            """
+            Fail on the third contract read.
+
+            Args:
+                ticker (str): The contract.
+
+            Returns:
+                list[dict]: Its candles, for the first two.
+
+            Raises:
+                RuntimeError: On the third.
+            """
+            read.append(ticker)
+            if len(read) == 3:
+                raise RuntimeError("the candle cache could not be read")
+            return _fixture_candles_for()(ticker)
+
+        with pytest.raises(RuntimeError, match="candle cache"):
+            _write(path, _fixture_pairs(), candles_for)
+        assert path.read_bytes() == before
+        assert _folder(path) == [path.name]
+
+    def test_an_interrupt_part_way(self, old):
+        path, before = old
+
+        def candles_for(ticker):
+            """
+            Stop the build as Ctrl-C would.
+
+            Args:
+                ticker (str): The contract.
+
+            Raises:
+                KeyboardInterrupt: Always.
+            """
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            _write(path, _fixture_pairs(), candles_for)
+        assert path.read_bytes() == before
+        assert _folder(path) == [path.name]
+
+    def test_no_journal_is_written_beside_the_temporary_file(self, old):
+        path, _ = old
+        reader = _fixture_candles_for()
+        seen = []
+
+        def candles_for(ticker):
+            """
+            Give the candles, noting what is in the database's folder at that moment.
+
+            Args:
+                ticker (str): The contract.
+
+            Returns:
+                list[dict] | None: Its candles.
+            """
+            seen.append(_folder(path))
+            return reader(ticker)
+
+        _write(path, _fixture_pairs(), candles_for)
+        # Read while earlier pairs' rows were written but not yet committed:
+        # only the old database and the temporary file, never a journal
+        temporary = f".{path.name}.{os.getpid()}.tmp"
+        assert len(seen) == 8
+        assert all(names == sorted([path.name, temporary]) for names in seen), seen
+
+    def test_the_rename_failing(self, old, monkeypatch):
+        path, before = old
+
+        def refuse(source, destination):
+            """
+            Fail as a full or read-only disk would.
+
+            Args:
+                source: The temporary file.
+                destination: The database.
+
+            Raises:
+                OSError: Always.
+            """
+            raise OSError("no space left on device")
+
+        monkeypatch.setattr(pair_db.os, "replace", refuse)
+        with pytest.raises(OSError, match="no space"):
+            _write(path, _fixture_pairs(), _fixture_candles_for())
+        assert path.read_bytes() == before
+        assert _folder(path) == [path.name]
+
+    @pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm"])
+    def test_a_file_sqlite_left_beside_the_database_stops_the_build(self, old, suffix):
+        path, before = old
+        side = path.with_name(path.name + suffix)
+        side.write_bytes(b"left by an earlier database")
+        with pytest.raises(pair_db.PairDataError, match=re.escape(side.name)):
+            _write(path, _fixture_pairs(), _fixture_candles_for())
+        assert path.read_bytes() == before
+        assert _folder(path) == sorted([path.name, side.name])
+
+    def test_a_log_appearing_during_the_build_stops_the_swap(self, old):
+        path, before = old
+        side = path.with_name(path.name + "-wal")
+        reader = _fixture_candles_for()
+
+        def candles_for(ticker):
+            """
+            Give the candles, after a write-ahead log appears beside the database.
+
+            Args:
+                ticker (str): The contract.
+
+            Returns:
+                list[dict] | None: Its candles.
+            """
+            side.write_bytes(b"another process opened the old database")
+            return reader(ticker)
+
+        with pytest.raises(pair_db.PairDataError, match=re.escape(side.name)):
+            _write(path, _fixture_pairs(), candles_for)
+        assert path.read_bytes() == before
+        assert _folder(path) == sorted([path.name, side.name])
+
+    def test_the_new_database_replaces_the_old_in_rollback_mode(self, old):
+        path, _ = old
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        # A temporary file and journal an earlier process with this number left
+        temporary.write_bytes(b"left by an earlier build")
+        temporary.with_name(temporary.name + "-journal").write_bytes(b"and its journal")
+        summary = _write(path, _fixture_pairs(), _fixture_candles_for())
+        assert _folder(path) == [path.name]
+        assert summary.pairs == 4
+        # SQLite's ordinary mode (1), never write-ahead-log mode (2)
+        assert path.read_bytes()[18:20] == b"\x01\x01"
+        conn = pair_db.open_read_only(path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM snapshots").fetchone() == (52,)
+        finally:
+            conn.close()
+
+    def test_a_first_build_with_no_old_database(self, tmp_path):
+        path = tmp_path / "fresh" / "pair_data.sqlite"
+        path.parent.mkdir()
+        _write(path, _fixture_pairs(), _fixture_candles_for())
+        assert _folder(path) == [path.name]
+
+    def test_too_many_one_hot_columns_for_sqlite(self, old, monkeypatch):
+        # The test database's contracts give 14 one-hot columns: the modelling
+        # view would have 74 columns, over a limit lowered to 64
+        path, before = old
+        real_connect = sqlite3.connect
+
+        def narrow_connect(*args, **kwargs):
+            """
+            Open a connection as sqlite3.connect does, allowing at most 64 columns.
+
+            Args:
+                *args: sqlite3.connect's arguments.
+                **kwargs: Its keyword arguments.
+
+            Returns:
+                sqlite3.Connection: The connection.
+            """
+            conn = real_connect(*args, **kwargs)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 64)
+            return conn
+
+        monkeypatch.setattr(pair_db.sqlite3, "connect", narrow_connect)
+        with pytest.raises(pair_db.PairDataError, match="14 one-hot columns"):
+            _write(path, _fixture_pairs(), _fixture_candles_for())
+        monkeypatch.undo()
+        assert path.read_bytes() == before
+        assert _folder(path) == [path.name]
+
+    def test_candles_for_giving_something_else(self, old):
+        path, before = old
+        with pytest.raises(pair_db.PairDataError, match="list of candles"):
+            _write(path, _fixture_pairs(), lambda ticker: "candles")
+        assert path.read_bytes() == before
+        assert _folder(path) == [path.name]
+
+    def test_a_series_entry_that_is_not_a_category_and_tags(self, old):
+        path, before = old
+        series = {**_FIXTURE_SERIES, "KXBTCREACH": "Crypto"}
+        with pytest.raises(pair_db.PairDataError, match="KXBTCREACH"):
+            _write(path, _fixture_pairs(), _fixture_candles_for(), series=series)
+        assert path.read_bytes() == before
+        assert _folder(path) == [path.name]
+
+
+class TestWriterRefusesBadInput:
+    """Bad input is refused before anything is written."""
+
+    @pytest.mark.parametrize("change", [
+        {"pairs": ["not a pair"]},
+        {"data_through": datetime(2025, 7, 1, tzinfo=UTC)},
+        {"provenance": {}},
+        {"provenance": {"grouped_records": 21, "extra": 1}},
+        {"provenance": {"grouped_records": True}},
+        {"provenance": {"grouped_records": 2.5}},
+        {"series_categories": [("KXBTCREACH", ("Crypto", ()))]},
+    ])
+    def test_an_argument_of_the_wrong_kind(self, tmp_path, change):
+        arguments = {"pairs": _fixture_pairs(), "series_categories": _FIXTURE_SERIES,
+                     "data_through": _DATA_THROUGH, "provenance": _PROVENANCE, **change}
+        path = tmp_path / "db.sqlite"
+        with pytest.raises(ValueError):
+            pair_db.write_pair_data(arguments.pop("pairs"), _fixture_candles_for(),
+                                    out=path, **arguments)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_two_different_records_of_one_contract(self, tmp_path):
+        pairs = _fixture_pairs()
+        a = pairs[0].leg_1
+        changed = dataclasses.replace(a, settlement_ts=a.settlement_ts + 1)
+        pairs.append(pair_db.PotentialPair(changed, pairs[0].leg_2, pairs[0].group_key))
+        with pytest.raises(pair_db.PairDataError, match="two different records"):
+            _write(tmp_path / "db.sqlite", pairs, _fixture_candles_for())
+        assert list(tmp_path.iterdir()) == []
+
+    def test_two_copies_of_a_record_whose_deadline_is_unreadable_are_one_record(self,
+                                                                                 tmp_path):
+        # Two separately made copies of one contract whose deadline is NaN
+        # (never equal to itself) and whose result is not yes or no: both of
+        # its pairs are counted out, and the build goes on
+        later = _hand_leg("NAN-B", date(2025, 3, 12))
+        first, second = (dataclasses.replace(_hand_leg("NAN-A", None), result="void",
+                                             stated_deadline=float("nan")) for _ in range(2))
+        other = _hand_leg("NAN-C", date(2025, 3, 19))
+        summary = _write(tmp_path / "db.sqlite",
+                         [_hand_pair(first, later), _hand_pair(second, other)],
+                         lambda ticker: _hand_candles(_T, 3))
+        assert (summary.pairs, summary.left_out["deadline_unread"]) == (0, 2)
+
+    def test_a_record_with_another_deadline_is_another_record(self, tmp_path):
+        a, b = _hand_leg("DIFF-A", date(2025, 3, 5)), _hand_leg("DIFF-B", date(2025, 3, 12))
+        unread = dataclasses.replace(a, stated_deadline=None)
+        with pytest.raises(pair_db.PairDataError, match="two different records of contract DIFF-A"):
+            _write(tmp_path / "db.sqlite", [_hand_pair(a, b), _hand_pair(unread, b)],
+                   lambda ticker: _hand_candles(_T, 3))
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("field, value", [
+        # A close in milliseconds rather than seconds, and a settlement on the
+        # day after the data was gathered (2025-07-02 00:00 UTC)
+        ("close_ts", (_T + 30 * _HOUR) * 1000), ("settlement_ts", 1_751_414_400),
+        ("open_ts", 1_751_414_400)])
+    def test_a_time_after_the_day_the_data_was_gathered(self, tmp_path, field, value):
+        a = dataclasses.replace(_hand_leg("LATE-A", date(2025, 3, 5)), **{field: value})
+        with pytest.raises(pair_db.PairDataError, match=f"LATE-A's {field}"):
+            _write(tmp_path / "db.sqlite", [_hand_pair(a, _hand_leg("LATE-B", date(2025, 3, 12)))],
+                   lambda ticker: _hand_candles(_T, 3))
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_time_on_the_last_second_of_that_day_is_kept(self, tmp_path):
+        # A settlement at 2025-07-01 23:59:59 UTC, the last second of the day
+        # the data was gathered
+        a = dataclasses.replace(_hand_leg("EDGE-A", date(2025, 3, 5)),
+                                settlement_ts=1_751_414_399)
+        summary = _write(tmp_path / "db.sqlite",
+                         [_hand_pair(a, _hand_leg("EDGE-B", date(2025, 3, 12)))],
+                         lambda ticker: _hand_candles(_T, 3))
+        assert summary.pairs == 1
+
+    @pytest.mark.parametrize("name", ["PAIR_DATA_LEG_CACHE_SIZE", "PAIR_DATA_INSERT_BATCH_ROWS"])
+    def test_a_size_below_one(self, tmp_path, monkeypatch, name):
+        monkeypatch.setattr(config, name, 0)
+        with pytest.raises(ValueError, match=name):
+            _write(tmp_path / "db.sqlite", _fixture_pairs(), _fixture_candles_for())
+
+    @pytest.mark.parametrize("field, value", [
+        ("ticker", ""), ("series", None), ("title", 7), ("close_ts", 1.5e9),
+        ("open_ts", True), ("settlement_ts", "soon"), ("fee_multiplier", -0.5),
+        ("fee_multiplier", math.nan), ("fee_multiplier", True),
+    ])
+    def test_a_potential_leg_is_checked(self, field, value):
+        fields = {"ticker": "T", "event_ticker": "E", "series": "S", "event_title": None,
+                  "title": None, "subtitle": None, "result": "yes",
+                  "stated_deadline": date(2025, 1, 1), "open_ts": None, "close_ts": 1,
+                  "settlement_ts": 2, "fee_multiplier": 1.0}
+        pair_db.PotentialLeg(**fields)
+        with pytest.raises(ValueError, match=field):
+            pair_db.PotentialLeg(**{**fields, field: value})
+
+    def test_a_potential_pair_is_checked(self):
+        leg = _hand_leg("X", date(2025, 3, 5))
+        with pytest.raises(ValueError, match="leg_2"):
+            pair_db.PotentialPair(leg, "not a leg", "key")
+        with pytest.raises(ValueError, match="group_key"):
+            pair_db.PotentialPair(leg, leg, "")
+
+
+class TestWriterLog:
+    """One line when the build starts, one with its peak memory and one when it ends."""
+
+    def test_the_lines(self, tmp_path, caplog):
+        caplog.set_level(logging.INFO)
+        summary = _write(tmp_path / "db.sqlite", _fixture_pairs(), _fixture_candles_for())
+        messages = [record.getMessage() for record in caplog.records]
+        [start] = [m for m in messages if m.startswith("Pair database: building")]
+        [end] = [m for m in messages if m.startswith("Pair database: wrote")]
+        assert "4 potential pairs" in start
+        assert "4 pairs of 8 contracts, 52 hourly rows" in end
+        assert "impossible 1" in end and "never open together 0" in end
+        assert all(m.isascii() for m in (start, end))
+        # memory_use's line, whenever this system reports memory
+        if summary.peak_mib is not None:
+            [peak] = [m for m in messages if m.startswith("Peak RSS after writing the pair "
+                                                         "database")]
+            assert "4 pairs, 52 hourly rows" in peak
+            assert f"peak memory {summary.peak_mib:.0f} MiB" in end
+
+
+class TestLayoutSteps:
+    """create_tables and finish_layout, the layout's two steps."""
+
+    def test_the_two_steps_make_what_create_layout_makes(self, tmp_path):
+        columns = fx.onehot_columns()
+        made = []
+        for name, build in (("whole", lambda c: pair_db.create_layout(c, columns)),
+                            ("steps", lambda c: (pair_db.create_tables(c),
+                                                 pair_db.finish_layout(c, columns)))):
+            conn = sqlite3.connect(tmp_path / f"{name}.sqlite")
+            try:
+                build(conn)
+                made.append((conn.execute("SELECT type, name, sql FROM sqlite_master "
+                                          "ORDER BY rowid").fetchall(),
+                             conn.execute("SELECT * FROM onehot_columns ORDER BY rowid").fetchall()))
+            finally:
+                conn.close()
+        assert made[0] == made[1]
+
+    def test_the_first_step_makes_only_the_plain_tables(self, tmp_path):
+        conn = sqlite3.connect(tmp_path / "plain.sqlite")
+        try:
+            pair_db.create_tables(conn)
+            assert sorted(row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")) == sorted(
+                ["meta", "contracts", "pairs", "snapshots", "onehot_columns"])
+        finally:
+            conn.close()
+
+    def test_too_many_one_hot_columns_are_refused_before_any_sql(self, tmp_path):
+        def names(count):
+            """
+            Make one-hot columns for count made-up tags.
+
+            Args:
+                count (int): How many.
+
+            Returns:
+                list[pair_db.OnehotColumn]: The columns.
+            """
+            return [pair_db.OnehotColumn(f"a_tag_t{i}", "tag", "a", f"T{i}") for i in range(count)]
+
+        # The modelling view's columns with 3 one-hot columns: the keys, the
+        # model inputs and the outcomes
+        limit = 4 + len(pair_features.model_input_columns([c.name for c in names(3)])) + 4
+        for count, refused in ((3, False), (4, True)):
+            conn = sqlite3.connect(tmp_path / f"limit{count}.sqlite")
+            try:
+                conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, limit)
+                if refused:
+                    with pytest.raises(pair_db.PairDataError, match="4 one-hot columns"):
+                        pair_db.create_layout(conn, names(count))
+                    assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone() == (0,)
+                else:
+                    pair_db.create_layout(conn, names(count))
+                    assert len(_columns(conn, "modelling")) == limit
+            finally:
+                conn.close()
+
+    def test_the_meta_keys_the_writer_and_its_caller_fill(self):
+        # The caller's keys are meta keys, and every left-out count has one
+        assert set(pair_db.PROVENANCE_KEYS) <= set(pair_db.META_KEYS)
+        assert not set(pair_db.PROVENANCE_KEYS) & set(pair_db.LEFT_OUT_KEYS)
+        assert len(pair_db.META_KEYS) == 17

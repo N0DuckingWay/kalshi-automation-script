@@ -28,6 +28,7 @@ from kalshi_betting import (
     dashboard,
     historical,
     main,
+    pair_db,
     pair_features,
     scanner,
     seller,
@@ -3378,9 +3379,12 @@ class TestTimeSeriesKellyParity:
         # The pair database orders a pair's two contracts through the same
         # helper (pair_features.stated_order only reshapes its answer, and
         # pair_columns checks a pair's order with it), so a stored pair's A
-        # and B are the ones the bot would trade
+        # and B are the ones the bot would trade. Its writer orders every
+        # potential pair with stated_order, never by its own comparison
         assert _function_calls(pair_features, "stated_order", "same_event_ladder")
         assert _function_calls(pair_features, "pair_columns", "stated_order")
+        assert _function_calls(pair_db, "_ordered_pairs", "stated_order")
+        assert _function_calls(pair_db, "write_pair_data", "_ordered_pairs")
         # Every reader of the shared order, anywhere in the package: the two
         # finders and the entry step, the cross-event check, the held-pair
         # reader and the pair database. A new reader is added here on purpose
