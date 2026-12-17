@@ -44,7 +44,8 @@ Dependencies:
     backtester (PotentialLeg and PotentialPair, which potential_pairs
     builds its list of), backtest (whose _refresh_pair_data hands that list
     to write_pair_data on every full backtest run, the one place the two
-    meet), tests/pair_data_fixture.py and the tests.
+    meet), pair_page (which opens a database with open_read_only),
+    tests/pair_data_fixture.py and the tests.
 
 Notes:
     Every pair has exactly one row in pair_onehot, the impossible pairs
@@ -840,8 +841,9 @@ def open_read_only(path: Path | str | None = None) -> sqlite3.Connection:
     or write-ahead log left beside it, or a file in write-ahead-log mode, is
     refused (_refuse_unsafe_file): SQLite may treat a file left beside it as
     part of the database, and opening a file in write-ahead-log mode
-    creates files beside it. The tests
-    (tests/test_pair_db.py) open the test database with it.
+    creates files beside it. The Pairs page (pair_page.build_pair_page) opens
+    the database with it, and the tests (tests/test_pair_db.py) open the test
+    database with it.
 
     Args:
         path (Path | str | None): The database file. None (the default)

@@ -20,8 +20,9 @@ Dependencies:
     CLAUDE.md's pipeline-isolation rule), defaults_server.py, the local pages
     that save the live defaults and start live trading runs with them, and
     live_dashboard.py, the read-only local server of the dashboard's tab page
-    (its Live trading, Backtest, Trading and Data tabs, and a Run tab once a
-    run starts; the Trading and Run tabs frame defaults_server.py's pages).
+    (its Live trading, Backtest, Trading, Scheduler, Data and Pairs tabs, and
+    a Run tab once a run starts; the Trading, Scheduler and Run tabs frame
+    defaults_server.py's pages).
 
 Notes:
     PROJECT_ROOT is derived from __file__ so the package works correctly on any
@@ -971,8 +972,8 @@ LIVE_DEFAULTS_SOURCE_PATTERN = (
 # ── Defaults server ───────────────────────────────────────────────────────────
 
 # Where defaults_server.py listens: the pages that save the live defaults and
-# start live runs with them, which the live dashboard's Trading and Run tabs
-# show in frames. Loopback only. The live dashboard builds those frames'
+# start live runs with them, which the live dashboard's Trading, Scheduler and
+# Run tabs show in frames. Loopback only. The live dashboard builds those frames'
 # addresses from these when it starts, so after a change both servers must be
 # started again (./start_dashboard.sh); the backtest page names neither.
 DEFAULTS_SERVER_HOST = "127.0.0.1"
@@ -1141,6 +1142,27 @@ EDA_KHAT_SPREAD_BIN = 0.05
 # with another version, or none, is not shown (the page says no backtest has
 # saved its k figures until one does).
 EDA_KHAT_VERSION = 1
+
+# ─── The Pairs page (pair_page.py; reporting only) ────────────────────────────
+# Nothing that trades, sizes or backtests reads any of these; pair_page.py
+# reads all of them, and the live dashboard reads PAIR_DATA_PAGE_FILENAME only,
+# to serve the page. PAIR_DATA_PAGE_FILENAME names the Pairs page that
+# pair_page.build_pair_page writes under PROJECT_ROOT, beside
+# EDA_DASHBOARD_FILENAME: it explores the pair database (PAIR_DATA_FILE) and
+# says plainly when there is none. The live dashboard serves it at /pairs/ as
+# its Pairs tab (read from disk on each request, never built there). Read at
+# call time.
+PAIR_DATA_PAGE_FILENAME = "pair_data_page.html"
+# How many hourly rows of the pair database the page's distributions,
+# percentiles and correlations read, at most: the real database holds millions
+# of rows, so the page reads every K-th hour of each pair, with K the whole
+# number that brings the rows read down to about this many (K is 1, and every
+# row is read, when the database holds no more than this). Each such row
+# counts once, whatever its pair; the page says how many rows it read.
+PAIR_PAGE_SAMPLE_ROWS = 200_000
+# How many tags the page's tags chart draws: the tags that appear on the most
+# pairs, a pair counted once for a tag whichever of its two contracts carries it.
+PAIR_PAGE_TOP_TAGS = 25
 
 # A build folder under DASHBOARD_FILES_DIRNAME still marked as being written
 # (its ".writing" file) is left alone while the mark is younger than this many
@@ -1332,10 +1354,10 @@ LIVE_CASH_CHECK_ABOVE_PER_SHARD_DOLLARS = "0.01"
 LIVE_CASH_SHOWN_STEP_DOLLARS = "0.0001"
 
 # Where live_dashboard.py listens: the tab page and its account data on one
-# port, the backtest page on another. Two ports are two web origins, so
-# nothing on the backtest page (or the chart library it loads from the web)
-# can read the account, and nothing on either can press the defaults
-# server's buttons (DEFAULTS_SERVER_PORT). Loopback only.
+# port, the backtest, Data and Pairs pages on another. Two ports are two web
+# origins, so nothing on those three pages (or the chart library they load
+# from the web) can read the account, and nothing on either port can press the
+# defaults server's buttons (DEFAULTS_SERVER_PORT). Loopback only.
 LIVE_DASHBOARD_HOST = "127.0.0.1"
 LIVE_DASHBOARD_PORT = 8766
 LIVE_BACKTEST_PORT = 8767
@@ -1344,7 +1366,7 @@ LIVE_BACKTEST_PORT = 8767
 # name one machine but are two web origins. They are the only pages that may
 # show the defaults server's pages (its trading page and its run pages) in a
 # frame, and the only pages those pages tell, when framed, what they show.
-# The backtest page (LIVE_BACKTEST_PORT) is neither
+# The pages on LIVE_BACKTEST_PORT (the backtest, Data and Pairs pages) are neither
 LIVE_DASHBOARD_ORIGINS = (f"http://{LIVE_DASHBOARD_HOST}:{LIVE_DASHBOARD_PORT}",
                           f"http://localhost:{LIVE_DASHBOARD_PORT}")
 
@@ -1515,8 +1537,8 @@ LIVE_DASHBOARD_HEALTH_MAX_BYTES = 65_536
 # A file the live dashboard sends is copied in blocks of this many bytes.
 LIVE_DASHBOARD_FILE_BLOCK_BYTES = 1_048_576
 
-# How long, in seconds, the live dashboard's Backtest or Data tab may stay
-# hidden before its frame is emptied, so the browser frees the page it held
+# How long, in seconds, the live dashboard's Backtest, Data or Pairs tab may
+# stay hidden before its frame is emptied, so the browser frees the page it held
 # (read only by live_dashboard.py, which writes it into the tab page's
 # script). Going back to the tab loads the page again, at the run's own
 # scenario; going back sooner finds it as it was left.
