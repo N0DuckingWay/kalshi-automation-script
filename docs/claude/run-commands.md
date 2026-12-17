@@ -251,7 +251,14 @@ python3 -m kalshi_betting.backtest --start-date 2024-01-01
 # The same from a $10k starting balance of your choosing (no balance read)
 python3 -m kalshi_betting.backtest --start-date 2024-01-01 --balance 10000
 
-# Backtest forcing fresh API fetch (ignores disk cache)
+# Backtest forcing fresh API fetch (ignores disk cache). The pair database's rebuild gets the
+# same choice: it puts its own settled-market list together again in full and fetches its
+# markets' candles again, so the database is never built from a cache the run was told not to
+# read. The cost: the candles of markets both the rebuild and the backtest use are downloaded
+# twice (the rebuild's fill, then the sweep's fetch), and the sweep's fetch, which comes second,
+# leaves those markets' candle files at the backtest's own window (from the later of
+# --start-date and the market's open); a later cached rebuild that finds a file narrower than
+# its request asks Kalshi once more and writes the wider one (a cached run never narrows a file)
 python3 -m kalshi_betting.backtest --no-cache
 
 # Backtest, only enter trades whose later-closing leg is within 14 days of the simulated entry date
@@ -434,7 +441,8 @@ python3 -m kalshi_betting.backtest --sell-workers 4
 # are still simulated while it is built, so it takes as long as the run's own
 # dashboard step. --sell-workers applies. The flags that shape a run (--start-date, --balance,
 # --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the ladder flags, --spread-min,
-# --spread-max, --no-band-sweep) are refused with it (exit 2). A missing file exits 2, a damaged one 1
+# --spread-max, --no-band-sweep, the scheduled-close, stale-quote, volume-cap and "Skip if closing
+# within" flags, --no-pair-data and --pair-data-only) are refused with it (exit 2). A missing file exits 2, a damaged one 1
 # (a file saved in an earlier format, before the one Rebalance family, before the live category filter became a list of categories to exclude, before per-category k's
 # results were saved or before each trade recorded the moment it paid out, counts as damaged: run the backtest again)
 python3 -m kalshi_betting.backtest --dashboard-only
@@ -463,6 +471,43 @@ python3 -m kalshi_betting.backtest --dashboard-only --accept-changed-simulator
 # there is one WARNING and changes neither the exit code nor the backtest page
 python3 -m kalshi_betting.backtest --no-eda
 python3 -m kalshi_betting.backtest --dashboard-only --no-eda
+
+# A backtest without rebuilding the pair database (pair_data.sqlite in the repo root,
+# config.PAIR_DATA_FILE: every potential time-series pair settled since 2024-01-01,
+# config.PAIR_DATA_START_DATE, one row per pair per hour; see
+# known-gotchas/pair-data-and-models.md). By default every full run rebuilds it right after it
+# reads Kalshi's series listing and fee multipliers and before its sweep: the database's own
+# settled-market list (its own cache file, put together from the cached day files the first
+# time, the longest rebuild, and brought up to date on each later day), the candle fill for its
+# markets (from the cache when a file covers the request, else one fetch from Kalshi each) and
+# the write, beside the old file and swapped in only once complete. One INFO line before and one
+# after (seconds, pairs, hourly rows, size in MiB, peak memory, pairs left out by reason). The
+# rebuild shares the run's process and caches: the sweep's "Peak RSS" lines include its peak (use
+# this flag to measure the sweep alone), and its candle files, from the later of 2024-01-01 and
+# each market's open, can be wider than a later --start-date asks for, so such a backtest reads the
+# extra candles too (its first checkpoint's 24-hour volume can differ from a run on a cache that
+# never held them; see known-gotchas/pair-data-and-models.md). A failed rebuild
+# (a list with no pair, a candle fill that got no market's candles, a refused build, any other
+# error) is one WARNING ending "the old database, if any, is unchanged": the old file stays and
+# the backtest goes on, its exit code unchanged. With this flag the run logs one INFO line saying
+# the file was left as it was. Not with --pair-data-only (exit 2) or --dashboard-only (exit 2)
+python3 -m kalshi_betting.backtest --no-pair-data
+
+# Rebuild the pair database and stop: builds the two clients, reads Kalshi's series listing and
+# the fee multipliers as a full run does, rebuilds the database and exits — no account read, no
+# depth model, no backtest, no saved inputs, no page. Exits 0 when the database was written and 1
+# (with "backtest: the pair database was not rebuilt; kalshi_backtest.log says why") when it was
+# not. It always covers every market settled since 2024-01-01; --no-cache is the only other flag
+# it uses (it puts the list's markets together again and fetches their candles again, as above),
+# and every other run flag (--start-date, --balance, the sweep flags) is still checked for a valid
+# value first, as on a full run (a bad one is exit 2), then ignored. Not with --no-pair-data or
+# --dashboard-only (exit 2)
+python3 -m kalshi_betting.backtest --pair-data-only
+python3 -m kalshi_betting.backtest --pair-data-only --no-cache
+
+# Look inside the pair database, read-only (sqlite3 is SQLite's own command line); this counts
+# the hourly rows a model may learn from (the modelling view leaves out the impossible pairs)
+sqlite3 -readonly pair_data.sqlite "SELECT count(*) FROM modelling"
 
 # Rebuild the Data page (eda_dashboard.html: what backtest_cache/ holds, price calibration,
 # deadline ladders and k, data quality, and a Terms dictionary; the live dashboard's Data tab)

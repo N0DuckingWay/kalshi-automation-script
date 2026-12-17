@@ -19,8 +19,9 @@ Purpose:
     fetch, grouping, pairing and fee steps as the backtest's own list
     (_search_settled_pairs) but with a wider filter, with its candle cache
     filled and a reader that hands one contract's candles back at a time.
-    pair_db.write_pair_data builds the pair database from it; nothing in
-    the bot calls it yet.
+    pair_db.write_pair_data builds the pair database from it:
+    backtest.py's _refresh_pair_data hands the list over on every full
+    backtest run, before the sweep.
 
 Dependencies:
     Imports time_series_group_key (the single definition of the time-series
@@ -164,7 +165,7 @@ Dependencies:
     "Peak RSS" memory lines, which live runs log too, and PotentialLeg and
     PotentialPair from pair_db.py (the records potential_pairs builds its
     list of; pair_db never imports this module). Exports PotentialPairList
-    and potential_pairs, which nothing in the package calls yet.
+    and potential_pairs, which backtest.py's _refresh_pair_data calls.
 
 Notes:
     The backtester works in two passes. A pair can pass the entry checks on
@@ -491,11 +492,12 @@ Notes:
     pair, so no pair is lost. The list therefore also holds pairs no Monday
     checkpoint can reach, such as two markets that open and close within
     one week. It reads no scheduled close: the pair database orders a pair
-    by the deadlines its wording states and ends its rows at the recorded
-    closes. Its candles are fetched into the candle cache by
-    _fill_candle_cache, each market with the request _candle_request builds
-    for the backtest's own fetch too, so a later backtest from
-    config.PAIR_DATA_START_DATE or after reads them from the cache.
+    by the deadlines its wording states and ends its rows at the first of
+    the recorded closes and settlements. Its candles are fetched into the
+    candle cache by _fill_candle_cache, each market with the request
+    _candle_request builds for the backtest's own fetch too, so a later
+    backtest from config.PAIR_DATA_START_DATE or after reads them from the
+    cache.
 
     Time-series pairs buy YES on the earlier-closing contract (market A) and
     NO on the later one (market B) — scanner.leg_sides is the only source of
@@ -12765,7 +12767,14 @@ def _could_ever_pair(m: dict) -> bool:
     the event title could decide) is kept. config.PAIR_DATA_PREFILTER_TAG
     names this filter's version in the corpus's cache file: give it a new
     name whenever this function changes, or the wording rules it reads a
-    market through (scanner.deadline_profile) change what it keeps.
+    market through (scanner.deadline_profile) change what it keeps. A test
+    holds that rule: tests/test_potential_pairs.py's
+    TestTheDownloadFilterName pins one SHA-256 over the code of this
+    function, _deadline_profile_dict and every scanner function and table
+    they reach (comments and docstrings left out) beside the name's value,
+    and fails on any change to that code until the pinned hash is updated
+    (and the name too, when the change can make this keep a market it
+    used to drop).
 
     Args:
         m (dict): A settled-market record (historical._market_to_dict form).
@@ -12969,7 +12978,7 @@ def potential_pairs(hist_client: Any, live_client: Any, *, use_cache: bool) -> P
     backtest.py itself first reads them with upgrade=True, which can add a
     missing fee block to that same cached file. No scheduled close is
     read: the database orders a pair by the deadlines its wording states
-    and ends its rows at the recorded closes.
+    and ends its rows at the first of the recorded closes and settlements.
 
     Each contract is built once (_potential_leg) and the same object handed
     to every pair that names it. A pair with a contract that has no ticker

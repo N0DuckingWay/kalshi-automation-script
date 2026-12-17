@@ -379,8 +379,9 @@ def _column_meanings() -> dict[str, str]:
         "last_ts": (
             "The last hour the pair has a row in the snapshots table, in Unix "
             "seconds (UTC): before the first of the two contracts' recorded "
-            "closes, which comes early when the event happens before a "
-            "deadline. Never a model input, since it can give the outcome away."),
+            "closes and settlement times, which comes early when the event "
+            "happens before a deadline. Never a model input, since it can give "
+            "the outcome away."),
         "hours": (
             "How many hourly rows the pair has in the snapshots table. Never a "
             "model input: a pair whose event happens early closes early and "
@@ -391,7 +392,7 @@ def _column_meanings() -> dict[str, str]:
             "in the row is read from candles (Kalshi's hourly price records) at "
             "or before this hour. A pair's rows run from the first whole hour by "
             "which both contracts have a candle and stop before the first of the "
-            "two contracts' recorded closes."),
+            "two contracts' recorded closes and settlement times."),
         "ask_spread": (
             "Contract B's YES ask minus contract A's, in dollars: the gap the "
             "bot's entry rule reads. Empty (NULL) when either YES ask is "
@@ -867,9 +868,9 @@ def pair_hours(a: LegHistory, b: LegHistory, *, end_ts: int) -> np.ndarray:
         a (LegHistory): Contract A's candles.
         b (LegHistory): Contract B's candles.
         end_ts (int): Unix seconds; the caller passes the first of the two
-            contracts' recorded closes, so no row reads anything from the
-            moment either market closed onward (on a pair of two events that
-            can be B's close).
+            contracts' recorded closes and settlement times, so no row reads
+            anything from the moment either market closed or settled onward
+            (on a pair of two events that can be B's close).
 
     Returns:
         np.ndarray: The hours, in Unix seconds, ascending, as 64-bit whole

@@ -42,8 +42,9 @@ Dependencies:
     column's computation), memory_use (the writer's peak memory), numpy and
     the standard library. It never imports the backtester. Imported by
     backtester (PotentialLeg and PotentialPair, which potential_pairs
-    builds its list of), tests/pair_data_fixture.py and the tests; no part
-    of the bot calls write_pair_data yet.
+    builds its list of), backtest (whose _refresh_pair_data hands that list
+    to write_pair_data on every full backtest run, the one place the two
+    meet), tests/pair_data_fixture.py and the tests.
 
 Notes:
     Every pair has exactly one row in pair_onehot, the impossible pairs
@@ -71,7 +72,10 @@ Notes:
 
     write_pair_data never leaves a half-written database behind: on any
     failure it removes its temporary file and leaves the old database as it
-    was. It writes in SQLite's ordinary mode with the journal off, never in
+    was. A build stopped so hard that it could not clean up (a process
+    killed outright) leaves its temporary file behind; the next build
+    removes it once that process has ended, never while it still runs. It
+    writes in SQLite's ordinary mode with the journal off, never in
     write-ahead-log mode, and refuses to swap while a journal, write-ahead
     log or shared-memory file sits beside the old database, since SQLite
     would read such a file as part of the new one. It binds only plain
@@ -154,8 +158,9 @@ META_KEYS: dict[str, str] = {
     "no_candles": ("How many pairs were left out because a contract's hourly "
                    "candles could not be read, or it has none."),
     "never_open_together": ("How many pairs were left out because there was no "
-                            "whole hour, before the first of the two closes, in "
-                            "which both contracts had a candle."),
+                            "whole hour, before the first of the two closes and "
+                            "the two settlements, in which both contracts had a "
+                            "candle."),
     "reordered_from_raw_list": (
         "How many pairs are stored in the opposite order from the backtest's raw "
         "list of pairs, which orders a pair on two events by their actual closes; "
@@ -1243,6 +1248,35 @@ def _refuse_unsound_records(pairs: list[PotentialPair], data_through: date) -> N
             seen[leg.ticker] = judged
 
 
+def _closes_after_settlement(pairs: list[PotentialPair]) -> int:
+    """
+    Count the contracts whose recorded close is later than their settlement.
+
+    A contract normally closes and then settles, so its close, not its
+    settlement, is what can end its pair's rows. Kalshi's record can still
+    hold a close after the settlement; the rows then end no later than the
+    settlement (_rows_end_ts: the first of both contracts' closes and
+    settlements), and the writer's last log line says how many such
+    contracts the list it was handed holds, counting those of pairs it then
+    leaves out.
+
+    Args:
+        pairs (list[PotentialPair]): The potential pairs; each contract is
+            counted once, however many pairs name it.
+
+    Returns:
+        int: How many distinct contracts have both times recorded and a
+            close strictly later than the settlement.
+    """
+    later: set[str] = set()
+    for pair in pairs:
+        for leg in (pair.leg_1, pair.leg_2):
+            if (leg.close_ts is not None and leg.settlement_ts is not None
+                    and int(leg.close_ts) > int(leg.settlement_ts)):
+                later.add(leg.ticker)
+    return len(later)
+
+
 def _ordered_pairs(pairs: list[PotentialPair], left_out: dict[str, int]) -> list[_OrderedPair]:
     """
     Order each potential pair's contracts and refuse those any check that
@@ -1432,6 +1466,28 @@ def _contract_row(leg: PotentialLeg, labels: tuple[str | None, tuple[str, ...]])
             float(leg.fee_multiplier))
 
 
+def _rows_end_ts(a: PotentialLeg, b: PotentialLeg) -> int:
+    """
+    The moment a pair's hourly rows stop: the first of its two contracts'
+    recorded closes and their two settlement times.
+
+    No row is from that moment on, so no row reads a candle from after either
+    market closed or settled. A contract normally settles after it closes, so
+    this is the earlier close; a record whose close is later than its
+    settlement ends the rows at the settlement instead.
+
+    Args:
+        a (PotentialLeg): Contract A, of a pair _ordered_pairs kept (both
+            times recorded).
+        b (PotentialLeg): Contract B, likewise.
+
+    Returns:
+        int: Unix seconds; pair_features.pair_hours lists the whole hours
+            before it.
+    """
+    return min(int(a.close_ts), int(b.close_ts), int(a.settlement_ts), int(b.settlement_ts))
+
+
 def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _LegCache,
                  series_categories: Mapping[str, object], left_out: dict[str, int]) -> _Stored:
     """
@@ -1440,8 +1496,9 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _L
 
     Pair by pair, in the order given: the two contracts' candles (legs), the
     hours (pair_features.pair_hours, ending at the first of the two recorded
-    closes), every hourly column (pair_features.snapshot_columns), the two
-    pair facts (pair_features.pair_columns) and what the pair paid
+    closes and the two settlement times, _rows_end_ts), every hourly column
+    (pair_features.snapshot_columns), the two pair facts
+    (pair_features.pair_columns) and what the pair paid
     (pair_features.pair_paid). Each column comes from pair_features alone;
     nothing here changes a value. A pair whose candles cannot be read is
     counted under "no_candles", one with no hour under
@@ -1474,9 +1531,9 @@ def _write_pairs(conn: sqlite3.Connection, ordered: list[_OrderedPair], legs: _L
             left_out["no_candles"] += 1
             continue
         # The whole hours both were open, stopping before the first of the
-        # two recorded closes, so no row reads a candle from after either
-        hours = pair_features.pair_hours(candles_a, candles_b,
-                                         end_ts=min(int(a.close_ts), int(b.close_ts)))
+        # two recorded closes and the two settlements, so no row reads a
+        # candle from after either market closed or settled
+        hours = pair_features.pair_hours(candles_a, candles_b, end_ts=_rows_end_ts(a, b))
         if hours.size == 0:
             left_out["never_open_together"] += 1
             continue
@@ -1578,6 +1635,20 @@ def _refuse_side_files(target: Path) -> None:
                 "once nothing has the database open, then build it again")
 
 
+def _temporary_for(target: Path, pid: int) -> Path:
+    """
+    Name the temporary file one build process writes a database into.
+
+    Args:
+        target (Path): Where the database goes.
+        pid (int): The building process's id.
+
+    Returns:
+        Path: ".<target's name>.<pid>.tmp", in target's folder.
+    """
+    return target.with_name(f".{target.name}.{pid}.tmp")
+
+
 def _remove_temporary(temporary: Path) -> None:
     """
     Remove the writer's temporary file and any journal beside it, if there.
@@ -1588,6 +1659,89 @@ def _remove_temporary(temporary: Path) -> None:
     for path in (temporary, temporary.with_name(temporary.name + _JOURNAL_SUFFIX)):
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
+
+
+def _process_has_ended(pid: int) -> bool:
+    """
+    Whether no process with this id runs on this machine now.
+
+    Asks the system with signal 0, which checks a process exists and sends
+    it nothing.
+
+    Args:
+        pid (int): A process id above 0.
+
+    Returns:
+        bool: True only when the system says no such process exists. A
+            process this one may not signal (another user's, or one outside
+            a sandbox's reach) counts as running, and so does any other
+            answer, a number too large to be a process id included.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return False
+
+
+def _remove_dead_temporaries(target: Path) -> None:
+    """
+    Remove the temporary files that ended builds left beside target.
+
+    A build removes its own temporary file on any failure it can see, but a
+    process killed outright (an out-of-memory kill, or a memory guard's)
+    cannot, and leaves ".<name>.<pid>.tmp" behind, which can be gigabytes.
+    Each such file (and any journal beside it) whose process has ended is
+    removed, with one line saying so. A file whose process still runs is
+    left, with one line saying so: two backtests can build at once, each
+    into its own file. This process's own file is left to the caller, and a
+    name whose middle is not a process id above 0 written as the writer
+    writes one (digits only, no leading zero) is not the writer's and is
+    never touched.
+
+    Args:
+        target (Path): Where the database goes.
+    """
+    prefix = f".{target.name}."
+    try:
+        names = [path.name for path in target.parent.iterdir()]
+    except OSError:
+        return
+    # The build processes named by a temporary file or a journal beside one
+    pids: set[int] = set()
+    for name in names:
+        for suffix in (".tmp", ".tmp" + _JOURNAL_SUFFIX):
+            middle = name[len(prefix):-len(suffix)]
+            # Digits exactly as the writer spells a process id: "054393"
+            # names no file the writer makes, so it is never read as 54393
+            if (name.startswith(prefix) and name.endswith(suffix)
+                    and re.fullmatch(r"[0-9]+", middle) and str(int(middle)) == middle):
+                pids.add(int(middle))
+    for pid in sorted(pids):
+        if pid < 1 or pid == os.getpid():
+            continue
+        temporary = _temporary_for(target, pid)
+        if not _process_has_ended(pid):
+            logging.info("Pair database: left %s in place: process %d, which may be "
+                         "building it, still runs", temporary, pid)
+            continue
+        files = [path for path in (temporary,
+                                   temporary.with_name(temporary.name + _JOURNAL_SUFFIX))
+                 if os.path.lexists(path)]
+        if not files:
+            # Gone since the folder was listed: nothing to remove or report
+            continue
+        try:
+            size = sum(path.lstat().st_size for path in files)
+            _remove_temporary(temporary)
+        except OSError as e:
+            logging.warning("Pair database: could not remove %s, left by build process %d, "
+                            "which has ended (%s)", temporary, pid, e)
+            continue
+        logging.info("Pair database: removed %s (%.1f MiB), left by build process %d, which "
+                     "has ended", temporary, size / _BYTES_PER_MIB, pid)
 
 
 def _checked_size(name: str) -> int:
@@ -1625,6 +1779,9 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     contract has no recorded close or settlement time or a result other than
     "yes" or "no" (_ordered_pairs), when either contract's candles cannot be
     read, or when the two were never open in one whole hour (_write_pairs).
+    A pair's hourly rows stop before the first of its two contracts'
+    recorded closes and their two settlement times (_rows_end_ts), so no
+    row is from after either contract closed or settled.
     The pairs left are sorted by (ticker_a, ticker_b), and pair_id counts
     from 1 in that order, so the same input always gives the same tables.
     Every column is worked out by pair_features alone. A contract's category
@@ -1633,9 +1790,11 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     JSON list ("[]" when unlisted). A pair's category is contract A's.
 
     It writes into ".<out's name>.<process id>.tmp" in out's folder (removing
-    a file of that name an earlier process with the same number left), with
-    SQLite's journal and its waits for the disk off, since a failed build is
-    thrown away whole: the plain tables first (create_tables), then every
+    a file of that name an earlier process with the same number left, and
+    first every such file whose build process has ended,
+    _remove_dead_temporaries), with SQLite's journal and its waits for the
+    disk off, since a failed build is thrown away whole: the plain tables
+    first (create_tables), then every
     pair, then the one-hot columns of the categories and tags the stored
     pairs' contracts carry, pair_onehot, the snapshots_ts index and both
     views (finish_layout), then every pair's one-hot row and the meta table,
@@ -1644,7 +1803,9 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     candles are held (config.PAIR_DATA_LEG_CACHE_SIZE), and hourly rows are
     inserted config.PAIR_DATA_INSERT_BATCH_ROWS at a time. It logs one line
     when it starts, one with the peak memory (memory_use.log_peak_rss) and
-    one when it ends.
+    one when it ends, which also says how many contracts of the list it was
+    handed have a recorded close later than their settlement
+    (_closes_after_settlement; no row of their pairs is from after it).
 
     Args:
         pairs (Iterable[PotentialPair]): The potential pairs, in the raw
@@ -1704,9 +1865,15 @@ def write_pair_data(pairs: Iterable[PotentialPair],
 
     left_out = dict.fromkeys(LEFT_OUT_KEYS, 0)
     ordered = _ordered_pairs(listed, left_out)
+    # Reported in the last line: no row of such a contract's pairs is from
+    # after its settlement (_rows_end_ts)
+    late_closes = _closes_after_settlement(listed)
     # Checked now so a long build is not wasted, and again before the swap
     _refuse_side_files(target)
-    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    # What builds killed too hard to clean up left behind, then this
+    # process's own name, which an earlier process with its number may have left
+    _remove_dead_temporaries(target)
+    temporary = _temporary_for(target, os.getpid())
     _remove_temporary(temporary)
     conn = None
     try:
@@ -1772,8 +1939,10 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     logging.info(
         "Pair database: wrote %s: %d pairs of %d contracts, %d hourly rows, %.1f MiB, in "
         "%.1f s, peak memory %s; %d stored in the other order from the raw list; set "
-        "aside: %s", target, summary.pairs, summary.contracts, summary.rows,
-        size_bytes / _BYTES_PER_MIB, seconds,
+        "aside: %s; contracts of the list whose recorded close is later than their "
+        "settlement (no row of their pairs is from after it): %d", target, summary.pairs,
+        summary.contracts, summary.rows, size_bytes / _BYTES_PER_MIB, seconds,
         "not reported" if peak is None else f"{peak:.0f} MiB", summary.reordered,
-        ", ".join(f"{key.replace('_', ' ')} {count}" for key, count in left_out.items()))
+        ", ".join(f"{key.replace('_', ' ')} {count}" for key, count in left_out.items()),
+        late_closes)
     return summary

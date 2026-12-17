@@ -3719,7 +3719,8 @@ class TestTimeSeriesKellyParity:
         assert readers == {"_find_entry", "_simulate_at_discount", "_apply_scheduled_closes",
                            "_buy_rule_close"}
         # ... and neither does the pair database's list, which orders a pair
-        # on its stated deadlines and ends its rows at the recorded closes
+        # on its stated deadlines and ends its rows at the first of the
+        # recorded closes and settlements
         for name in ("_can_ever_enter", "_checkpoint_floor", "_fetch_candles_parallel",
                      "_candle_window_open", "_extract_pairs", "_attach_leg_quotes",
                      "_leg_quotes", "_prepare_candidates", "_search_settled_pairs",

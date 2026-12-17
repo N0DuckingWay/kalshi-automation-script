@@ -39,7 +39,10 @@ Purpose:
     stored as its column's kind, every hourly row has its pair and each
     pair's first and last hours and count match its rows; the views and
     the reader read what it wrote; a pair's rows stop before contract B's
-    close when B's market closes first, each contract is charged its own
+    close when B's market closes first, and before either contract's
+    settlement when Kalshi's record has it settle before its close (a
+    settlement after the close changes no row, and every test-database
+    contract settles after it closes), each contract is charged its own
     fee multiplier, and a missing value is bound as None; contract A is
     the earlier stated deadline whatever the raw list's order, and only
     the stored pairs given B-first are counted as reordered; each reason a
@@ -54,10 +57,14 @@ Purpose:
     one-hot columns, candles or a series entry of the wrong kind leaves
     the old database untouched and nothing else behind, no journal is
     written during the build, and the new file is in SQLite's ordinary
-    mode; bad input, two different records of one contract and a time
+    mode; a temporary file (and journal) that a build process which has
+    ended left behind is removed, one whose process still runs is kept,
+    and a file not named as the writer names its own is never touched;
+    bad input, two different records of one contract and a time
     after the day the data was gathered are refused before anything is
     written; and it logs one line at the start, one with its peak memory
-    and one at the end.
+    and one at the end, which counts the contracts settled before their
+    recorded close, each once.
 
 Dependencies:
     Imports kalshi_betting.config, pair_db, pair_features and scanner (the
@@ -66,7 +73,9 @@ Dependencies:
     model must never read, and the test database's candles as the candle
     fetch stores them). The pair_data_db fixture (tests/conftest.py) writes
     the test database at config.PAIR_DATA_FILE, which conftest's autouse
-    guard points at each test's tmp_path.
+    guard points at each test's tmp_path. Two tests start a short Python
+    process (subprocess) that ends at once, for a process id no process
+    holds.
 
 Notes:
     A test that changes a database works on its own copy, written with
@@ -86,6 +95,8 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -255,8 +266,10 @@ class TestReader:
                                "WHERE pair_id = ?", (pair["pair_id"],)).fetchone()
             assert (pair["first_ts"], pair["last_ts"], pair["hours"]) == hours
             assert pair["label_known_ts"] == max(a.settlement_ts, b.settlement_ts)
-            # The rows stop before the first of the two recorded closes
-            assert pair["last_ts"] < min(a.close_ts, b.close_ts)
+            # The rows stop before the first of the two recorded closes and
+            # the two settlements
+            assert pair["last_ts"] < min(a.close_ts, b.close_ts, a.settlement_ts,
+                                         b.settlement_ts)
 
     def test_the_connection_refuses_every_write(self, db, pair_data_db):
         before = pair_data_db.read_bytes()
@@ -1274,6 +1287,45 @@ class TestWriterHandsEachContractItsOwnFacts:
         assert pair == ("EARLY-A", _T + 9 * _HOUR, 10)
         assert latest < b.close_ts and summary.rows == 10
 
+    @pytest.mark.parametrize("which", ["A", "B"])
+    def test_rows_stop_before_a_settlement_that_comes_before_the_close(self, tmp_path,
+                                                                      which):
+        # Kalshi's record says one contract settled 12 hours in but closed
+        # 30 hours in: the rows stop before the settlement, whichever
+        # contract it is, so no row reads a quote from after the market
+        # was decided
+        settled_early = {"settlement": _T + 12 * _HOUR}
+        a = _hand_leg("EARLY-A", date(2025, 3, 5), **(settled_early if which == "A" else {}))
+        b = _hand_leg("LATE-B", date(2025, 3, 12), **(settled_early if which == "B" else {}))
+        path = tmp_path / "db.sqlite"
+        summary = _write(path, [_hand_pair(a, b)], lambda ticker: _hand_candles(_T, 40))
+        conn = pair_db.open_read_only(path)
+        try:
+            pair = conn.execute("SELECT last_ts, hours FROM pairs").fetchone()
+            latest = conn.execute("SELECT MAX(ts) FROM snapshots").fetchone()[0]
+        finally:
+            conn.close()
+        assert tuple(pair) == (_T + 11 * _HOUR, 12)
+        assert latest < _T + 12 * _HOUR and summary.rows == 12
+
+    def test_a_settlement_after_the_close_changes_no_row(self, tmp_path):
+        # The usual order (closed, then settled): the close ends the rows,
+        # however long after it the contract settled
+        dumps = []
+        for settlement in (_T + 31 * _HOUR, _T + 500 * _HOUR):
+            a = _hand_leg("EARLY-A", date(2025, 3, 5), settlement=settlement)
+            b = _hand_leg("LATE-B", date(2025, 3, 12), settlement=settlement)
+            path = tmp_path / f"db-{settlement}.sqlite"
+            _write(path, [_hand_pair(a, b)], lambda ticker: _hand_candles(_T, 40))
+            dumps.append(_dump(path)["snapshots"])
+        assert dumps[0] == dumps[1] and len(dumps[0]) == 30
+
+    def test_every_test_database_contract_settles_after_it_closes(self):
+        # So ending the rows at the first close or settlement leaves the
+        # test database as it is, value for value
+        # (TestWriterAgainstTheTestDatabase compares the two)
+        assert all(c.settlement_ts > c.close_ts for c in fx.CONTRACTS)
+
     def test_each_contract_is_charged_its_own_fee_multiplier(self, tmp_path):
         a = _hand_leg("FEE-A", date(2025, 3, 5), event="FEE", fee=1.0)
         b = _hand_leg("FEE-B", date(2025, 3, 12), event="FEE", fee=0.5)
@@ -1781,6 +1833,91 @@ class TestWriterSafeSwap:
         _write(path, _fixture_pairs(), _fixture_candles_for())
         assert _folder(path) == [path.name]
 
+    def test_a_temporary_file_a_killed_build_left_is_removed(self, old, caplog):
+        # A build process killed outright (as by an out-of-memory kill)
+        # leaves its temporary file and journal behind; the next build
+        # removes them once that process has ended
+        path, _ = old
+        finished = subprocess.Popen([sys.executable, "-c", "pass"])
+        finished.wait()
+        left = path.with_name(f".{path.name}.{finished.pid}.tmp")
+        left.write_bytes(b"x" * 2048)
+        left.with_name(left.name + "-journal").write_bytes(b"its journal")
+        caplog.set_level(logging.INFO)
+        _write(path, _fixture_pairs(), _fixture_candles_for())
+        assert _folder(path) == [path.name]
+        assert any(r.getMessage().startswith(f"Pair database: removed {left} (0.0 MiB), left "
+                                             f"by build process {finished.pid}, which has ended")
+                   for r in caplog.records)
+
+    def test_a_running_build_s_temporary_file_is_kept(self, old, monkeypatch, caplog):
+        # Two backtests can build at once, each into its own file: one whose
+        # process still runs is never touched
+        path, before = old
+        running = path.with_name(f".{path.name}.4242.tmp")
+        running.write_bytes(b"another build, still writing")
+        monkeypatch.setattr(pair_db, "_process_has_ended", lambda pid: pid != 4242)
+        caplog.set_level(logging.INFO)
+        _write(path, _fixture_pairs(), _fixture_candles_for())
+        assert running.read_bytes() == b"another build, still writing"
+        assert _folder(path) == sorted([path.name, running.name])
+        assert path.read_bytes() != before
+        assert any(r.getMessage() == (f"Pair database: left {running} in place: process "
+                                      "4242, which may be building it, still runs")
+                   for r in caplog.records)
+
+    def test_files_not_named_as_the_writer_names_them_are_left(self, old, monkeypatch,
+                                                               caplog):
+        path, _ = old
+        # The writer never spells a process id with a leading zero, so
+        # ".054393.tmp" is not the file of process 54393
+        names = [f".{path.name}.abc.tmp", f".{path.name}.0.tmp", f".{path.name}.-7.tmp",
+                 f".{path.name}.12.34.tmp", f".other.sqlite.{os.getpid() + 1}.tmp",
+                 f"{path.name}.55.tmp", f".{path.name}.0{os.getpid() + 1}.tmp",
+                 f".{path.name}.0{os.getpid() + 1}.tmp-journal"]
+        for name in names:
+            path.with_name(name).write_bytes(b"not the writer's")
+        # Every process counts as ended, so only the name protects a file
+        monkeypatch.setattr(pair_db, "_process_has_ended", lambda pid: True)
+        caplog.set_level(logging.INFO)
+        _write(path, _fixture_pairs(), _fixture_candles_for())
+        assert _folder(path) == sorted([path.name] + names)
+        # ... and no line reports a removal that did not happen
+        assert not any(r.getMessage().startswith("Pair database: removed")
+                       for r in caplog.records)
+
+    def test_a_number_too_large_for_a_process_id_is_left(self, old):
+        # No process has that id, but the system cannot say so: kept
+        path, _ = old
+        name = f".{path.name}.{10 ** 30}.tmp"
+        path.with_name(name).write_bytes(b"not the writer's")
+        _write(path, _fixture_pairs(), _fixture_candles_for())
+        assert _folder(path) == sorted([path.name, name])
+
+    def test_whether_a_process_has_ended(self, monkeypatch):
+        finished = subprocess.Popen([sys.executable, "-c", "pass"])
+        finished.wait()
+        assert pair_db._process_has_ended(finished.pid) is True
+        assert pair_db._process_has_ended(os.getpid()) is False
+        # A number too large for a process id is never taken for an ended one
+        assert pair_db._process_has_ended(10 ** 30) is False
+
+        def not_permitted(pid, signal):
+            """
+            Answer as the system does for a process this one may not signal.
+
+            Args:
+                pid (int): The process.
+                signal (int): The signal.
+
+            Raises:
+                PermissionError: Always.
+            """
+            raise PermissionError("not permitted")
+
+        monkeypatch.setattr(pair_db.os, "kill", not_permitted)
+        assert pair_db._process_has_ended(finished.pid) is False
+
     def test_too_many_one_hot_columns_for_sqlite(self, old, monkeypatch):
         # The test database's contracts give 14 one-hot columns: the modelling
         # view would have 74 columns, over a limit lowered to 64
@@ -1943,6 +2080,8 @@ class TestWriterLog:
         assert "4 potential pairs" in start
         assert "4 pairs of 8 contracts, 52 hourly rows" in end
         assert "impossible 1" in end and "never open together 0" in end
+        assert end.endswith("contracts of the list whose recorded close is later than "
+                            "their settlement (no row of their pairs is from after it): 0")
         assert all(m.isascii() for m in (start, end))
         # memory_use's line, whenever this system reports memory
         if summary.peak_mib is not None:
@@ -1950,6 +2089,18 @@ class TestWriterLog:
                                                          "database")]
             assert "4 pairs, 52 hourly rows" in peak
             assert f"peak memory {summary.peak_mib:.0f} MiB" in end
+
+    def test_a_contract_settled_before_its_close_is_counted_once(self, tmp_path, caplog):
+        # SHARED settled 12 hours in but closed 30 hours in, and is in two
+        # pairs of the list: one contract, counted once
+        caplog.set_level(logging.INFO)
+        shared = _hand_leg("SHARED", date(2025, 3, 5), settlement=_T + 12 * _HOUR)
+        pairs = [_hand_pair(shared, _hand_leg("LATER-1", date(2025, 3, 12))),
+                 _hand_pair(shared, _hand_leg("LATER-2", date(2025, 3, 19)))]
+        _write(tmp_path / "db.sqlite", pairs, lambda ticker: _hand_candles(_T, 40))
+        [end] = [r.getMessage() for r in caplog.records
+                 if r.getMessage().startswith("Pair database: wrote")]
+        assert end.endswith("(no row of their pairs is from after it): 1")
 
 
 class TestLayoutSteps:

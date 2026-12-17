@@ -521,7 +521,9 @@ def _not_crossed(quote: _Quote) -> bool:
 def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None]]:
     """
     Work out a pair's hourly rows: every whole hour from the first both
-    contracts have a candle, up to but not including the first of their closes.
+    contracts have a candle, up to but not including the first of their
+    closes and settlements (every contract here settles after it closes, so
+    that is the first close).
 
     Args:
         a (Contract): Contract A (the earlier stated deadline).
@@ -532,7 +534,7 @@ def snapshot_rows(a: Contract, b: Contract) -> list[dict[str, float | int | None
             name of pair_features.SNAPSHOT_COLUMNS.
     """
     start = max(a.candles[0].ts, b.candles[0].ts)
-    end = min(a.close_ts, b.close_ts)
+    end = min(a.close_ts, b.close_ts, a.settlement_ts, b.settlement_ts)
     rows = []
     for hour in range(start, end, _HOUR):
         qa, qb = _quote(a, hour), _quote(b, hour)

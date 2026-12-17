@@ -14,14 +14,17 @@ Purpose:
     --spread-min, --spread-max, --no-band-sweep,
     --no-cap-sweep, --no-sell-sweep, --sell-workers, --no-rebalance-sweep,
     --no-move-sweep, --no-maturity-sweep, --no-wait-sweep, --no-close-sweep,
-    --no-category-k-sweep, --no-eda, --dashboard-only,
-    --accept-changed-simulator), configures logging to kalshi_backtest.log, constructs the necessary API
-    clients, works out the starting balance (--balance, or else what the Kalshi
-    account is worth when the run starts), fits the depth model from the saved
-    order-book snapshots (depth_model.load_depth_model) so each trade is sized
-    over a modeled book, delegates the full backtest
-    simulation to backtester.run_backtest_sweep(), saves what the dashboard is
-    handed (config.BACKTEST_SWEEP_FILENAME), and then calls
+    --no-category-k-sweep, --no-eda, --no-pair-data / --pair-data-only,
+    --dashboard-only, --accept-changed-simulator), configures logging to
+    kalshi_backtest.log, constructs the necessary API clients, works out the
+    starting balance (--balance, or else what the Kalshi account is worth
+    when the run starts), fits the depth model from the saved order-book
+    snapshots (depth_model.load_depth_model) so each trade is sized over a
+    modeled book, rebuilds the pair database (pair_data.sqlite, every
+    potential time-series pair settled since config.PAIR_DATA_START_DATE,
+    hour by hour; _refresh_pair_data) unless --no-pair-data, delegates the
+    full backtest simulation to backtester.run_backtest_sweep(), saves what
+    the dashboard is handed (config.BACKTEST_SWEEP_FILENAME), and then calls
     dashboard.generate_dashboard() to produce the interactive HTML report and
     the folder of chunk files beside it (config.DASHBOARD_FILES_DIRNAME, which
     must be kept with it): every scenario's chunk but the run's own, and, when
@@ -36,14 +39,21 @@ Purpose:
     after its backtest page, with its own sweep and /series listing, unless
     --no-eda; that page is reporting only, and a failure there is one WARNING
     that changes neither the exit code nor the backtest page.
+    --pair-data-only rebuilds the pair database and stops, with no account
+    read, no backtest and no page.
     Prints a summary of key metrics (trade count, win rate, total return) to
     the log on completion, closed on every run by what settled-market corpus
     the run read (its assembly time, whether it was cached, and the archive
     cutoff as of assembly, as information).
 
 Dependencies:
-    Imports run_backtest_sweep and BacktestSweep from backtester.py,
-    generate_dashboard from dashboard.py, build_historical_client /
+    Imports run_backtest_sweep and BacktestSweep from backtester.py, with
+    potential_pairs (the list of every potential time-series pair settled
+    since config.PAIR_DATA_START_DATE, its candles fetched into the cache),
+    which it hands to pair_db.py's write_pair_data (with PairDataError, a
+    refused build, and PairDataSummary, what was written): this module is the
+    one place the two meet, since pair_db never imports the backtester.
+    Imports generate_dashboard from dashboard.py, build_historical_client /
     build_prod_live_client / load_series_categories (Kalshi's /series
     listing, read once and handed to the sweep, which files each candidate
     of the per-category k tables by it, the dashboard's returns-by-category
@@ -58,12 +68,17 @@ Dependencies:
     the starting balance when --balance is not given) from auth.py,
     build_eda_page (the Data page, built after the backtest page; this is the
     one module of the package that imports eda) from eda.py, and
-    api_error_summary (the one-line reason a failed balance read, or a failed
-    save or load of the saved sweep file, is reported with) from _http.py.
+    api_error_summary (the one-line reason a failed balance read, a failed
+    save or load of the saved sweep file, or a failed rebuild of the pair
+    database is reported with) from _http.py.
     It reads, but does not import, the source files of the simulator modules
     (backtester, strategy, scanner, depth_model, historical) and config.py,
     to fingerprint the code a saved sweep was simulated with.
+    Imports config itself, to read PAIR_DATA_FILE (where the pair database
+    is written) when the rebuild runs, so tests can point it elsewhere.
     Imports from config.py:
+    PAIR_DATA_FILENAME and PAIR_DATA_START_DATE (the pair-data flags' help
+    text and the rebuild's log line),
     PROJECT_ROOT, DASHBOARD_SELL_MAX_WORKERS (the --sell-workers default's
     bound), EDA_MAX_WORKERS (the most worker processes the Data page counts
     day files in), BACKTEST_SWEEP_FILENAME, BACKTEST_SWEEP_FORMAT and
@@ -405,9 +420,10 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+from . import config
 from ._http import api_error_summary
 from .auth import read_account_balance
-from .backtester import BacktestSweep, run_backtest_sweep
+from .backtester import BacktestSweep, potential_pairs, run_backtest_sweep
 from .config import (
     BACKTEST_MAX_VOLUME_SHARE,
     BACKTEST_SCHEDULED_CLOSE,
@@ -425,6 +441,8 @@ from .config import (
     MIN_BALANCE_CENTS,
     MIN_PRICE_DIFF_LONG_GAP,
     MIN_PRICE_DIFF_SHORT_GAP,
+    PAIR_DATA_FILENAME,
+    PAIR_DATA_START_DATE,
     PRICE_EPSILON,
     PROJECT_ROOT,
     SHORT_DEADLINE_GAP_DAYS,
@@ -447,7 +465,12 @@ from .historical import (
     load_series_categories,
     load_series_fee_multipliers,
 )
+from .pair_db import PairDataError, PairDataSummary, write_pair_data
 from .treasury import load_risk_free_rates
+
+# Bytes in a MiB (mebibyte), for the pair database's size in the rebuild's
+# log line, in the unit the writer's own line and the peak memory use
+_BYTES_PER_MIB = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -700,6 +723,157 @@ def _log_corpus_provenance(sweep: BacktestSweep) -> None:
     )
 
 
+def _unbuildable_reason(listed) -> str | None:
+    """
+    Say why a list of potential pairs would make a pair database with no pair, if it would.
+
+    Such a database is no use, and writing it would replace a good one, so
+    _refresh_pair_data keeps the old file instead. Two cases are known
+    before anything is written: a list with no pair at all, and a candle
+    fill that got candles for none of the list's markets (the writer would
+    then leave every pair out for want of candles).
+
+    Args:
+        listed (backtester.PotentialPairList): potential_pairs' result.
+
+    Returns:
+        str | None: The reason in plain words, or None when the list can
+            make a database with pairs in it.
+    """
+    if not listed.pairs:
+        return "the list of potential pairs is empty (no settled market formed one)"
+    markets = {leg.ticker for pair in listed.pairs for leg in (pair.leg_1, pair.leg_2)}
+    no_candles = listed.provenance.get("candle_fill_failures")
+    if isinstance(no_candles, int) and no_candles >= len(markets):
+        return (f"the candle fill got candles for none of the list's {len(markets)} markets, "
+                "so every pair would be left out")
+    return None
+
+
+def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[str, Any],
+                       use_cache: bool) -> PairDataSummary | None:
+    """
+    Rebuild the pair database (config.PAIR_DATA_FILE), never stopping the run.
+
+    The pair database holds every potential time-series pair settled since
+    config.PAIR_DATA_START_DATE, hour by hour (pair_db.open_read_only reads
+    it; no other part of the bot reads it yet). This is the one place its
+    two halves meet: the backtester's list of potential pairs
+    (backtester.potential_pairs, which reads the settled markets and fills
+    the candle cache) and the writer (pair_db.write_pair_data), so pair_db
+    never imports the backtester. main() calls it on a full run, unless
+    --no-pair-data, after Kalshi's /series listing and the fee multipliers
+    are read (the list reads the multipliers from that same cached file)
+    and before the sweep; _pair_data_only calls it for --pair-data-only.
+
+    One INFO line before the rebuild and one after it (its time, pairs,
+    hourly rows, size, peak memory, the impossible pairs and the pairs left
+    out by reason). Whatever goes wrong is one WARNING and None, and the old
+    database, if there is one, is left as it was: a refused build
+    (pair_db.PairDataError: data that cannot make a sound database, or a
+    file SQLite left beside the old one), a list that would make a database
+    with no pair (_unbuildable_reason, checked before anything is written),
+    or any other error.
+
+    Args:
+        hist_client: The signed historical client, for the candle requests
+            (the archive's endpoint, or the live one for a market settled
+            after the archive cutoff).
+        live_client: The production live client (the settled-market fetch
+            and the event fee overrides).
+        series_categories (Mapping[str, Any]): Kalshi's /series listing,
+            series ticker to (category, tags), as
+            historical.load_series_categories gives it.
+        use_cache (bool): Keyword-only. The run's own --no-cache choice,
+            handed to potential_pairs unchanged: False puts the database's
+            settled markets together again in full and fetches their
+            candles again, so the database is never built from a cache the
+            run was told not to read.
+
+    Returns:
+        pair_db.PairDataSummary | None: What was written. Returns None if the
+            database was not rebuilt (the WARNING says why).
+    """
+    # Read when called, so tests can point it at their own folder
+    out = config.PAIR_DATA_FILE
+    reads = ("the settled markets (from the cache when it holds them), their hourly "
+             "candles (the candle cache, filled first)" if use_cache else
+             "the settled markets (put together again in full: --no-cache), their hourly "
+             "candles (fetched again into the candle cache)")
+    logging.info("Pair database: rebuilding %s from every market settled since %s: %s, "
+                 "then the file. --no-pair-data skips this; a failure is one WARNING and "
+                 "leaves the old file as it was", out, PAIR_DATA_START_DATE, reads)
+    started = time.monotonic()
+    try:
+        # The writer reads only what it is handed, so the list comes first:
+        # every potential pair, with its markets' candles already in the
+        # candle cache, so the build itself never asks Kalshi
+        listed = potential_pairs(hist_client, live_client, use_cache=use_cache)
+        reason = _unbuildable_reason(listed)
+        if reason is not None:
+            logging.warning("Pair database not rebuilt: %s; the old database, if any, is "
+                            "unchanged", reason)
+            return None
+        # The whole database, written beside the old one and swapped in
+        # only once complete, from exactly the list's four fields
+        summary = write_pair_data(listed.pairs, listed.candles_for,
+                                  series_categories=series_categories,
+                                  data_through=listed.data_through, out=out,
+                                  provenance=listed.provenance)
+    except PairDataError as e:
+        logging.warning("Pair database not rebuilt: the build was refused (%s); the old "
+                        "database, if any, is unchanged", e)
+        return None
+    except Exception as e:
+        logging.warning("Pair database not rebuilt (%s); the old database, if any, is "
+                        "unchanged", api_error_summary(e), exc_info=True)
+        return None
+    left_out = ", ".join(f"{key.replace('_', ' ')} {count}"
+                         for key, count in summary.left_out.items() if key != "impossible")
+    logging.info(
+        "Pair database rebuilt in %.0f s: %s holds %d pairs (%d impossible, kept out of the "
+        "modelling view) and %d hourly rows, %.1f MiB; peak memory %s; pairs left out: %s",
+        time.monotonic() - started, summary.path, summary.pairs,
+        summary.left_out["impossible"], summary.rows, summary.size_bytes / _BYTES_PER_MIB,
+        "not reported" if summary.peak_mib is None else f"{summary.peak_mib:.0f} MiB",
+        left_out)
+    return summary
+
+
+def _pair_data_only(*, use_cache: bool) -> None:
+    """
+    Rebuild the pair database and stop (--pair-data-only).
+
+    Builds the two clients, reads Kalshi's /series listing and the fee
+    multipliers as a full run does, then runs _refresh_pair_data. Nothing
+    else: no account read, no sweep, no saved inputs and no page.
+
+    Args:
+        use_cache (bool): Keyword-only. False with --no-cache.
+
+    Raises:
+        SystemExit: With a message (exit 1) when the database was not
+            rebuilt, since that is the run's only job; the log says why.
+    """
+    logging.info("Pair database only (--pair-data-only): no account read, no backtest and "
+                 "no page")
+    # Always the production API: the settled markets and candles exist only there
+    hist_client = build_historical_client()
+    live_client = build_prod_live_client()
+    # Kalshi's /series listing, for each contract's category and tags (one
+    # read-only GET of /series, which never raises: it falls back to the
+    # saved copy or to {}, and the database then files contracts with no
+    # category); its fetch also rewrites the cached fee multipliers
+    series_categories = load_series_categories(live_client)
+    # ... and the fee multipliers from that same cached file, read as a full
+    # run reads them, since the list reads that file for each contract's fee
+    load_series_fee_multipliers(live_client, upgrade=True)
+    if _refresh_pair_data(hist_client, live_client, series_categories=series_categories,
+                          use_cache=use_cache) is None:
+        raise SystemExit("backtest: the pair database was not rebuilt; kalshi_backtest.log "
+                         "says why")
+
+
 # The modules whose code decides what a backtest simulates: during the run, and
 # again while its dashboard is built, when the lazy families (the size caps,
 # Sell and Rebalance) simulate their cells. With the
@@ -736,6 +910,7 @@ _RUN_ONLY_FLAGS = (
     ("no_buy_min_days_to_close", "--no-buy-min-days-to-close"),
     ("spread_min", "--spread-min"), ("spread_max", "--spread-max"),
     ("no_band_sweep", "--no-band-sweep"),
+    ("no_pair_data", "--no-pair-data"), ("pair_data_only", "--pair-data-only"),
 )
 
 
@@ -1500,7 +1675,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-cache", action="store_true",
-        help="Re-fetch all data from the API instead of reading the disk cache",
+        help="Re-fetch all data from the API instead of reading the disk cache (the "
+             "pair database's rebuild included: its settled markets are put together "
+             "again in full and their candles fetched again)",
     )
     parser.add_argument(
         "--max-horizon-days", type=int, default=None, metavar="DAYS",
@@ -1740,6 +1917,28 @@ def _build_parser() -> argparse.ArgumentParser:
              "seconds. A failure there is one WARNING and changes neither the exit code nor "
              "the backtest page",
     )
+    # The pair database's rebuild: skipped, or the run's only job (not both)
+    pair_data = parser.add_mutually_exclusive_group()
+    pair_data.add_argument(
+        "--no-pair-data", action="store_true",
+        help=f"Skip rebuilding the pair database ({PAIR_DATA_FILENAME} in the repo root, "
+             "config.PAIR_DATA_FILE: every potential time-series pair settled since "
+             f"{PAIR_DATA_START_DATE}, config.PAIR_DATA_START_DATE, hour by hour), which "
+             "every full run otherwise does after reading Kalshi's series listing and "
+             "before the sweep. The rebuild reads those settled markets (from the cache "
+             "when it holds them), fills the candle cache for them and writes the file; "
+             "the first one takes longest. A failed rebuild is one WARNING, leaves the old "
+             "file as it was, and the backtest goes on",
+    )
+    pair_data.add_argument(
+        "--pair-data-only", action="store_true",
+        help="Rebuild the pair database and stop: no account read, no backtest, no "
+             "saved inputs and no page. Exits 0 when the database was written and 1 "
+             "when it was not (kalshi_backtest.log says why). It always covers every "
+             f"market settled since {PAIR_DATA_START_DATE}; --no-cache is the only "
+             "other flag it uses (the others are still checked for a valid value, then "
+             "ignored)",
+    )
     parser.add_argument(
         "--dashboard-only", action="store_true",
         help="Rebuild the dashboard from the inputs the last full run saved "
@@ -1771,16 +1970,25 @@ def main() -> None:
     --no-buy-min-days-to-close, --spread-min,
     --spread-max, --no-band-sweep, --no-cap-sweep, --no-sell-sweep,
     --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-wait-sweep,
-    --no-close-sweep, --no-category-k-sweep, --sell-workers, --no-eda, --dashboard-only,
+    --no-close-sweep, --no-category-k-sweep, --sell-workers, --no-eda,
+    --no-pair-data, --pair-data-only, --dashboard-only,
     --accept-changed-simulator); with
     --dashboard-only it
     hands over to _rebuild_dashboard, which rebuilds the page from the saved
-    inputs and runs nothing below. Otherwise it configures
+    inputs and runs nothing below. Every other flag's value is checked next
+    (a bad one is exit 2). With --pair-data-only it then configures logging
+    and hands over to _pair_data_only, which builds the two clients, reads
+    the /series listing and the fee multipliers, rebuilds the pair database
+    and stops (exit 0 when it was written, 1 when not); nothing below runs.
+    Otherwise it configures
     logging, constructs historical and live
     Kalshi API clients, works out the starting balance (--balance, or else the
     account's value now, read through _account_starting_balance; a read that
     fails, or comes to nothing, stops the run with exit 1 before the
-    fetch), runs the full backtest simulation via run_backtest_sweep(), saves
+    fetch), reads the /series listing and the fee multipliers, rebuilds the
+    pair database (_refresh_pair_data; skipped with --no-pair-data, and a
+    failure there is one WARNING that changes nothing else in the run),
+    runs the full backtest simulation via run_backtest_sweep(), saves
     what the dashboard is handed (_save_dashboard_inputs, for a later
     --dashboard-only), and generates
     an interactive HTML dashboard via generate_dashboard() (with the files
@@ -1897,6 +2105,11 @@ def main() -> None:
         parser.error(f"Invalid --start-date: {args.start_date!r}. Use YYYY-MM-DD format.")
 
     _configure_logging()
+    if args.pair_data_only:
+        # Rebuild the pair database and stop: nothing below runs (exit 1,
+        # with a message, when it was not rebuilt)
+        _pair_data_only(use_cache=not args.no_cache)
+        return
     # The simulator's code as this run imported it, for the saved sweep's
     # stamp; a failure saves no sweep file, never stops the run
     try:
@@ -2125,6 +2338,19 @@ def main() -> None:
     # that fetch failed and the saved file is from before the fees were
     # kept). Carried by the sweep; no fee reads it yet
     fee_multipliers = load_series_fee_multipliers(live_client, upgrade=True)
+    # The pair database, rebuilt before the sweep from every market settled
+    # since config.PAIR_DATA_START_DATE: after the two reads above, since its
+    # list reads the fee multipliers from the file they bring up to date.
+    # With the run's own use_cache, so --no-cache puts its settled markets
+    # together again and fetches their candles again too (the candles of
+    # markets the sweep also reads are then fetched twice). A failure is one
+    # WARNING and the run goes on, its exit code unchanged
+    if args.no_pair_data:
+        logging.info("Pair database: not rebuilt this run (--no-pair-data); %s is left as "
+                     "it was", config.PAIR_DATA_FILE)
+    else:
+        _refresh_pair_data(hist_client, live_client, series_categories=series_categories,
+                           use_cache=use_cache)
     result = run_backtest_sweep(
         hist_client=hist_client,
         live_client=live_client,

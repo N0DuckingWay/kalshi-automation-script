@@ -29,34 +29,46 @@ Purpose:
     candles for; the log lines each say they are the pair database's list;
     and importing pair_db, which the backtester imports, loads no package
     module the backtester does not load anyway but pair_db and
-    pair_features. Offline: the settled-market fetch, the event fee reads
-    and the candle reads are stubbed.
+    pair_features. And the download filter's name
+    (config.PAIR_DATA_PREFILTER_TAG) is pinned beside one SHA-256 of the
+    code it stands for: _could_ever_pair, _deadline_profile_dict and every
+    scanner function and table they reach, comments and docstrings left
+    out; a changed pattern, a changed line or a newly called helper changes
+    the hash, a comment, a docstring or code the filter never reaches does
+    not, and a name the filter reaches in another package module is
+    reported. Offline: the settled-market fetch, the event fee reads and
+    the candle reads are stubbed.
 
 Dependencies:
-    Imports backtester, config, historical and pair_db from the package,
-    and pytest; one test starts a fresh Python process to see what an
-    import loads.
+    Imports backtester, config, historical and pair_db from the package
+    (and scanner, whose source the pin reads), and pytest; one test starts
+    a fresh Python process to see what an import loads.
+    tests/test_backtest.py imports _Served, _rain_pair, _candles and
+    _START, to run the pair database's rebuild for real.
 
 Notes:
     backtester.PAIR_DATA_START_DATE is the module's own copy of
     config.PAIR_DATA_START_DATE (bound at import), so the tests patch it
-    there. The conftest guards keep the event caches and the pair database
-    file under each test's tmp_path, but nothing there redirects the candle
-    cache (historical._CANDLES_DIR) or the folder the settled-market files
-    are written to (historical.CACHE_DIR). So every test here either stubs
+    there. The conftest guards keep the event caches, the pair database
+    file, the candle cache (historical._CANDLES_DIR) and the folder the
+    settled-market files are written to (historical.CACHE_DIR) under each
+    test's tmp_path. Every test here also either stubs
     backtester.fetch_all_settled_markets and backtester.fetch_candlesticks
     (through _Served or its own stub) or points historical._CANDLES_DIR at
-    its tmp_path itself, and _Served writes a settled-market file only into
-    the folder a test hands it.
+    its tmp_path itself, so none reaches Kalshi, and _Served writes a
+    settled-market file only into the folder a test hands it.
 """
 import ast
 import copy
 import gc
+import hashlib
+import io
 import json
 import logging
 import random
 import subprocess
 import sys
+import tokenize
 import weakref
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -450,6 +462,495 @@ class TestTheTwoFilters:
         assert backtester._could_ever_pair(dict(record, event_title="Bitcoin on Mar 1"))
         assert backtester._could_pair_exactly(dict(record, event_title="Rain by March 1, 2026"))
         assert not backtester._could_pair_exactly(dict(record, event_title="Bitcoin on Mar 1"))
+
+
+# ─── The download filter's name ──────────────────────────────────────────────
+
+# The modules whose code the pin reads: the download filter lives in the
+# backtester and reads each market's wording through the scanner's deadline
+# rules. A name either module takes from another package module stops the
+# test (TestTheDownloadFilterName), so the pin never misses code silently
+_FILTER_MODULES = ("backtester", "scanner")
+# Where the closure starts: the download filter, and the function that reads
+# a market's wording for it
+_FILTER_ROOTS = ("_could_ever_pair", "_deadline_profile_dict")
+# The download filter's name as config.py gives it, and one SHA-256 of the
+# code the name stands for (_filter_code_digest), pinned together. A change
+# to that code fails TestTheDownloadFilterName until both are looked at
+_PINNED_FILTER_TAG = "pair-data-v1"
+_PINNED_FILTER_SHA256 = "1e7cc36a43dd9f646186e1848ab80a7814df3bcbd5ba3813fcb99c678aec289d"
+
+
+def _without_comments_and_docstrings(source: str) -> list[str]:
+    """
+    A module's lines with every comment and docstring blanked out.
+
+    Comments are found with the tokenize module, which tells a "#" inside a
+    string from one that starts a comment; docstrings are the first
+    statement of a module, class or function when that statement is a
+    string on its own, found by their positions in the syntax tree. Each is
+    replaced by blanks (a docstring spanning lines keeps its line breaks),
+    so every line keeps its number and the syntax tree's line numbers still
+    point at the right lines. Never ast.unparse or ast.dump: those rewrite
+    the code, so a change of spelling the interpreter reads alike could
+    pass unseen or two Python versions could disagree.
+
+    Args:
+        source (str): The module's text.
+
+    Returns:
+        list[str]: Its lines, line breaks kept, with comments and
+            docstrings blanked.
+    """
+    lines = [list(line) for line in source.splitlines(keepends=True)]
+
+    def blank(start: tuple[int, int], end: tuple[int, int]) -> None:
+        """
+        Blank the characters from start up to end, keeping line breaks.
+
+        Args:
+            start (tuple[int, int]): (line number from 1, character column).
+            end (tuple[int, int]): The same, one past the last character.
+        """
+        (row, col), (end_row, end_col) = start, end
+        while (row, col) < (end_row, end_col):
+            line = lines[row - 1]
+            stop = end_col if row == end_row else len(line)
+            for i in range(col, stop):
+                if line[i] not in "\r\n":
+                    line[i] = " "
+            row, col = row + 1, 0
+
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type == tokenize.COMMENT:
+            blank(token.start, token.end)
+    encoded = [line.encode() for line in source.splitlines(keepends=True)]
+
+    def column(row: int, byte_offset: int) -> int:
+        """
+        Turn the syntax tree's column (a count of UTF-8 bytes) into characters.
+
+        Args:
+            row (int): The line number, from 1.
+            byte_offset (int): The column in bytes.
+
+        Returns:
+            int: The column in characters.
+        """
+        return len(encoded[row - 1][:byte_offset].decode())
+
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            first = node.body[0] if node.body else None
+            if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)):
+                blank((first.lineno, column(first.lineno, first.col_offset)),
+                      (first.end_lineno, column(first.end_lineno, first.end_col_offset)))
+    return ["".join(line) for line in lines]
+
+
+def _module_names(tree: ast.Module) -> dict[str, ast.stmt]:
+    """
+    Every name a module binds at its top level, and the statement that binds it.
+
+    A function, class or assignment binds its own names; an if, try, for or
+    with statement at the top level binds whatever its body binds there
+    (outside any function), and the whole statement is what binds it.
+    Imports are left to _module_imports.
+
+    Args:
+        tree (ast.Module): The module's syntax tree.
+
+    Returns:
+        dict[str, ast.stmt]: Name to the top-level statement that binds it.
+    """
+    names: dict[str, ast.stmt] = {}
+
+    def bound(node: ast.AST) -> set[str]:
+        """
+        The names one statement binds, outside any function or class body.
+
+        Args:
+            node (ast.AST): A statement.
+
+        Returns:
+            set[str]: The names it binds.
+        """
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return {node.name}
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return set()
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For)):
+            targets = (node.targets if isinstance(node, ast.Assign) else [node.target])
+            out = {n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)}
+        else:
+            out = set()
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.stmt) or isinstance(child, ast.excepthandler):
+                out |= bound(child)
+        return out
+
+    for statement in tree.body:
+        for name in bound(statement):
+            names.setdefault(name, statement)
+    return names
+
+
+def _statements_the_pin_cannot_follow(tree: ast.Module) -> list[str]:
+    """
+    The top-level statements of a module whose effect the pin could miss.
+
+    _module_names takes each name from the first top-level statement that
+    binds it, so the hash covers that statement alone. That is exact only
+    while every top-level statement is an import, a function or class, an
+    assignment to plain names, or a bare string (a docstring, or the text
+    under a constant), and no name is bound twice: a second binding, an
+    augmented assignment (TABLE += ...), an assignment into a table
+    (TABLE[0] = ...) or a call such as TABLE.append(...) at the top level
+    could change a table the filter reads without changing the hash.
+
+    Args:
+        tree (ast.Module): The module's syntax tree.
+
+    Returns:
+        list[str]: One plain line for each such statement, naming its line;
+            empty when the pin can follow every statement.
+    """
+    problems: list[str] = []
+    first_line: dict[str, int] = {}
+    for statement in tree.body:
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            continue
+        if (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
+                and isinstance(statement.value.value, str)):
+            continue
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = [statement.name]
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            targets = (statement.targets if isinstance(statement, ast.Assign)
+                       else [statement.target])
+            if any(isinstance(node, (ast.Attribute, ast.Subscript))
+                   for target in targets for node in ast.walk(target)):
+                problems.append(f"line {statement.lineno}: an assignment into a table "
+                                "or an attribute")
+                continue
+            names = [node.id for target in targets for node in ast.walk(target)
+                     if isinstance(node, ast.Name)]
+        else:
+            problems.append(f"line {statement.lineno}: a top-level "
+                            f"{type(statement).__name__} statement")
+            continue
+        for name in names:
+            if name in first_line:
+                problems.append(f"line {statement.lineno}: binds {name} again (first "
+                                f"bound on line {first_line[name]})")
+            else:
+                first_line[name] = statement.lineno
+    return problems
+
+
+def _module_imports(tree: ast.Module) -> dict[str, tuple[str, str | None]]:
+    """
+    Every name a module imports from the package, and where it comes from.
+
+    Args:
+        tree (ast.Module): The module's syntax tree.
+
+    Returns:
+        dict[str, tuple[str, str | None]]: The name the module uses to
+            (package module, the name there), with None for a whole module
+            (from . import scanner). Imports from outside the package (the
+            standard library, numpy) are left out: their code is not the
+            project's to pin.
+    """
+    imports: dict[str, tuple[str, str | None]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level >= 1:
+            for alias in node.names:
+                if node.module is None:
+                    imports[alias.asname or alias.name] = (alias.name, None)
+                else:
+                    imports[alias.asname or alias.name] = (node.module.split(".")[-1],
+                                                           alias.name)
+    return imports
+
+
+def _filter_code_digest(sources: dict[str, str]) -> tuple[str, list[str], list[str]]:
+    """
+    One SHA-256 of the code the download filter's name stands for.
+
+    Starts at backtester's _could_ever_pair and _deadline_profile_dict and
+    follows every name their code reads to the top-level statement that
+    binds it, in the backtester or, through its imports, in the scanner,
+    and on from there, until nothing new is reached: every function, table
+    and constant the filter can reach. The hash covers the text of each
+    statement reached, comments and docstrings left out
+    (_without_comments_and_docstrings), blank lines dropped and line ends
+    trimmed, in the order the statements stand in their modules. A name a
+    function binds for itself that shares its spelling with a top-level
+    name brings that statement in too, which can only make the hash
+    stricter.
+
+    Args:
+        sources (dict[str, str]): The text of each module of
+            _FILTER_MODULES, by name.
+
+    Returns:
+        tuple[str, list[str], list[str]]: The digest in hexadecimal; every
+            statement reached, as "module.name"; and every name reached that
+            another package module defines, as "module.name" (the pin does
+            not cover it).
+    """
+    trees = {name: ast.parse(text) for name, text in sources.items()}
+    cleaned = {name: _without_comments_and_docstrings(text) for name, text in sources.items()}
+    defined = {name: _module_names(tree) for name, tree in trees.items()}
+    imported = {name: _module_imports(tree) for name, tree in trees.items()}
+    reached: dict[tuple[str, int], tuple[str, ast.stmt]] = {}
+    labels: set[str] = set()
+    outside: set[str] = set()
+    todo = [("backtester", root) for root in _FILTER_ROOTS]
+    while todo:
+        module, name = todo.pop()
+        if name in defined[module]:
+            statement = defined[module][name]
+            labels.add(f"{module}.{name}")
+            key = (module, statement.lineno)
+            if key in reached:
+                continue
+            reached[key] = (module, statement)
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Name):
+                    todo.append((module, node.id))
+                elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                    # module.name, where module is a whole package module imported
+                    source = imported[module].get(node.value.id)
+                    if source is not None and source[1] is None:
+                        if source[0] in defined:
+                            todo.append((source[0], node.attr))
+                        else:
+                            outside.add(f"{source[0]}.{node.attr}")
+        elif name in imported[module]:
+            target, original = imported[module][name]
+            if original is None:
+                continue
+            if target in defined:
+                todo.append((target, original))
+            else:
+                outside.add(f"{target}.{original}")
+    digest = hashlib.sha256()
+    for (module, _line), (_m, statement) in sorted(reached.items()):
+        first = min([statement.lineno] + [d.lineno for d in getattr(
+            statement, "decorator_list", [])])
+        text = "\n".join(line.rstrip() for line in
+                         cleaned[module][first - 1:statement.end_lineno] if line.strip())
+        digest.update(f"{module}\n{text}\n".encode())
+    return digest.hexdigest(), sorted(labels), sorted(outside)
+
+
+def _filter_sources() -> dict[str, str]:
+    """
+    The text of each module the pin reads, from the package as installed here.
+
+    Returns:
+        dict[str, str]: Module name to its source text.
+    """
+    from kalshi_betting import scanner
+
+    modules = {"backtester": backtester, "scanner": scanner}
+    return {name: Path(modules[name].__file__).read_text(encoding="utf-8")
+            for name in _FILTER_MODULES}
+
+
+def _changed(sources: dict[str, str], module: str, old: str, new: str) -> dict[str, str]:
+    """
+    A copy of the sources with one piece of one module's text replaced.
+
+    Args:
+        sources (dict[str, str]): The modules' text, by name.
+        module (str): The module to change.
+        old (str): The text to replace, which must occur exactly once.
+        new (str): What to put in its place.
+
+    Returns:
+        dict[str, str]: The changed copy.
+    """
+    assert sources[module].count(old) == 1, old
+    return dict(sources, **{module: sources[module].replace(old, new)})
+
+
+def _inserted(sources: dict[str, str], module: str, line_number: int,
+              text: str) -> dict[str, str]:
+    """
+    A copy of the sources with lines put in before one line of one module.
+
+    Args:
+        sources (dict[str, str]): The modules' text, by name.
+        module (str): The module to change.
+        line_number (int): The line, counted from 1, the text goes before.
+        text (str): Whole lines, each ending in a line break.
+
+    Returns:
+        dict[str, str]: The changed copy.
+    """
+    lines = sources[module].splitlines(keepends=True)
+    lines.insert(line_number - 1, text)
+    return dict(sources, **{module: "".join(lines)})
+
+
+def _function(source: str, name: str) -> ast.FunctionDef:
+    """
+    One top-level function of a module, as a syntax-tree node.
+
+    Args:
+        source (str): The module's text.
+        name (str): The function's name.
+
+    Returns:
+        ast.FunctionDef: The function.
+    """
+    [node] = [n for n in ast.parse(source).body
+              if isinstance(n, ast.FunctionDef) and n.name == name]
+    return node
+
+
+def _indent_of(source: str, line_number: int) -> str:
+    """
+    The spaces a line starts with.
+
+    Args:
+        source (str): The module's text.
+        line_number (int): The line, counted from 1.
+
+    Returns:
+        str: Its leading spaces.
+    """
+    line = source.splitlines()[line_number - 1]
+    return line[:len(line) - len(line.lstrip())]
+
+
+class TestTheDownloadFilterName:
+    """
+    The download filter's name (config.PAIR_DATA_PREFILTER_TAG) is pinned
+    beside one SHA-256 of the filter's code and of every scanner function and
+    table it reaches, so a change to that code cannot pass unseen.
+    """
+
+    def test_the_filter_s_code_is_the_code_its_name_was_pinned_with(self):
+        digest, _reached, outside = _filter_code_digest(_filter_sources())
+        assert outside == [], (
+            f"The download filter now reaches {outside}, code in a module this pin "
+            "does not read: add that module to _FILTER_MODULES, then update the pinned hash")
+        assert (config.PAIR_DATA_PREFILTER_TAG, digest) == (
+            _PINNED_FILTER_TAG, _PINNED_FILTER_SHA256), (
+            "The pair database's download filter changed: the code of "
+            "backtester._could_ever_pair, backtester._deadline_profile_dict or a scanner "
+            "function or table they reach (scanner.deadline_profile's wording rules) is not "
+            "the code the filter's name was pinned with. If the change can make the filter "
+            "keep a market it used to drop, give config.PAIR_DATA_PREFILTER_TAG a new name: "
+            "the settled markets are cached under that name, so the next backtest then "
+            "puts them together again in full from the cached day files (about 3 hours) "
+            "instead of reading a cached list that lacks the markets the filter now keeps. If it cannot (it only drops more, "
+            "or keeps exactly what it kept), leave the name as it is. Either way, set "
+            "_PINNED_FILTER_TAG to the name and _PINNED_FILTER_SHA256 to "
+            f"{digest} in tests/test_potential_pairs.py.")
+
+    def test_every_top_level_statement_is_one_the_pin_can_follow(self):
+        problems = {name: _statements_the_pin_cannot_follow(ast.parse(text))
+                    for name, text in _filter_sources().items()}
+        assert problems == {name: [] for name in _FILTER_MODULES}, (
+            f"{problems}: the pin reads each name from the one top-level statement that "
+            "binds it, so a statement like these could change a table the download filter "
+            "reads without changing the hash. Fold it into the statement that binds the "
+            "name (or into a function), then run this test again.")
+
+    def test_a_statement_the_pin_cannot_follow_is_reported(self):
+        sources = _filter_sources()
+        tree = ast.parse(sources["scanner"])
+        [table] = [n for n in tree.body if isinstance(n, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "_SNAPSHOT_PATTERNS" for t in n.targets)]
+        after = table.end_lineno + 1
+        for line, problem in (
+                ("_SNAPSHOT_PATTERNS.append(None)\n", "a top-level Expr statement"),
+                ("_SNAPSHOT_PATTERNS += []\n", "a top-level AugAssign statement"),
+                ("_SNAPSHOT_PATTERNS[0] = None\n", "an assignment into a table"),
+                ("_SNAPSHOT_PATTERNS = []\n", "binds _SNAPSHOT_PATTERNS again")):
+            changed = _inserted(sources, "scanner", after, line)
+            [found] = _statements_the_pin_cannot_follow(ast.parse(changed["scanner"]))
+            assert found.startswith(f"line {after}: ") and problem in found, found
+        # Why the check is needed: the hash alone does not see such a call
+        appended = _inserted(sources, "scanner", after, "_SNAPSHOT_PATTERNS.append(None)\n")
+        assert _filter_code_digest(appended)[0] == _filter_code_digest(sources)[0]
+
+    def test_the_closure_reaches_the_wording_rules(self):
+        _digest, reached, _outside = _filter_code_digest(_filter_sources())
+        # Not vacuous: the filter, the scanner's reading of a market's
+        # wording and the pattern tables behind it
+        assert {"backtester._could_ever_pair", "backtester._deadline_profile_dict",
+                "scanner.deadline_profile", "scanner._CUMULATIVE_DEADLINE_PATTERNS",
+                "scanner._SNAPSHOT_PATTERNS"} <= set(reached)
+        # ... and not the pair finder, which the filter never calls
+        assert "scanner.find_time_series_pairs" not in reached
+
+    def test_a_changed_pattern_changes_the_hash(self):
+        sources = _filter_sources()
+        changed = _changed(sources, "scanner", r'r"\bat\s+any\s+(?:time|point)\b"',
+                           r'r"\bat\s+any\s+(?:time|moment)\b"')
+        assert _filter_code_digest(changed)[0] != _filter_code_digest(sources)[0]
+
+    def test_a_changed_line_of_the_filter_changes_the_hash(self):
+        sources = _filter_sources()
+        first = _function(sources["backtester"], "_could_ever_pair").body[1].lineno
+        indent = _indent_of(sources["backtester"], first)
+        changed = _inserted(sources, "backtester", first, f"{indent}_unused = 0\n")
+        assert _filter_code_digest(changed)[0] != _filter_code_digest(sources)[0]
+
+    def test_comments_and_docstrings_change_nothing(self):
+        sources = _filter_sources()
+        profile = _function(sources["scanner"], "deadline_profile")
+        docstring = ast.get_source_segment(sources["scanner"], profile.body[0])
+        first = profile.body[1].lineno
+        indent = _indent_of(sources["scanner"], first)
+        changed = _inserted(sources, "scanner", first, f"{indent}# a comment of its own\n")
+        changed = _changed(changed, "scanner", docstring,
+                           docstring[:-3] + "Reworded, with a # in it." + docstring[-3:])
+        changed = _changed(changed, "scanner", "_CUMULATIVE_DEADLINE_PATTERNS = [",
+                           "# The patterns\n_CUMULATIVE_DEADLINE_PATTERNS = [  # (a note)")
+        assert changed != sources
+        assert _filter_code_digest(changed)[0] == _filter_code_digest(sources)[0]
+
+    def test_code_the_filter_never_reaches_changes_nothing(self):
+        sources = _filter_sources()
+        finder = _function(sources["scanner"], "find_time_series_pairs").body[1].lineno
+        indent = _indent_of(sources["scanner"], finder)
+        changed = _inserted(sources, "scanner", finder, f"{indent}_unused = 0\n")
+        assert _filter_code_digest(changed)[0] == _filter_code_digest(sources)[0]
+
+    def test_a_helper_the_filter_comes_to_call_is_covered(self):
+        sources = _filter_sources()
+        profile = _function(sources["scanner"], "deadline_profile")
+        first = profile.body[1].lineno
+        indent = _indent_of(sources["scanner"], first)
+        # The call first, then the helper above the function, so the call's
+        # line number still points where it should
+        calls = _inserted(sources, "scanner", first, f"{indent}_new_helper()\n")
+        calls = _inserted(calls, "scanner", profile.lineno,
+                          "def _new_helper():\n    return 1\n\n\n")
+        reworked = _changed(calls, "scanner", "def _new_helper():\n    return 1\n",
+                            "def _new_helper():\n    return 2\n")
+        assert "scanner._new_helper" in _filter_code_digest(calls)[1]
+        assert len({_filter_code_digest(s)[0] for s in (sources, calls, reworked)}) == 3
+
+    def test_a_name_from_another_package_module_is_reported(self):
+        sources = _filter_sources()
+        profile = _function(sources["scanner"], "deadline_profile")
+        first = profile.body[1].lineno
+        indent = _indent_of(sources["scanner"], first)
+        changed = _inserted(sources, "scanner", first,
+                            f"{indent}_unused = PRICE_EPSILON_FROM_CONFIG\n")
+        changed = _inserted(changed, "scanner", profile.lineno,
+                            "from .config import PRICE_EPSILON as "
+                            "PRICE_EPSILON_FROM_CONFIG\n\n\n")
+        assert _filter_code_digest(changed)[2] == ["config.PRICE_EPSILON"]
 
 
 # ─── The list against the backtest's ─────────────────────────────────────────

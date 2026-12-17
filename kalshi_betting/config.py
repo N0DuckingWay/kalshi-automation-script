@@ -1379,7 +1379,9 @@ K_TABLE_FILE = PROJECT_ROOT / K_TABLE_FILENAME
 # and opens it read-only (pair_db.open_read_only); pair_features.py names its
 # columns, says what each one means and works each one out
 PAIR_DATA_FILENAME = "pair_data.sqlite"
-# Where pair_db.open_read_only looks when it is given no path: PROJECT_ROOT.
+# Where the pair database is: PROJECT_ROOT. Every full backtest run writes it
+# here (backtest._refresh_pair_data hands this path to pair_db.write_pair_data
+# as its out), and pair_db.open_read_only looks here when it is given no path.
 # Read at call time through this module's global, so tests can point it
 # elsewhere (tests/conftest.py points it at an empty folder for the whole
 # session and at each test's tmp_path)
@@ -1406,10 +1408,18 @@ PAIR_DATA_START_DATE = date(2024, 1, 1)
 # (scanner.deadline_profile and the patterns behind it) change what it keeps,
 # as SETTLED_PREFILTER_CACHE_TAG gets one whenever backtester._can_ever_enter
 # changes: a filter made looser under the old name would be served a cached
-# list missing the markets it now keeps. Its text matches PAIR_DATA_FORMAT's
-# by chance only: the two name different things and are renamed apart (a
-# new database format leaves the cached markets as they are, and a new name
-# here leaves the database's format as it is)
+# list missing the markets it now keeps. A new name makes the next backtest
+# run put those settled markets together again in full from the cached day
+# files (about 3 hours), so the rename stays a person's decision: tests/test_potential_pairs.py's
+# TestTheDownloadFilterName pins one SHA-256 over the code of
+# _could_ever_pair and of every scanner function and table it reaches
+# (comments and docstrings left out) beside this name, and fails on any
+# change to that code until someone updates the pinned hash, and renames
+# this too when the change can make the filter keep a market it used to
+# drop. Its text matches PAIR_DATA_FORMAT's by chance only: the two name
+# different things and are renamed apart (a new database format leaves the
+# cached markets as they are, and a new name here leaves the database's
+# format as it is)
 PAIR_DATA_PREFILTER_TAG = "pair-data-v1"
 # The windows the pair database measures each price movement and each
 # contract's trading volume over, as (column-name suffix, length in seconds):
