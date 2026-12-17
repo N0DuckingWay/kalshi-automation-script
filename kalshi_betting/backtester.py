@@ -111,7 +111,11 @@ Dependencies:
     every other choice at, which _simulate_at_discount requires of the
     entries it is handed with per-category k tables, and at which
     _category_k_results runs its four runs and builds its scores'
-    settings), from config.py;
+    settings), and MODEL_KINDS, MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS
+    and MODEL_OUTCOMES (the model kinds, the name a page shows for each, the
+    forecast rows, the row sets and the three settlement outcomes the
+    models' results layout is checked against by model_results_problems),
+    from config.py;
     fetch_all_settled_markets(),
     fetch_candlesticks(), infer_category() and listed_category() (the one
     rule live runs file a pair's Kalshi category by, which the per-category
@@ -135,8 +139,12 @@ Dependencies:
     the forecast read from that Monday's mid spread as live sizing reads it.
     Exports BacktestTrade, HalfSplit, SaleCheck, SweepPoint,
     CalibrationObservation, IntervalCalibrationBucket, IntervalCalibration,
-    OutcomeLabelCoverage, CapSweep, SIZE_CAP_SWEEP, CategoryKResults and
-    BacktestSweep
+    OutcomeLabelCoverage, CapSweep, SIZE_CAP_SWEEP, CategoryKResults,
+    ModelView, ModelResults and model_results_problems (the models' results,
+    laid out for the dashboard's Models tab, which no page draws yet, and
+    their one shape check; only the tests' fixture,
+    tests/model_results_fixture.py, builds a ModelResults so far)
+    and BacktestSweep
     (BacktestTrade, BacktestSweep,
     IntervalCalibration, OutcomeLabelCoverage and SweepPoint are consumed by
     dashboard.py, which also imports the private helpers _exact_label,
@@ -568,6 +576,11 @@ from .config import (
     MAX_DEADLINE_GAP_DAYS,
     MIN_ACTIVE_PRICE_DOLLARS,
     MIN_PRICE_MOVES,
+    MODEL_KINDS,
+    MODEL_METRICS,
+    MODEL_NAMES,
+    MODEL_OUTCOMES,
+    MODEL_ROW_SETS,
     PAIR_DATA_PREFILTER_TAG,
     PAIR_DATA_START_DATE,
     PRICE_EPSILON,
@@ -5219,6 +5232,1200 @@ class CategoryKResults:
                 divided by scored; None when nothing was scored.
         """
         return _mean_forecast_scores(self.single_k_score_sums, self.scored)
+
+
+@dataclass
+class ModelView:
+    """
+    One "From" month crossed with one row set of the Models tab: its forecast scores and its replays.
+
+    The models' results compare four kinds of model (config.MODEL_KINDS),
+    each forecasting the chance that a time-series pair pays, with the saved
+    live settings, over the stretch of time from the first day of a tested
+    month (the reader's "From" month) to the last day of data. A view holds that
+    stretch's figures for one row set (config.MODEL_ROW_SETS): the forecast
+    scores, counted over the hours the row set names, and each column's
+    replay, a backtest simulation that starts with nothing held on `start`.
+    The money figures (trades, win rate, return, end value, max drawdown,
+    Sharpe and Sortino ratios) are not stored: they are worked out from each
+    replay.
+
+    Every column covers the same pairs: those whose later stated deadline
+    plus 14 days falls on or before `end`. This is the 14-day settlement
+    rule: a YES settles at once but a NO only after its deadline, so without
+    it the last months would hold mostly the pairs whose event happened
+    early. set_aside_pairs counts the pairs it leaves out.
+
+    The two views of one From month, one per row set, hold the same replays
+    (the same SweepPoint objects, so each is kept once) and the same end,
+    columns, set_aside_pairs, saved_trades_set_aside and trades_excluded;
+    only rows, events and metrics differ. ModelResults.views holds both for
+    every tested month. model_results_problems checks every shape given
+    below (each type, key, bound and order, and the sharing of the
+    replays), though not how a figure was worked out, nor whether the
+    "monday" rows are fewer than the "all" ones (the "all" rows are a
+    sample, so they need not be).
+
+    Attributes:
+        start (date): The first day of the From month (day 1 of a month).
+            Every replay starts on it with nothing held, and no replay trade
+            entered before it.
+        end (date): The last day the view covers: the results'
+            data_through. Every replay's daily equity curve ends on it.
+        row_set (str): One of config.MODEL_ROW_SETS: "all" (every hour in
+            which one of the view's pairs could be bought) or "monday" (only
+            the Monday 9am Pacific checkpoint hour the backtest buys at).
+        rows (int): The hourly rows the forecast scores count (at least 0):
+            hours of the view's pairs from start to end in which the pair
+            could be bought. For "all", a fixed-rate sample of every such
+            hour (a fixed hash of the two tickers and the hour picks each
+            row); for "monday", the Monday 9am Pacific checkpoint hours. The
+            same rows for every column.
+        events (int): The distinct events behind those rows, from 0 to rows,
+            and at least 1 when rows is. Pairs on one event settle together,
+            so this, not rows, is how many separate outcomes the scores rest
+            on.
+        set_aside_pairs (int): The pairs the 14-day settlement rule left out
+            of this view (at least 0): pairs from start on whose later stated
+            deadline plus 14 days falls after end.
+        saved_trades_set_aside (int | None): How many trades the saved
+            settings' replay made in those set-aside pairs from start on when
+            the rule was not applied (at least 0). A number exactly when the
+            saved settings have a column of their own (ModelResults.saved_name
+            set). None otherwise: when nothing was saved, and in model mode
+            (ModelResults.saved_model_kind set), where the saved settings are
+            a model kind's column, and the models are tested only on the
+            pairs the rule keeps, so there is no trade of theirs to count.
+        columns (tuple[str, ...]): The table's columns, in order: the name
+            (config.MODEL_NAMES) of each trained kind, one with a file in
+            ModelResults.final_models, in config.MODEL_KINDS order, then
+            ModelResults.saved_name when it is set. Never empty: views exist
+            only when some kind was trained.
+        metrics (dict[str, dict[str, tuple[float | None, float | None, float | None]]]):
+            Each forecast row of config.MODEL_METRICS (all six, no other) ->
+            each column of columns (all of them, no other) -> (value, low,
+            high): the figure over the view's rows and its 90% range, from
+            resampling whole events (pairs on one event resolve together).
+            Each of the three is a float or None. value is None when the
+            figure cannot be worked out (precision with no hour the forecast
+            would buy); low and high are both None when the range cannot be
+            (too few events), and always when value is. With no rows (rows
+            0), every cell is (None, None, None). Every number lies within
+            its row's bounds (accuracy_ratio -1 to 1, log_loss 0 or more, the
+            other four 0 to 1), and when all three are numbers, low <= value
+            <= high. share_paid's cell is the same in every column: it is
+            the share of the view's rows whose pair paid, which no forecast
+            changes.
+        replays (dict[str, SweepPoint]): Each column (all of them, no other)
+            -> its replay from start to end, with the saved exclusions
+            (ModelResults.kept_settings) applied: the trades they drop are
+            not in it, and its equity curve is without them. Each column has
+            its own replay (no SweepPoint serves two columns), and both row
+            sets of one From month hold the same object for a column. Every
+            trade entered from start to end. Its equity_df is the daily
+            equity curve backtester._build_equity_curve builds from start:
+            the columns date, portfolio_value and daily_return, one row on
+            the day before start at the replay's starting portfolio value,
+            then one row for each calendar day from start to end, every
+            portfolio value a finite number of dollars.
+        trades_excluded (dict[str, int]): Each column (all of them, no
+            other) -> how many trades the saved exclusions dropped from that
+            replay (at least 0; 0 in every column when kept_settings excludes
+            no category and no tag).
+    """
+    start: date
+    end: date
+    row_set: str
+    rows: int
+    events: int
+    set_aside_pairs: int
+    saved_trades_set_aside: int | None
+    columns: tuple[str, ...]
+    metrics: dict[str, dict[str, tuple[float | None, float | None, float | None]]]
+    replays: dict[str, SweepPoint]
+    trades_excluded: dict[str, int]
+
+
+@dataclass
+class ModelResults:
+    """
+    The four models' and the saved settings' results, laid out for the Models tab.
+
+    They compare four kinds of model (config.MODEL_KINDS), each forecasting
+    from the pair database's columns the chance that a time-series pair
+    pays, with the saved live settings. Each kind is tested
+    month by month: one model per tested month, which learned only from
+    pairs settled before that month, is scored on that month's hours
+    (history). views holds the tab's figures from each tested month to the
+    last day of data; the other fields hold what lies behind them: the
+    hourly first-buy check, calibration, the heaviest input columns, each
+    month's training, the pairs left out of training, and the final model
+    files.
+
+    A kind is trained when final_models holds its file, and every kind of
+    config.MODEL_KINDS is in exactly one of final_models and not_trained.
+    The four per-kind tables (entry_check, calibration, importance and
+    history) name trained kinds only; a trained kind missing from one has
+    nothing to show there. Everything but the replays is plain tuples,
+    dicts, strings, numbers and dates, so pickled results name no class but
+    this module's, the standard library's, pandas' and numpy's.
+    model_results_problems checks every shape given here and in ModelView's
+    docstring (each type, key, bound and order, and how the fields agree
+    with one another), though not how a figure was worked out, nor how many
+    tenths calibration has or how many columns importance lists, nor how a
+    final model file's trained_at compares with the results' (each file
+    carries its own moment). Only the tests' fixture
+    (tests/model_results_fixture.py) builds one so far.
+
+    Attributes:
+        saved_name (str | None): The saved live settings' column name (its
+            header): "Band 20–80% · k 0.75" (their spread band and
+            k) or "Per-category k" (each pair sized at the k of its Kalshi
+            category). Never one of config.MODEL_NAMES' names. None when no
+            live settings were saved, or when they trade in model mode (a
+            model's forecast in place of k), which gives them no column of
+            their own.
+        saved_model_kind (str | None): The kind (one of config.MODEL_KINDS)
+            the saved settings trade in model mode: that kind's column stands
+            for the saved settings, so a page showing it marks it "(saved)".
+            It may name a kind that was not trained (one in not_trained):
+            then no column stands for the saved settings, and a page showing
+            the results says so, with that kind's not_trained reason. None
+            otherwise. Never set together with saved_name.
+        saved_read_on (date | None): The day the saved settings were read.
+            None exactly when nothing was saved (saved_name and
+            saved_model_kind both None).
+        kept_settings (dict): What every column's replay ran with, exactly
+            these eight keys: "size_cap" (float above 0 and at most 1: the
+            most one trade may put in, as a share of the portfolio value; 1.0
+            is no cap); "rebalance" (bool: whether held pairs were added to
+            and sold down toward their Kelly size); "min_price_move" (float
+            above 0, or None for no minimum: the least move, in dollars, of a
+            held pair's total price before a rebalance);
+            "rebalance_min_days_to_maturity" (int of at least 1, or None for
+            until maturity: "Rebalance until", the fewest days a held
+            position's later market must be from its close for a rebalance);
+            "rebalance_wait_days" (int from 0, no wait, to
+            config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX, as
+            config.rebalance_min_days accepts: "Wait after a trade", the
+            whole days a held pair must go without a trade before a
+            rebalance); "exclude_categories" and "exclude_tags" (each a
+            tuple of names: the Kalshi categories and tags whose pairs are
+            never bought, which the replays drop); "source" ("saved live
+            defaults" exactly when settings were saved, saved_name or
+            saved_model_kind set, and these are theirs; "the run's own" when
+            nothing usable was saved: the wording CategoryKResults.cap_source
+            uses).
+        views (dict[tuple[date, str], ModelView]): (From month's first day,
+            row set) -> its view, with both row sets of
+            config.MODEL_ROW_SETS for every tested month; {} when no month
+            was tested, which is always so when no kind was trained (every
+            view has at least one trained kind's column).
+        entry_check (dict[str, dict]): The hourly first-buy check, by
+            trained kind. The replays buy only at the weekly Monday
+            checkpoint, while a live run looks every hour, so this goes
+            through each pair of the tested months hour by hour and asks
+            whether the kind's forecast ever beat the pair's break-even (its
+            cost plus fee) and whether the pairs it would have bought paid.
+            kind -> {"all": c, "monday_eligible": c, "short_lived": c}:
+            "all" covers every such pair, "monday_eligible" the pairs open
+            at some Monday 9am checkpoint (which the replays can buy) and
+            "short_lived" the rest. The two split "all", so their pairs,
+            bought and paid add up to its own; their events need not, since
+            one event's pairs can fall in both, but "all" has at least as
+            many as either and no more than both together. Each c is
+            {"pairs": int, "events": int, "bought": int, "bought_events":
+            int, "paid": int, "mean_p": float | None}: the pairs and their
+            distinct events; the pairs with an hour whose forecast beat
+            break-even ("bought") and their distinct events; how many of
+            those paid; and the mean forecast at each bought pair's first
+            such hour (0 to 1; None exactly when bought is 0). The counts are
+            whole numbers with events at most pairs (and at least 1 when
+            pairs is), bought at most pairs, bought_events at most bought
+            and at most events (and at least 1 when bought is), and paid at
+            most bought.
+        calibration (dict[str, tuple]): By trained kind: ((mean forecast,
+            share paid, rows, events), ...): the tested months' sampled
+            hours (the same fixed-rate sample the "all" views score) put in
+            order of the kind's forecast and cut into tenths (deciles), each
+            holding about a tenth of them, lowest forecast first: each
+            tenth's mean forecast and the share of its hours
+            whose pair paid (floats, 0 to 1), its hours (at least 1) and the
+            distinct events behind them (1 to rows). The mean forecasts never
+            fall from one tenth to the next. A well-calibrated model's two
+            shares are close in every tenth.
+        importance (dict[str, tuple]): By trained kind: ((column, weight),
+            ...): the 20 heaviest input columns (the pair database's model
+            input column names), heaviest first: each column's name (a
+            non-empty string, each once) and its weight, its share of the
+            model's total importance (a float, 0 to 1), never rising down
+            the list.
+        history (dict[str, tuple]): By trained kind: one entry per tested
+            month, in month order, the same months as the views' From
+            months: (month, accuracy ratio, Brier score, rows, training
+            pairs, training events, calibration events, calibrated). month
+            is the month's first day (a date); the accuracy ratio (-1 to 1)
+            and Brier score (0 to 1) are those of that month's model on that
+            month's own hours (floats, or None when they cannot be worked
+            out); rows is the hours scored; training pairs and training
+            events are what that month's model learned from; calibration
+            events are the newest events kept back from its training to
+            calibrate it; calibrated (bool) says whether it was calibrated
+            on them. The four counts are whole numbers of at least 0.
+        settle_dropped (dict[date, dict[str, int]]): Tested month (its first
+            day, one of the views' From months) -> outcome (any of
+            config.MODEL_OUTCOMES) -> how many pairs were left out of that
+            month's training, though their later deadline had passed 14 days
+            before the month began, because a contract had not settled by
+            then (at least 0).
+        first_month (date | None): The first tested month (its first day):
+            the earliest From month in views. None exactly when views is
+            empty (no kind was trained, or no month had enough training
+            data).
+        data_through (date | None): The last day of data the training read;
+            every view ends on it, and every final model learned up to it.
+            Always a date when there are views or final model files.
+        trained_at (datetime | None): When the training ran: a plain
+            datetime (not a pandas Timestamp) whose tzinfo is datetime.UTC.
+            Always set when final_models holds a file.
+        final_models (tuple): ((kind, file, digest, trained_at,
+            data_through), ...): one final model file per trained kind, in
+            config.MODEL_KINDS order, each kind once. kind is one of
+            config.MODEL_KINDS; file the file's bare name (no folder),
+            "<kind>-<its trained_at as YYYYMMDDTHHMMSSZ>-<the first 8 digits
+            of digest>.joblib"; digest the file's SHA-256 as 64 lower-case
+            hex digits; trained_at when that file was trained (a plain
+            datetime whose tzinfo is datetime.UTC, to the second the one its
+            name carries); data_through the last day of data it learned from,
+            the results' data_through. Plain tuples, so naming a model takes
+            no class of its own.
+        not_trained (dict[str, str]): Kind -> why it has no results, in
+            plain words for a page to show (a non-empty string).
+        cap_replays (dict | None): Kept for the Backtest tab's model
+            replays, which nothing fills yet: None.
+        held_rebalance (tuple | None): Kept for the Backtest tab's model
+            replays too, which nothing fills yet: None.
+    """
+    saved_name: str | None
+    saved_model_kind: str | None
+    saved_read_on: date | None
+    kept_settings: dict
+    views: dict[tuple[date, str], ModelView]
+    entry_check: dict[str, dict]
+    calibration: dict[str, tuple]
+    importance: dict[str, tuple]
+    history: dict[str, tuple]
+    settle_dropped: dict[date, dict[str, int]]
+    first_month: date | None
+    data_through: date | None
+    trained_at: datetime | None
+    final_models: tuple
+    not_trained: dict[str, str]
+    cap_replays: dict | None = None
+    held_rebalance: tuple | None = None
+
+
+def model_results_problems(results: ModelResults) -> list[str]:
+    """
+    List every way the models' results break their layout, in plain words.
+
+    The layout's one shape check. ModelView's and ModelResults' docstrings
+    give each field's shape (its type, keys, bounds and order, and how it
+    agrees with the other fields), and this checks every one, so
+    whatever reads the results can rely on them. It works nothing out again from the
+    replays or the pair database, so it cannot tell whether a figure is
+    right, only whether it has the shape and bounds of one. A wrong type is
+    a problem, never an exception: it never raises, and a part of the wrong
+    type is reported and passed over while the other rules go on. A shape
+    no rule foresaw (a value whose comparison itself fails, say) stops the
+    check where it is met: it is reported as "the results could not be
+    checked to the end", with the error, and the problems of the fields
+    after it are not listed.
+
+    Args:
+        results (ModelResults): The results to check.
+
+    Returns:
+        list[str]: One plain sentence per problem, each naming the field
+            (and the kind, view or column) it is in; [] when the results keep
+            every rule.
+    """
+    problems: list[str] = []
+    try:
+        _check_model_results(results, problems)
+    except Exception as e:
+        # A shape no rule below foresaw is still a problem, never a crash,
+        # even when the error's own message cannot be read
+        try:
+            message = str(e)
+        except Exception:
+            message = "its message could not be read"
+        problems.append(f"the results could not be checked to the end "
+                        f"({type(e).__name__}: {message})")
+    return problems
+
+
+def _is_count(value: Any) -> bool:
+    """
+    Whether a value is a whole number of at least 0.
+
+    Args:
+        value (Any): The value.
+
+    Returns:
+        bool: True for a Python int (never a bool) of at least 0.
+    """
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_figure(value: Any, low: float, high: float) -> bool:
+    """
+    Whether a value is a finite float from low to high.
+
+    Args:
+        value (Any): The value.
+        low (float): The least it may be.
+        high (float): The most it may be.
+
+    Returns:
+        bool: True for a finite float (a numpy float64 counts) in [low, high].
+    """
+    return isinstance(value, float) and math.isfinite(value) and low <= value <= high
+
+
+def _is_day(value: Any) -> bool:
+    """
+    Whether a value is a calendar day: a date that is not a datetime.
+
+    Args:
+        value (Any): The value.
+
+    Returns:
+        bool: True for a datetime.date that carries no time of day.
+    """
+    return isinstance(value, date) and not isinstance(value, datetime)
+
+
+def _is_month_start(value: Any) -> bool:
+    """
+    Whether a value is the first day of a month.
+
+    Args:
+        value (Any): The value.
+
+    Returns:
+        bool: True for a calendar day (_is_day) whose day of the month is 1.
+    """
+    return _is_day(value) and value.day == 1
+
+
+def _is_utc_moment(value: Any) -> bool:
+    """
+    Whether a value is a moment in UTC as the models' results store one.
+
+    Args:
+        value (Any): The value.
+
+    Returns:
+        bool: True for a plain datetime (never a subclass such as a pandas
+            Timestamp) whose tzinfo is datetime.UTC itself, not merely a
+            zone that is 0 hours from it on that day.
+    """
+    return type(value) is datetime and value.tzinfo is UTC
+
+
+def _check_model_results(results: Any, problems: list[str]) -> None:
+    """
+    Run every rule of the models' results layout, adding each problem found.
+
+    model_results_problems' body, apart from its guard against an
+    unforeseen shape: the kinds first (which kinds are trained decides the
+    columns every view must have), then the saved settings, the kept
+    settings, the views, the four per-kind tables, the months left out of
+    training and the dates.
+
+    Args:
+        results (Any): What was handed to model_results_problems.
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(results, ModelResults):
+        problems.append(f"the results are a {type(results).__name__}, not a ModelResults")
+        return
+    trained = _model_kind_problems(results, problems)
+    saved_column = _saved_settings_problems(results, problems)
+    saved = results.saved_name is not None or results.saved_model_kind is not None
+    _kept_settings_problems(results.kept_settings, saved, problems)
+    columns = tuple(MODEL_NAMES[kind] for kind in trained) + saved_column
+    if isinstance(results.views, dict) and results.views and not trained:
+        problems.append("views holds views, though no kind was trained: every view has at "
+                        "least one trained kind's column")
+    starts = _model_views_problems(results, columns, problems)
+    for name, check in (("entry_check", _entry_check_problems),
+                        ("calibration", _calibration_problems),
+                        ("importance", _importance_problems)):
+        table = getattr(results, name)
+        if not isinstance(table, dict):
+            problems.append(f"{name} is a {type(table).__name__}, not a dict")
+            continue
+        for kind, value in table.items():
+            if kind not in trained:
+                problems.append(f"{name} names {kind!r}, which is not a trained kind")
+            else:
+                check(f"{name}[{kind!r}]", value, problems)
+    _history_problems(results.history, trained, starts, problems)
+    _settle_dropped_problems(results.settle_dropped, starts, problems)
+    _model_dates_problems(results, trained, starts, problems)
+    if results.cap_replays is not None and not isinstance(results.cap_replays, dict):
+        problems.append("cap_replays is neither None nor a dict")
+    if results.held_rebalance is not None and not isinstance(results.held_rebalance, tuple):
+        problems.append("held_rebalance is neither None nor a tuple")
+
+
+def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[str, ...]:
+    """
+    Check final_models and not_trained, and say which kinds are trained.
+
+    Each final model entry must be a (kind, file, digest, trained_at,
+    data_through) tuple in config.MODEL_KINDS order, each kind once, with
+    the file name, digest and dates ModelResults' docstring gives (the
+    file's name carrying its own trained_at, and its data_through the
+    results'); each not_trained entry a model kind with a reason in words;
+    and every kind in exactly one of the two.
+
+    Args:
+        results (ModelResults): The results.
+        problems (list[str]): Where each problem is added.
+
+    Returns:
+        tuple[str, ...]: The trained kinds (those final_models names), in
+            config.MODEL_KINDS order.
+    """
+    finals = results.final_models
+    if not isinstance(finals, tuple):
+        problems.append(f"final_models is a {type(finals).__name__}, not a tuple")
+        finals = ()
+    named: list[str] = []
+    for number, entry in enumerate(finals, start=1):
+        where = f"final_models entry {number}"
+        if not isinstance(entry, tuple) or len(entry) != 5:
+            problems.append(f"{where} is not a (kind, file, digest, trained_at, data_through) "
+                            f"tuple")
+            continue
+        kind, file, digest, trained_at, data_through = entry
+        if kind not in MODEL_KINDS:
+            problems.append(f"{where} names {kind!r}, which is not a model kind")
+            continue
+        if kind in named:
+            problems.append(f"{where} names {kind!r} a second time")
+            continue
+        if named and MODEL_KINDS.index(kind) < MODEL_KINDS.index(named[-1]):
+            problems.append(f"{where} names {kind!r} after {named[-1]!r}, out of the model "
+                            f"kinds' order")
+        named.append(kind)
+        where = f"{where} ({kind})"
+        digest_ok = isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+        if not digest_ok:
+            problems.append(f"{where}: its digest is not 64 lower-case hex digits")
+        moment_ok = _is_utc_moment(trained_at)
+        if not moment_ok:
+            problems.append(f"{where}: its trained_at is not a timezone-aware UTC datetime "
+                            f"(a plain datetime whose tzinfo is datetime.UTC)")
+        # The bare file name: the kind, the UTC moment it was trained (to the
+        # second) and the first 8 hex digits of its digest; where the moment
+        # or the digest is itself wrong, only their form is asked for
+        moment = trained_at.strftime("%Y%m%dT%H%M%SZ") if moment_ok else "[0-9]{8}T[0-9]{6}Z"
+        prefix = digest[:8] if digest_ok else "[0-9a-f]{8}"
+        if not (isinstance(file, str)
+                and re.fullmatch(rf"{kind}-{moment}-{prefix}\.joblib", file)):
+            problems.append(f"{where}: its file {file!r} is not a bare name <kind>-<its "
+                            f"trained_at as YYYYMMDDTHHMMSSZ>-<first 8 digits of its "
+                            f"digest>.joblib")
+        if not _is_day(data_through):
+            problems.append(f"{where}: its data_through is not a date")
+        elif data_through != results.data_through:
+            problems.append(f"{where}: its data_through {data_through} is not the results' "
+                            f"data_through ({results.data_through!r})")
+    not_trained = results.not_trained
+    if not isinstance(not_trained, dict):
+        problems.append(f"not_trained is a {type(not_trained).__name__}, not a dict")
+        not_trained = {}
+    for kind, why in not_trained.items():
+        if kind not in MODEL_KINDS:
+            problems.append(f"not_trained names {kind!r}, which is not a model kind")
+        elif not isinstance(why, str) or not why.strip():
+            problems.append(f"not_trained gives {kind!r} no reason in words")
+    for kind in MODEL_KINDS:
+        if kind in named and kind in not_trained:
+            problems.append(f"the model kind {kind!r} is in both final_models and not_trained")
+        elif kind not in named and kind not in not_trained:
+            problems.append(f"the model kind {kind!r} is in neither final_models nor "
+                            f"not_trained")
+    return tuple(kind for kind in MODEL_KINDS if kind in named)
+
+
+def _saved_settings_problems(results: ModelResults, problems: list[str]) -> tuple[str, ...]:
+    """
+    Check saved_name, saved_model_kind and saved_read_on together.
+
+    Args:
+        results (ModelResults): The results.
+        problems (list[str]): Where each problem is added.
+
+    Returns:
+        tuple[str, ...]: The saved settings' column, (saved_name,), when
+            saved_name is a usable name; () otherwise.
+    """
+    name, kind = results.saved_name, results.saved_model_kind
+    column: tuple[str, ...] = ()
+    if name is not None:
+        if not isinstance(name, str) or not name.strip():
+            problems.append("saved_name is neither None nor a name in words")
+        elif name in MODEL_NAMES.values():
+            problems.append(f"saved_name {name!r} is a model kind's column name")
+        else:
+            column = (name,)
+    if kind is not None and kind not in MODEL_KINDS:
+        problems.append(f"saved_model_kind {kind!r} is not a model kind")
+    if name is not None and kind is not None:
+        problems.append("saved_name and saved_model_kind are both set: saved settings either "
+                        "have a column of their own or trade in model mode, never both")
+    saved = name is not None or kind is not None
+    if saved and not _is_day(results.saved_read_on):
+        problems.append("saved_read_on is not a date, though settings were saved")
+    if not saved and results.saved_read_on is not None:
+        problems.append("saved_read_on is set, though nothing was saved")
+    return column
+
+
+def _kept_settings_problems(kept: Any, saved: bool, problems: list[str]) -> None:
+    """
+    Check kept_settings: exactly its eight keys, each value of its type and range.
+
+    Its source must also agree with what was saved: "saved live defaults"
+    exactly when settings were saved.
+
+    Args:
+        kept (Any): ModelResults.kept_settings.
+        saved (bool): True when settings were saved (ModelResults.saved_name
+            or saved_model_kind set).
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(kept, dict):
+        problems.append(f"kept_settings is a {type(kept).__name__}, not a dict")
+        return
+    keys = {"size_cap", "rebalance", "min_price_move", "rebalance_min_days_to_maturity",
+            "rebalance_wait_days", "exclude_categories", "exclude_tags", "source"}
+    if set(kept) != keys:
+        problems.append(f"kept_settings has the keys {sorted(map(str, kept))}, not exactly "
+                        f"{sorted(keys)}")
+
+    def positive_whole(value: Any) -> bool:
+        """
+        Whether a value is a whole number of at least 1.
+
+        Args:
+            value (Any): The value.
+
+        Returns:
+            bool: True for an int (never a bool) of at least 1.
+        """
+        return _is_count(value) and value >= 1
+
+    def wait(value: Any) -> bool:
+        """
+        Whether a value is a wait after a trade a run can use.
+
+        Args:
+            value (Any): The value.
+
+        Returns:
+            bool: True for an int (never a bool) that config.rebalance_min_days,
+                the one rule for a wait, accepts: from 0 (no wait) to
+                config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX days.
+        """
+        if not _is_count(value):
+            return False
+        try:
+            # The one rule for a wait, which every run's wait is checked by
+            rebalance_min_days(value)
+        except ValueError:
+            return False
+        return True
+
+    def names(value: Any) -> bool:
+        """
+        Whether a value is a tuple of names in words.
+
+        Args:
+            value (Any): The value.
+
+        Returns:
+            bool: True for a tuple of non-empty strings (an empty tuple included).
+        """
+        return isinstance(value, tuple) and all(isinstance(x, str) and x.strip() for x in value)
+
+    rules = {
+        "size_cap": (lambda x: _is_figure(x, 0.0, 1.0) and x > 0.0,
+                     "a float above 0 and at most 1"),
+        "rebalance": (lambda x: isinstance(x, bool), "True or False"),
+        "min_price_move": (lambda x: x is None or (_is_figure(x, 0.0, math.inf) and x > 0.0),
+                           "None or a float above 0"),
+        "rebalance_min_days_to_maturity": (lambda x: x is None or positive_whole(x),
+                                           "None or a whole number of at least 1"),
+        "rebalance_wait_days": (wait, "a whole number from 0 (no wait) to "
+                                      "config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX"),
+        "exclude_categories": (names, "a tuple of names"),
+        "exclude_tags": (names, "a tuple of names"),
+        "source": (lambda x: x in (_LIVE_RULE_LABEL, "the run's own"),
+                   f"{_LIVE_RULE_LABEL!r} or \"the run's own\""),
+    }
+    for key, (rule, wanted) in rules.items():
+        if key in kept and not rule(kept[key]):
+            problems.append(f"kept_settings' {key} is {kept[key]!r}, not {wanted}")
+    source = kept.get("source")
+    if saved and source == "the run's own":
+        problems.append("kept_settings' source is \"the run's own\", though settings were saved")
+    elif not saved and source == _LIVE_RULE_LABEL:
+        problems.append(f"kept_settings' source is {_LIVE_RULE_LABEL!r}, though nothing was "
+                        f"saved")
+
+
+def _model_views_problems(results: ModelResults, columns: tuple[str, ...],
+                          problems: list[str]) -> list[date]:
+    """
+    Check every view and the two row sets of each From month together.
+
+    Args:
+        results (ModelResults): The results.
+        columns (tuple[str, ...]): The columns every view must have: each
+            trained kind's name in config.MODEL_KINDS order, then the saved
+            settings' column when they have one.
+        problems (list[str]): Where each problem is added.
+
+    Returns:
+        list[date]: The From months the views' keys name, earliest first
+            (the tested months; [] when views is not a dict).
+    """
+    views = results.views
+    if not isinstance(views, dict):
+        problems.append(f"views is a {type(views).__name__}, not a dict")
+        return []
+    kept = results.kept_settings
+    nothing_excluded = (isinstance(kept, dict) and kept.get("exclude_categories") == ()
+                        and kept.get("exclude_tags") == ())
+    by_start: dict[date, dict[str, ModelView]] = {}
+    for key, view in views.items():
+        if not (isinstance(key, tuple) and len(key) == 2 and _is_month_start(key[0])
+                and key[1] in MODEL_ROW_SETS):
+            problems.append(f"views has the key {key!r}, which is not (a month's first day, "
+                            f"one of {MODEL_ROW_SETS})")
+            continue
+        start, row_set = key
+        where = f"the view from {start.isoformat()} ({row_set} hours)"
+        if not isinstance(view, ModelView):
+            problems.append(f"{where} is a {type(view).__name__}, not a ModelView")
+            continue
+        by_start.setdefault(start, {})[row_set] = view
+        _one_view_problems(where, key, view, columns, results.data_through,
+                           saved_column=results.saved_name is not None,
+                           nothing_excluded=nothing_excluded, problems=problems)
+    for start in sorted(by_start):
+        pair = by_start[start]
+        missing = [row_set for row_set in MODEL_ROW_SETS if row_set not in pair]
+        if missing:
+            problems.append(f"the views from {start.isoformat()} lack the row set "
+                            f"{', '.join(missing)}")
+            continue
+        first, *others = MODEL_ROW_SETS
+        for row_set in others:
+            for name in ("end", "columns", "set_aside_pairs", "saved_trades_set_aside",
+                         "trades_excluded"):
+                if getattr(pair[first], name) != getattr(pair[row_set], name):
+                    problems.append(f"the views from {start.isoformat()} differ in their "
+                                    f"{name} between the {first} and {row_set} row sets")
+            if isinstance(pair[first].replays, dict) and isinstance(pair[row_set].replays, dict):
+                for column in pair[first].replays:
+                    if pair[first].replays[column] is not pair[row_set].replays.get(column):
+                        problems.append(f"the views from {start.isoformat()} do not share "
+                                        f"one replay of {column!r} between their {first} and "
+                                        f"{row_set} row sets")
+    return sorted(by_start)
+
+
+def _one_view_problems(where: str, key: tuple[date, str], view: ModelView,
+                       columns: tuple[str, ...], data_through: Any, *, saved_column: bool,
+                       nothing_excluded: bool, problems: list[str]) -> None:
+    """
+    Check one view against its key, the results' columns and its own rules.
+
+    Args:
+        where (str): The view, in words, for each problem's text.
+        key (tuple[date, str]): Its key in ModelResults.views, already
+            checked: (a month's first day, a row set).
+        view (ModelView): The view.
+        columns (tuple[str, ...]): The columns it must have.
+        data_through (Any): ModelResults.data_through, where it must end.
+        saved_column (bool): True when the saved settings have a column of
+            their own (ModelResults.saved_name set).
+        nothing_excluded (bool): True when kept_settings excludes no
+            category and no tag, so no replay can have dropped a trade.
+        problems (list[str]): Where each problem is added.
+    """
+    start, row_set = key
+    if view.start != start:
+        problems.append(f"{where}: its start is {view.start!r}, not its key's {start}")
+    if view.row_set != row_set:
+        problems.append(f"{where}: its row_set is {view.row_set!r}, not its key's {row_set!r}")
+    if not _is_day(view.end) or view.end != data_through:
+        problems.append(f"{where}: its end {view.end!r} is not the results' data_through "
+                        f"({data_through!r})")
+    elif view.end < start:
+        problems.append(f"{where}: it ends on {view.end}, before it starts")
+    counts = {name: getattr(view, name) for name in ("rows", "events", "set_aside_pairs")}
+    for name, value in counts.items():
+        if not _is_count(value):
+            problems.append(f"{where}: its {name} is {value!r}, not a whole number of at "
+                            f"least 0")
+    if _is_count(view.rows) and _is_count(view.events):
+        if view.events > view.rows:
+            problems.append(f"{where}: its events ({view.events}) outnumber its rows "
+                            f"({view.rows})")
+        elif view.rows and not view.events:
+            problems.append(f"{where}: its {view.rows} rows rest on no event (its events is 0)")
+    set_aside = view.saved_trades_set_aside
+    if set_aside is not None and not _is_count(set_aside):
+        problems.append(f"{where}: its saved_trades_set_aside is {set_aside!r}, neither None "
+                        f"nor a whole number of at least 0")
+    elif set_aside is not None and not saved_column:
+        problems.append(f"{where}: its saved_trades_set_aside is set, though the saved "
+                        f"settings have no column of their own")
+    elif set_aside is None and saved_column:
+        problems.append(f"{where}: its saved_trades_set_aside is None, though the saved "
+                        f"settings have a column")
+    if view.columns != columns:
+        problems.append(f"{where}: its columns are {view.columns!r}, not {columns!r} (each "
+                        f"trained kind's name in the model kinds' order, then saved_name when "
+                        f"it is set)")
+    _view_metrics_problems(where, view.metrics, columns, view.rows, problems)
+    _view_replays_problems(where, view, columns, problems)
+    excluded = view.trades_excluded
+    if not isinstance(excluded, dict):
+        problems.append(f"{where}: its trades_excluded is a {type(excluded).__name__}, "
+                        f"not a dict")
+    else:
+        if set(excluded) != set(columns):
+            problems.append(f"{where}: its trades_excluded has the columns "
+                            f"{sorted(map(str, excluded))}, not {list(columns)}")
+        if not all(_is_count(count) for count in excluded.values()):
+            problems.append(f"{where}: its trades_excluded holds a count that is not a whole "
+                            f"number of at least 0")
+        elif nothing_excluded and any(excluded.values()):
+            problems.append(f"{where}: its trades_excluded counts dropped trades, though "
+                            f"kept_settings excludes no category or tag")
+
+
+def _view_metrics_problems(where: str, metrics: Any, columns: tuple[str, ...], rows: Any,
+                           problems: list[str]) -> None:
+    """
+    Check one view's forecast rows: every row, every column, every (value, low, high).
+
+    Beyond each cell's own shape: with no rows every cell is (None, None,
+    None), and share_paid's cell is the same in every column (the share of
+    the view's rows whose pair paid, which no forecast changes).
+
+    Args:
+        where (str): The view, in words.
+        metrics (Any): ModelView.metrics.
+        columns (tuple[str, ...]): The columns each row must have.
+        rows (Any): ModelView.rows, the hourly rows the scores count.
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(metrics, dict):
+        problems.append(f"{where}: its metrics are a {type(metrics).__name__}, not a dict")
+        return
+    if set(metrics) != set(MODEL_METRICS):
+        problems.append(f"{where}: its metrics rows are {sorted(map(str, metrics))}, not "
+                        f"{list(MODEL_METRICS)}")
+    # Each row's bounds: the accuracy ratio runs from -1 to 1, the log loss
+    # from 0 up, every other row is a share or a mean of squares, 0 to 1
+    bounds = {"accuracy_ratio": (-1.0, 1.0), "log_loss": (0.0, math.inf)}
+    # The first cell that holds a figure, which a view with no rows must not have
+    filled: tuple[str, str] | None = None
+    for metric in MODEL_METRICS:
+        if metric not in metrics:
+            continue
+        row = metrics[metric]
+        if not isinstance(row, dict):
+            problems.append(f"{where}: its {metric} row is a {type(row).__name__}, not a dict")
+            continue
+        if set(row) != set(columns):
+            problems.append(f"{where}: its {metric} row has the columns "
+                            f"{sorted(map(str, row))}, not {list(columns)}")
+        least, most = bounds.get(metric, (0.0, 1.0))
+        cells = [(column, row[column]) for column in columns if column in row]
+        for column, cell in cells:
+            _metric_cell_problems(f"{where}, {metric} of {column!r}", cell, least, most,
+                                  problems)
+            if filled is None and cell != (None, None, None):
+                filled = (metric, column)
+        if metric == "share_paid" and any(cell != cells[0][1] for _, cell in cells[1:]):
+            problems.append(f"{where}: its share_paid differs between columns, though it is "
+                            f"the share of the view's rows whose pair paid, the same in every "
+                            f"column")
+    if _is_count(rows) and rows == 0 and filled is not None:
+        problems.append(f"{where}: it counts no rows, yet its {filled[0]} of {filled[1]!r} is "
+                        f"not (None, None, None)")
+
+
+def _metric_cell_problems(where: str, cell: Any, least: float, most: float,
+                          problems: list[str]) -> None:
+    """
+    Check one (value, low, high) of a view's forecast rows.
+
+    Args:
+        where (str): The cell, in words.
+        cell (Any): The (value, low, high) tuple.
+        least (float): The lowest its row's figure can be.
+        most (float): The highest its row's figure can be.
+        problems (list[str]): Where each problem is added.
+    """
+    if not (isinstance(cell, tuple) and len(cell) == 3):
+        problems.append(f"{where} is {cell!r}, not a (value, low, high) tuple")
+        return
+    value, low, high = cell
+    if not all(x is None or _is_figure(x, least, most) for x in cell):
+        problems.append(f"{where}: {cell!r} holds something other than None or a float "
+                        f"from {least} to {most}")
+        return
+    if (low is None) != (high is None):
+        problems.append(f"{where}: only one end of its range is set")
+    elif value is None and low is not None:
+        problems.append(f"{where}: it has a range but no value")
+    elif value is not None and low is not None and not low <= value <= high:
+        problems.append(f"{where}: its value {value} is not inside its range {low} to {high}")
+
+
+def _view_replays_problems(where: str, view: ModelView, columns: tuple[str, ...],
+                           problems: list[str]) -> None:
+    """
+    Check one view's replays: one SweepPoint per column, inside the view's days.
+
+    Each column's replay is its own object, its trades entered from the
+    view's start to its end, and its equity curve the one
+    backtester._build_equity_curve builds from the start: a row on the day
+    before the start, then one for each calendar day to the end, every
+    portfolio value a finite number.
+
+    Args:
+        where (str): The view, in words.
+        view (ModelView): The view.
+        columns (tuple[str, ...]): The columns it must have a replay for.
+        problems (list[str]): Where each problem is added.
+    """
+    replays = view.replays
+    if not isinstance(replays, dict):
+        problems.append(f"{where}: its replays are a {type(replays).__name__}, not a dict")
+        return
+    if set(replays) != set(columns):
+        problems.append(f"{where}: its replays have the columns {sorted(map(str, replays))}, "
+                        f"not {list(columns)}")
+    days_known = _is_day(view.start) and _is_day(view.end) and view.start <= view.end
+    # The calendar days a replay's curve must hold, one row each: the day
+    # before the start (the starting value), then every day to the end
+    days = ([view.start + timedelta(days=offset)
+             for offset in range(-1, (view.end - view.start).days + 1)] if days_known else [])
+    owner: dict[int, str] = {}
+    for column in columns:
+        if column not in replays:
+            continue
+        point = replays[column]
+        if not isinstance(point, SweepPoint):
+            problems.append(f"{where}: the replay of {column!r} is a {type(point).__name__}, "
+                            f"not a SweepPoint")
+            continue
+        if id(point) in owner:
+            problems.append(f"{where}: the replays of {owner[id(point)]!r} and {column!r} are "
+                            f"one object, though each column has its own replay")
+        owner.setdefault(id(point), column)
+        curve = point.equity_df
+        if (not isinstance(curve, pd.DataFrame) or curve.empty
+                or list(curve.columns) != ["date", "portfolio_value", "daily_return"]):
+            problems.append(f"{where}: the replay of {column!r} has no daily equity curve "
+                            f"with the columns date, portfolio_value and daily_return")
+        else:
+            if curve["date"].iloc[-1] != view.end:
+                problems.append(f"{where}: the replay of {column!r} ends on "
+                                f"{curve['date'].iloc[-1]!r}, not on the view's end "
+                                f"{view.end!r}")
+            elif days_known and list(curve["date"]) != days:
+                problems.append(f"{where}: the replay of {column!r} is not one row a day from "
+                                f"the day before the view's start ({days[0]}) to its end "
+                                f"({view.end})")
+            values = pd.to_numeric(curve["portfolio_value"], errors="coerce").to_numpy(
+                dtype=float)
+            if not np.isfinite(values).all():
+                problems.append(f"{where}: the replay of {column!r} has a portfolio value that "
+                                f"is not a finite number")
+        trades = point.trades if isinstance(point.trades, list) else []
+        if not isinstance(point.trades, list) or not all(
+                isinstance(t, BacktestTrade) for t in trades):
+            problems.append(f"{where}: the replay of {column!r} holds trades that are not a "
+                            f"list of BacktestTrades")
+        elif _is_day(view.start) and any(
+                not _is_day(t.entry_date) or t.entry_date < view.start for t in trades):
+            problems.append(f"{where}: the replay of {column!r} holds a trade entered before "
+                            f"the view's start {view.start}")
+        elif _is_day(view.end) and any(
+                _is_day(t.entry_date) and t.entry_date > view.end for t in trades):
+            problems.append(f"{where}: the replay of {column!r} holds a trade entered after "
+                            f"the view's end {view.end}")
+
+
+def _entry_check_problems(where: str, parts: Any, problems: list[str]) -> None:
+    """
+    Check one trained kind's hourly first-buy check: its three parts and how they split.
+
+    Args:
+        where (str): The kind's entry, in words.
+        parts (Any): ModelResults.entry_check[kind].
+        problems (list[str]): Where each problem is added.
+    """
+    names = ("all", "monday_eligible", "short_lived")
+    if not isinstance(parts, dict) or set(parts) != set(names):
+        problems.append(f"{where} is not a dict of exactly {', '.join(names)}")
+        return
+    well_formed = [_entry_part_problems(f"{where}[{name!r}]", parts[name], problems)
+                   for name in names]
+    if not all(well_formed):
+        return
+    whole, monday, short = (parts[name] for name in names)
+    for name in ("pairs", "bought", "paid"):
+        if whole[name] != monday[name] + short[name]:
+            problems.append(f"{where}: monday_eligible's and short_lived's {name} "
+                            f"({monday[name]} and {short[name]}) do not add up to all's "
+                            f"({whole[name]})")
+    if not max(monday["events"], short["events"]) <= whole["events"] <= (
+            monday["events"] + short["events"]):
+        problems.append(f"{where}: all's events ({whole['events']}) are fewer than one part's "
+                        f"or more than both parts' together")
+
+
+def _entry_part_problems(where: str, part: Any, problems: list[str]) -> bool:
+    """
+    Check one part of a kind's hourly first-buy check: its six keys and their counts.
+
+    Args:
+        where (str): The part, in words.
+        part (Any): One of the check's "all", "monday_eligible" and
+            "short_lived" dicts.
+        problems (list[str]): Where each problem is added.
+
+    Returns:
+        bool: True when it has its six keys and its five counts are whole
+            numbers, so the parts can be added up; False otherwise.
+    """
+    counts = ("pairs", "events", "bought", "bought_events", "paid")
+    if not isinstance(part, dict) or set(part) != {*counts, "mean_p"}:
+        problems.append(f"{where} is not a dict of exactly {', '.join(counts)} and mean_p")
+        return False
+    bad = [name for name in counts if not _is_count(part[name])]
+    if bad:
+        problems.append(f"{where}: {', '.join(bad)} not a whole number of at least 0")
+        return False
+    if part["events"] > part["pairs"] or (part["pairs"] and not part["events"]):
+        problems.append(f"{where}: its events ({part['events']}) do not fit its pairs "
+                        f"({part['pairs']})")
+    if part["bought"] > part["pairs"]:
+        problems.append(f"{where}: more pairs bought ({part['bought']}) than pairs "
+                        f"({part['pairs']})")
+    if (part["bought_events"] > min(part["bought"], part["events"])
+            or (part["bought"] and not part["bought_events"])):
+        problems.append(f"{where}: its bought_events ({part['bought_events']}) do not fit its "
+                        f"bought pairs ({part['bought']}) and events ({part['events']})")
+    if part["paid"] > part["bought"]:
+        problems.append(f"{where}: more pairs paid ({part['paid']}) than bought "
+                        f"({part['bought']})")
+    mean_p = part["mean_p"]
+    if part["bought"] == 0 and mean_p is not None:
+        problems.append(f"{where}: its mean_p is {mean_p!r}, though nothing was bought")
+    elif part["bought"] and not _is_figure(mean_p, 0.0, 1.0):
+        problems.append(f"{where}: its mean_p is {mean_p!r}, not a float from 0 to 1")
+    return True
+
+
+def _calibration_problems(where: str, tenths: Any, problems: list[str]) -> None:
+    """
+    Check one trained kind's calibration: its tenths, each well formed, lowest forecast first.
+
+    Args:
+        where (str): The kind's entry, in words.
+        tenths (Any): ModelResults.calibration[kind].
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(tenths, tuple):
+        problems.append(f"{where} is a {type(tenths).__name__}, not a tuple")
+        return
+    previous = None
+    for number, tenth in enumerate(tenths, start=1):
+        here = f"{where} tenth {number}"
+        if not (isinstance(tenth, tuple) and len(tenth) == 4):
+            problems.append(f"{here} is not a (mean forecast, share paid, rows, events) tuple")
+            continue
+        mean, share, rows, events = tenth
+        if not (_is_figure(mean, 0.0, 1.0) and _is_figure(share, 0.0, 1.0)):
+            problems.append(f"{here}: its mean forecast and share paid are not both floats "
+                            f"from 0 to 1")
+        if not (_is_count(rows) and rows >= 1 and _is_count(events) and 1 <= events <= rows):
+            problems.append(f"{here}: its rows are not a whole number of at least 1 with "
+                            f"events from 1 to rows")
+        if _is_figure(mean, 0.0, 1.0):
+            if previous is not None and mean < previous:
+                problems.append(f"{here}: its mean forecast is below the tenth before it")
+            previous = mean
+
+
+def _importance_problems(where: str, columns: Any, problems: list[str]) -> None:
+    """
+    Check one trained kind's heaviest input columns: each named once, heaviest first.
+
+    Args:
+        where (str): The kind's entry, in words.
+        columns (Any): ModelResults.importance[kind].
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(columns, tuple):
+        problems.append(f"{where} is a {type(columns).__name__}, not a tuple")
+        return
+    seen: set[str] = set()
+    previous = None
+    for number, entry in enumerate(columns, start=1):
+        here = f"{where} entry {number}"
+        if not (isinstance(entry, tuple) and len(entry) == 2):
+            problems.append(f"{here} is not a (column, weight) tuple")
+            continue
+        name, weight = entry
+        if not isinstance(name, str) or not name.strip():
+            problems.append(f"{here}: its column is not a name")
+        elif name in seen:
+            problems.append(f"{here}: it names {name!r} a second time")
+        else:
+            seen.add(name)
+        if not _is_figure(weight, 0.0, 1.0):
+            problems.append(f"{here}: its weight {weight!r} is not a float from 0 to 1")
+        else:
+            if previous is not None and weight > previous:
+                problems.append(f"{here}: its weight is above the one before it")
+            previous = weight
+
+
+def _history_problems(history: Any, trained: tuple[str, ...], starts: list[date],
+                      problems: list[str]) -> None:
+    """
+    Check history: by trained kind, one well-formed entry per tested month, in order.
+
+    Args:
+        history (Any): ModelResults.history.
+        trained (tuple[str, ...]): The trained kinds.
+        starts (list[date]): The views' From months, earliest first.
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(history, dict):
+        problems.append(f"history is a {type(history).__name__}, not a dict")
+        return
+    for kind, months in history.items():
+        where = f"history[{kind!r}]"
+        if kind not in trained:
+            problems.append(f"history names {kind!r}, which is not a trained kind")
+            continue
+        if not isinstance(months, tuple):
+            problems.append(f"{where} is a {type(months).__name__}, not a tuple")
+            continue
+        listed: list[date] = []
+        for number, entry in enumerate(months, start=1):
+            here = f"{where} entry {number}"
+            if not (isinstance(entry, tuple) and len(entry) == 8):
+                problems.append(f"{here} is not a (month, accuracy ratio, Brier score, rows, "
+                                f"training pairs, training events, calibration events, "
+                                f"calibrated) tuple")
+                continue
+            month, ratio, brier, *counts, calibrated = entry
+            if _is_month_start(month):
+                listed.append(month)
+            else:
+                problems.append(f"{here}: its month {month!r} is not a month's first day")
+            if not (ratio is None or _is_figure(ratio, -1.0, 1.0)):
+                problems.append(f"{here}: its accuracy ratio {ratio!r} is neither None nor a "
+                                f"float from -1 to 1")
+            if not (brier is None or _is_figure(brier, 0.0, 1.0)):
+                problems.append(f"{here}: its Brier score {brier!r} is neither None nor a "
+                                f"float from 0 to 1")
+            if not all(_is_count(count) for count in counts):
+                problems.append(f"{here}: its rows, training pairs, training events and "
+                                f"calibration events are not all whole numbers of at least 0")
+            if not isinstance(calibrated, bool):
+                problems.append(f"{here}: its calibrated is {calibrated!r}, not True or False")
+        if listed != starts:
+            problems.append(f"{where}: its months {[m.isoformat() for m in listed]} are not "
+                            f"the tested months {[m.isoformat() for m in starts]} in order")
+
+
+def _settle_dropped_problems(settle_dropped: Any, starts: list[date],
+                             problems: list[str]) -> None:
+    """
+    Check settle_dropped: tested months to outcomes to counts.
+
+    Args:
+        settle_dropped (Any): ModelResults.settle_dropped.
+        starts (list[date]): The views' From months, the tested months.
+        problems (list[str]): Where each problem is added.
+    """
+    if not isinstance(settle_dropped, dict):
+        problems.append(f"settle_dropped is a {type(settle_dropped).__name__}, not a dict")
+        return
+    for month, outcomes in settle_dropped.items():
+        if not (_is_month_start(month) and month in starts):
+            problems.append(f"settle_dropped names {month!r}, which is not a tested month")
+        if not isinstance(outcomes, dict):
+            problems.append(f"settle_dropped[{month!r}] is a {type(outcomes).__name__}, "
+                            f"not a dict")
+            continue
+        for outcome, count in outcomes.items():
+            if outcome not in MODEL_OUTCOMES:
+                problems.append(f"settle_dropped[{month!r}] names the outcome {outcome!r}, "
+                                f"which is not one of {MODEL_OUTCOMES}")
+            if not _is_count(count):
+                problems.append(f"settle_dropped[{month!r}][{outcome!r}] is {count!r}, not a "
+                                f"whole number of at least 0")
+
+
+def _model_dates_problems(results: ModelResults, trained: tuple[str, ...],
+                          starts: list[date], problems: list[str]) -> None:
+    """
+    Check first_month, data_through and trained_at against the views and the files.
+
+    Args:
+        results (ModelResults): The results.
+        trained (tuple[str, ...]): The trained kinds.
+        starts (list[date]): The views' From months, earliest first.
+        problems (list[str]): Where each problem is added.
+    """
+    first = results.first_month
+    if starts and first != starts[0]:
+        problems.append(f"first_month is {first!r}, not the earliest From month "
+                        f"{starts[0].isoformat()}")
+    elif not starts and first is not None:
+        problems.append(f"first_month is {first!r}, though there are no views")
+    through = results.data_through
+    if through is not None and not _is_day(through):
+        problems.append(f"data_through is {through!r}, neither None nor a date")
+    elif starts and through is None:
+        problems.append("data_through is None, though there are views")
+    trained_at = results.trained_at
+    if trained_at is not None and not _is_utc_moment(trained_at):
+        problems.append(f"trained_at is {trained_at!r}, neither None nor a timezone-aware "
+                        f"UTC datetime (a plain datetime whose tzinfo is datetime.UTC)")
+    elif trained and trained_at is None:
+        problems.append("trained_at is None, though final_models holds a file")
 
 
 @dataclass

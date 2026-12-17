@@ -1472,6 +1472,55 @@ PAIR_DATA_LEG_CACHE_SIZE = 64
 # categories and tags can give, a batch is about 35 MB
 PAIR_DATA_INSERT_BATCH_ROWS = 5_000
 
+# The models' results, laid out for the dashboard's Models tab, which no page
+# draws yet (backtester.ModelResults, one ModelView per "From" month and row
+# set, and backtester.model_results_problems, the layout's one shape check). A
+# model here forecasts the chance that a time-series pair pays, from the pair
+# database's columns. The backtester reads all five constants below, so a
+# change to any of them, a page name included, changes the backtest's code
+# fingerprint: the next --dashboard-only then refuses the saved sweep until a
+# full backtest run saves a new one (or --accept-changed-simulator is passed).
+# The four kinds of model, in the order every table and menu shows them: a
+# logistic regression ("logit"), a random forest, XGBoost (gradient-boosted
+# trees) and a small neural network. ModelResults names each kind by these
+# words in its final_models, not_trained and per-kind tables
+MODEL_KINDS: tuple[str, ...] = ("logit", "random_forest", "xgboost", "neural_network")
+# Each kind's name as a page shows it: the header of each trained kind's
+# column in a view (ModelView.columns)
+MODEL_NAMES: dict[str, str] = {
+    "logit": "Logit", "random_forest": "Random forest", "xgboost": "XGBoost",
+    "neural_network": "Neural network"}
+# The forecast rows of a Models-tab view (ModelView.metrics), in table order.
+# "Would buy" means the forecast beats the pair's cost plus fee (its break-even):
+#   accuracy_ratio: 2 x AUC - 1, AUC (short for "area under the curve")
+#     being the chance a random paying pair's hour gets a higher forecast
+#     than a random losing one's: 1 is perfect, 0 a coin flip, below 0 worse
+#     than one (-1 to 1)
+#   precision: of the hours the forecast would buy, the share whose pair paid
+#   recall: of the hours whose pair paid, the share the forecast would buy
+#   brier_score: the mean of (forecast - outcome) squared, the outcome being 1
+#     for a pair that paid and 0 for one that did not: 0 is perfect (0 to 1)
+#   log_loss: the mean of minus the natural log of the chance the forecast gave
+#     what happened: 0 is perfect (0 or more)
+#   share_paid: of the hours counted, the share whose pair paid: the base rate
+#     the other rows are read against, the same for every column
+# The money figures (trades, win rate, return, end value, max drawdown, Sharpe
+# and Sortino ratios) are not stored: they are worked out from each column's
+# replay (ModelView.replays)
+MODEL_METRICS: tuple[str, ...] = (
+    "accuracy_ratio", "precision", "recall", "brier_score", "log_loss", "share_paid")
+# Which hours a view's forecast rows count: "all", every hour of the view's
+# pairs in which the pair could be bought (the scores read a fixed-rate
+# sample of them), or "monday", only the weekly checkpoint hour the backtest
+# buys at (SCHEDULED_RUN, Monday 9am Pacific)
+MODEL_ROW_SETS: tuple[str, ...] = ("all", "monday")
+# The three ways a time-series pair can settle, written as contract A's result
+# / contract B's result (A is the contract whose wording states the earlier
+# deadline): "yes/yes" and "no/no" pay $1 a pair, "no/yes" (the event happened
+# between the two deadlines) pays $0. A YES with B NO cannot happen for nested
+# deadlines, so it has no entry. ModelResults.settle_dropped counts pairs by these
+MODEL_OUTCOMES: tuple[str, ...] = ("yes/yes", "no/no", "no/yes")
+
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no
 # limit, so a slow reader is never cut off part way.
