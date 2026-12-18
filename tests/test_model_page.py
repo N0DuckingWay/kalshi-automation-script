@@ -259,7 +259,8 @@ class TestPage:
                 (model_page.SEC_NOTES, model_page.HEADING_NOTES)] == [
             ("compare", "Models and your saved settings"),
             ("entry", "Hourly entry check"), ("calibration", "Calibration"),
-            ("inputs", "Top 20 input columns"), ("months", "By month"),
+            ("inputs", f"Top {config.MODEL_IMPORTANCE_TOP} input columns"),
+            ("months", "By month"),
             ("notes", "How to read this page")]
 
     def test_the_menus_and_their_options(self, pages):
@@ -528,7 +529,10 @@ class TestPage:
         for name in ("band", "category_k"):
             text = how(pages[name])
             assert ("The saved settings' column is scored on the chance those settings "
-                    "forecast, not on a trained model.") in text, name
+                    "forecast (1 minus k times the pair's mid spread, the gap between the two "
+                    "contracts' middle prices; with per-category k, the k of the pair's "
+                    "category and spread band, or of its spread band alone when its series "
+                    "has no category), not on a trained model.") in text, name
         for name in ("model", "none", "missing_saved_kind"):
             assert "saved settings" not in how(pages[name]), name
         # It says the training rule once, by pointing to the notes, not by restating it
@@ -548,18 +552,26 @@ class TestPage:
 
     def test_the_lines_under_each_month_s_charts(self, pages):
         results = fx.model_results(saved="band")
+        days = config.MODEL_LABEL_SETTLE_DAYS
         for month in fx.MONTHS:
             view = results.views[(month, "all")]
             notes = _notes(_blocks(pages["band"])[("charts", month.isoformat(), None)].html)
             first = f"{model_page._MONTH_NAMES[month.month - 1]} {month.day}"
             assert notes[0] == (
-                f"From {first}, the 14-day settlement rule set aside {view.set_aside_pairs:,} "
-                "pairs: their later deadline plus 14 days falls after the last day of data "
-                "(Dec 17), so they have not all settled.")
+                f"From {first}, the {days}-day settlement rule set aside "
+                f"{view.set_aside_pairs:,} pairs: their later deadline plus {days} days falls "
+                "after the last day of data (Dec 17), so they have not all settled.")
             assert notes[1] == (f"Your saved settings would have made "
                                 f"{view.saved_trades_set_aside} trades in them.")
             assert notes[2] == ("Every line starts with nothing held on the first day of the "
                                 "month, from the same starting value.")
+            assert notes[3] == (
+                "The last days before Dec 17 can show no new trades in a model's column, "
+                "whatever the model would have forecast: a trade needs a forecast, and the "
+                "forecasts end at the last hour the pair database holds a row for (it holds "
+                "only pairs that have settled, and a pair's rows stop before its markets "
+                "close).")
+            assert len(notes) == 4
 
     def test_a_model_run_has_no_saved_trade_count_and_says_why(self, pages):
         notes = _notes(_blocks(pages["model"])[("charts", "2026-09-01", None)].html)
@@ -568,14 +580,14 @@ class TestPage:
         assert not any("would have made" in n for n in notes)
         # With nothing saved there is nothing to say about a saved count at all
         notes = _notes(_blocks(pages["none"])[("charts", "2026-09-01", None)].html)
-        assert len(notes) == 2 and "would have made" not in " ".join(notes)
+        assert len(notes) == 3 and "would have made" not in " ".join(notes)
 
     @pytest.mark.parametrize("pairs, trades, first, second", [
-        (0, 0, "From Sep 1, the 14-day settlement rule set aside no pairs.",
+        (0, 0, "From Sep 1, the {days}-day settlement rule set aside no pairs.",
          "Your saved settings would have made 0 trades in them."),
-        (1, 1, "From Sep 1, the 14-day settlement rule set aside 1 pair: its later deadline "
-               "plus 14 days falls after the last day of data (Dec 17), so it has not settled "
-               "for certain.",
+        (1, 1, "From Sep 1, the {days}-day settlement rule set aside 1 pair: its later "
+               "deadline plus {days} days falls after the last day of data (Dec 17), so it "
+               "has not settled for certain.",
          "Your saved settings would have made 1 trade in them.")])
     def test_the_set_aside_lines_for_zero_and_one(self, tmp_path, pairs, trades, first, second):
         results = fx.model_results(saved="band")
@@ -584,7 +596,9 @@ class TestPage:
             view.set_aside_pairs, view.saved_trades_set_aside = pairs, trades
         page = _build(tmp_path / "aside.html", results)
         notes = _notes(_blocks(page)[("charts", "2026-09-01", None)].html)
-        assert notes[:2] == [first, second]
+        # The days in the lines are config's, not a figure typed in the page
+        days = config.MODEL_LABEL_SETTLE_DAYS
+        assert notes[:2] == [first.format(days=days), second]
 
     def test_a_page_with_two_trained_models(self, pages):
         page = pages["two"]
@@ -622,7 +636,8 @@ class TestPage:
                    "Rebalance": "rebalancing:", "Event": "events",
                    "Saved settings": "saved settings", "Size cap": "size cap:",
                    "Walk-forward testing": "walk-forward testing",
-                   "14-day settlement rule": "14-day settlement rule",
+                   f"{config.MODEL_LABEL_SETTLE_DAYS}-day settlement rule":
+                       f"{config.MODEL_LABEL_SETTLE_DAYS}-day settlement rule",
                    "90% range": "90% range", "Break-even": "break-even",
                    "Calibration curve (reliability chart)": "calibration curve"}
         for name, _, _ in glossary.terms_for(glossary.PAGE_MODELS):
@@ -633,7 +648,8 @@ class TestPage:
         backtest = [t for t, _, _ in glossary.terms_for(glossary.PAGE_BACKTEST)]
         for own in ("Accuracy ratio", "Precision", "Recall", "Brier score (models)",
                     "Log loss (models)", "Share paid (models)", "Break-even", "Event",
-                    "90% range", "14-day settlement rule", "Walk-forward testing",
+                    "90% range", f"{config.MODEL_LABEL_SETTLE_DAYS}-day settlement rule",
+                    "Walk-forward testing",
                     "Saved settings", "Hourly entry check"):
             assert own not in data and own not in backtest, own
 
@@ -992,7 +1008,7 @@ class TestLowerSections:
         assert [c.text for c in rows[0]] == ["Rank", "Logit", "Random forest", "XGBoost",
                                              "Neural network"]
         assert [c.text for c in rows[1]] == ["Column", "Weight"] * 4
-        assert len(rows) == 2 + 20
+        assert len(rows) == 2 + config.MODEL_IMPORTANCE_TOP
         for place, row in enumerate(rows[2:]):
             assert row[0].text == str(place + 1)
             expected = []
@@ -1012,24 +1028,52 @@ class TestLowerSections:
         results = fx.model_results(saved="band")
         results.importance["logit"] = results.importance["logit"][:5]
         rows = _rows(_section(_build(tmp_path / "x.html", results), "inputs"))
-        assert len(rows) == 2 + 20
+        assert len(rows) == 2 + config.MODEL_IMPORTANCE_TOP
         assert [c.text for c in rows[2 + 4][1:3]] != ["", ""]
         for row in rows[2 + 5:]:
             assert [c.text for c in row[1:3]] == ["", ""]
             assert all(c.text for c in row[3:])
 
-    def test_a_list_longer_than_twenty_is_cut_at_twenty(self, tmp_path, monkeypatch):
+    def test_a_list_longer_than_the_limit_is_cut_at_the_limit(self, tmp_path, monkeypatch):
         results = fx.model_results(saved="band")
-        # The results' shape check now refuses a list of more than
+        # The results' shape check refuses a list of more than
         # config.MODEL_IMPORTANCE_TOP columns, so lift its limit (the backtester
         # binds the figure by value, so its own binding is patched) to hand the
-        # page a longer list than any real results hold
+        # page a longer list than any real results hold; the page's own limit is
+        # config's figure, which stays 20
         monkeypatch.setattr(backtester, "MODEL_IMPORTANCE_TOP", 25)
+        assert config.MODEL_IMPORTANCE_TOP == 20
         names = [f"column_{n:02d}" for n in range(25)]
         results.importance["logit"] = tuple((n, 0.04 - 0.001 * i) for i, n in enumerate(names))
         assert not backtester.model_results_problems(results)
         rows = _rows(_section(_build(tmp_path / "x.html", results), "inputs"))
         assert len(rows) == 2 + 20 and rows[-1][1].text == "column_19"
+
+    def test_the_cut_and_its_words_follow_the_config_figure(self, tmp_path, monkeypatch):
+        results = fx.model_results(saved="band")
+        # Both limits move together: the shape check accepts the 20 columns the
+        # fixture holds, and the page cuts and words them at config's figure
+        monkeypatch.setattr(backtester, "MODEL_IMPORTANCE_TOP", 25)
+        monkeypatch.setattr(config, "MODEL_IMPORTANCE_TOP", 12)
+        section = _section(_build(tmp_path / "x.html", results), "inputs")
+        assert len(_rows(section)) == 2 + 12
+        assert _notes(section)[0].startswith("The 12 input columns each model leaned on most")
+
+    def test_the_figures_in_the_page_s_words_are_config_s(self, tmp_path, monkeypatch):
+        # The heading, the notes and the set-aside lines read the three model
+        # constants, so no figure is typed in the page's words
+        assert model_page.HEADING_INPUTS == f"Top {config.MODEL_IMPORTANCE_TOP} input columns"
+        assert not hasattr(model_page, "_SETTLE_DAYS")
+        assert not hasattr(model_page, "_TOP_COLUMNS")
+        monkeypatch.setattr(config, "MODEL_LABEL_SETTLE_DAYS", 9)
+        monkeypatch.setattr(config, "MODEL_CALIBRATION_BINS", 8)
+        page = _build(tmp_path / "x.html", fx.model_results(saved="band"))
+        text = _visible_text(page[:page.index(f'id="{glossary.TERMS_ANCHOR}"')])
+        assert "From Sep 1, the 9-day settlement rule set aside" in text
+        assert "plus 9 days falls after the last day of data" in text
+        assert "passed at least 9 days before that month began" in text
+        assert "one point for each of 8 equal slices" in text
+        assert "14-day" not in text and "14 days" not in text and "tenth" not in text
 
     def test_a_missing_or_empty_list_is_named_or_said(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -1092,7 +1136,8 @@ class TestLowerSections:
         assert [[c.text for c in row] for row in rows[1:]] == expected
         assert [c.css for c in rows[0]] == [""] + ["num"] * 3
         note = _notes(section)[-1]
-        assert "later deadline passed at least 14 days before the month began" in note
+        assert (f"later deadline passed at least {config.MODEL_LABEL_SETTLE_DAYS} days "
+                "before the month began") in note
         assert "had not settled by then" in note and "counted by how it settled" in note
 
     def test_every_outcome_the_layout_names_has_a_column(self):
@@ -1132,7 +1177,8 @@ class TestLowerSections:
         assert len(bullets) == 3
         walk, monday, events = bullets
         assert walk.startswith("Walk-forward testing.")
-        assert "later deadline passed at least 14 days before that month began" in walk
+        assert (f"later deadline passed at least {config.MODEL_LABEL_SETTLE_DAYS} days "
+                "before that month began") in walk
         assert "calibrated on its newest events" in walk and "that month's hours only" in walk
         assert "Every row counts equally" in walk and "could be bought" in walk
         assert "weekly Monday 9am Pacific checkpoint" in monday
@@ -1785,14 +1831,20 @@ class TestIsolation:
                     named = [*named, node.module]
                 if any(name.split(".")[-1] == "model_page" for name in named):
                     importers.add(path.name)
-        # Nothing builds the page yet; the commit that has the backtest build it
-        # after each run makes this "importers == {backtest.py}"
-        assert importers <= {"backtest.py"}, importers
+        # The backtest builds the page after each run, and no other module imports it
+        assert importers == {"backtest.py"}, importers
 
 
 # ─── Files and constants ──────────────────────────────────────────────────────
 
 class TestFiles:
+    def test_the_page_and_the_results_layout_read_the_same_figures(self):
+        # The page reads config's figures; the shape check binds them by value, so the
+        # two must agree for the page to list what the layout lets a kind hold
+        assert backtester.MODEL_CALIBRATION_BINS == config.MODEL_CALIBRATION_BINS == 10
+        assert backtester.MODEL_IMPORTANCE_TOP == config.MODEL_IMPORTANCE_TOP == 20
+        assert backtester.MODEL_LABEL_SETTLE_DAYS == config.MODEL_LABEL_SETTLE_DAYS == 14
+
     def test_the_config_constant(self):
         assert config.MODEL_PAGE_FILENAME == "model_dashboard.html"
         assert Path(config.MODEL_PAGE_FILENAME).suffix == ".html"

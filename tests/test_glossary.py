@@ -144,6 +144,22 @@ class TestTerms:
         text = {t: m for t, m, _, _ in glossary.TERMS}["Quote age"]
         assert f"more than {config.PAIR_FEATURE_MAX_CARRY_HOURS} hours old" in text
 
+    def test_the_settlement_entries_name_the_days_config_holds(self):
+        # The two entries type out the days (this module imports only the standard
+        # library), so config's rule and the entries move together
+        texts = {t: m for t, m, _, _ in glossary.TERMS}
+        days = config.MODEL_LABEL_SETTLE_DAYS
+        assert f"{days}-day settlement rule" in texts
+        assert f"later deadline plus {days} days falls on or before the last day of data" in (
+            texts[f"{days}-day settlement rule"])
+        assert f"passed at least {days} days before that month began" in (
+            texts["Walk-forward testing"])
+
+    def test_the_event_entry_says_events_are_groups_pairs_join_together(self):
+        text = {t: m for t, m, _, _ in glossary.TERMS}["Event"]
+        assert "group of Kalshi events that pairs join together" in text
+        assert "share an event on either contract" in text
+
 
 class TestPages:
     def test_a_page_lists_only_its_own_terms(self):

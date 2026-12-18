@@ -90,10 +90,10 @@ Notes:
       again after the tab has been hidden for
       config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS). It never builds the page
       or opens the pair database, and while there is no page file it shows
-      a short note that says so. backtest.py calls build_pair_page() as
-      the last step of a full run and of --dashboard-only, and right after the
-      rebuild of --pair-data-only (skipped with --no-pair-page); nothing else
-      calls it.
+      a short note that says so. backtest.py calls build_pair_page() after
+      the Data page on a full run and on --dashboard-only (before the Models
+      page), and right after the rebuild of --pair-data-only (skipped with
+      --no-pair-page); nothing else calls it.
 """
 import html
 import json

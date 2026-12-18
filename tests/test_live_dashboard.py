@@ -1461,17 +1461,27 @@ class TestModelsPageRoute(_FramedPageRoutes):
     route = "/models"
     name_in_config = "MODEL_PAGE_FILENAME"
     no_page_words = ("There is no Models page yet", config.MODEL_PAGE_FILENAME,
-                     "no backtest builds it so far",
+                     "python3 -m kalshi_betting.backtest",
+                     "python3 -m kalshi_betting.backtest --dashboard-only",
+                     "--no-model-page",
                      "reload the dashboard and choose the Models tab")
 
-    def test_the_note_names_no_command(self, checkout):
-        # No backtest builds this page so far, so the note offers no command and no flag:
-        # all it can say is where the file goes. It must not claim that live trading uses
-        # the models either
+    def test_the_note_names_only_commands_that_exist(self, checkout):
+        # The note offers the backtest, which builds the page at its end, the backtest's
+        # rebuild from its last saved results, and the flag that leaves the page out: every
+        # flag it names must be one of the backtest's own options. It must not claim that
+        # live trading uses the models either
+        from kalshi_betting import backtest  # here only, to read its options
+
         (checkout / config.MODEL_PAGE_FILENAME).unlink()
         body = _backtest("/models/").body
         assert "<title>No Models page yet</title>" in body
-        for words in ("python3", "kalshi_betting", " --", "<a ", "<script", "<form"):
+        options = {option for action in backtest._build_parser()._actions
+                   for option in action.option_strings}
+        named = set(re.findall(r"--[a-z][a-z-]*", body))
+        assert named == {"--dashboard-only", "--no-model-page"}
+        assert named <= options
+        for words in ("<a ", "<script", "<form"):
             assert words not in body, words
         assert "live trading" not in body.lower()
         # Only its words are in it: the file's name once, and nothing from the request

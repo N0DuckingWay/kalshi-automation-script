@@ -4500,8 +4500,8 @@ class TestTimeSeriesKellyParity:
         # backtester and dashboard inside the function, and nothing imports eda
         # model_page is reporting only (the Models page): it imports backtester
         # and dashboard at module level to read the models' results and work
-        # out the same money figures the backtest page shows, and nothing
-        # imports it yet
+        # out the same money figures the backtest page shows, and only
+        # backtest.py imports it, to build the page
         band_readers = {"config", "backtester", "backtest", "dashboard", "live_portfolio",
                         "live_dashboard", "eda", "model_page"}
         names = {m.name for m in pkgutil.iter_modules(kalshi_betting.__path__)}

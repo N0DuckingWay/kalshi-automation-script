@@ -24,8 +24,10 @@ Notes:
     tier-floor figures in the "Tier floors" entry are typed out here, because
     this module imports only the standard library; a test holds them equal to
     config's MIN_PRICE_DIFF_SHORT_GAP, MIN_PRICE_DIFF_LONG_GAP and
-    SHORT_DEADLINE_GAP_DAYS, and the 168 hours of the "Quote age" entry
-    equal to config's PAIR_FEATURE_MAX_CARRY_HOURS. The "Rebalance" entry names
+    SHORT_DEADLINE_GAP_DAYS, the 168 hours of the "Quote age" entry equal to
+    config's PAIR_FEATURE_MAX_CARRY_HOURS, and the 14 days of the "14-day
+    settlement rule" and "Walk-forward testing" entries equal to config's
+    MODEL_LABEL_SETTLE_DAYS. The "Rebalance" entry names
     the menu its wait is picked on, never a number of days. The terms tagged
     for the Pairs page alone describe the pair database's columns as
     pair_features.COLUMN_MEANINGS words them. The terms the Models page shares
@@ -416,8 +418,9 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Decides which hours a forecast would buy, which Precision and Recall count.",
      _MODELS),
     ("Event",
-     "A group of pairs that resolve together, because one outcome decides them "
-     "all.",
+     "A group of Kalshi events that pairs join together: pairs that share an event "
+     "on either contract fall in one group, and the pairs of a group resolve "
+     "together, because one outcome decides them all.",
      "Pairs on one event are not separate pieces of evidence, so the number of "
      "events, not of rows or pairs, is how many separate outcomes a figure rests "
      "on.",

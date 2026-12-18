@@ -460,8 +460,9 @@ python3 -m kalshi_betting.backtest --sell-workers 4
 # --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep, the scheduled-close, stale-quote, volume-cap and "Skip if closing
 # within" flags, --no-pair-data, --pair-data-only and --no-models) are refused with it (exit 2).
-# It never trains the models: the saved run keeps its Models tab results. It ends by
-# building the Data page, then the Pairs page, as a full run does (--no-eda and --no-pair-page skip them). A missing file exits 2, a damaged one 1
+# It never trains the models: the Models page is drawn from the model results the saved run
+# keeps. It ends by building the Data page, then the Pairs page, then the Models page, as a full
+# run does (--no-eda, --no-pair-page and --no-model-page skip them). A missing file exits 2, a damaged one 1
 # (a file saved in an earlier format, before the one Rebalance family, before the live category filter became a list of categories to exclude, before per-category k's
 # results were saved or before each trade recorded the moment it paid out, counts as damaged: run the backtest again)
 python3 -m kalshi_betting.backtest --dashboard-only
@@ -493,7 +494,7 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-eda
 
 # A backtest (or a --dashboard-only rebuild, or a --pair-data-only run) without building the
 # Pairs page at its end. By default the Pairs page (pair_data_page.html, the report on the pair
-# database that the live dashboard's Pairs tab shows) is built last, after the Data page, from
+# database that the live dashboard's Pairs tab shows) is built after the Data page, from
 # the pair database as it is then (a full run has just rebuilt it unless --no-pair-data), and
 # drawn with the run's own k (a --dashboard-only rebuild: the saved run's k; --pair-data-only:
 # config.TIME_SERIES_INTERVAL_PROB_DISCOUNT). It reads the database read-only and takes seconds
@@ -501,6 +502,18 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-eda
 # neither the exit code nor the pages built before it; with no database the page says so
 python3 -m kalshi_betting.backtest --no-pair-page
 python3 -m kalshi_betting.backtest --dashboard-only --no-pair-page
+
+# A backtest (or a --dashboard-only rebuild) without building the Models page at its end. By
+# default the Models page (model_dashboard.html, config.MODEL_PAGE_FILENAME in the repo root,
+# which the live dashboard's Models tab shows) is built last, after the Pairs page, from the
+# model results the run's sweep holds (BacktestSweep.models; a --dashboard-only rebuild: the
+# saved run's) and the run's Treasury bill yields. With no results (a run given --no-models) it
+# says so; a kind of model that was not trained is listed with its reason. It takes seconds to a
+# minute. A failure there is one WARNING and changes neither the exit code nor the pages built
+# before it. --pair-data-only runs no backtest, so it builds no Models page, and with that run
+# the flag is checked and then ignored, as --no-eda is
+python3 -m kalshi_betting.backtest --no-model-page
+python3 -m kalshi_betting.backtest --dashboard-only --no-model-page
 
 # A backtest without rebuilding the pair database (pair_data.sqlite in the repo root,
 # config.PAIR_DATA_FILE: every potential time-series pair settled since 2024-01-01,
@@ -526,13 +539,13 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-pair-page
 # --pair-data-only (exit 2) or --dashboard-only (exit 2)
 python3 -m kalshi_betting.backtest --no-pair-data
 
-# A backtest without training the four models, and without the Models tab's replays of them.
+# A backtest without training the four models, and without the replays of them that the Models page draws.
 # By default every full run trains them right after the pair database's step and before its
 # sweep, in a separate process (so their memory is given back before the sweep), on whatever
 # pair database is on disk (the one this run rebuilt, the old one a refused or failed rebuild
 # kept, or the one --no-pair-data left), into models/ in the repo root, with progress in
 # kalshi_model_lab.log; then the backtest replays each trained model and the saved live
-# settings from each tested month for the Models tab's results (see "The model replays" in
+# settings from each tested month for the Models page's results (see "The model replays" in
 # known-gotchas/pair-data-and-models.md). The training is the one python3 -m
 # kalshi_betting.model_lab runs: measured on 2026-12-17 on the 3,209 pairs of that day's
 # database, 503 s (about 8 minutes, 1,270 MiB peak) on an empty models folder and 65 s (996 MiB)
@@ -542,8 +555,9 @@ python3 -m kalshi_betting.backtest --no-pair-data
 # on) and one after (minutes, each kind's months trained and reused, peak memory). No database
 # file, a training that fails, or one refused because another training run (the command line,
 # say) is writing the models folder is one WARNING: the backtest goes on, its exit code
-# unchanged, and its model results (BacktestSweep.models) keep the reason. With this flag the
-# run logs "Models: not trained this run (--no-models)" and builds no Models tab results. --pair-data-only and --dashboard-only never train;
+# unchanged, and the Models page lists the reason (its model results, BacktestSweep.models,
+# keep it). With this flag the run logs "Models: not trained this run (--no-models)" and builds
+# no model results, so the Models page says there are none. --pair-data-only and --dashboard-only never train;
 # --dashboard-only refuses this flag (exit 2)
 python3 -m kalshi_betting.backtest --no-models
 
@@ -640,8 +654,9 @@ python3 -m kalshi_betting.scheduler
 # pair_page.build_pair_page writes, at the end of each backtest or after --pair-data-only; the
 # tab shows a short note until a page has been made), Models, model_dashboard.html (the
 # comparison of four kinds of model with the saved live settings, which
-# model_page.build_model_page can write; no backtest builds it so far, so the tab shows a
-# short note until that file is in the project folder), and Run, the latest run's page,
+# model_page.build_model_page writes at the end of each backtest and each --dashboard-only
+# rebuild unless --no-model-page; the tab names the command that builds it until that file is
+# in the project folder), and Run, the latest run's page,
 # shown once a run starts. The Trading tab opens
 # on the live defaults in force (an outdated file's values in their new form; with none
 # saved, the seed values); its dropdowns, the backtest bar's fourteen settings, propose other

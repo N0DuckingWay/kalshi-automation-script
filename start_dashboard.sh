@@ -14,8 +14,10 @@
 # also rebuilds (or python3 -m kalshi_betting.backtest --pair-data-only; until
 # that file exists, the tab shows a short note that there is no page yet);
 # Models, model_dashboard.html, the comparison of four kinds of model with
-# your saved settings (no backtest builds it so far; until that file exists,
-# the tab shows a short note that there is no page yet); and Run, the
+# your saved settings, which each backtest also rebuilds (or
+# python3 -m kalshi_betting.backtest --dashboard-only, from the last run's
+# results; until that file exists, the tab shows a short note that there is
+# no page yet); and Run, the
 # latest run's page, shown once a run starts. It opens the page in the
 # browser. The live-defaults server (kalshi_betting.defaults_server) serves
 # the pages the Trading, Scheduler and Run tabs show; it opens nothing

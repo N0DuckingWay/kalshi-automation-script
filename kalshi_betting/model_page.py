@@ -7,10 +7,9 @@ Purpose:
     The Models page: a reporting-only look at how four kinds of model (Logit,
     Random forest, XGBoost and Neural network), each forecasting the chance
     that a time-series pair pays $1, did against the saved live settings on
-    the backtest's history. The backtest will test every model month by month
-    and keep the results as one backtester.ModelResults (only the tests'
-    fixture builds one so far); build_model_page() turns that object into one
-    self-contained HTML file.
+    the backtest's history. The backtest tests every model month by month and
+    keeps the results as one backtester.ModelResults; build_model_page()
+    turns that object into one self-contained HTML file.
 
     The page has six sections. The first, "Models and your saved settings",
     has two menus, From (the first day of a tested month) and Rows (all
@@ -22,33 +21,39 @@ Purpose:
     entry check" (would each model have bought a pair at some hour, and did
     those pairs pay), "Calibration" (each model's forecast against how often
     its pairs paid, as a chart), "Top 20 input columns" (what each model
-    leaned on most), "By month" (how each month's model did and what it
-    trained on, and the pairs left out of training) and "How to read this
-    page" (plain notes, the final model files and the kinds of model with no
-    results). A page with no results, results of the wrong shape or no tested
-    month says so in words.
+    leaned on most; the 20 is config.MODEL_IMPORTANCE_TOP), "By month" (how
+    each month's model did and what it trained on, and the pairs left out of
+    training) and "How to read this page" (plain notes, the final model files
+    and the kinds of model with no results). A page with no results, results
+    of the wrong shape or no tested month says so in words.
 
     build_model_page() never raises and never changes the results it is
     given. A section that cannot be built gives one warning line in its place
     while the others still draw, and a page that cannot be written leaves any
     earlier page as it was.
 
-    Nothing calls build_model_page() so far, so no backtest builds the page.
-    The dashboard's Models tab shows the file (config.MODEL_PAGE_FILENAME) if
-    one is in the project folder, and does not import this module.
+    Every full backtest run and every --dashboard-only rebuild calls
+    build_model_page() (backtest.py) as the last of its pages, and
+    --no-model-page skips it. The dashboard's Models tab shows the file
+    (config.MODEL_PAGE_FILENAME) if one is in the project folder, and does
+    not import this module.
 
 Dependencies:
     The standard library, backtester (the results' classes and
     model_results_problems, the one check of their shape), config (the model
-    constants and the pinned chart library), dashboard (_point_kpis, the one
-    definition of the money figures: trades, win rate, return, end value, max
-    drawdown, Sharpe and Sortino ratios), glossary (the Terms link and
-    section) and treasury (RiskFreeRates, the Treasury bill yields the two
-    ratios subtract). plotly.graph_objects is imported inside one function
-    (_plotly), not at the top of the module, so a failed import is caught for
-    one build and a test can stand in for it; dashboard loads plotly anyway.
-    It imports no module that places orders, serves the dashboard or trains a
-    model. Only backtest.py may import it, and nothing does so far.
+    constants, among them MODEL_LABEL_SETTLE_DAYS, MODEL_CALIBRATION_BINS and
+    MODEL_IMPORTANCE_TOP, whose figures the page's texts and its cut of the
+    input columns read, and the pinned chart library), dashboard
+    (_point_kpis, the one definition of the money figures: trades, win rate,
+    return, end value, max drawdown, Sharpe and Sortino ratios), glossary
+    (the Terms link and section) and treasury (RiskFreeRates, the Treasury
+    bill yields the two ratios subtract). plotly.graph_objects is imported
+    inside one function (_plotly), not at the top of the module, so a failed
+    import is caught for one build and a test can stand in for it; dashboard
+    loads plotly anyway. It imports no module that places orders, serves the
+    dashboard or trains a model. Only backtest.py may import it (it does, to
+    build the page); live_dashboard.py serves the file and does not import
+    it.
 
 Notes:
     - The figures are never worked out here, except for the profit chart's
@@ -121,7 +126,11 @@ NOT_TRAINED_HEADERS = ("Model", "Why it has no results")
 SEC_COMPARE, HEADING_COMPARE = "compare", "Models and your saved settings"
 SEC_ENTRY, HEADING_ENTRY = "entry", "Hourly entry check"
 SEC_CALIBRATION, HEADING_CALIBRATION = "calibration", "Calibration"
-SEC_INPUTS, HEADING_INPUTS = "inputs", "Top 20 input columns"
+SEC_INPUTS = "inputs"
+# Built once, when the module loads: the figure is a config constant that does
+# not change while a run goes on (the inputs lead and the cut read it when the
+# page is built, so only a test that patches it can make the two differ)
+HEADING_INPUTS = f"Top {config.MODEL_IMPORTANCE_TOP} input columns"
 SEC_MONTHS, HEADING_MONTHS = "months", "By month"
 SEC_NOTES, HEADING_NOTES = "notes", "How to read this page"
 
@@ -153,7 +162,10 @@ HOW_COUNTED = ("The forecast rows count the hours of the Rows menu. Each model's
                "Hover over a forecast figure to see its 90% range.")
 # Added to the line above when the saved settings have a column of their own
 HOW_COUNTED_SAVED = (" The saved settings' column is scored on the chance those settings "
-                     "forecast, not on a trained model.")
+                     "forecast (1 minus k times the pair's mid spread, the gap between the two "
+                     "contracts' middle prices; with per-category k, the k of the pair's "
+                     "category and spread band, or of its spread band alone when its series "
+                     "has no category), not on a trained model.")
 MONEY_ROWS_FIXED = ("The money rows, Trades to Sortino ratio, come from each column's replay "
                     "from the From month on, so they do not change with Rows.")
 COUNTED = "Counted: {rows} from {events}."
@@ -182,18 +194,25 @@ TBILL_NONE = ("Sharpe and Sortino are not net of any Treasury bill yield: no rat
               "available.")
 
 # Under each month's charts
-SET_ASIDE_NONE = "From {start}, the 14-day settlement rule set aside no pairs."
-SET_ASIDE_ONE = ("From {start}, the 14-day settlement rule set aside 1 pair: its later "
-                 "deadline plus 14 days falls after the last day of data ({end}), so it has "
-                 "not settled for certain.")
-SET_ASIDE_MANY = ("From {start}, the 14-day settlement rule set aside {pairs:,} pairs: their "
-                  "later deadline plus 14 days falls after the last day of data ({end}), so "
-                  "they have not all settled.")
+# {days} is config.MODEL_LABEL_SETTLE_DAYS (the settlement rule's days)
+SET_ASIDE_NONE = "From {start}, the {days}-day settlement rule set aside no pairs."
+SET_ASIDE_ONE = ("From {start}, the {days}-day settlement rule set aside 1 pair: its later "
+                 "deadline plus {days} days falls after the last day of data ({end}), so it "
+                 "has not settled for certain.")
+SET_ASIDE_MANY = ("From {start}, the {days}-day settlement rule set aside {pairs:,} pairs: "
+                  "their later deadline plus {days} days falls after the last day of data "
+                  "({end}), so they have not all settled.")
 SET_ASIDE_SAVED = "Your saved settings would have made {trades} in them."
 SET_ASIDE_MODEL = ("The models are tested only on the pairs the rule keeps, so there is no "
                    "saved-settings count.")
 CHARTS_START = ("Every line starts with nothing held on the first day of the month, from the "
                 "same starting value.")
+# Said under every month's charts: a model's replay buys only on a day it has a
+# forecast for, and the forecasts stop before the last day of data
+LAST_DAYS = ("The last days before {end} can show no new trades in a model's column, whatever "
+             "the model would have forecast: a trade needs a forecast, and the forecasts end "
+             "at the last hour the pair database holds a row for (it holds only pairs that "
+             "have settled, and a pair's rows stop before its markets close).")
 PROFIT_MISSING = "Profit is not drawn for {columns}: its account started with no money."
 
 # The lower sections: what a section says when a kind of model has nothing in it
@@ -236,14 +255,15 @@ ENTRY_MISSING = "hourly entry check"
 # Calibration
 CALIBRATION_EMPTY = ("No calibration figures were saved for any model, so there is nothing to "
                      "show here.")
+# {bins} is config.MODEL_CALIBRATION_BINS (the number of equal slices)
 CALIBRATION_LEAD = ("This calibration curve plots each model's forecast against how often its "
-                    "pairs paid, one point for each tenth of the tested months' sampled hours "
-                    "(the hours the All hours view scores) put in order of forecast: points on "
-                    "the dashed diagonal were forecast fairly, points above it paid more often "
-                    "than forecast and points below it less often.")
+                    "pairs paid, one point for each of {bins} equal slices of the tested "
+                    "months' sampled hours (the hours the All hours view scores) put in order "
+                    "of forecast: points on the dashed diagonal were forecast fairly, points "
+                    "above it paid more often than forecast and points below it less often.")
 CALIBRATION_HOVER_NOTE = ("Hover over a point to see its rows and the events they come from: a "
-                          "tenth with few events rests on few separate outcomes.")
-CALIBRATION_CHART = "Share paid against forecast, by tenth of the hours"
+                          "slice with few events rests on few separate outcomes.")
+CALIBRATION_CHART = "Share paid against forecast, by slice of the hours"
 CALIBRATION_DIAGONAL = "Forecast equals share paid"
 CALIBRATION_HOVER = ("Forecast %{x:.1%}<br>Share paid %{y:.1%}<br>%{customdata[0]:,} rows from "
                      "%{customdata[1]:,} events<extra>%{fullData.name}</extra>")
@@ -251,7 +271,8 @@ CALIBRATION_MISSING = "calibration figures"
 
 # The top input columns
 INPUTS_EMPTY = "No input columns were saved for any model, so there is nothing to show here."
-INPUTS_LEAD = ("The 20 input columns each model leaned on most, heaviest first. The names are "
+# {top} is config.MODEL_IMPORTANCE_TOP (the most columns listed for a model)
+INPUTS_LEAD = ("The {top} input columns each model leaned on most, heaviest first. The names are "
                "the pair database's own column names, and a weight is the column's share of "
                "the model's total importance. What a model leaned on is not proof that leaning "
                "on it paid.")
@@ -333,13 +354,9 @@ _MONEY_FORMAT = "%{x|%b %-d, %Y}<br>%{y:$,.0f}<extra>%{fullData.name}</extra>"
 _PROFIT_FORMAT = "%{x|%b %-d, %Y}<br>%{y:.1f}%<extra>%{fullData.name}</extra>"
 # The longest reason shown for a failure
 _REASON_MAX_CHARS = 200
-# The settlement rule's days, as the results' layout states them
-_SETTLE_DAYS = 14
 
 # The class of a table row that begins a group of rows
 _GROUP_START = ' class="group-start"'
-# The most input columns the page lists for a model
-_TOP_COLUMNS = 20
 
 _MONTH_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
                 "Dec")
@@ -1351,7 +1368,8 @@ def _charts_block(ctx: _Build, start: date, shown: bool) -> tuple[str, dict]:
 
 def _set_aside_lines(ctx: _Build, start: date, view: Any) -> list[str]:
     """
-    The lines under one month's charts: the pairs the 14-day rule set aside.
+    The lines under one month's charts: the pairs the settlement rule set aside, and where
+    the models' forecasts end.
 
     Args:
         ctx (_Build): What the build gives every section.
@@ -1362,23 +1380,26 @@ def _set_aside_lines(ctx: _Build, start: date, view: Any) -> list[str]:
     Returns:
         list[str]: Plain sentences: how many pairs the settlement rule set
             aside in that stretch, what the saved settings would have traded
-            in them (when it is known), and where every line starts.
+            in them (when it is known), where every line starts, and why the
+            last days of data can hold no trades in a model's column.
     """
     results = ctx.results
     first = _day_text(start, results.data_through)
     last = _day_text(results.data_through, results.data_through)
+    # The settlement rule's days, from the one place the backtest reads them too
+    days = config.MODEL_LABEL_SETTLE_DAYS
     pairs = view.set_aside_pairs
     if pairs == 0:
-        lines = [SET_ASIDE_NONE.format(start=first)]
+        lines = [SET_ASIDE_NONE.format(start=first, days=days)]
     elif pairs == 1:
-        lines = [SET_ASIDE_ONE.format(start=first, end=last)]
+        lines = [SET_ASIDE_ONE.format(start=first, end=last, days=days)]
     else:
-        lines = [SET_ASIDE_MANY.format(start=first, pairs=pairs, end=last)]
+        lines = [SET_ASIDE_MANY.format(start=first, pairs=pairs, end=last, days=days)]
     if view.saved_trades_set_aside is not None:
         lines.append(SET_ASIDE_SAVED.format(trades=_noun(view.saved_trades_set_aside, "trade")))
     elif results.saved_model_kind is not None:
         lines.append(SET_ASIDE_MODEL)
-    return lines + [CHARTS_START]
+    return lines + [CHARTS_START, LAST_DAYS.format(end=last)]
 
 
 def _menus_html(starts: list[date]) -> str:
@@ -1608,14 +1629,14 @@ def _calibration_traces(go: Any, results: Any, kinds: list[str]) -> list:
         kinds (list[str]): The kinds to draw, in legend order.
 
     Returns:
-        list: One trace for each kind, in the kind's colour, with each tenth's
+        list: One trace for each kind, in the kind's colour, with each slice's
             rows and events in its hover text. Plain lists only.
     """
     traces = []
     for kind in kinds:
         points = []
-        for tenth in results.calibration[kind]:
-            figures = [_real(value) for value in tenth]
+        for piece in results.calibration[kind]:
+            figures = [_real(value) for value in piece]
             if None not in figures:
                 points.append(figures)
         color = _KIND_COLORS[kind]
@@ -1657,12 +1678,13 @@ def _calibration_section(ctx: _Build, reg: _Reg) -> str:
                    y_ticks=percent, x_axis={"title": {"text": "Mean forecast"}, **percent})
     # This chart sits in no menu's view, so the page must still load Plotly for it
     ctx.drew = True
-    return (_note(CALIBRATION_LEAD) + _note(CALIBRATION_HOVER_NOTE)
+    return (_note(CALIBRATION_LEAD.format(bins=config.MODEL_CALIBRATION_BINS))
+            + _note(CALIBRATION_HOVER_NOTE)
             + f'<div class="chart-one">{chart}</div>'
             + _missing_note(results, kinds, CALIBRATION_MISSING))
 
 
-# ── Top 20 input columns ──
+# ── Top input columns ──
 
 def _inputs_table(results: Any, kinds: list[str]) -> str:
     """
@@ -1677,9 +1699,10 @@ def _inputs_table(results: Any, kinds: list[str]) -> str:
             column's name and its weight as a percent; a cell is blank where a
             kind lists fewer columns than the rows below.
     """
-    lists = {kind: list(results.importance[kind])[:_TOP_COLUMNS] for kind in kinds}
+    limit = config.MODEL_IMPORTANCE_TOP
+    lists = {kind: list(results.importance[kind])[:limit] for kind in kinds}
     depth = max(len(columns) for columns in lists.values())
-    top = f'<th scope="col" rowspan="2">{_esc(INPUTS_RANK)}</th>' + "".join(
+    header_top = f'<th scope="col" rowspan="2">{_esc(INPUTS_RANK)}</th>' + "".join(
         f'<th scope="colgroup" colspan="2" class="group">{_esc(config.MODEL_NAMES[kind])}</th>'
         for kind in kinds)
     second = "".join(f'<th scope="col">{_esc(INPUTS_COLUMN)}</th>'
@@ -1695,13 +1718,13 @@ def _inputs_table(results: Any, kinds: list[str]) -> str:
             else:
                 cells += "<td></td><td></td>"
         lines.append(f'<tr><td class="num">{place + 1}</td>{cells}</tr>')
-    return (f'<div class="scroll"><table><tr>{top}</tr><tr>{second}</tr>'
+    return (f'<div class="scroll"><table><tr>{header_top}</tr><tr>{second}</tr>'
             f'{"".join(lines)}</table></div>')
 
 
 def _inputs_section(ctx: _Build, reg: _Reg) -> str:
     """
-    The "Top 20 input columns" section.
+    The "Top input columns" section (HEADING_INPUTS).
 
     Args:
         ctx (_Build): What the build gives every section.
@@ -1715,7 +1738,7 @@ def _inputs_section(ctx: _Build, reg: _Reg) -> str:
     kinds = _kinds_with(results, results.importance)
     if not kinds:
         return _note(INPUTS_EMPTY)
-    return (_note(INPUTS_LEAD) + _inputs_table(results, kinds)
+    return (_note(INPUTS_LEAD.format(top=config.MODEL_IMPORTANCE_TOP)) + _inputs_table(results, kinds)
             + _missing_note(results, kinds, INPUTS_MISSING))
 
 
@@ -1790,7 +1813,7 @@ def _months_section(ctx: _Build, reg: _Reg) -> str:
     parts.append(f"<h3>{_esc(LEFT_OUT_HEADING)}</h3>")
     if results.settle_dropped:
         parts.append(_left_out_table(results))
-        parts.append(_note(LEFT_OUT_NOTE.format(days=_SETTLE_DAYS)))
+        parts.append(_note(LEFT_OUT_NOTE.format(days=config.MODEL_LABEL_SETTLE_DAYS)))
     else:
         parts.append(_note(LEFT_OUT_EMPTY))
     return "".join(parts)
@@ -1859,7 +1882,7 @@ def _notes_section(ctx: _Build, reg: _Reg) -> str:
     if ctx.starts:
         events = _latest_training_events(results)
         about = "" if events is None else NOTES_EVENTS_ABOUT.format(events=events)
-        notes = (NOTES_WALK.format(days=_SETTLE_DAYS), NOTES_MONDAY,
+        notes = (NOTES_WALK.format(days=config.MODEL_LABEL_SETTLE_DAYS), NOTES_MONDAY,
                  NOTES_EVENTS.format(about=about))
         parts.append('<ul class="how">' + "".join(f"<li>{_esc(text)}</li>" for text in notes)
                      + "</ul>")

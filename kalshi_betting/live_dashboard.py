@@ -16,12 +16,13 @@ Purpose:
     backtest or by `python3 -m kalshi_betting.eda`), the Pairs page
     (config.PAIR_DATA_PAGE_FILENAME, written by pair_page.build_pair_page
     from the pair database) and the Models page (config.MODEL_PAGE_FILENAME,
-    which model_page.build_model_page can write; no backtest builds it so
-    far); the Backtest, Data, Pairs and Models tabs each load their page in
-    a frame the first time the tab is chosen, and a frame whose tab stays
-    hidden for config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS is emptied, so the
-    browser frees the page, and loads again when its tab is chosen. A tab
-    whose page has not been built yet shows a short note saying so. The
+    written by model_page.build_model_page from the models' results, after
+    each backtest and each --dashboard-only rebuild); the Backtest, Data,
+    Pairs and Models tabs each load their page in a frame the first time the
+    tab is chosen, and a frame whose tab stays hidden for
+    config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS is emptied, so the browser
+    frees the page, and loads again when its tab is chosen. A tab whose page
+    has not been built yet shows a short note saying so. The
     Trading and Run tabs show pages of the live-defaults server
     (defaults_server.py, on
     config.DEFAULTS_SERVER_HOST:DEFAULTS_SERVER_PORT, 127.0.0.1:8765, which
@@ -1776,21 +1777,27 @@ _NO_PAIRS_HTML = (
     "</p></body></html>")
 
 # What the Models tab shows while there is no page file. It says what the page
-# is and that no backtest builds it so far, so it names no command: the only
-# thing a reader can do is put the file in the project folder. Its last words
-# tell the reader to reload the dashboard: the tab page loads the Models frame
-# only on its first visit and after it was emptied, so choosing the tab again
-# would show the note again. The file name in the note is read from config once,
-# when this module loads (the route reads the name again on each request), and
-# the four model names are typed here because this module reads no model
-# constant but the file name; a test checks them against config's
+# is, where it comes from (the end of each backtest, or the backtest's rebuild
+# from its last run's saved results) and the flag that leaves it out, as
+# _NO_PAIRS_HTML does for the Pairs page. It makes no claim about live trading.
+# Its last words tell the reader to reload the dashboard: the tab page
+# loads the Models frame only on its first visit and after it was emptied, so
+# choosing the tab again would show the note again. The file name in the note
+# is read from config once, when this module loads (the route reads the name
+# again on each request), and the four model names are typed here because this
+# module reads no model constant but the file name; a test checks them against
+# config's, and every flag the note names against the backtest's own options
 _NO_MODELS_HTML = (
     '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>No Models page yet</title>'
     f'</head><body style="font-family:{escape(_FONT)};color:{_INK};background:{_PLANE};'
     'padding:24px"><p>There is no Models page yet. It compares four kinds of model (Logit, '
-    "Random forest, XGBoost and Neural network) with your saved live settings, and no backtest "
-    f"builds it so far. Once a page file (<code>{escape(config.MODEL_PAGE_FILENAME)}</code>) is "
-    "in the project folder, reload the dashboard and choose the Models tab."
+    "Random forest, XGBoost and Neural network) with your saved live settings, and is built at "
+    "the end of each backtest (<code>python3 -m kalshi_betting.backtest</code>), or from the "
+    "last backtest's saved results, without a new backtest, with <code>python3 -m "
+    "kalshi_betting.backtest --dashboard-only</code>; a run given "
+    "<code>--no-model-page</code> leaves it out either way. The page is the file "
+    f"<code>{escape(config.MODEL_PAGE_FILENAME)}</code> in the project folder; once it is there, "
+    "reload the dashboard and choose the Models tab."
     "</p></body></html>")
 
 

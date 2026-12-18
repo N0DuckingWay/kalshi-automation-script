@@ -1773,16 +1773,18 @@ MODEL_PARAMS: dict[str, dict] = {
 MODEL_TEST_SAMPLE_ROWS = 1_000_000
 # How many slices calibration cuts a kind's test hours into, lowest forecast
 # first, each about the same size: 10 (tenths). Each slice holds its mean
-# forecast and the share of its hours whose pair paid, the slices a Models
-# tab would show (no page draws one yet). The backtester binds it by value
+# forecast and the share of its hours whose pair paid, the slices the Models
+# page's calibration chart draws (model_page.py reads this figure for its
+# words too). The backtester binds it by value
 # (its shape check counts each kind's tenths), so a test patches
 # backtester's binding, and a change to it changes the backtest's code
 # fingerprint
 MODEL_CALIBRATION_BINS = 10
 # How many of a final model's heaviest input columns the results list: 20.
-# The backtester binds it by value (its shape check counts each kind's
-# columns), so a test patches backtester's binding, and a change to it
-# changes the backtest's code fingerprint
+# The Models page lists that many and words its heading from this figure
+# (model_page.py reads it). The backtester binds it by value (its shape check
+# counts each kind's columns), so a test patches backtester's binding, and a
+# change to it changes the backtest's code fingerprint
 MODEL_IMPORTANCE_TOP = 20
 # The neural network has no weights per column to read, so its importance is
 # measured by shuffling one column at a time and seeing how much its log loss
@@ -1808,9 +1810,10 @@ MODEL_LIBRARY_MISSING = "not installed"
 
 # The Models page's file name, for the project's root beside the backtest and
 # Data pages. model_page.build_model_page writes the page to whatever path its
-# caller gives it, and the callers read this name to make that path. The
-# dashboard's Models tab reads it on each request to serve the page; no
-# backtest writes the page so far. model_page.py and the backtester never read
+# caller gives it, and backtest.py, the one caller, reads this name to make
+# that path (every full backtest and every --dashboard-only rebuild writes the
+# page there, unless --no-model-page). The dashboard's Models tab reads it on
+# each request to serve the page. model_page.py and the backtester never read
 # it, so it is not one of the eleven model constants the backtester binds by
 # value (listed above), and changing it leaves the backtest's code fingerprint
 # alone.
