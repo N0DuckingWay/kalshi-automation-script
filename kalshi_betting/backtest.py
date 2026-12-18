@@ -15,7 +15,7 @@ Purpose:
     --no-cap-sweep, --no-sell-sweep, --sell-workers, --no-rebalance-sweep,
     --no-move-sweep, --no-maturity-sweep, --no-wait-sweep, --no-close-sweep,
     --no-category-k-sweep, --no-eda, --no-pair-page,
-    --no-pair-data / --pair-data-only,
+    --no-pair-data / --pair-data-only, --no-models,
     --dashboard-only, --accept-changed-simulator), configures logging to
     kalshi_backtest.log, constructs the necessary API clients, works out the
     starting balance (--balance, or else what the Kalshi account is worth
@@ -23,8 +23,12 @@ Purpose:
     snapshots (depth_model.load_depth_model) so each trade is sized over a
     modeled book, rebuilds the pair database (pair_data.sqlite, every
     potential time-series pair settled since config.PAIR_DATA_START_DATE,
-    hour by hour; _refresh_pair_data) unless --no-pair-data, delegates the
-    full backtest simulation to backtester.run_backtest_sweep(), saves what
+    hour by hour; _refresh_pair_data) unless --no-pair-data, trains the four
+    models on that database in a separate process (_train_models, which
+    calls model_lab.train_in_process into config.MODELS_DIR) unless
+    --no-models, delegates the full backtest simulation to
+    backtester.run_backtest_sweep(), handing it the training run for the
+    Models tab's results (or why there is none), saves what
     the dashboard is handed (config.BACKTEST_SWEEP_FILENAME), and then calls
     dashboard.generate_dashboard() to produce the interactive HTML report and
     the folder of chunk files beside it (config.DASHBOARD_FILES_DIRNAME, which
@@ -45,8 +49,8 @@ Purpose:
     and a failure in either is one WARNING that changes neither the exit code
     nor the pages built before it.
     --pair-data-only rebuilds the pair database and then the Pairs page
-    (unless --no-pair-page) and stops, with no account read, no backtest, no
-    backtest page and no Data page.
+    (unless --no-pair-page) and stops, with no account read, no model
+    training, no backtest, no backtest page and no Data page.
     Prints a summary of key metrics (trade count, win rate, total return) to
     the log on completion, closed on every run by what settled-market corpus
     the run read (its assembly time, whether it was cached, and the archive
@@ -57,8 +61,15 @@ Dependencies:
     potential_pairs (the list of every potential time-series pair settled
     since config.PAIR_DATA_START_DATE, its candles fetched into the cache),
     which it hands to pair_db.py's write_pair_data (with PairDataError, a
-    refused build, and PairDataSummary, what was written): this module is the
-    one place the two meet, since pair_db never imports the backtester.
+    refused build, TooFewPairsError, the refusal of a build under the floor
+    of pairs to keep, PairDataSummary, what was written, and stored_pair_count,
+    the old file's pairs, from which the fewest a rebuild must keep is
+    worked out): this module is the one place the two meet, since pair_db
+    never imports the backtester. Imports model_lab, whose train_in_process
+    trains the models in a separate process on every full run (unless
+    --no-models); this is the one module of the package that starts a
+    training, besides model_lab's own command line, and no live module
+    imports model_lab.
     Imports generate_dashboard from dashboard.py, build_historical_client /
     build_prod_live_client / load_series_categories (Kalshi's /series
     listing, read once and handed to the sweep, which files each candidate
@@ -84,7 +95,11 @@ Dependencies:
     (backtester, strategy, scanner, depth_model, historical) and config.py,
     to fingerprint the code a saved sweep was simulated with.
     Imports config itself, to read PAIR_DATA_FILE (where the pair database
-    is written) when the rebuild runs, so tests can point it elsewhere.
+    is written), PAIR_DATA_MAX_FAILED_SHARE and PAIR_DATA_MIN_KEPT_SHARE
+    (the two rebuild refusals) when the rebuild runs, and PAIR_DATA_FILE,
+    MODELS_DIR, MODEL_LAB_LOG_FILE, MODEL_KINDS and MODEL_NAMES when the
+    training runs, so tests can point them elsewhere, and MODELS_DIRNAME and
+    MODEL_LAB_LOG_FILENAME for the --no-models help text.
     Imports from config.py:
     PAIR_DATA_FILENAME and PAIR_DATA_START_DATE (the pair-data flags' help
     text and the rebuild's log line), PAIR_DATA_PAGE_FILENAME (the
@@ -137,6 +152,28 @@ Notes:
     trade, draws a WARNING, since the backtest trades from it anyway. The
     log's "Starting balance" line and the dashboard's header say where the
     amount came from.
+
+    Every full run trains the four models (logit, random forest, XGBoost
+    and a small neural network) after the pair database's rebuild and
+    before the sweep (_train_models), unless --no-models. It trains on the
+    database on disk, whichever it is: the one the run rebuilt, the old one
+    a refused or failed rebuild kept, or the one --no-pair-data left, and
+    the log line before it says which. The training runs in a separate
+    process (model_lab.train_in_process), so its memory is freed before the
+    sweep; it writes the models folder (config.MODELS_DIR) and its own log
+    (config.MODEL_LAB_LOG_FILE). A later run trains again only the month
+    models whose data or settings changed, and the four final models
+    whenever the database's last day of data moved, which a daily rebuild
+    does. The sweep is handed the training run (model_run), and the Models
+    tab's results replay each trained model and the saved live settings.
+    No database file, a training that fails (another training run holding
+    the models folder's lock among the reasons) or one that cannot be
+    started is one WARNING: the sweep is handed the one-line reason, which
+    its model results (BacktestSweep.models) keep, and the run goes on with
+    its exit code unchanged. --no-models hands the sweep None, which
+    builds no Models tab results. --dashboard-only and --pair-data-only
+    never train. Every live run refuses model mode (exit 2): nothing here
+    reaches live trading.
 
     --sell-workers N sets how many worker processes the dashboard simulates
     its Sell select in (default: one less than the CPU count, at most
@@ -378,10 +415,14 @@ Notes:
     --dashboard-only rebuilds the page from that file, with no fetch and no
     Kalshi request: it reads the T-bill yields again and calls
     generate_dashboard with the run's own arguments and its own
-    --sell-workers. The flags that shape a run (--start-date, --balance,
-    --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the
-    ladder flags, --spread-min/--spread-max, --no-band-sweep) are refused with
-    it; the other --no-*-sweep flags drop their lazy family (or, for
+    --sell-workers. It never trains a model or reads the forecasts file: the
+    Models tab's results are the saved sweep's own. The flags that shape a
+    run (_RUN_ONLY_FLAGS: --start-date, --balance, --no-cache,
+    --max-horizon-days, --interval-discount, --no-sweep, the ladder flags,
+    the scheduled-close, stale-quote, volume-cap and "Skip if closing
+    within" flags, --spread-min/--spread-max, --no-band-sweep,
+    --no-pair-data, --pair-data-only and --no-models) are refused with it;
+    the other --no-*-sweep flags drop their lazy family (or, for
     --no-category-k-sweep, per-category k's results) from the loaded sweep
     (_without_families), giving the page a run with those flags would have
     built, and without the size-cap sweep the lazy families that stay are
@@ -430,7 +471,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import config
+from . import config, model_lab
 from ._http import api_error_summary
 from .auth import read_account_balance
 from .backtester import BacktestSweep, potential_pairs, run_backtest_sweep
@@ -476,7 +517,13 @@ from .historical import (
     load_series_categories,
     load_series_fee_multipliers,
 )
-from .pair_db import PairDataError, PairDataSummary, write_pair_data
+from .pair_db import (
+    PairDataError,
+    PairDataSummary,
+    TooFewPairsError,
+    stored_pair_count,
+    write_pair_data,
+)
 from .pair_page import build_pair_page
 from .treasury import load_risk_free_rates
 
@@ -737,29 +784,79 @@ def _log_corpus_provenance(sweep: BacktestSweep) -> None:
 
 def _unbuildable_reason(listed) -> str | None:
     """
-    Say why a list of potential pairs would make a pair database with no pair, if it would.
+    Say why a list of potential pairs must not be made into a pair database, if it must not.
 
-    Such a database is no use, and writing it would replace a good one, so
-    _refresh_pair_data keeps the old file instead. Two cases are known
-    before anything is written: a list with no pair at all, and a candle
-    fill that got candles for none of the list's markets (the writer would
-    then leave every pair out for want of candles).
+    Such a database would be empty or short of many pairs, and writing it
+    would replace a good one, so _refresh_pair_data keeps the old file
+    instead. Three cases are known before anything is written: a list with
+    no pair at all, a candle fill that got candles for none of the list's
+    markets (the writer would then leave every pair out for want of
+    candles), and a candle fill that got no candles for more than
+    config.PAIR_DATA_MAX_FAILED_SHARE of them (the pairs of those markets
+    would be left out). The count covers two kinds of miss: a request Kalshi
+    failed or limited, which is not cached, so the next run asks again; and
+    a market that misses on every run (one with no close time, which is
+    never asked for, one neither endpoint serves, or one with no candle in
+    its window). Should misses of the second kind ever pass the share,
+    every rebuild is refused until config.PAIR_DATA_MAX_FAILED_SHARE is
+    raised.
 
     Args:
         listed (backtester.PotentialPairList): potential_pairs' result.
 
     Returns:
-        str | None: The reason in plain words, or None when the list can
-            make a database with pairs in it.
+        str | None: The reason in plain words, or None when the list may be
+            made into a database.
     """
     if not listed.pairs:
         return "the list of potential pairs is empty (no settled market formed one)"
     markets = {leg.ticker for pair in listed.pairs for leg in (pair.leg_1, pair.leg_2)}
     no_candles = listed.provenance.get("candle_fill_failures")
-    if isinstance(no_candles, int) and no_candles >= len(markets):
+    if not isinstance(no_candles, int):
+        return None
+    if no_candles >= len(markets):
         return (f"the candle fill got candles for none of the list's {len(markets)} markets, "
                 "so every pair would be left out")
+    # Read when called, so tests can move the bound; rounded so a share that
+    # lands exactly on a whole number of markets is not pushed past it by
+    # floating-point error
+    share = config.PAIR_DATA_MAX_FAILED_SHARE
+    if no_candles > round(share * len(markets), 9):
+        return (f"the candle fill got no candles for {no_candles} of the list's "
+                f"{len(markets)} markets, more than the {share:.0%} it may miss "
+                "(config.PAIR_DATA_MAX_FAILED_SHARE): Kalshi may have failed or limited the "
+                "requests, which the next run asks again, or markets that miss on every "
+                "run (no close time, none served, or no candle in the window) may have "
+                "passed the share, which only raising it lets through")
     return None
+
+
+def _pairs_to_keep(out: Path) -> tuple[int | None, int | None]:
+    """
+    Work out the fewest pairs a rebuild of the pair database must keep.
+
+    A rebuild must keep config.PAIR_DATA_MIN_KEPT_SHARE of the pairs the old
+    file holds, rounded up to a whole pair, so a rebuild that lost many of
+    them never replaces a good database. The old file is opened read-only
+    (pair_db.stored_pair_count); with no old file, or one that cannot be
+    read, there is no floor.
+
+    Args:
+        out (Path): Where the database is written (the old file, if any).
+
+    Returns:
+        tuple[int | None, int | None]: The old file's pair count and the
+            fewest the new one must hold; (None, None) when there is no
+            readable old file.
+    """
+    # The old file's pairs, read through the read-only reader; None when
+    # there is no old file or it is not a pair database this code can open
+    old = stored_pair_count(out)
+    if old is None:
+        return None, None
+    # Rounded first so a share that lands exactly on a whole number of pairs
+    # is not pushed one pair higher by floating-point error
+    return old, math.ceil(round(config.PAIR_DATA_MIN_KEPT_SHARE * old, 9))
 
 
 def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[str, Any],
@@ -769,7 +866,8 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
 
     The pair database holds every potential time-series pair settled since
     config.PAIR_DATA_START_DATE, hour by hour (pair_db.open_read_only reads
-    it; no other part of the bot reads it yet). This is the one place its
+    it: the Pairs page, and the models' training, which main() starts right
+    after this; no live run reads it). This is the one place its
     two halves meet: the backtester's list of potential pairs
     (backtester.potential_pairs, which reads the settled markets and fills
     the candle cache) and the writer (pair_db.write_pair_data), so pair_db
@@ -782,10 +880,17 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
     hourly rows, size, peak memory, the impossible pairs and the pairs left
     out by reason). Whatever goes wrong is one WARNING and None, and the old
     database, if there is one, is left as it was: a refused build
-    (pair_db.PairDataError: data that cannot make a sound database, or a
-    file SQLite left beside the old one), a list that would make a database
-    with no pair (_unbuildable_reason, checked before anything is written),
-    or any other error.
+    (pair_db.PairDataError: data that cannot make a sound database, a file
+    SQLite left beside the old one, or a build that would keep fewer than
+    config.PAIR_DATA_MIN_KEPT_SHARE of the old file's pairs, the floor
+    _pairs_to_keep works out and the writer checks before its swap, whose
+    WARNING, pair_db.TooFewPairsError's, says to move the old file aside
+    when the pairing rules changed on purpose: with no old file there is no
+    floor), a list
+    that must not be built (_unbuildable_reason, checked before anything is
+    written: no pair, or a candle fill that missed more than
+    config.PAIR_DATA_MAX_FAILED_SHARE of the list's markets), or any other
+    error.
 
     Args:
         hist_client: The signed historical client, for the candle requests
@@ -812,10 +917,22 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
              "candles (the candle cache, filled first)" if use_cache else
              "the settled markets (put together again in full: --no-cache), their hourly "
              "candles (fetched again into the candle cache)")
+    started = time.monotonic()
+    try:
+        # The old file's pair count and the fewest the new one must keep
+        # (None, None with no readable old file: no floor)
+        old_pairs, min_pairs = _pairs_to_keep(out)
+    except Exception as e:
+        logging.warning("Pair database not rebuilt: the old file's pairs could not be counted "
+                        "(%s); the old database, if any, is unchanged",
+                        api_error_summary(e), exc_info=True)
+        return None
+    floor = ("no old file to keep pairs from" if old_pairs is None else
+             f"it must keep at least {min_pairs:,} of the old file's {old_pairs:,} pairs "
+             f"({config.PAIR_DATA_MIN_KEPT_SHARE:.0%}, config.PAIR_DATA_MIN_KEPT_SHARE)")
     logging.info("Pair database: rebuilding %s from every market settled since %s: %s, "
                  "then the file. --no-pair-data skips this; a failure is one WARNING and "
-                 "leaves the old file as it was", out, PAIR_DATA_START_DATE, reads)
-    started = time.monotonic()
+                 "leaves the old file as it was; %s", out, PAIR_DATA_START_DATE, reads, floor)
     try:
         # The writer reads only what it is handed, so the list comes first:
         # every potential pair, with its markets' candles already in the
@@ -827,11 +944,20 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
                             "unchanged", reason)
             return None
         # The whole database, written beside the old one and swapped in
-        # only once complete, from exactly the list's four fields
+        # only once complete, from exactly the list's four fields, and only
+        # when it keeps at least the floor worked out above
         summary = write_pair_data(listed.pairs, listed.candles_for,
                                   series_categories=series_categories,
                                   data_through=listed.data_through, out=out,
-                                  provenance=listed.provenance)
+                                  provenance=listed.provenance, min_pairs=min_pairs)
+    except TooFewPairsError as e:
+        logging.warning("Pair database not rebuilt: the build was refused (%s: %s of the old "
+                        "file's %s pairs, config.PAIR_DATA_MIN_KEPT_SHARE); the old database is "
+                        "unchanged. If the pairing rules changed on purpose and dropped those "
+                        "pairs, move %s aside and run again: with no old file there is no "
+                        "floor", e, f"{config.PAIR_DATA_MIN_KEPT_SHARE:.0%}",
+                        f"{old_pairs:,}", out)
+        return None
     except PairDataError as e:
         logging.warning("Pair database not rebuilt: the build was refused (%s); the old "
                         "database, if any, is unchanged", e)
@@ -859,9 +985,10 @@ def _pair_data_only(*, use_cache: bool, pairs_page: bool) -> None:
     Builds the two clients, reads Kalshi's /series listing and the fee
     multipliers as a full run does, runs _refresh_pair_data and, once the
     database is written, builds the Pairs page from it (unless --no-pair-page).
-    Nothing else: no account read, no sweep, no saved inputs, no backtest page
-    and no Data page. A full run's Pairs page draws its forecast line at the
-    run's own k; this run has none, so the page draws it at the backtest's
+    Nothing else: no account read, no model training, no sweep, no saved
+    inputs, no backtest page and no Data page. A full run's Pairs page draws
+    its forecast line at the run's own k; this run has none, so the page
+    draws it at the backtest's
     default k (config.TIME_SERIES_INTERVAL_PROB_DISCOUNT), which is what a
     full run uses when it is given no --interval-discount.
 
@@ -874,8 +1001,8 @@ def _pair_data_only(*, use_cache: bool, pairs_page: bool) -> None:
             rebuilt, since that is the run's only job; the log says why. A
             Pairs page that cannot be built is one WARNING and no stop.
     """
-    logging.info("Pair database only (--pair-data-only): no account read, no backtest and "
-                 "no backtest page")
+    logging.info("Pair database only (--pair-data-only): no account read, no model "
+                 "training, no backtest and no backtest page")
     # Always the production API: the settled markets and candles exist only there
     hist_client = build_historical_client()
     live_client = build_prod_live_client()
@@ -898,6 +1025,159 @@ def _pair_data_only(*, use_cache: bool, pairs_page: bool) -> None:
         _build_pairs_page(k_reference=TIME_SERIES_INTERVAL_PROB_DISCOUNT)
 
 
+# Why a run trains no model when there is no pair database to train on: the
+# reason run_backtest_sweep is handed, which its model results keep. The
+# first is for a run that did not try to rebuild the database (--no-pair-data);
+# the second for one whose rebuild wrote no file (its WARNING says why)
+_NO_PAIR_DATABASE = "no pair database: run a full backtest without --no-pair-data first"
+_NO_PAIR_DATABASE_WRITTEN = ("no pair database: this run's rebuild did not write one "
+                             "(its WARNING above says why)")
+
+# What main() tells _train_models about the database on disk, in the words of
+# the INFO line before the training: the one this run rebuilt, the old one a
+# refused or failed rebuild kept, or the one --no-pair-data left
+_DATABASE_REBUILT = "the database this run rebuilt"
+_DATABASE_KEPT = "the database from before: this run's rebuild did not replace it"
+_DATABASE_LEFT = "the database as it was: --no-pair-data"
+
+
+def _training_summary(run: model_lab.TrainingRun, minutes: float) -> str:
+    """
+    Say in one line what a training run did, for the log.
+
+    Args:
+        run (model_lab.TrainingRun): What model_lab.train_in_process returned.
+        minutes (float): How long the training took, as this process timed
+            it (the training process's start included), in minutes.
+
+    Returns:
+        str: "Training finished in N.N min: " (a run that reused every model
+            finishes too), then for each kind of model (config.MODEL_KINDS,
+            by its name in config.MODEL_NAMES) the tested months it trained
+            and reused and whether its final model was trained or reused, or
+            why it was not trained, then the tested months, the forecasts
+            this run made (each kind's forecast hourly rows, added up over
+            the kinds, so up to four for one hour), the forecasts file and
+            the training process's peak memory.
+    """
+    kinds = []
+    for kind in config.MODEL_KINDS:
+        name = config.MODEL_NAMES.get(kind, kind)
+        if kind in run.not_trained:
+            kinds.append(f"{name} not trained ({run.not_trained[kind]})")
+            continue
+        final = "trained" if kind in run.finals_trained else "reused"
+        trained = len(run.months_trained.get(kind, ()))
+        kinds.append(f"{name}: {trained} tested {'month' if trained == 1 else 'months'} "
+                     f"trained, {len(run.months_reused.get(kind, ()))} reused, final model "
+                     f"{final}")
+    tested = len(run.tested_months)
+    if not tested:
+        months = "No month tested"
+    elif tested == 1:
+        months = f"1 tested month ({run.tested_months[0]:%Y-%m})"
+    else:
+        months = (f"{tested} tested months ({run.tested_months[0]:%Y-%m} to "
+                  f"{run.tested_months[-1]:%Y-%m})")
+    rows = sum(run.rows_scored.values())
+    forecasts = run.predictions_file or "no file (nothing was tested)"
+    peak = "not reported" if run.peak_mib is None else f"{run.peak_mib:,.0f} MiB"
+    return (f"Training finished in {minutes:.1f} min: {'; '.join(kinds)}. {months}, "
+            f"{rows:,} {'forecast' if rows == 1 else 'forecasts'} made this run (hourly "
+            f"rows, added up over the kinds), forecasts file {forecasts}; peak memory of "
+            f"the training process {peak}")
+
+
+def _train_models(*, database: str) -> model_lab.TrainingRun | str:
+    """
+    Train the models on the pair database on disk, never stopping the run.
+
+    main() calls it on a full run, unless --no-models, after the pair
+    database's rebuild (or its skip) and before the sweep, and hands what it
+    returns to run_backtest_sweep as model_run: a training run there fills
+    the Models tab's results (each trained model and the saved live settings
+    replayed from each tested month, with their forecast scores), and a
+    reason fills them with the saved settings alone and that reason.
+
+    It trains on whatever database is at config.PAIR_DATA_FILE: the one this
+    run rebuilt, the old one a refused or failed rebuild kept, or the one
+    --no-pair-data left as it was (database names which, for the log). The
+    training (model_lab.train_in_process) runs in a separate process, so its
+    memory is given back before the sweep starts, and writes the models
+    folder (config.MODELS_DIR) and its own log (config.MODEL_LAB_LOG_FILE).
+    One INFO line before it and one after it (the time, each kind's months
+    trained and reused, the forecasts file and the peak memory; a WARNING
+    instead when no kind was trained, and a WARNING with the error should
+    that line itself fail to be put together, the run still handed on).
+    With no database file there is no training: one WARNING, and the reason
+    is _NO_PAIR_DATABASE_WRITTEN when this run's rebuild wrote none
+    (database is _DATABASE_KEPT), else _NO_PAIR_DATABASE. A training
+    that fails (the reason train_in_process returns, such as a database it
+    refuses or another training run holding the models folder's lock), or
+    that cannot be started at all (any error from train_in_process itself),
+    is one WARNING, and its one-line reason is returned; the run goes on
+    with its exit code unchanged. Only errors are caught: Ctrl-C still
+    stops the run.
+
+    Args:
+        database (str): Keyword-only. Which database is on disk, in plain
+            words, for the INFO line before the training: _DATABASE_REBUILT,
+            _DATABASE_KEPT or _DATABASE_LEFT.
+
+    Returns:
+        model_lab.TrainingRun | str: The training run, or why there is none
+            (one line, which the sweep's model results keep).
+    """
+    # Read when called, so tests can point them elsewhere
+    db_file, out_dir, log_file = (config.PAIR_DATA_FILE, config.MODELS_DIR,
+                                  config.MODEL_LAB_LOG_FILE)
+    if not db_file.is_file():
+        reason = _NO_PAIR_DATABASE_WRITTEN if database == _DATABASE_KEPT else _NO_PAIR_DATABASE
+        logging.warning("Models not trained: %s (there is no file at %s); the backtest goes "
+                        "on, and its model results keep the reason", reason, db_file)
+        return reason
+    names = ", ".join(config.MODEL_NAMES.get(kind, kind) for kind in config.MODEL_KINDS)
+    logging.info(
+        "Training the %d models (%s) on %s (%s) into %s, in a separate process: on an empty "
+        "models folder this took about 8 minutes for about 3,200 pairs, and a later run "
+        "trains again only the month models whose data or settings changed and the four "
+        "final models whenever the database's last day of data moved (about 1 minute when "
+        "nothing changed); --no-models skips it; progress in %s",
+        len(config.MODEL_KINDS), names, db_file, database, out_dir, log_file)
+    started = time.monotonic()
+    try:
+        # The whole training, in a fresh process whose memory is freed when
+        # it ends; a failure inside it comes back as one line, never raised
+        run = model_lab.train_in_process(db_file, out_dir, log_file=log_file)
+    except Exception as e:
+        logging.warning("Models not trained: the training could not be run (%s); the "
+                        "backtest goes on, and its model results keep the reason",
+                        api_error_summary(e), exc_info=True)
+        return f"the training could not be run: {api_error_summary(e)}"
+    minutes = (time.monotonic() - started) / 60
+    if isinstance(run, str):
+        logging.warning("Models not trained after %.1f min: %s; the backtest goes on, and its "
+                        "model results keep the reason (%s has the details)",
+                        minutes, run, log_file)
+        return run
+    try:
+        summary = _training_summary(run, minutes)
+        trained_any = bool(run.final_models)
+    except Exception as e:
+        # The training itself finished: a run whose fields cannot be read
+        # for the log line is still handed to the sweep, which checks them
+        logging.warning("Training finished in %.1f min, but its summary could not be put "
+                        "together (%s); the backtest goes on with the run as it came back",
+                        minutes, api_error_summary(e), exc_info=True)
+        return run
+    if trained_any:
+        logging.info("%s", summary)
+    else:
+        logging.warning("%s. No kind of model was trained; the model results keep each "
+                        "kind's reason", summary)
+    return run
+
+
 # The modules whose code decides what a backtest simulates: during the run, and
 # again while its dashboard is built, when the lazy families (the size caps,
 # Sell and Rebalance) simulate their cells. With the
@@ -915,7 +1195,7 @@ _DASHBOARD_INPUT_KEYS = frozenset({
     "interval_discount", "period_end",
 })
 
-# The flags that only shape a run (what it fetches, simulates and sizes).
+# The flags that only shape a run (what it fetches, trains, simulates and sizes).
 # --dashboard-only refuses each one left away from its default, since a page
 # rebuilt from a saved run shows that run's own settings; every other option
 # is one a rebuild reads (tests/test_backtest.py checks that the two lists
@@ -935,6 +1215,7 @@ _RUN_ONLY_FLAGS = (
     ("spread_min", "--spread-min"), ("spread_max", "--spread-max"),
     ("no_band_sweep", "--no-band-sweep"),
     ("no_pair_data", "--no-pair-data"), ("pair_data_only", "--pair-data-only"),
+    ("no_models", "--no-models"),
 )
 
 
@@ -1617,7 +1898,9 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     generate_dashboard as the run did, with this command's --sell-workers,
     then rebuilds the Data page from the saved sweep and listing unless
     --no-eda, and the Pairs page from the pair database as it is unless
-    --no-pair-page (_build_pages, as a full run ends).
+    --no-pair-page (_build_pages, as a full run ends). It never trains a
+    model or reads the forecasts file: the Models tab's results are the
+    ones the saved sweep holds.
     Each --no-*-sweep flag drops its lazy family, or for
     --no-category-k-sweep per-category k's results, first (_without_families).
     When the saved results hold per-category k's four runs (and
@@ -2017,6 +2300,20 @@ def _build_parser() -> argparse.ArgumentParser:
              "are still checked for a valid value, then ignored)",
     )
     parser.add_argument(
+        "--no-models", action="store_true",
+        help="Skip training the four models (logit, random forest, XGBoost and a small "
+             "neural network, model_lab.py) on the pair database, and the Models tab's "
+             "replays of them. By default every full run trains them after the pair "
+             "database's rebuild and before the backtest, in a separate process, into the "
+             f"models folder ({config.MODELS_DIRNAME}/ in the repo root), with progress in "
+             f"{config.MODEL_LAB_LOG_FILENAME}: on an empty models folder this took about 8 "
+             "minutes for about 3,200 pairs, and a later run trains again only the month "
+             "models whose data or settings changed and the four final models whenever the "
+             "database's last day of data moved (about 1 minute when nothing changed). A "
+             "failed training is one WARNING, and the backtest goes on, its model results "
+             "keeping the reason. Backtest only: every live run refuses model mode",
+    )
+    parser.add_argument(
         "--dashboard-only", action="store_true",
         help="Rebuild the dashboard from the inputs the last full run saved "
              f"({BACKTEST_SWEEP_FILENAME} in the repo root) instead of running the "
@@ -2049,8 +2346,8 @@ def main() -> None:
     --spread-max, --no-band-sweep, --no-cap-sweep, --no-sell-sweep,
     --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-wait-sweep,
     --no-close-sweep, --no-category-k-sweep, --sell-workers, --no-eda,
-    --no-pair-page, --no-pair-data, --pair-data-only, --dashboard-only,
-    --accept-changed-simulator); with
+    --no-pair-page, --no-pair-data, --pair-data-only, --no-models,
+    --dashboard-only, --accept-changed-simulator); with
     --dashboard-only it
     hands over to _rebuild_dashboard, which rebuilds the page from the saved
     inputs and runs nothing below. Every other flag's value is checked next
@@ -2058,7 +2355,8 @@ def main() -> None:
     and hands over to _pair_data_only, which builds the two clients, reads
     the /series listing and the fee multipliers, rebuilds the pair database,
     builds the Pairs page from it (unless --no-pair-page) and stops (exit 0
-    when the database was written, 1 when not); nothing below runs.
+    when the database was written, 1 when not); nothing below runs, so it
+    never trains a model.
     Otherwise it configures
     logging, constructs historical and live
     Kalshi API clients, works out the starting balance (--balance, or else the
@@ -2067,7 +2365,11 @@ def main() -> None:
     fetch), reads the /series listing and the fee multipliers, rebuilds the
     pair database (_refresh_pair_data; skipped with --no-pair-data, and a
     failure there is one WARNING that changes nothing else in the run),
-    runs the full backtest simulation via run_backtest_sweep(), saves
+    trains the models on the database on disk in a separate process
+    (_train_models; skipped with --no-models; a failure there is one
+    WARNING, the sweep is handed its reason and the exit code stays the
+    same), runs the full backtest simulation via run_backtest_sweep()
+    with that training run as model_run (None with --no-models), saves
     what the dashboard is handed (_save_dashboard_inputs, for a later
     --dashboard-only), and generates
     an interactive HTML dashboard via generate_dashboard() (with the files
@@ -2428,9 +2730,22 @@ def main() -> None:
     if args.no_pair_data:
         logging.info("Pair database: not rebuilt this run (--no-pair-data); %s is left as "
                      "it was", config.PAIR_DATA_FILE)
+        database = _DATABASE_LEFT
+    elif _refresh_pair_data(hist_client, live_client, series_categories=series_categories,
+                            use_cache=use_cache) is None:
+        database = _DATABASE_KEPT
     else:
-        _refresh_pair_data(hist_client, live_client, series_categories=series_categories,
-                           use_cache=use_cache)
+        database = _DATABASE_REBUILT
+    # The models, trained on that database in a separate process (so their
+    # memory is freed before the sweep) for the Models tab's results: a
+    # training run, or the one-line reason there is none. A failure is one
+    # WARNING and the run goes on, its exit code unchanged; --no-models hands
+    # the sweep None, and it then builds no Models tab results at all
+    if args.no_models:
+        logging.info("Models: not trained this run (--no-models)")
+        model_run = None
+    else:
+        model_run = _train_models(database=database)
     result = run_backtest_sweep(
         hist_client=hist_client,
         live_client=live_client,
@@ -2477,7 +2792,10 @@ def main() -> None:
         depth_model=depth_model,
         # Each series' fee multiplier (carried only)
         fee_multipliers=fee_multipliers,
-    )  # returns BacktestSweep — primary point, one point per swept k and the calibration, plus the band-sweep payload (scenarios, calibrations_by_band) and the tier-floors-off family (tier_off_scenarios, tier_off_calibrations_by_band) unless --no-band-sweep, the lazy size-cap sweeps (cap_sweep, and tier_off_cap_sweep with the band sweep) unless --no-cap-sweep, the lazy sell and Rebalance families (sell_sweep, rebalance_sweep) unless --no-sell-sweep / --no-rebalance-sweep, the lazy other "Skip if closing within" choices (close_sweep) unless --no-close-sweep, and per-category k's results (category_k) unless --no-category-k-sweep or no table could be built
+        # The training run (or why there is none; None with --no-models): the
+        # Models tab's replays of each trained model and the saved settings
+        model_run=model_run,
+    )  # returns BacktestSweep — primary point, one point per swept k and the calibration, plus the band-sweep payload (scenarios, calibrations_by_band) and the tier-floors-off family (tier_off_scenarios, tier_off_calibrations_by_band) unless --no-band-sweep, the lazy size-cap sweeps (cap_sweep, and tier_off_cap_sweep with the band sweep) unless --no-cap-sweep, the lazy sell and Rebalance families (sell_sweep, rebalance_sweep) unless --no-sell-sweep / --no-rebalance-sweep, the lazy other "Skip if closing within" choices (close_sweep) unless --no-close-sweep, and per-category k's results (category_k) unless --no-category-k-sweep or no table could be built, and the Models tab's results (models) unless --no-models
     # What the dashboard is handed, saved before the page is built, so
     # --dashboard-only can rebuild the page (or finish a build that stopped)
     # without running the backtest again. period_end is the window's last day,

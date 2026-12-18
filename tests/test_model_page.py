@@ -1018,8 +1018,13 @@ class TestLowerSections:
             assert [c.text for c in row[1:3]] == ["", ""]
             assert all(c.text for c in row[3:])
 
-    def test_a_list_longer_than_twenty_is_cut_at_twenty(self, tmp_path):
+    def test_a_list_longer_than_twenty_is_cut_at_twenty(self, tmp_path, monkeypatch):
         results = fx.model_results(saved="band")
+        # The results' shape check now refuses a list of more than
+        # config.MODEL_IMPORTANCE_TOP columns, so lift its limit (the backtester
+        # binds the figure by value, so its own binding is patched) to hand the
+        # page a longer list than any real results hold
+        monkeypatch.setattr(backtester, "MODEL_IMPORTANCE_TOP", 25)
         names = [f"column_{n:02d}" for n in range(25)]
         results.importance["logit"] = tuple((n, 0.04 - 0.001 * i) for i, n in enumerate(names))
         assert not backtester.model_results_problems(results)

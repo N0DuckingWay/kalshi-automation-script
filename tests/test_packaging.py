@@ -1,17 +1,20 @@
 """
 File: test_packaging.py
 Author: Zachary Hoffman
-Last edited by: Zachary Hoffman
+Last edited by: Claude
 
 Purpose:
     Offline tests that pin pyproject.toml's explicit setuptools package
-    discovery. Without it, setuptools' flat-layout auto-discovery treats every
+    discovery, and the model libraries it installs. Without the discovery
+    table, setuptools' flat-layout auto-discovery treats every
     top-level directory whose name is a Python identifier as a candidate
     package, and a checkout that has run a backtest also holds backtest_cache/
     at the root — so the documented `pip install -e ".[dev]"` refused to build
     ("Multiple top-level packages discovered in a flat-layout") on exactly the
     machines that run backtests, while CI, whose fresh checkout has no cache,
-    never saw it.
+    never saw it. The model libraries (scikit-learn, and XGBoost as the
+    CPU-only xgboost-cpu package on Linux, where CI runs) are what
+    model_lab.py trains with.
 
 Dependencies:
     Reads pyproject.toml with the stdlib tomllib and exercises
@@ -67,3 +70,17 @@ class TestExplicitPackageDiscovery:
         )
 
         assert sorted(found) == ["kalshi_betting", "kalshi_betting.sub"]
+
+
+class TestModelLibraries:
+    """pyproject.toml installs the libraries model_lab.py trains with, the CPU-only XGBoost on Linux."""
+
+    def test_scikit_learn_and_xgboost_for_each_platform(self):
+        dependencies = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))["project"][
+            "dependencies"]
+        assert "scikit-learn>=1.6" in dependencies
+        assert "xgboost>=2.1; sys_platform != 'linux'" in dependencies
+        assert "xgboost-cpu>=2.1; sys_platform == 'linux'" in dependencies
+        # One XGBoost package on each platform, never both
+        assert [line for line in dependencies if line.startswith("xgboost")] == [
+            "xgboost>=2.1; sys_platform != 'linux'", "xgboost-cpu>=2.1; sys_platform == 'linux'"]

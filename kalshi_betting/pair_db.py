@@ -1,7 +1,7 @@
 """
 File: pair_db.py
 Author: Zachary Hoffman
-Last edited by: Zachary Hoffman
+Last edited by: Claude
 
 Purpose:
     The pair database's tables, its writer and its read-only reader. The
@@ -32,7 +32,10 @@ Purpose:
     database from a list of potential pairs (PotentialPair, two PotentialLeg
     records each) and a way to read each contract's cached candles, through
     the same two steps, into a temporary file that takes the old database's
-    place only once it is complete.
+    place only once it is complete, and only when it keeps the fewest pairs
+    its caller asks for (min_pairs; a build under it raises
+    TooFewPairsError). stored_pair_count counts the pairs a database holds,
+    through open_read_only.
 
 Dependencies:
     Imports config (PAIR_DATA_FILE, PAIR_DATA_FORMAT, PAIR_DATA_START_DATE
@@ -44,8 +47,12 @@ Dependencies:
     backtester (PotentialLeg and PotentialPair, which potential_pairs
     builds its list of), backtest (whose _refresh_pair_data hands that list
     to write_pair_data on every full backtest run, the one place the two
-    meet), pair_page (which opens a database with open_read_only),
-    tests/pair_data_fixture.py and the tests.
+    meet, with the fewest pairs to keep, worked out from stored_pair_count
+    on the old file), pair_page (which opens a database with open_read_only),
+    model_lab (which opens one with open_read_only to train the models, and
+    reads the meta key of the model input columns,
+    MODEL_INPUT_COLUMNS_KEY), tests/pair_data_fixture.py,
+    tests/model_lab_fixture.py and the tests.
 
 Notes:
     Every pair has exactly one row in pair_onehot, the impossible pairs
@@ -105,6 +112,16 @@ from . import config, memory_use, pair_features
 
 class PairDataError(Exception):
     """A pair database cannot be used: missing, damaged, or not of this format."""
+
+
+class TooFewPairsError(PairDataError):
+    """
+    A build was refused because it would store fewer pairs than its caller's floor (min_pairs).
+
+    A PairDataError like the others, so a caller that catches those catches
+    this too; its own class lets a backtest run say how the floor was set
+    and how to get past it.
+    """
 
 
 # The meta table's key for the database's format, which open_read_only reads
@@ -841,9 +858,10 @@ def open_read_only(path: Path | str | None = None) -> sqlite3.Connection:
     or write-ahead log left beside it, or a file in write-ahead-log mode, is
     refused (_refuse_unsafe_file): SQLite may treat a file left beside it as
     part of the database, and opening a file in write-ahead-log mode
-    creates files beside it. The Pairs page (pair_page.build_pair_page) opens
-    the database with it, and the tests (tests/test_pair_db.py) open the test
-    database with it.
+    creates files beside it. The Pairs page (pair_page.build_pair_page) and
+    model training (model_lab) open the database with it, and the tests
+    (tests/test_pair_db.py and tests/test_model_lab.py among them) open
+    test databases with it.
 
     Args:
         path (Path | str | None): The database file. None (the default)
@@ -886,6 +904,36 @@ def open_read_only(path: Path | str | None = None) -> sqlite3.Connection:
         conn.close()
         raise
     return conn
+
+
+def stored_pair_count(path: Path | str) -> int | None:
+    """
+    Count the pairs a pair database holds, the impossible ones included.
+
+    A backtest run's rebuild calls it on the old file before it writes the
+    new one, to work out the fewest pairs the new file must keep
+    (config.PAIR_DATA_MIN_KEPT_SHARE of these). It opens the file with
+    open_read_only, so it never changes the file, and counts the rows of its
+    pairs table.
+
+    Args:
+        path (Path | str): The database file.
+
+    Returns:
+        int | None: How many pairs it holds. Returns None if there is no
+            file there, or it cannot be opened or read as a pair database of
+            this format (open_read_only's refusals, or a failed count).
+    """
+    try:
+        conn = open_read_only(path)
+    except PairDataError:
+        return None
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM pairs").fetchone()[0])
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
 
 
 def _whole_seconds(value: object) -> bool:
@@ -1769,7 +1817,8 @@ def write_pair_data(pairs: Iterable[PotentialPair],
                     candles_for: Callable[[str], list[dict] | None], *,
                     series_categories: Mapping[str, tuple[str, tuple[str, ...]]],
                     data_through: date, out: Path,
-                    provenance: Mapping[str, str | int]) -> PairDataSummary:
+                    provenance: Mapping[str, str | int],
+                    min_pairs: int | None = None) -> PairDataSummary:
     """
     Write a whole pair database from a list of potential pairs, and put it in
     place of the old one only once it is complete.
@@ -1809,6 +1858,14 @@ def write_pair_data(pairs: Iterable[PotentialPair],
     handed have a recorded close later than their settlement
     (_closes_after_settlement; no row of their pairs is from after it).
 
+    With min_pairs given, a build that stores fewer pairs than that is
+    refused as soon as every pair is written, before the rest of the file is
+    built and so before the swap: the temporary file is removed and the old
+    database is left as it was. A backtest run hands it
+    config.PAIR_DATA_MIN_KEPT_SHARE of the old file's pairs, so a rebuild
+    that lost many of them (Kalshi failing part of the candle fill, say)
+    never replaces a good database.
+
     Args:
         pairs (Iterable[PotentialPair]): The potential pairs, in the raw
             list's order; the first of two that name the same contracts is kept.
@@ -1823,6 +1880,9 @@ def write_pair_data(pairs: Iterable[PotentialPair],
         provenance (Mapping[str, str | int]): The meta values the writer
             cannot work out, keyed by exactly PROVENANCE_KEYS: text or whole
             numbers.
+        min_pairs (int | None): Keyword-only. The fewest pairs the new
+            database must hold (the impossible ones count), 0 or more; None
+            (the default) sets no floor.
 
     Returns:
         PairDataSummary: What was written.
@@ -1832,14 +1892,17 @@ def write_pair_data(pairs: Iterable[PotentialPair],
             its kind, a mistake in the call itself: a pair that is not a
             PotentialPair, provenance with other keys or values, a
             data_through that is not exactly a date, a series_categories
-            that is not a mapping, or a size in config.py below 1.
+            that is not a mapping, a min_pairs that is not None or a whole
+            number of 0 or more, or a size in config.py below 1.
         PairDataError: If the build is refused because the data cannot make
             a sound database: before anything is written, two different
             records of one contract, or a contract's open, close or
             settlement time after the end of data_through's UTC day; during
             the build, candles_for giving something other than a list of
-            candles or None, or a series' entry in series_categories that is
-            not (category, tags); or if a "-journal", "-wal" or "-shm" file
+            candles or None, a series' entry in series_categories that is
+            not (category, tags), or fewer pairs stored than min_pairs
+            (TooFewPairsError, a PairDataError); or
+            if a "-journal", "-wal" or "-shm" file
             sits beside out (checked before the build and again just before
             the swap), SQLite will not turn the temporary file's journal
             off, or the one-hot columns would make a view wider than SQLite
@@ -1859,6 +1922,10 @@ def write_pair_data(pairs: Iterable[PotentialPair],
         raise ValueError(f"data_through must be a date, not {data_through!r}")
     if not isinstance(series_categories, Mapping):
         raise ValueError("series_categories must be a mapping of series to (category, tags)")
+    if min_pairs is not None and not (isinstance(min_pairs, int)
+                                      and not isinstance(min_pairs, bool) and min_pairs >= 0):
+        raise ValueError(f"min_pairs must be None or a whole number of 0 or more, not "
+                         f"{min_pairs!r}")
     provenance_text = _checked_provenance(provenance)
     _refuse_unsound_records(listed, data_through)
     cache_size = _checked_size("PAIR_DATA_LEG_CACHE_SIZE")
@@ -1891,6 +1958,14 @@ def write_pair_data(pairs: Iterable[PotentialPair],
         stored = _write_pairs(conn, ordered, _LegCache(candles_for, cache_size),
                               series_categories, left_out)
         conn.commit()
+        # Every pair is written, so the count is final: a build that lost
+        # too many of the old file's pairs stops here, and the handler below
+        # removes the temporary file
+        if min_pairs is not None and len(stored.pairs) < min_pairs:
+            kept = len(stored.pairs)
+            raise TooFewPairsError(
+                f"the new database would hold {kept:,} {'pair' if kept == 1 else 'pairs'}, "
+                f"fewer than the {min_pairs:,} it must keep")
         onehot = _onehot_columns(stored)
         finish_layout(conn, onehot)
         _write_onehot_rows(conn, onehot, stored)

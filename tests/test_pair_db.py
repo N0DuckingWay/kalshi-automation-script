@@ -54,8 +54,10 @@ Purpose:
     and a cache of two drops the contract used longest ago; a failure part
     way (an error or an interrupt), the rename failing, a journal,
     write-ahead log or shared-memory file beside the database, too many
-    one-hot columns, candles or a series entry of the wrong kind leaves
-    the old database untouched and nothing else behind, no journal is
+    one-hot columns, candles or a series entry of the wrong kind, and a
+    build that would keep fewer pairs than its min_pairs (a build keeping
+    exactly that many is swapped in), leave the old database untouched and
+    nothing else behind, no journal is
     written during the build, and the new file is in SQLite's ordinary
     mode; a temporary file (and journal) that a build process which has
     ended left behind is removed, one whose process still runs is kept,
@@ -877,6 +879,32 @@ _FIXTURE_SERIES = {c.series: (c.category, c.tags) for c in fx.CONTRACTS
 # 2025-03-01 00:00 UTC, in Unix seconds: the start of the hand-made contracts
 _T = 1_740_787_200
 _HOUR = 3_600
+
+
+class TestStoredPairCount:
+    """stored_pair_count counts a database's pairs through the read-only
+    reader, and gives None for no file or one the reader refuses."""
+
+    def test_it_counts_the_test_database_s_pairs(self, pair_data_db):
+        # Its four pairs, the impossible one among them
+        assert pair_db.stored_pair_count(pair_data_db) == len(fx.PAIRS) == 4
+
+    def test_no_file_is_none(self, tmp_path):
+        assert pair_db.stored_pair_count(tmp_path / "missing.sqlite") is None
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_file_that_is_not_a_pair_database_is_none(self, tmp_path):
+        path = tmp_path / "db.sqlite"
+        path.write_bytes(b"not a database")
+        assert pair_db.stored_pair_count(path) is None
+        assert path.read_bytes() == b"not a database"
+
+    def test_it_never_changes_the_file(self, pair_data_db):
+        before, folder = pair_data_db.read_bytes(), _folder(pair_data_db)
+        pair_db.stored_pair_count(pair_data_db)
+        # The same bytes, and nothing written beside it
+        assert pair_data_db.read_bytes() == before
+        assert _folder(pair_data_db) == folder
 
 
 def _leg_of(contract: fx.Contract) -> pair_db.PotentialLeg:
@@ -1777,6 +1805,44 @@ class TestWriterSafeSwap:
         assert path.read_bytes() == before
         assert _folder(path) == [path.name]
 
+    def test_a_build_that_keeps_too_few_pairs_is_refused(self, old):
+        # The test database's contracts make its 4 pairs again: one short of
+        # a floor of 5, so the old file stays and the temporary one goes
+        path, before = old
+        with pytest.raises(pair_db.TooFewPairsError,
+                           match="would hold 4 pairs, fewer than the 5 it must keep"):
+            pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
+                                    series_categories=_FIXTURE_SERIES,
+                                    data_through=_DATA_THROUGH, out=path,
+                                    provenance=_PROVENANCE, min_pairs=5)
+        assert path.read_bytes() == before
+        assert _folder(path) == [path.name]
+        # A PairDataError like the writer's other refusals, so a caller that
+        # catches those catches this one too
+        assert issubclass(pair_db.TooFewPairsError, pair_db.PairDataError)
+
+    def test_the_floor_refusal_writes_its_counts_with_thousands_separators(self, old):
+        path, before = old
+        with pytest.raises(pair_db.TooFewPairsError,
+                           match="would hold 4 pairs, fewer than the 2,889 it must keep"):
+            pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
+                                    series_categories=_FIXTURE_SERIES,
+                                    data_through=_DATA_THROUGH, out=path,
+                                    provenance=_PROVENANCE, min_pairs=2_889)
+        assert path.read_bytes() == before
+
+    @pytest.mark.parametrize("floor", [4, 0, None])
+    def test_a_build_that_keeps_enough_pairs_is_swapped_in(self, old, floor):
+        # Exactly the floor, a floor of 0 and no floor all swap the new file in
+        path, before = old
+        summary = pair_db.write_pair_data(_fixture_pairs(), _fixture_candles_for(),
+                                          series_categories=_FIXTURE_SERIES,
+                                          data_through=_DATA_THROUGH, out=path,
+                                          provenance=_PROVENANCE, min_pairs=floor)
+        assert summary.pairs == 4
+        assert pair_db.stored_pair_count(path) == 4
+        assert _folder(path) == [path.name]
+
     @pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm"])
     def test_a_file_sqlite_left_beside_the_database_stops_the_build(self, old, suffix):
         path, before = old
@@ -1977,6 +2043,7 @@ class TestWriterRefusesBadInput:
         {"provenance": {**_PROVENANCE, "grouped_records": 2.5}},
         {"provenance": {**_PROVENANCE, "corpus_assembled_at": None}},
         {"series_categories": [("KXBTCREACH", ("Crypto", ()))]},
+        {"min_pairs": -1}, {"min_pairs": True}, {"min_pairs": 2.0}, {"min_pairs": "4"},
     ])
     def test_an_argument_of_the_wrong_kind(self, tmp_path, change):
         arguments = {"pairs": _fixture_pairs(), "series_categories": _FIXTURE_SERIES,

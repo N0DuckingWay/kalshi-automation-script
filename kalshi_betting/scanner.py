@@ -1295,6 +1295,30 @@ class CandidatePair:
             (the sizer then has no unwind check; validate_pair_price reads
             the book again before every order and always checks); () means
             the book holds no sellers, which leaves no size to buy.
+        model_p (float | None): In model mode (config.LiveSettings.model),
+            the pinned model's chance that this pair pays; None when the
+            pair has not been scored, which is always so with model mode off
+            (config.pair_interval_discount refuses a score then). The sizer
+            prices the pair at it (strategy.pair_k hands it to
+            pair_interval_discount, which gives the k at which the forecast
+            equals it), and a pair in model mode without one is not sized.
+            Only the backtest's model replays set it (backtester's
+            _candidate_pair, the model's forecast for the pair that day);
+            no live code does, since every live run refuses model mode.
+            Enrichment and compute_trade copy it through dc_replace, so it
+            reaches spec.pair.
+        top_asks (tuple | None): The four asks at the tops of the two order
+            books enrichment read, in dollars, in this order: market A's
+            YES ask, A's NO ask (1.0 when A's book has no YES bid), market
+            B's YES ask, B's NO ask: exactly the four quotes enrichment hands
+            config.time_series_mid_spread for mid_spread, written in the same
+            step. None before enrichment, and on a pair whose later book has
+            no YES ask. Nothing reads them yet: they are kept for model
+            mode's 2-cent check of a pair before it is bought on a model's
+            score (config.quotes_held, against the quotes the model scored
+            the pair at), which must read these tops, never pA and nB
+            (average fills over the book) or nA (the finder's quote from the
+            start of the run).
     """
     market_a: Any           # EARLIER contract (close_time, or STATED deadline for a DR-73 ladder)
     market_b: Any           # the later one, by the same ordering
@@ -1338,6 +1362,14 @@ class CandidatePair:
     # sizer then has no unwind check; validate_pair_price always re-reads it);
     # () = no sellers, so no size fits.
     unwind_levels: tuple[tuple[float, float], ...] | None = None
+    # In model mode, the pinned model's chance that the pair pays; None when
+    # not scored (always so with model mode off). Read by strategy.pair_k
+    model_p: float | None = None
+    # The tops of both books as enrichment read them, (A's YES ask, A's NO
+    # ask, B's YES ask, B's NO ask) in dollars: the four quotes of its mid
+    # spread. None before enrichment. Read by nothing yet: kept for model
+    # mode's 2-cent check of a purchase (config.quotes_held)
+    top_asks: tuple[float, float, float, float] | None = None
 
 
 def leg_sides(pair_type: str) -> tuple[str, str]:
@@ -7278,7 +7310,9 @@ def _enrich_pair(
     accepts. Once a time-series pair is priced and the later book has a YES
     ask, it also records the mid spread at the tops of both books
     (CandidatePair.mid_spread, config.time_series_mid_spread), the input the
-    sizer's forecast reads, whether or not a check then refuses the pair.
+    sizer's forecast reads, and the four asks it read it from
+    (CandidatePair.top_asks: the earlier market's YES ask and NO ask, then
+    the later market's), whether or not a check then refuses the pair.
     The mid spread reads the best level of all four sides of the two books (a
     side is one market's YES bids or its NO bids), each at half weight and at
     whatever quantity rests there: the two the legs buy from, and the two
@@ -7539,6 +7573,10 @@ def _enrich_pair(
         # the one definition)
         leg_updates["mid_spread"] = time_series_mid_spread(
             yes_ask_a, no_ask_a, ref_yes, no_levels[0][0])
+        # The same four asks, in the same order, kept on the pair for model
+        # mode's 2-cent check of a purchase (config.quotes_held), which must
+        # compare the tops of the books, never the average fills
+        leg_updates["top_asks"] = (yes_ask_a, no_ask_a, ref_yes, no_levels[0][0])
     if new_tradeable:
         # How many NO contracts the later market's YES asks could buy back
         # within the unwind's loss cap at the most this pair could buy (cap

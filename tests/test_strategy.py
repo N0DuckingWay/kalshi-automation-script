@@ -12,6 +12,7 @@ import inspect
 import itertools
 import json
 import logging
+import math
 import random
 import re
 import sys
@@ -99,7 +100,8 @@ def make_pair(
     a contract pair costs $0.70 and the mid spread is 0.30.
 
     nB is set as a real float (never left to MagicMock auto-vivification):
-    scanner.leg_prices reads it directly for time-series pairs.
+    scanner.leg_prices reads it directly for time-series pairs. model_p, the
+    model's score, is None, as on a pair with model mode off.
 
     nA defaults to 1 - pA for time_series, so market A's quotes are a book with
     no width, and to 0.20 for any other type (a pair the sizer refuses before
@@ -122,6 +124,9 @@ def make_pair(
     pair.tradeable = tradeable
     pair.pair_type = pair_type
     pair.max_contracts = max_contracts
+    # No model score, as a pair carries with model mode off: a mock's own
+    # attribute would read as a score, which the k rule refuses then
+    pair.model_p = None
     pair.canonical_title = "test pair"
     now = datetime.now(UTC)
     pair.market_a.close_time = now + timedelta(days=15)
@@ -2028,7 +2033,9 @@ def _pair_k_problems(source: str) -> list[str]:
     _holds_kelly_share to _evaluate_size, and _evaluate_size to the
     forecast, _kelly_p_at(pair, k). pair_k reads the one rule for a pair's k,
     pair_interval_discount(settings, getattr(pair, "category", None),
-    pair_mid_spread(pair)), and _kelly_p prices at its k too. The module
+    pair_mid_spread(pair), model_p=getattr(pair, "model_p", None)), at the
+    pair's own category, mid spread and model score, and _kelly_p prices at
+    its k too. The module
     reads no run's k (settings.interval_discount): the one interval_discount
     it reads is the spec's, in _spec_at_count, the k the spec was sized at.
 
@@ -2092,9 +2099,9 @@ def _pair_k_problems(source: str) -> list[str]:
         problems.append("_evaluate_size does not forecast at its k")
     if unparsed(_def_named(source, "pair_k"), "pair_interval_discount") != [
             "pair_interval_discount(settings, getattr(pair, 'category', None), "
-            "pair_mid_spread(pair))"]:
-        problems.append("pair_k does not read the one rule at the pair's category and "
-                        "mid spread")
+            "pair_mid_spread(pair), model_p=getattr(pair, 'model_p', None))"]:
+        problems.append("pair_k does not read the one rule at the pair's category, "
+                        "mid spread and model score")
     kelly_p = _def_named(source, "_kelly_p")
     if (unparsed(kelly_p, "pair_k") != ["pair_k(pair, settings)"] or binds_k(kelly_p) != 1
             or unparsed(kelly_p, "_kelly_p_at") != ["_kelly_p_at(pair, k)"]):
@@ -2129,15 +2136,20 @@ def _series_listing_problems(source: str) -> list[str]:
     Check that backtester.py hands Kalshi's /series listing on and never loads or reads it itself.
 
     Per-category k files each k-hat observation by historical.listed_category,
-    the rule live runs file a pair's category by, so the listing reaches the
-    backtester under the name series_categories. The rules:
+    the rule live runs file a pair's category by, and the Models tab's
+    replays drop the trades the saved live defaults exclude, filing each by
+    historical.series_labels as the Backtest tab's filter reads it, so the
+    listing reaches the backtester under the name series_categories. The
+    rules:
     - Every use of that name hands the whole listing on, as one argument of
       a call, to a parameter of that same name: of a function or class
       defined in backtester.py (a class through its __init__), of such a
-      function bound by functools.partial (by keyword), or of
-      historical.listed_category, the one historical function it may reach.
-      The only other use allowed is a test of it being missing or empty:
-      not series_categories, series_categories is None or is not None.
+      function bound by functools.partial (by keyword), of
+      historical.listed_category, or of historical.series_labels from
+      _without_excluded alone (the Models tab's exclusion filter): the two
+      historical functions it may reach. The only other use allowed is a
+      test of it being missing or empty: not series_categories,
+      series_categories is None or is not None.
     - Every function that takes the listing hands it on at least once, so
       none takes it only to file by something else.
     - What a call hands to a parameter of that name is that name, or None
@@ -2149,9 +2161,9 @@ def _series_listing_problems(source: str) -> list[str]:
       an attribute named keywords, where a functools.partial keeps what it
       was handed by keyword.
     - Nothing in the module hides a function or class that takes the
-      listing, or listed_category (a nested def, a parameter, an import or
-      an assignment of the same name), so a call by name reaches the
-      definition this check reads.
+      listing, listed_category or series_labels (a nested def, a parameter,
+      an import or an assignment of the same name), so a call by name
+      reaches the definition this check reads.
     - No name through which historical loads the listing appears
       (_SERIES_LISTING_LOADERS).
     - At least one call hands it to listed_category.
@@ -2176,11 +2188,15 @@ def _series_listing_problems(source: str) -> list[str]:
            if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
     filing_import = [alias for node in tree.body
                      if isinstance(node, ast.ImportFrom) and node.module == "historical"
-                     for alias in node.names if alias.name == "listed_category"]
+                     for alias in node.names if alias.name in ("listed_category", "series_labels")]
     from_historical = {alias.asname or alias.name for node in tree.body
                        if isinstance(node, ast.ImportFrom) and node.module == "historical"
                        for alias in node.names}
     filing_parameters = list(inspect.signature(historical.listed_category).parameters)
+    # The other filing rule the listing may reach, and the one function that
+    # may hand it there: the Models tab's exclusion filter
+    labels_parameters = list(inspect.signature(historical.series_labels).parameters)
+    labels_filer = "_without_excluded"
 
     def parameters(node: ast.AST) -> tuple[list[str], set[str]]:
         """A function's positional parameters (a class's __init__'s, after
@@ -2198,7 +2214,14 @@ def _series_listing_problems(source: str) -> list[str]:
     # The module's functions and classes that take the listing, and the filing
     # rule: a call to one by name must reach the definition read here
     takers = {name for name, node in own.items() if listing in parameters(node)[1]}
-    hidden = takers | {"listed_category"}
+    hidden = takers | {"listed_category", "series_labels"}
+
+    def enclosing(node: ast.AST) -> str | None:
+        """The name of the module-level function or class a node sits in;
+        None at the module's top level."""
+        while parents.get(node) is not None and parents[node] is not tree:
+            node = parents[node]
+        return getattr(node, "name", None)
 
     def handoff_problem(call: ast.Call, position: int | None, keyword: str | None) -> str | None:
         """Why handing the listing to this call (at this position, or by this
@@ -2212,13 +2235,20 @@ def _series_listing_problems(source: str) -> list[str]:
                 bound = keyword if keyword in named else None
             return None if bound == listing else f"hands the listing to {callee} as {bound}"
         if callee in from_historical:
-            if callee != "listed_category":
+            if callee == "series_labels" and enclosing(call) == labels_filer:
+                rule_parameters = labels_parameters
+            elif callee == "series_labels":
+                return (f"hands the listing to historical's series_labels from "
+                        f"{enclosing(call)}, not {labels_filer}")
+            elif callee == "listed_category":
+                rule_parameters = filing_parameters
+            else:
                 return f"hands the listing to historical's {callee}"
             if position is not None:
-                bound = filing_parameters[position] if position < len(filing_parameters) else None
+                bound = rule_parameters[position] if position < len(rule_parameters) else None
             else:
                 bound = keyword
-            return None if bound == listing else f"hands the listing to listed_category as {bound}"
+            return None if bound == listing else f"hands the listing to {callee} as {bound}"
         if callee == "functools.partial":
             target = ast.unparse(call.args[0]) if call.args else None
             if keyword == listing and target in own and listing in parameters(own[target])[1]:
@@ -2234,6 +2264,8 @@ def _series_listing_problems(source: str) -> list[str]:
             positional = parameters(own[callee])[0]
         elif callee == "listed_category":
             positional = filing_parameters
+        elif callee == "series_labels":
+            positional = labels_parameters
         elif (callee == "functools.partial" and call.args
               and ast.unparse(call.args[0]) in takers):
             # The partial's first argument is the function; the rest bind its
@@ -3267,6 +3299,7 @@ class TestTimeSeriesKellyParity:
             assert len([f for f in found if f[0] == name]) == len(every_call), name
             assert mids_in_defs == len(every_mid), name
         assert sorted(found) == [("backtester", "_in_between_forecast"),
+                                 ("backtester", "_saved_forecasts"),
                                  ("backtester", "_simulate_at_discount"),
                                  ("config", "held_pair_win_prob"),
                                  ("dashboard", "_kelly_fraction"),
@@ -3290,12 +3323,19 @@ class TestTimeSeriesKellyParity:
             # it in the band of their mid spread)
             ("config", "held_pair_kelly_prob"): [["yes_ask_a", "no_ask_a", "yes_ask_b",
                                                    "no_ask_b"]],
+            # Model mode's 2-cent test works out each side's mid spread from
+            # its own four asks, in the same order
+            ("config", "quotes_held"): [["yes_a", "no_a", "yes_b", "no_b"]],
             # A live Kelly trim's line names the k it read, in the band of the
             # mid spread of the four asks it hands held_pair_kelly_prob (each
             # 1 minus the other side's best bid), in the same order
             ("seller", "_trim_one"): [["1.0 - no_bid_a", "1.0 - yes_bid_a", "1.0 - no_bid_b",
                                        "1.0 - yes_bid_b"]],
             ("backtester", "_simulate_at_discount"): [["pA", "nA", "pB", "nB"]],
+            # The Models tab scores the saved settings' forecast at each
+            # scored hour's four asks as the pair database holds them (the
+            # NO asks as the candles store them, as the Kelly gate reads them)
+            ("backtester", "_saved_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
             ("backtester", "_interval_calibration"): [["entry['pA']", "entry['nA']",
                                                         "entry['pB']", "entry['nB']"]],
             ("dashboard", "_kelly_fraction"): [["pA", "nA", "pB", "nB"]],
@@ -3346,7 +3386,8 @@ class TestTimeSeriesKellyParity:
         spec_k = "        interval_discount=k,\n"
         read = "    k = pair_k(pair, settings)\n    if k is None:\n"
         rule = ('    return pair_interval_discount(settings, getattr(pair, "category", None),\n'
-                "                                  pair_mid_spread(pair))\n")
+                '                                  pair_mid_spread(pair), '
+                'model_p=getattr(pair, "model_p", None))\n')
         step = ("        sized = _evaluate_size(pair, levels, mid, portfolio_value_cents, "
                 "settings,\n                               k=k, cash_cents=cash_cents)\n")
         check = "settings, k=k, cash_cents=cash_cents),"
@@ -3377,6 +3418,10 @@ class TestTimeSeriesKellyParity:
             "a rule that ignores the table": source.replace(rule, f"    return {run_k}\n"),
             "a rule read at no category": source.replace(
                 rule, rule.replace('getattr(pair, "category", None)', "None")),
+            "a rule read at no model score": source.replace(
+                rule, rule.replace('model_p=getattr(pair, "model_p", None)', "model_p=None")),
+            "a rule read with no model score at all": source.replace(
+                rule, rule.replace(', model_p=getattr(pair, "model_p", None)', "")),
             "a size checked at the run's k": source.replace(
                 step, step.replace("k=k,", f"k={run_k},")),
             "the refusal check at the run's k": source.replace(
@@ -3424,8 +3469,13 @@ class TestTimeSeriesKellyParity:
 
         assert bound("pair_k") == [
             "None if monday_settings is None else pair_interval_discount(monday_settings, "
-            "kalshi_category, spread)"]
+            "kalshi_category, spread, model_p=model_p)"]
         assert bound("monday_settings") == ["settings_on(entry_date)"]
+        # ... and in a model replay at the model's forecast for the pair that
+        # day, read through the replay's one lookup (None with no model)
+        assert bound("model_p") == [
+            "None if model is None else forecast_on('a day priced', mA['ticker'], "
+            "mB['ticker'], entry_date)"]
         assert bound("kalshi_category") == ["_record_category(entry, series_categories)"]
         assert _function_calls(backtester, "_record_category", "listed_category")
 
@@ -3985,9 +4035,11 @@ class TestTimeSeriesKellyParity:
             assert not _calls_to(defs[caller], "_extract_pairs"), caller
             assert not _calls_to(defs[caller], "_group_by_normalized_title"), caller
         # ... and nothing in the backtester names the same-title search, its
-        # close gate, its sport and competition check, the series_labels
-        # filing that check read the /series listing through, or the
-        # listing's loader
+        # close gate, its sport and competition check or the listing's
+        # loader; the series_labels filing that check read the /series
+        # listing through is named by one function alone, the Models tab's
+        # exclusion filter (_without_excluded), which files each replayed
+        # trade as the Backtest tab's filter reads it
         named = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Name):
@@ -4005,21 +4057,27 @@ class TestTimeSeriesKellyParity:
         assert "_extract_pairs" in named and "_group_by_normalized_title" in named
         for gone in ("_group_by_exact_title", "_st_group_key", "closes_apart",
                      "close_gap_bound_text", "labels_differ", "competitions_differ",
-                     "load_event_competitions", "series_labels",
-                     "load_series_categories"):
+                     "load_event_competitions", "load_series_categories"):
             assert gone not in named, gone
+        naming_labels = {node.name for node in tree.body
+                         if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                         and any(isinstance(n, ast.Name) and n.id == "series_labels"
+                                 for n in ast.walk(node))}
+        assert naming_labels == {"_without_excluded"}
         # Kalshi's /series listing (series_categories) is in the backtester
-        # for one reason: per-category k files each k-hat observation by
+        # for two reasons: per-category k files each k-hat observation by
         # historical.listed_category, the rule live runs file a pair's
         # category by, so a backtest candidate counts in the table row a
-        # live pair of its series reads. The backtester never loads it (no
-        # name historical loads it through appears here: it is handed in)
-        # and never reads it itself: every use hands the whole listing on,
-        # under the same name, to a function of this module or to
-        # listed_category, the one historical function it reaches, or tests
-        # it for being missing or empty; every function that takes it hands
-        # it on, and no call hands a listing made up on the spot
-        # (_series_listing_problems)
+        # live pair of its series reads; and the Models tab's replays drop
+        # the trades the saved live defaults exclude, filing each by
+        # historical.series_labels (from _without_excluded alone). The
+        # backtester never loads it (no name historical loads it through
+        # appears here: it is handed in) and never reads it itself: every
+        # use hands the whole listing on, under the same name, to a
+        # function of this module or to one of those two historical
+        # functions, or tests it for being missing or empty; every function
+        # that takes it hands it on, and no call hands a listing made up on
+        # the spot (_series_listing_problems)
         assert "series_categories" in named
         assert _series_listing_problems(inspect.getsource(backtester)) == []
         assert backtester.listed_category is historical.listed_category
@@ -4048,7 +4106,9 @@ class TestTimeSeriesKellyParity:
                  "series_categories=series_categories,\n")
         filed_here = "        category = _observation_category(o, series_categories)\n"
         built = "        self._all_time = self._build(self._kept, built_from=built_from)\n"
-        for text in (filing, signature, empty, bound, filed_here, built):
+        labels_call = ("            if keeps(*series_labels(trade.event_ticker, trade.category, "
+                       "series_categories))]\n")
+        for text in (filing, signature, empty, bound, filed_here, built, labels_call):
             assert source.count(text) == 1, text
         guess = "    return infer_category(observation.event_ticker)\n"
         made_up = '{"KXA": ("Politics", ())}'
@@ -4101,6 +4161,17 @@ class TestTimeSeriesKellyParity:
             "a class of its name": source + "\n\nclass series_categories:\n    pass\n",
             "historical's cache read": source + (
                 "\nfrom .historical import _SERIES_CATEGORIES_CACHE\n"),
+            # series_labels is reached from the Models tab's exclusion filter
+            # alone, and there only as its listing
+            "series_labels reached from another function": source.replace(
+                filing, "    return series_labels(observation.event_ticker, '', "
+                        "series_categories)[0]\n"),
+            "series_labels handed the listing as another argument": source.replace(
+                labels_call, labels_call.replace(
+                    "trade.category, series_categories", "series_categories, None")),
+            "a nested function hides series_labels": source.replace(
+                empty, empty + "    def series_labels(o, listing):\n"
+                               "        return listing.get(o)\n"),
         }
         for name, mutant in mutants.items():
             assert mutant != source, name
@@ -4228,8 +4299,11 @@ class TestTimeSeriesKellyParity:
         # rest of the code reads them through (DR-75; its .get default
         # matters, since hand-built entries have no "later"). This checks that
         # the key is written — as a string or as a keyword argument,
-        # dict(e, later=...) — only in those two and in _split_halves, which
-        # trims the list, anywhere in the package; and, with the last two
+        # dict(e, later=...) — only in those two, in _split_halves, which
+        # trims the list, and in _entries_from, which cuts its start (the
+        # Models tab replays each pair from a month's first day on: a new
+        # first Monday, with "later" the Mondays after it), anywhere in the
+        # package; and, with the last two
         # asserts, that the calibration and the split date, which must use
         # only the first Monday, never read the rest. An unrelated "later"
         # anywhere in the package fails this too: add it to the allowed places
@@ -4253,10 +4327,14 @@ class TestTimeSeriesKellyParity:
         writer = ("kalshi_betting.backtester", "_find_entry")
         reader = ("kalshi_betting.backtester", "_entry_mondays")
         truncator = ("kalshi_betting.backtester", "_split_halves")
-        assert found <= {writer, reader, truncator}, homes
+        start_cutter = ("kalshi_betting.backtester", "_entries_from")
+        assert found <= {writer, reader, truncator, start_cutter}, homes
         # Not vacuous: the writer spells it (a renamed key would otherwise
-        # leave nothing to check), and so do the one reader and the truncator
+        # leave nothing to check), and so do the one reader and the two cutters
         assert writer in found and reader in found and truncator in found
+        assert start_cutter in found
+        # The start cutter reads the Mondays through the one reader too
+        assert _function_calls(backtester, "_entries_from", "_entry_mondays")
         # ... the count line, the Kelly gate, the excluding-top-event check and
         # the sweeps' event census read the Mondays through that reader ...
         for function in ("_log_qualifying_mondays", "_simulate_at_discount",
@@ -4431,11 +4509,12 @@ class TestTimeSeriesKellyParity:
         assert band_readers <= names, band_readers - names
         walked = sorted(names - band_readers)
         # The live pipeline and the defaults server are in scope (the walk
-        # cannot pass by finding nothing to walk), and so is pair_features,
+        # cannot pass by finding nothing to walk), and so are pair_features,
         # which works out the pair database's columns and may sit on the live
-        # path: it names no toggle constant and imports no band reader
+        # path, and model_lab, which trains the models on those columns: they
+        # name no toggle constant and import no band reader
         assert {"scanner", "strategy", "trader", "main", "defaults_server",
-                "pair_features"} <= set(walked), walked
+                "pair_features", "model_lab"} <= set(walked), walked
         # An exemption names a walked module and only saved-file internals,
         # each with a stated shape (importable or print-only, not both)
         assert set(self._SAVED_FILE_EXEMPT) <= set(walked), self._SAVED_FILE_EXEMPT
@@ -4477,6 +4556,7 @@ class TestTimeSeriesKellyParity:
             "SELL_MIN_DAYS",
             "BUY_MIN_DAYS_TO_CLOSE",
             "CATEGORY_K",
+            "MODEL",
         } | self._SAVED_FILE_INTERNALS
         # Every toggle constant config.live_settings() builds the toggles from is
         # forbidden, one per toggle, so a toggle added there cannot slip past
@@ -5823,14 +5903,17 @@ class TestTimeSeriesKellyParity:
                     and node.name == "_simulate_at_discount")
         [decided, counted, capped] = _calls_to(walk, "_kelly_trim")
         assert [ast.unparse(arg) for arg in decided.args] == [
-            "position", "d", "value", "day_settings", "cap"] and not decided.keywords
+            "position", "d", "value", "day_settings", "cap"]
+        # ... and, in a model replay, that day's forecast for the pair
+        # (trim_p, None with no model)
+        assert [ast.unparse(kw) for kw in decided.keywords] == ["model_p=trim_p"]
         # The second call only counts the trims the stale-quote check held
         # back, and the third those the volume cap cut or held back: the same
         # arguments with that one check skipped, read for nothing but the count
         for call, skipped in ((counted, "stale_check=False"), (capped, "volume_cap=False")):
             assert [ast.unparse(arg) for arg in call.args] == [
                 ast.unparse(arg) for arg in decided.args]
-            assert [ast.unparse(kw) for kw in call.keywords] == [skipped]
+            assert [ast.unparse(kw) for kw in call.keywords] == [skipped, "model_p=trim_p"]
         plans = _calls_to(walk, "planned_trims")
         assert sorted(ast.unparse(call) for call in plans) == [
             "planned_trims(d, value, open_now, day_settings)",
@@ -5880,9 +5963,12 @@ class TestTimeSeriesKellyParity:
             "first.pair_type", "1.0 - no_bid_a", "1.0 - yes_bid_a", "1.0 - no_bid_b",
             "1.0 - yes_bid_b"]
         # ... at the pair's own k: the checkpoint's settings, and the Kalshi
-        # category the trade was filed under (its per-category k table row)
+        # category the trade was filed under (its per-category k table row),
+        # and the model's forecast for the pair that day in a Models-tab
+        # replay (None in every other run)
         assert [(kw.arg, ast.unparse(kw.value)) for kw in forecast.keywords] == [
-            ("settings", "settings"), ("category", "first.kalshi_category")]
+            ("settings", "settings"), ("category", "first.kalshi_category"),
+            ("model_p", "model_p")]
         unpacked = [node for node in ast.walk(trim_rule) if isinstance(node, ast.Assign)
                     and ast.unparse(node.value) == "bids"]
         assert [ast.unparse(node.targets[0]) for node in unpacked] == [
@@ -6085,10 +6171,12 @@ class TestTimeSeriesKellyParity:
         # waits it simulates (_resolve_wait_days), the live-rule clause that
         # names a saved wait only when it differs (_live_rebalance_note) and
         # per-category k's record of the wait its runs used when the run read
-        # no saved one (_category_k_results)
+        # no saved one (_category_k_results), and the Models tab's record of
+        # the same when no settings were saved (_saved_rule)
         assert callers("_resolve_rebalance_min_days") == {
             "_simulate_at_discount", "run_backtest_sweep", "_resolve_rebalance_wait",
-            "base_wait", "_resolve_wait_days", "_live_rebalance_note", "_category_k_results"}
+            "base_wait", "_resolve_wait_days", "_live_rebalance_note", "_category_k_results",
+            "_saved_rule"}
         assert not [node for node in ast.walk(tree) if isinstance(node, ast.Name)
                     and node.id == "REBALANCE_MIN_DAYS_SINCE_TRADE"
                     and isinstance(node.ctx, ast.Load)
@@ -6468,13 +6556,15 @@ class TestTimeSeriesKellyParity:
             "rebalance": "bool(add_to_held or trim_to_kelly)"}
         assert _bound_from(func, built) == ["settings"]
         # Every other settings object it makes is a copy of that one: with a
-        # day's per-category k table in it (settings_on), and with no cap
+        # day's per-category k table in it (settings_on), with no cap
         # for cap_free_from (at the table with the smallest k on a run given
-        # tables). None is ever built with category_k=None (the option off),
-        # or from settings built anywhere else
+        # tables), and, in a model replay, with the pin of the model whose
+        # forecasts it reads (model mode on). None is ever built with
+        # category_k=None (the option off), or from settings built anywhere else
         copies = sorted(ast.unparse(call) for call in _calls_to(func, "replace")
                         if call.args and "settings" in ast.unparse(call.args[0]))
         assert copies == ["replace(settings, category_k=table)",
+                          "replace(settings, model=model.pin)",
                           "replace(settings, size_cap=1.0)",
                           "replace(settings, size_cap=1.0, category_k=lowest)"]
         assert [_bound_from(func, call) for call in _calls_to(func, "replace")
@@ -6530,6 +6620,46 @@ class TestTimeSeriesKellyParity:
                      "from .depth_model import book\n",
                      "from kalshi_betting import depth_model as dm\n"):
             assert imports_depth_model(ast.parse(text)), text
+
+    def test_ast_no_live_module_imports_model_lab(self):
+        # model_lab trains the models (scikit-learn and XGBoost, imported
+        # inside its functions) and runs for minutes: no module the live-path
+        # walk covers (every package module but the backtest side, which may
+        # call the training) imports it, so no live run loads a model library
+        # or trains on its account
+        import importlib
+        import pkgutil
+
+        import kalshi_betting
+
+        backtest_side = {"backtester", "backtest", "dashboard"}
+        names = {m.name for m in pkgutil.iter_modules(kalshi_betting.__path__)}
+        assert "model_lab" in names and backtest_side <= names
+        walked = sorted(names - backtest_side - {"model_lab"})
+        assert {"config", "scanner", "strategy", "trader", "main", "scheduler", "seller",
+                "defaults_server", "pair_features", "pair_db"} <= set(walked)
+
+        def imports_model_lab(tree: ast.AST) -> bool:
+            """Whether a module imports model_lab, in any spelling."""
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    if ((node.module or "").split(".")[-1] == "model_lab"
+                            or any(a.name == "model_lab" for a in node.names)):
+                        return True
+                elif isinstance(node, ast.Import):
+                    if any(a.name.split(".")[-1] == "model_lab" for a in node.names):
+                        return True
+            return False
+
+        modules = [kalshi_betting] + [importlib.import_module(f"kalshi_betting.{n}")
+                                      for n in walked]
+        for module in modules:
+            assert not imports_model_lab(ast.parse(inspect.getsource(module))), module
+        # Non-vacuous: every spelling is caught
+        for text in ("from . import model_lab\n", "import kalshi_betting.model_lab\n",
+                     "from .model_lab import train\n",
+                     "from kalshi_betting import model_lab as lab\n"):
+            assert imports_model_lab(ast.parse(text)), text
 
     def test_ast_the_backtest_sizes_add_ons_on_the_checkpoint_value(self):
         # backtester._simulate_at_discount: each Monday's portfolio value is
@@ -6774,6 +6904,9 @@ class TestTimeSeriesKellyParity:
         assert trim_keywords["cash_cents"] == "cash_cents"
         assert trim_keywords["positions_value_cents"] == "checked_value_cents"
         assert trim_keywords["skip"] == "_plan_tickers(plans)"
+        # ... with no model scorer: a live run refuses model mode before it
+        # reads anything, so every trim it plans is sized at the run's k
+        assert trim_keywords["model_score"] == "None"
         # ... and on the run's one read of Kalshi's /series listing, which
         # files each held pair under the category per-category k trims it at
         assert trim_keywords["series_categories"] == "series_categories"
@@ -7049,10 +7182,12 @@ class TestTimeSeriesKellyParity:
         # code that finds the other choices' entries names it:
         # _close_choice_entries (a band sweep's, once per Tier floors
         # setting) and _sweep_from_candidates' branch for a run without a
-        # band sweep, and per-category k's own scan in _sweep_from_candidates
-        # (its fixed rules: "off", the tier floors off, band 0-1), when no
-        # family already holds its entries. Every other pass, the run's own
-        # included, leaves it out and applies the run's minimum
+        # band sweep, per-category k's own scan in _sweep_from_candidates
+        # (its fixed rules: "off", the tier floors off, band 0-1), and the
+        # Models tab's two scans there (model mode's fixed rules, the same
+        # as per-category k's, and the saved settings' own rules), each when
+        # no family already holds its entries. Every other pass, the run's
+        # own included, leaves it out and applies the run's minimum
         functions = {node.name: node for node in ast.walk(ast.parse(inspect.getsource(backtester)))
                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
         naming: dict[str, list] = {}
@@ -7079,7 +7214,19 @@ class TestTimeSeriesKellyParity:
                     and ast.unparse(n.test) == "close_days and (not band_sweep)"]
         [loop] = [n for n in branch.body if isinstance(n, ast.For)]
         assert (ast.unparse(loop.target), ast.unparse(loop.iter)) == ("days", "close_days")
-        call, own_scan = naming["_sweep_from_candidates"]
+        call, own_scan, model_scan, saved_scan = naming["_sweep_from_candidates"]
+        # ... the Models tab's two, inside the branch its replays open: model
+        # mode's entries (per-category k's fixed rules) and the saved
+        # settings' own, each scanned only when no list already holds them
+        [models_tab] = [n for n in sweep.body if isinstance(n, ast.If)
+                        and ast.unparse(n.test) == "replays_wanted"
+                        and _calls_to(n, "_entries_for_band")]
+        assert _calls_to(models_tab, "_entries_for_band") == [model_scan, saved_scan]
+        assert ast.unparse(model_scan) == ("_entries_for_band(candidates, no_band, "
+                                           "tier_floors=False, _close_days=0)")
+        assert ast.unparse(saved_scan) == (
+            "_entries_for_band(candidates, band, tier_floors=saved_rule.settings.tier_floors, "
+            "_close_days=close or 0)")
         assert call in [c for stmt in loop.body for c in _calls_to(stmt, "_entries_for_band")]
         assert chosen(call) == "days"
         # ... and per-category k's one scan of its own, inside the branch
@@ -9606,6 +9753,165 @@ def _depth_table(with_zero: bool) -> config.KTable:
                          overall=own(500, 0.7), min_count=12.0, built_from="random books")
 
 
+# The pinned model of the model-mode sizing tests: a Logit file, named as a
+# trained model file is (config.MODEL_FILE_PATTERN), with a made-up digest
+_MODEL_PIN = config.ModelPin("logit", "logit-20261216T093000Z-1a2b3c4d.joblib",
+                             "1a2b3c4d" + "e" * 56)
+
+
+def _model_on(cap: float, run_k: float = 0.9) -> LiveSettings:
+    """
+    A run's settings in model mode, sizing each pair at the k its model score gives it.
+
+    Args:
+        cap (float): The size cap.
+        run_k (float): The run's own k, which model mode never reads; 0.9 by
+            default, far from the k these tests' scores give, so a pair
+            sized at it would show.
+
+    Returns:
+        LiveSettings: The settings, with the six toggles model mode holds at
+            their fixed values.
+    """
+    return LiveSettings(**config.MODEL_FIXED_TOGGLES, interval_discount=run_k,
+                        size_cap=cap, model=_MODEL_PIN)
+
+
+class TestModelModeSizing:
+    """In model mode compute_trade sizes a pair at the k at which the
+    forecast (1 - k x mid spread) equals the pinned model's chance that it
+    pays (CandidatePair.model_p, through strategy.pair_k and
+    config.pair_interval_discount), so its chance of profit is the model's,
+    held within 0.1% and 99.9%. A pair the model scores at or below its cost
+    is never bought, a pair with no score is never bought or added to, and
+    the lines that turn a pair down name the model's chance."""
+
+    @pytest.mark.parametrize("p", [0.30, 0.55, 0.85, 0.95])
+    def test_the_pair_is_sized_as_a_run_at_the_k_its_score_gives(self, p):
+        sized = 0
+        for path, kind, cap, cash in itertools.product(
+                _MATRIX_PATHS, _MATRIX_KINDS, _MATRIX_CAPS, _MATRIX_CASH_CENTS.values()):
+            where = (path, kind, cap, cash)
+            pair = dataclasses.replace(_matrix_pair(path, kind), model_p=p)
+            k = config.model_interval_discount(p, pair.mid_spread)
+            got = compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(cap),
+                                cash_cents=cash, quiet=True)
+            want = compute_trade(dataclasses.replace(pair, model_p=None),
+                                 _MATRIX_VALUE_CENTS, settings=_one_k(k, cap),
+                                 cash_cents=cash, quiet=True)
+            # The same spec, but that its pair carries the score
+            assert (got is None) == (want is None), where
+            if got is None:
+                continue
+            assert got.pair == dataclasses.replace(want.pair, model_p=p), where
+            assert dataclasses.replace(got, pair=None) == dataclasses.replace(
+                want, pair=None), where
+            sized += 1
+            # The forecast is the model's chance, to the last bits
+            assert got.kelly_p == pytest.approx(p, abs=1e-12), where
+            assert got.interval_discount == k, where
+            half = got.cash_need_cents // 2
+            [shrunk] = select_portfolio([got], half) or [None]
+            if shrunk is not None:
+                assert shrunk.interval_discount == k, where
+                assert shrunk.kelly_p == pytest.approx(p, abs=1e-12), where
+        # Non-vacuous: the matrix pair costs $0.20, so every chance here sizes something
+        assert sized > 0, sized
+
+    @pytest.mark.parametrize("p", [1.0, 0.9999, 1.5])
+    def test_a_chance_near_a_sure_win_is_held_at_99_9_percent(self, p):
+        pair = dataclasses.replace(_matrix_pair("bookless", "new"), model_p=p)
+        spec = compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(0.25),
+                             cash_cents=None, quiet=True)
+        assert spec is not None
+        assert spec.kelly_p == pytest.approx(0.999, abs=1e-12)
+        # The cap still bounds it
+        assert spec.kelly_fraction <= 0.25
+
+    @pytest.mark.parametrize("p", [0.20, 0.10, 0.001, 0.0])
+    def test_a_pair_scored_at_or_below_its_cost_is_never_bought(self, caplog, p):
+        # A chance of 20% or less is a k of 1 or more on the $0.80 mid
+        # spread: no Kelly share is positive at a $0.20 cost plus fees
+        for path, cash in itertools.product(_MATRIX_PATHS, _MATRIX_CASH_CENTS.values()):
+            pair = dataclasses.replace(_matrix_pair(path, "new"), model_p=p)
+            assert config.model_interval_discount(p, pair.mid_spread) >= 1.0 - 1e-12
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0),
+                                     cash_cents=cash) is None
+            # The one line names the model and the chance it gave the pair
+            text = config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=p)
+            assert text.startswith(f"model Logit 1a2b3c4d: p {max(p, 0.001):.3f} (k ")
+            assert [r.getMessage() for r in caplog.records] == [
+                f"No size fits 'matrix pair' this run at {text}"]
+        pair = dataclasses.replace(_matrix_pair("bookless", "new"), model_p=0.10)
+        assert config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=0.10) == (
+            "model Logit 1a2b3c4d: p 0.100 (k 1.12 at mid spread 0.800)")
+
+    @pytest.mark.parametrize("score", [None, True, math.nan, math.inf, "0.8",
+                                       MagicMock()])
+    def test_a_pair_with_no_usable_score_is_never_bought_or_added_to(self, caplog, score):
+        for path, kind in itertools.product(_MATRIX_PATHS, _MATRIX_KINDS):
+            pair = dataclasses.replace(_matrix_pair(path, kind), model_p=score)
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0),
+                                     cash_cents=None) is None
+            reason = ("model Logit 1a2b3c4d: no score" if score is None else
+                      f"model Logit 1a2b3c4d: no usable score (p {score!r} at mid spread "
+                      f"{pair.mid_spread!r})")
+            want = (f"No k for 'matrix pair' ({reason}): not sized" if kind == "new"
+                    else f"Not adding to held pair 'matrix pair': no k ({reason})")
+            assert [r.getMessage() for r in caplog.records] == [want], (path, kind)
+
+    @pytest.mark.parametrize("path", _MATRIX_PATHS)
+    def test_an_add_on_that_holds_its_share_names_the_model_s_chance(self, caplog, path):
+        # A chance of 24% is k 0.95 on the $0.80 mid spread: the add-on's
+        # Kelly share (about 3.5% of the portfolio value) is under its $300
+        # stake (6%), as it is at the one k 0.95, and the line says at what
+        # chance
+        pair = dataclasses.replace(_matrix_pair(path, "add-on"), model_p=0.24)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0)) is None
+        assert [r.getMessage() for r in caplog.records] == [
+            "Not adding to held pair 'matrix pair': it already holds its Kelly share "
+            "(1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
+            "portfolio value $5000.00) at the model's chance p 0.240 (k 0.95 at mid spread "
+            "0.800)"]
+        # With model mode off the same line ends where it always has
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert compute_trade(dataclasses.replace(pair, model_p=None), _MATRIX_VALUE_CENTS,
+                                 settings=_one_k(0.95, 1.0)) is None
+        assert [r.getMessage() for r in caplog.records] == [
+            "Not adding to held pair 'matrix pair': it already holds its Kelly share "
+            "(1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
+            "portfolio value $5000.00)"]
+
+    def test_an_add_on_no_size_fits_names_the_model_s_chance(self, caplog):
+        # A 10% chance: no size fits, and the add-on's line names the chance
+        pair = dataclasses.replace(_matrix_pair("bookless", "add-on"), model_p=0.10)
+        with caplog.at_level(logging.INFO):
+            assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0)) is None
+        [line] = [r.getMessage() for r in caplog.records]
+        assert line.startswith("Not adding to held pair 'matrix pair': ")
+        assert line.endswith(" at the model's chance p 0.100 (k 1.12 at mid spread 0.800)")
+
+    def test_a_score_with_model_mode_off_is_refused(self):
+        # A score is read only in model mode: with it off, a pair carrying
+        # one is a caller's mistake, never sized at the score or at the run's k
+        pair = dataclasses.replace(_matrix_pair("bookless", "new"), model_p=0.8)
+        with pytest.raises(ValueError, match="while model mode is off"):
+            compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_one_k(0.6, 1.0))
+
+    def test_enrichment_reads_as_deep_as_the_cap_alone(self):
+        # Model mode's k can be anything above 0, so the bound enrichment
+        # reads the books to is the size cap alone, as a k of 0 gives
+        for cap in _MATRIX_CAPS:
+            assert config.max_kelly_fraction("time_series", _model_on(cap)) == cap
+
+
 class TestEnrichmentReadsDeepEnough:
     """With per-category k on, enrichment bounds how deep it reads a pair's
     book (max_contracts) at the smallest k the run's table gives any pair
@@ -10097,7 +10403,7 @@ class TestNoSizeLine:
                 "pair_k", lambda pair, settings: settings.interval_discount),
             "the line fires with the mode off": ("_log_no_size", fires_with_the_mode_off),
             "the line names the run's k": (
-                "pair_k_text", lambda settings, category, mid_spread: (
+                "pair_k_text", lambda settings, category, mid_spread, model_p=None: (
                     None if settings.category_k is None
                     else f"k {settings.interval_discount:.2f} ({category!r})")),
             "an add-on gets the line too": ("_log_no_size", for_an_add_on_too),
@@ -10110,14 +10416,17 @@ class TestNoSizeLine:
                 assert _no_size_problems(), name
 
     def test_ast_the_line_reads_the_k_where_the_sizer_does(self):
-        # The line names the k pair_k reads, from the same three inputs (the
-        # run's settings, the pair's category and its mid spread), in the one
-        # wording a live trim's line uses too
+        # The line names the k pair_k reads, from the same four inputs (the
+        # run's settings, the pair's category, its mid spread and its model
+        # score), in the one wording a live trim's line uses too
         source = inspect.getsource(strategy)
         [named] = _calls_to(_def_named(source, "_log_no_size"), "pair_k_text")
         [rule] = _calls_to(_def_named(source, "pair_k"), "pair_interval_discount")
         assert [ast.unparse(arg) for arg in named.args] == [
             ast.unparse(arg) for arg in rule.args] == [
             "settings", "getattr(pair, 'category', None)", "pair_mid_spread(pair)"]
+        assert [(kw.arg, ast.unparse(kw.value)) for kw in named.keywords] == [
+            (kw.arg, ast.unparse(kw.value)) for kw in rule.keywords] == [
+            ("model_p", "getattr(pair, 'model_p', None)")]
         assert strategy.pair_k_text is config.pair_k_text
         assert seller.pair_k_text is config.pair_k_text

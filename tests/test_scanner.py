@@ -5248,7 +5248,8 @@ class TestEnrichmentSpreadRule:
 # types are left out, as every case hands it time-series pairs), but for the
 # mid spread's lines, which are the live code's: the earlier market's best NO
 # ask and YES ask read beside the spread checks, and mid_spread written
-# beside the refreshed pB; and for the unwind's sellers (DR-80), also the live
+# beside the refreshed pB with the four asks it was read from (top_asks);
+# and for the unwind's sellers (DR-80), also the live
 # code's: the later market's YES asks read for the reference quote, written
 # as unwind_levels, and the INFO line when they bind the size.
 def _old_enrich_with_orderbook_prices(
@@ -5497,9 +5498,10 @@ def _old_enrich_with_orderbook_prices(
         # the book. Left alone when None, which has dropped the pair above.
         if ref_yes is not None:
             leg_updates["pB"] = ref_yes
-            # The mid spread at the tops of both books
+            # The mid spread at the tops of both books, and the four asks it reads
             leg_updates["mid_spread"] = time_series_mid_spread(
                 yes_ask_a, no_ask_a, ref_yes, no_levels[0][0])
+            leg_updates["top_asks"] = (yes_ask_a, no_ask_a, ref_yes, no_levels[0][0])
         if new_tradeable:
             # The live code's line: the unwind's reach at the written prices (DR-80)
             reach = scanner.unwind_reach(pair, unwind_levels, *fills)
@@ -5975,7 +5977,10 @@ class TestEnrichmentWritesTheMidSpread:
     and the later market's. It reads the tops, never the averaged
     fills nor the pair's own scan-time quotes; a missing YES bid counts as a
     bid of 0; a same-title pair, and a pair refused before it is priced or
-    with no later YES ask, carry none. Nothing else about the pair changes."""
+    with no later YES ask, carry none. It also keeps those four asks, in the
+    same order, as the pair's top_asks (read by nothing yet: kept for model
+    mode's 2-cent test of a purchase, config.quotes_held), and nothing
+    else about the pair changes."""
 
     @staticmethod
     def _pair():
@@ -6004,6 +6009,11 @@ class TestEnrichmentWritesTheMidSpread:
         assert enriched.mid_spread == pytest.approx((0.64 + 0.52) / 2 - (0.30 + 0.27) / 2)
         assert enriched.pB - enriched.pA == pytest.approx(0.34)
         assert pair_mid_spread(enriched) == enriched.mid_spread
+        # The four asks the mid spread was worked out from, kept in its order
+        assert enriched.top_asks == _MID_TOPS
+        assert time_series_mid_spread(*enriched.top_asks) == enriched.mid_spread
+        # No model score is set here: only model scoring sets one
+        assert enriched.model_p is None
         # Read off the two books already fetched: no extra request
         assert client.get_market_orderbook_without_preload_content.call_count == 2
 
@@ -6016,6 +6026,8 @@ class TestEnrichmentWritesTheMidSpread:
         assert enriched.tradeable is True
         assert enriched.mid_spread == time_series_mid_spread(_MID_TOPS[0], 1.0, *_MID_TOPS[2:])
         assert enriched.mid_spread == pytest.approx(0.43)
+        # The NO ask of 1.0 is kept as read (quotes_held reads it as 0.99)
+        assert enriched.top_asks == (_MID_TOPS[0], 1.0, *_MID_TOPS[2:])
 
     def test_deep_books_are_read_at_their_tops(self):
         # Three YES-leg levels and two NO-leg levels, all qualifying, and an
@@ -6033,6 +6045,7 @@ class TestEnrichmentWritesTheMidSpread:
         assert enriched.pA == pytest.approx(0.328)
         assert enriched.nB == pytest.approx(0.498)
         assert enriched.mid_spread == time_series_mid_spread(*_MID_TOPS)
+        assert enriched.top_asks == _MID_TOPS
 
     @pytest.mark.parametrize("books, cash, code", [
         # 0.45 + 0.48 sits over the 0.85 price-sum ceiling: nothing qualifies
@@ -6049,11 +6062,12 @@ class TestEnrichmentWritesTheMidSpread:
                                                settings=_live(), cash_cents=cash)
         assert refusal == code
         assert priced.tradeable is False
-        assert priced.mid_spread is None
+        assert priced.mid_spread is None and priced.top_asks is None
 
     def test_the_earlier_yes_bids_change_nothing_but_the_mid_spread(self, caplog):
         # The same pair on the same books with and without EARLY's YES bids:
-        # every other field, and every log line, is the same
+        # every other field but the four asks it is worked out from, and
+        # every log line, is the same
         runs = []
         for a_yes_bids in (((0.27, 100),), ()):
             caplog.clear()
@@ -6064,8 +6078,22 @@ class TestEnrichmentWritesTheMidSpread:
             runs.append((enriched, [(r.levelno, r.getMessage()) for r in caplog.records]))
         (with_bids, lines), (without, lines_without) = runs
         assert with_bids.mid_spread != without.mid_spread
-        assert dc_replace(with_bids, mid_spread=None) == dc_replace(without, mid_spread=None)
+        # Of the four asks, only the earlier market's NO ask moves
+        assert with_bids.top_asks[1] != without.top_asks[1]
+        assert with_bids.top_asks[::2] == without.top_asks[::2]
+        assert with_bids.top_asks[3] == without.top_asks[3]
+        assert dc_replace(with_bids, mid_spread=None, top_asks=None) == dc_replace(
+            without, mid_spread=None, top_asks=None)
         assert lines == lines_without
+
+    def test_the_model_fields_come_last_and_default_to_none(self):
+        # model_p (the pinned model's chance the pair pays, which only model
+        # scoring sets) and top_asks come after every older field, so every
+        # pair built by position reads as before
+        names = [f.name for f in dataclasses.fields(CandidatePair)]
+        assert names[-2:] == ["model_p", "top_asks"]
+        pair = self._pair()
+        assert pair.model_p is None and pair.top_asks is None
 
     def test_an_unusable_yes_bid_on_the_earlier_book_is_named_by_the_book_reader(self, caplog):
         # A YES bid of zero contracts on EARLY is dropped with the book

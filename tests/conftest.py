@@ -1,10 +1,10 @@
 """
 File: conftest.py
 Author: Zachary Hoffman
-Last edited by: Zachary Hoffman
+Last edited by: Claude
 
 Purpose:
-    Suite-wide pytest fixtures and three helpers. Twenty-one autouse guards
+    Suite-wide pytest fixtures and four helpers. Twenty-three autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
@@ -16,8 +16,9 @@ Purpose:
     _skip_closing_off_for_the_session,
     _peak_memory_warning_off_for_the_session, _no_keep_awake_process,
     _isolate_pair_data_for_the_session, _isolate_pair_data,
-    _isolate_cache_folders_for_the_session and _isolate_cache_folders, in
-    the order described here): one answers every per-event read the backtest
+    _isolate_cache_folders_for_the_session, _isolate_cache_folders,
+    _isolate_models_dir_for_the_session and _isolate_models_dir, in the
+    order described here): one answers every per-event read the backtest
     makes (each pair market's event fee override as none, its facts as no
     settlement source and no mutually_exclusive flag) and points those reads'
     caches and Kalshi's cached /series listing at an empty session directory,
@@ -86,7 +87,14 @@ Purpose:
     (historical._CANDLES_DIR, candlesticks_v3/ inside it) away from the
     checkout's the same two ways, so no test reads the candles or settled
     markets a real backtest cached, or writes into them; a test that points
-    either folder somewhere itself still wins. SHIPPED_CACHE_DIR and
+    either folder somewhere itself still wins; and two point the models
+    folder (config.MODELS_DIR, models/: the model files, the manifest and
+    the kept forecasts model_lab writes, which config.read_model_manifest
+    and config.check_model_pin read) and model_lab's log file
+    (config.MODEL_LAB_LOG_FILE, kalshi_model_lab.log) away from the
+    checkout's the same two ways, so no test reads the checkout's trained
+    models or writes there, or adds to its training log.
+    SHIPPED_CACHE_DIR and
     SHIPPED_CANDLES_DIR keep the two folders as the package ships them, for a
     test of those paths. pair_data_db writes the test pair database
     (tests/pair_data_fixture.py: four pairs, one for each way a pair can
@@ -98,7 +106,8 @@ Purpose:
     saved_live_defaults fixture that calls it) saves config.py's toggles as
     the live defaults, for a test that needs a saved file. make_k_table
     builds a valid per-category k table (config.KTable) with one k in every
-    cell, for a test that turns per-category k on.
+    cell, for a test that turns per-category k on, and make_model_pin a
+    valid model pin (config.ModelPin), for a test that turns model mode on.
 
 Dependencies:
     Imports kalshi_betting.historical (its cache paths, CACHE_DIR and
@@ -113,12 +122,15 @@ Dependencies:
     constants, the order-write rate and burst, LIVE_DEFAULTS_FILE,
     K_TABLE_FILE and K_TABLE_FILENAME (the backtest's table file),
     live_settings and save_live_defaults, KCell and KTable (the per-category
-    k table make_k_table builds), the live-run lock's
+    k table make_k_table builds), ModelPin (the pin make_model_pin builds),
+    the live-run lock's
     LIVE_RUN_LOCK_FILE, LIVE_RUN_LOCK_WAIT_SECONDS and
     LIVE_RUN_LOCK_POLL_SECONDS, the defaults server's LIVE_RUNS_DIR, the
     live dashboard's LIVE_PORTFOLIO_LOG_FILE, LIVE_MARKS_CACHE_DIR and
-    LIVE_DASHBOARD_LOG_FILE, and the pair database's PAIR_DATA_FILE and
-    PAIR_DATA_FILENAME), kalshi_betting.reporter (PROD_LOG_PATH and
+    LIVE_DASHBOARD_LOG_FILE, the pair database's PAIR_DATA_FILE and
+    PAIR_DATA_FILENAME, the models folder's MODELS_DIR and MODELS_DIRNAME,
+    and model training's MODEL_LAB_LOG_FILE and MODEL_LAB_LOG_FILENAME),
+    kalshi_betting.reporter (PROD_LOG_PATH and
     _LOCK_PATH, the trade log the live dashboard reads),
     backtester, backtest and main (the by-value copies they bind, and
     main's Popen), and tests/pair_data_fixture.py (write_pair_data_fixture,
@@ -413,16 +425,16 @@ def _isolate_event_title_accumulator(tmp_path, monkeypatch):
 
 def apply_pre_toggle_defaults(mp) -> None:
     """
-    Pin every binding of the fourteen live toggles to fixed values.
+    Pin every binding of the fifteen live toggles to fixed values.
 
     Tier floors on, no spread band, k 0.75, a 20% per-trade cap, no category
     or tag filter, no rebalancing (no adding to held pairs, no trimming), a
-    7-day wait after a trade, no selling, no "Skip if closing within" and no
-    per-category k. A file saved from these values holds the six required
-    toggles, "rebalance_wait_days": 7 and "buy_min_days_to_close": null,
-    since the writer leaves the other six optional ones out while they are
-    off and always writes those two (a file that leaves either out reads it
-    as 7 days). Patches
+    7-day wait after a trade, no selling, no "Skip if closing within", no
+    per-category k and no model mode. A file saved from these values holds
+    the six required toggles, "rebalance_wait_days": 7 and
+    "buy_min_days_to_close": null, since the writer leaves the other seven
+    optional ones out while they are off and always writes those two (a
+    file that leaves either out reads it as 7 days). Patches
     config's constants, read at call time, AND the by-value copies backtester
     (k, the per-trade cap and the wait) and backtest (k) bind at import, or a
     test would price with one value and size with another; no other module
@@ -447,6 +459,7 @@ def apply_pre_toggle_defaults(mp) -> None:
     mp.setattr(config, "SELL_MIN_DAYS", None)
     mp.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", None)
     mp.setattr(config, "CATEGORY_K", None)
+    mp.setattr(config, "MODEL", None)
     mp.setattr(backtester, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 0.75)
     mp.setattr(backtester, "BUDGET_FRACTION", 0.20)
     mp.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 7)
@@ -730,6 +743,25 @@ def make_k_table(k: float = 0.8, *, categories: tuple[str, ...] = ("Politics",),
         built_from=built_from)
 
 
+def make_model_pin(kind: str = "xgboost", prefix: str = "1a2b3c4d") -> config.ModelPin:
+    """
+    Build a valid model pin (model mode's LiveSettings.model), for tests.
+
+    The pin names no real file, and no test reads the file a pin names.
+
+    Args:
+        kind (str): One of config.MODEL_KINDS.
+        prefix (str): The first 8 hex digits of the fingerprint, which the
+            file's name carries; the other 56 are all "e".
+
+    Returns:
+        config.ModelPin: The pin, e.g. file
+            "xgboost-20261216T093000Z-1a2b3c4d.joblib".
+    """
+    return config.ModelPin(kind=kind, file=f"{kind}-20261216T093000Z-{prefix}.joblib",
+                           digest=prefix + "e" * 56)
+
+
 def save_config_live_defaults() -> None:
     """
     Save config.py's toggles, as live_settings() reads them now, as the live defaults.
@@ -892,3 +924,49 @@ def _isolate_cache_folders(tmp_path, monkeypatch):
         monkeypatch (pytest.MonkeyPatch): Restores the session folders afterwards.
     """
     _point_cache_folders(monkeypatch, tmp_path)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_models_dir_for_the_session(tmp_path_factory):
+    """
+    Point the models folder and model_lab's log file at an empty session directory.
+
+    In place before class- and module-scoped fixtures run: those set up
+    before any function-scoped fixture is active, so the per-test redirect
+    below cannot cover them, and no such setup can read the models/ of the
+    checkout (its model files and manifest), write into it, or add to the
+    checkout's kalshi_model_lab.log.
+
+    Args:
+        tmp_path_factory (pytest.TempPathFactory): pytest's session-wide
+            temporary-directory maker.
+
+    Yields:
+        None: The redirect holds until the session ends.
+    """
+    mp = pytest.MonkeyPatch()
+    folder = tmp_path_factory.mktemp("models")
+    mp.setattr(config, "MODELS_DIR", folder / config.MODELS_DIRNAME)
+    mp.setattr(config, "MODEL_LAB_LOG_FILE", folder / config.MODEL_LAB_LOG_FILENAME)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_models_dir(tmp_path, monkeypatch):
+    """
+    Point the models folder and model_lab's log file at this test's tmp_path.
+
+    config.MODELS_DIR is read when it is used (config.read_model_manifest,
+    config.check_model_pin and model_lab's command line), and so is
+    config.MODEL_LAB_LOG_FILE (model_lab's command line), so no test reads
+    the models a real training run left in the checkout or adds to its
+    training log, and a test that writes a models folder there never leaves
+    it for the next.
+
+    Args:
+        tmp_path (Path): pytest's per-test temporary directory.
+        monkeypatch (pytest.MonkeyPatch): Restores the session paths afterwards.
+    """
+    monkeypatch.setattr(config, "MODELS_DIR", tmp_path / config.MODELS_DIRNAME)
+    monkeypatch.setattr(config, "MODEL_LAB_LOG_FILE", tmp_path / config.MODEL_LAB_LOG_FILENAME)
