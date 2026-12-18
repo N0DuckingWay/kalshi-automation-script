@@ -14,7 +14,8 @@ Purpose:
     --spread-min, --spread-max, --no-band-sweep,
     --no-cap-sweep, --no-sell-sweep, --sell-workers, --no-rebalance-sweep,
     --no-move-sweep, --no-maturity-sweep, --no-wait-sweep, --no-close-sweep,
-    --no-category-k-sweep, --no-eda, --no-pair-data / --pair-data-only,
+    --no-category-k-sweep, --no-eda, --no-pair-page,
+    --no-pair-data / --pair-data-only,
     --dashboard-only, --accept-changed-simulator), configures logging to
     kalshi_backtest.log, constructs the necessary API clients, works out the
     starting balance (--balance, or else what the Kalshi account is worth
@@ -34,13 +35,18 @@ Purpose:
     k's four runs, the table the page shows (config.K_TABLE_FILENAME).
     With --dashboard-only it runs no backtest: it rebuilds the
     page from the inputs the last full run saved, and then the Data page from
-    the saved sweep and listing too, unless --no-eda. A full run likewise
+    the saved sweep and listing too, unless --no-eda, and the Pairs page from
+    the pair database as it is, unless --no-pair-page. A full run likewise
     rebuilds the Data page (eda.build_eda_page, the live dashboard's Data tab)
     after its backtest page, with its own sweep and /series listing, unless
-    --no-eda; that page is reporting only, and a failure there is one WARNING
-    that changes neither the exit code nor the backtest page.
-    --pair-data-only rebuilds the pair database and stops, with no account
-    read, no backtest and no page.
+    --no-eda, and then the Pairs page (pair_page.build_pair_page, the live
+    dashboard's Pairs tab: a report on the database the run rebuilt, drawing
+    the run's own k), unless --no-pair-page; those pages are reporting only,
+    and a failure in either is one WARNING that changes neither the exit code
+    nor the pages built before it.
+    --pair-data-only rebuilds the pair database and then the Pairs page
+    (unless --no-pair-page) and stops, with no account read, no backtest, no
+    backtest page and no Data page.
     Prints a summary of key metrics (trade count, win rate, total return) to
     the log on completion, closed on every run by what settled-market corpus
     the run read (its assembly time, whether it was cached, and the archive
@@ -67,7 +73,10 @@ Dependencies:
     read_account_balance (the account's cash and open positions,
     the starting balance when --balance is not given) from auth.py,
     build_eda_page (the Data page, built after the backtest page; this is the
-    one module of the package that imports eda) from eda.py, and
+    one module of the package that imports eda) from eda.py,
+    build_pair_page (the Pairs page, built last; this is the one module of the
+    package that imports pair_page, which reads the pair database through
+    pair_db.open_read_only) from pair_page.py, and
     api_error_summary (the one-line reason a failed balance read, a failed
     save or load of the saved sweep file, or a failed rebuild of the pair
     database is reported with) from _http.py.
@@ -78,7 +87,8 @@ Dependencies:
     is written) when the rebuild runs, so tests can point it elsewhere.
     Imports from config.py:
     PAIR_DATA_FILENAME and PAIR_DATA_START_DATE (the pair-data flags' help
-    text and the rebuild's log line),
+    text and the rebuild's log line), PAIR_DATA_PAGE_FILENAME (the
+    --no-pair-page help text),
     PROJECT_ROOT, DASHBOARD_SELL_MAX_WORKERS (the --sell-workers default's
     bound), EDA_MAX_WORKERS (the most worker processes the Data page counts
     day files in), BACKTEST_SWEEP_FILENAME, BACKTEST_SWEEP_FORMAT and
@@ -442,6 +452,7 @@ from .config import (
     MIN_PRICE_DIFF_LONG_GAP,
     MIN_PRICE_DIFF_SHORT_GAP,
     PAIR_DATA_FILENAME,
+    PAIR_DATA_PAGE_FILENAME,
     PAIR_DATA_START_DATE,
     PRICE_EPSILON,
     PROJECT_ROOT,
@@ -466,6 +477,7 @@ from .historical import (
     load_series_fee_multipliers,
 )
 from .pair_db import PairDataError, PairDataSummary, write_pair_data
+from .pair_page import build_pair_page
 from .treasury import load_risk_free_rates
 
 # Bytes in a MiB (mebibyte), for the pair database's size in the rebuild's
@@ -840,23 +852,30 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
     return summary
 
 
-def _pair_data_only(*, use_cache: bool) -> None:
+def _pair_data_only(*, use_cache: bool, pairs_page: bool) -> None:
     """
-    Rebuild the pair database and stop (--pair-data-only).
+    Rebuild the pair database, then the Pairs page, and stop (--pair-data-only).
 
     Builds the two clients, reads Kalshi's /series listing and the fee
-    multipliers as a full run does, then runs _refresh_pair_data. Nothing
-    else: no account read, no sweep, no saved inputs and no page.
+    multipliers as a full run does, runs _refresh_pair_data and, once the
+    database is written, builds the Pairs page from it (unless --no-pair-page).
+    Nothing else: no account read, no sweep, no saved inputs, no backtest page
+    and no Data page. A full run's Pairs page draws its forecast line at the
+    run's own k; this run has none, so the page draws it at the backtest's
+    default k (config.TIME_SERIES_INTERVAL_PROB_DISCOUNT), which is what a
+    full run uses when it is given no --interval-discount.
 
     Args:
         use_cache (bool): Keyword-only. False with --no-cache.
+        pairs_page (bool): Keyword-only. False with --no-pair-page.
 
     Raises:
         SystemExit: With a message (exit 1) when the database was not
-            rebuilt, since that is the run's only job; the log says why.
+            rebuilt, since that is the run's only job; the log says why. A
+            Pairs page that cannot be built is one WARNING and no stop.
     """
     logging.info("Pair database only (--pair-data-only): no account read, no backtest and "
-                 "no page")
+                 "no backtest page")
     # Always the production API: the settled markets and candles exist only there
     hist_client = build_historical_client()
     live_client = build_prod_live_client()
@@ -872,6 +891,11 @@ def _pair_data_only(*, use_cache: bool) -> None:
                           use_cache=use_cache) is None:
         raise SystemExit("backtest: the pair database was not rebuilt; kalshi_backtest.log "
                          "says why")
+    if pairs_page:
+        # The page reads the file just written, so it is built only after a rebuild
+        # that wrote it; with no run there is no saved k, so the page draws the
+        # backtest's default one
+        _build_pairs_page(k_reference=TIME_SERIES_INTERVAL_PROB_DISCOUNT)
 
 
 # The modules whose code decides what a backtest simulates: during the run, and
@@ -1228,20 +1252,58 @@ def _build_data_page(inputs: Mapping[str, Any], *, sell_workers: int) -> None:
         logging.info("Data page written: %s (the live dashboard's Data tab)", page)
 
 
-def _build_pages(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
-                 data_page: bool, remove_stale_k_table: bool = False) -> None:
+def _build_pairs_page(*, k_reference: float | None) -> None:
     """
-    Write the backtest page and then, unless told not to, the Data page: what a full run and a rebuild both end on.
+    Write the Pairs page (the live dashboard's Pairs tab) from the pair database, never stopping the run.
+
+    pair_page.build_pair_page opens pair_data.sqlite read-only, draws what it
+    holds and writes pair_data_page.html beside the other pages. It never
+    raises; it is called inside a try anyway, so that whatever goes wrong is
+    one WARNING and the run's exit code and the pages built before it are
+    untouched. With no database (a run given --no-pair-data before one was
+    ever built, or a rebuild that failed) the page says so itself. Reporting
+    only: nothing the backtest computed is read back, apart from the k whose
+    forecast line the page draws.
+
+    Args:
+        k_reference (float | None): Keyword-only. The k the page draws its
+            forecast line at (1 - k x mid spread): the run's own, or the
+            backtest's default for --pair-data-only. None draws no line.
+    """
+    # Before the call, so a slow first build on a large database is not taken for a hang
+    logging.info("Building the Pairs page from %s (a few seconds to a minute, by how many "
+                 "hourly rows it holds); --no-pair-page skips it", PAIR_DATA_FILENAME)
+    try:
+        page = build_pair_page(k_reference=k_reference)
+    except Exception as e:
+        logging.warning("Pairs page not built (%s); the pages built before it are unchanged",
+                        api_error_summary(e), exc_info=True)
+        return
+    if page is None:
+        logging.warning("Pairs page: no page could be written (the WARNING above says why); "
+                        "the pages built before it are unchanged")
+    else:
+        logging.info("Pairs page written: %s (the live dashboard's Pairs tab)", page)
+
+
+def _build_pages(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
+                 data_page: bool, pairs_page: bool,
+                 remove_stale_k_table: bool = False) -> None:
+    """
+    Write the backtest page and then, unless told not to, the Data page and the Pairs page: what a full run and a rebuild both end on.
 
     The backtest page is written with the files beside it (_build_dashboard),
     the per-category k table file among them when the sweep holds that
-    option's four runs.
+    option's four runs. The Data page and then the Pairs page follow it, each
+    in its own try, so one that fails costs nothing above it.
 
     Args:
         inputs (Mapping[str, Any]): _dashboard_inputs' result, or a saved copy of it.
         risk_free: treasury.load_risk_free_rates' bill yields.
         sell_workers (int): The most worker processes the Sell select is built in.
         data_page (bool): False (--no-eda) skips the Data page.
+        pairs_page (bool): Keyword-only. False (--no-pair-page) skips the Pairs
+            page, which is drawn with the run's own k (inputs["interval_discount"]).
         remove_stale_k_table (bool): Keyword-only. Whether an earlier run's
             per-category k table file (config.K_TABLE_FILENAME) is removed
             when this sweep holds no four runs to write in its place: main()
@@ -1255,6 +1317,10 @@ def _build_pages(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
     if data_page:
         # After the backtest page, so a Data page that fails costs nothing above
         _build_data_page(inputs, sell_workers=sell_workers)
+    if pairs_page:
+        # After the Data page (which can take minutes on a first build), reading
+        # the database the run rebuilt before its sweep, or the one already there
+        _build_pairs_page(k_reference=inputs["interval_discount"])
 
 
 def _save_dashboard_inputs(path: Path, inputs: Mapping[str, Any],
@@ -1550,7 +1616,8 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     reads the T-bill yields again (treasury.load_risk_free_rates) and calls
     generate_dashboard as the run did, with this command's --sell-workers,
     then rebuilds the Data page from the saved sweep and listing unless
-    --no-eda (_build_pages, as a full run ends).
+    --no-eda, and the Pairs page from the pair database as it is unless
+    --no-pair-page (_build_pages, as a full run ends).
     Each --no-*-sweep flag drops its lazy family, or for
     --no-category-k-sweep per-category k's results, first (_without_families).
     When the saved results hold per-category k's four runs (and
@@ -1639,12 +1706,13 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
         logging.info("Dashboard rebuilt without: %s", "; ".join(dropped))
     # The T-bill yields, read again: never raises (see the full run's read)
     risk_free = load_risk_free_rates()
-    # The backtest page, then the Data page (unless --no-eda), as a full run
-    # ends. A rebuild rewrites the per-category k table file from the saved
-    # sweep's results when they hold the four runs, and never removes it
+    # The backtest page, then the Data page (unless --no-eda) and the Pairs page
+    # (unless --no-pair-page), as a full run ends. A rebuild rewrites the
+    # per-category k table file from the saved sweep's results when they hold
+    # the four runs, and never removes it
     _build_pages({**inputs, "sweep": sweep}, risk_free=risk_free,
                  sell_workers=_sell_workers(args.sell_workers), data_page=not args.no_eda,
-                 remove_stale_k_table=False)
+                 pairs_page=not args.no_pair_page, remove_stale_k_table=False)
     _log_how_to_open()
 
 
@@ -1917,6 +1985,15 @@ def _build_parser() -> argparse.ArgumentParser:
              "seconds. A failure there is one WARNING and changes neither the exit code nor "
              "the backtest page",
     )
+    parser.add_argument(
+        "--no-pair-page", action="store_true",
+        help=f"Skip the Pairs page ({PAIR_DATA_PAGE_FILENAME}, the live dashboard's Pairs "
+             f"tab), a report on what the pair database ({PAIR_DATA_FILENAME}) holds. By "
+             "default it is built last, after the backtest page and the Data page, also with "
+             "--dashboard-only (from the database as it is then) and with --pair-data-only "
+             "(right after the rebuild); it takes a few seconds to a minute. A failure "
+             "there is one WARNING and changes neither the exit code nor the other pages",
+    )
     # The pair database's rebuild: skipped, or the run's only job (not both)
     pair_data = parser.add_mutually_exclusive_group()
     pair_data.add_argument(
@@ -1932,18 +2009,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     pair_data.add_argument(
         "--pair-data-only", action="store_true",
-        help="Rebuild the pair database and stop: no account read, no backtest, no "
-             "saved inputs and no page. Exits 0 when the database was written and 1 "
-             "when it was not (kalshi_backtest.log says why). It always covers every "
-             f"market settled since {PAIR_DATA_START_DATE}; --no-cache is the only "
-             "other flag it uses (the others are still checked for a valid value, then "
-             "ignored)",
+        help="Rebuild the pair database, then the Pairs page, and stop: no account read, "
+             "no backtest, no saved inputs and no backtest or Data page. Exits 0 when the "
+             "database was written and 1 when it was not (kalshi_backtest.log says why). "
+             f"It always covers every market settled since {PAIR_DATA_START_DATE}; "
+             "--no-cache and --no-pair-page are the only other flags it uses (the others "
+             "are still checked for a valid value, then ignored)",
     )
     parser.add_argument(
         "--dashboard-only", action="store_true",
         help="Rebuild the dashboard from the inputs the last full run saved "
              f"({BACKTEST_SWEEP_FILENAME} in the repo root) instead of running the "
-             "backtest: no fetch and no Kalshi request. --sell-workers and --no-eda apply, "
+             "backtest: no fetch and no Kalshi request. --sell-workers, --no-eda and "
+             "--no-pair-page apply, "
              "and each --no-*-sweep flag but --no-band-sweep drops its family from the "
              "saved run for a quicker page; the flags that shape a run are refused",
     )
@@ -1971,15 +2049,16 @@ def main() -> None:
     --spread-max, --no-band-sweep, --no-cap-sweep, --no-sell-sweep,
     --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-wait-sweep,
     --no-close-sweep, --no-category-k-sweep, --sell-workers, --no-eda,
-    --no-pair-data, --pair-data-only, --dashboard-only,
+    --no-pair-page, --no-pair-data, --pair-data-only, --dashboard-only,
     --accept-changed-simulator); with
     --dashboard-only it
     hands over to _rebuild_dashboard, which rebuilds the page from the saved
     inputs and runs nothing below. Every other flag's value is checked next
     (a bad one is exit 2). With --pair-data-only it then configures logging
     and hands over to _pair_data_only, which builds the two clients, reads
-    the /series listing and the fee multipliers, rebuilds the pair database
-    and stops (exit 0 when it was written, 1 when not); nothing below runs.
+    the /series listing and the fee multipliers, rebuilds the pair database,
+    builds the Pairs page from it (unless --no-pair-page) and stops (exit 0
+    when the database was written, 1 when not); nothing below runs.
     Otherwise it configures
     logging, constructs historical and live
     Kalshi API clients, works out the starting balance (--balance, or else the
@@ -1994,7 +2073,8 @@ def main() -> None:
     an interactive HTML dashboard via generate_dashboard() (with the files
     it writes beside the page, an earlier run's per-category k table file
     removed when this run holds no four runs whose table replaces it), then
-    the Data page (eda.build_eda_page) unless --no-eda. Logs a summary
+    the Data page (eda.build_eda_page) unless --no-eda, then the Pairs page
+    (pair_page.build_pair_page) unless --no-pair-page. Logs a summary
     table of key metrics to
     kalshi_backtest.log on completion (this module installs only a
     RotatingFileHandler, no console handler, so nothing reaches stdout).
@@ -2108,7 +2188,7 @@ def main() -> None:
     if args.pair_data_only:
         # Rebuild the pair database and stop: nothing below runs (exit 1,
         # with a message, when it was not rebuilt)
-        _pair_data_only(use_cache=not args.no_cache)
+        _pair_data_only(use_cache=not args.no_cache, pairs_page=not args.no_pair_page)
         return
     # The simulator's code as this run imported it, for the saved sweep's
     # stamp; a failure saves no sweep file, never stops the run
@@ -2481,10 +2561,13 @@ def main() -> None:
     risk_free = load_risk_free_rates()
     # The one call a rebuild from the saved inputs makes too: the backtest
     # page, then the Data page with this run's sweep and listing (--no-eda
-    # skips it). A full run removes an earlier run's per-category k table
-    # file when it holds no four runs whose table it writes in its place
+    # skips it), then the Pairs page, which reads the database rebuilt above
+    # and draws the run's k (--no-pair-page skips it). A full run removes an
+    # earlier run's per-category k table file when it holds no four runs
+    # whose table it writes in its place
     _build_pages(inputs, risk_free=risk_free, sell_workers=sell_workers,
-                 data_page=not args.no_eda, remove_stale_k_table=True)
+                 data_page=not args.no_eda, pairs_page=not args.no_pair_page,
+                 remove_stale_k_table=True)
     _log_how_to_open()
 
 
