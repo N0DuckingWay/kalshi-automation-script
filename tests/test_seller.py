@@ -5379,6 +5379,330 @@ def _calls_of(func_name: str, callee: str) -> list[ast.Call]:
                  else getattr(sub.func, "attr", None)) == callee]
 
 
+# ─── The candle keys the seller reads ─────────────────────────────────────────
+
+# The candle keys the seller and the historical readers it calls may name: the
+# end time, both asks and the volume (they read the end time and the two asks).
+# The YES bid and open interest historical.recent_candles also keeps are for
+# the pair database, never for selling.
+_SELLING_CANDLE_KEYS_ALLOWED = frozenset({"ts", "yes_ask_close", "no_ask_close", "volume"})
+
+# YES bids and open interests the seller must never read. The first two YES
+# bids are far from 1 minus the candle's NO ask (the YES bid the seller works
+# out), so a reader that took them would answer differently; the third pair is
+# not a price and not a count; the last is an ordinary YES bid and open
+# interest, so a reader that keeps or drops candles on everyday values would
+# answer differently too.
+_UNREAD = ((0.02, 0.0), (0.97, 1_000_000.0), (float("nan"), None), (0.50, 250.0))
+
+
+def _with_database_keys(candles: list | None, yes_bid: float,
+                        open_interest: float | None) -> list | None:
+    """
+    The same candles with the two keys recent_candles keeps for the pair database added.
+
+    Args:
+        candles (list | None): Candles as recent_candles' stand-in serves them
+            (None: they cannot be read, kept as None).
+        yes_bid (float): The "yes_bid_close" every candle is given, in dollars.
+        open_interest (float | None): The "open_interest" every candle is given,
+            in contracts.
+
+    Returns:
+        list | None: New candle dicts with both keys set; None for None.
+    """
+    if candles is None:
+        return None
+    return [{**candle, "yes_bid_close": yes_bid, "open_interest": open_interest}
+            for candle in candles]
+
+
+def _add_database_keys(world: _World, yes_bid: float, open_interest: float | None) -> None:
+    """Give every candle of the world the two keys the seller must never read."""
+    world.candles = {ticker: _with_database_keys(candles, yes_bid, open_interest)
+                     for ticker, candles in world.candles.items()}
+
+
+def _same_value(left: float, right: float) -> bool:
+    """Whether two prices are equal, counting two NaNs (no price) as equal."""
+    return (left != left and right != right) or left == right
+
+
+def _parsed_candle_keys() -> set[str]:
+    """
+    Every key the candle parse gives one candle, read off a real parse of one raw candle.
+
+    Returns:
+        set[str]: The keys historical's parse (the one fetch_candlesticks and
+            recent_candles share) sets on a candle.
+    """
+    raw = {"end_period_ts": _FIRST, "volume_fp": "1.00", "open_interest_fp": "5.00",
+           "yes_ask": {"close_dollars": "0.40"}, "yes_bid": {"close_dollars": "0.38"}}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(historical, "_historical_get",
+                   lambda client, path, **params: {"candlesticks": [raw]})
+        # Cross-module: the parse every candle read goes through, on one request
+        (candle,), _raw_count, dropped = historical._fetch_candle_pages(
+            MagicMock(), "/markets/T1/candlesticks", [(_FIRST - 3600, _FIRST)], 0.0,
+            {"request": 0})
+    assert dropped == 0
+    return set(candle)
+
+
+def _string_constants(node: ast.AST) -> set[str]:
+    """Every string written in a piece of code, its docstrings left out."""
+    docstrings = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = sub.body
+            if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                docstrings.add(id(body[0].value))
+    return {sub.value for sub in ast.walk(node)
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+            and id(sub) not in docstrings}
+
+
+def _historical_helpers_the_seller_calls() -> dict[str, ast.FunctionDef]:
+    """
+    The historical functions seller.py imports and every historical function they call, in turn.
+
+    recent_candles itself (which fetches and builds the candles, keeping the
+    keys historical._RECENT_CANDLE_KEYS names) is left out: what is pinned is
+    what reads the candles it returns.
+
+    Returns:
+        dict[str, ast.FunctionDef]: Each function's name and syntax tree.
+    """
+    imported = set()
+    for node in ast.walk(_tree()):
+        if isinstance(node, ast.ImportFrom) and node.module == "historical":
+            imported |= {alias.name for alias in node.names}
+    module = ast.parse(inspect.getsource(historical))
+    functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+    found: dict[str, ast.FunctionDef] = {}
+    todo = sorted(name for name in imported if name in functions and name != "recent_candles")
+    while todo:
+        name = todo.pop()
+        if name in found:
+            continue
+        found[name] = functions[name]
+        todo.extend(sub.func.id for sub in ast.walk(functions[name])
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
+                    and sub.func.id in functions)
+    return found
+
+
+class TestTheSellerReadsOnlyItsOwnCandleKeys:
+    """historical.recent_candles keeps a candle's YES bid and open interest
+    for the pair database, beside the end time, both asks and the volume. The
+    seller reads neither: its sales, trims and add-ons, and the historical
+    readers they call (bid_before, ask_before), answer the same on candles
+    with and without them; the candles recent_candles returns reach those
+    readers unchanged; and the code names no candle key outside ts,
+    yes_ask_close, no_ask_close and volume."""
+
+    def test_the_candle_readers_answer_the_same_with_or_without_the_new_keys(self):
+        week = config.PRICE_THEN_MAX_AGE_DAYS * _DAY
+        moments = range(_FIRST - 3600, _CK + 3600, 1800)
+        for candles in _time_series_candles():
+            # Not vacuous: each candle's own YES bid (1 minus its NO ask) is far
+            # from the first two YES bids the candles are given
+            assert all(abs(1.0 - c["no_ask_close"] - yes_bid) > 0.25
+                       for c in candles for yes_bid, _oi in _UNREAD[:2])
+            for yes_bid, open_interest in _UNREAD:
+                extra = _with_database_keys(candles, yes_bid, open_interest)
+                for moment in moments:
+                    for side in ("yes", "no"):
+                        for window in (_DAY, week):
+                            # Cross-module: the readers live sales, trims and add-ons call
+                            assert _same_value(
+                                historical.bid_before(extra, moment, side, window=window),
+                                historical.bid_before(candles, moment, side, window=window))
+                            assert _same_value(
+                                historical.ask_before(extra, moment, side, window=window),
+                                historical.ask_before(candles, moment, side, window=window))
+
+    @pytest.mark.parametrize("name", list(_PARITY_CASES))
+    def test_sales_are_planned_the_same(self, monkeypatch, caplog, name):
+        def planned(yes_bid=None, open_interest=None) -> tuple[str, list[str]]:
+            """The plans and log lines of plan_sales, at a level every check reaches."""
+            case = _PARITY_CASES[name]()
+            if yes_bid is not None:
+                _add_database_keys(case.world, yes_bid, open_interest)
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                plans = case.world.plan(monkeypatch, 0.01)
+            # Not vacuous: the earlier checks read the candles
+            assert case.world.calls["candles"]
+            return repr(plans), [record.getMessage() for record in caplog.records]
+
+        plain = planned()
+        assert "SalePlan(" in plain[0]
+        for yes_bid, open_interest in _UNREAD:
+            assert planned(yes_bid, open_interest) == plain
+
+    @pytest.mark.parametrize("min_move, trimmed", [(0.20, True), (0.25, False)])
+    def test_trims_are_planned_the_same(self, monkeypatch, caplog, min_move, trimmed):
+        def planned(yes_bid=None, open_interest=None) -> tuple[str, list[str]]:
+            """The plans and log lines of plan_trims, its price then read from the candles."""
+            # The pair's total price was $0.77 at its last fill and is $0.97 now
+            case = _TrimCase(a_then=(0.34, 0.68), b_then=(0.58, 0.43))
+            if yes_bid is not None:
+                _add_database_keys(case.world, yes_bid, open_interest)
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                plans = case.live(monkeypatch, 10_000, cap=0.10, min_move=min_move)
+            assert bool(plans) == trimmed
+            # Not vacuous: the price then was read from the candles
+            assert case.world.calls["candles"]
+            return repr(plans), [record.getMessage() for record in caplog.records]
+
+        plain = planned()
+        for yes_bid, open_interest in _UNREAD:
+            assert planned(yes_bid, open_interest) == plain
+
+    @pytest.mark.parametrize("cents_a, cents_b, added", [(6, 4, True), (6, 3, False)])
+    def test_add_ons_are_judged_the_same(self, monkeypatch, caplog, cents_a, cents_b, added):
+        def judged(yes_bid=None, open_interest=None) -> tuple[str, list[str]]:
+            """The add-ons and log lines of plan_add_ons, with a 10c minimum price move."""
+            case = _moved(cents_a, cents_b)
+            if yes_bid is not None:
+                _add_database_keys(case.world, yes_bid, open_interest)
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                kept = _add_ons(case, monkeypatch, min_move=0.10)
+            assert bool(kept) == added
+            # Not vacuous: the price then was read from the candles
+            assert case.world.calls["candles"]
+            return repr(kept), [record.getMessage() for record in caplog.records]
+
+        plain = judged()
+        for yes_bid, open_interest in _UNREAD:
+            assert judged(yes_bid, open_interest) == plain
+
+    def test_ast_the_seller_reads_no_candle_key_itself(self):
+        parsed = _parsed_candle_keys()
+        # The parse sets the two new keys on every candle, and recent_candles keeps them
+        assert {"yes_bid_close", "open_interest"} <= parsed
+        assert set(historical._RECENT_CANDLE_KEYS) == _SELLING_CANDLE_KEYS_ALLOWED | {
+            "yes_bid_close", "open_interest"}
+        # seller.py never names either new key, and never looks up any candle
+        # key in a dict itself
+        assert not {"yes_bid_close", "open_interest"} & _string_constants(_tree())
+        looked_up = set()
+        for node in ast.walk(_tree()):
+            if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)):
+                looked_up.add(node.slice.value)
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and node.func.attr == "get" and node.args
+                  and isinstance(node.args[0], ast.Constant)):
+                looked_up.add(node.args[0].value)
+        assert not looked_up & parsed, looked_up & parsed
+        # Its candles go only to historical's readers: every call handed the
+        # local name `candles` (the name both readers' callers give them, which
+        # the memo test below holds them to) is bid_before or ask_before
+        handed = {(node.func.id if isinstance(node.func, ast.Name) else node.func.attr)
+                  for node in ast.walk(_tree()) if isinstance(node, ast.Call)
+                  and any(isinstance(arg, ast.Name) and arg.id == "candles"
+                          for arg in node.args)}
+        assert handed == {"bid_before", "ask_before"}
+
+    def test_ast_the_historical_readers_it_calls_name_only_the_allowed_keys(self):
+        helpers = _historical_helpers_the_seller_calls()
+        # Not vacuous: the candle readers and the rule they read with are walked
+        assert {"bid_before", "ask_before", "candle_sale_bids",
+                "usable_candle_ask", "candle_reads_bid"} <= set(helpers)
+        named = set()
+        for node in helpers.values():
+            named |= _string_constants(node) & _parsed_candle_keys()
+        assert named <= _SELLING_CANDLE_KEYS_ALLOWED, named - _SELLING_CANDLE_KEYS_ALLOWED
+        assert named >= {"ts", "yes_ask_close", "no_ask_close"}
+
+    def test_ast_recent_candles_reach_the_readers_unchanged(self):
+        # A wrapper around recent_candles' reply (a filter in config.py, say)
+        # would escape the key checks above, which read only seller.py and the
+        # historical readers. So the reply goes straight into _Reads' two
+        # memos, each memo is read only as it was stored, and the local name
+        # `candles` holds nothing but a memo's value, which the test above
+        # holds to bid_before and ask_before.
+        tree = _tree()
+        parents = {child: node for node in ast.walk(tree)
+                   for child in ast.iter_child_nodes(node)}
+        memos = {"_candles", "_then_candles"}
+
+        def memo_name(node: ast.AST) -> str | None:
+            """The memo a node names (self._candles or self._then_candles), else None."""
+            if (isinstance(node, ast.Attribute) and node.attr in memos
+                    and isinstance(node.value, ast.Name) and node.value.id == "self"):
+                return node.attr
+            return None
+
+        fetches = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                   and isinstance(node.func, ast.Name) and node.func.id == "recent_candles"]
+        # Not vacuous: plan_sales' read and the price-then read
+        assert len(fetches) == 2
+        stored = set()
+        for call in fetches:
+            assign = parents[call]
+            assert isinstance(assign, ast.Assign) and len(assign.targets) == 1, ast.unparse(assign)
+            target = assign.targets[0]
+            assert isinstance(target, ast.Subscript) and memo_name(target.value), ast.unparse(assign)
+            stored.add(memo_name(target.value))
+        assert stored == memos
+
+        for node in ast.walk(tree):
+            if not memo_name(node):
+                continue
+            parent = parents[node]
+            if isinstance(parent, ast.AnnAssign):
+                # Made empty when _Reads starts
+                assert isinstance(parent.value, ast.Dict) and not parent.value.keys
+            elif isinstance(parent, ast.Compare):
+                # Asked whether a market was read already
+                assert all(isinstance(op, ast.NotIn) for op in parent.ops)
+            else:
+                assert isinstance(parent, ast.Subscript), ast.unparse(parent)
+                outer = parents[parent]
+                if isinstance(parent.ctx, ast.Store):
+                    # Filled only by the recent_candles calls checked above
+                    assert outer.value in fetches, ast.unparse(outer)
+                else:
+                    # Read out only as stored: returned, or put in `candles`
+                    assert (isinstance(outer, ast.Return)
+                            or (isinstance(outer, ast.Assign)
+                                and [ast.unparse(t) for t in outer.targets] == ["candles"])
+                            ), ast.unparse(outer)
+
+        # `candles` is only ever a memo's value: read from the memo itself,
+        # or from _Reads.candles, which returns its memo as stored
+        sources = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(isinstance(t, ast.Name) and t.id == "candles" for t in targets):
+                    sources.append(node.value)
+            elif isinstance(node, (ast.For, ast.comprehension, ast.With)):
+                bound = ([item.optional_vars for item in node.items]
+                         if isinstance(node, ast.With) else [node.target])
+                assert not any(isinstance(sub, ast.Name) and sub.id == "candles"
+                               for b in bound if b is not None for sub in ast.walk(b))
+            elif isinstance(node, ast.arg):
+                # No function takes candles from a caller under that name
+                assert node.arg != "candles"
+        assert sources
+        for value in sources:
+            from_memo = isinstance(value, ast.Subscript) and memo_name(value.value)
+            from_reads = (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                          and value.func.attr == "candles" and not value.args[2:]
+                          and not value.keywords)
+            assert from_memo or from_reads, ast.unparse(value)
+        # The method that returns a memo holds no other `return`
+        method = _def("candles")
+        returns = [node for node in ast.walk(method) if isinstance(node, ast.Return)]
+        assert [ast.unparse(node.value) for node in returns] == ["self._candles[ticker]"]
+
+
 class TestIsolation:
     def test_it_imports_only_the_standard_library_config_scanner_and_historical(self):
         project = set()
