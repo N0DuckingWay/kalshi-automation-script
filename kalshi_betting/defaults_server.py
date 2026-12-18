@@ -82,7 +82,7 @@ Purpose:
     or press its buttons.
 
     Each run is its own `python -m kalshi_betting.main --mode prod` process,
-    started with all fourteen toggles as explicit flags (config.live_settings_argv)
+    started with all fifteen toggles as explicit flags (config.live_settings_argv)
     so it trades exactly what its page showed, in a new session (so Ctrl-C on
     this server, or closing its terminal, never reaches it), from
     config.PROJECT_ROOT, writing everything it prints to its own folder under
@@ -1931,10 +1931,10 @@ def _fingerprint(current: LiveSettings | None,
 
     Returns:
         str: The SHA-256 hex digest of "none", of the outdated file's
-            refusal, or of the origin and the fourteen toggles as JSON, each
+            refusal, or of the origin and the fifteen toggles as JSON, each
             toggle as the saved file writes it (config.live_toggle_values: a
-            per-category k table as its JSON object), so a change to the
-            table alone changes the fingerprint.
+            per-category k table, or a model pin, as its JSON object), so a
+            change to the table or the pin alone changes the fingerprint.
     """
     if outdated is not None:
         proposal = outdated.proposal
@@ -5091,7 +5091,8 @@ class _App:
                           "<p class=\"note\">HTTP 409 Conflict</p>"))
         return _Response(409, _page("The saved live defaults must be saved again", body))
 
-    def _uncarried_file(self, outdated: LiveDefaultsOutdated | None, why: str) -> _Response:
+    def _uncarried_file(self, outdated: LiveDefaultsOutdated | None, why: str, *,
+                        current: LiveSettings | None) -> _Response:
         """
         Refuse the trading page with no address fields: the saved values cannot be carried as they are.
 
@@ -5100,7 +5101,10 @@ class _App:
         the saved values differently, or refuse them, those buttons would
         dry-run, save or trade something else, so no form is shown. The page
         says why, says whether live runs use the file, and links to the seed
-        values, where one Confirm and save replaces the file.
+        values, where one Confirm and save replaces the file. Live defaults
+        in force that turn model mode on (LiveSettings.model) are one such
+        file, since no link carries a model, and every live run refuses them
+        (main.py exits 2), so the page says that instead.
 
         Args:
             outdated (LiveDefaultsOutdated | None): The refusal of a file an
@@ -5108,6 +5112,8 @@ class _App:
                 file holds the live defaults in force.
             why (str): What a link's rules refuse in the saved values, or how
                 they would read them differently (plain text).
+            current (LiveSettings | None): Keyword-only, required. The live
+                defaults in force, or None (an outdated file, or none saved).
 
         Returns:
             _Response: A 409 page with no form.
@@ -5116,7 +5122,13 @@ class _App:
                         "the trading page: %s", _log_safe(why))
         path = html.escape(str(config.LIVE_DEFAULTS_FILE.absolute()))
         seed = html.escape("/confirm?" + _seed_query())
-        if outdated is None:
+        if outdated is None and current is not None and current.model is not None:
+            # Every live run refuses model mode, so these defaults trade nothing
+            state = ("The live defaults in force turn model-based trading on, which every live "
+                     "run refuses for now (each exits with code 2 before reading any market), "
+                     "and they hold something this trading page cannot carry as it is: "
+                     f"{html.escape(why)}.")
+        elif outdated is None:
             state = ("The live defaults in force hold something this trading page cannot carry "
                      f"as it is: {html.escape(why)}. Every live run still uses them as saved, "
                      "but this page cannot dry-run, save or trade them unchanged.")
@@ -5384,14 +5396,14 @@ class _App:
         except ValueError as exc:
             if base is not None:
                 # The saved values themselves hold something a link cannot carry
-                return self._uncarried_file(outdated, str(exc))
+                return self._uncarried_file(outdated, str(exc), current=current)
             return self._refuse(400, "These settings cannot be saved", str(exc))
         if base is not None and settings != base:
             # Read through a link's rules, the saved values come back different,
             # so the page's buttons would act on other settings
             differ = "; ".join(f"{label} would read {new} here, not {old}" for label, old, new,
                                changed in live_settings_changes(base, settings) if changed)
-            return self._uncarried_file(outdated, differ)
+            return self._uncarried_file(outdated, differ, current=current)
         return _Response(status, self._render_confirm(current, settings=settings, source=source,
                                                       params=params, banner=banner,
                                                       outdated=outdated, table_file=table_file))
@@ -5993,7 +6005,7 @@ class _App:
         The one place the server starts a process. It makes the run's folder
         under config.LIVE_RUNS_DIR, writes run.json (what the run is) before
         anything starts, locks output.log and starts
-        `python -m kalshi_betting.main --mode prod` with all fourteen toggles as
+        `python -m kalshi_betting.main --mode prod` with all fifteen toggles as
         flags (config.live_settings_argv), --result-file in the folder and,
         for a dry run, --dry-run, from config.PROJECT_ROOT, its output going
         to output.log. The process inherits the lock through its output, so
@@ -6023,7 +6035,7 @@ class _App:
         started = datetime.now(UTC)
         folder = config.LIVE_RUNS_DIR / f"{started.strftime(_FOLDER_TIME)}-{run_id}"
         folder.mkdir(parents=True)
-        # All fourteen toggles as flags, so the run trades exactly these settings
+        # All fifteen toggles as flags, so the run trades exactly these settings
         argv = [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
                 *live_settings_argv(settings), "--result-file", str(folder / _RESULT_NAME)]
         if dry_run:

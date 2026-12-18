@@ -2842,7 +2842,8 @@ class TestDashboardOnly:
                                         "before skip if closing within",
                                         "before the other closing choices",
                                         "before daily rebalancing", "before per-category k",
-                                        "before exact payout times", "no fingerprint"])
+                                        "before exact payout times", "before the saved model",
+                                        "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
         if damage == "not gzip":
@@ -2893,6 +2894,10 @@ class TestDashboardOnly:
             # The format a run saved before each trade held settled_ts, the
             # moment its later market paid out, which the walk pays it at
             _rewrite_header(path, format="backtest-sweep-v11")
+        elif damage == "before the saved model":
+            # The format a run saved before BacktestSweep held live_model, the
+            # saved live defaults' model pin
+            _rewrite_header(path, format="backtest-sweep-v12")
         elif damage == "before daily rebalancing":
             # The format a run saved before the backtest rebalanced every day:
             # its quotes held weekly checkpoints alone and nothing held the
@@ -2910,7 +2915,7 @@ class TestDashboardOnly:
                       "before until choices", "before the same-title removal",
                       "before skip if closing within", "before the other closing choices",
                       "before daily rebalancing", "before per-category k",
-                      "before exact payout times"):
+                      "before exact payout times", "before the saved model"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
@@ -2918,10 +2923,11 @@ class TestDashboardOnly:
                    "before the other closing choices": "v8",
                    "before daily rebalancing": "v9",
                    "before per-category k": "v10",
-                   "before exact payout times": "v11"}[damage]
+                   "before exact payout times": "v11",
+                   "before the saved model": "v12"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v12"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v13"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])

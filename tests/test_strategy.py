@@ -12,6 +12,7 @@ import inspect
 import itertools
 import json
 import logging
+import math
 import random
 import re
 import sys
@@ -99,7 +100,8 @@ def make_pair(
     a contract pair costs $0.70 and the mid spread is 0.30.
 
     nB is set as a real float (never left to MagicMock auto-vivification):
-    scanner.leg_prices reads it directly for time-series pairs.
+    scanner.leg_prices reads it directly for time-series pairs. model_p, the
+    model's score, is None, as on a pair with model mode off.
 
     nA defaults to 1 - pA for time_series, so market A's quotes are a book with
     no width, and to 0.20 for any other type (a pair the sizer refuses before
@@ -122,6 +124,9 @@ def make_pair(
     pair.tradeable = tradeable
     pair.pair_type = pair_type
     pair.max_contracts = max_contracts
+    # No model score, as a pair carries with model mode off: a mock's own
+    # attribute would read as a score, which the k rule refuses then
+    pair.model_p = None
     pair.canonical_title = "test pair"
     now = datetime.now(UTC)
     pair.market_a.close_time = now + timedelta(days=15)
@@ -2028,7 +2033,9 @@ def _pair_k_problems(source: str) -> list[str]:
     _holds_kelly_share to _evaluate_size, and _evaluate_size to the
     forecast, _kelly_p_at(pair, k). pair_k reads the one rule for a pair's k,
     pair_interval_discount(settings, getattr(pair, "category", None),
-    pair_mid_spread(pair)), and _kelly_p prices at its k too. The module
+    pair_mid_spread(pair), model_p=getattr(pair, "model_p", None)), at the
+    pair's own category, mid spread and model score, and _kelly_p prices at
+    its k too. The module
     reads no run's k (settings.interval_discount): the one interval_discount
     it reads is the spec's, in _spec_at_count, the k the spec was sized at.
 
@@ -2092,9 +2099,9 @@ def _pair_k_problems(source: str) -> list[str]:
         problems.append("_evaluate_size does not forecast at its k")
     if unparsed(_def_named(source, "pair_k"), "pair_interval_discount") != [
             "pair_interval_discount(settings, getattr(pair, 'category', None), "
-            "pair_mid_spread(pair))"]:
-        problems.append("pair_k does not read the one rule at the pair's category and "
-                        "mid spread")
+            "pair_mid_spread(pair), model_p=getattr(pair, 'model_p', None))"]:
+        problems.append("pair_k does not read the one rule at the pair's category, "
+                        "mid spread and model score")
     kelly_p = _def_named(source, "_kelly_p")
     if (unparsed(kelly_p, "pair_k") != ["pair_k(pair, settings)"] or binds_k(kelly_p) != 1
             or unparsed(kelly_p, "_kelly_p_at") != ["_kelly_p_at(pair, k)"]):
@@ -3290,6 +3297,9 @@ class TestTimeSeriesKellyParity:
             # it in the band of their mid spread)
             ("config", "held_pair_kelly_prob"): [["yes_ask_a", "no_ask_a", "yes_ask_b",
                                                    "no_ask_b"]],
+            # Model mode's 2-cent test works out each side's mid spread from
+            # its own four asks, in the same order
+            ("config", "quotes_held"): [["yes_a", "no_a", "yes_b", "no_b"]],
             # A live Kelly trim's line names the k it read, in the band of the
             # mid spread of the four asks it hands held_pair_kelly_prob (each
             # 1 minus the other side's best bid), in the same order
@@ -3346,7 +3356,8 @@ class TestTimeSeriesKellyParity:
         spec_k = "        interval_discount=k,\n"
         read = "    k = pair_k(pair, settings)\n    if k is None:\n"
         rule = ('    return pair_interval_discount(settings, getattr(pair, "category", None),\n'
-                "                                  pair_mid_spread(pair))\n")
+                '                                  pair_mid_spread(pair), '
+                'model_p=getattr(pair, "model_p", None))\n')
         step = ("        sized = _evaluate_size(pair, levels, mid, portfolio_value_cents, "
                 "settings,\n                               k=k, cash_cents=cash_cents)\n")
         check = "settings, k=k, cash_cents=cash_cents),"
@@ -3377,6 +3388,10 @@ class TestTimeSeriesKellyParity:
             "a rule that ignores the table": source.replace(rule, f"    return {run_k}\n"),
             "a rule read at no category": source.replace(
                 rule, rule.replace('getattr(pair, "category", None)', "None")),
+            "a rule read at no model score": source.replace(
+                rule, rule.replace('model_p=getattr(pair, "model_p", None)', "model_p=None")),
+            "a rule read with no model score at all": source.replace(
+                rule, rule.replace(', model_p=getattr(pair, "model_p", None)', "")),
             "a size checked at the run's k": source.replace(
                 step, step.replace("k=k,", f"k={run_k},")),
             "the refusal check at the run's k": source.replace(
@@ -4473,6 +4488,7 @@ class TestTimeSeriesKellyParity:
             "SELL_MIN_DAYS",
             "BUY_MIN_DAYS_TO_CLOSE",
             "CATEGORY_K",
+            "MODEL",
         } | self._SAVED_FILE_INTERNALS
         # Every toggle constant config.live_settings() builds the toggles from is
         # forbidden, one per toggle, so a toggle added there cannot slip past
@@ -5876,9 +5892,11 @@ class TestTimeSeriesKellyParity:
             "first.pair_type", "1.0 - no_bid_a", "1.0 - yes_bid_a", "1.0 - no_bid_b",
             "1.0 - yes_bid_b"]
         # ... at the pair's own k: the checkpoint's settings, and the Kalshi
-        # category the trade was filed under (its per-category k table row)
+        # category the trade was filed under (its per-category k table row),
+        # with no model score (the backtest never simulates model mode)
         assert [(kw.arg, ast.unparse(kw.value)) for kw in forecast.keywords] == [
-            ("settings", "settings"), ("category", "first.kalshi_category")]
+            ("settings", "settings"), ("category", "first.kalshi_category"),
+            ("model_p", "None")]
         unpacked = [node for node in ast.walk(trim_rule) if isinstance(node, ast.Assign)
                     and ast.unparse(node.value) == "bids"]
         assert [ast.unparse(node.targets[0]) for node in unpacked] == [
@@ -6770,6 +6788,9 @@ class TestTimeSeriesKellyParity:
         assert trim_keywords["cash_cents"] == "cash_cents"
         assert trim_keywords["positions_value_cents"] == "checked_value_cents"
         assert trim_keywords["skip"] == "_plan_tickers(plans)"
+        # ... with no model scorer: a live run refuses model mode before it
+        # reads anything, so every trim it plans is sized at the run's k
+        assert trim_keywords["model_score"] == "None"
         # ... and on the run's one read of Kalshi's /series listing, which
         # files each held pair under the category per-category k trims it at
         assert trim_keywords["series_categories"] == "series_categories"
@@ -9602,6 +9623,165 @@ def _depth_table(with_zero: bool) -> config.KTable:
                          overall=own(500, 0.7), min_count=12.0, built_from="random books")
 
 
+# The pinned model of the model-mode sizing tests: a Logit file, named as a
+# trained model file is (config.MODEL_FILE_PATTERN), with a made-up digest
+_MODEL_PIN = config.ModelPin("logit", "logit-20261216T093000Z-1a2b3c4d.joblib",
+                             "1a2b3c4d" + "e" * 56)
+
+
+def _model_on(cap: float, run_k: float = 0.9) -> LiveSettings:
+    """
+    A run's settings in model mode, sizing each pair at the k its model score gives it.
+
+    Args:
+        cap (float): The size cap.
+        run_k (float): The run's own k, which model mode never reads; 0.9 by
+            default, far from the k these tests' scores give, so a pair
+            sized at it would show.
+
+    Returns:
+        LiveSettings: The settings, with the six toggles model mode holds at
+            their fixed values.
+    """
+    return LiveSettings(**config.MODEL_FIXED_TOGGLES, interval_discount=run_k,
+                        size_cap=cap, model=_MODEL_PIN)
+
+
+class TestModelModeSizing:
+    """In model mode compute_trade sizes a pair at the k at which the
+    forecast (1 - k x mid spread) equals the pinned model's chance that it
+    pays (CandidatePair.model_p, through strategy.pair_k and
+    config.pair_interval_discount), so its chance of profit is the model's,
+    held within 0.1% and 99.9%. A pair the model scores at or below its cost
+    is never bought, a pair with no score is never bought or added to, and
+    the lines that turn a pair down name the model's chance."""
+
+    @pytest.mark.parametrize("p", [0.30, 0.55, 0.85, 0.95])
+    def test_the_pair_is_sized_as_a_run_at_the_k_its_score_gives(self, p):
+        sized = 0
+        for path, kind, cap, cash in itertools.product(
+                _MATRIX_PATHS, _MATRIX_KINDS, _MATRIX_CAPS, _MATRIX_CASH_CENTS.values()):
+            where = (path, kind, cap, cash)
+            pair = dataclasses.replace(_matrix_pair(path, kind), model_p=p)
+            k = config.model_interval_discount(p, pair.mid_spread)
+            got = compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(cap),
+                                cash_cents=cash, quiet=True)
+            want = compute_trade(dataclasses.replace(pair, model_p=None),
+                                 _MATRIX_VALUE_CENTS, settings=_one_k(k, cap),
+                                 cash_cents=cash, quiet=True)
+            # The same spec, but that its pair carries the score
+            assert (got is None) == (want is None), where
+            if got is None:
+                continue
+            assert got.pair == dataclasses.replace(want.pair, model_p=p), where
+            assert dataclasses.replace(got, pair=None) == dataclasses.replace(
+                want, pair=None), where
+            sized += 1
+            # The forecast is the model's chance, to the last bits
+            assert got.kelly_p == pytest.approx(p, abs=1e-12), where
+            assert got.interval_discount == k, where
+            half = got.cash_need_cents // 2
+            [shrunk] = select_portfolio([got], half) or [None]
+            if shrunk is not None:
+                assert shrunk.interval_discount == k, where
+                assert shrunk.kelly_p == pytest.approx(p, abs=1e-12), where
+        # Non-vacuous: the matrix pair costs $0.20, so every chance here sizes something
+        assert sized > 0, sized
+
+    @pytest.mark.parametrize("p", [1.0, 0.9999, 1.5])
+    def test_a_chance_near_a_sure_win_is_held_at_99_9_percent(self, p):
+        pair = dataclasses.replace(_matrix_pair("bookless", "new"), model_p=p)
+        spec = compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(0.25),
+                             cash_cents=None, quiet=True)
+        assert spec is not None
+        assert spec.kelly_p == pytest.approx(0.999, abs=1e-12)
+        # The cap still bounds it
+        assert spec.kelly_fraction <= 0.25
+
+    @pytest.mark.parametrize("p", [0.20, 0.10, 0.001, 0.0])
+    def test_a_pair_scored_at_or_below_its_cost_is_never_bought(self, caplog, p):
+        # A chance of 20% or less is a k of 1 or more on the $0.80 mid
+        # spread: no Kelly share is positive at a $0.20 cost plus fees
+        for path, cash in itertools.product(_MATRIX_PATHS, _MATRIX_CASH_CENTS.values()):
+            pair = dataclasses.replace(_matrix_pair(path, "new"), model_p=p)
+            assert config.model_interval_discount(p, pair.mid_spread) >= 1.0 - 1e-12
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0),
+                                     cash_cents=cash) is None
+            # The one line names the model and the chance it gave the pair
+            text = config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=p)
+            assert text.startswith(f"model Logit 1a2b3c4d: p {max(p, 0.001):.3f} (k ")
+            assert [r.getMessage() for r in caplog.records] == [
+                f"No size fits 'matrix pair' this run at {text}"]
+        pair = dataclasses.replace(_matrix_pair("bookless", "new"), model_p=0.10)
+        assert config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=0.10) == (
+            "model Logit 1a2b3c4d: p 0.100 (k 1.12 at mid spread 0.800)")
+
+    @pytest.mark.parametrize("score", [None, True, math.nan, math.inf, "0.8",
+                                       MagicMock()])
+    def test_a_pair_with_no_usable_score_is_never_bought_or_added_to(self, caplog, score):
+        for path, kind in itertools.product(_MATRIX_PATHS, _MATRIX_KINDS):
+            pair = dataclasses.replace(_matrix_pair(path, kind), model_p=score)
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0),
+                                     cash_cents=None) is None
+            reason = ("model Logit 1a2b3c4d: no score" if score is None else
+                      f"model Logit 1a2b3c4d: no usable score (p {score!r} at mid spread "
+                      f"{pair.mid_spread!r})")
+            want = (f"No k for 'matrix pair' ({reason}): not sized" if kind == "new"
+                    else f"Not adding to held pair 'matrix pair': no k ({reason})")
+            assert [r.getMessage() for r in caplog.records] == [want], (path, kind)
+
+    @pytest.mark.parametrize("path", _MATRIX_PATHS)
+    def test_an_add_on_that_holds_its_share_names_the_model_s_chance(self, caplog, path):
+        # A chance of 24% is k 0.95 on the $0.80 mid spread: the add-on's
+        # Kelly share (about 3.5% of the portfolio value) is under its $300
+        # stake (6%), as it is at the one k 0.95, and the line says at what
+        # chance
+        pair = dataclasses.replace(_matrix_pair(path, "add-on"), model_p=0.24)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0)) is None
+        assert [r.getMessage() for r in caplog.records] == [
+            "Not adding to held pair 'matrix pair': it already holds its Kelly share "
+            "(1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
+            "portfolio value $5000.00) at the model's chance p 0.240 (k 0.95 at mid spread "
+            "0.800)"]
+        # With model mode off the same line ends where it always has
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert compute_trade(dataclasses.replace(pair, model_p=None), _MATRIX_VALUE_CENTS,
+                                 settings=_one_k(0.95, 1.0)) is None
+        assert [r.getMessage() for r in caplog.records] == [
+            "Not adding to held pair 'matrix pair': it already holds its Kelly share "
+            "(1500 contracts each, worth $299.10 at today's prices, fees paid $0.90, "
+            "portfolio value $5000.00)"]
+
+    def test_an_add_on_no_size_fits_names_the_model_s_chance(self, caplog):
+        # A 10% chance: no size fits, and the add-on's line names the chance
+        pair = dataclasses.replace(_matrix_pair("bookless", "add-on"), model_p=0.10)
+        with caplog.at_level(logging.INFO):
+            assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0)) is None
+        [line] = [r.getMessage() for r in caplog.records]
+        assert line.startswith("Not adding to held pair 'matrix pair': ")
+        assert line.endswith(" at the model's chance p 0.100 (k 1.12 at mid spread 0.800)")
+
+    def test_a_score_with_model_mode_off_is_refused(self):
+        # A score is read only in model mode: with it off, a pair carrying
+        # one is a caller's mistake, never sized at the score or at the run's k
+        pair = dataclasses.replace(_matrix_pair("bookless", "new"), model_p=0.8)
+        with pytest.raises(ValueError, match="while model mode is off"):
+            compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_one_k(0.6, 1.0))
+
+    def test_enrichment_reads_as_deep_as_the_cap_alone(self):
+        # Model mode's k can be anything above 0, so the bound enrichment
+        # reads the books to is the size cap alone, as a k of 0 gives
+        for cap in _MATRIX_CAPS:
+            assert config.max_kelly_fraction("time_series", _model_on(cap)) == cap
+
+
 class TestEnrichmentReadsDeepEnough:
     """With per-category k on, enrichment bounds how deep it reads a pair's
     book (max_contracts) at the smallest k the run's table gives any pair
@@ -10093,7 +10273,7 @@ class TestNoSizeLine:
                 "pair_k", lambda pair, settings: settings.interval_discount),
             "the line fires with the mode off": ("_log_no_size", fires_with_the_mode_off),
             "the line names the run's k": (
-                "pair_k_text", lambda settings, category, mid_spread: (
+                "pair_k_text", lambda settings, category, mid_spread, model_p=None: (
                     None if settings.category_k is None
                     else f"k {settings.interval_discount:.2f} ({category!r})")),
             "an add-on gets the line too": ("_log_no_size", for_an_add_on_too),
@@ -10106,14 +10286,17 @@ class TestNoSizeLine:
                 assert _no_size_problems(), name
 
     def test_ast_the_line_reads_the_k_where_the_sizer_does(self):
-        # The line names the k pair_k reads, from the same three inputs (the
-        # run's settings, the pair's category and its mid spread), in the one
-        # wording a live trim's line uses too
+        # The line names the k pair_k reads, from the same four inputs (the
+        # run's settings, the pair's category, its mid spread and its model
+        # score), in the one wording a live trim's line uses too
         source = inspect.getsource(strategy)
         [named] = _calls_to(_def_named(source, "_log_no_size"), "pair_k_text")
         [rule] = _calls_to(_def_named(source, "pair_k"), "pair_interval_discount")
         assert [ast.unparse(arg) for arg in named.args] == [
             ast.unparse(arg) for arg in rule.args] == [
             "settings", "getattr(pair, 'category', None)", "pair_mid_spread(pair)"]
+        assert [(kw.arg, ast.unparse(kw.value)) for kw in named.keywords] == [
+            (kw.arg, ast.unparse(kw.value)) for kw in rule.keywords] == [
+            ("model_p", "getattr(pair, 'model_p', None)")]
         assert strategy.pair_k_text is config.pair_k_text
         assert seller.pair_k_text is config.pair_k_text

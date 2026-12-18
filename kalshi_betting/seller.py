@@ -40,7 +40,16 @@ Purpose:
     with per-category k on, the k the run's table gives the Kalshi category
     its earlier market's series is listed under (historical.listed_category),
     in the band of its quotes' mid spread, so with the mode on a pair whose
-    series Kalshi's listing lacks is not trimmed.
+    series Kalshi's listing lacks is not trimmed. In model mode
+    (LiveSettings.model) the chance is the pinned model's: plan_trims is
+    handed a scorer for one held pair (model_score), asked once the pair's
+    own wait has passed, and a pair is trimmed at the score's chance only
+    when the four asks just read off its books are still within
+    config.MODEL_MAX_QUOTE_DRIFT of those the model scored it at
+    (config.quotes_held); an unscored pair is not trimmed, and no lone leg
+    is (the model scores a pair from both markets' quotes, so it cannot
+    score one). Every live run refuses model mode for now, so main.py hands
+    plan_trims no scorer.
 
     And it decides which held pairs a run may add to (plan_add_ons): an
     add-on is the other half of a rebalance, so it waits as a trim does,
@@ -50,7 +59,8 @@ Purpose:
     time-series finder and the sizer do the rest. With
     LiveSettings.rebalance_min_days_to_maturity set ("Rebalance until"),
     neither a trim nor an add-on is made once the position's later market
-    closes fewer than that many days from today (UTC dates).
+    closes fewer than that many days from today (UTC dates). In model mode
+    no lone leg is added to either.
 
 Dependencies:
     Imports the standard library, config, scanner and historical only, never
@@ -68,6 +78,7 @@ import logging
 import math
 import numbers
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -77,6 +88,7 @@ from .config import (
     CONTRACT_PAYOUT_DOLLARS,
     KELLY_TRIM_MAX_BID_DROP,
     MIN_ACTIVE_PRICE_DOLLARS,
+    MODEL_MAX_QUOTE_DRIFT,
     PRICE_THEN_MAX_AGE_DAYS,
     SALE_KIND_KELLY_TRIM,
     SALE_KIND_TAKE_PROFIT,
@@ -88,6 +100,7 @@ from .config import (
     TAKE_PROFIT_HOLD_DAYS,
     TAKE_PROFIT_HOLD_DAYS_MAX,
     LiveSettings,
+    ModelScore,
     confirmed_fee_multiplier,
     count_text,
     days_left_reached,
@@ -102,6 +115,7 @@ from .config import (
     pair_price_move,
     pair_size_cap,
     price_move_reached,
+    quotes_held,
     reached_every_check,
     rebalance_min_days,
     rebalance_rested,
@@ -1120,6 +1134,34 @@ def _price_text(dollars: float) -> str:
     return f"${whole}.{part.rstrip('0').ljust(2, '0')}"
 
 
+def _asks_text(asks: object) -> str:
+    """
+    Write a pair's four asks for a log line, whatever they hold: never raises.
+
+    A model mode trim names the four asks the model scored the pair at and
+    the four it has just read off the books when they are more than
+    config.MODEL_MAX_QUOTE_DRIFT apart. The scored ones come from the
+    scorer, so anything that is not four finite numbers is written as it is.
+
+    Args:
+        asks (object): Market A's YES ask, A's NO ask, market B's YES ask and
+            B's NO ask, in dollars, in that order.
+
+    Returns:
+        str: e.g. "$0.44, $0.58, $0.48, $0.53"; repr() of anything else,
+            e.g. "(0.44, nan, 0.48, 0.53)" or "None".
+    """
+    if (isinstance(asks, tuple | list) and len(asks) == 4
+            and all(isinstance(ask, numbers.Real) and not isinstance(ask, bool)
+                    and math.isfinite(ask) for ask in asks)):
+        return ", ".join(_price_text(float(ask)) for ask in asks)
+    try:
+        return repr(asks)
+    except Exception:
+        # A value that cannot even be written must not stop the run's other trims
+        return "a value that cannot be written"
+
+
 def _log_trim_summary(trimmed: int, considered: int, lone_trimmed: int,
                       lone_considered: int) -> None:
     """
@@ -1222,7 +1264,8 @@ def _too_near_maturity(pair: HeldPair, markets_by_ticker: dict, utc_date: date,
 def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
               settings: LiveSettings, min_days: int, now_date: date, utc_date: date,
               value: float, positions_value: float, fetched: list,
-              series_categories: dict | None) -> tuple[SalePlan | None, str | None]:
+              series_categories: dict | None,
+              model_score: Callable | None) -> tuple[SalePlan | None, str | None]:
     """
     Judge one exact held pair or lone leg for a Kelly trim, log the verdict, and plan the part sale.
 
@@ -1234,7 +1277,8 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
     since its last trade (_last_fill), the partner (_find_partner), its kind
     (only a time-series pair has one, so a held same-title pair stops there),
     readable books (their fetch value goes into `fetched`), the minimum price
-    move, a category with per-category k on, and a readable chance of paying.
+    move, a category with per-category k on, in model mode a usable score
+    whose row's asks the books still hold, and a readable chance of paying.
     Only bids within KELLY_TRIM_MAX_BID_DROP of each best bid are sold into.
 
     The chance of paying is read at the pair's own k
@@ -1246,13 +1290,28 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
     and the check's line names the k and where it came from
     (config.pair_k_text); with it off the line names no k.
 
+    In model mode (settings.model) the chance is the pinned model's. The
+    scorer (model_score) is asked for the pair right after its own wait has
+    passed and before any book is read, so a pair still waiting is never
+    scored. Its answer is acted on only after the pair's value at its best
+    bids has joined `fetched`, so an unscored pair still counts in the
+    run-wide value check: an answer that is not a config.ModelScore (a
+    reason, anything else, or an error the scorer raised) means no trim, and
+    so does a score whose row's four asks are not all, with their mid
+    spread, within config.MODEL_MAX_QUOTE_DRIFT of the four asks just read
+    off the books (config.quotes_held, handed the same four asks as the
+    forecast). Otherwise the pair is trimmed at the score's chance
+    (held_pair_kelly_prob's model_p), and the check's line names the model,
+    its chance and the k that gives it (config.pair_k_text).
+
     Args:
         pair (HeldPair): An exact held pair or a lone leg, from scanner.held_pairs.
         reads (_Reads): This planner call's reads.
         fills (FillTimes | None): When each market last traded; None only with no
             wait in days and no minimum price move.
         settings (LiveSettings): The run's settings: k (or with per-category k
-            on, its table), the per-trade cap and the minimum price move.
+            on, its table; in model mode, the pinned model), the per-trade cap
+            and the minimum price move.
         min_days (int): Days a position must go without a trade (_rebalance_min_days).
         now_date (date): Today on the bot's own clock (_day).
         utc_date (date): Today in UTC, for the days left before maturity.
@@ -1264,6 +1323,10 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
             (historical.load_series_categories), which files the pair under
             its category; the category changes nothing while per-category k
             is off.
+        model_score (Callable | None): In model mode, the scorer plan_trims
+            was handed: called with the HeldPair, it returns a
+            config.ModelScore or the reason (a str) there is none. Called
+            only in model mode, and None (never called) with it off.
 
     Returns:
         tuple[SalePlan | None, str | None]: (plan, None) when part of it is
@@ -1316,6 +1379,23 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
             return None, None
         waited = (f"last traded {last}, {days} day(s) ago" if last_fill is not None
                   else f"no fill listed (the fills list starts {last})")
+
+    # In model mode, the pinned model's score for the pair: asked once its own
+    # wait has passed and before any book is read, so a pair still waiting is
+    # never scored. It is acted on only after the pair's value at its best bids
+    # has joined the run-wide value check (below)
+    score = None
+    if settings.model is not None:
+        try:
+            # The scorer plan_trims was handed: a config.ModelScore, or the
+            # reason there is none
+            score = model_score(pair)
+        except Exception as exc:
+            # A scorer that fails gives this pair no score; the run's other
+            # pairs are still judged
+            logging.warning("The model's scorer failed for %s: %s: %s", text,
+                            type(exc).__name__, exc)
+            score = f"the model's scorer failed ({type(exc).__name__}: {exc})"
 
     by_side = {side: markets[ticker] for ticker, side in pair.sides}
     partner = None
@@ -1473,17 +1553,46 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
         not_trimming(f"the series of {market_a.ticker} is not in Kalshi's category listing, "
                      "so with per-category k on it has no k to be trimmed at")
         return None, None
+    # The model's chance the pair pays, in model mode; None with it off, as
+    # the one k rule requires (config.pair_interval_discount)
+    model_p = None
+    if settings.model is not None:
+        # type() refuses a test double built to pass for a score
+        if type(score) is not ModelScore:
+            reason = (score if isinstance(score, str)
+                      else f"its scorer returned {type(score).__name__}, not a score")
+            not_trimming(f"the model gave it no score: {reason}")
+            return None, None
+        # Cross-module: the one 2-cent test, on the same four asks the chance
+        # is read from below (each 1 minus the other side's best bid)
+        if not quotes_held(score.row_quotes, (1.0 - no_bid_a, 1.0 - yes_bid_a,
+                                              1.0 - no_bid_b, 1.0 - yes_bid_b)):
+            not_trimming(
+                f"its quotes moved more than {MODEL_MAX_QUOTE_DRIFT * 100:g}c since the model "
+                "scored it, in an ask or in the mid spread they give (A's YES and NO asks, "
+                f"then B's: {_asks_text(score.row_quotes)} when scored, "
+                f"{_asks_text((1.0 - no_bid_a, 1.0 - yes_bid_a, 1.0 - no_bid_b, 1.0 - yes_bid_b))}"
+                " now), so the model's score does not fit them")
+            return None, None
+        model_p = score.p
     # Cross-module: the chance the pair pays at its own k, as a new trade of it
     # would be sized (each ask is 1 minus the other side's best bid; a paid-out
-    # partner's are its settlement price): the run's k, or with per-category k
-    # on, its category's k in the band of these quotes' mid spread
+    # partner's are its settlement price): the run's k, with per-category k on
+    # its category's k in the band of these quotes' mid spread, or in model
+    # mode the k at which the forecast is the model's chance
     win_prob = held_pair_kelly_prob(pair_type, 1.0 - no_bid_a, 1.0 - yes_bid_a,
                                     1.0 - no_bid_b, 1.0 - yes_bid_b,
-                                    settings=settings, category=category)
+                                    settings=settings, category=category, model_p=model_p)
     if win_prob is None:
-        not_trimming("its chance of paying cannot be read from its quotes (a market's YES "
-                     "ask sits below its own YES bid, or the two markets' midpoints leave "
-                     "no gap between them)")
+        if settings.model is not None:
+            not_trimming(f"its chance of paying cannot be read from the model's score (p "
+                         f"{model_p!r}) at its quotes (the score is not a finite float or "
+                         "int, a market's YES ask sits below its own YES bid, or the two "
+                         "markets' midpoints leave no gap between them)")
+        else:
+            not_trimming("its chance of paying cannot be read from its quotes (a market's YES "
+                         "ask sits below its own YES bid, or the two markets' midpoints leave "
+                         "no gap between them)")
         return None, None
 
     def net_sale(pairs: int) -> float | None:
@@ -1510,10 +1619,11 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
                   else f"{count_text(count)} each")
     each = "a contract" if pair.lone else "a pair"
     # Cross-module: with per-category k on, the k the chance was read at and where
-    # it came from, in the sizer's words; None with it off, when the line names no
-    # k. The mid spread is that of the four quotes the chance was read from
+    # it came from, in the sizer's words; in model mode the model, its chance and
+    # the k that gives it; None with both off, when the line names no k. The mid
+    # spread is that of the four quotes the chance was read from
     k_text = pair_k_text(settings, category, time_series_mid_spread(
-        1.0 - no_bid_a, 1.0 - yes_bid_a, 1.0 - no_bid_b, 1.0 - yes_bid_b))
+        1.0 - no_bid_a, 1.0 - yes_bid_a, 1.0 - no_bid_b, 1.0 - yes_bid_b), model_p=model_p)
     at_k = "" if k_text is None else f" at {k_text}"
     head = (f"Kelly trim check: {text} ({_KIND_WORDS.get(pair_type, pair_type)}), "
             f"{held_words}, {waited}, {move_text}pays {win_prob:.1%}{at_k}, "
@@ -1558,6 +1668,7 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
 def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_ticker: dict,
                *, settings: LiveSettings, now: datetime, cash_cents: float,
                positions_value_cents: float | None, series_categories: dict | None,
+               model_score: Callable[[HeldPair], ModelScore | str] | None,
                skip: frozenset = frozenset(),
                fills: Any = FILLS_NOT_READ) -> list[SalePlan]:
     """
@@ -1577,6 +1688,8 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
       - With per-category k on, Kalshi's category listing could be read: a
         held pair's k is its category's (_trim_one), and with no listing no
         pair has one.
+      - In model mode, a scorer was handed in (model_score): a held pair's
+        chance is the pinned model's, and with no scorer no pair has one.
       - Every held market's ladder is known.
       - With a wait in days or a minimum price move set, the account's fills
         could be read, and with a wait, the list reaches back that many days.
@@ -1590,6 +1703,9 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
 
     And no lone leg is trimmed, with one WARNING, when the account's
     settlements cannot all be read (any record left out may be its partner).
+    In model mode no lone leg is trimmed at all: each is left out with one
+    "Not trimming" line before anything is read for it, since the model
+    cannot score a lone leg.
     With settings.rebalance_min_days_to_maturity set, a position whose later
     market closes fewer than that many days from today (UTC dates) is left
     out first, with one "Not trimming" line, before anything is read for it
@@ -1605,7 +1721,8 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
         markets_by_ticker (dict): This run's whole market list by ticker, held markets included.
         settings (LiveSettings): rebalance (off: trim and read nothing), min_price_move,
             rebalance_min_days_to_maturity, rebalance_wait_days, k (or with
-            per-category k on, its table) and the per-trade cap.
+            per-category k on, its table; in model mode, the pinned model,
+            model) and the per-trade cap.
         now (datetime): The run's moment, timezone-aware.
         cash_cents (float): The account's cash on every shard, in cents.
         positions_value_cents (float | None): Kalshi's value of the open positions, in
@@ -1616,6 +1733,14 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
             its category by it, which with per-category k on is the row of the
             run's k table its k is read from; with it off the category changes
             nothing.
+        model_score (Callable | None): Keyword-only, required. In model mode,
+            the scorer for one held pair: called with an exact held pair
+            (scanner.HeldPair) once its wait has passed, it returns a
+            config.ModelScore (the model's chance the pair pays and the four
+            asks it scored the pair at) or a str naming why there is none
+            (_trim_one). None in model mode trims nothing, with one WARNING;
+            with model mode off it must be None. main.py hands None, since
+            every live run refuses model mode for now.
         skip (frozenset): Held tickers picked for a take-profit sale this run; a pair
             or lone leg with one is not looked at.
         fills (Any): Keyword-only. The account's fills as the run already read
@@ -1627,10 +1752,19 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
             empty when none.
 
     Raises:
-        ValueError: Before any request, when now is not timezone-aware, cash_cents is
-            not a finite number at least 0, or settings.rebalance_wait_days is
-            invalid; later, when KELLY_TRIM_MAX_BID_DROP is invalid.
+        ValueError: Before any request, when model_score is not None while
+            model mode is off (a score with no model to read it is a
+            caller's mistake), or is neither None nor callable, when now is
+            not timezone-aware, cash_cents is not a finite number at least 0,
+            or settings.rebalance_wait_days is invalid; later, when
+            KELLY_TRIM_MAX_BID_DROP is invalid.
     """
+    # Checked first, whether or not the run rebalances: a scorer with model
+    # mode off is a wiring mistake, and no score may price a trim at the run's k
+    if model_score is not None and settings.model is None:
+        raise ValueError("a model scorer (model_score) was handed in while model mode is off")
+    if model_score is not None and not callable(model_score):
+        raise ValueError(f"model_score must be a scorer (a callable) or None, got {model_score!r}")
     if not settings.rebalance:
         return []
     # Checked first, so a bad number stops the run before any request
@@ -1649,6 +1783,14 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
             "Not trimming any held pair this run: per-category k is on but Kalshi's "
             "category listing could not be read, so no held pair's category, and so "
             "no k to trim it at, is known")
+        _log_trim_summary(0, 0, 0, 0)
+        return []
+    if settings.model is not None and model_score is None:
+        # Fails closed: a held pair's chance is the model's, and with no
+        # scorer none can be read
+        logging.warning(
+            "Not trimming any held pair this run: model mode is on but no model scorer "
+            "was handed in, so no held pair's chance of paying is known")
         _log_trim_summary(0, 0, 0, 0)
         return []
     # `not ... > 0` is also true for NaN
@@ -1684,6 +1826,17 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
     if not pairs:
         _log_trim_summary(0, 0, 0, 0)
         return []
+    if settings.model is not None:
+        # In model mode a lone leg is left out before anything is read for
+        # it: the model scores a pair from both markets' quotes, and a lone
+        # leg's earlier market has paid out
+        for key in sorted(pairs, key=sorted):
+            if pairs[key].lone:
+                logging.info("Not trimming %s: model mode is on, and the model cannot score "
+                             "a lone leg (the later market of a pair whose earlier market "
+                             "has paid out): it scores a pair from both markets' quotes",
+                             _held_text(pairs[key]))
+                del pairs[key]
     # "Rebalance until": a position whose later market closes too soon is left out
     # first, so nothing is read for it
     utc_date = now.astimezone(UTC).date()
@@ -1761,7 +1914,8 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
         plan, doubt = _trim_one(pairs[key], reads, fills, settings=settings,
                                 min_days=min_days, now_date=now_date, utc_date=utc_date,
                                 value=value, positions_value=positions_value,
-                                fetched=fetched, series_categories=series_categories)
+                                fetched=fetched, series_categories=series_categories,
+                                model_score=model_score)
         if doubt is not None:
             doubts.append(doubt)
         elif plan is not None:
@@ -1945,6 +2099,9 @@ def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
     settings.rebalance_min_days_to_maturity set, a pair whose later market
     closes fewer than that many days from today (UTC dates; a lone leg's own
     market) is left out, with one "Not adding to" line (_too_near_maturity).
+    In model mode (settings.model) every lone leg is left out first, with
+    one "Not adding to" line of its own, since the model cannot score one:
+    the time-series finder could pair it only with a market not known yet.
 
     Fails closed: a pair whose wait, price then or price now cannot be read
     is left out, and when the account's fills cannot be read, or (with a
@@ -1962,7 +2119,8 @@ def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
             picked for a sale or a Kelly trim.
         markets_by_ticker (dict): This run's whole market list by ticker, held markets included.
         settings (LiveSettings): rebalance (off: keep nothing, read nothing),
-            min_price_move, rebalance_min_days_to_maturity and rebalance_wait_days.
+            min_price_move, rebalance_min_days_to_maturity, rebalance_wait_days
+            and model (model mode: no lone leg).
         now (datetime): The run's moment, timezone-aware.
         fills (Any): Keyword-only. The account's fills as the run already read
             them (FillTimes, or None when that read failed), used in place of
@@ -1984,19 +2142,31 @@ def plan_add_ons(client: Any, add_on_pairs: dict, markets_by_ticker: dict, *,
         raise ValueError(f"now must be a timezone-aware datetime, got {now!r}")
     if not add_on_pairs:
         return {}
+    # In model mode a lone leg is left out before anything is read for it: the
+    # model scores a pair from both markets' quotes, and the market a lone leg
+    # would be paired with is not known yet
+    left_out = set()
+    if settings.model is not None:
+        for key in sorted(add_on_pairs, key=sorted):
+            if add_on_pairs[key].lone:
+                logging.info("Not adding to %s: model mode is on, and the model cannot "
+                             "score a lone leg (the later market of a pair whose earlier "
+                             "market has paid out): it scores a pair from both markets' "
+                             "quotes", _sides_text(add_on_pairs[key].sides))
+                left_out.add(key)
     # "Rebalance until": a position whose later market closes too soon is left out
     # first, so nothing is read for it
-    near_maturity = set()
     if settings.rebalance_min_days_to_maturity is not None:
         utc_date = now.astimezone(UTC).date()
-        for key in sorted(add_on_pairs, key=sorted):
+        # A lone leg model mode left out above gets no second line
+        for key in sorted(set(add_on_pairs) - left_out, key=sorted):
             near = _too_near_maturity(add_on_pairs[key], markets_by_ticker, utc_date,
                                       settings.rebalance_min_days_to_maturity)
             if near is not None:
                 logging.info("Not adding to %s: %s", _sides_text(add_on_pairs[key].sides),
                              near)
-                near_maturity.add(key)
-    pairs = {key: pair for key, pair in add_on_pairs.items() if key not in near_maturity}
+                left_out.add(key)
+    pairs = {key: pair for key, pair in add_on_pairs.items() if key not in left_out}
     if not pairs:
         _log_add_on_summary(0, len(add_on_pairs))
         return {}

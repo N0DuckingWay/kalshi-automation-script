@@ -78,15 +78,16 @@ python3 -m kalshi_betting.main --mode prod --dry-run --result-file /tmp/run_resu
 
 # Production dry run replaying the live rule as it stood before the 2026-09-27
 # decision, for this run only (for time-series pairs, the only kind the bot trades).
-# It gives all fourteen toggles, because a toggle no flag gives keeps its saved value (--no-rebalance,
-# --rebalance-wait-days 7, --no-sell, --no-buy-min-days-to-close and --no-category-k too, so a saved "yes", a saved sell
-# level, a saved "Skip if closing within" or a saved per-category k table does not leak into a replay of a rule that never
-# rebalanced, sold, skipped a market for closing soon or sized at more than one k; --no-rebalance clears the saved minimum
+# It gives all fifteen toggles, because a toggle no flag gives keeps its saved value (--no-rebalance,
+# --rebalance-wait-days 7, --no-sell, --no-buy-min-days-to-close, --no-category-k and --no-model too, so a saved "yes", a
+# saved sell level, a saved "Skip if closing within", a saved per-category k table or a saved model does not leak into a
+# replay of a rule that never rebalanced, sold, skipped a market for closing soon or sized at more than one k (and a saved
+# model would make the run exit 2); --no-rebalance clears the saved minimum
 # price movement and "rebalance until" setting as well, and a saved table would also refuse --tier-floors, so the run
 # would exit 2); each flag that
 # departs from the saved live defaults is marked "(default: X)" on the "Live
 # settings:" line
-python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --rebalance-wait-days 7 --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag --no-category-k
+python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --rebalance-wait-days 7 --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag --no-category-k --no-model
 
 # Production dry run that rebalances (no orders, nothing saved): before buying, sell part of each
 # exact held time-series pair, and of each lone leg whose earlier market paid out $0 (the later
@@ -227,6 +228,22 @@ python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics
 # trade the saved file
 python3 -m kalshi_betting.main --mode prod --dry-run --category-k '<the table JSON>'
 python3 -m kalshi_betting.main --mode prod --dry-run --no-category-k
+
+# Model mode for this run only: each time-series pair would be sized, added to and trimmed at
+# a trained model's chance of paying, in place of k. Give the model pin's JSON text in one
+# argument, {"kind": ..., "file": ..., "digest": ...} (config.model_pin_from_json reads it; text
+# that is not such a pin exits 2). It sets the six toggles config.MODEL_FIXED_TOGGLES holds fixed
+# (tier floors off, spread band 0-1, no sell level or minimum of days, "Skip if closing within"
+# off, per-category k off) before the other flags, and a flag that gives one of those another
+# value exits 2 naming it. Every live run refuses model mode for now: with --model, or with
+# saved defaults in model mode, every mode exits 2 before logging or any request, naming the
+# model and the way out (without --model, the run trades the saved defaults; with saved
+# defaults in model mode, save new ones on the dashboard's Trading tab, or pass --no-model,
+# which turns the saved model off for this run and keeps the saved values model mode holds
+# fixed). A shorter start of the two flags that another flag shares (--mo or --mod, which also
+# start --mode, or --no-m, which also starts --no-min-price-move) exits 2 as ambiguous
+python3 -m kalshi_betting.main --mode prod --dry-run --model '<the pin JSON>'   # exits 2 for now
+python3 -m kalshi_betting.main --mode prod --dry-run --no-model
 
 # Live trading (either mode), only consider markets closing within 14 days from now.
 # Below the run's "Skip if closing within" days (say --max-horizon-days 5 under 7) no
@@ -572,7 +589,7 @@ python3 -m kalshi_betting.scheduler
 # saved file, or one an older version saved (every file saved before the same-title cap was
 # removed), every live run exits 2. Confirm and trade (it saves first when the settings
 # change anything; with nothing changed it trades the saved defaults) and Dry run (no
-# orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all fourteen
+# orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all fifteen
 # toggles as flags, in its own session; each run's folder is under live_runs/, and its page,
 # /runs/<id>, opens in the Run tab. Confirm and save with nothing changed writes nothing
 # (/saved?unchanged=1), and /trade answers with a redirect to /confirm. Run it again

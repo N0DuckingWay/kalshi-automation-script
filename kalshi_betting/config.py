@@ -62,6 +62,14 @@ Notes:
     back for the defaults server's Trading tab), pair_interval_discount the
     rule that reads a pair's k from it (the run's single k while it is off),
     and pair_k_text the words a log line names that k and its source in.
+    Model mode lives here too: a pin naming one trained model file by its
+    SHA-256 fingerprint (ModelPin, which a run carries as LiveSettings.model
+    and the saved file holds as JSON: model_pin_to_json, model_pin_from_obj,
+    model_pin_from_json). In model mode pair_interval_discount gives each
+    pair the k at which the forecast is the model's chance of paying
+    (model_interval_discount), and quotes_held is the one test that a
+    pair's quotes have not moved more than MODEL_MAX_QUOTE_DRIFT since the
+    model scored it. Every live run refuses model mode for now.
     A saved file written by an older version, which held add_to_held_pairs,
     trim_to_kelly and trim_min_rise instead, is refused as
     LiveDefaultsOutdated, which carries what it reads as now (its proposal)
@@ -75,6 +83,7 @@ import numbers
 import operator
 import os
 import pathlib
+import re
 import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields
@@ -645,10 +654,10 @@ KELLY_TRIM_MAX_BID_DROP = 0.20
 
 # ── Live trading toggles ──────────────────────────────────────────────────────
 #
-# Fourteen live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
+# Fifteen live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
 # TRADE_EXCLUDE_CATEGORIES, TRADE_EXCLUDE_TAGS, REBALANCE, MIN_PRICE_MOVE,
 # REBALANCE_MIN_DAYS_TO_MATURITY, SELL_AT, SELL_MIN_DAYS,
-# BUY_MIN_DAYS_TO_CLOSE and CATEGORY_K below; k and BUDGET_FRACTION above;
+# BUY_MIN_DAYS_TO_CLOSE, CATEGORY_K and MODEL below; k and BUDGET_FRACTION above;
 # REBALANCE_MIN_DAYS_SINCE_TRADE, the wait after a trade, above).
 # They are NOT the live defaults: a live run starts only from the saved ones
 # (LIVE_DEFAULTS_FILE, below) and never falls back to these. k and
@@ -891,6 +900,13 @@ CATEGORY_K_FIXED_TOGGLES = {
 # direct library calls): off. Live runs read the saved live defaults. Setting
 # it also needs the held toggles at CATEGORY_K_FIXED_TOGGLES' values
 CATEGORY_K: "KTable | None" = None
+# config.py's own value of the model toggle (model mode, LiveSettings.model:
+# the one trained model file a run would size, add to and trim each pair
+# with, in place of k), read only by live_settings() (tests and direct
+# library calls): off. Live runs read the saved live defaults, and every live
+# run refuses model mode for now. Setting it also needs the toggles model
+# mode holds fixed at MODEL_FIXED_TOGGLES' values
+MODEL: "ModelPin | None" = None
 # The format tag a k table's JSON carries (k_table_to_json); a table with any
 # other tag is refused
 K_TABLE_FORMAT = "k-table-v1"
@@ -909,7 +925,7 @@ K_TABLE_DIGEST_HEX_DIGITS = 16
 
 # ── Saved live defaults ───────────────────────────────────────────────────────
 
-# The live defaults every live run starts from: one JSON record of the fourteen
+# The live defaults every live run starts from: one JSON record of the fifteen
 # live toggles (any of _OPTIONAL_TOGGLES may be left out, and then reads as off,
 # except buy_min_days_to_close, which then reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT,
 # 7 days, and rebalance_wait_days, which then reads as REBALANCE_WAIT_DAYS_DEFAULT,
@@ -934,7 +950,7 @@ LIVE_DEFAULTS_FORMAT = "live-defaults-v1"
 # The largest saved file read; its record is well under 1 KB with a short
 # category/tag filter, tens of KB with hundreds of excluded tags, and under
 # 40 KB with a per-category k table of K_TABLE_MAX_BYTES (which excludes
-# nothing: CATEGORY_K_FIXED_TOGGLES).
+# nothing: CATEGORY_K_FIXED_TOGGLES); a model pin adds about 150 bytes.
 LIVE_DEFAULTS_MAX_BYTES = 65_536
 
 # LiveSettings.origin for toggles built from this module's constants.
@@ -1164,12 +1180,15 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v12 adds BacktestTrade.settled_ts, the exact
+# refused rather than misread. v13 adds BacktestSweep.live_model, the saved
+# live defaults' model pin (model mode) as a plain (kind, file, digest)
+# tuple, or None with model mode off; a v12 file's sweep lacks it, so it is
+# refused and the next build simulates again. (v12 added
+# BacktestTrade.settled_ts, the exact
 # moment (Unix seconds) a trade's later market paid out; the walk pays the
 # trade out, and frees its two markets, at the first checkpoint at or after
 # it (each market frees its ladders at its own payout moment). A v11 file
-# holds trades without it, so it is refused and the next build simulates
-# again. (v11 added the per-category k fields:
+# holds trades without it. v11 added the per-category k fields:
 # BacktestSweep.live_category_k (the saved live defaults' per-category k
 # table) and BacktestSweep.category_k (the per-category k results,
 # backtester.CategoryKResults), CalibrationObservation.known_on and
@@ -1182,7 +1201,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v12"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v13"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -1520,6 +1539,46 @@ MODEL_ROW_SETS: tuple[str, ...] = ("all", "monday")
 # between the two deadlines) pays $0. A YES with B NO cannot happen for nested
 # deadlines, so it has no entry. ModelResults.settle_dropped counts pairs by these
 MODEL_OUTCOMES: tuple[str, ...] = ("yes/yes", "no/no", "no/yes")
+
+# ── Model mode ────────────────────────────────────────────────────────────────
+# Model mode is a live setting (LiveSettings.model, a ModelPin naming one
+# trained model file by its SHA-256 fingerprint): each time-series pair is
+# sized, added to and trimmed at that model's forecast of the chance the pair
+# pays, in place of k (model_interval_discount, through the one k rule,
+# pair_interval_discount). Every live run refuses model mode for now: main.py
+# exits 2 when the run's settings hold a model.
+# The lowest and highest chance a model's forecast is held to before it prices
+# a pair: 0.1% and 99.9%, so no forecast reads a pair as certain to pay
+# (which would make its k 0, a riskless bet) or certain to lose
+MODEL_PROBABILITY_BOUNDS: tuple[float, float] = (0.001, 0.999)
+# What model mode holds fixed, whatever was saved: tier floors off, the spread
+# band 0-100%, no selling at a level (and so no minimum of days for it), no
+# "Skip if closing within" and no per-category k (the model replaces k).
+# LiveSettings refuses a model with any other value here, naming each. The
+# size cap, the four rebalance settings (Rebalance, Min. price movement,
+# Rebalance until, Wait after a trade) and both exclusions stay the run's own;
+# k is kept but unused
+MODEL_FIXED_TOGGLES = {
+    "tier_floors": False, "spread_band": (0.0, 1.0), "sell_at": None,
+    "sell_min_days": None, "buy_min_days_to_close": None, "category_k": None,
+}
+# A trained model file's bare name: "<kind>-<when it was trained, in UTC, as
+# YYYYMMDDTHHMMSSZ>-<the first 8 hex digits of the file's SHA-256>.joblib",
+# the kind one of MODEL_KINDS. The one definition of the name: ModelPin checks
+# a pin's file against it, and the models' results' shape check
+# (backtester.model_results_problems) each final model's file. Its named
+# groups are "kind", "moment" (the YYYYMMDDTHHMMSSZ part) and "prefix" (the 8
+# hex digits). Meant for fullmatch, so nothing may come before or after it
+MODEL_FILE_PATTERN = re.compile(
+    r"(?P<kind>" + "|".join(re.escape(kind) for kind in MODEL_KINDS) + r")"
+    r"-(?P<moment>[0-9]{8}T[0-9]{6}Z)-(?P<prefix>[0-9a-f]{8})\.joblib")
+# How far, in dollars, each of a pair's four asks and its mid spread may have
+# moved between the model's row (the quotes the model scored the pair at) and
+# the order books a run has just read, for the score to be used: 2 cents
+# (quotes_held). A live Kelly trim in model mode (seller._trim_one) runs that
+# check, so a held pair whose quotes moved further is not trimmed on that
+# score; nothing scores a pair for a purchase yet
+MODEL_MAX_QUOTE_DRIFT = 0.02
 
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no
@@ -3458,19 +3517,25 @@ def time_series_profit_prob(spread: float, k: float | None = None) -> float:
     None, which would read this file's constant instead of the run's
     settings (main.py --interval-discount would then be ignored): the sizer
     (strategy._kelly_p_at) passes the k the pair is sized at (strategy.pair_k:
-    the run's LiveSettings.interval_discount, or with per-category k on the k
-    the run's table gives the pair), and held_pair_win_prob the k its caller
-    hands it. None is resolved at call time, so a test that monkeypatches
-    the constant takes effect.
+    the run's LiveSettings.interval_discount, with per-category k on the k
+    the run's table gives the pair, or in model mode the k at which this
+    returns the model's chance, model_interval_discount), and
+    held_pair_win_prob the k its caller hands it. None is resolved at call
+    time, so a test that monkeypatches the constant takes effect.
 
     Args:
         spread (float): The pair's mid spread, in dollars
             (time_series_mid_spread).
-        k (float | None): Interval-discount override in [0, 1]. None (default)
-            reads TIME_SERIES_INTERVAL_PROB_DISCOUNT.
+        k (float | None): Interval-discount override: in [0, 1] as a run's k
+            or a per-category k table's cell; above 0 with no upper limit in
+            model mode (a k of 1 or more prices the pair at or below its
+            cost at the mid prices). None (default) reads
+            TIME_SERIES_INTERVAL_PROB_DISCOUNT.
 
     Returns:
-        float: The chance of profit, in [0, 1] for a discount and a spread in [0, 1].
+        float: The chance of profit: in [0, 1] for a k and a spread in
+            [0, 1]; in model mode, the model's chance held within
+            MODEL_PROBABILITY_BOUNDS, to float rounding.
     """
     discount = TIME_SERIES_INTERVAL_PROB_DISCOUNT if k is None else k
     return 1.0 - discount * max(0.0, spread)
@@ -4501,7 +4566,7 @@ def _json_kind(value) -> str:
 
 def _exact_keys(obj: dict, keys: tuple[str, ...], where: str) -> None:
     """
-    Refuse a JSON object of the per-category k table that lacks a key or holds another.
+    Refuse a JSON object (of a per-category k table, or a model pin) that lacks a key or holds another.
 
     Args:
         obj (dict): The object.
@@ -4744,6 +4809,323 @@ def read_k_table_file() -> KTable | None:
         raise ValueError(f"{path}: {exc}") from exc
 
 
+# ── Model mode: the pinned model and its chance of paying ─────────────────────
+
+@dataclass(frozen=True)
+class ModelPin:
+    """
+    The one trained model file a live run trades with, named by its SHA-256 fingerprint.
+
+    Model mode (LiveSettings.model) sizes, adds to and trims each time-series
+    pair at a trained model's forecast of the chance the pair pays, in place
+    of k (model_interval_discount). The pin names the model's file in the
+    models folder by its bare name and by the SHA-256 of its bytes, which
+    pins the exact file for a run that loads it to check (nothing loads a
+    model file yet). The saved live defaults hold a pin as
+    model_pin_to_json's object, and main.py's --model flag takes that
+    object's JSON text (model_pin_from_json). Every live run refuses model
+    mode for now.
+
+    Attributes:
+        kind (str): Which kind of model the file holds: one of MODEL_KINDS.
+        file (str): The file's bare name, no folder: MODEL_FILE_PATTERN,
+            "<kind>-<when it was trained, in UTC, as YYYYMMDDTHHMMSSZ>-<the
+            first 8 digits of digest>.joblib", for this pin's kind and digest.
+        digest (str): The SHA-256 of the file's bytes, as 64 lower-case hex digits.
+
+    Raises:
+        ValueError: If a field is not exactly a str (a str subclass, a bool,
+            None or a number is refused), the kind is not one of
+            MODEL_KINDS, the digest is not 64 lower-case hex digits, or the
+            file is not a bare file name (it holds "/" or "\\", or starts
+            with ".") matching MODEL_FILE_PATTERN with this kind and the
+            digest's first 8 digits.
+    """
+    kind: str
+    file: str
+    digest: str
+
+    def __post_init__(self) -> None:
+        """
+        Refuse any pin but one naming a model file of a known kind by its exact name and fingerprint.
+
+        Raises:
+            ValueError: See the class's Raises, naming the first rule broken.
+        """
+        for name in ("kind", "file", "digest"):
+            value = getattr(self, name)
+            # type() refuses a str subclass too, so the pin is plain text
+            if type(value) is not str:
+                raise ValueError(f"a model pin's {name} must be text, got {value!r}")
+        if self.kind not in MODEL_KINDS:
+            raise ValueError(f"a model pin's kind must be one of {', '.join(MODEL_KINDS)}, "
+                             f"got {self.kind!r}")
+        if re.fullmatch(r"[0-9a-f]{64}", self.digest) is None:
+            raise ValueError("a model pin's digest must be 64 lower-case hex digits (the "
+                             f"file's SHA-256), got {self.digest!r}")
+        # A bare name in the models folder: no folder of its own, and never a
+        # hidden file or a step up out of the folder
+        if "/" in self.file or "\\" in self.file or self.file.startswith("."):
+            raise ValueError("a model pin's file must be a bare file name in the models "
+                             f"folder, got {self.file!r}")
+        # The one definition of a model file's name, tied to this pin's kind and digest
+        match = MODEL_FILE_PATTERN.fullmatch(self.file)
+        if match is None or match["kind"] != self.kind or match["prefix"] != self.digest[:8]:
+            raise ValueError(
+                f"a model pin's file must be named {self.kind}-<when it was trained, "
+                f"YYYYMMDDTHHMMSSZ>-{self.digest[:8]}.joblib (its kind and the first 8 "
+                f"digits of its digest), got {self.file!r}")
+
+
+@dataclass(frozen=True)
+class ModelScore:
+    """
+    The pinned model's score for one held pair: its chance of paying, and the four asks it scored.
+
+    What the scorer a live Kelly trim is handed in model mode
+    (seller.plan_trims' model_score) returns for a pair it could score. The
+    trim uses the chance only when the four asks it has just read off the
+    order books are still within MODEL_MAX_QUOTE_DRIFT of the row's
+    (quotes_held), and then sizes the pair at it through the one k rule
+    (pair_interval_discount, through held_pair_kelly_prob).
+
+    Attributes:
+        p (float): The model's chance the pair pays; model_interval_discount
+            holds it within MODEL_PROBABILITY_BOUNDS before it prices the pair.
+        row_quotes (tuple[float, float, float, float]): The four asks of the
+            model's row, in dollars, in this order: market A's (the earlier
+            deadline's) YES ask, A's NO ask, market B's (the later
+            deadline's) YES ask, B's NO ask.
+    """
+    p: float
+    row_quotes: tuple[float, float, float, float]
+
+
+# The keys of a model pin's JSON object, in the order model_pin_to_json writes them
+_MODEL_PIN_KEYS = ("kind", "file", "digest")
+
+
+def model_pin_to_json(pin: ModelPin) -> dict:
+    """
+    Write a model pin as a JSON object: how the saved live defaults hold it.
+
+    live_toggle_values writes it into the saved file (and the defaults
+    server's fingerprint of the saved defaults), and model_pin_from_obj reads
+    it back as an equal pin. live_settings_argv hands main.py the same object
+    as compact JSON text (--model=...).
+
+    Args:
+        pin (ModelPin): The pin.
+
+    Returns:
+        dict: {"kind": ..., "file": ..., "digest": ...}, which json.dumps writes as it is.
+    """
+    return {"kind": pin.kind, "file": pin.file, "digest": pin.digest}
+
+
+def model_pin_from_obj(obj) -> ModelPin:
+    """
+    Read a model pin from its JSON object (model_pin_to_json's shape), or refuse it.
+
+    The one reader of a pin already parsed: the saved live defaults go
+    straight through it (_settings_from_toggles), and model_pin_from_json
+    parses text into it. Strict: the object must hold exactly "kind", "file"
+    and "digest", each a JSON string; ModelPin then checks the values.
+
+    Args:
+        obj: The pin as json.loads read it.
+
+    Returns:
+        ModelPin: The pin, equal to the one model_pin_to_json wrote.
+
+    Raises:
+        ValueError: Naming what is wrong: not an object, a key missing or
+            one it does not know, a value that is not a string, or a value
+            ModelPin refuses.
+    """
+    if not isinstance(obj, dict):
+        raise ValueError(f"a model pin must be an object, got {_json_kind(obj)}")
+    _exact_keys(obj, _MODEL_PIN_KEYS, "the model pin")
+    for key in _MODEL_PIN_KEYS:
+        if type(obj[key]) is not str:
+            raise ValueError(f'the model pin\'s "{key}" must be a string, got {obj[key]!r}')
+    return ModelPin(kind=obj["kind"], file=obj["file"], digest=obj["digest"])
+
+
+def _no_pin_constant(name: str):
+    """
+    Refuse NaN, Infinity and -Infinity in a model pin's text.
+
+    The pin's own form of _no_constant, which guards the saved file:
+    model_pin_from_json parses with it, so the refusal names a pin rather
+    than the saved live defaults, which a pin given on the command line
+    (main.py --model) is not.
+
+    Args:
+        name (str): The constant's spelling in the text.
+
+    Raises:
+        ValueError: Always.
+    """
+    raise ValueError(f"{name} is not a number a model pin may hold")
+
+
+def model_pin_from_json(text: str) -> ModelPin:
+    """
+    Read a model pin from its JSON text, or refuse it: what main.py's --model flag is read with.
+
+    Parsed with the saved live defaults' guards: a key given twice is
+    refused (_unique_keys), and so are NaN, Infinity and -Infinity
+    (_no_pin_constant, which names a pin, not the saved file); text nested
+    too deeply to parse is refused rather than crashing. The parsed object
+    goes through model_pin_from_obj.
+
+    Args:
+        text (str): The JSON text, e.g. '{"kind":"logit","file":...,"digest":...}'.
+
+    Returns:
+        ModelPin: The pin.
+
+    Raises:
+        ValueError: If the text is not a str, is not JSON (json.JSONDecodeError
+            is a ValueError), breaks a guard above, or model_pin_from_obj
+            refuses what it holds.
+    """
+    if not isinstance(text, str):
+        raise ValueError(f"a model pin must be given as JSON text, got {type(text).__name__}")
+    try:
+        obj = json.loads(text, object_pairs_hook=_unique_keys,
+                         parse_constant=_no_pin_constant)
+    except RecursionError as exc:
+        raise ValueError("the model pin's text is nested too deeply to read") from exc
+    return model_pin_from_obj(obj)
+
+
+def model_interval_discount(probability, mid_spread) -> float | None:
+    """
+    Return the k at which the time-series forecast equals a model's chance of paying; None if there is none.
+
+    The forecast prices a time-series pair at 1 - k x its mid spread
+    (time_series_profit_prob), so k = (1 - p) / mid spread makes the
+    sizer and a Kelly trim price the pair at exactly the model's chance p,
+    through the same one k rule as a run without a model
+    (pair_interval_discount, which calls this in model mode). The chance is
+    first held within MODEL_PROBABILITY_BOUNDS (0.1% to 99.9%).
+
+    The k has no upper limit. A k of 1 or more means p is at or below the
+    pair's cost at the mid prices: such a pair is never bought (its cost at
+    the asks is at least 1 minus its mid spread, so no p that low beats it),
+    and a held one is trimmed at p rather than at its mid cost. The k is
+    always above 0, since p is at most 99.9%.
+
+    Args:
+        probability: The model's chance the pair pays. Exactly a float or an
+            int: a bool, a test double, a string or a numpy scalar is no
+            chance.
+        mid_spread: The pair's mid spread, in dollars (time_series_mid_spread);
+            exactly a float or an int, as for probability.
+
+    Returns:
+        float | None: The k; None when either value is not exactly a float or
+            an int, is not a finite number (an int too large to be a float
+            included), or the mid spread is not above PRICE_EPSILON (the
+            forecast has nothing to price then). Never raises.
+    """
+    # Exactly a float or an int: never a bool, a test double or a numpy scalar
+    if type(probability) not in (float, int) or type(mid_spread) not in (float, int):
+        return None
+    try:
+        finite = math.isfinite(probability) and math.isfinite(mid_spread)
+    except OverflowError:
+        # An int too large to be a float is no chance and no spread
+        return None
+    if not finite or mid_spread <= PRICE_EPSILON:
+        return None
+    low, high = MODEL_PROBABILITY_BOUNDS
+    p = min(high, max(low, probability))
+    # 1 - k x mid spread = p, so the sizer and the trim both price the pair at
+    # exactly p. No upper limit: a k of 1 or more means p is at or below the
+    # pair's cost at the mid prices. Such a pair is never bought (its cost at
+    # the asks is at least 1 - mid spread), and a held one is trimmed at p
+    # rather than at its mid cost. Always above 0, because p is at most 0.999
+    return (1.0 - p) / mid_spread
+
+
+def _real_ask(value) -> bool:
+    """
+    Say whether one ask quotes_held is handed is a real, finite number.
+
+    Args:
+        value: The ask.
+
+    Returns:
+        bool: True for a finite int, float or other real number (a numpy
+            float included); False for a bool, None, a string, NaN, an
+            infinity or anything else.
+    """
+    return (isinstance(value, numbers.Real) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def quotes_held(row, live) -> bool:
+    """
+    Say whether a pair's quotes now are close enough to its model row's for the model's score to be used.
+
+    The one 2-cent test of model mode: the model's score fits a pair only
+    when each of its four asks, and its mid spread, are within
+    MODEL_MAX_QUOTE_DRIFT (2 cents) of those the model scored it at. Its one
+    caller is a live Kelly trim (seller._trim_one), which hands it the
+    score's row_quotes and the four asks it has just read off the order
+    books, and trims a held pair on the score only when it passes. Nothing
+    scores a pair for a purchase or an add-on yet; it lives here, beside
+    the k rule, so the trim and that scoring can share it without new
+    imports.
+
+    Each side is four asks in this order: market A's (the earlier
+    deadline's) YES ask, A's NO ask, market B's (the later deadline's) YES
+    ask, B's NO ask, in dollars. A NO ask above CANDLE_NO_ASK_CEILING (0.99:
+    a market with no YES bid, which a live book gives as a NO ask of 1.0)
+    reads as that ceiling on both sides, as the row's candles already hold
+    it, so a missing bid reads alike on both. Each side's mid spread is
+    worked out from its own four asks so read (time_series_mid_spread).
+
+    Args:
+        row: The model row's four asks (ModelScore.row_quotes).
+        live: The four asks just read off the books (a trim's, from the
+            held markets' best bids; scanner.CandidatePair.top_asks holds a
+            priced pair's in the same order).
+
+    Returns:
+        bool: True only when both sides are four real, finite numbers (a
+            bool, None, a string or anything but a number fails) and each of
+            the four ask differences and the mid-spread difference is at most
+            MODEL_MAX_QUOTE_DRIFT, plus PRICE_EPSILON so a move of exactly 2
+            cents passes despite float noise. Never raises: anything it
+            cannot read is False.
+    """
+    try:
+        sides = []
+        for quotes in (row, live):
+            if not isinstance(quotes, (tuple, list)) or len(quotes) != 4 \
+                    or not all(_real_ask(quote) for quote in quotes):
+                return False
+            yes_a, no_a, yes_b, no_b = (float(quote) for quote in quotes)
+            # A market with no YES bid: 1.0 on a live book, 0.99 in a candle
+            no_a = min(no_a, CANDLE_NO_ASK_CEILING)
+            no_b = min(no_b, CANDLE_NO_ASK_CEILING)
+            sides.append((yes_a, no_a, yes_b, no_b,
+                          time_series_mid_spread(yes_a, no_a, yes_b, no_b)))
+        row_values, live_values = sides
+        if not all(math.isfinite(value) for value in (*row_values, *live_values)):
+            return False
+        # Written as "at most", so a NaN that slipped through still fails
+        return all(abs(then - now) <= MODEL_MAX_QUOTE_DRIFT + PRICE_EPSILON
+                   for then, now in zip(row_values, live_values, strict=True))
+    except Exception:
+        # A check that cannot read its input fails closed: no score is used
+        return False
+
+
 @dataclass(frozen=True)
 class LiveSettings:
     """
@@ -4841,6 +5223,19 @@ class LiveSettings:
             the size cap and the wait after a trade stay free, and k is kept
             but unused while it is on (each pair is sized, added to and
             trimmed at its own k from the table). A saved file that leaves it out reads it as off.
+        model (ModelPin | None): Model mode: the one trained model file
+            whose forecast of the chance a pair pays each time-series pair
+            is sized, added to and trimmed at, in place of k
+            (pair_interval_discount, through model_interval_discount); None
+            (default) is off. While it is on, the toggles in
+            MODEL_FIXED_TOGGLES must hold their values there (tier floors
+            off, band 0-1, no selling, "Skip if closing within" off,
+            per-category k off), and any other value is refused, naming
+            each; the size cap, the four rebalance settings and both
+            exclusions stay free, and k is kept but unused. Anything but a
+            ModelPin or None is refused. A saved file that leaves it out
+            reads it as off. Every live run refuses model mode for now
+            (main.py exits 2).
         origin (str): Where these toggles' defaults were read: the saved defaults
             file with when (and from what) it was saved, or LIVE_DEFAULTS_FROM_CONFIG
             for toggles built from this module's constants (the default).
@@ -4852,7 +5247,8 @@ class LiveSettings:
             category is written as a tag tied to a category
             (_check_category_names); if a tied tag has a blank half or
             names "any" as its tag (_check_tied_tags); or if per-category k
-            is on while a toggle it holds fixed has another value.
+            or model mode is on while a toggle it holds fixed has another
+            value.
     """
     tier_floors: bool
     spread_band: tuple[float, float]
@@ -4868,6 +5264,7 @@ class LiveSettings:
     sell_min_days: int | None = None
     buy_min_days_to_close: int | None = None
     category_k: KTable | None = None
+    model: ModelPin | None = None
     origin: str = field(default=LIVE_DEFAULTS_FROM_CONFIG, compare=False)
 
     def __post_init__(self) -> None:
@@ -4972,6 +5369,21 @@ class LiveSettings:
                 raise ValueError("per-category k needs " + ", ".join(
                     f"{n} {v!r}" for n, v in CATEGORY_K_FIXED_TOGGLES.items())
                     + f"; got {', '.join(wrong)}")
+        if self.model is not None:
+            # type() refuses a test double built to pass for a pin
+            if type(self.model) is not ModelPin:
+                raise ValueError(f"model must be a model pin or None, got {self.model!r}")
+            # Model mode holds tier floors, the band, selling, "Skip if
+            # closing within" and per-category k at one value; a mix is
+            # refused, naming each (read after the checks above, so each
+            # value is in its normal form)
+            wrong = [f"{name} {getattr(self, name)!r}"
+                     for name, value in MODEL_FIXED_TOGGLES.items()
+                     if getattr(self, name) != value]
+            if wrong:
+                raise ValueError("model mode needs " + ", ".join(
+                    f"{n} {v!r}" for n, v in MODEL_FIXED_TOGGLES.items())
+                    + f"; got {', '.join(wrong)}")
         # One printable line: no newline, control, zero-width or text-direction
         # character, so it prints on one log line and cannot pass for other
         # text. Printable is not HTML-safe: a web page must still escape it
@@ -4980,13 +5392,13 @@ class LiveSettings:
             raise ValueError(f"origin must be a printable description, got {self.origin!r}")
 
 
-# The fourteen toggles by field name: every LiveSettings field except origin
+# The fifteen toggles by field name: every LiveSettings field except origin
 LIVE_TOGGLE_FIELDS = tuple(f.name for f in fields(LiveSettings) if f.compare)
 
 
 def live_toggle_values(toggles: LiveSettings) -> dict:
     """
-    Each live toggle's value in a form JSON can hold: a k table as k_table_to_json, a tuple as a list.
+    Each live toggle's value in a form JSON can hold: a k table as k_table_to_json, a model pin as model_pin_to_json, a tuple as a list.
 
     save_live_defaults writes these into live_defaults.json, and the defaults
     server hashes them (defaults_server._fingerprint) to tell whether the saved
@@ -5002,14 +5414,17 @@ def live_toggle_values(toggles: LiveSettings) -> dict:
     Returns:
         dict: Every name in LIVE_TOGGLE_FIELDS, in that order, mapped to its
             value: the per-category k table (category_k) as k_table_to_json's
-            object, the spread band and any excluded names as lists, and
-            every other value as LiveSettings holds it.
+            object, the model pin (model) as model_pin_to_json's object, the
+            spread band and any excluded names as lists, and every other
+            value as LiveSettings holds it.
     """
     values = {}
     for name in LIVE_TOGGLE_FIELDS:
         value = getattr(toggles, name)
         if isinstance(value, KTable):
             value = k_table_to_json(value)
+        elif isinstance(value, ModelPin):
+            value = model_pin_to_json(value)
         elif isinstance(value, tuple):
             # JSON has no tuples
             value = list(value)
@@ -5021,10 +5436,11 @@ def live_toggle_values(toggles: LiveSettings) -> dict:
 # default (all off, whatever config.py ships), since nobody confirmed a value
 # for it in that file, except a toggle in _UNSAVED_TOGGLE_VALUES.
 # save_live_defaults leaves one out while it is at its default, except those.
-# So a file saved with per-category k off (category_k) holds no key for it
+# So a file saved with per-category k off (category_k), or with model mode off
+# (model), holds no key for it
 _OPTIONAL_TOGGLES = ("rebalance", "min_price_move", "rebalance_min_days_to_maturity",
                      "rebalance_wait_days", "sell_at", "sell_min_days",
-                     "buy_min_days_to_close", "category_k")
+                     "buy_min_days_to_close", "category_k", "model")
 # The optional toggles a file that leaves them out reads as something other
 # than off, and what each then reads as: "Skip if closing within" and "Wait
 # after a trade" each read as 7 days in a file saved before the setting
@@ -5228,7 +5644,7 @@ class _RetiredSettings(ValueError):
 
 def live_settings() -> LiveSettings:
     """
-    Return config.py's own fourteen toggle constants as LiveSettings, validated.
+    Return config.py's own fifteen toggle constants as LiveSettings, validated.
 
     Read at call time, so a test that monkeypatches a constant here takes
     effect. It is NOT the live defaults: a live run starts only from the saved
@@ -5238,14 +5654,16 @@ def live_settings() -> LiveSettings:
     tests save as the defaults they run under (tests/conftest.py). Per-category
     k (CATEGORY_K) ships off; a table set there needs the toggles it holds
     fixed (CATEGORY_K_FIXED_TOGGLES) set to match, or LiveSettings refuses it.
+    Model mode (MODEL) ships off too, and a pin set there needs the toggles
+    MODEL_FIXED_TOGGLES holds fixed set to match.
 
     Returns:
         LiveSettings: Built from this module's toggle constants; its origin is
             LIVE_DEFAULTS_FROM_CONFIG.
 
     Raises:
-        ValueError: If any constant is out of range, or CATEGORY_K is set
-            while a toggle it holds fixed has another value.
+        ValueError: If any constant is out of range, or CATEGORY_K or MODEL
+            is set while a toggle it holds fixed has another value.
     """
     return LiveSettings(
         tier_floors=TIME_SERIES_TIER_FLOORS,
@@ -5262,6 +5680,7 @@ def live_settings() -> LiveSettings:
         sell_min_days=SELL_MIN_DAYS,
         buy_min_days_to_close=BUY_MIN_DAYS_TO_CLOSE,
         category_k=CATEGORY_K,
+        model=MODEL,
     )
 
 
@@ -5384,7 +5803,7 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     """
     Turn a saved file's "settings" object into LiveSettings, or refuse it.
 
-    Checks what LiveSettings cannot see in JSON: exactly the fourteen toggle
+    Checks what LiveSettings cannot see in JSON: exactly the fifteen toggle
     names (a toggle in _OPTIONAL_TOGGLES may be left out, and then takes its
     LiveSettings default, off, except buy_min_days_to_close and
     rebalance_wait_days, which a file saved before each existed leaves out
@@ -5396,8 +5815,10 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     (refused here so the error names the field), and printable filter names.
     A per-category k table (category_k, a JSON object; null or left out is
     off) is read through k_table_from_json, which checks its shape and KTable
-    its values. LiveSettings then validates every value, the toggles a table
-    holds fixed included.
+    its values, and a model pin (model, a JSON object; null or left out is
+    off) through model_pin_from_obj, which checks its shape and ModelPin its
+    values. LiveSettings then validates every value, the toggles a table or a
+    model holds fixed included.
 
     Args:
         raw: The file's "settings" value, as json.loads returned it.
@@ -5442,6 +5863,13 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
             raw = {**raw, "category_k": k_table_from_json(raw["category_k"])}
         except ValueError as exc:
             raise ValueError(f'"category_k": {exc}') from exc
+    # The pin travels as a JSON object too; model_pin_from_obj checks its
+    # shape and ModelPin its values, and LiveSettings the toggles held with it
+    if raw.get("model") is not None:
+        try:
+            raw = {**raw, "model": model_pin_from_obj(raw["model"])}
+        except ValueError as exc:
+            raise ValueError(f'"model": {exc}') from exc
     # A toggle left out by a file saved before it existed reads as the value
     # chosen for such files, not as off
     unsaved = {name: value for name, value in _UNSAVED_TOGGLE_VALUES.items()
@@ -5620,14 +6048,19 @@ def _retired_proposal(raw: dict, origin: str
             key of the new category/tag filter that no version saved beside a
             retired filter key (_RETIRED_FILTER_COMPANIONS: exclude_categories
             or exclude_tags beside categories, exclude_tags beside tags), or a
-            per-category k table (category_k), which no version saved beside
-            any retired setting, so it says two things at once (a null
-            category_k is per-category k off, read as any saved file reads it).
+            per-category k table (category_k) or a model pin (model), which
+            no version saved beside any retired setting, so it says two
+            things at once (a null category_k is per-category k off, and a
+            null model is model mode off, each read as any saved file reads
+            it).
     """
-    # No version that saved a retired setting had per-category k
+    # No version that saved a retired setting had per-category k or model mode
     if raw.get("category_k") is not None:
         raise ValueError("it also holds a per-category k table (category_k), which no "
                          "version saved beside "
+                         f"{', '.join(name for name in _RETIRED_TOGGLES if name in raw)}")
+    if raw.get("model") is not None:
+        raise ValueError("it also holds a model pin (model), which no version saved beside "
                          f"{', '.join(name for name in _RETIRED_TOGGLES if name in raw)}")
     toggles = {name: value for name, value in raw.items() if name not in _RETIRED_TOGGLES}
     # Two filters at once cannot be read as one: a retired filter key beside
@@ -5878,7 +6311,7 @@ def read_saved_live_defaults() -> LiveSettings | None:
     - "format": LIVE_DEFAULTS_FORMAT;
     - "saved_at": UTC, e.g. 2026-09-27T21:05:13Z;
     - "source": a note (live_defaults_source's rules);
-    - "settings": the fourteen toggles by LiveSettings field name. tier_floors is
+    - "settings": the fifteen toggles by LiveSettings field name. tier_floors is
       true/false, spread_band is [floor, ceiling], interval_discount and
       size_cap are numbers (the cap as a fraction),
       exclude_categories is null (none excluded) or a list of names,
@@ -5893,7 +6326,9 @@ def read_saved_live_defaults() -> LiveSettings | None:
       buy_min_days_to_close is 3, 7 or 14 (days), or null for off; left out
       (a file saved before the setting existed) it reads as 7
       (BUY_MIN_DAYS_TO_CLOSE_DEFAULT). category_k is a per-category k table
-      (k_table_to_json's object), or null or left out for off.
+      (k_table_to_json's object), or null or left out for off. model is a
+      model pin (model_pin_to_json's object: {"kind", "file", "digest"}),
+      or null or left out for off.
 
     Refused on top of that: a repeated key, NaN or Infinity, a file over
     LIVE_DEFAULTS_MAX_BYTES, any value LiveSettings rejects, and anything at
@@ -6141,21 +6576,23 @@ def save_live_defaults(settings: LiveSettings, *, source: str) -> LiveSettings:
     this process id, flushed, and renamed over the file, so a reader at the
     same moment sees the old file or the new one, never part of one. The
     directory is flushed too, so the rename survives a power cut. The file is
-    then read back from disk and must equal settings (the fourteen toggles;
+    then read back from disk and must equal settings (the fifteen toggles;
     origin is not compared). A toggle in _OPTIONAL_TOGGLES is written only
     when it is not at its default, except one in _UNSAVED_TOGGLE_VALUES
     (buy_min_days_to_close, always written, as null for off, since a file
     that leaves it out reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT, 7 days; and
     rebalance_wait_days, always written); if the text ever left that null
     out, the check of the text above would read it back as 7 and refuse the
-    save. So a file with the other six optional toggles off holds the six
+    save. So a file with the other seven optional toggles off holds the six
     required toggles, rebalance_wait_days and buy_min_days_to_close, and one
-    saved with per-category k off holds no category_k key. Only the fourteen
+    saved with per-category k off holds no category_k key, as one saved
+    with model mode off holds no model key. Only the fifteen
     toggles' names are written, never one of _RETIRED_TOGGLES, so a save
     replaces a file an older version saved with one every live run reads.
-    The version before per-category k reads a file saved with it off as this
-    one does, and refuses one that holds a table (category_k is an extra key
-    there); versions older still refuse the always-written
+    The version before model mode reads a file saved with it off as this
+    one does, and refuses one that holds a pin (model is an extra key
+    there); so does the version before per-category k, for a table
+    (category_k); versions older still refuse the always-written
     rebalance_wait_days as an extra key, and those from before same-title
     pairs were removed also require same_title_size_cap.
 
@@ -6375,7 +6812,11 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
         1.0 - 0.8 is 0.19999999999999996, which would shift max_contracts
         down by one on round-number books. At k = 1 (with per-category k
         on, every k the table gives at 1) it is 0, and no time-series trade
-        can size.
+        can size. In model mode (settings.model) each pair is sized at the
+        k its model score gives it (model_interval_discount), which is
+        always above 0 but has no smallest value known before the pairs are
+        scored, so the bound reads k as 0 and the run's cap alone bounds
+        the share (f* < 1 for every pair, as above).
     any other type (anything but the exact string "time_series"): 0. The
         bot trades time-series pairs only, so no other type is ever sized
         (pair_size_cap caps one at 0 too).
@@ -6397,10 +6838,15 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
     if pair_type != "time_series":
         # The bot trades time-series pairs only: no other type is ever sized
         return 0.0
-    # The lowest k any pair of the run is sized at: the run's own, or with
-    # per-category k on, the smallest its table gives any pair
-    k = (settings.interval_discount if settings.category_k is None
-         else settings.category_k.smallest_k)
+    # The lowest k any pair of the run is sized at: the run's own, with
+    # per-category k on the smallest its table gives any pair, and in model
+    # mode 0, since a model's k is above 0 but its smallest value is not
+    # known before the pairs are scored
+    if settings.model is not None:
+        k = 0.0
+    else:
+        k = (settings.interval_discount if settings.category_k is None
+             else settings.category_k.smallest_k)
     return min(pair_size_cap(pair_type, settings.size_cap), round(1.0 - k, 12))
 
 
@@ -6626,12 +7072,15 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
         no_ask_a (float): Market A's best NO ask (1 minus its best YES bid).
         yes_ask_b (float): Market B's best YES ask.
         no_ask_b (float): Market B's best NO ask.
-        k (float): The share of the mid spread the model believes, in [0, 1]
-            (a run's k is never 0, but a cell of a per-category k table can
-            be: held_pair_kelly_prob).
+        k (float): The share of the mid spread the forecast believes: in
+            [0, 1] as a run's k (never 0) or a per-category k table's cell
+            (which can be 0); in model mode above 0 with no upper limit, the
+            k at which the forecast is the model's chance
+            (held_pair_kelly_prob, model_interval_discount).
 
     Returns:
-        float | None: The chance, in [0, 1]. None for any other pair type,
+        float | None: The chance, in [0, 1] (in model mode, the model's
+            chance within MODEL_PROBABILITY_BOUNDS). None for any other pair type,
             and for a time-series pair whose chance cannot be read, as a new
             trade of it would not be sized: a quote or k is not a finite
             number, a market's book is crossed (its YES ask sits below its
@@ -6657,16 +7106,19 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
 
 
 def pair_interval_discount(settings: LiveSettings, category: str | None,
-                           mid_spread: float | None) -> float | None:
+                           mid_spread: float | None, model_p=None) -> float | None:
     """
     Return the k one time-series pair is sized and trimmed at under the run's settings; None if none.
 
-    The run's k (settings.interval_discount) while per-category k is off.
-    With it on, the k the run's table gives the pair's category in the band
-    of its mid spread (KTable.lookup): the cell's own k-hat, its band's k, or
-    the overall k; None when per-category k is on and the pair has no
-    category or no usable mid spread, and the sizer then sizes nothing for
-    it and a Kelly trim trims nothing. The sizer (strategy.compute_trade,
+    The run's k (settings.interval_discount) while per-category k and model
+    mode are off. With per-category k on, the k the run's table gives the
+    pair's category in the band of its mid spread (KTable.lookup): the
+    cell's own k-hat, its band's k, or the overall k; None when the pair has
+    no category or no usable mid spread. In model mode (settings.model), the
+    k at which the forecast is the model's chance model_p
+    (model_interval_discount); None when the pair has no score or no usable
+    mid spread. On None the sizer sizes nothing for the pair and a Kelly
+    trim trims nothing. The sizer (strategy.compute_trade,
     through strategy.pair_k, for a new pair or an add-on to a held one)
     reads a pair's k here, as do a live Kelly trim (seller._trim_one,
     through held_pair_kelly_prob) and the sell warnings
@@ -6693,28 +7145,79 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
             none (its series is not in Kalshi's category listing).
         mid_spread (float | None): The pair's mid spread, in dollars
             (time_series_mid_spread); None when it has none.
+        model_p: In model mode, the pinned model's chance that the pair pays
+            (scanner.CandidatePair.model_p for a buy, a trim's ModelScore.p),
+            or None when the pair has no score. Must be None while model
+            mode is off.
 
     Returns:
-        float | None: The k, in [0, 1] (the run's k is in (0, 1]); None with
-            per-category k on and no category or no band for the pair.
+        float | None: The k: in [0, 1] as the run's k (in (0, 1]) or a
+            table's cell; in model mode above 0 with no upper limit. None
+            with per-category k on and no category or no band for the pair,
+            and in model mode with no score or no usable mid spread.
+
+    Raises:
+        ValueError: If model_p is not None while model mode is off: a score
+            with no model to read it is a caller's mistake, never a k.
     """
+    if settings.model is not None:
+        # Model mode: the k at which 1 - k x mid spread is the model's chance
+        return model_interval_discount(model_p, mid_spread)
+    if model_p is not None:
+        raise ValueError(f"a model's chance (model_p {model_p!r}) was given while model "
+                         "mode is off")
     if settings.category_k is None:
         return settings.interval_discount
     cell = settings.category_k.lookup(category, mid_spread)
     return None if cell is None else cell.k
 
 
-def pair_k_text(settings: LiveSettings, category: str | None,
-                mid_spread: float | None) -> str | None:
+def model_chance_text(model_p, mid_spread) -> str | None:
     """
-    Word the k per-category k gives a pair, and where that k came from, for a log line.
+    Word the chance a model's score prices a pair at, and the k that gives it, for a log line.
 
-    The one wording of a pair's k and its source, so the two lines that name
-    it never word it differently: the sizer's line for a new pair no size
-    fits (strategy._log_no_size) and a live Kelly trim's check line
-    (seller._trim_one). It reads the same cell pair_interval_discount reads
-    (KTable.lookup), so the k it names is the k the pair was sized or
-    trimmed at. That k comes from one of three places:
+    The one wording of a model's chance: pair_k_text names it after the
+    model's name in model mode (the sizer's "No size fits" line and a live
+    Kelly trim's check line), and strategy's add-on lines end with it. The
+    chance is the one the forecast prices the pair at, 1 - k x mid spread,
+    which is the model's own held within MODEL_PROBABILITY_BOUNDS
+    (model_interval_discount). The chance and the mid spread are written to
+    three decimals, so the bounds (0.001 and 0.999) and a mid spread under
+    a cent read as they are; the k to two, as per-category k's lines write it.
+
+    Args:
+        model_p: The model's chance the pair pays, as pair_interval_discount
+            is handed it.
+        mid_spread: The pair's mid spread, in dollars (time_series_mid_spread).
+
+    Returns:
+        str | None: E.g. "p 0.830 (k 1.42 at mid spread 0.120)"; None when
+            the score or the mid spread gives no k (model_interval_discount's
+            None).
+    """
+    # The k pair_interval_discount gives the pair in model mode, through the same rule
+    k = model_interval_discount(model_p, mid_spread)
+    if k is None:
+        return None
+    return f"p {1.0 - k * mid_spread:.3f} (k {k:.2f} at mid spread {mid_spread:.3f})"
+
+
+def pair_k_text(settings: LiveSettings, category: str | None,
+                mid_spread: float | None, model_p=None) -> str | None:
+    """
+    Word the k per-category k or model mode gives a pair, and where that k came from, for a log line.
+
+    The one wording of a pair's k and its source, so the lines that name it
+    never word it differently: the sizer's line for a new pair no size fits
+    (strategy._log_no_size), the line for a held pair not added to
+    (strategy._log_no_add_on) and a live Kelly trim's check line
+    (seller._trim_one). In model mode it names the pinned model (its name
+    and the first 8 digits of its fingerprint), the chance the pair is
+    priced at, and the k and mid spread that give it
+    (model_interval_discount, which pair_interval_discount calls), or says
+    the pair has no score. With per-category k on it reads the same cell
+    pair_interval_discount reads (KTable.lookup), so the k it names is the
+    k the pair was sized or trimmed at. That k comes from one of three places:
       - the cell's own k: the k-hat the backtest measured on that category's
         candidate pairs in that band of mid spread;
       - the band's k: every category's candidates in that band together,
@@ -6727,14 +7230,30 @@ def pair_k_text(settings: LiveSettings, category: str | None,
         category (str | None): The pair's Kalshi category; None when it has none.
         mid_spread (float | None): The pair's mid spread, in dollars
             (time_series_mid_spread); None when it has none.
+        model_p: In model mode, the model's chance the pair pays, as handed
+            to pair_interval_discount; None when the pair has no score.
 
     Returns:
-        str | None: E.g. "k 0.62 ('Politics' in band 0.2-0.4: the cell's own
-            k)", the k to two decimals. None while per-category k is off, so
-            a line of a run at its one k names no k and no source, and
+        str | None: With per-category k on, e.g. "k 0.62 ('Politics' in
+            band 0.2-0.4: the cell's own k)", the k to two decimals; None
             when the table gives the pair no k (pair_interval_discount's
-            None).
+            None). In model mode, e.g. "model Logit 1a2b3c4d: p 0.830 (k
+            1.42 at mid spread 0.120)" (model_chance_text's words), or
+            "model Logit 1a2b3c4d: no score" when model_p is None, or "...:
+            no usable score (p ... at mid spread ...)" when the score or the
+            mid spread gives no k. None while both are off, so a line of a
+            run at its one k names no k and no source.
     """
+    if settings.model is not None:
+        pin = settings.model
+        label = f"model {MODEL_NAMES[pin.kind]} {pin.digest[:8]}"
+        if model_p is None:
+            return f"{label}: no score"
+        # The chance, and the k pair_interval_discount gives the pair from it
+        chance = model_chance_text(model_p, mid_spread)
+        if chance is None:
+            return f"{label}: no usable score (p {model_p!r} at mid spread {mid_spread!r})"
+        return f"{label}: {chance}"
     if settings.category_k is None:
         return None
     table = settings.category_k
@@ -6759,7 +7278,8 @@ def pair_k_text(settings: LiveSettings, category: str | None,
 
 def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
                          yes_ask_b: float, no_ask_b: float, *,
-                         settings: LiveSettings, category: str | None) -> float | None:
+                         settings: LiveSettings, category: str | None,
+                         model_p) -> float | None:
     """
     Return held_pair_win_prob at the pair's own k, read at these four asks' mid spread.
 
@@ -6773,7 +7293,11 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     it returns exactly what held_pair_win_prob returns at the run's k, for
     any input: a pair of another type, or a quote that is not a finite
     number, reads as no chance before any mid spread is worked out, as
-    there.
+    there. In model mode the k is the one at which the forecast is the
+    model's chance model_p, so it returns that chance (held within
+    MODEL_PROBABILITY_BOUNDS, to float rounding), or None when the pair has
+    no score. model_p has no default, so every caller says what score, if
+    any, it trims at.
 
     Args:
         pair_type (str): The pair's type.
@@ -6784,10 +7308,18 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
         settings (LiveSettings): The run's toggles (in the backtest, that
             day's: the simulation's own, or a copy holding that day's table).
         category (str | None): The pair's Kalshi category; None when it has none.
+        model_p: In model mode, the model's chance the pair pays (a live
+            trim's ModelScore.p, once quotes_held passed), or None when the
+            pair has no score; always None while model mode is off (the
+            backtest's trim passes None).
 
     Returns:
         float | None: The chance, in [0, 1]; None when the pair has no k
             (pair_interval_discount) or held_pair_win_prob reads no chance.
+
+    Raises:
+        ValueError: If model_p is not None while model mode is off
+            (pair_interval_discount).
     """
     # held_pair_win_prob's own first two refusals, in its order, so a quote it
     # turns away never reaches the mid spread below
@@ -6796,7 +7328,7 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     if not all(math.isfinite(quote) for quote in (yes_ask_a, no_ask_a, yes_ask_b, no_ask_b)):
         return None
     spread = time_series_mid_spread(yes_ask_a, no_ask_a, yes_ask_b, no_ask_b)
-    k = pair_interval_discount(settings, category, spread)
+    k = pair_interval_discount(settings, category, spread, model_p=model_p)
     return None if k is None else held_pair_win_prob(
         pair_type, yes_ask_a, no_ask_a, yes_ask_b, no_ask_b, k)
 
@@ -7396,6 +7928,29 @@ def _k_table_text(table: KTable | None) -> str:
             f"k {table.smallest_k:.2f}-{table.largest_k:.2f})")
 
 
+def _model_text(pin: ModelPin | None) -> str:
+    """
+    Name the model mode setting on the "Live settings:" line: off, or the pinned model in short.
+
+    The model is named by its kind's name (MODEL_NAMES), its file and the
+    first 8 digits of its fingerprint. Two pins of different files print
+    differently by the file's name. A pin's file name must hold the first 8
+    digits of its own digest (ModelPin), so two pins with one file name but
+    different contents would need two fingerprints that start with the same
+    8 digits: about a 1 in 4 billion chance.
+
+    Args:
+        pin (ModelPin | None): LiveSettings.model: the pin, or None for off.
+
+    Returns:
+        str: "off" for None, else e.g. "XGBoost (file
+            xgboost-20261216T093000Z-1a2b3c4d.joblib, fingerprint 1a2b3c4d…)".
+    """
+    if pin is None:
+        return "off"
+    return f"{MODEL_NAMES[pin.kind]} (file {pin.file}, fingerprint {pin.digest[:8]}…)"
+
+
 def _rebalance_wait_text(days: int) -> str:
     """
     Name a validated "wait after a trade" on the "Live settings:" line.
@@ -7414,7 +7969,8 @@ def _rebalance_wait_text(days: int) -> str:
 # (label, field, renderer), each exact where a short form would print two
 # values alike. Each renderer words the value alone (live_setting_text words
 # the defaults server's menu choices with it); the note the k row carries
-# while per-category k is on (_K_UNUSED) is added by the two callers.
+# while per-category k or model mode is on (_k_unused) is added by the two
+# callers.
 _LIVE_SETTING_FIELDS = (
     ("tier floors", "tier_floors", lambda v: "on" if v else "off"),
     ("spread band", "spread_band", _band_text),
@@ -7431,6 +7987,7 @@ _LIVE_SETTING_FIELDS = (
     ("skip if closing within", "buy_min_days_to_close",
      lambda v: "off" if v is None else f"{v} days"),
     ("per-category k", "category_k", _k_table_text),
+    ("model", "model", _model_text),
 )
 
 # What the "Live settings:" line and the comparison of two sets of defaults
@@ -7438,6 +7995,28 @@ _LIVE_SETTING_FIELDS = (
 # added to and trimmed at its own k from the table (pair_interval_discount),
 # so the run's own k, which the settings keep, is read by no live sizer or trim
 _K_UNUSED = "(unused: per-category k on)"
+# The same note while model mode is on: every pair's k then comes from its
+# model score (model_interval_discount)
+_K_UNUSED_MODEL = "(unused: model mode on)"
+
+
+def _k_unused(side: LiveSettings) -> str | None:
+    """
+    Return the note the k row carries on one side's settings, or None when the run's k is read.
+
+    Args:
+        side (LiveSettings): A run's or a proposal's toggles.
+
+    Returns:
+        str | None: _K_UNUSED_MODEL in model mode, _K_UNUSED with per-category
+            k on (the two never hold together: model mode holds per-category
+            k off), None otherwise.
+    """
+    if side.model is not None:
+        return _K_UNUSED_MODEL
+    if side.category_k is not None:
+        return _K_UNUSED
+    return None
 
 
 def trade_filter(settings: LiveSettings) -> Callable[[str, str], bool]:
@@ -7542,7 +8121,9 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
     toggles. A field departs when its RAW value differs, and every renderer is
     exact where a short form would print two values alike. While per-category
     k is on, the k field ends with " (unused: per-category k on)" (_K_UNUSED),
-    after any mark: every pair's k then comes from the table.
+    after any mark: every pair's k then comes from the table; in model mode
+    it ends with " (unused: model mode on)" (_K_UNUSED_MODEL), as every
+    pair's k then comes from its model score.
 
     Args:
         settings (LiveSettings): The run's toggles.
@@ -7554,7 +8135,7 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
             100% (no cap) | exclude categories none | exclude tags none |
             rebalance yes | min price movement any | rebalance until maturity |
             wait after a trade 7 days | sell at off | min days to maturity any |
-            skip if closing within off | per-category k off",
+            skip if closing within off | per-category k off | model off",
             with " (default: X)" after each field that differs from reference's
             when reference is the saved live defaults (its origin is anything
             but LIVE_DEFAULTS_FROM_CONFIG), " (config: X)" when it was built
@@ -7569,9 +8150,11 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
         text = f"{label} {render(value)}"
         if reference is not None and getattr(reference, name) != value:
             text += f" ({mark}: {render(getattr(reference, name))})"
-        if name == "interval_discount" and settings.category_k is not None:
-            # The run's k stays in the settings, but each pair's k comes from the table
-            text += f" {_K_UNUSED}"
+        note = _k_unused(settings)
+        if name == "interval_discount" and note is not None:
+            # The run's k stays in the settings, but each pair's k comes from
+            # the table or the model's score
+            text += f" {note}"
         parts.append(text)
     return " | ".join(parts)
 
@@ -7585,7 +8168,8 @@ def live_settings_changes(current: LiveSettings | None,
     line's order and words (_LIVE_SETTING_FIELDS), and, like that line's marks,
     a toggle changes when its RAW value differs. As on that line, the k row's
     value on a side with per-category k on ends with " (unused: per-category
-    k on)" (_K_UNUSED); whether the row changes still reads k alone.
+    k on)" (_K_UNUSED), and on a side in model mode with " (unused: model
+    mode on)" (_K_UNUSED_MODEL); whether the row changes still reads k alone.
 
     Args:
         current (LiveSettings | None): The saved defaults, or None when none are saved.
@@ -7599,7 +8183,7 @@ def live_settings_changes(current: LiveSettings | None,
 
     def words(side: LiveSettings, name: str, render: Callable) -> str:
         """
-        Word one side's value of one toggle, with the k row's note while per-category k is on.
+        Word one side's value of one toggle, with the k row's note while per-category k or model mode is on.
 
         Args:
             side (LiveSettings): That side's settings (current or proposed).
@@ -7610,9 +8194,11 @@ def live_settings_changes(current: LiveSettings | None,
             str: The value's words.
         """
         text = render(getattr(side, name))
-        if name == "interval_discount" and side.category_k is not None:
-            # The side's k stays in its settings, but each pair's k comes from the table
-            text += f" {_K_UNUSED}"
+        note = _k_unused(side)
+        if name == "interval_discount" and note is not None:
+            # The side's k stays in its settings, but each pair's k comes
+            # from the table or the model's score
+            text += f" {note}"
         return text
 
     rows = []
@@ -7632,14 +8218,14 @@ def live_setting_text(field: str, value: object) -> str:
     The defaults server's trading page words its menus' choices with it, so a
     choice reads exactly as the table under the menus shows it once chosen.
     It words the value alone: the note the line and the table add after the
-    k row while per-category k is on (_K_UNUSED) belongs to the settings, not
-    to a value of k.
+    k row while per-category k or model mode is on (_k_unused) belongs to the
+    settings, not to a value of k.
 
     Args:
         field (str): A LiveSettings toggle's name (one of LIVE_TOGGLE_FIELDS).
         value (object): A value of that toggle, as LiveSettings holds it (None
             for an unset minimum, sell level or days limit, or for per-category
-            k off).
+            k or model mode off).
 
     Returns:
         str: The words, e.g. "0-0.5" for a spread band, "10%" for a size cap,
@@ -7681,7 +8267,7 @@ def live_setting_label(field: str) -> str:
 
 def live_settings_argv(settings: LiveSettings) -> list[str]:
     """
-    Spell a run's settings as main.py's toggle flags, all fourteen toggles.
+    Spell a run's settings as main.py's toggle flags, all fifteen toggles.
 
     A program that starts main.py with these flags gets a run that trades
     exactly these settings, whatever the saved live defaults say:
@@ -7706,7 +8292,11 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     back through load_k_table_json as an equal table), or --no-category-k.
     With a table, the run sizes, adds to and trims each pair at its own k
     from it (pair_interval_discount), and the --interval-discount written
-    beside it is kept but unused.
+    beside it is kept but unused. Model mode comes last: --model= followed by
+    the pin's compact JSON (model_pin_to_json's object, which main.py reads
+    back through model_pin_from_json as an equal pin), or --no-model. Every
+    live run refuses model mode for now (main.py exits 2), so a run started
+    with --model=... does not trade.
 
     Args:
         settings (LiveSettings): The settings to spell.
@@ -7717,7 +8307,8 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
             --size-cap, the rebalance switch, its minimum, its days to
             maturity and its wait after a trade, the two sell flags, the
             skip-if-closing-within flag, the excluded-category flags and the
-            excluded-tag flags, then the per-category k flag.
+            excluded-tag flags, then the per-category k flag and the model
+            flag.
     """
     argv = ["--tier-floors" if settings.tier_floors else "--no-tier-floors",
             f"--spread-min={settings.spread_band[0]!r}",
@@ -7748,6 +8339,9 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     # name may hold spaces, so a shell would need it quoted)
     argv += ([f"--category-k={k_table_text(settings.category_k)}"]
              if settings.category_k is not None else ["--no-category-k"])
+    # The pin as one argument too, its compact JSON on one line
+    argv += ([f"--model={json.dumps(model_pin_to_json(settings.model), separators=(',', ':'))}"]
+             if settings.model is not None else ["--no-model"])
     return argv
 
 
@@ -7958,16 +8552,31 @@ def rebalance_change_warnings(current: LiveSettings,
     a shorter wait beside it is still named, since both still apply). The
     cells and the pairs with no category each hold commas of their own, so
     each follows the changes before it after ", and ".
-    main._log_live_settings logs the sentence as a WARNING on a real-money
+
+    In model mode a held pair is trimmed at the pinned model's chance of
+    paying (pair_interval_discount, through model_interval_discount), so
+    when either side is in model mode no k or k table is compared: a k means
+    nothing to a model. Instead, one sentence of its own names the move:
+    turning model mode on (the next run trims each held pair to the model's
+    chance, which can sell part or all of the pairs bought at the fixed k,
+    or at per-category k when the current settings hold a table, and lone
+    legs are no longer trimmed), turning it off (held pairs are trimmed at
+    k again, or at their category's k when the proposed settings hold a
+    table, which can sell positions the model sized), or a change of model
+    (every held pair is re-priced at the new model's chance). A lower cap or
+    a shorter wait is still named in the first sentence, as both still
+    apply.
+    main._log_live_settings logs each sentence as a WARNING on a real-money
     run whose flags depart from the saved defaults; the defaults server's
-    confirmation page shows it in red.
+    confirmation page shows each in red.
 
     Args:
         current (LiveSettings): The settings in force (the saved live defaults).
         proposed (LiveSettings): The run's settings, or what a save would write.
 
     Returns:
-        list[str]: One sentence naming every such change; empty when the
+        list[str]: One sentence naming every change of cap, k, table or
+            wait, then one for a change of model mode; empty when the
             proposed settings do not rebalance or nothing moves that way.
     """
     if not proposed.rebalance:
@@ -7981,7 +8590,31 @@ def rebalance_change_warnings(current: LiveSettings,
         changes.append(f"the per-trade cap goes from {_cap_text(before, 'no cap')} to "
                        f"{_cap_text(after, 'no cap')}")
     table_changes = []
-    if current.category_k is None and proposed.category_k is None:
+    model_changes = []
+    if current.model is not None or proposed.model is not None:
+        # Model mode on either side: a held pair is trimmed at the model's
+        # chance there, so no k or table is compared
+        if current.model is None:
+            # The k the held pairs were sized at: the run's one k, or its table's
+            bought = "the fixed k" if current.category_k is None else "per-category k"
+            model_changes.append(
+                "with Rebalance yes, turning model mode on makes the next run trim each held "
+                "pair to the model's chance of paying, which can sell part or all of the pairs "
+                f"bought at {bought}; lone legs (the later market of a pair whose earlier "
+                "market has paid out) are no longer trimmed")
+        elif proposed.model is None:
+            # The k the held pairs are trimmed at next: the run's one k, or the
+            # cell the proposed table gives each pair's category
+            at = ("k again" if proposed.category_k is None
+                  else "the k the per-category k table gives its category")
+            model_changes.append(
+                f"with Rebalance yes, turning model mode off trims each held pair at {at}, "
+                "which can sell positions the model sized")
+        elif proposed.model != current.model:
+            model_changes.append(
+                "with Rebalance yes, a change of model re-prices every held pair at the new "
+                "model's chance of paying, which can sell part or all of them")
+    elif current.category_k is None and proposed.category_k is None:
         # The run's own k, which every live Kelly trim reads while neither side
         # has a table (pair_interval_discount)
         if proposed.interval_discount > current.interval_discount:
@@ -8011,16 +8644,19 @@ def rebalance_change_warnings(current: LiveSettings,
                        f"{_rebalance_wait_text(proposed.rebalance_wait_days)}, so a pair "
                        "can be sold down sooner after its last trade")
     if not changes and not table_changes:
-        return []
+        return model_changes
     # Each table change holds commas of its own: a comma before its "and"
     # marks where it starts
     parts = ([" and ".join(changes)] if changes else []) + table_changes
     named = ", and ".join(parts)
-    # Every change reaches a lone leg as well as a pair
+    # Every change reaches a lone leg as well as a pair, but in model mode,
+    # which trims no lone leg (the model cannot score one)
+    held = ("each exact held time-series pair" if proposed.model is not None
+            else "each exact held time-series pair, or lone leg whose partner has paid out,")
     return [f"with Rebalance yes, these settings can sell more of the held pairs: {named}; "
-            "each exact held time-series pair, or lone leg whose partner has paid out, worth "
+            f"{held} worth "
             "more than its new Kelly size is sold down to it before anything is bought, once "
-            "the wait since its last trade has passed"]
+            "the wait since its last trade has passed", *model_changes]
 
 
 def order_api_version_error() -> str | None:

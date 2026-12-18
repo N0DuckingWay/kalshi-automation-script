@@ -16997,13 +16997,15 @@ class TestLiveRuleLine:
         assert messages[-1].startswith(self._PREFIX)
         assert any(m.startswith("Size-cap sweep:") for m in messages[:-1])
 
-    # The fifteen fields a saved-defaults read records, all or none
+    # The sixteen fields a saved-defaults read records, all or none
     _LIVE_FIELDS = ("live_tier_floors", "live_spread_band", "live_exclude_categories", "live_exclude_tags",
                     "live_origin", "live_interval_discount", "live_size_cap",
                     "live_rebalance", "live_min_price_move",
                     "live_rebalance_min_days_to_maturity", "live_rebalance_wait_days",
                     "live_sell_at", "live_sell_min_days", "live_buy_min_days_to_close",
-                    "live_category_k")
+                    "live_category_k", "live_model")
+    # A model pin a saved file may hold (model mode): a valid kind, file and digest
+    _PIN = ("xgboost", "xgboost-20261216T093000Z-1a2b3c4d.joblib", "1a2b3c4d" + "e" * 56)
 
     @pytest.mark.parametrize("feasible", [False, True])
     def test_a_refused_file_records_none_and_warns_once(self, monkeypatch, caplog, feasible):
@@ -17058,7 +17060,7 @@ class TestLiveRuleLine:
             "when this run started, and live runs refuse to start without them")
         assert bool(res.calibrations_by_band) is feasible
 
-    def test_the_fifteen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
+    def test_the_sixteen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
         from kalshi_betting import config
         saved = config.save_live_defaults(
             config.LiveSettings(tier_floors=False, spread_band=(0.1, 0.8), interval_discount=0.6,
@@ -17094,7 +17096,7 @@ class TestLiveRuleLine:
             "live_rebalance_min_days_to_maturity": 7,
             "live_sell_at": 0.85, "live_sell_min_days": 3,
             "live_buy_min_days_to_close": 14, "live_rebalance_wait_days": 2,
-            "live_category_k": None}
+            "live_category_k": None, "live_model": None}
         # There is no same-title cap to save or record
         assert not hasattr(res, "live_same_title_size_cap")
 
@@ -17112,11 +17114,29 @@ class TestLiveRuleLine:
         assert (res.live_tier_floors, res.live_spread_band, res.live_buy_min_days_to_close) == (
             False, (0.0, 1.0), None)
 
-    def test_the_live_rule_fields_are_fifteen_keys_or_none(self):
+    def test_a_model_pin_is_recorded_from_the_same_read_as_a_plain_tuple(self, monkeypatch,
+                                                                          caplog):
+        # Saved in model mode: the pin is recorded beside the toggles it holds
+        # at their fixed values, from the run's one read, as a plain tuple so
+        # the pickled sweep names no config class
+        from kalshi_betting import config
+        pin = config.ModelPin(*self._PIN)
+        saved = config.save_live_defaults(
+            dc_replace(config.LIVE_DEFAULTS_SEED, model=pin, **config.MODEL_FIXED_TOGGLES),
+            source="a note")
+        res = self._infeasible(monkeypatch, caplog)
+        assert res.live_model == self._PIN and type(res.live_model) is tuple
+        assert res.live_origin == saved.origin
+        assert (res.live_tier_floors, res.live_spread_band, res.live_sell_at,
+                res.live_buy_min_days_to_close, res.live_category_k) == (
+            False, (0.0, 1.0), None, None, None)
+        assert b"ModelPin" not in pickle.dumps(res.live_model)
+
+    def test_the_live_rule_fields_are_sixteen_keys_or_none(self):
         from kalshi_betting import config
         assert backtester._live_rule_fields(None) == {}
         fields = backtester._live_rule_fields(config.LIVE_DEFAULTS_SEED)
-        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 15
+        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 16
         # One per live toggle, and where the defaults were read
         assert len(fields) == len(config.LIVE_TOGGLE_FIELDS) + 1
         # Each is a BacktestSweep field, so it can be passed straight to the sweep
@@ -17163,6 +17183,48 @@ class TestLiveRuleLine:
         on = backtester._live_rule_fields(dc_replace(
             config.LIVE_DEFAULTS_SEED, category_k=table, **config.CATEGORY_K_FIXED_TOGGLES))
         assert on["live_category_k"] == table
+        # The seed has model mode off; defaults with a pin record its three
+        # fields as a plain (kind, file, digest) tuple
+        assert fields["live_model"] is None
+        modelled = backtester._live_rule_fields(dc_replace(
+            config.LIVE_DEFAULTS_SEED, model=config.ModelPin(*self._PIN),
+            **config.MODEL_FIXED_TOGGLES))
+        assert modelled["live_model"] == self._PIN and type(modelled["live_model"]) is tuple
+
+    def test_ast_no_simulation_is_handed_a_model(self):
+        # The saved live defaults reach a simulation only as numbers (the
+        # per-trade cap and the wait after a trade, per-category k's runs);
+        # every LiveSettings the backtester simulates with is built here with
+        # no model, or copied from one with the model left as it is, so a
+        # saved model-mode file fills live_model and nothing else
+        tree = ast.parse(inspect.getsource(backtester))
+        built = [call for call in ast.walk(tree) if isinstance(call, ast.Call)
+                 and getattr(call.func, "id", None) in ("LiveSettings", "replace")]
+        assert built
+        unpacked = []
+        for call in built:
+            assert "model" not in [kw.arg for kw in call.keywords], ast.unparse(call)
+            unpacked += [ast.unparse(kw.value) for kw in call.keywords if kw.arg is None]
+        # Two calls unpack a mapping: a trade's figures, and per-category k's
+        # held toggles, which name no model
+        assert sorted(unpacked) == ["figures(pairs, part_cost, part_fees)", "fixed"]
+        assert "model" not in backtester.CATEGORY_K_FIXED_TOGGLES
+        assert {ast.unparse(node.value) for node in ast.walk(tree)
+                if isinstance(node, ast.Assign)
+                and [ast.unparse(t) for t in node.targets] == ["fixed"]} == {
+            "CATEGORY_K_FIXED_TOGGLES"}
+        # The one read of the saved defaults feeds the report's fields
+        # (_live_rule_fields) and the cap and wait alone: the two functions
+        # that hold it read no other field of it
+        for name, want in (("run_backtest_sweep", []),
+                           ("_sweep_from_candidates",
+                            ["live.rebalance_wait_days", "live.size_cap"])):
+            func = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                        and node.name == name)
+            uses = sorted({ast.unparse(node) for node in ast.walk(func)
+                           if isinstance(node, ast.Attribute)
+                           and ast.unparse(node.value) == "live"})
+            assert uses == want, name
 
     def test_claude_md_spells_every_backtest_sweep_field(self):
         # The notes (CLAUDE.md and docs/claude/) list BacktestSweep's fields in order,
@@ -27531,7 +27593,7 @@ class TestCategoryKResults:
                 assert settings.category_k is table
 
     def test_a_sweep_holding_the_results_pickles_and_loads(self, monkeypatch):
-        # The saved sweep (BACKTEST_SWEEP_FORMAT v12) carries the results,
+        # The saved sweep (BACKTEST_SWEEP_FORMAT v13) carries the results,
         # the four runs included
         results, _table, _listing = self._rebalanced_results(monkeypatch)
         point = results.runs["no"]
@@ -27545,7 +27607,7 @@ class TestCategoryKResults:
         assert list(loaded.category_k.runs) == list(results.runs)
         for key, run in results.runs.items():
             TestRebalanceUntil._same(loaded.category_k.runs[key], run)
-        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v12"
+        assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v13"
 
     # ── In the sweep: the entries' three sources ──
 

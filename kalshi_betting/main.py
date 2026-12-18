@@ -51,7 +51,10 @@ Purpose:
     file, a refused file or a bad flag, the run exits 2 before logging
     anything; it never falls back to config.py's values. The scheduler passes
     no toggle flags. Between finding pairs and pricing them,
-    _filter_by_category trims the list.
+    _filter_by_category trims the list. Model mode (LiveSettings.model, from
+    the saved live defaults or --model) is refused by every live run for
+    now: main() exits 2 right after the settings are resolved, before
+    logging or any request.
 
     Every run reads Kalshi's /series listing once, just before the market
     fetch: the category/tag filter and the run summary file each pair under
@@ -205,6 +208,8 @@ from .config import (
     LIVE_DEFAULTS_FROM_CONFIG,
     LIVE_PEAK_RSS_WARN_MIB,
     MIN_BALANCE_CENTS,
+    MODEL_FIXED_TOGGLES,
+    MODEL_NAMES,
     PRICE_MOVE_STEP_CENTS,
     PROJECT_ROOT,
     REBALANCE_MATURITY_DAYS,
@@ -233,6 +238,7 @@ from .config import (
     live_setting_text,
     live_settings,
     load_k_table_json,
+    model_pin_from_json,
     order_api_version_error,
     rebalance_change_warnings,
     split_tag,
@@ -1769,10 +1775,29 @@ _LIVE_FLAGS = (
     ("no_exclude_tag", "--no-exclude-tag"),
     ("category_k", "--category-k"),
     ("no_category_k", "--no-category-k"),
+    ("model", "--model"),
+    ("no_model", "--no-model"),
 )
 
 # The cap flag, which takes a whole percent where LiveSettings holds a fraction
 _LIVE_PERCENT_FLAGS = frozenset({"size_cap"})
+
+
+def _model_held_text() -> str:
+    """
+    Name each toggle model mode holds fixed, with its value, as the "Live settings:" line does.
+
+    --model's help names them, and so does main()'s refusal of a run whose
+    saved live defaults turn model mode on, since --no-model turns model
+    mode off for one run but keeps those saved values.
+
+    Returns:
+        str: E.g. "tier floors off, spread band none, ..." for
+            config.MODEL_FIXED_TOGGLES, in its order.
+    """
+    # Cross-module: each toggle's label and value in the "Live settings:" line's words
+    return ", ".join(f"{live_setting_label(name)} {live_setting_text(name, value)}"
+                     for name, value in MODEL_FIXED_TOGGLES.items())
 
 
 def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
@@ -1804,9 +1829,18 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     --no-category-k turns per-category k off. A table needs the toggles
     config.CATEGORY_K_FIXED_TOGGLES holds fixed at their values, saved or
     given, so one laid over saved defaults that break them is refused,
-    naming each. A saved file an older version wrote (holding add_to_held_pairs,
-    trim_to_kelly, trim_min_rise, categories, tags or same_title_size_cap) is
-    refused too, with the remedy: save it again through the defaults server,
+    naming each. --model JSON turns model mode on for this run with that
+    model pin (config.model_pin_from_json; a refused pin is exit 2, naming
+    the problem): every value config.MODEL_FIXED_TOGGLES holds fixed is laid
+    over the saved defaults first, with the pin, and every other flag after
+    them, so the saved size cap, rebalance settings and exclusions carry
+    over, and a flag whose value differs from a fixed one is refused by
+    LiveSettings, naming each. --interval-discount is kept but unused in
+    model mode. --no-model turns model mode off. main() then refuses any
+    run whose settings hold a model, saved or given (exit 2): every live
+    run refuses model mode for now. A saved file an older version wrote
+    (holding add_to_held_pairs, trim_to_kelly, trim_min_rise, categories,
+    tags or same_title_size_cap) is refused too, with the remedy: save it again through the defaults server,
     whose pages offer its settings in their new form when they have one. Runs
     before logging is set up, so a refusal logs nothing and sends no request.
 
@@ -1822,7 +1856,7 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     Raises:
         SystemExit: Status 2 (parser.error) when no live defaults are saved,
             the saved file is refused or outdated, a retired flag is given, or a
-            flag's value is invalid.
+            flag's value is invalid (a --model pin that cannot be read included).
     """
     # The include lists became exclude lists: an old flag names its replacement
     # rather than being read the old way
@@ -1875,12 +1909,32 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
                      f"its --seed, or the dashboard's Trading tab "
                      f"— the server will not save over a file it refuses")
     overrides: dict = {}
+    # Model mode first: --model lays every toggle model mode holds fixed, and
+    # the pin, over the saved defaults, and the flags below then lay over
+    # that, so a flag whose value differs from a fixed one is refused by
+    # LiveSettings, naming each (a run the Trading tab starts passes every
+    # toggle as a flag). --no-model turns model mode off for this run
+    # (argparse keeps the two exclusive)
+    if getattr(args, "no_model", None):
+        overrides["model"] = None
+    if getattr(args, "model", None) is not None:
+        try:
+            # The one strict reader of a pin's text, which the saved file's
+            # reader shares, so a flag meets the saved file's rules
+            pin = model_pin_from_json(args.model)
+        except ValueError as exc:
+            parser.error(f"--model: {exc}")   # exit 2, before any market data is read
+        overrides.update(MODEL_FIXED_TOGGLES)
+        overrides["model"] = pin
     if getattr(args, "tier_floors", None) is not None:
         overrides["tier_floors"] = args.tier_floors
     lo, hi = getattr(args, "spread_min", None), getattr(args, "spread_max", None)
     if lo is not None or hi is not None:
-        overrides["spread_band"] = (reference.spread_band[0] if lo is None else lo,
-                                    reference.spread_band[1] if hi is None else hi)
+        # The side not given keeps the band the flags lay over: the saved one,
+        # or model mode's when --model is given
+        band = overrides.get("spread_band", reference.spread_band)
+        overrides["spread_band"] = (band[0] if lo is None else lo,
+                                    band[1] if hi is None else hi)
     if getattr(args, "interval_discount", None) is not None:
         overrides["interval_discount"] = args.interval_discount
     if getattr(args, "size_cap", None) is not None:
@@ -1990,7 +2044,9 @@ def _log_live_settings(settings: LiveSettings, reference: LiveSettings, *,
     sooner (config.rebalance_change_warnings: the run's single k while
     neither side has a per-category k table, and otherwise the k a held pair
     is trimmed at, cell by cell, naming turning the table off for pairs whose
-    series has no Kalshi category).
+    series has no Kalshi category; turning model mode on or off, or a change
+    of model, has a sentence of its own, though main() refuses any run whose
+    settings hold a model before this is called).
     Resolves neither object itself (TestLiveSettingsReachEverySite).
 
     Args:
@@ -2590,13 +2646,15 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
                     # lone legs grown past their Kelly share (read-only requests), sized
                     # on the start-of-run cash and value, skipping the take-profit
                     # plans' positions, whose sales go first; with per-category k on,
-                    # each held pair is filed by the listing read above to find its k
+                    # each held pair is filed by the listing read above to find its k.
+                    # No model scorer: main() refuses model mode before this run
+                    # reads anything, so every trim is sized at the run's k
                     plans = plans + plan_trims(
                         client, held_positions, held_labels, markets_by_ticker,
                         settings=settings, now=moment, cash_cents=cash_cents,
                         positions_value_cents=checked_value_cents,
                         skip=_plan_tickers(plans), series_categories=series_categories,
-                        fills=fills)
+                        model_score=None, fills=fills)
             if plans and not args.dry_run:
                 # Recorded before the first sale order, as before the first buy
                 report.submission_started = True
@@ -3326,6 +3384,25 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-category-k", action="store_true", default=None,
         help="Turn per-category k off this run, whatever the saved live defaults say",
     )
+    model = live.add_mutually_exclusive_group()
+    model.add_argument(
+        "--model", default=None, metavar="JSON",
+        help="Turn model mode on for this run with this model pin, which names one trained "
+             "model file: each pair would be sized, added to and trimmed at that model's "
+             "chance of paying, and the run's k (--interval-discount) is kept but unused. "
+             "Give the pin's JSON text, {\"kind\": ..., \"file\": ..., \"digest\": ...} "
+             "(the kind of model, the file's bare name and the SHA-256 fingerprint of its "
+             "bytes), in one argument (quote it in a shell). Text that is not such a pin is "
+             "refused. Sets " + _model_held_text() + " for this run, before the other "
+             "flags; a flag that gives "
+             "one of those another value is refused. Every live run refuses model mode "
+             "for now (exit 2), whether the saved live defaults or this flag turn it on "
+             "(default: the saved live defaults)",
+    )
+    model.add_argument(
+        "--no-model", action="store_true", default=None,
+        help="Turn model mode off this run, whatever the saved live defaults say",
+    )
     # No flag, but a near miss of --no-exclude-category and --no-category-k:
     # hidden, and refused naming both (_resolve_live_settings). Without it,
     # argparse would read --no-category, or a shorter start of it down to
@@ -3384,8 +3461,11 @@ def main() -> None:
     config.ORDER_API_VERSION is not "v2" (config.order_api_version_error),
     checks --max-horizon-days, resolves the run's settings and the saved live
     defaults they were built from (_resolve_live_settings: with no defaults
-    saved, a refused file or a bad flag it exits 2) — all before logging is
-    configured or any request is made — then configures logging, builds the
+    saved, a refused file or a bad flag it exits 2), and exits 2 when those
+    settings hold a model (model mode, from the saved live defaults or
+    --model: every live run refuses it for now, naming the model and the
+    remedy) — all before logging is configured or any request is made —
+    then configures logging, builds the
     Kalshi client and runs _run_dev (sandbox simulation) or _run_prod (real
     trading). Once logging is configured it WARNs when --max-horizon-days is
     at or below the run's "Skip if closing within" days (below, no market can
@@ -3428,8 +3508,9 @@ def main() -> None:
     and a one-line error (_http.api_error_summary) when an exception stops
     it, which still propagates — before the handler is removed and the lock
     released. A usage error that exits 2 before logging is configured (a bad
-    flag, no or refused saved live defaults, a non-v2 order path) and a kill
-    signal leave no file, so a caller reads the exit code first. Neither
+    flag, no or refused saved live defaults, model mode, a non-v2 order
+    path) and a kill signal leave no file, so a caller reads the exit code
+    first. Neither
     filling nor writing it changes the exit code.
 
     Returns:
@@ -3460,6 +3541,27 @@ def main() -> None:
     # Read and validated BEFORE logging is configured: no saved live defaults,
     # a refused file or a bad flag exits 2 with nothing logged or requested
     settings, reference = _resolve_live_settings(args, parser)
+    if settings.model is not None:
+        # Model mode exists in the shared rules but no live run trades it yet:
+        # every mode exits 2 here, before logging, the lock, a client or any
+        # request, with a reason the dashboard's Run tab shows
+        chosen = ("--model" if getattr(args, "model", None) is not None
+                  else "the saved live defaults")
+        if reference.model is None:
+            # Only the flag turned it on: the run without it trades the saved defaults
+            way_out = "run without --model"
+        else:
+            # The saved defaults turn it on. --no-model turns it off for one run
+            # but keeps every other saved value, the ones model mode held fixed
+            # included, which nobody chose for a run at k
+            way_out = ("save new live defaults with model mode off on the dashboard's "
+                       "Trading tab, or run with --no-model"
+                       + (" in place of --model" if chosen == "--model" else "")
+                       + ", which turns model mode off for this run alone and keeps the "
+                       f"saved values model mode holds fixed ({_model_held_text()})")
+        parser.error(f"model-based trading is not available in live runs yet ({chosen} "
+                     f"chose {MODEL_NAMES[settings.model.kind]} {settings.model.file}): "
+                     f"{way_out}")
 
     # Echo to the console (foreground/interactive runs) as well as the
     # persistent log file (later inspection, scheduler-spawned runs)

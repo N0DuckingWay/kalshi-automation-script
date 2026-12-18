@@ -111,10 +111,11 @@ Dependencies:
     every other choice at, which _simulate_at_discount requires of the
     entries it is handed with per-category k tables, and at which
     _category_k_results runs its four runs and builds its scores'
-    settings), and MODEL_KINDS, MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS
-    and MODEL_OUTCOMES (the model kinds, the name a page shows for each, the
-    forecast rows, the row sets and the three settlement outcomes the
-    models' results layout is checked against by model_results_problems),
+    settings), and MODEL_KINDS, MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS,
+    MODEL_OUTCOMES and MODEL_FILE_PATTERN (the model kinds, the name a page
+    shows for each, the forecast rows, the row sets, the three settlement
+    outcomes and the one form of a model file's name, which the models'
+    results layout is checked against by model_results_problems),
     from config.py;
     fetch_all_settled_markets(),
     fetch_candlesticks(), infer_category() and listed_category() (the one
@@ -576,6 +577,7 @@ from .config import (
     MAX_DEADLINE_GAP_DAYS,
     MIN_ACTIVE_PRICE_DOLLARS,
     MIN_PRICE_MOVES,
+    MODEL_FILE_PATTERN,
     MODEL_KINDS,
     MODEL_METRICS,
     MODEL_NAMES,
@@ -5493,7 +5495,9 @@ class ModelResults:
             config.MODEL_KINDS order, each kind once. kind is one of
             config.MODEL_KINDS; file the file's bare name (no folder),
             "<kind>-<its trained_at as YYYYMMDDTHHMMSSZ>-<the first 8 digits
-            of digest>.joblib"; digest the file's SHA-256 as 64 lower-case
+            of digest>.joblib" (config.MODEL_FILE_PATTERN, the one form a
+            model file's name takes, which a live model pin is checked
+            against too); digest the file's SHA-256 as 64 lower-case
             hex digits; trained_at when that file was trained (a plain
             datetime whose tzinfo is datetime.UTC, to the second the one its
             name carries); data_through the last day of data it learned from,
@@ -5688,7 +5692,8 @@ def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[st
     Each final model entry must be a (kind, file, digest, trained_at,
     data_through) tuple in config.MODEL_KINDS order, each kind once, with
     the file name, digest and dates ModelResults' docstring gives (the
-    file's name carrying its own trained_at, and its data_through the
+    file's name, of config.MODEL_FILE_PATTERN's form, carrying its own kind,
+    trained_at and digest's first 8 digits, and its data_through the
     results'); each not_trained entry a model kind with a reason in words;
     and every kind in exactly one of the two.
 
@@ -5730,13 +5735,15 @@ def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[st
         if not moment_ok:
             problems.append(f"{where}: its trained_at is not a timezone-aware UTC datetime "
                             f"(a plain datetime whose tzinfo is datetime.UTC)")
-        # The bare file name: the kind, the UTC moment it was trained (to the
-        # second) and the first 8 hex digits of its digest; where the moment
-        # or the digest is itself wrong, only their form is asked for
-        moment = trained_at.strftime("%Y%m%dT%H%M%SZ") if moment_ok else "[0-9]{8}T[0-9]{6}Z"
-        prefix = digest[:8] if digest_ok else "[0-9a-f]{8}"
-        if not (isinstance(file, str)
-                and re.fullmatch(rf"{kind}-{moment}-{prefix}\.joblib", file)):
+        # The bare file name, in the one form a model file's name takes
+        # (config.MODEL_FILE_PATTERN), tied to this entry: its kind, the UTC
+        # moment it was trained (to the second) and the first 8 hex digits
+        # of its digest; where the moment or the digest is itself wrong,
+        # only their form is asked for
+        match = MODEL_FILE_PATTERN.fullmatch(file) if isinstance(file, str) else None
+        if (match is None or match["kind"] != kind
+                or (moment_ok and match["moment"] != trained_at.strftime("%Y%m%dT%H%M%SZ"))
+                or (digest_ok and match["prefix"] != digest[:8])):
             problems.append(f"{where}: its file {file!r} is not a bare name <kind>-<its "
                             f"trained_at as YYYYMMDDTHHMMSSZ>-<first 8 digits of its "
                             f"digest>.joblib")
@@ -6683,6 +6690,14 @@ class BacktestSweep:
             was read, at least one candidate had a band and a settlement
             day, and the all-time table was small enough to keep,
             config.K_TABLE_MAX_BYTES).
+        live_model (tuple[str, str, str] | None): The saved live defaults'
+            model mode setting: the pinned model file as a plain (kind,
+            file, digest) tuple (config.ModelPin's three fields: the kind of
+            model, the file's bare name and its SHA-256), so the pickled
+            sweep names no config class for it; None for off (or not
+            recorded). Reporting only: the backtest never simulates model
+            mode, and every live run refuses it for now. A plain default,
+            so a hand-built sweep may leave it out.
     """
     primary: SweepPoint
     points: list[SweepPoint]
@@ -6743,6 +6758,9 @@ class BacktestSweep:
     # Per-category k's table, four runs and scores (None unless
     # run_backtest_sweep(category_k_sweep=True) could build a table)
     category_k: CategoryKResults | None = None
+    # The saved live defaults' model pin as (kind, file, digest) (None: off or
+    # not recorded)
+    live_model: tuple[str, str, str] | None = None
 
 
 def _settlement_receipt(n: int, outcome_a: str, outcome_b: str, pair_type: str) -> float:
@@ -8289,10 +8307,13 @@ def _kelly_trim(position: list[BacktestTrade], day: date, portfolio_value: float
     # sized with, at these quotes and the pair's own k (the run's, or that
     # day's table's cell for the trade's Kalshi category in the band of
     # these quotes' mid spread), as a live trim reads it; each ask is 1
-    # minus the other side's bid. None: no chance to read, or no k
+    # minus the other side's bid. None: no chance to read, or no k. No model
+    # score: the backtest never simulates model mode (its settings never
+    # hold a model)
     win_prob = held_pair_kelly_prob(first.pair_type, 1.0 - no_bid_a, 1.0 - yes_bid_a,
                                     1.0 - no_bid_b, 1.0 - yes_bid_b,
-                                    settings=settings, category=first.kalshi_category)
+                                    settings=settings, category=first.kalshi_category,
+                                    model_p=None)
     if win_prob is None:
         return _NO_TRIM, None
     # The best bid of the side each leg holds (scanner.leg_sides), and what
@@ -14543,15 +14564,17 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
     """
     Name the BacktestSweep keywords that record the saved live defaults.
 
-    Both production BacktestSweep constructions spread this, so the fifteen
+    Both production BacktestSweep constructions spread this, so the sixteen
     fields (one per live toggle, and where the defaults were read) are
-    recorded together from one read or not at all.
+    recorded together from one read or not at all. The model pin
+    (live_model) is recorded as a plain (kind, file, digest) tuple, so the
+    pickled sweep holds no config.ModelPin.
 
     Args:
         live (LiveSettings | None): _live_settings_for_report()'s result.
 
     Returns:
-        dict: The fifteen live_* keywords from live; {} when live is None.
+        dict: The sixteen live_* keywords from live; {} when live is None.
     """
     if live is None:
         return {}
@@ -14564,7 +14587,9 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
             "live_rebalance_wait_days": live.rebalance_wait_days,
             "live_sell_at": live.sell_at, "live_sell_min_days": live.sell_min_days,
             "live_buy_min_days_to_close": live.buy_min_days_to_close,
-            "live_category_k": live.category_k}
+            "live_category_k": live.category_k,
+            "live_model": (None if live.model is None
+                           else (live.model.kind, live.model.file, live.model.digest))}
 
 
 # The label a recorded live rule is named with, in the log line and page header
@@ -20097,7 +20122,7 @@ def _sweep_from_candidates(
             (carried from candidates), config_same_event_ladders (the
             configured switch, read beside same_event_ladders's
             resolution), tier_off_scenarios, tier_off_calibrations_by_band,
-            cap_sweep, tier_off_cap_sweep, the fifteen
+            cap_sweep, tier_off_cap_sweep, the sixteen
             live_* fields, entry_checkpoint, sell_sweep, depth_model,
             rebalance_sweep, the run's settings (scheduled_close,
             stale_quote_max_age, max_volume_share, buy_min_days_to_close,
