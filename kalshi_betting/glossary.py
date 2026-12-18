@@ -6,14 +6,15 @@ Last edited by: Zachary Hoffman
 Purpose:
     The short dictionary of the scores and terms the dashboards show: what
     each one means and why it is useful. Each term is tagged with the pages
-    that show it, and a page lists only its own. The backtest dashboard and
-    the Data page both render it from here, so a term
-    reads the same on both. Reporting only: nothing that trades, sizes or
-    backtests reads it.
+    that show it, and a page lists only its own. The backtest dashboard, the
+    Data page and the Pairs page all render it from here, so a term reads the
+    same on each. Reporting only: nothing that trades, sizes or backtests
+    reads it.
 
 Dependencies:
     The standard library only (html). dashboard.py imports it for the backtest
-    page's Terms link and section, and eda.py does the same for the Data page.
+    page's Terms link and section, eda.py does the same for the Data page and
+    pair_page.py for the Pairs page.
 
 Notes:
     Each definition describes how this codebase computes the figure, not the
@@ -23,19 +24,25 @@ Notes:
     tier-floor figures in the "Tier floors" entry are typed out here, because
     this module imports only the standard library; a test holds them equal to
     config's MIN_PRICE_DIFF_SHORT_GAP, MIN_PRICE_DIFF_LONG_GAP and
-    SHORT_DEADLINE_GAP_DAYS. The "Rebalance" entry names the menu its wait is
-    picked on, never a number of days.
+    SHORT_DEADLINE_GAP_DAYS, and the 168 hours of the "Quote age" entry
+    equal to config's PAIR_FEATURE_MAX_CARRY_HOURS. The "Rebalance" entry names
+    the menu its wait is picked on, never a number of days. The terms tagged
+    for the Pairs page alone describe the pair database's columns as
+    pair_features.COLUMN_MEANINGS words them.
 """
 
 import html
 
-# The two pages that show terms
+# The three pages that show terms
 PAGE_BACKTEST = "backtest"
 PAGE_DATA = "data"
-PAGES = (PAGE_BACKTEST, PAGE_DATA)
+PAGE_PAIRS = "pairs"
+PAGES = (PAGE_BACKTEST, PAGE_DATA, PAGE_PAIRS)
 _BOTH = (PAGE_BACKTEST, PAGE_DATA)
+_ALL = (PAGE_BACKTEST, PAGE_DATA, PAGE_PAIRS)
 _BACKTEST = (PAGE_BACKTEST,)
 _DATA = (PAGE_DATA,)
+_PAIRS = (PAGE_PAIRS,)
 
 # (term, what it means, why it is useful, the pages that show it), in display
 # order; a page lists only the terms tagged with it
@@ -86,25 +93,109 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Yes on the earlier one and No on the later one.",
      "A bet that the market overstates the chance the event happens between the "
      "deadlines, so it can lose.",
-     _BOTH),
+     _ALL),
     ("Ladder / cross-event pair",
      "A ladder pair takes both markets from one event that lists the question at "
      "several deadlines; a cross-event pair takes them from two events.",
      "Rungs of one ladder tend to settle alike, so the two kinds are shown "
      "apart.",
-     _BOTH),
+     _ALL),
     ("In-between outcome",
      "A time-series pair whose earlier market settled No and later market Yes: "
      "the event happened between the deadlines, and both legs lose.",
      "The one outcome that costs the whole stake; k and k̂ are about how often "
      "it happens.",
-     _BOTH),
+     _ALL),
     ("Mid spread",
      "For a time-series pair, the later market's midpoint price minus the earlier "
      "one's, a midpoint being halfway between a market's Yes ask and Yes bid.",
      "The market's own estimate, after removing the cost of trading, of the chance "
      "the event happens between the deadlines.",
-     _BOTH),
+     _ALL),
+    ("Contract A and contract B",
+     "The two markets of a pair. Contract A is the one whose wording states the "
+     "earlier deadline and contract B the one whose wording states the later "
+     "deadline, whichever market happened to close first; the pair buys Yes on A "
+     "and No on B.",
+     "Every column on the Pairs page describes A, B or the pair, so read A as the "
+     "earlier question and B as the later one.",
+     _PAIRS),
+    ("Pair paid",
+     "What a pair paid at the end: 1 (it paid $1) when both markets settled Yes or "
+     "both settled No, 0 (it paid $0) when the earlier market settled No and the "
+     "later one Yes, the in-between outcome.",
+     "The result every chart on the Pairs page splits the pairs by: paid or lost.",
+     _PAIRS),
+    ("Share paid",
+     "Of the pairs that paid or lost, the fraction that paid; impossible pairs are "
+     "left out. A chart's note says whether each pair counts once or each hourly "
+     "row does.",
+     "Shows how often a group of pairs pays, to hold against the chance the bot "
+     "forecasts, 1 − k × mid spread.",
+     _PAIRS),
+    ("Impossible pair",
+     "A pair whose earlier market settled Yes and later market No, which deadlines "
+     "one inside the other rule out. It is kept in the database, counted in the "
+     "Overview and left out of every share.",
+     "Shows how many pairs break the premise the strategy rests on; there should "
+     "be very few.",
+     _PAIRS),
+    ("Hourly row",
+     "One pair at one whole UTC hour: both markets' prices, spreads, volumes and "
+     "open interest as of that hour. A pair has a row for every hour from the "
+     "first in which both markets had a price record until the first of the two "
+     "markets' recorded closes.",
+     "A pair that lasts longer has more rows, so a chart that counts rows weights "
+     "long-lived pairs more than one that counts pairs.",
+     _PAIRS),
+    ("Ask spread and bid spread",
+     "Ask spread: the later market's Yes ask minus the earlier one's. Bid spread: "
+     "the same with the Yes bids. Both are in dollars; with no Yes bid, the bid "
+     "spread is empty.",
+     "The ask spread is the gap the bot's entry rule reads, what buying costs; the "
+     "bid spread is what selling would bring. The mid spread sits halfway between "
+     "them.",
+     _PAIRS),
+    ("Bid-ask width",
+     "How far apart a market's Yes bid and Yes ask are, in dollars: the ask minus "
+     "the bid. Empty when nobody bids Yes.",
+     "A wide gap costs more to trade across, so it shows how easy a market was to "
+     "trade.",
+     _PAIRS),
+    ("Quote age",
+     "How many hours old a market's latest price record was at that hour. A record "
+     "more than 168 hours old counts as no price at all.",
+     "A price nobody has traded or moved for a week says little about the price "
+     "now, so it is treated as missing.",
+     _PAIRS),
+    ("Open interest",
+     "How many contracts of a market were held open at that hour, from its latest "
+     "price record: bought and not yet settled.",
+     "A rough guide to how much money sits in a market, and so how easy it is to "
+     "trade in size.",
+     _PAIRS),
+    ("Hours to deadline",
+     "Hours from that hour to the deadline a market's wording states, such as "
+     "\"by March 31\". It comes from the wording, never from the market's recorded "
+     "close, which comes early once the event happens.",
+     "Shows whether pairs near their deadlines pay differently from pairs far from "
+     "them.",
+     _PAIRS),
+    ("Buyable",
+     "Whether the bot's rules would have let it buy the pair at that hour: neither "
+     "market's quote is crossed (its Yes ask plus its No ask below $1), the mid "
+     "spread as the backtest reads it is above 0, and the pair's cost plus fee is "
+     "below $1.",
+     "Marks the hours when a pair was a real candidate to buy, not just listed.",
+     _PAIRS),
+    ("Correlation",
+     "How closely two columns move together, from −1 (one rises as the other "
+     "falls) through 0 (no straight-line link) to 1 (they rise and fall together), "
+     "worked out on the rows where both have a value. It shows columns moving "
+     "together, not why.",
+     "Spots columns that carry the same information and columns that line up with "
+     "a pair paying, never proof of a cause.",
+     _PAIRS),
     ("Per-category k",
      "Yes: each time-series pair is sized at its own k, read from a table the "
      "backtest measures: k̂ for the pair's Kalshi category in the band of its mid "
@@ -186,7 +277,7 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "This single k sizes every pair unless Per-category k is Yes, which gives "
      "each pair its own k and leaves this one unused.",
      "Decides how much a time-series trade is trusted.",
-     _BOTH),
+     _ALL),
     ("k̂ (empirical k)",
      "What k turned out to be: the share of qualifying time-series pairs (traded or "
      "not) that settled in between, divided by their average mid spread on the "
@@ -292,7 +383,7 @@ def _check_page(page: str) -> str:
     Check that a page name is one of PAGES.
 
     Args:
-        page (str): PAGE_BACKTEST or PAGE_DATA.
+        page (str): PAGE_BACKTEST, PAGE_DATA or PAGE_PAIRS.
 
     Returns:
         str: The same name.
@@ -310,7 +401,7 @@ def terms_for(page: str) -> tuple[tuple[str, str, str], ...]:
     The terms one page shows, in display order.
 
     Args:
-        page (str): PAGE_BACKTEST or PAGE_DATA.
+        page (str): PAGE_BACKTEST, PAGE_DATA or PAGE_PAIRS.
 
     Returns:
         tuple[tuple[str, str, str], ...]: (term, what it means, why it helps)
@@ -330,7 +421,7 @@ def terms_link_html(page: str) -> str:
     The small header link that jumps to the page's Terms section.
 
     Args:
-        page (str): PAGE_BACKTEST or PAGE_DATA, the page the link sits on.
+        page (str): PAGE_BACKTEST, PAGE_DATA or PAGE_PAIRS, the page the link sits on.
 
     Returns:
         str: An anchor whose href is "#" + TERMS_ANCHOR.
@@ -352,7 +443,8 @@ def terms_section_html(page: str) -> str:
     shows as text.
 
     Args:
-        page (str): PAGE_BACKTEST or PAGE_DATA; only that page's terms are listed.
+        page (str): PAGE_BACKTEST, PAGE_DATA or PAGE_PAIRS; only that page's terms
+            are listed.
 
     Returns:
         str: HTML for the section; the heading carries id=TERMS_ANCHOR.

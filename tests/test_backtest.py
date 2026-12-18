@@ -93,7 +93,7 @@ writer refuses and any other error are each one WARNING that keeps the old
 database as it was; and a run whose rebuild fails builds the same page and
 returns as before.
 
-Fully offline: run_backtest_sweep, generate_dashboard, build_eda_page, both client builders,
+Fully offline: run_backtest_sweep, generate_dashboard, build_eda_page, build_pair_page, both client builders,
 read_account_balance, load_risk_free_rates, load_depth_model and the pair database's rebuild
 (or, where it runs for real, the settled-market fetch and candle reads beneath it) are
 monkeypatched, so no network call, no credential read and no real backtest happen. PROJECT_ROOT is redirected at tmp_path and
@@ -191,7 +191,10 @@ def cli(monkeypatch, tmp_path):
     rebuild returns (a PairDataSummary, None for one not rebuilt, or an
     exception to raise). "order" lists, in order, the depth model's load
     ("load_depth_model"), the rebuild ("pair_data") and the sweep
-    ("run_backtest_sweep").
+    ("run_backtest_sweep"). "pages" lists the pages built, in order ("backtest",
+    "data", "pairs"); "pairs" lists the Pairs page builder's keyword arguments
+    and "pairs_result" is what it returns (a path, None, or an exception to
+    raise).
     """
     calls: dict = {"result": _sweep()}
 
@@ -218,6 +221,19 @@ def cli(monkeypatch, tmp_path):
         if isinstance(calls["eda_result"], BaseException):
             raise calls["eda_result"]
         return calls["eda_result"]
+
+    # The Pairs page, never the real one (it would read the real pair
+    # database): each call's keyword arguments are recorded, and
+    # "pairs_result" is what it returns (an exception to raise, None, or a path)
+    calls["pairs"] = []
+    calls["pairs_result"] = tmp_path / config.PAIR_DATA_PAGE_FILENAME
+
+    def _fake_pairs(**kwargs):
+        calls["pairs"].append(kwargs)
+        calls["pages"].append("pairs")
+        if isinstance(calls["pairs_result"], BaseException):
+            raise calls["pairs_result"]
+        return calls["pairs_result"]
 
     def _no_basic_config(**kwargs):
         # Never let a test install a handler on the ROOT logger: it would
@@ -250,6 +266,7 @@ def cli(monkeypatch, tmp_path):
     monkeypatch.setattr(backtest, "run_backtest_sweep", _fake_sweep)
     monkeypatch.setattr(backtest, "generate_dashboard", _fake_dashboard)
     monkeypatch.setattr(backtest, "build_eda_page", _fake_eda)
+    monkeypatch.setattr(backtest, "build_pair_page", _fake_pairs)
     # Never read the real backtest_cache or the network for series categories
     calls["series_categories"] = {"KXTEST": ("Sports", ("Basketball",))}
     monkeypatch.setattr(backtest, "load_series_categories",
@@ -1798,7 +1815,7 @@ class TestDataPage:
             self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--sell-workers", "2")
-        assert cli["pages"] == ["backtest", "data"]
+        assert cli["pages"] == ["backtest", "data", "pairs"]
         [kwargs] = cli["eda"]
         assert kwargs["sweep"] is cli["result"]
         assert kwargs["series_categories"] is cli["series_categories"]
@@ -1821,7 +1838,7 @@ class TestDataPage:
     def test_no_eda_skips_it(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--no-eda")
-        assert cli["pages"] == ["backtest"]
+        assert cli["pages"] == ["backtest", "pairs"]
         assert cli["eda"] == []
         assert not any("Data page" in r.getMessage() for r in caplog.records)
 
@@ -1860,7 +1877,7 @@ class TestDataPage:
         rebuild["eda"].clear()
         rebuild["pages"].clear()
         _run(monkeypatch, "--dashboard-only", "--sell-workers", "1")
-        assert rebuild["pages"] == ["backtest", "data"]
+        assert rebuild["pages"] == ["backtest", "data", "pairs"]
         [kwargs] = rebuild["eda"]
         # The saved run's sweep and listing, read back from the file
         assert kwargs["sweep"] is rebuild["dashboard"][1]["sweep"]
@@ -1872,7 +1889,7 @@ class TestDataPage:
         rebuild["eda"].clear()
         rebuild["pages"].clear()
         _run(monkeypatch, "--dashboard-only", "--no-eda")
-        assert rebuild["pages"] == ["backtest"]
+        assert rebuild["pages"] == ["backtest", "pairs"]
         assert rebuild["eda"] == []
 
     def test_a_rebuild_whose_data_page_raises_still_builds_its_backtest_page(
@@ -1881,10 +1898,149 @@ class TestDataPage:
         rebuild["pages"].clear()
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--dashboard-only")
-        assert rebuild["pages"] == ["backtest", "data"]
+        assert rebuild["pages"] == ["backtest", "data", "pairs"]
         assert any(r.levelno == logging.WARNING
                    and r.getMessage().startswith("Data page not built (OSError: disk full)")
                    for r in caplog.records)
+
+
+class TestPairsPage:
+    """Last, after the backtest page and the Data page, a run (and a --dashboard-only
+    rebuild) builds the Pairs page from the pair database, drawing the run's own k;
+    --no-pair-page skips it, and a Pairs page that fails is one WARNING that changes
+    neither the exit code nor the pages built before it."""
+
+    def test_it_is_built_last_with_the_runs_k(self, cli, monkeypatch, caplog):
+        cli["result"] = _sweep(k=0.65)
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        assert cli["pages"] == ["backtest", "data", "pairs"]
+        # The k the run sized its trades at (the sweep's primary point), not the default
+        assert cli["pairs"] == [{"k_reference": 0.65}]
+        messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+        written = messages.index(
+            f"Pairs page written: {cli['pairs_result']} (the live dashboard's Pairs tab)")
+        # Said before the build, so a slow one is not taken for a hang
+        building = messages.index(
+            f"Building the Pairs page from {config.PAIR_DATA_FILENAME} (a few seconds to a "
+            "minute, by how many hourly rows it holds); --no-pair-page skips it")
+        assert building < written
+        # It is the last page: after the Data page's message, before the closing lines
+        assert messages.index(
+            f"Data page written: {cli['eda_result']} (the live dashboard's Data tab)") < building
+
+    def test_it_is_built_even_when_the_data_page_is_skipped_or_fails(self, cli, monkeypatch):
+        _run(monkeypatch, "--no-eda")
+        assert cli["pages"] == ["backtest", "pairs"]
+        cli["pages"].clear()
+        cli["pairs"].clear()
+        cli["eda_result"] = OSError("disk full")
+        _run(monkeypatch)
+        assert cli["pages"] == ["backtest", "data", "pairs"]
+
+    def test_no_pair_page_skips_it(self, cli, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--no-pair-page")
+        assert cli["pages"] == ["backtest", "data"]
+        assert cli["pairs"] == []
+        assert not any("Pairs page" in r.getMessage() for r in caplog.records)
+
+    def test_both_page_flags_leave_only_the_backtest_page(self, cli, monkeypatch):
+        _run(monkeypatch, "--no-eda", "--no-pair-page")
+        assert cli["pages"] == ["backtest"]
+        assert cli["eda"] == [] and cli["pairs"] == []
+
+    def test_a_pairs_page_that_raises_changes_nothing_else(self, cli, monkeypatch, caplog,
+                                                           tmp_path):
+        # A real backtest page, so its bytes can be compared with and without
+        # the Pairs page failing
+        def write_page(*args, **kwargs):
+            cli["pages"].append("backtest")
+            page = tmp_path / "dashboard.html"
+            page.write_text("<html>the backtest</html>", encoding="utf-8")
+            return page
+
+        monkeypatch.setattr(backtest, "generate_dashboard", write_page)
+        cli["pairs_result"] = RuntimeError("the database could not be read")
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)    # returns: exit 0
+        assert (tmp_path / "dashboard.html").read_text(encoding="utf-8") == (
+            "<html>the backtest</html>")
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert ("Pairs page not built (RuntimeError: the database could not be read); the "
+                "pages built before it are unchanged") in warnings
+        # The Data page was built before it, and the run still closes as it always does
+        assert cli["pages"] == ["backtest", "data", "pairs"]
+        messages = [r.getMessage() for r in caplog.records]
+        assert messages[-2] == "Open the HTML file in a browser to view the interactive charts."
+
+    def test_a_pairs_page_that_writes_nothing_is_a_warning(self, cli, monkeypatch, caplog):
+        cli["pairs_result"] = None
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        assert any(r.levelno == logging.WARNING
+                   and r.getMessage().startswith("Pairs page: no page could be written")
+                   for r in caplog.records)
+        assert not any(r.getMessage().startswith("Pairs page written")
+                       for r in caplog.records)
+
+    def test_the_rebuild_builds_it_too_at_the_saved_runs_k(self, rebuild, monkeypatch):
+        rebuild["eda"].clear()
+        rebuild["pages"].clear()
+        rebuild["pairs"].clear()
+        _run(monkeypatch, "--dashboard-only", "--sell-workers", "1")
+        assert rebuild["pages"] == ["backtest", "data", "pairs"]
+        # The saved run's own k, read back from the file
+        assert rebuild["pairs"] == [
+            {"k_reference": rebuild["full_dashboard"][1]["sweep"].primary.k}]
+
+    def test_the_rebuild_honours_no_pair_page(self, rebuild, monkeypatch):
+        rebuild["pages"].clear()
+        rebuild["pairs"].clear()
+        _run(monkeypatch, "--dashboard-only", "--no-pair-page")
+        assert rebuild["pages"] == ["backtest", "data"]
+        assert rebuild["pairs"] == []
+
+    def test_a_rebuild_whose_pairs_page_raises_still_builds_the_other_pages(
+            self, rebuild, monkeypatch, caplog):
+        rebuild["pairs_result"] = OSError("disk full")
+        rebuild["pages"].clear()
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--dashboard-only")
+        assert rebuild["pages"] == ["backtest", "data", "pairs"]
+        assert any(r.levelno == logging.WARNING
+                   and r.getMessage().startswith("Pairs page not built (OSError: disk full)")
+                   for r in caplog.records)
+
+    def test_the_help_names_the_page_and_when_it_is_built(self, monkeypatch, capsys):
+        text = _option_help(monkeypatch, capsys, "--no-pair-page", "--no-pair-data")
+        assert config.PAIR_DATA_PAGE_FILENAME in text and config.PAIR_DATA_FILENAME in text
+        assert "--dashboard-only" in text and "--pair-data-only" in text
+        assert "one WARNING" in text
+
+    def test_the_real_builder_writes_the_page_at_the_given_k(self, monkeypatch, tmp_path,
+                                                             pair_data_db):
+        # The one test that runs the real Pairs page builder through the backtest's
+        # own call, on the test database: the page goes where config says, and its
+        # forecast line is drawn at the k it was given
+        monkeypatch.setattr(backtest, "build_pair_page", _REAL_BUILD_PAIR_PAGE)
+        monkeypatch.setattr(config, "PROJECT_ROOT", tmp_path / "root")
+        backtest._build_pairs_page(k_reference=0.65)
+        page = tmp_path / "root" / config.PAIR_DATA_PAGE_FILENAME
+        assert page.is_file()
+        assert "k = 0.65" in page.read_text(encoding="utf-8")
+
+    def test_the_real_builder_with_no_database_still_writes_a_page_that_says_so(
+            self, monkeypatch, tmp_path):
+        # --no-pair-data before a database was ever built: no file at the
+        # configured path, and the page says so itself
+        monkeypatch.setattr(backtest, "build_pair_page", _REAL_BUILD_PAIR_PAGE)
+        monkeypatch.setattr(config, "PROJECT_ROOT", tmp_path / "root")
+        assert not config.PAIR_DATA_FILE.exists()
+        backtest._build_pairs_page(k_reference=0.8)
+        page = tmp_path / "root" / config.PAIR_DATA_PAGE_FILENAME
+        assert page.is_file()
+        assert "The pair database could not be read" in page.read_text(encoding="utf-8")
 
 
 class TestPairDataFlags:
@@ -1950,12 +2106,14 @@ class TestPairDataFlags:
         # The fee multipliers read as a full run reads them, since the list
         # reads them from the file that read brings up to date
         assert reads == [(cli["live_client"], {"upgrade": True})]
-        # Nothing else: no account read, no depth model, no sweep, no page,
-        # no saved inputs
+        # Nothing else: no account read, no depth model, no sweep, no backtest
+        # page, no Data page, no saved inputs; only the Pairs page, built from
+        # the database just written, at the backtest's default k
         assert cli["order"] == ["pair_data"]
         assert cli["balance_reads"] == []
         assert "sweep_kwargs" not in cli and "dashboard" not in cli
-        assert cli["pages"] == [] and cli["eda"] == []
+        assert cli["pages"] == ["pairs"] and cli["eda"] == []
+        assert cli["pairs"] == [{"k_reference": config.TIME_SERIES_INTERVAL_PROB_DISCOUNT}]
         assert not (tmp_path / config.BACKTEST_SWEEP_FILENAME).exists()
 
     def test_pair_data_only_exits_1_when_the_database_was_not_rebuilt(self, cli, monkeypatch):
@@ -1966,6 +2124,23 @@ class TestPairDataFlags:
         assert exc.value.code == ("backtest: the pair database was not rebuilt; "
                                   "kalshi_backtest.log says why")
         assert len(cli["pair_data"]) == 1 and "sweep_kwargs" not in cli
+        # No database was written, so there is no page to build from it
+        assert cli["pages"] == [] and cli["pairs"] == []
+
+    def test_pair_data_only_with_no_pair_page_builds_no_page(self, cli, monkeypatch):
+        _run(monkeypatch, "--pair-data-only", "--no-pair-page")    # returns: exit 0
+        assert len(cli["pair_data"]) == 1
+        assert cli["pages"] == [] and cli["pairs"] == []
+
+    def test_a_pairs_page_that_fails_after_pair_data_only_is_a_warning(self, cli, monkeypatch,
+                                                                      caplog):
+        cli["pairs_result"] = RuntimeError("the page could not be written")
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--pair-data-only")    # returns: exit 0, the database was written
+        assert len(cli["pair_data"]) == 1
+        assert any(r.levelno == logging.WARNING and r.getMessage().startswith(
+            "Pairs page not built (RuntimeError: the page could not be written)")
+            for r in caplog.records)
 
     def test_the_two_flags_together_are_refused(self, cli, monkeypatch, capsys, tmp_path):
         with pytest.raises(SystemExit) as exc:
@@ -1992,10 +2167,13 @@ class TestPairDataFlags:
         assert str(config.PAIR_DATA_START_DATE) in skip and str(config.PAIR_DATA_START_DATE) in only
         assert "A failed rebuild is one WARNING" in skip
         assert "Exits 0 when the database was written and 1 when it was not" in only
+        assert "--no-pair-page" in only
 
 
 # The real rebuild, kept before the cli fixture puts its stand-in in its place
 _REAL_REFRESH = backtest._refresh_pair_data
+# ... and the real Pairs page builder, likewise
+_REAL_BUILD_PAIR_PAGE = backtest.build_pair_page
 # Kalshi's /series listing for the two rain markets of _tp._rain_pair
 _RAIN_SERIES = {"KXRAINA": ("Climate and Weather", ("Rain",)),
                 "KXRAINB": ("Climate and Weather", ("Rain",))}
@@ -3011,7 +3189,7 @@ class TestDashboardOnly:
         rebuild = {"dashboard_only", "accept_changed_simulator", "sell_workers",
                    "no_cap_sweep", "no_sell_sweep", "no_rebalance_sweep", "no_move_sweep",
                    "no_maturity_sweep", "no_wait_sweep", "no_close_sweep", "no_category_k_sweep",
-                   "no_eda"}
+                   "no_eda", "no_pair_page"}
         assert run_only | rebuild == dests
         assert not run_only & rebuild
 
@@ -3582,7 +3760,7 @@ class TestRebuildFromTheSavedSweep:
         older.write_text("an earlier run's table", encoding="utf-8")
         monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
         backtest._build_pages({**loaded, "sweep": sweep}, risk_free=None, sell_workers=1,
-                              data_page=False, remove_stale_k_table=remove)
+                              data_page=False, pairs_page=False, remove_stale_k_table=remove)
         assert (tmp_path / config.DASHBOARD_FILENAME).exists()
         assert older.exists() is not remove
 
