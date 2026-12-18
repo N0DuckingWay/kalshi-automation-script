@@ -1,0 +1,3398 @@
+"""
+File: model_lab.py
+Author: Zachary Hoffman
+Last edited by: Claude
+
+Purpose:
+    Trains four kinds of model on the pair database and tests them month by
+    month. The pair database (pair_data.sqlite, whose tables pair_db.py
+    defines) holds settled potential time-series pairs: YES on contract A,
+    whose wording states the earlier deadline, and NO on contract B, the
+    later one, with one row for each whole UTC hour both were open. A pair
+    pays $1 unless the event happens between the two deadlines. Each model
+    forecasts, from a row's columns, the chance that the pair pays: a
+    logistic regression ("logit"), a random forest, XGBoost and a small
+    neural network (config.MODEL_KINDS).
+
+    The test is walk-forward. Each tested month has its own model of each
+    kind, which learned only from pairs whose later deadline had passed
+    config.MODEL_LABEL_SETTLE_DAYS (14) days before the month began and
+    whose two contracts had both settled by then, and is scored on that
+    month's hours. The first tested month is the first whose model would
+    learn from config.MODEL_MIN_TRAIN_PAIRS pairs on
+    config.MODEL_MIN_TRAIN_EVENTS event groups; every month after it, to
+    the last day of data, is tested. An event group is the events joined by
+    pairs (pairs that share an event on either contract are one group),
+    since every pair on an event resolves with it; every gate, the
+    calibration split and every range count groups. A final model of each
+    kind is then built the same way from every pair known by the day after
+    the last day of data: the file a live run in model mode would name by
+    its pin (every live run refuses model mode for now).
+
+    train() runs it all and returns a TrainingRun, which holds the parts of
+    the backtester's ModelResults training can fill (the hourly first-buy
+    check, calibration, the heaviest columns, each month's record, the
+    pairs left out of training and the final model files).
+    train_in_process() runs train() in a fresh process, so its memory is
+    given back when it ends. It writes, under the models folder
+    (config.MODELS_DIR, or the out_dir it is given): each month's model in
+    config.MODEL_WALK_FORWARD_DIRNAME, each kind's final model file, named by
+    config.MODEL_FILE_PATTERN, the manifest listing those files
+    (config.MODEL_MANIFEST_FILENAME), and the forecasts it kept
+    (config.MODEL_PREDICTIONS_FILENAME), which daily_forecasts and
+    scored_rows read. The run scores each tested month (its accuracy ratio
+    and Brier score) with no ranges; forecast_metrics works out all six
+    forecast scores with their 90% ranges, for the backtest's views of the
+    results (no backtest calls it yet).
+
+    The command line, python3 -m kalshi_betting.model_lab [--db PATH]
+    [--out DIR], runs train() on the pair database already on disk
+    (config.PAIR_DATA_FILE unless --db) into the models folder
+    (config.MODELS_DIR unless --out), with no request to Kalshi, and prints
+    what it did. Its log lines go to the terminal and to
+    config.MODEL_LAB_LOG_FILE (config.MODEL_LAB_LOG_FILENAME in the
+    repository root). With --show-pins it trains nothing and prints, for
+    each kind, the newest final model in config.MODELS_DIR that passes
+    config.check_model_pin, as a ready
+    --model='{"kind": ..., "file": ..., "digest": ...}' argument for
+    main.py (every live run refuses model mode for now).
+
+Dependencies:
+    From the package it imports config (the training constants, the model
+    kinds and names, the outcomes, the file-name pattern, the schedule's
+    clock, the library versions and the manifest entry's form), pair_db (its
+    read-only reader, open_read_only, and the meta key of the input
+    columns), pair_features (the column names and the one-hot name check)
+    and memory_use (the run's peak memory); besides those, numpy and the
+    standard library. scikit-learn, XGBoost and joblib are imported inside
+    the functions that need them, so importing this module stays light. It
+    imports none of the backtester, scanner, strategy or trader itself
+    (pair_features brings in scanner and historical, never trader or
+    strategy), and nothing on the live trading path imports it. Nothing
+    calls train or train_in_process from a backtest or a live run yet:
+    train is called by
+    this module's command line (main) and the tests, train_in_process by
+    the tests. The command line reads the manifest and checks pins through
+    config's read_model_manifest and check_model_pin.
+
+Notes:
+    - Rows. Training, calibration, the test hours and the scores read only
+      the hours in which a pair could be bought (buyable = 1): the model is
+      only ever asked about pairs the bot could buy. A month's model learns
+      from a fixed-rate sample of its pairs' buyable hours: an hour is kept
+      when row_draw(ticker A, ticker B, hour) is below min(1,
+      config.MODEL_TRAIN_MAX_ROWS / the month's buyable hours), so a pair
+      gives hours in proportion to its life, and the same database always
+      gives a month the same rows. Rows after contract A's stated
+      deadline has passed, while A's market is still open, are kept: a live
+      run sees the same rows for a pair the finder still lists.
+    - Columns. Each month's model reads the database's model input columns
+      (its meta table's list, every value from candles at or before the
+      hour), less each one-hot column (one Kalshi category or tag on one
+      contract) that its pairs carry on fewer than
+      config.MODEL_MIN_ONEHOT_EVENTS event groups. Each model keeps its own
+      list. Values are read as 32-bit floats; an empty value is NaN.
+    - Calibration. The month's training groups are put in order of their
+      newest later deadline, and the newest are kept back until they hold
+      config.MODEL_CALIBRATION_SHARE of the pairs and
+      config.MODEL_MIN_CALIBRATION_EVENTS groups. The model learns from the
+      rest, then is calibrated on those (scikit-learn's
+      CalibratedClassifierCV of the frozen fit, sigmoid), so no calibration
+      group has a row the model learned from. With too few groups, or one
+      outcome only on either side, the model learns from every group and is
+      not calibrated.
+    - Forecasts kept. Each month's model forecasts every buyable hour of
+      the month of every test pair (one whose later deadline plus 14 days
+      is on or before the last day of data), and every pair's hour at each
+      day's 9am Pacific checkpoint (config.SCHEDULED_RUN's time of day, the
+      hour the backtest buys at on Mondays), buyable or not. A
+      forecast never comes from a model that learned from its pair: a pair
+      learns a month's model only when all its rows are before that month.
+    - Reuse. A month model's key is a SHA-256 of its kind, month, settings,
+      seed, columns, training rows and outcomes, calibration split, library
+      versions and file format. A later run trains a month again only when
+      its key changed (or its file is missing), and then scores all its
+      hours again; otherwise it scores only the hours with no forecast yet,
+      or whose values changed. A final model is reused the same way while
+      its key, the last day of data and its kind's month-by-month scores
+      (which its file holds) are unchanged. Old model files are never
+      deleted.
+    - Files are written whole: the forecasts file is built in a temporary
+      file beside it and renamed over it only when complete, model files
+      are written to a temporary name first, and the manifest is replaced
+      in one step. A failure leaves the old files as they were, and the
+      next run removes the temporary files a stopped run left (only those:
+      a folder named by --out may hold other files). One run at a time
+      writes a models folder: a run holds a lock on a file there (an
+      flock) from its first write until it has written its manifest, and a
+      second run refuses at once.
+    - Pairs that settled A YES with B NO (impossible for nested deadlines,
+      left out of the database's modelling view) are left out everywhere.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import logging
+import math
+import multiprocessing
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import sys
+import time
+import traceback
+import warnings
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import config, memory_use, pair_db, pair_features
+
+logger = logging.getLogger(__name__)
+
+
+class ModelLabError(Exception):
+    """A pair database or forecasts file cannot be trained on or read."""
+
+
+# ── Fixed facts ────────────────────────────────────────────────────────────────
+
+# The four asks the forecasts file keeps beside each row, in this order: A's
+# YES ask, A's NO ask, B's YES ask, B's NO ask
+_ASK_COLUMNS = ("a_yes_ask", "a_no_ask", "b_yes_ask", "b_no_ask")
+# The snapshot column a row's break-even price (cost plus fee of one pair at
+# the asks) is in, and the one that says whether the pair could be bought
+_BREAK_EVEN_COLUMN = "break_even"
+_BUYABLE_COLUMN = "buyable"
+# The label a final model's key is made under, in place of a month
+_FINAL_LABEL = "final"
+# The row set of scored_rows that reads the scores' sample of every test
+# hour: the first of config.MODEL_ROW_SETS ("all"); the other ("monday")
+# reads the test hours at a Monday checkpoint
+_ROW_SET_ALL = config.MODEL_ROW_SETS[0]
+# The file in the models folder a training run holds an flock on while it
+# writes there (_models_folder_lock)
+_LOCK_NAME = ".model_lab.lock"
+# A temporary file of a file written whole: ".<its name>.<process id>.tmp"
+_TEMPORARY_NAME = re.compile(r"\.(?P<name>.+)\.(?P<pid>[0-9]+)\.tmp")
+# How the forecasts file writes a tested month: YYYY-MM
+_MONTH_FORMAT = "%Y-%m"
+# The meta keys of the forecasts file
+_PREDICTIONS_META_FORMAT = "format"
+_PREDICTIONS_META_DATA_THROUGH = "data_through"
+_PREDICTIONS_META_BUILT_AT = "pair_data_built_at"
+_PREDICTIONS_META_TRAINED_AT = "trained_at"
+
+# The forecasts file's tables, each with what one row is. Tickers are stored
+# as the pair database orders them (A, the earlier stated deadline, first)
+_PREDICTIONS_TABLES = (
+    # Facts about the whole file: its format, the pair database's last day
+    # of data and when that database was built, and when training last ran
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    # One row per kind and tested month: the month model's key and file,
+    # when it was trained, what it learned from (pairs, event groups and
+    # hourly rows), how many groups were kept back to calibrate it and
+    # whether it was calibrated, and its input columns (a JSON list)
+    """CREATE TABLE months (
+  kind TEXT NOT NULL,
+  month TEXT NOT NULL,
+  key TEXT NOT NULL,
+  model_file TEXT NOT NULL,
+  trained_at TEXT NOT NULL,
+  training_pairs INTEGER NOT NULL,
+  training_events INTEGER NOT NULL,
+  calibration_events INTEGER NOT NULL,
+  calibrated INTEGER NOT NULL CHECK (calibrated IN (0, 1)),
+  training_rows INTEGER NOT NULL,
+  columns TEXT NOT NULL,
+  PRIMARY KEY (kind, month)
+) WITHOUT ROWID""",
+    # One row per kind and pair: the first test hour whose forecast beat the
+    # pair's break-even (would_buy), the forecast then, and the key of the
+    # month model that made it
+    """CREATE TABLE first_buys (
+  kind TEXT NOT NULL,
+  ticker_a TEXT NOT NULL,
+  ticker_b TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  p REAL NOT NULL,
+  key TEXT NOT NULL,
+  PRIMARY KEY (kind, ticker_a, ticker_b)
+) WITHOUT ROWID""",
+    # One row per kind and hourly row forecast: the chance the pair pays,
+    # and the key of the month model that made it
+    """CREATE TABLE forecasts (
+  kind TEXT NOT NULL,
+  ticker_a TEXT NOT NULL,
+  ticker_b TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  p REAL NOT NULL,
+  key TEXT NOT NULL,
+  PRIMARY KEY (kind, ticker_a, ticker_b, ts)
+) WITHOUT ROWID""",
+    # One row per kind: its final model file (name, SHA-256 and when it was
+    # trained), the key it was built under, the last day of data it learned
+    # to and the month-by-month scores the file holds (JSON, _history_json),
+    # so a later run can reuse it, and its heaviest columns (a JSON list of
+    # [column, share] pairs)
+    """CREATE TABLE finals (
+  kind TEXT PRIMARY KEY,
+  key TEXT NOT NULL,
+  file TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  trained_at TEXT NOT NULL,
+  data_through TEXT NOT NULL,
+  history TEXT NOT NULL,
+  importance TEXT NOT NULL
+) WITHOUT ROWID""",
+)
+# The rows forecasts are kept for, built again from the pair database on
+# every run. One row per pair and hour: its tested month, its event group,
+# what the pair paid, its break-even price (cost plus fee of one pair at the
+# asks), whether it could be bought then, whether it is a daily checkpoint
+# hour and a Monday one, whether it is a test hour (a buyable hour of a test
+# pair) and in the scores' fixed-rate sample, the four asks as the database
+# holds them (empty where it has none), and a fingerprint of every input
+# value the row holds (row_digest), so a changed row is scored again
+_TEST_ROWS_TABLE = """CREATE TABLE test_rows (
+  ticker_a TEXT NOT NULL,
+  ticker_b TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  month TEXT NOT NULL,
+  event_group TEXT NOT NULL,
+  pair_paid INTEGER NOT NULL CHECK (pair_paid IN (0, 1)),
+  break_even REAL,
+  buyable INTEGER NOT NULL CHECK (buyable IN (0, 1)),
+  daily INTEGER NOT NULL CHECK (daily IN (0, 1)),
+  monday INTEGER NOT NULL CHECK (monday IN (0, 1)),
+  test INTEGER NOT NULL CHECK (test IN (0, 1)),
+  sampled INTEGER NOT NULL CHECK (sampled IN (0, 1)),
+  a_yes_ask REAL,
+  a_no_ask REAL,
+  b_yes_ask REAL,
+  b_no_ask REAL,
+  row_digest TEXT NOT NULL,
+  PRIMARY KEY (ticker_a, ticker_b, ts)
+) WITHOUT ROWID"""
+
+
+# ── What a run returns ─────────────────────────────────────────────────────────
+
+@dataclass
+class TrainingRun:
+    """
+    What one training run did and found: the parts of the models' results training fills.
+
+    The first ten fields have exactly the shapes of the backtester's
+    ModelResults fields of the same names (its docstring gives each one),
+    so the backtest can copy them in: the per-kind tables name trained kinds
+    only, every count is a Python int and every figure a Python float. The
+    rest say where the files are and what the run cost.
+
+    Attributes:
+        entry_check (dict[str, dict]): By trained kind, the hourly first-buy
+            check: {"all", "monday_eligible", "short_lived"} -> {"pairs",
+            "events", "bought", "bought_events", "paid", "mean_p"}. Its pairs
+            are the test pairs with a test hour; "monday_eligible" those of
+            them open at some Monday 9am Pacific checkpoint of the tested
+            months (an hourly row there, buyable or not: the checkpoints the
+            backtest's replays look at), and "short_lived" the rest. A pair
+            is bought at its first test hour whose forecast beat its
+            break-even; mean_p is the mean forecast at those hours (None
+            when nothing was bought).
+        calibration (dict[str, tuple]): By trained kind with test hours:
+            ((mean forecast, share paid, hours, event groups), ...), the
+            sampled test hours of every tested month in order of forecast,
+            cut into config.MODEL_CALIBRATION_BINS slices (fewer only when
+            there are fewer hours), lowest first.
+        importance (dict[str, tuple]): By trained kind whose final model
+            gives some column a weight above 0: ((column, share), ...), its
+            config.MODEL_IMPORTANCE_TOP heaviest input columns with a weight
+            above 0, heaviest first, each weight a share of the total.
+        history (dict[str, tuple]): By trained kind, one entry per tested
+            month in order: (month's first day, accuracy ratio, Brier score,
+            sampled test hours, training pairs, training event groups,
+            calibration event groups, calibrated).
+        settle_dropped (dict[date, dict[str, int]]): Tested month -> outcome
+            (each of config.MODEL_OUTCOMES) -> pairs left out of its
+            training because a contract had not settled by the month's
+            start, though their later deadline plus
+            config.MODEL_LABEL_SETTLE_DAYS (14) days was before it; {} when
+            no kind was trained.
+        first_month (date | None): The first tested month; None when none
+            was, or when no kind was trained (tested_months still lists the
+            months tested).
+        data_through (date | None): The pair database's last day of data.
+        trained_at (datetime | None): When the run started, in UTC (tzinfo
+            datetime.UTC), to the second.
+        final_models (tuple): ((kind, file, digest, trained_at,
+            data_through), ...) in config.MODEL_KINDS order, one per
+            trained kind: its final model file's bare name and SHA-256, the
+            moment the file was trained (an earlier run's when reused) and
+            the last day of data.
+        not_trained (dict[str, str]): Kind -> why it has no results, in
+            plain words. Every kind is in exactly one of this and
+            final_models.
+        out_dir (Path): The models folder written to.
+        predictions_file (Path | None): The forecasts file; None when no
+            month was tested, and then nothing was written.
+        tested_months (tuple[date, ...]): The tested months' first days, in order.
+        months_trained (dict[str, tuple[date, ...]]): By kind, the tested
+            months whose model this run trained (a new key, or a missing or
+            unreadable file).
+        months_reused (dict[str, tuple[date, ...]]): By kind, the tested
+            months whose model was kept from an earlier run.
+        rows_scored (dict[str, int]): By kind, how many hourly rows this run
+            forecast (0 when every forecast was kept).
+        finals_trained (tuple[str, ...]): The kinds whose final model this
+            run trained; the other trained kinds reused an earlier file.
+        seconds (float): How long the run took.
+        peak_mib (float | None): The process's peak memory by the end, in
+            MiB; None when the system does not report it.
+    """
+    entry_check: dict[str, dict]
+    calibration: dict[str, tuple]
+    importance: dict[str, tuple]
+    history: dict[str, tuple]
+    settle_dropped: dict[date, dict[str, int]]
+    first_month: date | None
+    data_through: date | None
+    trained_at: datetime | None
+    final_models: tuple
+    not_trained: dict[str, str]
+    out_dir: Path
+    predictions_file: Path | None
+    tested_months: tuple[date, ...] = ()
+    months_trained: dict[str, tuple[date, ...]] = field(default_factory=dict)
+    months_reused: dict[str, tuple[date, ...]] = field(default_factory=dict)
+    rows_scored: dict[str, int] = field(default_factory=dict)
+    finals_trained: tuple[str, ...] = ()
+    seconds: float = 0.0
+    peak_mib: float | None = None
+
+
+@dataclass(frozen=True)
+class ScoredRows:
+    """
+    One kind's forecasts for a set of test hours, with the facts the scores read beside them.
+
+    scored_rows returns it. Every array has one entry per row, in the
+    order (ticker A, ticker B, hour).
+
+    Attributes:
+        tickers (tuple[tuple[str, str], ...]): Each pair's (ticker A,
+            ticker B), as the pair database orders them; `pair` indexes it.
+        groups (tuple[str, ...]): Each event group's name (its first event
+            ticker in sorted order); `group` indexes it.
+        pair (np.ndarray): int64: the row's pair.
+        ts (np.ndarray): int64: the row's hour, in Unix seconds (UTC).
+        p (np.ndarray): float64: the kind's forecast that the pair pays.
+        paid (np.ndarray): int8: 1 when the pair paid $1, 0 when $0.
+        break_even (np.ndarray): float64: cost plus fee of one pair at the
+            asks, in dollars.
+        group (np.ndarray): int64: the row's event group.
+        asks (np.ndarray): float64, one row of four per hour: A's YES ask,
+            A's NO ask, B's YES ask and B's NO ask in dollars, exactly as
+            the pair database holds them; NaN where it has none.
+    """
+    tickers: tuple[tuple[str, str], ...]
+    groups: tuple[str, ...]
+    pair: np.ndarray
+    ts: np.ndarray
+    p: np.ndarray
+    paid: np.ndarray
+    break_even: np.ndarray
+    group: np.ndarray
+    asks: np.ndarray
+
+
+# ── The constants a run trains with ────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class _Constants:
+    """
+    The MODEL_* training constants, read from config once when a run starts.
+
+    train_in_process reads them in the calling process and hands them to
+    the training process, so a value patched in the caller (as a test
+    does) is the one the training uses. Every other value the training
+    reads from config (among them the schedule's checkpoint hour, the model
+    kinds and names, the outcomes, the file names and formats, the library
+    list, the bounds a forecast is held within for the log loss,
+    PRICE_EPSILON and the pair database's format) the training process
+    reads for itself, from config.py as it is on disk.
+
+    Attributes:
+        settle_days (int): config.MODEL_LABEL_SETTLE_DAYS.
+        max_rows (int): config.MODEL_TRAIN_MAX_ROWS.
+        min_pairs (int): config.MODEL_MIN_TRAIN_PAIRS.
+        min_events (int): config.MODEL_MIN_TRAIN_EVENTS.
+        min_onehot_events (int): config.MODEL_MIN_ONEHOT_EVENTS.
+        calibration_share (float): config.MODEL_CALIBRATION_SHARE.
+        min_calibration_events (int): config.MODEL_MIN_CALIBRATION_EVENTS.
+        seed (int): config.MODEL_SEED.
+        params (dict[str, dict]): A copy of config.MODEL_PARAMS.
+        test_sample_rows (int): config.MODEL_TEST_SAMPLE_ROWS.
+        calibration_bins (int): config.MODEL_CALIBRATION_BINS.
+        importance_top (int): config.MODEL_IMPORTANCE_TOP.
+        permutation_rows (int): config.MODEL_PERMUTATION_ROWS.
+        permutation_repeats (int): config.MODEL_PERMUTATION_REPEATS.
+        range_level (float): config.MODEL_RANGE_LEVEL.
+        resamples (int): config.MODEL_BOOTSTRAP_RESAMPLES.
+        metric_bins (int): config.MODEL_METRIC_BINS.
+    """
+    settle_days: int
+    max_rows: int
+    min_pairs: int
+    min_events: int
+    min_onehot_events: int
+    calibration_share: float
+    min_calibration_events: int
+    seed: int
+    params: dict
+    test_sample_rows: int
+    calibration_bins: int
+    importance_top: int
+    permutation_rows: int
+    permutation_repeats: int
+    range_level: float
+    resamples: int
+    metric_bins: int
+
+
+def _constants_now() -> _Constants:
+    """
+    Read every training constant from config as it is now.
+
+    Returns:
+        _Constants: The values, with a deep copy of config.MODEL_PARAMS (a
+            JSON round trip, so each kind's settings are plain values).
+
+    Raises:
+        ValueError: If a count is not a whole number of at least 1 (the
+            settle days and the event and pair gates may be 0), a share or
+            level is not between 0 and 1, or MODEL_PARAMS does not hold a
+            dict for exactly the kinds of config.MODEL_KINDS.
+    """
+    params = config.MODEL_PARAMS
+    if not isinstance(params, Mapping) or set(params) != set(config.MODEL_KINDS) or not all(
+            isinstance(params[kind], Mapping) for kind in config.MODEL_KINDS):
+        raise ValueError("config.MODEL_PARAMS must hold one dict of settings for each kind "
+                         f"of {config.MODEL_KINDS}")
+    constants = _Constants(
+        settle_days=config.MODEL_LABEL_SETTLE_DAYS, max_rows=config.MODEL_TRAIN_MAX_ROWS,
+        min_pairs=config.MODEL_MIN_TRAIN_PAIRS, min_events=config.MODEL_MIN_TRAIN_EVENTS,
+        min_onehot_events=config.MODEL_MIN_ONEHOT_EVENTS,
+        calibration_share=config.MODEL_CALIBRATION_SHARE,
+        min_calibration_events=config.MODEL_MIN_CALIBRATION_EVENTS, seed=config.MODEL_SEED,
+        params={kind: json.loads(json.dumps(dict(params[kind]))) for kind in config.MODEL_KINDS},
+        test_sample_rows=config.MODEL_TEST_SAMPLE_ROWS,
+        calibration_bins=config.MODEL_CALIBRATION_BINS,
+        importance_top=config.MODEL_IMPORTANCE_TOP,
+        permutation_rows=config.MODEL_PERMUTATION_ROWS,
+        permutation_repeats=config.MODEL_PERMUTATION_REPEATS,
+        range_level=config.MODEL_RANGE_LEVEL, resamples=config.MODEL_BOOTSTRAP_RESAMPLES,
+        metric_bins=config.MODEL_METRIC_BINS)
+    for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
+                 "min_calibration_events", "seed"):
+        value = getattr(constants, name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"the training constant {name} must be a whole number of at least "
+                             f"0, got {value!r}")
+    for name in ("max_rows", "test_sample_rows", "calibration_bins", "importance_top",
+                 "permutation_rows", "permutation_repeats", "resamples", "metric_bins"):
+        value = getattr(constants, name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"the training constant {name} must be a whole number of at least "
+                             f"1, got {value!r}")
+    for name in ("calibration_share", "range_level"):
+        value = getattr(constants, name)
+        if not (isinstance(value, int | float) and 0 < value < 1):
+            raise ValueError(f"the training constant {name} must be between 0 and 1, "
+                             f"got {value!r}")
+    return constants
+
+
+# ── The row draw and would-buy rule ───────────────────────────────────────────
+
+def row_draw(ticker_a: str, ticker_b: str, ts: int) -> float:
+    """
+    Give one hourly row its fixed draw, a number from 0 up to (not including) 1.
+
+    A row is kept in a month's training rows when its draw is below that
+    month's rate, min(1, config.MODEL_TRAIN_MAX_ROWS / the month's buyable
+    hours), and in the scores' sample of a month's test hours when it is
+    below min(1, config.MODEL_TEST_SAMPLE_ROWS / that month's test hours).
+    The draw depends only on the row (its two tickers and its hour), never
+    on its pair's other rows, so a pair gives rows in proportion to its
+    hours, and the same database gives the same rows on every run. It is
+    the first 8 bytes of the BLAKE2b hash of "<ticker A>\\0<ticker B>\\0<hour>"
+    (UTF-8, the hour as whole Unix seconds), read as a big-endian whole
+    number and divided by 2^64.
+
+    Args:
+        ticker_a (str): Contract A's ticker (the earlier stated deadline).
+        ticker_b (str): Contract B's ticker.
+        ts (int): The row's hour, in whole Unix seconds (UTC).
+
+    Returns:
+        float: The draw, at least 0 and below 1.
+    """
+    digest = hashlib.blake2b(f"{ticker_a}\x00{ticker_b}\x00{int(ts)}".encode(),
+                             digest_size=8).digest()
+    return int.from_bytes(digest, "big") / 2 ** 64
+
+
+def _row_draws(ticker_a: str, ticker_b: str, ts: np.ndarray) -> np.ndarray:
+    """
+    Give each of one pair's rows its draw (row_draw).
+
+    Args:
+        ticker_a (str): Contract A's ticker.
+        ticker_b (str): Contract B's ticker.
+        ts (np.ndarray): The rows' hours, whole Unix seconds.
+
+    Returns:
+        np.ndarray: float64, one draw per row.
+    """
+    return np.fromiter((row_draw(ticker_a, ticker_b, int(t)) for t in ts), dtype=np.float64,
+                       count=len(ts))
+
+
+def would_buy(p: np.ndarray, break_even: np.ndarray) -> np.ndarray:
+    """
+    Say for each hour whether a forecast would buy the pair: it beats the pair's break-even.
+
+    The break-even is the cost of one pair at the asks plus its fee, so a
+    forecast above it is one at which Kelly sizing would put money on the
+    pair. A forecast must beat it by more than config.PRICE_EPSILON, the
+    bot's room for float noise on a price, so one equal to it to float
+    rounding never counts. A missing break-even never buys.
+
+    Args:
+        p (np.ndarray): Forecasts that the pair pays (0 to 1).
+        break_even (np.ndarray): Each hour's break-even price, in dollars;
+            NaN for none.
+
+    Returns:
+        np.ndarray: bool, True where the forecast would buy.
+    """
+    p = np.asarray(p, dtype=np.float64)
+    break_even = np.asarray(break_even, dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        return np.isfinite(break_even) & (p > break_even + config.PRICE_EPSILON)
+
+
+# ── Forecast scores ────────────────────────────────────────────────────────────
+
+def _bounds(metric: str) -> tuple[float, float]:
+    """
+    The least and most one forecast score can be.
+
+    Args:
+        metric (str): One of config.MODEL_METRICS.
+
+    Returns:
+        tuple[float, float]: (-1, 1) for the accuracy ratio, (0, inf) for
+            the log loss and (0, 1) for every other score.
+    """
+    if metric == "accuracy_ratio":
+        return -1.0, 1.0
+    if metric == "log_loss":
+        return 0.0, math.inf
+    return 0.0, 1.0
+
+
+def _auc(p: np.ndarray, paid: np.ndarray) -> float | None:
+    """
+    The chance a random paying row's forecast is above a random losing row's, ties counting half.
+
+    Args:
+        p (np.ndarray): float64 forecasts.
+        paid (np.ndarray): bool, True for a row whose pair paid.
+
+    Returns:
+        float | None: The AUC (area under the curve), 0 to 1; None when the
+            rows hold only one outcome (or none).
+    """
+    positives = int(paid.sum())
+    negatives = len(paid) - positives
+    if positives == 0 or negatives == 0:
+        return None
+    # Average ranks, 1-based: each run of equal forecasts shares the mean of its ranks
+    _, inverse, counts = np.unique(p, return_inverse=True, return_counts=True)
+    ends = np.cumsum(counts)
+    average_rank = ends - (counts - 1) / 2.0
+    ranks = average_rank[inverse]
+    return float((ranks[paid].sum() - positives * (positives + 1) / 2.0)
+                 / (positives * negatives))
+
+
+def _point_scores(p: np.ndarray, paid: np.ndarray, buy: np.ndarray
+                  ) -> dict[str, float | None]:
+    """
+    Work out each forecast score over a set of rows, exactly.
+
+    Args:
+        p (np.ndarray): float64 forecasts (0 to 1).
+        paid (np.ndarray): bool, True for a row whose pair paid.
+        buy (np.ndarray): bool, True for a row the forecast would buy.
+
+    Returns:
+        dict[str, float | None]: Each of config.MODEL_METRICS -> its value,
+            or None where it cannot be worked out: every one with no rows,
+            the accuracy ratio with one outcome only, precision with no row
+            bought and recall with no row paid.
+    """
+    if len(p) == 0:
+        return dict.fromkeys(config.MODEL_METRICS)
+    low, high = config.MODEL_PROBABILITY_BOUNDS
+    clipped = np.clip(p, low, high)
+    outcome = paid.astype(np.float64)
+    auc = _auc(p, paid)
+    scores = {
+        "accuracy_ratio": None if auc is None else 2.0 * auc - 1.0,
+        "precision": float(paid[buy].mean()) if buy.any() else None,
+        "recall": float(buy[paid].mean()) if paid.any() else None,
+        "brier_score": float(np.mean((p - outcome) ** 2)),
+        "log_loss": float(-np.mean(outcome * np.log(clipped)
+                                   + (1.0 - outcome) * np.log(1.0 - clipped))),
+        "share_paid": float(outcome.mean()),
+    }
+    return {metric: scores[metric] for metric in config.MODEL_METRICS}
+
+
+def _resampled_scores(p: np.ndarray, paid: np.ndarray, buy: np.ndarray, group: np.ndarray,
+                      *, seed: int, resamples: int, bins: int) -> dict[str, np.ndarray]:
+    """
+    Work out each forecast score on resamples that draw whole event groups.
+
+    Each resample draws as many groups as there are, with replacement, and
+    counts every row of each group drawn (as often as it was drawn). Every
+    score but the accuracy ratio is a sum over rows, so it is added up group
+    by group exactly; the accuracy ratio reads each group's forecasts in
+    `bins` equal bins of chance, ties within a bin counting half.
+
+    Args:
+        p (np.ndarray): float64 forecasts (0 to 1).
+        paid (np.ndarray): bool, True for a row whose pair paid.
+        buy (np.ndarray): bool, True for a row the forecast would buy.
+        group (np.ndarray): int64, each row's group, numbered from 0 with
+            none skipped.
+        seed (int): The resamples' seed.
+        resamples (int): How many resamples.
+        bins (int): How many bins of chance.
+
+    Returns:
+        dict[str, np.ndarray]: Each of config.MODEL_METRICS -> float64, one
+            value per resample, NaN where the resample leaves it undefined.
+    """
+    groups = int(group.max()) + 1
+    low, high = config.MODEL_PROBABILITY_BOUNDS
+    clipped = np.clip(p, low, high)
+    outcome = paid.astype(np.float64)
+    per_group = np.stack([
+        np.bincount(group, minlength=groups).astype(np.float64),
+        np.bincount(group, weights=outcome, minlength=groups),
+        np.bincount(group, weights=buy.astype(np.float64), minlength=groups),
+        np.bincount(group, weights=(buy & paid).astype(np.float64), minlength=groups),
+        np.bincount(group, weights=(p - outcome) ** 2, minlength=groups),
+        np.bincount(group, weights=-(outcome * np.log(clipped)
+                                     + (1.0 - outcome) * np.log(1.0 - clipped)),
+                    minlength=groups),
+    ], axis=1)
+    slot = np.clip((p * bins).astype(np.int64), 0, bins - 1)
+    paid_hist = np.zeros((groups, bins))
+    lost_hist = np.zeros((groups, bins))
+    np.add.at(paid_hist, (group[paid], slot[paid]), 1.0)
+    np.add.at(lost_hist, (group[~paid], slot[~paid]), 1.0)
+    rng = np.random.default_rng(seed)
+    weights = np.zeros((resamples, groups))
+    for number in range(resamples):
+        weights[number] = np.bincount(rng.integers(0, groups, size=groups), minlength=groups)
+    rows, paid_rows, bought, bought_paid, squared, logs = (weights @ per_group).T
+    paid_bins = weights @ paid_hist
+    lost_bins = weights @ lost_hist
+    lost_below = np.cumsum(lost_bins, axis=1) - lost_bins
+    paid_total = paid_bins.sum(axis=1)
+    lost_total = lost_bins.sum(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        auc = (paid_bins * (lost_below + 0.5 * lost_bins)).sum(axis=1) / (paid_total * lost_total)
+        values = {
+            "accuracy_ratio": np.where((paid_total > 0) & (lost_total > 0), 2.0 * auc - 1.0,
+                                       np.nan),
+            "precision": np.where(bought > 0, bought_paid / bought, np.nan),
+            "recall": np.where(paid_rows > 0, bought_paid / paid_rows, np.nan),
+            "brier_score": np.where(rows > 0, squared / rows, np.nan),
+            "log_loss": np.where(rows > 0, logs / rows, np.nan),
+            "share_paid": np.where(rows > 0, paid_rows / rows, np.nan),
+        }
+    return values
+
+
+def _forecast_metrics(p, paid, buy, groups, *, seed: int, level: float, resamples: int,
+                      bins: int) -> dict[str, tuple[float | None, float | None, float | None]]:
+    """
+    forecast_metrics' body, with the range constants handed in.
+
+    Args:
+        p: Forecasts, one per row.
+        paid: 1 (or True) for a row whose pair paid, else 0.
+        buy: True for a row the forecast would buy.
+        groups: Each row's event group (any values that compare equal within a group).
+        seed (int): The resamples' seed.
+        level (float): The range's level (0.90 for the middle 90%).
+        resamples (int): How many resamples.
+        bins (int): How many bins of chance the resampled accuracy ratio reads.
+
+    Returns:
+        dict: As forecast_metrics.
+
+    Raises:
+        ValueError: If the four inputs differ in length, or a forecast is
+            not a number from 0 to 1.
+    """
+    p = np.asarray(p, dtype=np.float64).reshape(-1)
+    paid = np.asarray(paid).astype(bool).reshape(-1)
+    buy = np.asarray(buy).astype(bool).reshape(-1)
+    groups = np.asarray(groups).reshape(-1)
+    if not len(p) == len(paid) == len(buy) == len(groups):
+        raise ValueError("forecast_metrics needs one forecast, outcome, would-buy and group "
+                         "per row")
+    if len(p) and not (np.all(np.isfinite(p)) and p.min() >= 0.0 and p.max() <= 1.0):
+        raise ValueError("forecast_metrics needs forecasts from 0 to 1")
+    values = _point_scores(p, paid, buy)
+    result: dict[str, tuple[float | None, float | None, float | None]] = {}
+    if len(p) == 0:
+        return dict.fromkeys(config.MODEL_METRICS, (None, None, None))
+    _, group = np.unique(groups, return_inverse=True)
+    group = group.astype(np.int64)
+    resampled = None
+    if int(group.max()) + 1 >= 2:
+        resampled = _resampled_scores(p, paid, buy, group, seed=seed, resamples=resamples,
+                                      bins=bins)
+    tail = (1.0 - level) / 2.0 * 100.0
+    for metric in config.MODEL_METRICS:
+        value = values[metric]
+        least, most = _bounds(metric)
+        if value is None or resampled is None:
+            result[metric] = (value, None, None)
+            continue
+        draws = resampled[metric]
+        draws = draws[np.isfinite(draws)]
+        if len(draws) == 0:
+            result[metric] = (value, None, None)
+            continue
+        low, high = np.percentile(draws, [tail, 100.0 - tail])
+        # The range always holds the figure itself (a resample's binned
+        # accuracy ratio can sit a little apart from the exact one) and stays
+        # within the score's bounds
+        low = float(min(max(low, least), value))
+        high = float(max(min(high, most), value))
+        result[metric] = (float(value), low, high)
+    return result
+
+
+def forecast_metrics(p, paid, would_buy, groups, *, seed: int
+                     ) -> dict[str, tuple[float | None, float | None, float | None]]:
+    """
+    Score a set of forecasts against what happened, each score with its 90% range.
+
+    The forecast rows of config.MODEL_METRICS:
+    accuracy_ratio (2 x AUC - 1, the AUC being the chance a random paying
+    row's forecast is above a random losing row's, ties counting half),
+    precision (the share paid among the rows the forecast would buy),
+    recall (the share of paying rows it would buy), brier_score (the mean
+    squared gap between forecast and outcome), log_loss (the mean of minus
+    the natural log of the chance the forecast gave what happened, each
+    forecast held within config.MODEL_PROBABILITY_BOUNDS first) and
+    share_paid (the base rate). Every row counts the same. Each range is the
+    middle config.MODEL_RANGE_LEVEL (90%) of the score over
+    config.MODEL_BOOTSTRAP_RESAMPLES resamples that each draw whole event
+    groups, since pairs on one event resolve together; for speed a
+    resample's accuracy ratio reads each group's forecasts in
+    config.MODEL_METRIC_BINS bins of chance. A range always holds its score.
+    The training run does not call it: it scores each kind's months with the
+    same exact scores and no ranges. It is for the backtest's views of the
+    results, which can score the models' and the saved settings' forecasts
+    with it the same way (no backtest calls it yet). numpy only.
+
+    Args:
+        p: Forecasts that each row's pair pays (0 to 1), one per row.
+        paid: 1 (or True) for a row whose pair paid $1, else 0.
+        would_buy: True for a row the forecast would buy (for the models,
+            would_buy(p, break_even)).
+        groups: Each row's event group, any values that compare equal
+            within a group.
+        seed (int): The resamples' seed, so the same rows give the same ranges.
+
+    Returns:
+        dict[str, tuple[float | None, float | None, float | None]]: Each of
+            config.MODEL_METRICS, in order -> (value, low, high), Python
+            floats or None. The value is None where it cannot be worked out
+            (no rows; one outcome only for the accuracy ratio; no row bought
+            for precision; no row paid for recall), and low and high are
+            both None then, and when there are fewer than 2 groups.
+
+    Raises:
+        ValueError: If the four inputs differ in length, or a forecast is
+            not a number from 0 to 1.
+    """
+    return _forecast_metrics(p, paid, would_buy, groups, seed=seed,
+                             level=config.MODEL_RANGE_LEVEL,
+                             resamples=config.MODEL_BOOTSTRAP_RESAMPLES,
+                             bins=config.MODEL_METRIC_BINS)
+
+
+# ── Reading the pair database ──────────────────────────────────────────────────
+
+@dataclass
+class _Database:
+    """
+    What a run reads once from the pair database: every modelled pair and its fixed facts.
+
+    The pairs are those the modelling view holds (every pair but the
+    impossible ones), sorted by (ticker A, ticker B), and every per-pair
+    array is in that order.
+
+    Attributes:
+        data_through (date): The meta table's last day of data.
+        built_at (str): When the database was built (its meta value).
+        columns (tuple[str, ...]): The model input columns, in the meta
+            table's order: the snapshot columns, ladder and gap_days, then
+            the one-hot columns.
+        onehot_map (dict[str, tuple[str, str, str]]): One-hot column ->
+            (kind, leg, label) from the onehot_columns table.
+        pair_id (np.ndarray): int64 pair numbers.
+        ticker_a (tuple[str, ...]): Each pair's contract A ticker.
+        ticker_b (tuple[str, ...]): Each pair's contract B ticker.
+        deadline_b (np.ndarray): int64: contract B's stated deadline as a
+            date ordinal (date.toordinal).
+        label_known_ts (np.ndarray): int64: when the later of the two
+            contracts settled, Unix seconds.
+        first_ts (np.ndarray): int64: the pair's first hourly row.
+        last_ts (np.ndarray): int64: its last hourly row.
+        paid (np.ndarray): int8: 1 when the pair paid $1, 0 when $0.
+        outcome (tuple[str, ...]): Each pair's config.MODEL_OUTCOMES entry.
+        group (np.ndarray): int64: each pair's event group, indexing groups.
+        groups (tuple[str, ...]): Each group's name: its first event ticker
+            in sorted order.
+        pair_inputs (np.ndarray): float32, one row per pair: ladder,
+            gap_days and every one-hot column, the input columns after the
+            snapshot ones, in order.
+        pair_signature (tuple[bytes, ...]): Each pair's part of its rows'
+            fingerprint: ladder and gap_days, and the names of the one-hot
+            columns it carries.
+        buyable_rows (np.ndarray): int64: each pair's buyable hourly rows.
+    """
+    data_through: date
+    built_at: str
+    columns: tuple[str, ...]
+    onehot_map: dict[str, tuple[str, str, str]]
+    pair_id: np.ndarray
+    ticker_a: tuple[str, ...]
+    ticker_b: tuple[str, ...]
+    deadline_b: np.ndarray
+    label_known_ts: np.ndarray
+    first_ts: np.ndarray
+    last_ts: np.ndarray
+    paid: np.ndarray
+    outcome: tuple[str, ...]
+    group: np.ndarray
+    groups: tuple[str, ...]
+    pair_inputs: np.ndarray
+    pair_signature: tuple[bytes, ...]
+    buyable_rows: np.ndarray
+
+
+def _quoted(name: str) -> str:
+    """
+    Double-quote a column name for SQL (every name here is already a checked identifier).
+
+    Args:
+        name (str): The name.
+
+    Returns:
+        str: The name in double quotes, any double quote in it doubled.
+    """
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _event_groups(event_a: list[str], event_b: list[str]) -> tuple[np.ndarray, tuple[str, ...]]:
+    """
+    Join events that share a pair into event groups, and name each group.
+
+    Two events are in one group when some pair has a contract on each, so
+    every pair on one group's events can resolve together. Each group is
+    named by its first event ticker in sorted order, and the groups are
+    numbered in the order of their names.
+
+    Args:
+        event_a (list[str]): Each pair's contract A event ticker.
+        event_b (list[str]): Each pair's contract B event ticker.
+
+    Returns:
+        tuple[np.ndarray, tuple[str, ...]]: Each pair's group number
+            (int64), and each group's name by number.
+    """
+    parent: dict[str, str] = {}
+
+    def root(event: str) -> str:
+        """Follow an event to its group's root, shortening the path as it goes."""
+        parent.setdefault(event, event)
+        while parent[event] != event:
+            parent[event] = parent[parent[event]]
+            event = parent[event]
+        return event
+
+    for a, b in zip(event_a, event_b, strict=True):
+        first, second = root(a), root(b)
+        if first != second:
+            parent[max(first, second)] = min(first, second)
+    members: dict[str, list[str]] = {}
+    for event in parent:
+        members.setdefault(root(event), []).append(event)
+    name_of_root = {top: min(events) for top, events in members.items()}
+    names = tuple(sorted(name_of_root.values()))
+    number = {name: index for index, name in enumerate(names)}
+    group = np.array([number[name_of_root[root(a)]] for a in event_a], dtype=np.int64)
+    return group, names
+
+
+def _outcome_text(a_yes: int, b_yes: int) -> str:
+    """
+    Name how a pair settled, as config.MODEL_OUTCOMES writes it.
+
+    Args:
+        a_yes (int): 1 when contract A settled YES.
+        b_yes (int): 1 when contract B settled YES.
+
+    Returns:
+        str: "yes/yes", "no/no" or "no/yes".
+
+    Raises:
+        ModelLabError: For A YES with B NO, which the modelling view leaves out.
+    """
+    text = f"{'yes' if a_yes else 'no'}/{'yes' if b_yes else 'no'}"
+    if text not in config.MODEL_OUTCOMES:
+        raise ModelLabError(f"a modelled pair settled {text}, which nested deadlines rule out")
+    return text
+
+
+def _read_database(conn: sqlite3.Connection, path: Path) -> _Database:
+    """
+    Read the pair database's meta values and every modelled pair's fixed facts.
+
+    It checks that the meta table's list of model input columns is the
+    snapshot columns, then ladder and gap_days, then one-hot columns that
+    pair_onehot holds, exactly as pair_features.model_input_columns lists
+    them, and counts each pair's buyable rows (one pass over the hourly
+    rows, pairs first).
+
+    Args:
+        conn (sqlite3.Connection): A read-only connection (pair_db.open_read_only).
+        path (Path): The database file, for the messages.
+
+    Returns:
+        _Database: The facts.
+
+    Raises:
+        ModelLabError: If the meta table lacks its last day of data or its
+            input columns, or the columns are not laid out as above.
+    """
+    meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    try:
+        data_through = date.fromisoformat(meta["data_through"])
+        columns = tuple(json.loads(meta[pair_db.MODEL_INPUT_COLUMNS_KEY]))
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ModelLabError(f"{path}: its meta table lacks a readable data_through or "
+                            f"model_input_columns ({exc})") from exc
+    fixed = pair_features.SNAPSHOT_COLUMNS + pair_features.PAIR_INPUT_COLUMNS
+    if columns[:len(fixed)] != fixed:
+        raise ModelLabError(f"{path}: its model input columns do not start with the snapshot "
+                            "columns, ladder and gap_days")
+    try:
+        # The one check of a one-hot column's name, which goes into SQL here
+        onehot_names = pair_features.checked_onehot_names(columns[len(fixed):])
+    except ValueError as exc:
+        raise ModelLabError(f"{path}: a one-hot input column is not a column name ({exc})") from exc
+    # The one order of the input columns, which the database's writer stored
+    if pair_features.model_input_columns(onehot_names) != columns:
+        raise ModelLabError(f"{path}: its model input columns are not in "
+                            "pair_features.model_input_columns' order")
+    onehot_map = {name: (kind, leg, label) for name, kind, leg, label in conn.execute(
+        "SELECT name, kind, leg, label FROM onehot_columns")}
+    if set(onehot_map) != set(onehot_names):
+        raise ModelLabError(f"{path}: its one-hot input columns are not the columns "
+                            "onehot_columns lists")
+    rows = conn.execute(
+        """SELECT p.pair_id, p.ticker_a, p.ticker_b, p.ladder, p.gap_days, p.pair_paid,
+  p.a_resolved_yes, p.b_resolved_yes, p.label_known_ts, p.first_ts, p.last_ts,
+  ca.event_ticker, cb.event_ticker, cb.stated_deadline
+FROM pairs AS p
+JOIN contracts AS ca ON ca.ticker = p.ticker_a
+JOIN contracts AS cb ON cb.ticker = p.ticker_b
+WHERE p.impossible = 0
+ORDER BY p.ticker_a, p.ticker_b""").fetchall()
+    onehot_rows: dict[int, tuple] = {}
+    if onehot_names:
+        select = ", ".join(_quoted(name) for name in onehot_names)
+        onehot_rows = {row[0]: row[1:] for row in conn.execute(
+            f"SELECT pair_id, {select} FROM pair_onehot")}
+    # Each pair's buyable rows, read pairs first so SQLite walks each pair's
+    # rows in key order rather than the time index
+    buyable = dict(conn.execute(
+        "SELECT p.pair_id, SUM(s.buyable) FROM pairs AS p "
+        "CROSS JOIN snapshots AS s ON s.pair_id = p.pair_id "
+        "WHERE p.impossible = 0 GROUP BY p.pair_id").fetchall())
+    pair_inputs = np.zeros((len(rows), 2 + len(onehot_names)), dtype=np.float32)
+    signatures = []
+    for index, row in enumerate(rows):
+        values = onehot_rows.get(row[0], (0,) * len(onehot_names))
+        pair_inputs[index, 0] = row[3]
+        pair_inputs[index, 1] = row[4]
+        pair_inputs[index, 2:] = values
+        carried = [name for name, value in zip(onehot_names, values, strict=True) if value]
+        signatures.append(np.array([row[3], row[4]], dtype=np.float64).tobytes()
+                          + "\x00".join(carried).encode())
+    group, groups = _event_groups([row[11] for row in rows], [row[12] for row in rows])
+    return _Database(
+        data_through=data_through, built_at=str(meta.get("built_at", "")), columns=columns,
+        onehot_map=onehot_map,
+        pair_id=np.array([row[0] for row in rows], dtype=np.int64),
+        ticker_a=tuple(row[1] for row in rows), ticker_b=tuple(row[2] for row in rows),
+        deadline_b=np.array([date.fromisoformat(row[13]).toordinal() for row in rows],
+                            dtype=np.int64),
+        label_known_ts=np.array([row[8] for row in rows], dtype=np.int64),
+        first_ts=np.array([row[9] for row in rows], dtype=np.int64),
+        last_ts=np.array([row[10] for row in rows], dtype=np.int64),
+        paid=np.array([row[5] for row in rows], dtype=np.int8),
+        outcome=tuple(_outcome_text(row[6], row[7]) for row in rows),
+        group=group, groups=groups, pair_inputs=pair_inputs,
+        pair_signature=tuple(signatures),
+        buyable_rows=np.array([int(buyable.get(row[0]) or 0) for row in rows], dtype=np.int64))
+
+
+def _snapshot_select() -> str:
+    """
+    The SQL list of every snapshot column, in pair_features.SNAPSHOT_COLUMNS order.
+
+    Returns:
+        str: The quoted names, comma separated.
+    """
+    return ", ".join(_quoted(name) for name in pair_features.SNAPSHOT_COLUMNS)
+
+
+def _pair_rows(conn: sqlite3.Connection, pair_id: int, *, start_ts: int | None = None,
+               end_ts: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Read one pair's buyable hourly rows, oldest first, within a span of hours.
+
+    The query names the pair, so SQLite reads its rows through the hourly
+    table's own key (pair, hour), never the time index.
+
+    Args:
+        conn (sqlite3.Connection): The pair database, read-only.
+        pair_id (int): The pair's number.
+        start_ts (int | None): The first hour to read (Unix seconds); None for no limit.
+        end_ts (int | None): Read hours strictly before this; None for no limit.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: The rows' hours (int64) and their
+            snapshot columns (float64, one row per hour, NaN where empty).
+    """
+    sql = (f"SELECT ts, {_snapshot_select()} FROM snapshots "
+           f"WHERE pair_id = ? AND {_quoted(_BUYABLE_COLUMN)} = 1")
+    params: list[int] = [int(pair_id)]
+    if start_ts is not None:
+        sql += " AND ts >= ?"
+        params.append(int(start_ts))
+    if end_ts is not None:
+        sql += " AND ts < ?"
+        params.append(int(end_ts))
+    rows = conn.execute(sql + " ORDER BY ts", params).fetchall()
+    if not rows:
+        return (np.zeros(0, dtype=np.int64),
+                np.zeros((0, len(pair_features.SNAPSHOT_COLUMNS)), dtype=np.float64))
+    values = np.array(rows, dtype=np.float64)
+    return values[:, 0].astype(np.int64), values[:, 1:]
+
+
+def _inputs(db: _Database, pair: np.ndarray, snapshots: np.ndarray) -> np.ndarray:
+    """
+    Lay out rows' full model input columns: their snapshot values, then their pairs' own.
+
+    Args:
+        db (_Database): The database's facts.
+        pair (np.ndarray): int64, each row's pair.
+        snapshots (np.ndarray): float64, each row's snapshot columns.
+
+    Returns:
+        np.ndarray: float32, one row per row, in db.columns' order.
+    """
+    width = len(pair_features.SNAPSHOT_COLUMNS)
+    out = np.empty((len(pair), len(db.columns)), dtype=np.float32)
+    out[:, :width] = snapshots
+    out[:, width:] = db.pair_inputs[pair]
+    return out
+
+
+def _row_digests(db: _Database, pair: np.ndarray, snapshots: np.ndarray) -> list[str]:
+    """
+    Fingerprint each row's input values, so a later run can tell a changed row.
+
+    The fingerprint covers the row's snapshot values and its pair's ladder,
+    gap and carried one-hot columns by name, so a one-hot column added to
+    the database for other pairs leaves it unchanged.
+
+    Args:
+        db (_Database): The database's facts.
+        pair (np.ndarray): int64, each row's pair.
+        snapshots (np.ndarray): float64, each row's snapshot columns.
+
+    Returns:
+        list[str]: 32 hex digits per row.
+    """
+    values = np.ascontiguousarray(snapshots, dtype=np.float64)
+    return [hashlib.blake2b(db.pair_signature[int(index)] + row.tobytes(),
+                            digest_size=16).hexdigest()
+            for index, row in zip(pair, values, strict=True)]
+
+
+# ── Months, gates and plans ────────────────────────────────────────────────────
+
+def _utc_ts(day: date) -> int:
+    """
+    The moment a UTC day begins, in Unix seconds.
+
+    Args:
+        day (date): The day.
+
+    Returns:
+        int: 00:00 UTC on that day.
+    """
+    return int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
+
+
+def _next_month(month: date) -> date:
+    """
+    The first day of the month after a month's first day.
+
+    Args:
+        month (date): A month's first day.
+
+    Returns:
+        date: The next month's first day.
+    """
+    return date(month.year + month.month // 12, month.month % 12 + 1, 1)
+
+
+def _month_text(month: date) -> str:
+    """
+    Write a month as the forecasts file does.
+
+    Args:
+        month (date): The month's first day.
+
+    Returns:
+        str: YYYY-MM.
+    """
+    return month.strftime(_MONTH_FORMAT)
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """
+    Which pairs a model with one cutoff learns from, its columns and its calibration split.
+
+    Attributes:
+        cutoff (date): The first day the model knows nothing of: a tested
+            month's first day, or the day after the last day of data for a
+            final model.
+        pairs (np.ndarray): int64: the training pairs, in ticker order.
+        dropped (dict[str, int]): Outcome -> pairs whose later deadline plus
+            the settle days was before the cutoff but whose contracts had not
+            both settled by then (each of config.MODEL_OUTCOMES, 0 included).
+        events (int): The event groups the training pairs are on.
+        column_index (np.ndarray): int64: the model's input columns, as
+            places in the database's input columns.
+        columns (tuple[str, ...]): Their names, in order.
+        held_groups (np.ndarray): bool by group: the groups kept back to
+            calibrate the model (none when it cannot be calibrated).
+        calibration_events (int): How many groups that is.
+        why_uncalibrated (str | None): Why no groups were kept back, in plain
+            words; None when some were.
+    """
+    cutoff: date
+    pairs: np.ndarray
+    dropped: dict[str, int]
+    events: int
+    column_index: np.ndarray
+    columns: tuple[str, ...]
+    held_groups: np.ndarray
+    calibration_events: int
+    why_uncalibrated: str | None
+
+
+def _plan(db: _Database, cutoff: date, constants: _Constants) -> _Plan:
+    """
+    Choose the pairs, columns and calibration split of a model with a given cutoff.
+
+    A pair trains the model when its later stated deadline plus the settle
+    days falls before the cutoff and both its contracts had settled before
+    the cutoff's first moment (00:00 UTC). A one-hot column is kept when the
+    training pairs carry it on at least min_onehot_events groups. The
+    training groups are put in order of their newest later deadline (ties by
+    group name, the later name first), and the newest are kept back until
+    they hold calibration_share of the training pairs and
+    min_calibration_events groups; when that takes more groups than the
+    rest, nothing is kept back.
+
+    Args:
+        db (_Database): The database's facts.
+        cutoff (date): The first day the model may know nothing of.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        _Plan: The plan.
+    """
+    cutoff_ts = _utc_ts(cutoff)
+    known = db.deadline_b + constants.settle_days < cutoff.toordinal()
+    settled = db.label_known_ts < cutoff_ts
+    pairs = np.flatnonzero(known & settled)
+    late = np.flatnonzero(known & ~settled)
+    dropped = dict.fromkeys(config.MODEL_OUTCOMES, 0)
+    for index in late:
+        dropped[db.outcome[index]] += 1
+    groups = db.group[pairs]
+    # The snapshot columns, ladder and gap_days are always kept; only one-hot
+    # columns, which follow them, can be dropped
+    fixed_width = len(pair_features.SNAPSHOT_COLUMNS) + len(pair_features.PAIR_INPUT_COLUMNS)
+    keep = []
+    for place in range(len(db.columns)):
+        if place < fixed_width:
+            keep.append(place)
+            continue
+        carried = db.pair_inputs[pairs, place - len(pair_features.SNAPSHOT_COLUMNS)] > 0.5
+        if len(np.unique(groups[carried])) >= constants.min_onehot_events:
+            keep.append(place)
+    column_index = np.array(keep, dtype=np.int64)
+    held = np.zeros(len(db.groups), dtype=bool)
+    why = None
+    present = np.unique(groups)
+    if len(present) == 0:
+        why = "it had no pairs to learn from"
+    else:
+        newest = {int(g): int(db.deadline_b[pairs][groups == g].max()) for g in present}
+        order = sorted(present.tolist(), key=lambda g: (newest[g], db.groups[g]), reverse=True)
+        pairs_per_group = {int(g): int((groups == g).sum()) for g in present}
+        needed = constants.calibration_share * len(pairs)
+        held_pairs = 0
+        taken: list[int] = []
+        for g in order:
+            if held_pairs >= needed and len(taken) >= constants.min_calibration_events:
+                break
+            taken.append(g)
+            held_pairs += pairs_per_group[g]
+        if len(present) - len(taken) < len(taken):
+            why = (f"it had too few event groups ({len(present)}) to keep "
+                   f"{len(taken)} back for calibration and learn from at least as many")
+        else:
+            held[taken] = True
+    return _Plan(cutoff=cutoff, pairs=pairs, dropped=dropped, events=int(len(present)),
+                 column_index=column_index,
+                 columns=tuple(db.columns[place] for place in column_index),
+                 held_groups=held, calibration_events=int(held.sum()), why_uncalibrated=why)
+
+
+def _passes_gate(plan: _Plan, constants: _Constants) -> bool:
+    """
+    Whether a model would learn from enough pairs on enough event groups to be tested.
+
+    Args:
+        plan (_Plan): The model's plan.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        bool: True with at least min_pairs pairs on at least min_events groups.
+    """
+    return len(plan.pairs) >= constants.min_pairs and plan.events >= constants.min_events
+
+
+def _tested_months(db: _Database, constants: _Constants) -> tuple[list[date], str | None]:
+    """
+    List the tested months: the first whose model passes the gate, and every month after it.
+
+    Months run from the month of the database's first hourly row to the
+    month of its last day of data.
+
+    Args:
+        db (_Database): The database's facts.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        tuple[list[date], str | None]: The tested months' first days, and,
+            when there are none, why in plain words (None otherwise).
+    """
+    last = db.data_through.replace(day=1)
+    if len(db.first_ts):
+        month = datetime.fromtimestamp(int(db.first_ts.min()), UTC).date().replace(day=1)
+    else:
+        month = last
+    best = (0, 0, month)
+    while month <= last:
+        plan = _plan(db, month, constants)
+        if _passes_gate(plan, constants):
+            tested = [month]
+            while tested[-1] < last:
+                tested.append(_next_month(tested[-1]))
+            return tested, None
+        if (plan.events, len(plan.pairs)) > best[:2]:
+            best = (plan.events, len(plan.pairs), month)
+        month = _next_month(month)
+    events, pairs, at = best
+    return [], (f"no month had enough pairs to learn from: a model is tested from the first "
+                f"month whose pairs settled before it began number at least "
+                f"{constants.min_pairs} on at least {constants.min_events} event groups, and "
+                f"the most any month had was {pairs} pairs on {events} groups "
+                f"({_month_text(at)})")
+
+
+# ── The training rows ─────────────────────────────────────────────────────────
+
+@dataclass
+class _TrainingSet:
+    """
+    The hourly rows a model learns from, and how it is calibrated.
+
+    Attributes:
+        plan (_Plan): The plan the rows follow.
+        inputs (np.ndarray): float32, one row per training row, in
+            plan.columns' order.
+        paid (np.ndarray): int8: what each row's pair paid.
+        pair (np.ndarray): int64: each row's pair.
+        held (np.ndarray): bool: rows of a group kept back for calibration.
+        rate (float): The share of buyable hours kept (row_draw below it).
+        calibrated (bool): Whether the model is calibrated on the held rows.
+        why_uncalibrated (str | None): Why not, in plain words; None when it is.
+        digest (str): SHA-256 hex of the column list, the rows' values and
+            outcomes and the held flags, in row order.
+    """
+    plan: _Plan
+    inputs: np.ndarray
+    paid: np.ndarray
+    pair: np.ndarray
+    held: np.ndarray
+    rate: float
+    calibrated: bool
+    why_uncalibrated: str | None
+    digest: str
+
+
+class _Untrainable(Exception):
+    """A model's training rows cannot be fitted (no rows, or one outcome only)."""
+
+
+def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
+                  constants: _Constants,
+                  draws: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
+                  ) -> _TrainingSet:
+    """
+    Read a plan's training rows: a fixed-rate sample of its pairs' buyable hours.
+
+    The rate is min(1, max_rows / the training pairs' buyable hours), and a
+    row is kept when its row_draw is below it. Rows are read pair by pair,
+    in ticker order and then by hour, never past the cutoff.
+
+    Args:
+        conn (sqlite3.Connection): The pair database, read-only.
+        db (_Database): The database's facts.
+        plan (_Plan): The plan.
+        constants (_Constants): The run's constants.
+        draws (dict | None): Pair -> (its rows' hours, their draws), kept
+            across a run's months so each row's draw is worked out once;
+            None keeps nothing.
+
+    Returns:
+        _TrainingSet: The rows.
+
+    Raises:
+        _Untrainable: If no row is kept, or every row kept has one outcome.
+    """
+    qualifying = int(db.buyable_rows[plan.pairs].sum())
+    rate = min(1.0, constants.max_rows / qualifying) if qualifying else 1.0
+    cutoff_ts = _utc_ts(plan.cutoff)
+    parts, paid, pairs = [], [], []
+    for index in plan.pairs:
+        ts, snapshots = _pair_rows(conn, int(db.pair_id[index]), end_ts=cutoff_ts)
+        if len(ts) == 0:
+            continue
+        held = None if draws is None else draws.get(int(index))
+        if held is not None and np.array_equal(held[0], ts):
+            row_draws = held[1]
+        else:
+            row_draws = _row_draws(db.ticker_a[index], db.ticker_b[index], ts)
+            if draws is not None:
+                draws[int(index)] = (ts, row_draws)
+        kept = row_draws < rate
+        if not kept.any():
+            continue
+        rows = np.full(int(kept.sum()), index, dtype=np.int64)
+        parts.append(_inputs(db, rows, snapshots[kept])[:, plan.column_index])
+        paid.append(np.full(len(rows), db.paid[index], dtype=np.int8))
+        pairs.append(rows)
+    if not parts:
+        raise _Untrainable("its pairs had no hour in which they could be bought")
+    inputs = np.ascontiguousarray(np.concatenate(parts))
+    del parts
+    outcome = np.concatenate(paid)
+    pair = np.concatenate(pairs)
+    if outcome.min() == outcome.max():
+        raise _Untrainable(f"every one of its {len(outcome)} training rows is of a pair that "
+                           f"{'paid' if outcome[0] else 'lost'}")
+    held = plan.held_groups[db.group[pair]]
+    calibrated, why = True, plan.why_uncalibrated
+    if why is not None:
+        calibrated = False
+    elif not held.any():
+        calibrated, why = False, ("the groups kept back to calibrate it have no hour in "
+                                  "which a pair could be bought")
+    elif held.all():
+        calibrated, why = False, ("the groups it would learn from have no hour in which a "
+                                  "pair could be bought")
+    elif outcome[held].min() == outcome[held].max():
+        calibrated, why = False, "the hours kept back to calibrate it hold one outcome only"
+    elif outcome[~held].min() == outcome[~held].max():
+        calibrated, why = False, "the hours it would learn from hold one outcome only"
+    if not calibrated:
+        held = np.zeros(len(pair), dtype=bool)
+    digest = hashlib.sha256()
+    digest.update(json.dumps(list(plan.columns)).encode())
+    digest.update(inputs.tobytes())
+    digest.update(outcome.tobytes())
+    digest.update(held.tobytes())
+    return _TrainingSet(plan=plan, inputs=inputs, paid=outcome, pair=pair, held=held, rate=rate,
+                        calibrated=calibrated, why_uncalibrated=why,
+                        digest=digest.hexdigest())
+
+
+def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Constants,
+               versions: dict[str, str]) -> str:
+    """
+    The key of one model: a SHA-256 of everything it learned from and how.
+
+    Args:
+        kind (str): The model's kind.
+        label (str): Its month (YYYY-MM), or "final <last day of data>".
+        training (_TrainingSet): Its training rows (their digest covers the
+            columns, values, outcomes and calibration split).
+        constants (_Constants): The run's constants (the kind's settings and the seed).
+        versions (dict[str, str]): The installed library versions.
+
+    Returns:
+        str: 64 lower-case hex digits.
+    """
+    digest = hashlib.sha256()
+    for part in (kind, label, json.dumps(constants.params[kind], sort_keys=True),
+                 str(constants.seed), training.digest, json.dumps(versions, sort_keys=True),
+                 config.MODEL_FILE_FORMAT):
+        digest.update(part.encode())
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
+# ── The four models ────────────────────────────────────────────────────────────
+
+def _libraries_missing(kinds: Iterable[str]) -> dict[str, str]:
+    """
+    Try to import the libraries each kind needs, and say why any kind cannot train.
+
+    Every kind needs scikit-learn (and joblib, which it brings) for its
+    pipeline and calibration; XGBoost needs its own library too.
+
+    Args:
+        kinds (Iterable[str]): The kinds to check.
+
+    Returns:
+        dict[str, str]: Kind -> the import's error, for each kind that cannot train.
+    """
+    missing = {}
+    for kind in kinds:
+        try:
+            import joblib  # noqa: F401
+            import sklearn  # noqa: F401
+            if kind == "xgboost":
+                import xgboost  # noqa: F401
+        except Exception as exc:
+            missing[kind] = _one_line(exc)
+    return missing
+
+
+def _estimator(kind: str, constants: _Constants) -> Any:
+    """
+    Build one kind's untrained model with its settings (config.MODEL_PARAMS) and the seed.
+
+    Logit and the neural network fill each empty value with its column's
+    median, add a "was empty" column for each column that had any, and
+    scale every column; the random forest fills with the median only;
+    XGBoost reads empty values itself. Every fill keeps a column that is
+    empty throughout (as zeros), so the model always reads the plan's columns.
+
+    Args:
+        kind (str): One of config.MODEL_KINDS.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        Any: An unfitted scikit-learn pipeline, or an XGBoost classifier.
+    """
+    from sklearn.impute import SimpleImputer
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+    params = dict(constants.params[kind])
+    seed = constants.seed
+    if kind == "logit":
+        from sklearn.linear_model import LogisticRegression
+        return Pipeline([
+            ("fill", SimpleImputer(strategy="median", add_indicator=True,
+                                   keep_empty_features=True)),
+            ("scale", StandardScaler()),
+            ("model", LogisticRegression(random_state=seed, **params))])
+    if kind == "random_forest":
+        from sklearn.ensemble import RandomForestClassifier
+        return Pipeline([
+            ("fill", SimpleImputer(strategy="median", keep_empty_features=True)),
+            ("model", RandomForestClassifier(random_state=seed, **params))])
+    if kind == "xgboost":
+        from xgboost import XGBClassifier
+        return XGBClassifier(random_state=seed, **params)
+    if kind == "neural_network":
+        from sklearn.neural_network import MLPClassifier
+        if "hidden_layer_sizes" in params:
+            params["hidden_layer_sizes"] = tuple(params["hidden_layer_sizes"])
+        return Pipeline([
+            ("fill", SimpleImputer(strategy="median", add_indicator=True,
+                                   keep_empty_features=True)),
+            ("scale", StandardScaler()),
+            ("model", MLPClassifier(random_state=seed, **params))])
+    raise ValueError(f"not a model kind: {kind!r}")
+
+
+def _fit(kind: str, training: _TrainingSet, constants: _Constants) -> tuple[Any, int]:
+    """
+    Fit one kind's model on a training set, and calibrate it on the groups kept back.
+
+    With calibration, the model learns from the rows of the groups not kept
+    back, and scikit-learn's CalibratedClassifierCV then fits a sigmoid from
+    its frozen forecasts to the outcomes of the kept-back rows, read all at
+    once (one split holding every kept-back row). Without, it learns from
+    every row.
+
+    Args:
+        kind (str): One of config.MODEL_KINDS.
+        training (_TrainingSet): The rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        tuple[Any, int]: The fitted model (its predict_proba gives the
+            forecasts), and how many warnings the libraries raised while
+            fitting it.
+    """
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if not training.calibrated:
+            model = _estimator(kind, constants).fit(training.inputs, training.paid)
+            return model, len(caught)
+        from sklearn.calibration import CalibratedClassifierCV
+        from sklearn.frozen import FrozenEstimator
+        from sklearn.model_selection import PredefinedSplit
+        base_rows = ~training.held
+        base = _estimator(kind, constants).fit(training.inputs[base_rows],
+                                               training.paid[base_rows])
+        held_inputs = training.inputs[training.held]
+        model = CalibratedClassifierCV(
+            FrozenEstimator(base), method="sigmoid",
+            cv=PredefinedSplit(np.zeros(len(held_inputs), dtype=np.int64))).fit(
+                held_inputs, training.paid[training.held])
+    return model, len(caught)
+
+
+def _forecast(model: Any, inputs: np.ndarray) -> np.ndarray:
+    """
+    Give a fitted model's forecast that each row's pair pays.
+
+    Args:
+        model (Any): A fitted model of _fit.
+        inputs (np.ndarray): float32 rows in the model's column order.
+
+    Returns:
+        np.ndarray: float64 forecasts, 0 to 1.
+    """
+    if len(inputs) == 0:
+        return np.zeros(0, dtype=np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return np.clip(np.asarray(model.predict_proba(inputs)[:, 1], dtype=np.float64), 0.0, 1.0)
+
+
+def _base_model(model: Any) -> Any:
+    """
+    The model a calibrated model wraps, or the model itself when it was not calibrated.
+
+    Args:
+        model (Any): A fitted model of _fit.
+
+    Returns:
+        Any: The fitted pipeline or XGBoost classifier inside.
+    """
+    from sklearn.calibration import CalibratedClassifierCV
+    if isinstance(model, CalibratedClassifierCV):
+        return model.estimator.estimator
+    return model
+
+
+def _importance(kind: str, model: Any, training: _TrainingSet, constants: _Constants
+                ) -> tuple[tuple[str, float], ...]:
+    """
+    List a final model's heaviest input columns, each weight a share of the total.
+
+    Logit: each column's coefficient's size on its scaled input, its "was
+    empty" column's added to it. Random forest and XGBoost: their own
+    feature importances. Neural network: scikit-learn's permutation
+    importance (how much the log loss worsens when one column is
+    shuffled), on at most permutation_rows of the rows kept back to
+    calibrate it (its training rows when it was not calibrated), below 0
+    read as 0.
+
+    Args:
+        kind (str): The model's kind.
+        model (Any): The fitted model.
+        training (_TrainingSet): Its training rows.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        tuple[tuple[str, float], ...]: Up to importance_top (column, share)
+            pairs, heaviest first (ties in column order), every share above
+            0; () when no column has any weight.
+    """
+    columns = training.plan.columns
+    base = _base_model(model)
+    if kind == "logit":
+        fill, logistic = base.named_steps["fill"], base.named_steps["model"]
+        coefficients = np.abs(np.asarray(logistic.coef_[0], dtype=np.float64))
+        weights = coefficients[:len(columns)].copy()
+        if fill.indicator_ is not None:
+            np.add.at(weights, np.asarray(fill.indicator_.features_, dtype=np.int64),
+                      coefficients[len(columns):])
+    elif kind == "random_forest":
+        weights = np.asarray(base.named_steps["model"].feature_importances_, dtype=np.float64)
+    elif kind == "xgboost":
+        weights = np.asarray(base.feature_importances_, dtype=np.float64)
+    else:
+        from sklearn.inspection import permutation_importance
+        rows = training.held if training.held.any() else np.ones(len(training.paid), dtype=bool)
+        places = np.flatnonzero(rows)
+        if len(places) > constants.permutation_rows:
+            rng = np.random.default_rng(constants.seed)
+            places = np.sort(rng.choice(places, size=constants.permutation_rows, replace=False))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = permutation_importance(
+                model, training.inputs[places], training.paid[places], scoring="neg_log_loss",
+                n_repeats=constants.permutation_repeats, random_state=constants.seed, n_jobs=1)
+        weights = np.clip(np.asarray(result.importances_mean, dtype=np.float64), 0.0, None)
+    weights = np.where(np.isfinite(weights), weights, 0.0)
+    total = float(weights.sum())
+    if total <= 0.0:
+        return ()
+    shares = weights / total
+    order = sorted(range(len(columns)), key=lambda place: (-shares[place], place))
+    return tuple((columns[place], float(shares[place])) for place in order[:constants.importance_top]
+                 if shares[place] > 0.0)
+
+
+# ── Files ──────────────────────────────────────────────────────────────────────
+
+def _process_has_ended(pid: int) -> bool:
+    """
+    Whether a process number belongs to no running process.
+
+    Sends the process nothing (signal 0 only asks whether it exists).
+
+    Args:
+        pid (int): The process number.
+
+    Returns:
+        bool: True only when the system answers that no such process exists.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return False
+
+
+def _remove_dead_temporaries(folder: Path) -> None:
+    """
+    Remove the temporary files of training runs that were stopped before they could.
+
+    Every file a run writes whole (the forecasts file, a month model, the
+    manifest) is first written as ".<its name>.<process id>.tmp" beside
+    where it goes, and a final model as ".<kind>.joblib.<process id>.tmp"
+    (its name waits on its SHA-256); a run stopped outright (a memory
+    guard's kill, say) leaves it behind. Each such file in this folder
+    whose process has ended is removed; one whose process may still run is
+    left, and so is every file of any other name, since a folder named by
+    --out may hold files of other programs.
+
+    Args:
+        folder (Path): The models folder, or its month models' folder.
+    """
+    # The names of the files a run writes whole: the forecasts file, the
+    # manifest, a final model before its name is known, and a month model
+    # (_month_file's "<kind>-<YYYY-MM>-<first 16 hex digits of its key>.joblib")
+    own = {config.MODEL_PREDICTIONS_FILENAME, config.MODEL_MANIFEST_FILENAME,
+           *(f"{kind}.joblib" for kind in config.MODEL_KINDS)}
+    month_model = re.compile(
+        "(?:" + "|".join(re.escape(kind) for kind in config.MODEL_KINDS) + ")"
+        r"-[0-9]{4}-[0-9]{2}-[0-9a-f]{16}\.joblib")
+    for path in folder.glob(".*.tmp"):
+        match = _TEMPORARY_NAME.fullmatch(path.name)
+        if (match is None or match["pid"].startswith("0") or not path.is_file()
+                or (match["name"] not in own
+                    and month_model.fullmatch(match["name"]) is None)):
+            continue
+        number = int(match["pid"])
+        if number == os.getpid():
+            continue
+        if _process_has_ended(number):
+            with contextlib.suppress(OSError):
+                path.unlink()
+                logger.info("Model training: removed %s, left by a run that was stopped",
+                            path.name)
+
+
+@contextlib.contextmanager
+def _models_folder_lock(out_dir: Path):
+    """
+    Hold the models folder for one training run, or refuse at once if another run holds it.
+
+    Two runs writing one folder at once would each replace the forecasts
+    file and the manifest with their own, so one run's manifest entries
+    could be lost. The lock is an flock on _LOCK_NAME in the folder, taken
+    without waiting and given back when the block ends (or the process
+    does).
+
+    Args:
+        out_dir (Path): The models folder (it must exist).
+
+    Yields:
+        None: While the lock is held.
+
+    Raises:
+        ModelLabError: If another training run holds the folder.
+    """
+    path = out_dir / _LOCK_NAME
+    handle = path.open("ab")
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ModelLabError(f"another training run is writing {out_dir} (it holds "
+                                f"{path.name}); run again once it has finished") from None
+        yield
+    finally:
+        handle.close()
+
+
+def _sha256_of(path: Path) -> str:
+    """
+    The SHA-256 of a file's bytes, read in pieces.
+
+    Args:
+        path (Path): The file.
+
+    Returns:
+        str: 64 lower-case hex digits.
+    """
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _fsync(path: Path) -> None:
+    """
+    Make sure a file's bytes are on the disk before it is renamed into place.
+
+    Args:
+        path (Path): The file.
+    """
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def _month_file(out_dir: Path, kind: str, month: date, key: str) -> Path:
+    """
+    Where a month's model is kept.
+
+    Args:
+        out_dir (Path): The models folder.
+        kind (str): The kind.
+        month (date): The month's first day.
+        key (str): The model's key.
+
+    Returns:
+        Path: out_dir / config.MODEL_WALK_FORWARD_DIRNAME /
+            "<kind>-<YYYY-MM>-<first 16 hex digits of key>.joblib".
+    """
+    return (out_dir / config.MODEL_WALK_FORWARD_DIRNAME
+            / f"{kind}-{_month_text(month)}-{key[:16]}.joblib")
+
+
+def _dump(payload: dict, target: Path) -> str:
+    """
+    Write a model file whole: to a temporary name beside it, then renamed over it.
+
+    Args:
+        payload (dict): What the file holds.
+        target (Path): Where it goes.
+
+    Returns:
+        str: The file's SHA-256.
+    """
+    import joblib
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        joblib.dump(payload, temporary)
+        _fsync(temporary)
+        digest = _sha256_of(temporary)
+        os.replace(temporary, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise
+    return digest
+
+
+def _load_month_model(path: Path, kind: str, key: str) -> dict | None:
+    """
+    Load a kept month model's file, when it is one of this format, kind and key.
+
+    Args:
+        path (Path): The month model's file.
+        kind (str): The kind it must hold.
+        key (str): The key it must hold.
+
+    Returns:
+        dict | None: What the file holds: "model" (the fitted model) and
+            "trained_at" among the rest. Returns None if the file is
+            missing, cannot be read, or holds another format, kind or key.
+    """
+    import joblib
+    try:
+        payload = joblib.load(path)
+    except Exception as exc:
+        logger.info("Model training: cannot read %s (%s); training it again", path.name,
+                    _one_line(exc))
+        return None
+    if not (isinstance(payload, dict) and payload.get("format") == config.MODEL_FILE_FORMAT
+            and payload.get("kind") == kind and payload.get("key") == key
+            and payload.get("model") is not None):
+        return None
+    return payload
+
+
+def _final_file_name(kind: str, trained_at: datetime, digest: str) -> str:
+    """
+    Name a final model file by config.MODEL_FILE_PATTERN, and check the name.
+
+    Args:
+        kind (str): The kind.
+        trained_at (datetime): When it was trained, in UTC.
+        digest (str): The file's SHA-256.
+
+    Returns:
+        str: "<kind>-<YYYYMMDDTHHMMSSZ>-<first 8 hex digits of digest>.joblib".
+
+    Raises:
+        ModelLabError: If the name does not match config.MODEL_FILE_PATTERN
+            with this kind and digest, or config.ModelPin refuses it.
+    """
+    name = f"{kind}-{trained_at.astimezone(UTC):%Y%m%dT%H%M%SZ}-{digest[:8]}.joblib"
+    match = config.MODEL_FILE_PATTERN.fullmatch(name)
+    if match is None or match["kind"] != kind or match["prefix"] != digest[:8]:
+        raise ModelLabError(f"the final model file name {name!r} does not match "
+                            "config.MODEL_FILE_PATTERN")
+    try:
+        # A live run names its model by a pin; every file written here must be one it can name
+        config.ModelPin(kind=kind, file=name, digest=digest)
+    except ValueError as exc:
+        raise ModelLabError(f"a model pin cannot name {name!r} ({exc})") from exc
+    return name
+
+
+def _write_final_model(out_dir: Path, kind: str, payload: dict, trained_at: datetime
+                       ) -> tuple[str, str]:
+    """
+    Write a kind's final model file, named by its moment and the SHA-256 of its bytes.
+
+    The payload is written to a temporary name in the models folder, its
+    bytes are hashed, and it is renamed to its final name in one step.
+
+    Args:
+        out_dir (Path): The models folder.
+        kind (str): The kind.
+        payload (dict): What the file holds.
+        trained_at (datetime): When it was trained, in UTC.
+
+    Returns:
+        tuple[str, str]: The file's bare name and its SHA-256.
+    """
+    import joblib
+    temporary = out_dir / f".{kind}.joblib.{os.getpid()}.tmp"
+    try:
+        joblib.dump(payload, temporary)
+        _fsync(temporary)
+        digest = _sha256_of(temporary)
+        name = _final_file_name(kind, trained_at, digest)
+        os.replace(temporary, out_dir / name)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise
+    return name, digest
+
+
+def _add_to_manifest(out_dir: Path, entries: list[config.ModelEntry]) -> Path:
+    """
+    Add final model files' entries to the models folder's manifest, keeping every entry it holds.
+
+    The manifest (config.MODEL_MANIFEST_FILENAME) is a JSON object
+    {"format": config.MODEL_MANIFEST_FORMAT, "models": [entry, ...]}, each
+    entry config.model_entry_to_json's object, oldest first. An entry is
+    added only when no entry names the same file and digest. It is written
+    to a temporary file and renamed over the old one in one step. A
+    manifest that cannot be read, or is not of this format, is first moved
+    aside under a name no file has, "<name>.unreadable-<UTC time>-<process
+    id>" (with "-2", "-3", ... after it when that is taken), so no earlier
+    unreadable copy is ever written over, and a new
+    one is started, with one WARNING; when it cannot be moved aside,
+    nothing is written and the run fails, so its entries are never lost.
+
+    Args:
+        out_dir (Path): The models folder.
+        entries (list[config.ModelEntry]): The entries to add.
+
+    Returns:
+        Path: The manifest's path.
+
+    Raises:
+        ModelLabError: If an unreadable manifest cannot be moved aside.
+    """
+    target = out_dir / config.MODEL_MANIFEST_FILENAME
+    listed: list = []
+    if target.exists():
+        try:
+            held = json.loads(target.read_text(encoding="utf-8"))
+            if not (isinstance(held, dict) and held.get("format") == config.MODEL_MANIFEST_FORMAT
+                    and isinstance(held.get("models"), list)):
+                raise ValueError("it is not a model manifest of this format")
+            listed = held["models"]
+        except (OSError, ValueError, RecursionError) as exc:
+            stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{os.getpid()}"
+            aside = target.with_name(f"{target.name}.unreadable-{stamp}")
+            number = 1
+            # A name no earlier copy has (the folder's lock keeps other runs out)
+            while aside.exists() or aside.is_symlink():
+                number += 1
+                aside = target.with_name(f"{target.name}.unreadable-{stamp}-{number}")
+            try:
+                os.replace(target, aside)
+            except OSError as moved:
+                raise ModelLabError(f"the manifest {target} cannot be read ({_one_line(exc)}) "
+                                    f"and cannot be moved aside ({_one_line(moved)}), so no "
+                                    "entry was added") from moved
+            logger.warning("Model training: the manifest %s cannot be read (%s); it is kept as "
+                           "%s and a new one is started", target, _one_line(exc), aside.name)
+            listed = []
+    present = {(entry.get("file"), entry.get("digest")) for entry in listed
+               if isinstance(entry, dict)}
+    added = False
+    for entry in entries:
+        if (entry.file, entry.digest) not in present:
+            # The one form of a manifest entry
+            listed.append(config.model_entry_to_json(entry))
+            present.add((entry.file, entry.digest))
+            added = True
+    if added or not target.exists():
+        temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        try:
+            temporary.write_text(json.dumps({"format": config.MODEL_MANIFEST_FORMAT,
+                                             "models": listed}, indent=1) + "\n",
+                                 encoding="utf-8")
+            _fsync(temporary)
+            os.replace(temporary, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+            raise
+    return target
+
+
+# ── The forecasts file ─────────────────────────────────────────────────────────
+
+def _predictions_format(path: Path) -> str | None:
+    """
+    Read a forecasts file's format, without changing it.
+
+    Args:
+        path (Path): The file.
+
+    Returns:
+        str | None: Its meta table's format. Returns None if the file
+            cannot be opened or read, or has no format row.
+    """
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?",
+                           (_PREDICTIONS_META_FORMAT,)).fetchone()
+        return None if row is None else str(row[0])
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _start_predictions(out_dir: Path) -> tuple[sqlite3.Connection, Path, bool]:
+    """
+    Start building the forecasts file: a temporary copy of the old one, or a new file.
+
+    The old file is copied when it is a forecasts file of this format, so
+    its kept forecasts and month records carry over; its test_rows table is
+    renamed old_test_rows, for comparing each row's fingerprint, and a new,
+    empty test_rows is made. Otherwise the build starts from empty tables.
+    SQLite's journal is off: on any failure the whole temporary file is
+    thrown away.
+
+    Args:
+        out_dir (Path): The models folder.
+
+    Returns:
+        tuple[sqlite3.Connection, Path, bool]: The connection, the
+            temporary file, and whether the old file was carried over.
+    """
+    target = out_dir / config.MODEL_PREDICTIONS_FILENAME
+    temporary = out_dir / f".{target.name}.{os.getpid()}.tmp"
+    with contextlib.suppress(FileNotFoundError):
+        temporary.unlink()
+    carried = False
+    if target.is_file():
+        if _predictions_format(target) == config.MODEL_PREDICTIONS_FORMAT:
+            shutil.copyfile(target, temporary)
+            carried = True
+        else:
+            logger.info("Model training: %s is not a forecasts file of format %s; it is built "
+                        "again from nothing", target, config.MODEL_PREDICTIONS_FORMAT)
+    conn = sqlite3.connect(temporary)
+    conn.execute("PRAGMA journal_mode = OFF")
+    conn.execute("PRAGMA synchronous = OFF")
+    if carried:
+        conn.execute("DROP TABLE IF EXISTS old_test_rows")
+        conn.execute("ALTER TABLE test_rows RENAME TO old_test_rows")
+    else:
+        for statement in _PREDICTIONS_TABLES:
+            conn.execute(statement)
+        conn.execute(_TEST_ROWS_TABLE.replace("CREATE TABLE test_rows",
+                                              "CREATE TABLE old_test_rows"))
+    conn.execute(_TEST_ROWS_TABLE)
+    conn.commit()
+    return conn, temporary, carried
+
+
+def _open_predictions(predictions_file: Path | str) -> sqlite3.Connection:
+    """
+    Open a forecasts file for reading only, after checking its format.
+
+    Args:
+        predictions_file (Path | str): The file.
+
+    Returns:
+        sqlite3.Connection: A read-only connection; the caller closes it.
+
+    Raises:
+        ModelLabError: If the file is missing or not a forecasts file of
+            config.MODEL_PREDICTIONS_FORMAT.
+    """
+    path = Path(predictions_file)
+    if not path.is_file():
+        raise ModelLabError(f"no forecasts file at {path}")
+    found = _predictions_format(path)
+    if found != config.MODEL_PREDICTIONS_FORMAT:
+        raise ModelLabError(f"{path} is not a forecasts file of format "
+                            f"{config.MODEL_PREDICTIONS_FORMAT} (it holds {found!r})")
+    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+
+
+def daily_forecasts(predictions_file: Path | str, kind: str) -> dict[tuple[str, str, int], float]:
+    """
+    Read one kind's forecasts at each day's checkpoint hour, for every modelled pair of the database.
+
+    The rows are the hourly row (buyable or not) of every modelled pair
+    (every pair but the impossible ones, A YES with B NO) at each day's
+    9am Pacific checkpoint (config.SCHEDULED_RUN) from the first tested
+    month to the last day of data, each forecast by the model of the month
+    it falls in; the database's pairs include those whose later deadline is
+    still too recent to be a test pair, which no tested model learned from.
+    It is for the backtest's model replays, to read a held or new pair's
+    forecast for a day; no backtest reads it yet.
+
+    Args:
+        predictions_file (Path | str): The forecasts file a training run wrote.
+        kind (str): One of config.MODEL_KINDS.
+
+    Returns:
+        dict[tuple[str, str, int], float]: (ticker A, ticker B, the hour in
+            Unix seconds) -> the forecast, tickers as the pair database
+            orders them (A the earlier stated deadline); {} for a kind with
+            no forecasts.
+
+    Raises:
+        ModelLabError: If the file is missing or not a forecasts file of this format.
+    """
+    conn = _open_predictions(predictions_file)
+    try:
+        return {(a, b, int(ts)): float(p) for a, b, ts, p in conn.execute(
+            "SELECT f.ticker_a, f.ticker_b, f.ts, f.p FROM forecasts AS f "
+            "JOIN test_rows AS t ON t.ticker_a = f.ticker_a AND t.ticker_b = f.ticker_b "
+            "AND t.ts = f.ts WHERE f.kind = ? AND t.daily = 1", (kind,))}
+    finally:
+        conn.close()
+
+
+def scored_rows(predictions_file: Path | str, kind: str, start_ts: int, row_set: str
+                ) -> ScoredRows:
+    """
+    Read one kind's forecasts for the test hours from a moment on, with what the scores need.
+
+    The rows are test hours only: buyable hours of test pairs (pairs whose
+    later stated deadline plus config.MODEL_LABEL_SETTLE_DAYS is on or
+    before the last day of data), in the tested months, each forecast by
+    its own month's model. Row set "all" gives the scores' fixed-rate
+    sample of them (every one unless a month has more than
+    config.MODEL_TEST_SAMPLE_ROWS); "monday" gives every one at a Monday
+    9am Pacific checkpoint hour. Each comes with its pair's outcome, its
+    break-even, its event group and its four asks as the database holds
+    them, so the saved settings' own forecast can be worked out on the same
+    rows without reading the database again.
+
+    Args:
+        predictions_file (Path | str): The forecasts file a training run wrote.
+        kind (str): One of config.MODEL_KINDS.
+        start_ts (int): The first hour to read, in Unix seconds (a From
+            month's first moment).
+        row_set (str): "all" or "monday" (config.MODEL_ROW_SETS).
+
+    Returns:
+        ScoredRows: The rows, in (ticker A, ticker B, hour) order; empty
+            arrays when there are none.
+
+    Raises:
+        ValueError: If row_set is not one of config.MODEL_ROW_SETS.
+        ModelLabError: If the file is missing or not a forecasts file of this format.
+    """
+    if row_set not in config.MODEL_ROW_SETS:
+        raise ValueError(f"row_set must be one of {config.MODEL_ROW_SETS}, got {row_set!r}")
+    which = "t.sampled = 1" if row_set == _ROW_SET_ALL else "t.monday = 1"
+    conn = _open_predictions(predictions_file)
+    try:
+        rows = conn.execute(
+            f"""SELECT f.ticker_a, f.ticker_b, f.ts, f.p, t.pair_paid, t.break_even,
+  t.event_group, t.a_yes_ask, t.a_no_ask, t.b_yes_ask, t.b_no_ask
+FROM forecasts AS f
+JOIN test_rows AS t ON t.ticker_a = f.ticker_a AND t.ticker_b = f.ticker_b AND t.ts = f.ts
+WHERE f.kind = ? AND t.test = 1 AND {which} AND f.ts >= ?
+ORDER BY f.ticker_a, f.ticker_b, f.ts""", (kind, int(start_ts))).fetchall()
+    finally:
+        conn.close()
+    pair_number: dict[tuple[str, str], int] = {}
+    group_number: dict[str, int] = {}
+    pair = np.array([pair_number.setdefault((row[0], row[1]), len(pair_number)) for row in rows],
+                    dtype=np.int64)
+    group = np.array([group_number.setdefault(row[6], len(group_number)) for row in rows],
+                     dtype=np.int64)
+
+    def column(place: int) -> np.ndarray:
+        """One column of the rows as float64, NaN where empty."""
+        return np.array([np.nan if row[place] is None else row[place] for row in rows],
+                        dtype=np.float64)
+
+    return ScoredRows(
+        tickers=tuple(pair_number), groups=tuple(group_number), pair=pair,
+        ts=np.array([row[2] for row in rows], dtype=np.int64), p=column(3),
+        paid=np.array([row[4] for row in rows], dtype=np.int8), break_even=column(5),
+        group=group,
+        asks=(np.stack([column(place) for place in range(7, 11)], axis=1) if rows
+              else np.zeros((0, 4), dtype=np.float64)))
+
+
+# ── One month's scored rows ────────────────────────────────────────────────────
+
+@dataclass
+class _MonthRows:
+    """
+    The rows a tested month's model forecasts: its test hours and its daily checkpoint hours.
+
+    Every array has one entry per row, sorted by (pair, hour).
+
+    Attributes:
+        month (date): The month's first day.
+        pair (np.ndarray): int64: the row's pair.
+        ts (np.ndarray): int64: its hour.
+        inputs (np.ndarray): float32: its full model input columns.
+        break_even (np.ndarray): float64: its break-even price (NaN for none).
+        buyable (np.ndarray): bool: whether the pair could be bought then.
+        asks (np.ndarray): float64 (rows x 4): the four asks (_ASK_COLUMNS).
+        test (np.ndarray): bool: a buyable hour of a test pair.
+        daily (np.ndarray): bool: a daily checkpoint hour.
+        monday (np.ndarray): bool: a Monday checkpoint hour.
+        sampled (np.ndarray): bool: a test hour in the scores' sample.
+        digest (list[str]): Each row's fingerprint.
+    """
+    month: date
+    pair: np.ndarray
+    ts: np.ndarray
+    inputs: np.ndarray
+    break_even: np.ndarray
+    buyable: np.ndarray
+    asks: np.ndarray
+    test: np.ndarray
+    daily: np.ndarray
+    monday: np.ndarray
+    sampled: np.ndarray
+    digest: list[str]
+
+
+def _checkpoints(first: date, last: date) -> list[tuple[int, bool]]:
+    """
+    Each day's checkpoint hour from one day to another: config.SCHEDULED_RUN's time, 9am Pacific.
+
+    The hour is the scheduler's own clock rule (SCHEDULED_RUN.instant), so
+    it follows the clock changes: 16:00 UTC in summer time and 17:00 UTC in
+    winter time.
+
+    Args:
+        first (date): The first day.
+        last (date): The last day, included.
+
+    Returns:
+        list[tuple[int, bool]]: (the hour in Unix seconds, whether the day
+            is the schedule's weekday, Monday), one per day.
+    """
+    schedule = config.SCHEDULED_RUN
+    out = []
+    day = first
+    while day <= last:
+        # The scheduler's own rule for the day's run moment, so the hours match its clock
+        out.append((int(schedule.instant(day).timestamp()), day.weekday() == schedule.weekday))
+        day += timedelta(days=1)
+    return out
+
+
+def _month_rows(conn: sqlite3.Connection, db: _Database, month: date, test_pair: np.ndarray,
+                constants: _Constants) -> _MonthRows:
+    """
+    Read a tested month's rows: every test hour, and every pair's daily checkpoint hours.
+
+    Test hours are the buyable hours in the month of test pairs; checkpoint
+    hours are each day's 9am Pacific hour in the month, up to the last day
+    of data, of every modelled pair open then, buyable or not. A row that is
+    both is held once with both flags. The scores' sample is the test hours
+    whose row_draw is below min(1, test_sample_rows / the month's test hours).
+
+    Args:
+        conn (sqlite3.Connection): The pair database, read-only.
+        db (_Database): The database's facts.
+        month (date): The month's first day.
+        test_pair (np.ndarray): bool by pair: whether it is a test pair.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        _MonthRows: The rows.
+    """
+    start_ts = _utc_ts(month)
+    end_ts = _utc_ts(_next_month(month))
+    pair_parts, ts_parts, snapshot_parts = [], [], []
+    overlapping = np.flatnonzero(test_pair & (db.first_ts < end_ts) & (db.last_ts >= start_ts))
+    for index in overlapping:
+        ts, snapshots = _pair_rows(conn, int(db.pair_id[index]), start_ts=start_ts,
+                                   end_ts=end_ts)
+        if len(ts):
+            pair_parts.append(np.full(len(ts), index, dtype=np.int64))
+            ts_parts.append(ts)
+            snapshot_parts.append(snapshots)
+    test_count = sum(len(part) for part in ts_parts)
+    last_day = min(_next_month(month) - timedelta(days=1), db.data_through)
+    checkpoints = _checkpoints(month, last_day)
+    monday_hours = {ts for ts, monday in checkpoints if monday}
+    if checkpoints:
+        hours = [ts for ts, _ in checkpoints]
+        number = {int(pair_id): index for index, pair_id in enumerate(db.pair_id)}
+        # Every pair's row at those hours, found through the time index
+        found = conn.execute(
+            f"SELECT pair_id, ts, {_snapshot_select()} FROM snapshots "
+            f"WHERE ts IN ({', '.join('?' * len(hours))})", hours).fetchall()
+        found = [row for row in found if int(row[0]) in number]
+        if found:
+            values = np.array([row[1:] for row in found], dtype=np.float64)
+            pair_parts.append(np.array([number[int(row[0])] for row in found], dtype=np.int64))
+            ts_parts.append(values[:, 0].astype(np.int64))
+            snapshot_parts.append(values[:, 1:])
+    width = len(pair_features.SNAPSHOT_COLUMNS)
+    pair = np.concatenate(pair_parts) if pair_parts else np.zeros(0, dtype=np.int64)
+    ts = np.concatenate(ts_parts) if ts_parts else np.zeros(0, dtype=np.int64)
+    snapshots = (np.concatenate(snapshot_parts) if snapshot_parts
+                 else np.zeros((0, width), dtype=np.float64))
+    is_test = np.zeros(len(pair), dtype=bool)
+    is_test[:test_count] = True
+    # One row per (pair, hour): a checkpoint row that is also a test row is
+    # kept once, as the test row, with the checkpoint flags set
+    order = np.lexsort((~is_test, ts, pair))
+    pair, ts, snapshots, is_test = pair[order], ts[order], snapshots[order], is_test[order]
+    first = np.ones(len(pair), dtype=bool)
+    if len(pair) > 1:
+        first[1:] = (pair[1:] != pair[:-1]) | (ts[1:] != ts[:-1])
+    pair, ts, snapshots, is_test = pair[first], ts[first], snapshots[first], is_test[first]
+    checkpoint_hours = {hour for hour, _ in checkpoints}
+    daily = np.array([int(hour) in checkpoint_hours for hour in ts], dtype=bool)
+    monday = np.array([int(hour) in monday_hours for hour in ts], dtype=bool)
+    rate = min(1.0, constants.test_sample_rows / test_count) if test_count else 1.0
+    sampled = np.zeros(len(pair), dtype=bool)
+    for place in np.flatnonzero(is_test):
+        index = int(pair[place])
+        sampled[place] = row_draw(db.ticker_a[index], db.ticker_b[index], int(ts[place])) < rate
+    column = {name: place for place, name in enumerate(pair_features.SNAPSHOT_COLUMNS)}
+    return _MonthRows(
+        month=month, pair=pair, ts=ts, inputs=_inputs(db, pair, snapshots),
+        break_even=snapshots[:, column[_BREAK_EVEN_COLUMN]].copy(),
+        buyable=snapshots[:, column[_BUYABLE_COLUMN]] > 0.5,
+        asks=snapshots[:, [column[name] for name in _ASK_COLUMNS]].copy(),
+        test=is_test, daily=daily, monday=monday, sampled=sampled,
+        digest=_row_digests(db, pair, snapshots))
+
+
+def _nullable(value: float) -> float | None:
+    """
+    A float as SQLite should store it: None (NULL) for NaN.
+
+    Args:
+        value (float): The value.
+
+    Returns:
+        float | None: The value, or None when it is not a number.
+    """
+    value = float(value)
+    return None if math.isnan(value) else value
+
+
+def _store_month_rows(pconn: sqlite3.Connection, db: _Database, rows: _MonthRows,
+                      kinds: Iterable[str]) -> None:
+    """
+    Write a month's rows into test_rows, and drop every kept forecast of a row that changed.
+
+    A row whose fingerprint differs from the one the old file held for the
+    same pair and hour has its forecasts of every kind deleted, so it is
+    forecast again.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        db (_Database): The database's facts.
+        rows (_MonthRows): The month's rows.
+        kinds (Iterable[str]): Every kind whose forecasts may be kept.
+    """
+    month = _month_text(rows.month)
+    pconn.executemany(
+        "INSERT INTO test_rows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ((db.ticker_a[int(index)], db.ticker_b[int(index)], int(ts), month,
+          db.groups[int(db.group[int(index)])], int(db.paid[int(index)]),
+          _nullable(break_even), int(buyable), int(daily), int(monday), int(test), int(sampled),
+          *(_nullable(ask) for ask in asks), digest)
+         for index, ts, break_even, buyable, daily, monday, test, sampled, asks, digest in zip(
+             rows.pair, rows.ts, rows.break_even, rows.buyable, rows.daily, rows.monday,
+             rows.test, rows.sampled, rows.asks, rows.digest, strict=True)))
+    old = {(a, b, int(ts)): digest for a, b, ts, digest in pconn.execute(
+        "SELECT ticker_a, ticker_b, ts, row_digest FROM old_test_rows WHERE month = ?", (month,))}
+    changed = [(db.ticker_a[int(index)], db.ticker_b[int(index)], int(ts))
+               for index, ts, digest in zip(rows.pair, rows.ts, rows.digest, strict=True)
+               if old.get((db.ticker_a[int(index)], db.ticker_b[int(index)], int(ts)),
+                          digest) != digest]
+    for kind in kinds:
+        pconn.executemany(
+            "DELETE FROM forecasts WHERE kind = ? AND ticker_a = ? AND ticker_b = ? AND ts = ?",
+            ((kind, *key) for key in changed))
+
+
+def _unscored(pconn: sqlite3.Connection, db: _Database, rows: _MonthRows, kind: str, key: str
+              ) -> np.ndarray:
+    """
+    Find a month's rows that hold no forecast of a kind made by the month model of a given key.
+
+    A forecast made under another key (an earlier model of the month) does
+    not count: the row is forecast again, and the old forecast replaced.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        db (_Database): The database's facts.
+        rows (_MonthRows): The month's rows.
+        kind (str): The kind.
+        key (str): The month model's key.
+
+    Returns:
+        np.ndarray: int64 places in rows of the rows with no such forecast.
+    """
+    have = {(a, b, int(ts)) for a, b, ts in pconn.execute(
+        "SELECT t.ticker_a, t.ticker_b, t.ts FROM test_rows AS t WHERE t.month = ? AND EXISTS "
+        "(SELECT 1 FROM forecasts AS f WHERE f.kind = ? AND f.key = ? "
+        "AND f.ticker_a = t.ticker_a AND f.ticker_b = t.ticker_b AND f.ts = t.ts)",
+        (_month_text(rows.month), kind, key))}
+    return np.array([place for place, (index, ts) in enumerate(zip(rows.pair, rows.ts,
+                                                                    strict=True))
+                     if (db.ticker_a[int(index)], db.ticker_b[int(index)], int(ts)) not in have],
+                    dtype=np.int64)
+
+
+def _store_forecasts(pconn: sqlite3.Connection, db: _Database, rows: _MonthRows,
+                     places: np.ndarray, kind: str, key: str, p: np.ndarray) -> None:
+    """
+    Keep forecasts of a month's rows, each with its kind and its month model's key.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        db (_Database): The database's facts.
+        rows (_MonthRows): The month's rows.
+        places (np.ndarray): int64 places in rows of the rows forecast.
+        kind (str): The kind.
+        key (str): The month model's key.
+        p (np.ndarray): float64 forecasts, one per place.
+    """
+    pconn.executemany(
+        "INSERT OR REPLACE INTO forecasts VALUES (?, ?, ?, ?, ?, ?)",
+        ((kind, db.ticker_a[int(rows.pair[place])], db.ticker_b[int(rows.pair[place])],
+          int(rows.ts[place]), float(value), key)
+         for place, value in zip(places, p, strict=True)))
+
+
+# ── The run ────────────────────────────────────────────────────────────────────
+
+def _one_line(exc: BaseException) -> str:
+    """
+    Name an error in one line of plain text.
+
+    Args:
+        exc (BaseException): The error.
+
+    Returns:
+        str: "<its class>: <the first line of its message>", non-ASCII
+            characters written as escapes.
+    """
+    text = str(exc).strip().splitlines()
+    message = f"{type(exc).__name__}: {text[0]}" if text else type(exc).__name__
+    return message.encode("ascii", "backslashreplace").decode("ascii")
+
+
+@contextlib.contextmanager
+def _logging_to(log_file: Path):
+    """
+    Send this module's log lines to a file (as well as wherever they already go) while a run lasts.
+
+    Args:
+        log_file (Path): The log file, added to.
+
+    Yields:
+        None.
+    """
+    handler = logging.FileHandler(log_file, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+        logger.setLevel(level)
+
+
+def _not_trained_reason(kind: str, why: str) -> str:
+    """
+    Say in plain words why a kind has no results.
+
+    Args:
+        kind (str): The kind.
+        why (str): Why, starting in lower case.
+
+    Returns:
+        str: "The <name> model was not trained: <why>."
+    """
+    return f"The {config.MODEL_NAMES[kind]} model was not trained: {why.rstrip('.')}."
+
+
+def _history_and_calibration(pconn: sqlite3.Connection, kind: str, months: list[date],
+                             records: dict[date, tuple[int, int, int, bool]],
+                             constants: _Constants
+                             ) -> tuple[tuple, tuple, dict[str, float | None], int]:
+    """
+    Score a kind's tested months on their sampled test hours, and cut them into calibration slices.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        kind (str): The kind.
+        months (list[date]): The tested months.
+        records (dict[date, tuple[int, int, int, bool]]): Month ->
+            (training pairs, training events, calibration events, calibrated).
+        constants (_Constants): The run's constants.
+
+    Returns:
+        tuple: (history entries, calibration slices, the scores over every
+            month's hours together, how many hours those count).
+    """
+    rows = pconn.execute(
+        "SELECT t.month, f.p, t.pair_paid, t.break_even, t.event_group FROM forecasts AS f "
+        "JOIN test_rows AS t ON t.ticker_a = f.ticker_a AND t.ticker_b = f.ticker_b "
+        "AND t.ts = f.ts WHERE f.kind = ? AND t.test = 1 AND t.sampled = 1", (kind,)).fetchall()
+    month = np.array([row[0] for row in rows], dtype=object)
+    p = np.array([row[1] for row in rows], dtype=np.float64)
+    paid = np.array([row[2] for row in rows], dtype=bool)
+    break_even = np.array([np.nan if row[3] is None else row[3] for row in rows],
+                          dtype=np.float64)
+    _, group = np.unique(np.array([row[4] for row in rows], dtype=object), return_inverse=True)
+    group = group.astype(np.int64)
+    buy = would_buy(p, break_even)
+    history = []
+    for start in months:
+        here = month == _month_text(start)
+        scores = _point_scores(p[here], paid[here], buy[here])
+        training_pairs, training_events, calibration_events, calibrated = records[start]
+        history.append((start, scores["accuracy_ratio"], scores["brier_score"],
+                        int(here.sum()), training_pairs, training_events, calibration_events,
+                        calibrated))
+    slices = []
+    if len(p):
+        order = np.argsort(p, kind="stable")
+        for part in np.array_split(order, min(constants.calibration_bins, len(p))):
+            slices.append((float(p[part].mean()), float(paid[part].mean()), int(len(part)),
+                           int(len(np.unique(group[part])))))
+    return tuple(history), tuple(slices), _point_scores(p, paid, buy), int(len(p))
+
+
+def _entry_check(pconn: sqlite3.Connection, kind: str) -> dict:
+    """
+    Work out a kind's hourly first-buy check from its first buys and the test rows.
+
+    Its pairs are the test pairs with a test hour. "monday_eligible" are
+    those with an hourly row, buyable or not, at some Monday 9am Pacific
+    checkpoint of the tested months (the pairs open at a checkpoint the
+    backtest's replays look at), and "short_lived" the rest.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        kind (str): The kind.
+
+    Returns:
+        dict: {"all", "monday_eligible", "short_lived"} -> {"pairs",
+            "events", "bought", "bought_events", "paid", "mean_p"}.
+    """
+    # Each test pair with a test hour, and whether it has a row (buyable or
+    # not) at some Monday checkpoint of the tested months: the pairs open
+    # when the replays look for a trade
+    pairs = pconn.execute(
+        "SELECT ticker_a, ticker_b, MAX(event_group), MAX(pair_paid), MAX(monday) "
+        "FROM test_rows GROUP BY ticker_a, ticker_b HAVING MAX(test) = 1").fetchall()
+    bought = {(a, b): float(p) for a, b, p in pconn.execute(
+        "SELECT ticker_a, ticker_b, p FROM first_buys WHERE kind = ?", (kind,))}
+    parts = {}
+    for name, keep in (("all", lambda monday: True),
+                       ("monday_eligible", lambda monday: bool(monday)),
+                       ("short_lived", lambda monday: not monday)):
+        chosen = [row for row in pairs if keep(row[4])]
+        bought_rows = [row for row in chosen if (row[0], row[1]) in bought]
+        forecasts = [bought[(row[0], row[1])] for row in bought_rows]
+        parts[name] = {
+            "pairs": len(chosen), "events": len({row[2] for row in chosen}),
+            "bought": len(bought_rows), "bought_events": len({row[2] for row in bought_rows}),
+            "paid": sum(1 for row in bought_rows if row[3] == 1),
+            "mean_p": float(np.mean(forecasts)) if forecasts else None}
+    return parts
+
+
+def _finish_predictions(pconn: sqlite3.Connection, months: list[date], db: _Database,
+                        trained_at: datetime, kinds: Iterable[str]) -> None:
+    """
+    Make the forecasts file agree with this run: drop what no longer applies, and list first buys.
+
+    It removes everything of a kind with no results this run (its month
+    records, forecasts and final model record), the month records of months
+    no longer tested, every forecast whose row is no longer listed or whose
+    key is not its month model's key, and the old rows; then lists each
+    kind's first buys afresh from the forecasts, and writes the meta values.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file being built.
+        months (list[date]): The tested months.
+        db (_Database): The database's facts.
+        trained_at (datetime): When the run started.
+        kinds (Iterable[str]): The kinds with results this run (a final model).
+    """
+    kept = list(kinds)
+    for table in ("months", "forecasts", "finals"):
+        pconn.execute(f"DELETE FROM {table} WHERE kind NOT IN ({', '.join('?' * len(kept))})",
+                      kept)
+    tested = [_month_text(month) for month in months]
+    pconn.execute(f"DELETE FROM months WHERE month NOT IN ({', '.join('?' * len(tested))})",
+                  tested)
+    pconn.execute(
+        "DELETE FROM forecasts WHERE NOT EXISTS (SELECT 1 FROM test_rows AS t "
+        "JOIN months AS m ON m.month = t.month WHERE t.ticker_a = forecasts.ticker_a "
+        "AND t.ticker_b = forecasts.ticker_b AND t.ts = forecasts.ts "
+        "AND m.kind = forecasts.kind AND m.key = forecasts.key)")
+    pconn.execute("DROP TABLE old_test_rows")
+    pconn.execute("DELETE FROM first_buys")
+    # SQLite gives a MIN() query's other columns from the row the minimum
+    # came from: each pair's first test hour that would buy, its forecast
+    # and its model's key
+    pconn.execute(
+        "INSERT INTO first_buys (kind, ticker_a, ticker_b, ts, p, key) "
+        "SELECT f.kind, f.ticker_a, f.ticker_b, MIN(f.ts), f.p, f.key FROM forecasts AS f "
+        "JOIN test_rows AS t ON t.ticker_a = f.ticker_a AND t.ticker_b = f.ticker_b "
+        "AND t.ts = f.ts WHERE t.test = 1 AND t.break_even IS NOT NULL "
+        "AND f.p > t.break_even + ? GROUP BY f.kind, f.ticker_a, f.ticker_b",
+        (config.PRICE_EPSILON,))
+    meta = {_PREDICTIONS_META_FORMAT: config.MODEL_PREDICTIONS_FORMAT,
+            _PREDICTIONS_META_DATA_THROUGH: db.data_through.isoformat(),
+            _PREDICTIONS_META_BUILT_AT: db.built_at,
+            _PREDICTIONS_META_TRAINED_AT: trained_at.strftime(config.MODEL_MOMENT_FORMAT)}
+    pconn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta.items())
+
+
+def _train(db_file: Path, out_dir: Path, *, log_file: Path, constants: _Constants
+           ) -> TrainingRun:
+    """
+    train's body, with the constants handed in (see train).
+
+    Args:
+        db_file (Path): The pair database.
+        out_dir (Path): The models folder.
+        log_file (Path): The log file.
+        constants (_Constants): The constants to train with.
+
+    Returns:
+        TrainingRun: What the run did and found.
+    """
+    started = time.monotonic()
+    trained_at = datetime.now(UTC).replace(microsecond=0)
+    with _logging_to(log_file):
+        try:
+            return _train_logged(db_file, out_dir, constants, started, trained_at)
+        except BaseException as exc:
+            logger.error("Model training failed after %.0f s: %s\n%s",
+                         time.monotonic() - started, _one_line(exc), traceback.format_exc())
+            raise
+
+
+def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: float,
+                  trained_at: datetime) -> TrainingRun:
+    """
+    Run the training, logging as it goes (train's steps; see the module's docstring).
+
+    Args:
+        db_file (Path): The pair database.
+        out_dir (Path): The models folder.
+        constants (_Constants): The constants to train with.
+        started (float): time.monotonic() when the run started.
+        trained_at (datetime): When the run started, in UTC.
+
+    Returns:
+        TrainingRun: What the run did and found.
+    """
+    # The pair database, read-only: refused unless it is one of this format
+    conn = pair_db.open_read_only(db_file)
+    with contextlib.ExitStack() as held:
+        held.callback(conn.close)
+        db = _read_database(conn, Path(db_file))
+        months, why_none = _tested_months(db, constants)
+        logger.info("Model training: reading %s (data through %s, %d pairs on %d event "
+                    "groups); %s", db_file, db.data_through.isoformat(), len(db.pair_id),
+                    len(db.groups),
+                    (f"testing {len(months)} months, {_month_text(months[0])} to "
+                     f"{_month_text(months[-1])}") if months else f"nothing to test: {why_none}")
+        if not months:
+            return _empty_run(db, out_dir, trained_at, started,
+                              {kind: _not_trained_reason(kind, why_none)
+                               for kind in config.MODEL_KINDS})
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # One training run at a time writes the folder, from here to the manifest
+        held.enter_context(_models_folder_lock(out_dir))
+        walk_forward = out_dir / config.MODEL_WALK_FORWARD_DIRNAME
+        walk_forward.mkdir(exist_ok=True)
+        for folder in (out_dir, walk_forward):
+            _remove_dead_temporaries(folder)
+        not_trained = {kind: _not_trained_reason(kind, f"its library could not be loaded "
+                                                 f"({why})")
+                       for kind, why in _libraries_missing(config.MODEL_KINDS).items()}
+        # The library versions every model's key and file record
+        versions = config.installed_model_libraries()
+        pconn, temporary, carried = _start_predictions(out_dir)
+        try:
+            run = _walk_forward(conn, pconn, db, months, out_dir, constants, versions,
+                                not_trained)
+            _finish_predictions(pconn, months, db, trained_at, run["finals"])
+            pconn.commit()
+            parts = _results(pconn, db, months, run)
+            pconn.close()
+            _fsync(temporary)
+            predictions = out_dir / config.MODEL_PREDICTIONS_FILENAME
+            os.replace(temporary, predictions)
+        except BaseException:
+            pconn.close()
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+            raise
+        manifest = _add_to_manifest(out_dir, parts["entries"])
+    # The process's peak memory, for the log and the results
+    peak = memory_use.peak_rss_mib()
+    seconds = time.monotonic() - started
+    logger.info("Model training finished in %.0f s; peak memory %s; trained %s; manifest %s",
+                seconds, "not reported" if peak is None else f"{peak:.0f} MiB",
+                ", ".join(config.MODEL_NAMES[kind] for kind in parts["trained"]) or "nothing",
+                manifest)
+    # ModelResults ties its first month and its pairs left out to the views,
+    # and has no view when no kind was trained: both are then empty
+    any_trained = bool(parts["trained"])
+    return TrainingRun(
+        entry_check=parts["entry_check"], calibration=parts["calibration"],
+        importance=parts["importance"], history=parts["history"],
+        settle_dropped=run["settle_dropped"] if any_trained else {},
+        first_month=months[0] if any_trained else None,
+        data_through=db.data_through, trained_at=trained_at,
+        final_models=parts["final_models"], not_trained=run["not_trained"], out_dir=out_dir,
+        predictions_file=predictions, tested_months=tuple(months),
+        months_trained={kind: tuple(value) for kind, value in run["trained"].items()},
+        months_reused={kind: tuple(value) for kind, value in run["reused"].items()},
+        rows_scored=dict(run["scored"]), finals_trained=tuple(run["finals_trained"]),
+        seconds=seconds, peak_mib=peak)
+
+
+def _empty_run(db: _Database, out_dir: Path, trained_at: datetime, started: float,
+               not_trained: dict[str, str]) -> TrainingRun:
+    """
+    The run's result when no month could be tested: every kind not trained, nothing written.
+
+    Args:
+        db (_Database): The database's facts.
+        out_dir (Path): The models folder.
+        trained_at (datetime): When the run started.
+        started (float): time.monotonic() when it started.
+        not_trained (dict[str, str]): Kind -> reason.
+
+    Returns:
+        TrainingRun: Empty tables, no final models.
+    """
+    # The process's peak memory, for the log and the results
+    peak = memory_use.peak_rss_mib()
+    seconds = time.monotonic() - started
+    logger.info("Model training finished in %.0f s; nothing was trained", seconds)
+    return TrainingRun(
+        entry_check={}, calibration={}, importance={}, history={}, settle_dropped={},
+        first_month=None, data_through=db.data_through, trained_at=trained_at,
+        final_models=(), not_trained=dict(not_trained), out_dir=out_dir, predictions_file=None,
+        seconds=seconds, peak_mib=peak)
+
+
+def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Database,
+                  months: list[date], out_dir: Path, constants: _Constants,
+                  versions: dict[str, str], not_trained: dict[str, str]) -> dict:
+    """
+    Train or reuse each tested month's model of each kind, forecast its rows, then the final models.
+
+    Args:
+        conn (sqlite3.Connection): The pair database, read-only.
+        pconn (sqlite3.Connection): The forecasts file being built.
+        db (_Database): The database's facts.
+        months (list[date]): The tested months.
+        out_dir (Path): The models folder.
+        constants (_Constants): The run's constants.
+        versions (dict[str, str]): The installed library versions.
+        not_trained (dict[str, str]): Kind -> reason, for kinds that cannot
+            train; kinds that fail are added.
+
+    Returns:
+        dict: "not_trained", "settle_dropped", "records" (kind -> month ->
+            (training pairs, events, calibration events, calibrated)),
+            "versions", "scores" (kind -> _history_and_calibration's four
+            parts), "trained", "reused", "scored" (by kind with a final
+            model), "finals" (_final_models' dict) and "finals_trained".
+    """
+    test_pair = db.deadline_b + constants.settle_days <= db.data_through.toordinal()
+    active = [kind for kind in config.MODEL_KINDS if kind not in not_trained]
+    trained = {kind: [] for kind in active}
+    reused = {kind: [] for kind in active}
+    scored = dict.fromkeys(active, 0)
+    records: dict[str, dict[date, tuple[int, int, int, bool]]] = {kind: {} for kind in active}
+    settle_dropped: dict[date, dict[str, int]] = {}
+    draws: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    old_months = {(kind, month): (key, stamp) for kind, month, key, stamp in pconn.execute(
+        "SELECT kind, month, key, trained_at FROM months")}
+    for month in months:
+        rows = _month_rows(conn, db, month, test_pair, constants)
+        _store_month_rows(pconn, db, rows, config.MODEL_KINDS)
+        plan = _plan(db, month, constants)
+        settle_dropped[month] = dict(plan.dropped)
+        try:
+            training = _training_set(conn, db, plan, constants, draws)
+        except _Untrainable as exc:
+            for kind in active:
+                not_trained[kind] = _not_trained_reason(
+                    kind, f"the training rows of {_month_text(month)} cannot be fitted ({exc})")
+            active = []
+            break
+        for kind in list(active):
+            began = time.monotonic()
+            key = _model_key(kind, _month_text(month), training, constants, versions)
+            path = _month_file(out_dir, kind, month, key)
+            old_key, old_stamp = old_months.get((kind, _month_text(month)), (None, None))
+            model = None
+            status = "reused"
+            places = np.zeros(0, dtype=np.int64)
+            stamp = old_stamp if old_key == key else None
+            if path.is_file():
+                places = _unscored(pconn, db, rows, kind, key)
+                if len(places) or stamp is None:
+                    # The kept model is read only when it has rows to forecast,
+                    # or when this file does not yet say when it was trained
+                    payload = _load_month_model(path, kind, key)
+                    if payload is None:
+                        status = "trained"
+                    else:
+                        model = payload["model"]
+                        stamp = stamp or str(payload.get("trained_at") or "") or None
+            else:
+                status = "trained"
+            warned = 0
+            try:
+                if status == "trained":
+                    model, warned = _fit(kind, training, constants)
+                    stamp = datetime.now(UTC).strftime(config.MODEL_MOMENT_FORMAT)
+                    _dump({"format": config.MODEL_FILE_FORMAT, "kind": kind,
+                           "month": _month_text(month), "key": key, "model": model,
+                           "columns": list(training.plan.columns), "trained_at": stamp,
+                           "calibrated": training.calibrated, "versions": versions}, path)
+                    if old_key is not None and old_key != key:
+                        pconn.execute("DELETE FROM forecasts WHERE kind = ? AND key = ?",
+                                      (kind, old_key))
+                    places = np.arange(len(rows.pair), dtype=np.int64)
+                if len(places):
+                    p = _forecast(model, rows.inputs[places][:, training.plan.column_index])
+                    _store_forecasts(pconn, db, rows, places, kind, key, p)
+            except Exception as exc:
+                not_trained[kind] = _not_trained_reason(
+                    kind, f"its training failed in {_month_text(month)} ({_one_line(exc)})")
+                logger.warning("Model training: %s %s failed: %s", config.MODEL_NAMES[kind],
+                               _month_text(month), _one_line(exc))
+                active.remove(kind)
+                continue
+            scored[kind] += int(len(places))
+            (trained if status == "trained" else reused)[kind].append(month)
+            calibration_events = training.plan.calibration_events if training.calibrated else 0
+            records[kind][month] = (int(len(plan.pairs)), plan.events, calibration_events,
+                                    training.calibrated)
+            pconn.execute(
+                "INSERT OR REPLACE INTO months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (kind, _month_text(month), key, path.name,
+                 stamp or datetime.now(UTC).strftime(config.MODEL_MOMENT_FORMAT),
+                 int(len(plan.pairs)), plan.events, calibration_events,
+                 int(training.calibrated), int(len(training.paid)),
+                 json.dumps(list(training.plan.columns))))
+            logger.info("Model training: %s %s %s: %d pairs on %d event groups, %d rows, "
+                        "calibrated %s, %d rows forecast, %.1f s%s",
+                        config.MODEL_NAMES[kind], _month_text(month), status, len(plan.pairs),
+                        plan.events, len(training.paid),
+                        "yes" if training.calibrated else f"no ({training.why_uncalibrated})",
+                        len(places), time.monotonic() - began,
+                        f"; {warned} warnings from the library" if warned else "")
+        pconn.commit()
+        del rows, training
+    # Each kind's months scored on their sampled test hours, before the final
+    # models, whose files hold them
+    scores = {kind: _history_and_calibration(pconn, kind, months, records[kind], constants)
+              for kind in active}
+    finals, finals_trained = _final_models(
+        conn, pconn, db, out_dir, active, constants, versions, not_trained, draws,
+        {kind: scores[kind][0] for kind in active})
+    return {"not_trained": not_trained, "settle_dropped": settle_dropped, "records": records,
+            "versions": versions, "scores": scores,
+            "trained": {kind: trained[kind] for kind in trained if kind in finals},
+            "reused": {kind: reused[kind] for kind in reused if kind in finals},
+            "scored": {kind: scored[kind] for kind in scored if kind in finals},
+            "finals": finals, "finals_trained": finals_trained}
+
+
+def _history_json(history: tuple) -> str:
+    """
+    Write a kind's month-by-month scores as JSON, as its final model file and the finals table hold them.
+
+    Args:
+        history (tuple): The kind's history entries (TrainingRun.history).
+
+    Returns:
+        str: A JSON list of [month (YYYY-MM-DD), accuracy ratio, Brier
+            score, rows, training pairs, training events, calibration
+            events, calibrated], one per tested month.
+    """
+    return json.dumps([[entry[0].isoformat(), *entry[1:]] for entry in history])
+
+
+def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Database,
+                  out_dir: Path, kinds: list[str], constants: _Constants,
+                  versions: dict[str, str], not_trained: dict[str, str],
+                  draws: dict[int, tuple[np.ndarray, np.ndarray]],
+                  histories: dict[str, tuple]) -> tuple[dict, list[str]]:
+    """
+    Build or reuse each kind's final model: learned from every pair known by the day after the data.
+
+    It is built exactly as a month's model, with the cutoff the day after
+    the last day of data, and its file also holds its kind's
+    month-by-month scores. A kind's earlier final file is reused when its
+    key, the last day of data and those scores are unchanged and the file's
+    bytes still match its SHA-256; otherwise a new file is written.
+
+    Args:
+        conn (sqlite3.Connection): The pair database, read-only.
+        pconn (sqlite3.Connection): The forecasts file being built.
+        db (_Database): The database's facts.
+        out_dir (Path): The models folder.
+        kinds (list[str]): The kinds still training.
+        constants (_Constants): The run's constants.
+        versions (dict[str, str]): The installed library versions.
+        not_trained (dict[str, str]): Kind -> reason; kinds that fail are added.
+        draws (dict): The run's kept row draws (_training_set).
+        histories (dict[str, tuple]): Each kind's history entries
+            (TrainingRun.history), which its file holds.
+
+    Returns:
+        tuple[dict, list[str]]: kind -> {"file", "digest", "trained_at",
+            "importance", "training": (pairs, events, calibration events,
+            calibrated)}, and the kinds whose file this run wrote.
+    """
+    if not kinds:
+        return {}, []
+    plan = _plan(db, db.data_through + timedelta(days=1), constants)
+    if not _passes_gate(plan, constants):
+        for kind in kinds:
+            not_trained[kind] = _not_trained_reason(
+                kind, f"its final model would learn from only {len(plan.pairs)} pairs on "
+                      f"{plan.events} event groups")
+        return {}, []
+    try:
+        training = _training_set(conn, db, plan, constants, draws)
+    except _Untrainable as exc:
+        for kind in kinds:
+            not_trained[kind] = _not_trained_reason(kind, f"its final model cannot be fitted "
+                                                    f"({exc})")
+        return {}, []
+    label = f"{_FINAL_LABEL} {db.data_through.isoformat()}"
+    prior = {kind: (key, file, digest, stamp, through, history, importance)
+             for kind, key, file, digest, stamp, through, history, importance in pconn.execute(
+                 "SELECT kind, key, file, digest, trained_at, data_through, history, "
+                 "importance FROM finals")}
+    calibration_events = plan.calibration_events if training.calibrated else 0
+    facts = (int(len(plan.pairs)), plan.events, calibration_events, training.calibrated)
+    finals: dict = {}
+    written: list[str] = []
+    for kind in kinds:
+        began = time.monotonic()
+        key = _model_key(kind, label, training, constants, versions)
+        history = _history_json(histories[kind])
+        held = prior.get(kind)
+        if (held is not None and held[0] == key and held[4] == db.data_through.isoformat()
+                and held[5] == history and (out_dir / held[1]).is_file()
+                and _sha256_of(out_dir / held[1]) == held[2]):
+            finals[kind] = {"file": held[1], "digest": held[2],
+                            "trained_at": datetime.strptime(held[3], config.MODEL_MOMENT_FORMAT
+                                                            ).replace(tzinfo=UTC),
+                            "importance": tuple((str(name), float(weight))
+                                                for name, weight in json.loads(held[6])),
+                            "training": facts}
+            logger.info("Model training: %s final model reused: %s", config.MODEL_NAMES[kind],
+                        held[1])
+            continue
+        try:
+            model, warned = _fit(kind, training, constants)
+            importance = _importance(kind, model, training, constants)
+            stamp = datetime.now(UTC).replace(microsecond=0)
+            payload = {"format": config.MODEL_FILE_FORMAT, "kind": kind, "model": model,
+                       "columns": list(training.plan.columns),
+                       "onehot": {name: db.onehot_map[name] for name in training.plan.columns
+                                  if name in db.onehot_map},
+                       "pair_data_format": config.PAIR_DATA_FORMAT,
+                       "trained_at": stamp.strftime(config.MODEL_MOMENT_FORMAT),
+                       "data_through": db.data_through.isoformat(), "versions": versions,
+                       "key": key, "training_pairs": facts[0], "training_events": facts[1],
+                       "calibration_events": facts[2], "calibrated": facts[3],
+                       "history": json.loads(history)}
+            name, digest = _write_final_model(out_dir, kind, payload, stamp)
+        except Exception as exc:
+            not_trained[kind] = _not_trained_reason(
+                kind, f"its final model's training failed ({_one_line(exc)})")
+            logger.warning("Model training: %s final model failed: %s",
+                           config.MODEL_NAMES[kind], _one_line(exc))
+            continue
+        pconn.execute("INSERT OR REPLACE INTO finals VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                      (kind, key, name, digest, stamp.strftime(config.MODEL_MOMENT_FORMAT),
+                       db.data_through.isoformat(), history,
+                       json.dumps([list(item) for item in importance])))
+        finals[kind] = {"file": name, "digest": digest, "trained_at": stamp,
+                        "importance": importance, "training": facts}
+        written.append(kind)
+        logger.info("Model training: %s final model trained: %s (%d pairs on %d event groups, "
+                    "%d rows, calibrated %s, %.1f s%s)", config.MODEL_NAMES[kind], name,
+                    facts[0], facts[1], len(training.paid), "yes" if facts[3] else "no",
+                    time.monotonic() - began,
+                    f"; {warned} warnings from the library" if warned else "")
+    return finals, written
+
+
+def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: dict) -> dict:
+    """
+    Work out the per-kind tables, the final model tuples and the manifest entries of a run.
+
+    A kind has results only when its final model exists; its walk-forward
+    scores are the history of its months.
+
+    Args:
+        pconn (sqlite3.Connection): The forecasts file, complete.
+        db (_Database): The database's facts.
+        months (list[date]): The tested months.
+        run (dict): What _walk_forward returned.
+
+    Returns:
+        dict: "entry_check", "calibration", "importance", "history",
+            "final_models", "entries" (manifest entries) and "trained" (the
+            trained kinds, in config.MODEL_KINDS order).
+    """
+    finals = run["finals"]
+    trained = [kind for kind in config.MODEL_KINDS if kind in finals]
+    out = {"entry_check": {}, "calibration": {}, "importance": {}, "history": {},
+           "final_models": (), "entries": [], "trained": trained}
+    final_models = []
+    for kind in trained:
+        history, slices, pooled, hours = run["scores"][kind]
+        out["history"][kind] = history
+        if slices:
+            out["calibration"][kind] = slices
+        if finals[kind]["importance"]:
+            out["importance"][kind] = finals[kind]["importance"]
+        out["entry_check"][kind] = _entry_check(pconn, kind)
+        final = finals[kind]
+        final_models.append((kind, final["file"], final["digest"], final["trained_at"],
+                             db.data_through))
+        pairs, events, calibration_events, calibrated = final["training"]
+        # The file's entry in the manifest, in config's one form of it
+        out["entries"].append(config.ModelEntry(
+            kind=kind, file=final["file"], digest=final["digest"],
+            trained_at=final["trained_at"], data_through=db.data_through,
+            versions=tuple(run["versions"].items()),
+            tested_months=len(months), first_month=months[0],
+            accuracy_ratio=pooled["accuracy_ratio"], brier_score=pooled["brier_score"],
+            test_hours=hours, training_pairs=pairs, training_events=events,
+            calibration_events=calibration_events, calibrated=calibrated))
+    out["final_models"] = tuple(final_models)
+    return out
+
+
+def train(db_file: Path | str, out_dir: Path | str, *, log_file: Path | str) -> TrainingRun:
+    """
+    Train and test the four kinds of model on a pair database, in this process.
+
+    Reads the database read-only (pair_db.open_read_only), works out the
+    tested months, then for each month and kind trains the month's model (or
+    reuses the one an earlier run kept, while its key is unchanged) and
+    forecasts the month's test hours and daily checkpoint hours; then builds
+    or reuses each kind's final model and adds new final files to the
+    manifest. It writes into out_dir (made when missing): the month models
+    (config.MODEL_WALK_FORWARD_DIRNAME), the final model files, the
+    manifest and the forecasts file. When no month passes the gate it
+    writes nothing and every kind goes to not_trained. Before its first
+    write it takes the folder's lock (an flock, so a second run writing
+    the same folder refuses at once) and removes the temporary files a
+    stopped run left there. A kind whose library
+    cannot be loaded, or whose fit fails, goes to not_trained with the
+    reason, and the others go on. The constants are config's MODEL_* values
+    as they are when it is called.
+
+    Its log lines (logger "kalshi_betting.model_lab", plain text) go to
+    log_file too while it runs: the start (the database, its last day of
+    data and the tested months), one line for each tested month and kind
+    (trained or reused, its pairs, event groups and rows, whether it was
+    calibrated, the rows forecast and the seconds), each final model, and
+    the finish (seconds, peak memory and the manifest's path) or the failure
+    with its traceback.
+
+    Args:
+        db_file (Path | str): The pair database (config.PAIR_DATA_FILE for a real run).
+        out_dir (Path | str): The models folder (config.MODELS_DIR for a real run).
+        log_file (Path | str): The log file (config.MODEL_LAB_LOG_FILE for
+            a real run), added to.
+
+    Returns:
+        TrainingRun: What the run did and found.
+
+    Raises:
+        pair_db.PairDataError: If the database cannot be opened or is not a
+            pair database of this format.
+        ModelLabError: If its input columns are not laid out as
+            pair_features lists them, another training run is writing
+            out_dir, or an unreadable manifest cannot be moved aside.
+        ValueError: If a training constant in config is out of its range.
+        OSError, sqlite3.Error: If a file cannot be read or written; the old
+            forecasts file and manifest are then left as they were.
+    """
+    return _train(Path(db_file), Path(out_dir), log_file=Path(log_file),
+                  constants=_constants_now())
+
+
+def _train_child(sender: Any, db_file: str, out_dir: str, log_file: str,
+                 constants: _Constants) -> None:
+    """
+    Run one training in the training process, and send back its result or why it failed.
+
+    Args:
+        sender (Any): The pipe end the result goes back on.
+        db_file (str): The pair database.
+        out_dir (str): The models folder.
+        log_file (str): The log file.
+        constants (_Constants): The calling process's constants.
+    """
+    try:
+        outcome = ("run", _train(Path(db_file), Path(out_dir), log_file=Path(log_file),
+                                 constants=constants))
+    except BaseException as exc:
+        outcome = ("failed", _one_line(exc))
+    try:
+        sender.send(outcome)
+    finally:
+        sender.close()
+
+
+def train_in_process(db_file: Path | str, out_dir: Path | str, *, log_file: Path | str
+                     ) -> TrainingRun | str:
+    """
+    Run train() in a fresh process and wait for it, so its memory is given back when it ends.
+
+    The training process is started with the "spawn" method (a new Python
+    interpreter, sharing nothing with this one). It trains with the MODEL_*
+    training constants this process reads from config now (_Constants),
+    handed over whole; every other config value it reads for itself, from
+    config.py as it is on disk, so a value patched only in this process
+    does not reach it. Its result comes back through a pipe. The backtest
+    run does not call it yet.
+
+    Args:
+        db_file (Path | str): The pair database.
+        out_dir (Path | str): The models folder.
+        log_file (Path | str): The log file, added to.
+
+    Returns:
+        TrainingRun | str: The run, or one line saying why there is none
+            (the error train raised, or how the process ended without
+            sending a result, such as a kill).
+    """
+    constants = _constants_now()
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(target=_train_child, name="model-lab",
+                              args=(sender, str(db_file), str(out_dir), str(log_file),
+                                    constants))
+    process.start()
+    sender.close()
+    try:
+        outcome = receiver.recv()
+    except EOFError:
+        outcome = None
+    finally:
+        receiver.close()
+    process.join()
+    if outcome is None:
+        return (f"the training process ended (exit code {process.exitcode}) before it sent "
+                f"its result")
+    status, value = outcome
+    if status == "run":
+        return value
+    return f"the training failed: {value}"
+
+
+# ── The command line ───────────────────────────────────────────────────────────
+
+def _show_pins() -> int:
+    """
+    Print, for each kind, the newest final model file that passes the model check, as a --model argument.
+
+    Reads the manifest of the folder a live run in model mode would read
+    (config.read_model_manifest, config.MODELS_DIR as it is now) and checks
+    each kind's files, newest first, with config.check_model_pin until one
+    passes. That one is printed as a ready main.py argument,
+    --model='<config.model_pin_to_json's object as JSON>'. A kind with no
+    file that passes is named, with what is wrong with its newest file. A
+    last line says that every live run refuses model mode for now, so the
+    arguments are for later.
+
+    Returns:
+        int: 0 when at least one kind has a file that passes, else 1.
+    """
+    # The manifest read into entries: newest first, damaged entries skipped
+    entries = config.read_model_manifest()
+    print(f"The newest model file of each kind that passes the model check, in "
+          f"{config.MODELS_DIR}:")
+    found = 0
+    for kind in config.MODEL_KINDS:
+        name = config.MODEL_NAMES[kind]
+        listed = [entry for entry in entries if entry.kind == kind]
+        if not listed:
+            print(f"{name}: none (the manifest lists no {name} model file)")
+            continue
+        newest_problem = None
+        for entry in listed:
+            pin = config.ModelPin(kind=entry.kind, file=entry.file, digest=entry.digest)
+            # The model check: the file's bytes, its manifest entry and the library versions
+            problem = config.check_model_pin(pin)
+            if problem is None:
+                print(f"{name}, trained {entry.trained_at:%Y-%m-%d %H:%M:%S} UTC on data "
+                      f"through {entry.data_through.isoformat()}:")
+                # The pin's one JSON form, quoted for a shell
+                print("--model=" + shlex.quote(json.dumps(config.model_pin_to_json(pin))))
+                found += 1
+                break
+            if newest_problem is None:
+                newest_problem = problem
+        else:
+            print(f"{name}: none passes the model check (the newest: {newest_problem})")
+    print("Every live run refuses model mode for now (main.py exits 2 with --model), so these "
+          "arguments are for later.")
+    return 0 if found else 1
+
+
+def _print_run(run: TrainingRun, log_file: Path, *, show_pins_hint: bool) -> None:
+    """
+    Print what a training run did: its tested months, each kind's final model, and its files.
+
+    Args:
+        run (TrainingRun): The run.
+        log_file (Path): Its log file.
+        show_pins_hint (bool): Whether to say how to print the --model
+            arguments (only when the run wrote to config.MODELS_DIR, the
+            folder --show-pins reads).
+    """
+    months = run.tested_months
+    if months:
+        print(f"Tested months: {_month_text(months[0])} to {_month_text(months[-1])} "
+              f"({len(months)} months)")
+    else:
+        print("Tested months: none")
+    files = {kind: file for kind, file, *_ in run.final_models}
+    for kind in config.MODEL_KINDS:
+        if kind in files:
+            how = "trained" if kind in run.finals_trained else "kept from an earlier run"
+            print(f"{config.MODEL_NAMES[kind]}: {run.out_dir / files[kind]} ({how})")
+        else:
+            print(run.not_trained.get(kind, f"The {config.MODEL_NAMES[kind]} model was not "
+                                            "trained."))
+    if run.predictions_file is not None:
+        print(f"Forecasts: {run.predictions_file}")
+    manifest = run.out_dir / config.MODEL_MANIFEST_FILENAME
+    if manifest.exists():
+        print(f"Manifest: {manifest}")
+    print(f"Log: {log_file}")
+    memory = f", peak memory {run.peak_mib:,.0f} MiB" if run.peak_mib is not None else ""
+    print(f"Finished in {run.seconds:,.0f} s{memory}")
+    if show_pins_hint and run.final_models:
+        print("python3 -m kalshi_betting.model_lab --show-pins prints each kind's newest model "
+              "file that passes the model check as a --model argument")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """
+    Train the models from the pair database already on disk, or print the model pins: the command line.
+
+    python3 -m kalshi_betting.model_lab [--db PATH] [--out DIR] trains in
+    this process (train) from the pair database (--db, default
+    config.PAIR_DATA_FILE) into the models folder (--out, default
+    config.MODELS_DIR), sends no request to Kalshi, logs to
+    config.MODEL_LAB_LOG_FILE (read when it runs; added to) and to the
+    terminal (stderr), and prints what it did. --out may name a folder
+    anywhere, as the caller chooses. --show-pins trains nothing: it prints
+    each kind's newest final model in config.MODELS_DIR that passes
+    config.check_model_pin, as a ready --model argument, and names the
+    kinds with none; it takes neither --db nor --out, since it checks the
+    folder a live run in model mode would read (config.MODELS_DIR). Options
+    must be spelled in full.
+
+    Args:
+        argv (list[str] | None): The arguments; None reads sys.argv.
+
+    Returns:
+        int: 0 when the training left at least one kind's final model (or,
+            with --show-pins, when at least one kind has a file that
+            passes); 1 when it left none, or failed (one line on stderr;
+            the log has the details). A usage error exits 2 (argparse).
+    """
+    parser = argparse.ArgumentParser(
+        prog="python3 -m kalshi_betting.model_lab", allow_abbrev=False,
+        description="Train and test the four kinds of model on the pair database already on "
+                    "disk, month by month, and build each kind's final model. Sends no "
+                    "request to Kalshi.")
+    parser.add_argument("--db", type=Path, default=None,
+                        help="the pair database to train on (default: pair_data.sqlite in "
+                             "the repository root)")
+    parser.add_argument("--out", type=Path, default=None,
+                        help="the models folder to write (default: models/ in the "
+                             "repository root)")
+    parser.add_argument("--show-pins", action="store_true",
+                        help="train nothing; print each kind's newest model file in models/ "
+                             "that passes the model check, as a --model argument")
+    args = parser.parse_args(argv)
+    if args.show_pins:
+        if args.db is not None or args.out is not None:
+            parser.error("--show-pins checks the models folder a live run in model mode would "
+                         "read (models/ in the repository root), so it takes neither --db nor "
+                         "--out")
+        return _show_pins()
+    db_file = args.db if args.db is not None else config.PAIR_DATA_FILE
+    out_dir = args.out if args.out is not None else config.MODELS_DIR
+    log_file = Path(config.MODEL_LAB_LOG_FILE)
+    console = logging.StreamHandler(sys.stderr)
+    console.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(console)
+    try:
+        run = train(db_file, out_dir, log_file=log_file)
+    except Exception as exc:
+        print(f"model_lab: the training failed: {_one_line(exc)} ({log_file} has the details)",
+              file=sys.stderr)
+        return 1
+    finally:
+        logger.removeHandler(console)
+    _print_run(run, log_file, show_pins_hint=args.out is None)
+    return 0 if run.final_models else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -15,7 +15,7 @@ Dependencies:
     No project imports. Imported by _http.py, auth.py, scanner.py, strategy.py,
     trader.py, reporter.py, historical.py, backtester.py, dashboard.py,
     backtest.py, seller.py, scheduler.py, treasury.py, run_lock.py,
-    depth_model.py, live_portfolio.py, pair_features.py, pair_db.py and main.py — plus three standalone, human-run tools kept deliberately
+    depth_model.py, live_portfolio.py, pair_features.py, pair_db.py, model_lab.py and main.py — plus three standalone, human-run tools kept deliberately
     outside the pipeline's import graph: the verification CLI (see
     CLAUDE.md's pipeline-isolation rule), defaults_server.py, the local pages
     that save the live defaults and start live trading runs with them, and
@@ -71,6 +71,21 @@ Notes:
     (model_interval_discount), and quotes_held is the one test that a
     pair's quotes have not moved more than MODEL_MAX_QUOTE_DRIFT since the
     model scored it. Every live run refuses model mode for now.
+    The model training's constants (MODELS_DIR and the files in it,
+    MODEL_LABEL_SETTLE_DAYS, the gates, MODEL_PARAMS, MODEL_SEED and the
+    rest of the "Model training" block) live here too, read by model_lab.py,
+    with installed_model_libraries (the versions of Python and the model
+    libraries, read through importlib.metadata, standard library only) and
+    ModelEntry, a final model file's manifest entry, whose JSON form
+    model_entry_to_json gives and model_entry_from_obj reads.
+    read_model_manifest is the one reader that turns the models folder's
+    manifest into entries (newest first; a missing or damaged file gives
+    nothing and a damaged entry is skipped, never an error; model_lab's
+    writer reads the file only to add to it), and check_model_pin says
+    whether a pinned model file can be used: a regular file in MODELS_DIR,
+    not a link, whose SHA-256 is the pin's, listed in the manifest, trained
+    under the installed library versions. Both use the standard library only, so
+    the defaults server and the scheduler can call them.
     A saved file written by an older version, which held add_to_held_pairs,
     trim_to_kelly and trim_min_rise instead, is refused as
     LiveDefaultsOutdated, which carries what it reads as now (its proposal)
@@ -1517,10 +1532,12 @@ PAIR_DATA_INSERT_BATCH_ROWS = 5_000
 # draws yet (backtester.ModelResults, one ModelView per "From" month and row
 # set, and backtester.model_results_problems, the layout's one shape check). A
 # model here forecasts the chance that a time-series pair pays, from the pair
-# database's columns. The backtester reads all five constants below, so a
-# change to any of them, a page name included, changes the backtest's code
-# fingerprint: the next --dashboard-only then refuses the saved sweep until a
-# full backtest run saves a new one (or --accept-changed-simulator is passed).
+# database's columns. The backtester binds eight model constants by value:
+# the five below, MODEL_FILE_PATTERN, and MODEL_CALIBRATION_BINS and
+# MODEL_IMPORTANCE_TOP in the "Model training" block. A change to any of
+# them, a page name included, changes the backtest's code fingerprint: the
+# next --dashboard-only then refuses the saved sweep until a full backtest
+# run saves a new one (or --accept-changed-simulator is passed).
 # The four kinds of model, in the order every table and menu shows them: a
 # logistic regression ("logit"), a random forest, XGBoost (gradient-boosted
 # trees) and a small neural network. ModelResults names each kind by these
@@ -1601,6 +1618,158 @@ MODEL_FILE_PATTERN = re.compile(
 # check, so a held pair whose quotes moved further is not trimmed on that
 # score; nothing scores a pair for a purchase yet
 MODEL_MAX_QUOTE_DRIFT = 0.02
+
+# ── Model training (model_lab.py) ─────────────────────────────────────────────
+# model_lab.py trains the four kinds of model on the pair database and tests
+# them month by month ("walk-forward"): each tested month has its own model,
+# which learned only from pairs whose outcome was known before that month
+# began and is scored on that month's hours. A final model of each kind is
+# then built the same way from every pair known by the last day of data. No
+# backtest simulation and no live run reads the models yet.
+# The models folder's name, and the folder: PROJECT_ROOT / "models". It holds
+# each kind's final model files (MODEL_FILE_PATTERN), the list of them
+# (MODEL_MANIFEST_FILENAME), the kept forecasts (MODEL_PREDICTIONS_FILENAME)
+# and the month models (MODEL_WALK_FORWARD_DIRNAME). Read at call time
+# through this module's global, so tests can point it elsewhere
+MODELS_DIRNAME = "models"
+MODELS_DIR = PROJECT_ROOT / MODELS_DIRNAME
+# The folder, inside the models folder, that keeps each tested month's model
+# of each kind: "<kind>-<YYYY-MM>-<first 16 hex digits of its key>.joblib".
+# A later training run reuses a month's model while its key (a SHA-256 of
+# everything the model learned from and how) is unchanged. Nothing deletes
+# an old month's file: delete them by hand when they are no longer wanted
+MODEL_WALK_FORWARD_DIRNAME = "walk_forward"
+# The SQLite file, inside the models folder, of the forecasts training kept:
+# each tested month's model's forecast for every hour its test pairs could
+# be bought in that month, and for every pair's row at each day's 9am
+# Pacific checkpoint, with each row's facts beside it (its pair's outcome,
+# break-even price, event group and four asks). Outside model_lab's own
+# training, its two readers daily_forecasts and scored_rows are the only
+# code that reads its tables; no other module reads its SQL
+MODEL_PREDICTIONS_FILENAME = "predictions.sqlite"
+# The text the forecasts file's meta table holds under "format": a reader
+# refuses a file that holds any other, and a training run starts a new file
+# instead of reusing one. A change to its tables, or to what a value in them
+# means, needs a new text
+MODEL_PREDICTIONS_FORMAT = "model-predictions-v1"
+# The list of final model files, inside the models folder: a JSON object
+# holding MODEL_MANIFEST_FORMAT and one entry per final model file
+# (model_entry_to_json's object), oldest first. It only ever gains entries.
+# It says what was trained, for a page to show; a model file is always
+# checked against its own bytes (their SHA-256 fingerprint), never against
+# what this list says alone
+MODEL_MANIFEST_FILENAME = "manifest.json"
+MODEL_MANIFEST_FORMAT = "model-manifest-v1"
+# The text every model file model_lab writes (a final model or a month's
+# model) holds under "format", and part of every month model's key: a change
+# to what a model file holds needs a new text
+MODEL_FILE_FORMAT = "model-file-v1"
+# The log file a training run writes, in PROJECT_ROOT: when it started, one
+# line for each tested month and kind (trained or reused), and how it
+# finished or why it failed. model_lab's command line reads MODEL_LAB_LOG_FILE
+# when it runs, so tests can point it elsewhere
+MODEL_LAB_LOG_FILENAME = "kalshi_model_lab.log"
+MODEL_LAB_LOG_FILE = PROJECT_ROOT / MODEL_LAB_LOG_FILENAME
+# The days after contract B's stated deadline before a pair's outcome counts
+# as known: 14. A pair learns a month's model only when its later stated
+# deadline plus these days falls before the month began (and both contracts
+# had settled by then), and it is a test pair only when its later deadline
+# plus these days is on or before the last day of data. A YES settles as soon
+# as its event happens, but a NO only after its deadline has passed (half of
+# them within about 10 hours, 95% within about 5.5 days), so without these
+# days the newest pairs that paid on two NOs would be missing from training
+# and from the tests
+MODEL_LABEL_SETTLE_DAYS = 14
+# The most hourly rows one month's model learns from: 200,000. Each row is
+# kept or not by a fixed hash of its two tickers and its hour
+# (model_lab.row_draw) at one rate for the whole month, min(1, this / the
+# month's rows), so every row counts the same and a pair gives rows in
+# proportion to the hours it could be bought
+MODEL_TRAIN_MAX_ROWS = 200_000
+# The first tested month is the first whose model would learn from at least
+# 300 pairs on at least 100 event groups (pairs that share an event resolve
+# together, so the events are the real count of outcomes); every month after
+# it is tested too. With fewer, nothing is tested and no model is trained
+MODEL_MIN_TRAIN_PAIRS = 300
+MODEL_MIN_TRAIN_EVENTS = 100
+# A one-hot column (one Kalshi category or tag on one contract) is an input
+# of a month's model only when the pairs it learns from carry it on at least
+# 5 event groups: a column found on one event's pairs alone would let the
+# model learn that event's outcome
+MODEL_MIN_ONEHOT_EVENTS = 5
+# Calibration: each month's model learns from its older event groups and is
+# then calibrated (its forecasts mapped to how often pairs really paid) on
+# its newest ones, which it never learned from. The newest groups are kept
+# back until they hold at least 20% of the month's pairs and at least 30
+# groups; with too few groups the month's model learns from them all and is
+# not calibrated
+MODEL_CALIBRATION_SHARE = 0.20
+MODEL_MIN_CALIBRATION_EVENTS = 30
+# The seed every model and every random choice of training starts from (any
+# fixed number: changing it gives every month's model a new key)
+MODEL_SEED = 20_261_216
+# Each kind's settings, handed to its scikit-learn or XGBoost estimator as
+# keywords (the seed is MODEL_SEED's). A change to one gives every month's
+# model of that kind a new key, so each is trained and scored again:
+#   logit: a logistic regression (C is the inverse of its penalty on large
+#     weights; max_iter the most steps its solver takes), after empty values
+#     are filled with each column's median, with a "was empty" column for
+#     each column that has any, and every column is scaled
+#   random_forest: 200 decision trees at most 10 splits deep, each leaf
+#     holding at least 50 rows, on 4 threads, after the median fill
+#   xgboost: 300 rounds of gradient-boosted trees at most 5 splits deep, each
+#     round's step 0.05, each tree seeing 80% of the rows and 80% of the
+#     columns, on 4 threads (it reads empty values itself)
+#   neural_network: two hidden layers of 64 and 32 units with a penalty of
+#     0.001 on large weights, stopping when a tenth of its rows kept back stop
+#     improving, after the same fill and scaling as logit
+MODEL_PARAMS: dict[str, dict] = {
+    "logit": {"C": 1.0, "max_iter": 2_000},
+    "random_forest": {"n_estimators": 200, "max_depth": 10, "min_samples_leaf": 50,
+                      "n_jobs": 4},
+    "xgboost": {"n_estimators": 300, "max_depth": 5, "learning_rate": 0.05, "subsample": 0.8,
+                "colsample_bytree": 0.8, "tree_method": "hist", "n_jobs": 4},
+    "neural_network": {"hidden_layer_sizes": (64, 32), "alpha": 1e-3, "early_stopping": True},
+}
+# The most test hours of one tested month the forecast scores count:
+# 1,000,000. Every test hour's forecast is kept; when a month has more test
+# hours than this, the scores read only those whose row_draw is below
+# min(1, this / the month's test hours), the same rule as the training rows
+MODEL_TEST_SAMPLE_ROWS = 1_000_000
+# How many slices calibration cuts a kind's test hours into, lowest forecast
+# first, each about the same size: 10 (tenths). Each slice holds its mean
+# forecast and the share of its hours whose pair paid, the slices a Models
+# tab would show (no page draws one yet). The backtester binds it by value
+# (its shape check counts each kind's tenths), so a test patches
+# backtester's binding, and a change to it changes the backtest's code
+# fingerprint
+MODEL_CALIBRATION_BINS = 10
+# How many of a final model's heaviest input columns the results list: 20.
+# The backtester binds it by value (its shape check counts each kind's
+# columns), so a test patches backtester's binding, and a change to it
+# changes the backtest's code fingerprint
+MODEL_IMPORTANCE_TOP = 20
+# The neural network has no weights per column to read, so its importance is
+# measured by shuffling one column at a time and seeing how much its log loss
+# worsens (scikit-learn's permutation importance), on at most this many of
+# its calibration rows, each column shuffled this many times
+MODEL_PERMUTATION_ROWS = 10_000
+MODEL_PERMUTATION_REPEATS = 5
+# Each forecast score's range: the middle 90% of the score over 200
+# resamples, each drawing whole event groups (pairs on one event resolve
+# together, so a group is one draw). For speed a resample reads each group's
+# forecasts in 100 equal bins of chance, so a range's accuracy ratio is that
+# of the binned forecasts; the score itself is always worked out exactly
+MODEL_RANGE_LEVEL = 0.90
+MODEL_BOOTSTRAP_RESAMPLES = 200
+MODEL_METRIC_BINS = 100
+# The libraries a trained model depends on, by the name Python imports each
+# under: a model file records each one's installed version (with Python's own),
+# and a live run may use a model only while every version is the same
+# (installed_model_libraries reads them)
+MODEL_LIBRARIES: tuple[str, ...] = ("numpy", "scipy", "sklearn", "joblib", "xgboost")
+# What installed_model_libraries gives for a library that is not installed
+MODEL_LIBRARY_MISSING = "not installed"
 
 # Seconds the live dashboard waits on a silent connection before dropping it.
 # A file being sent (the backtest page can be hundreds of MB) is sent with no
@@ -5021,6 +5190,422 @@ def model_pin_from_json(text: str) -> ModelPin:
     except RecursionError as exc:
         raise ValueError("the model pin's text is nested too deeply to read") from exc
     return model_pin_from_obj(obj)
+
+
+# How a model's moments are written in model files and the manifest: a UTC
+# time to the second, YYYY-MM-DDTHH:MM:SSZ
+MODEL_MOMENT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def installed_model_libraries() -> dict[str, str]:
+    """
+    Read the installed version of Python and of each library a trained model depends on.
+
+    A trained model is a pickled scikit-learn or XGBoost object, which may
+    not load, or may forecast differently, under other versions of those
+    libraries. model_lab records these versions in every model file and in
+    its manifest entry, and a live run may use a model only while every
+    version here is the one it was trained under. This is the one reader of
+    them, so the training and every check read the same names. Each library
+    of MODEL_LIBRARIES is found by the name Python imports it under, mapped
+    to the package installed for it (importlib.metadata's
+    packages_distributions): XGBoost is the package "xgboost" on a Mac and
+    "xgboost-cpu" on Linux, and both give the version of the one installed.
+    Standard library only, so the defaults server and the scheduler can
+    call it.
+
+    Returns:
+        dict[str, str]: "python" -> its version (platform.python_version),
+            then each name of MODEL_LIBRARIES, in that order -> its installed
+            version, or MODEL_LIBRARY_MISSING when no installed package
+            provides it.
+    """
+    # Imported here, not with the module's other imports, so importing config
+    # (as every live run, the scheduler and the defaults server do) never
+    # loads the package-metadata reader
+    import importlib.metadata
+    import platform
+
+    found = {"python": platform.python_version()}
+    # Import name -> the installed packages that provide it (one, normally)
+    providers = importlib.metadata.packages_distributions()
+    for name in MODEL_LIBRARIES:
+        version = MODEL_LIBRARY_MISSING
+        for package in sorted(providers.get(name, ())):
+            try:
+                version = importlib.metadata.version(package)
+                break
+            except importlib.metadata.PackageNotFoundError:
+                continue
+        found[name] = version
+    return found
+
+
+@dataclass(frozen=True)
+class ModelEntry:
+    """
+    One final model file as the models folder's manifest lists it.
+
+    model_lab writes one entry for each final model file it trains (the
+    model each kind would trade with, learned from every pair known by the
+    last day of data), with what a page needs to show it: when it was
+    trained and on what data, the library versions it needs, how its kind
+    scored month by month, and what it learned from. The manifest is for
+    showing what was trained; a model file is always checked against its
+    own bytes, never against an entry alone. model_entry_to_json gives an
+    entry's JSON object, the form the manifest holds.
+
+    Attributes:
+        kind (str): Which kind of model: one of MODEL_KINDS.
+        file (str): The file's bare name in the models folder, of
+            MODEL_FILE_PATTERN's form.
+        digest (str): The SHA-256 of the file's bytes, as 64 lower-case hex digits.
+        trained_at (datetime): When the file was trained, in UTC (tzinfo
+            datetime.UTC), to the second, the moment its name carries.
+        data_through (date): The last day of data it learned from.
+        versions (tuple[tuple[str, str], ...]): (name, version) for Python
+            and each library it needs, in installed_model_libraries' order,
+            as they were when it was trained.
+        tested_months (int): How many months its kind was tested on, each
+            by that month's own model (0 or more).
+        first_month (date | None): The first tested month's first day; None
+            when no month was tested.
+        accuracy_ratio (float | None): 2 x AUC - 1 over every tested
+            month's test hours together, each scored by its own month's
+            model (-1 to 1; 0 is a coin flip); None when it cannot be worked
+            out (no hours, or only one outcome among them).
+        brier_score (float | None): The mean squared gap between forecast
+            and outcome over those same hours (0 to 1; 0 is perfect); None
+            with no hours.
+        test_hours (int): How many test hours those two scores count.
+        training_pairs (int): How many pairs the file learned from.
+        training_events (int): How many event groups those pairs are on.
+        calibration_events (int): How many of those groups were kept back
+            from its first fit to calibrate it; 0 when it was not calibrated.
+        calibrated (bool): Whether it was calibrated on those groups.
+    """
+    kind: str
+    file: str
+    digest: str
+    trained_at: datetime
+    data_through: date
+    versions: tuple[tuple[str, str], ...]
+    tested_months: int
+    first_month: date | None
+    accuracy_ratio: float | None
+    brier_score: float | None
+    test_hours: int
+    training_pairs: int
+    training_events: int
+    calibration_events: int
+    calibrated: bool
+
+
+def model_entry_to_json(entry: ModelEntry) -> dict:
+    """
+    Give a model file's manifest entry as the JSON object the manifest holds.
+
+    The one writer of an entry's form: model_lab adds each final model's
+    entry to the manifest through it. Times are written MODEL_MOMENT_FORMAT
+    and days YYYY-MM-DD, and the versions as an object of name -> version.
+
+    Args:
+        entry (ModelEntry): The entry.
+
+    Returns:
+        dict: {"kind", "file", "digest", "trained_at", "data_through",
+            "versions": {name: version, ...}, "scores": {"tested_months",
+            "first_month" (YYYY-MM-DD or None), "accuracy_ratio",
+            "brier_score", "test_hours"}, "training": {"pairs", "events",
+            "calibration_events", "calibrated"}}.
+    """
+    return {
+        "kind": entry.kind, "file": entry.file, "digest": entry.digest,
+        "trained_at": entry.trained_at.astimezone(UTC).strftime(MODEL_MOMENT_FORMAT),
+        "data_through": entry.data_through.isoformat(),
+        "versions": dict(entry.versions),
+        "scores": {"tested_months": entry.tested_months,
+                   "first_month": (entry.first_month.isoformat()
+                                   if entry.first_month is not None else None),
+                   "accuracy_ratio": entry.accuracy_ratio,
+                   "brier_score": entry.brier_score, "test_hours": entry.test_hours},
+        "training": {"pairs": entry.training_pairs, "events": entry.training_events,
+                     "calibration_events": entry.calibration_events,
+                     "calibrated": entry.calibrated},
+    }
+
+
+# The keys of a manifest entry's JSON object, and of its "scores" and
+# "training" objects, as model_entry_to_json writes them
+_MODEL_ENTRY_KEYS = ("kind", "file", "digest", "trained_at", "data_through", "versions",
+                     "scores", "training")
+_MODEL_ENTRY_SCORE_KEYS = ("tested_months", "first_month", "accuracy_ratio", "brier_score",
+                           "test_hours")
+_MODEL_ENTRY_TRAINING_KEYS = ("pairs", "events", "calibration_events", "calibrated")
+
+
+def _entry_count(value, where: str) -> int:
+    """
+    Read a count of a manifest entry: a whole number of 0 or more.
+
+    Args:
+        value: The value as json.loads read it.
+        where (str): Which count it is, for the message.
+
+    Returns:
+        int: The count.
+
+    Raises:
+        ValueError: If it is not a whole number (true and false are refused) or is below 0.
+    """
+    if type(value) is not int or value < 0:
+        raise ValueError(f"the manifest entry's {where} must be a whole number of 0 or more, "
+                         f"got {value!r}")
+    return value
+
+
+def _entry_figure(value, low: float, high: float, where: str) -> float | None:
+    """
+    Read a score of a manifest entry: null, or a finite number from low to high.
+
+    Args:
+        value: The value as json.loads read it.
+        low (float): The lowest the score can be.
+        high (float): The highest the score can be.
+        where (str): Which score it is, for the message.
+
+    Returns:
+        float | None: The score, or None for null.
+
+    Raises:
+        ValueError: If it is not null or a number (true and false are
+            refused), or is not finite, or is outside low to high.
+    """
+    if value is None:
+        return None
+    if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+            or not math.isfinite(value) or not low <= value <= high):
+        raise ValueError(f"the manifest entry's {where} must be null or a number from {low:g} "
+                         f"to {high:g}, got {value!r}")
+    return float(value)
+
+
+def _entry_day(value, where: str) -> date:
+    """
+    Read a day of a manifest entry, written YYYY-MM-DD.
+
+    Args:
+        value: The value as json.loads read it.
+        where (str): Which day it is, for the message.
+
+    Returns:
+        date: The day.
+
+    Raises:
+        ValueError: If it is not text that is exactly a day written YYYY-MM-DD.
+    """
+    if type(value) is not str:
+        raise ValueError(f"the manifest entry's {where} must be a day written YYYY-MM-DD, "
+                         f"got {value!r}")
+    day = date.fromisoformat(value)
+    if day.isoformat() != value:
+        raise ValueError(f"the manifest entry's {where} must be a day written YYYY-MM-DD, "
+                         f"got {value!r}")
+    return day
+
+
+def model_entry_from_obj(obj) -> ModelEntry:
+    """
+    Read one manifest entry from its JSON object (model_entry_to_json's shape), or refuse it.
+
+    The one reader of an entry's form; read_model_manifest reads every
+    entry through it and skips those it refuses. Strict: the entry and its
+    "scores" and "training" objects must hold exactly the keys
+    model_entry_to_json writes; the kind, file and digest must make a
+    ModelPin (a known kind, 64 lower-case hex digits, and a file name of
+    MODEL_FILE_PATTERN's form for that kind and digest) whose moment is the
+    entry's trained_at; trained_at is a UTC time written
+    MODEL_MOMENT_FORMAT, and the days are written YYYY-MM-DD; the versions
+    are an object of text -> text; every count is a whole number of 0 or
+    more; the accuracy ratio is null or from -1 to 1, the Brier score null
+    or from 0 to 1; and calibrated is true or false.
+
+    Args:
+        obj: The entry as json.loads read it.
+
+    Returns:
+        ModelEntry: The entry, equal to the one model_entry_to_json wrote.
+
+    Raises:
+        ValueError: Naming the first thing wrong with it.
+    """
+    if not isinstance(obj, dict):
+        raise ValueError(f"a manifest entry must be an object, got {_json_kind(obj)}")
+    _exact_keys(obj, _MODEL_ENTRY_KEYS, "the manifest entry")
+    for key in ("kind", "file", "digest"):
+        if type(obj[key]) is not str:
+            raise ValueError(f'the manifest entry\'s "{key}" must be a string, got {obj[key]!r}')
+    # The pin's own checks: a known kind, a SHA-256 and a model file name for both
+    pin = ModelPin(kind=obj["kind"], file=obj["file"], digest=obj["digest"])
+    stamp = obj["trained_at"]
+    if type(stamp) is not str:
+        raise ValueError(f"the manifest entry's trained_at must be a UTC time written "
+                         f"YYYY-MM-DDTHH:MM:SSZ, got {stamp!r}")
+    trained_at = datetime.strptime(stamp, MODEL_MOMENT_FORMAT).replace(tzinfo=UTC)
+    if trained_at.strftime(MODEL_MOMENT_FORMAT) != stamp:
+        raise ValueError(f"the manifest entry's trained_at must be a UTC time written "
+                         f"YYYY-MM-DDTHH:MM:SSZ, got {stamp!r}")
+    if MODEL_FILE_PATTERN.fullmatch(pin.file)["moment"] != trained_at.strftime("%Y%m%dT%H%M%SZ"):
+        raise ValueError(f"the manifest entry's file {pin.file!r} does not carry its trained_at "
+                         f"({stamp})")
+    data_through = _entry_day(obj["data_through"], "data_through")
+    versions = obj["versions"]
+    if not isinstance(versions, dict) or not all(
+            type(name) is str and type(version) is str for name, version in versions.items()):
+        raise ValueError("the manifest entry's versions must be an object of library name -> "
+                         "version, both text")
+    scores = obj["scores"]
+    if not isinstance(scores, dict):
+        raise ValueError(f"the manifest entry's scores must be an object, got "
+                         f"{_json_kind(scores)}")
+    _exact_keys(scores, _MODEL_ENTRY_SCORE_KEYS, "the manifest entry's scores")
+    training = obj["training"]
+    if not isinstance(training, dict):
+        raise ValueError(f"the manifest entry's training must be an object, got "
+                         f"{_json_kind(training)}")
+    _exact_keys(training, _MODEL_ENTRY_TRAINING_KEYS, "the manifest entry's training")
+    if type(training["calibrated"]) is not bool:
+        raise ValueError(f"the manifest entry's calibrated must be true or false, got "
+                         f"{training['calibrated']!r}")
+    first_month = scores["first_month"]
+    return ModelEntry(
+        kind=pin.kind, file=pin.file, digest=pin.digest, trained_at=trained_at,
+        data_through=data_through, versions=tuple(versions.items()),
+        tested_months=_entry_count(scores["tested_months"], "tested_months"),
+        first_month=(None if first_month is None
+                     else _entry_day(first_month, "first_month")),
+        accuracy_ratio=_entry_figure(scores["accuracy_ratio"], -1.0, 1.0, "accuracy_ratio"),
+        brier_score=_entry_figure(scores["brier_score"], 0.0, 1.0, "brier_score"),
+        test_hours=_entry_count(scores["test_hours"], "test_hours"),
+        training_pairs=_entry_count(training["pairs"], "training pairs"),
+        training_events=_entry_count(training["events"], "training events"),
+        calibration_events=_entry_count(training["calibration_events"],
+                                        "calibration events"),
+        calibrated=training["calibrated"])
+
+
+def read_model_manifest() -> tuple[ModelEntry, ...]:
+    """
+    Read the models folder's manifest: every final model file it lists, newest first.
+
+    The one reader that turns the manifest (MODELS_DIR /
+    MODEL_MANIFEST_FILENAME, both read when it is called), which model_lab
+    writes, into entries; model_lab's writer reads the file only to add to
+    it. Standard library
+    only. It never raises: a missing file gives (), and so does a file
+    that cannot be read, is not UTF-8 JSON, or is not an object holding
+    MODEL_MANIFEST_FORMAT and a list of entries; an entry
+    model_entry_from_obj refuses is skipped and the rest are kept. The
+    manifest says what was trained, for showing; check_model_pin checks a
+    model file against its own bytes before trusting it. Its callers are
+    check_model_pin and model_lab's --show-pins.
+
+    Returns:
+        tuple[ModelEntry, ...]: The entries, the most recently trained first
+            (of two trained in the same second, the one listed later first).
+    """
+    try:
+        held = json.loads((MODELS_DIR / MODEL_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        # Missing, unreadable, not UTF-8 (UnicodeDecodeError is a ValueError) or not JSON
+        return ()
+    if not (isinstance(held, dict) and held.get("format") == MODEL_MANIFEST_FORMAT
+            and isinstance(held.get("models"), list)):
+        return ()
+    entries = []
+    for obj in held["models"]:
+        try:
+            entries.append(model_entry_from_obj(obj))
+        except (ValueError, TypeError):
+            continue
+    # Newest first; of two trained in the same second, the one listed later
+    # (its place in the list breaks the tie)
+    ordered = sorted(enumerate(entries), key=lambda item: (item[1].trained_at, item[0]),
+                     reverse=True)
+    return tuple(entry for _, entry in ordered)
+
+
+def check_model_pin(pin) -> str | None:
+    """
+    Check that a pinned model file can be used here: say what is wrong, or None.
+
+    A pin names a model file by its bare name and its SHA-256 (ModelPin).
+    The file must be MODELS_DIR / pin.file (the folder read when it is
+    called), a regular file and not a link, whose resolved path is inside
+    the models folder; its bytes' SHA-256 must be pin.digest; the manifest
+    (read_model_manifest) must list it, by kind, file and digest; and the
+    library versions that entry records must be the installed ones
+    (installed_model_libraries), since a model pickled under other versions
+    may not load, or may forecast differently. The checks run in that order
+    and the first that fails is named. Standard library only. Its one
+    caller is model_lab's --show-pins; nothing loads a model file yet.
+
+    Args:
+        pin: The pin to check (anything but a ModelPin fails).
+
+    Returns:
+        str | None: None when the file passes every check; else one plain
+            sentence saying what is wrong.
+    """
+    if not isinstance(pin, ModelPin):
+        return f"{pin!r} is not a model pin"
+    folder = MODELS_DIR
+    path = folder / pin.file
+    try:
+        facts = os.lstat(path)
+    except FileNotFoundError:
+        return f"the model file {pin.file} is not in the models folder ({folder})"
+    except OSError as exc:
+        return f"the model file {pin.file} cannot be read ({exc.strerror or exc})"
+    if stat.S_ISLNK(facts.st_mode):
+        return f"the model file {pin.file} is a link, not a file"
+    if not stat.S_ISREG(facts.st_mode):
+        return f"the model file {pin.file} is not a regular file"
+    try:
+        inside = path.resolve(strict=True).parent == folder.resolve(strict=True)
+    except OSError as exc:
+        return f"the model file {pin.file} cannot be read ({exc.strerror or exc})"
+    if not inside:
+        return f"the model file {pin.file} is not inside the models folder ({folder})"
+    digest = hashlib.sha256()
+    try:
+        # O_NOFOLLOW refuses a link put in the file's place since the check above
+        handle = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(handle, "rb") as file:
+            for block in iter(lambda: file.read(1 << 20), b""):
+                digest.update(block)
+    except OSError as exc:
+        return f"the model file {pin.file} cannot be read ({exc.strerror or exc})"
+    actual = digest.hexdigest()
+    if actual != pin.digest:
+        return (f"the model file {pin.file} has changed: its SHA-256 starts {actual[:8]}, "
+                f"not {pin.digest[:8]}")
+    entry = next((entry for entry in read_model_manifest()
+                  if (entry.kind, entry.file, entry.digest) == (pin.kind, pin.file, pin.digest)),
+                 None)
+    if entry is None:
+        return (f"the model file {pin.file} is not listed in the models folder's manifest "
+                f"({MODEL_MANIFEST_FILENAME})")
+    installed = installed_model_libraries()
+    trained = dict(entry.versions)
+    names = list(installed) + [name for name in trained if name not in installed]
+    differ = [f"{name} {trained.get(name, 'not recorded')} (installed: "
+              f"{installed.get(name, MODEL_LIBRARY_MISSING)})"
+              for name in names if trained.get(name) != installed.get(name)]
+    if differ:
+        return (f"the model file {pin.file} was trained under other library versions: "
+                f"{', '.join(differ)}")
+    return None
 
 
 def model_interval_discount(probability, mid_spread) -> float | None:

@@ -540,6 +540,30 @@ python3 -m kalshi_betting.backtest --pair-data-only --no-cache
 # the hourly rows a model may learn from (the modelling view leaves out the impossible pairs)
 sqlite3 -readonly pair_data.sqlite "SELECT count(*) FROM modelling"
 
+# Train the four models (logistic regression, random forest, XGBoost, neural network) on the
+# pair database already on disk and test them month by month (model_lab.py; see "The models"
+# in known-gotchas/pair-data-and-models.md). No request to Kalshi and no backtest: it reads
+# pair_data.sqlite read-only (--db names another file) and writes into models/ in the repo
+# root (config.MODELS_DIR, gitignored; --out names another folder, which may be outside the
+# repo root): each kind's final model file, the manifest that lists them (manifest.json), the
+# kept forecasts (predictions.sqlite) and each tested month's models (walk_forward/). A later
+# run trains again only the months whose data or settings changed. One run at a time writes a
+# folder: a second run on the same folder stops at once with one line saying another run is
+# writing it. Its lines go to the terminal and to kalshi_model_lab.log in the repo root; it
+# ends by printing each kind's final model file (or why there is none), the
+# files' paths, its time and peak memory. Exits 0 when at least one kind has a final model and
+# 1 when none has or the training failed (one line names the error; the log has the details)
+python3 -m kalshi_betting.model_lab
+python3 -m kalshi_betting.model_lab --db pair_data.sqlite --out models
+
+# Print, for each kind, the newest final model file in models/ that passes the model check
+# (config.check_model_pin: still the bytes the manifest lists, trained under the library
+# versions installed now) as a ready --model='{"kind": ..., "file": ..., "digest": ...}'
+# argument, or say why that kind has none. Trains nothing; takes neither --db nor --out (exit
+# 2). Exits 0 when some kind has one and 1 when none has. Every live run refuses model mode
+# for now (exit 2), so the argument is for later
+python3 -m kalshi_betting.model_lab --show-pins
+
 # Rebuild the Data page (eda_dashboard.html: what backtest_cache/ holds, price calibration,
 # deadline ladders and k, data quality, and a Terms dictionary; the live dashboard's Data tab)
 # from the cache, without a backtest. Every backtest, and every --dashboard-only rebuild,

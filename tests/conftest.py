@@ -1,10 +1,10 @@
 """
 File: conftest.py
 Author: Zachary Hoffman
-Last edited by: Zachary Hoffman
+Last edited by: Claude
 
 Purpose:
-    Suite-wide pytest fixtures and four helpers. Twenty-one autouse guards
+    Suite-wide pytest fixtures and four helpers. Twenty-three autouse guards
     (_offline_event_reads_for_the_session,
     _isolate_event_title_accumulator, _isolate_treasury_rates,
     _fresh_order_write_pacer, _fresh_v2_mapping_disproof_state,
@@ -16,8 +16,9 @@ Purpose:
     _skip_closing_off_for_the_session,
     _peak_memory_warning_off_for_the_session, _no_keep_awake_process,
     _isolate_pair_data_for_the_session, _isolate_pair_data,
-    _isolate_cache_folders_for_the_session and _isolate_cache_folders, in
-    the order described here): one answers every per-event read the backtest
+    _isolate_cache_folders_for_the_session, _isolate_cache_folders,
+    _isolate_models_dir_for_the_session and _isolate_models_dir, in the
+    order described here): one answers every per-event read the backtest
     makes (each pair market's event fee override as none, its facts as no
     settlement source and no mutually_exclusive flag) and points those reads'
     caches and Kalshi's cached /series listing at an empty session directory,
@@ -86,7 +87,14 @@ Purpose:
     (historical._CANDLES_DIR, candlesticks_v3/ inside it) away from the
     checkout's the same two ways, so no test reads the candles or settled
     markets a real backtest cached, or writes into them; a test that points
-    either folder somewhere itself still wins. SHIPPED_CACHE_DIR and
+    either folder somewhere itself still wins; and two point the models
+    folder (config.MODELS_DIR, models/: the model files, the manifest and
+    the kept forecasts model_lab writes, which config.read_model_manifest
+    and config.check_model_pin read) and model_lab's log file
+    (config.MODEL_LAB_LOG_FILE, kalshi_model_lab.log) away from the
+    checkout's the same two ways, so no test reads the checkout's trained
+    models or writes there, or adds to its training log.
+    SHIPPED_CACHE_DIR and
     SHIPPED_CANDLES_DIR keep the two folders as the package ships them, for a
     test of those paths. pair_data_db writes the test pair database
     (tests/pair_data_fixture.py: four pairs, one for each way a pair can
@@ -119,8 +127,10 @@ Dependencies:
     LIVE_RUN_LOCK_FILE, LIVE_RUN_LOCK_WAIT_SECONDS and
     LIVE_RUN_LOCK_POLL_SECONDS, the defaults server's LIVE_RUNS_DIR, the
     live dashboard's LIVE_PORTFOLIO_LOG_FILE, LIVE_MARKS_CACHE_DIR and
-    LIVE_DASHBOARD_LOG_FILE, and the pair database's PAIR_DATA_FILE and
-    PAIR_DATA_FILENAME), kalshi_betting.reporter (PROD_LOG_PATH and
+    LIVE_DASHBOARD_LOG_FILE, the pair database's PAIR_DATA_FILE and
+    PAIR_DATA_FILENAME, the models folder's MODELS_DIR and MODELS_DIRNAME,
+    and model training's MODEL_LAB_LOG_FILE and MODEL_LAB_LOG_FILENAME),
+    kalshi_betting.reporter (PROD_LOG_PATH and
     _LOCK_PATH, the trade log the live dashboard reads),
     backtester, backtest and main (the by-value copies they bind, and
     main's Popen), and tests/pair_data_fixture.py (write_pair_data_fixture,
@@ -914,3 +924,49 @@ def _isolate_cache_folders(tmp_path, monkeypatch):
         monkeypatch (pytest.MonkeyPatch): Restores the session folders afterwards.
     """
     _point_cache_folders(monkeypatch, tmp_path)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_models_dir_for_the_session(tmp_path_factory):
+    """
+    Point the models folder and model_lab's log file at an empty session directory.
+
+    In place before class- and module-scoped fixtures run: those set up
+    before any function-scoped fixture is active, so the per-test redirect
+    below cannot cover them, and no such setup can read the models/ of the
+    checkout (its model files and manifest), write into it, or add to the
+    checkout's kalshi_model_lab.log.
+
+    Args:
+        tmp_path_factory (pytest.TempPathFactory): pytest's session-wide
+            temporary-directory maker.
+
+    Yields:
+        None: The redirect holds until the session ends.
+    """
+    mp = pytest.MonkeyPatch()
+    folder = tmp_path_factory.mktemp("models")
+    mp.setattr(config, "MODELS_DIR", folder / config.MODELS_DIRNAME)
+    mp.setattr(config, "MODEL_LAB_LOG_FILE", folder / config.MODEL_LAB_LOG_FILENAME)
+    yield
+    mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_models_dir(tmp_path, monkeypatch):
+    """
+    Point the models folder and model_lab's log file at this test's tmp_path.
+
+    config.MODELS_DIR is read when it is used (config.read_model_manifest,
+    config.check_model_pin and model_lab's command line), and so is
+    config.MODEL_LAB_LOG_FILE (model_lab's command line), so no test reads
+    the models a real training run left in the checkout or adds to its
+    training log, and a test that writes a models folder there never leaves
+    it for the next.
+
+    Args:
+        tmp_path (Path): pytest's per-test temporary directory.
+        monkeypatch (pytest.MonkeyPatch): Restores the session paths afterwards.
+    """
+    monkeypatch.setattr(config, "MODELS_DIR", tmp_path / config.MODELS_DIRNAME)
+    monkeypatch.setattr(config, "MODEL_LAB_LOG_FILE", tmp_path / config.MODEL_LAB_LOG_FILENAME)

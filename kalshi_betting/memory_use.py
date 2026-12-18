@@ -1,7 +1,7 @@
 """
 File: memory_use.py
 Author: Zachary Hoffman
-Last edited by: Zachary Hoffman
+Last edited by: Claude
 
 Purpose:
     Reads how much memory this process has used at most so far (its peak
@@ -18,9 +18,10 @@ Purpose:
 Dependencies:
     Imports the standard library only. Imported by main.py (the live run's
     lines), backtester.py (the backtest's lines and the two of the pair
-    database's list of potential pairs) and pair_db.py (the pair database
-    writer's line); it imports nothing from the project, so a live module
-    can use it without pulling in the backtest.
+    database's list of potential pairs), pair_db.py (the pair database
+    writer's line) and model_lab.py (a training run's peak memory, in its
+    log and its results); it imports nothing from the project, so a live
+    module can use it without pulling in the backtest.
 
 Notes:
     resource.getrusage reports ru_maxrss in BYTES on macOS and in KILOBYTES

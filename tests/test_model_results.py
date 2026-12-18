@@ -1,16 +1,17 @@
 """
 File: test_model_results.py
 Author: Zachary Hoffman
-Last edited by: Zachary Hoffman
+Last edited by: Claude
 
 Purpose:
     Tests the models' results layout (laid out for the dashboard's Models
     tab, which no page draws yet), for the four kinds of model that
     forecast whether a time-series pair pays and for the saved live
-    settings. It checks config.py's five model
-    constants, the field lists of backtester.ModelView and ModelResults
-    (whatever reads the results reads them by these names, so they are
-    pinned by name and order here and in the notes),
+    settings. It checks config.py's model constants of the layout (the
+    kinds, their names, the forecast rows, the row sets, the outcomes, and
+    the most tenths and columns), the field lists of backtester.ModelView
+    and ModelResults (whatever reads the results reads them by these names,
+    so they are pinned by name and order here and in the notes),
     backtester.model_results_problems (the layout's one shape check: one
     test per rule, each breaking that rule on a fresh copy of the test
     results and checking the problem is named, and that it never raises),
@@ -87,8 +88,8 @@ def _assert_same_results(a: ModelResults, b: ModelResults) -> None:
 
 
 class TestTheConstants:
-    """config.py's five model constants: the kinds, their names, the forecast rows, the row sets
-    and the settlement outcomes."""
+    """config.py's model constants of the layout: the kinds, their names, the forecast rows, the
+    row sets, the settlement outcomes, and the most tenths and columns the two lists hold."""
 
     def test_the_four_kinds_and_their_names_agree(self):
         assert config.MODEL_KINDS == ("logit", "random_forest", "xgboost", "neural_network")
@@ -116,8 +117,25 @@ class TestTheConstants:
         # The backtester binds them by value, so a test that patches one must
         # patch the backtester's binding: here they are the very same objects
         for name in ("MODEL_KINDS", "MODEL_NAMES", "MODEL_METRICS", "MODEL_ROW_SETS",
-                     "MODEL_OUTCOMES"):
+                     "MODEL_OUTCOMES", "MODEL_CALIBRATION_BINS", "MODEL_IMPORTANCE_TOP"):
             assert getattr(backtester, name) is getattr(config, name), name
+
+    def test_calibration_s_tenths_and_importance_s_columns(self):
+        # Ten slices of forecast in calibration, the 20 heaviest columns in importance
+        assert config.MODEL_CALIBRATION_BINS == 10
+        assert config.MODEL_IMPORTANCE_TOP == 20
+
+    def test_fewer_tenths_pass_while_their_rows_are_fewer_than_the_slices(self):
+        # Seven hours make at most seven slices of one hour each
+        results = fx.model_results()
+        results.calibration["logit"] = tuple((0.5 + number / 100, 1.0, 1, 1)
+                                             for number in range(7))
+        assert model_results_problems(results) == []
+        # Ten hours in nine slices leave one slice short
+        results.calibration["logit"] = results.calibration["logit"] + ((0.6, 1.0, 1, 1),
+                                                                       (0.6, 1.0, 2, 1))
+        assert model_results_problems(results) == [
+            "calibration['logit'] has 9 tenths, though its 10 rows fill all 10"]
 
 
 class TestTheFieldLists:
@@ -863,6 +881,13 @@ _RULES = [
     ({}, lambda r: _tenth(r, 2, (0.54, 0.5, 10, 11)), "tenth 3: its rows are not"),
     ({}, lambda r: _tenth(r, 2, (0.4, 0.5, 4588, 28)),
      "tenth 3: its mean forecast is below the tenth before it"),
+    ({}, lambda r: r.calibration.update(logit=()),
+     "calibration['logit'] has 0 tenths, not 1 to 10"),
+    ({}, lambda r: r.calibration.update(logit=r.calibration["logit"]
+                                        + r.calibration["logit"][-1:]),
+     "calibration['logit'] has 11 tenths, not 1 to 10"),
+    ({}, lambda r: r.calibration.update(logit=r.calibration["logit"][:9]),
+     "calibration['logit'] has 9 tenths, though its"),
     ({}, lambda r: setattr(r, "importance", ()), "importance is a tuple, not a dict"),
     ({"trained": ("random_forest",)}, lambda r: r.importance.update(logit=()),
      "importance names 'logit', which is not a trained kind"),
@@ -872,6 +897,10 @@ _RULES = [
     ({}, lambda r: _ranked(r, 4, ("mid_spread", 0.05)), "entry 5: it names 'mid_spread' a second"),
     ({}, lambda r: _ranked(r, 4, ("cost", 1.5)), "entry 5: its weight 1.5 is not a float"),
     ({}, lambda r: _ranked(r, 4, ("cost", 0.09)), "entry 5: its weight is above the one before"),
+    ({}, lambda r: r.importance.update(logit=()),
+     "importance['logit'] lists 0 columns, not 1 to 20"),
+    ({}, lambda r: r.importance.update(logit=r.importance["logit"] + (("buyable", 0.0),)),
+     "importance['logit'] lists 21 columns, not 1 to 20"),
     ({}, lambda r: setattr(r, "history", ()), "history is a tuple, not a dict"),
     ({"trained": ("random_forest",)}, lambda r: r.history.update(logit=()),
      "history names 'logit', which is not a trained kind"),

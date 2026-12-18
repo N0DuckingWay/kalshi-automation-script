@@ -21,6 +21,15 @@ dependencies = [
     # The IANA tz database for the stdlib zoneinfo on a host without one of its
     # own; it resolves config.SCHEDULED_RUN's zone.
     "tzdata>=2024.1",
+    # model_lab.py's logistic regression, random forest and neural network,
+    # their median fill, scaling and calibration (joblib, which writes the
+    # model files, comes with it).
+    "scikit-learn>=1.6",
+    # model_lab.py's gradient-boosted trees. On Linux (CI) the CPU-only
+    # package, which installs the same xgboost module without the GPU
+    # libraries; config.installed_model_libraries reads either one's version.
+    "xgboost>=2.1; sys_platform != 'linux'",
+    "xgboost-cpu>=2.1; sys_platform == 'linux'",
 ]
 
 [project.optional-dependencies]

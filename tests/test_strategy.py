@@ -4442,11 +4442,12 @@ class TestTimeSeriesKellyParity:
         assert band_readers <= names, band_readers - names
         walked = sorted(names - band_readers)
         # The live pipeline and the defaults server are in scope (the walk
-        # cannot pass by finding nothing to walk), and so is pair_features,
+        # cannot pass by finding nothing to walk), and so are pair_features,
         # which works out the pair database's columns and may sit on the live
-        # path: it names no toggle constant and imports no band reader
+        # path, and model_lab, which trains the models on those columns: they
+        # name no toggle constant and import no band reader
         assert {"scanner", "strategy", "trader", "main", "defaults_server",
-                "pair_features"} <= set(walked), walked
+                "pair_features", "model_lab"} <= set(walked), walked
         # An exemption names a walked module and only saved-file internals,
         # each with a stated shape (importable or print-only, not both)
         assert set(self._SAVED_FILE_EXEMPT) <= set(walked), self._SAVED_FILE_EXEMPT
@@ -6544,6 +6545,46 @@ class TestTimeSeriesKellyParity:
                      "from .depth_model import book\n",
                      "from kalshi_betting import depth_model as dm\n"):
             assert imports_depth_model(ast.parse(text)), text
+
+    def test_ast_no_live_module_imports_model_lab(self):
+        # model_lab trains the models (scikit-learn and XGBoost, imported
+        # inside its functions) and runs for minutes: no module the live-path
+        # walk covers (every package module but the backtest side, which may
+        # call the training) imports it, so no live run loads a model library
+        # or trains on its account
+        import importlib
+        import pkgutil
+
+        import kalshi_betting
+
+        backtest_side = {"backtester", "backtest", "dashboard"}
+        names = {m.name for m in pkgutil.iter_modules(kalshi_betting.__path__)}
+        assert "model_lab" in names and backtest_side <= names
+        walked = sorted(names - backtest_side - {"model_lab"})
+        assert {"config", "scanner", "strategy", "trader", "main", "scheduler", "seller",
+                "defaults_server", "pair_features", "pair_db"} <= set(walked)
+
+        def imports_model_lab(tree: ast.AST) -> bool:
+            """Whether a module imports model_lab, in any spelling."""
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    if ((node.module or "").split(".")[-1] == "model_lab"
+                            or any(a.name == "model_lab" for a in node.names)):
+                        return True
+                elif isinstance(node, ast.Import):
+                    if any(a.name.split(".")[-1] == "model_lab" for a in node.names):
+                        return True
+            return False
+
+        modules = [kalshi_betting] + [importlib.import_module(f"kalshi_betting.{n}")
+                                      for n in walked]
+        for module in modules:
+            assert not imports_model_lab(ast.parse(inspect.getsource(module))), module
+        # Non-vacuous: every spelling is caught
+        for text in ("from . import model_lab\n", "import kalshi_betting.model_lab\n",
+                     "from .model_lab import train\n",
+                     "from kalshi_betting import model_lab as lab\n"):
+            assert imports_model_lab(ast.parse(text)), text
 
     def test_ast_the_backtest_sizes_add_ons_on_the_checkpoint_value(self):
         # backtester._simulate_at_discount: each Monday's portfolio value is

@@ -1,7 +1,7 @@
 """
 File: pair_db.py
 Author: Zachary Hoffman
-Last edited by: Zachary Hoffman
+Last edited by: Claude
 
 Purpose:
     The pair database's tables, its writer and its read-only reader. The
@@ -45,7 +45,10 @@ Dependencies:
     builds its list of), backtest (whose _refresh_pair_data hands that list
     to write_pair_data on every full backtest run, the one place the two
     meet), pair_page (which opens a database with open_read_only),
-    tests/pair_data_fixture.py and the tests.
+    model_lab (which opens one with open_read_only to train the models, and
+    reads the meta key of the model input columns,
+    MODEL_INPUT_COLUMNS_KEY), tests/pair_data_fixture.py,
+    tests/model_lab_fixture.py and the tests.
 
 Notes:
     Every pair has exactly one row in pair_onehot, the impossible pairs
@@ -841,9 +844,10 @@ def open_read_only(path: Path | str | None = None) -> sqlite3.Connection:
     or write-ahead log left beside it, or a file in write-ahead-log mode, is
     refused (_refuse_unsafe_file): SQLite may treat a file left beside it as
     part of the database, and opening a file in write-ahead-log mode
-    creates files beside it. The Pairs page (pair_page.build_pair_page) opens
-    the database with it, and the tests (tests/test_pair_db.py) open the test
-    database with it.
+    creates files beside it. The Pairs page (pair_page.build_pair_page) and
+    model training (model_lab) open the database with it, and the tests
+    (tests/test_pair_db.py and tests/test_model_lab.py among them) open
+    test databases with it.
 
     Args:
         path (Path | str | None): The database file. None (the default)

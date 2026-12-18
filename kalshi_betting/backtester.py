@@ -112,11 +112,14 @@ Dependencies:
     entries it is handed with per-category k tables, and at which
     _category_k_results runs its four runs and builds its scores'
     settings), and MODEL_KINDS, MODEL_NAMES, MODEL_METRICS, MODEL_ROW_SETS,
-    MODEL_OUTCOMES and MODEL_FILE_PATTERN (the model kinds, the name a page
-    shows for each, the forecast rows, the row sets, the three settlement
-    outcomes and the one form of a model file's name, which the models'
-    results layout is checked against by model_results_problems),
-    from config.py;
+    MODEL_OUTCOMES, MODEL_FILE_PATTERN, MODEL_CALIBRATION_BINS and
+    MODEL_IMPORTANCE_TOP (the model kinds, the name a page shows for each,
+    the forecast rows, the row sets, the three settlement outcomes, the one
+    form of a model file's name, the most calibration slices a kind has and
+    the most input columns its importance lists, which the models' results
+    layout is checked against by model_results_problems; the two counts are
+    bound by value, so a test patches backtester's binding), from
+    config.py;
     fetch_all_settled_markets(),
     fetch_candlesticks(), infer_category() and listed_category() (the one
     rule live runs file a pair's Kalshi category by, which the per-category
@@ -577,7 +580,9 @@ from .config import (
     MAX_DEADLINE_GAP_DAYS,
     MIN_ACTIVE_PRICE_DOLLARS,
     MIN_PRICE_MOVES,
+    MODEL_CALIBRATION_BINS,
     MODEL_FILE_PATTERN,
+    MODEL_IMPORTANCE_TOP,
     MODEL_KINDS,
     MODEL_METRICS,
     MODEL_NAMES,
@@ -5253,10 +5258,11 @@ class ModelView:
     replay.
 
     Every column covers the same pairs: those whose later stated deadline
-    plus 14 days falls on or before `end`. This is the 14-day settlement
-    rule: a YES settles at once but a NO only after its deadline, so without
-    it the last months would hold mostly the pairs whose event happened
-    early. set_aside_pairs counts the pairs it leaves out.
+    plus config.MODEL_LABEL_SETTLE_DAYS (14) days falls on or before `end`.
+    This is the 14-day settlement rule: a YES settles at once but a NO only
+    after its deadline, so without it the last months would hold mostly the
+    pairs whose event happened early. set_aside_pairs counts the pairs it
+    leaves out.
 
     The two views of one From month, one per row set, hold the same replays
     (the same SweepPoint objects, so each is kept once) and the same end,
@@ -5289,7 +5295,7 @@ class ModelView:
             on.
         set_aside_pairs (int): The pairs the 14-day settlement rule left out
             of this view (at least 0): pairs from start on whose later stated
-            deadline plus 14 days falls after end.
+            deadline plus config.MODEL_LABEL_SETTLE_DAYS days falls after end.
         saved_trades_set_aside (int | None): How many trades the saved
             settings' replay made in those set-aside pairs from start on when
             the rule was not applied (at least 0). A number exactly when the
@@ -5373,11 +5379,12 @@ class ModelResults:
     this module's, the standard library's, pandas' and numpy's.
     model_results_problems checks every shape given here and in ModelView's
     docstring (each type, key, bound and order, and how the fields agree
-    with one another), though not how a figure was worked out, nor how many
-    tenths calibration has or how many columns importance lists, nor how a
-    final model file's trained_at compares with the results' (each file
-    carries its own moment). Only the tests' fixture
-    (tests/model_results_fixture.py) builds one so far.
+    with one another, and how many tenths calibration has and how many
+    columns importance lists), though not how a figure was worked out, nor
+    how a final model file's trained_at compares with the results' (each
+    file carries its own moment). Only the tests build one so far
+    (tests/model_results_fixture.py, and tests/test_model_lab.py from a
+    training run's fields).
 
     Attributes:
         saved_name (str | None): The saved live settings' column name (its
@@ -5449,16 +5456,19 @@ class ModelResults:
         calibration (dict[str, tuple]): By trained kind: ((mean forecast,
             share paid, rows, events), ...): the tested months' sampled
             hours (the same fixed-rate sample the "all" views score) put in
-            order of the kind's forecast and cut into tenths (deciles), each
-            holding about a tenth of them, lowest forecast first: each
+            order of the kind's forecast and cut into
+            config.MODEL_CALIBRATION_BINS (10) tenths (deciles), each
+            holding about a tenth of them, lowest forecast first (fewer
+            tenths only when there are fewer hours than that): each
             tenth's mean forecast and the share of its hours
             whose pair paid (floats, 0 to 1), its hours (at least 1) and the
             distinct events behind them (1 to rows). The mean forecasts never
             fall from one tenth to the next. A well-calibrated model's two
             shares are close in every tenth.
         importance (dict[str, tuple]): By trained kind: ((column, weight),
-            ...): the 20 heaviest input columns (the pair database's model
-            input column names), heaviest first: each column's name (a
+            ...): the config.MODEL_IMPORTANCE_TOP (20) heaviest input
+            columns, at least 1 (the pair database's model input column
+            names), heaviest first: each column's name (a
             non-empty string, each once) and its weight, its share of the
             model's total importance (a float, 0 to 1), never rising down
             the list.
@@ -5477,8 +5487,9 @@ class ModelResults:
         settle_dropped (dict[date, dict[str, int]]): Tested month (its first
             day, one of the views' From months) -> outcome (any of
             config.MODEL_OUTCOMES) -> how many pairs were left out of that
-            month's training, though their later deadline had passed 14 days
-            before the month began, because a contract had not settled by
+            month's training, though their later deadline had passed
+            config.MODEL_LABEL_SETTLE_DAYS days before the month began,
+            because a contract had not settled by
             then (at least 0).
         first_month (date | None): The first tested month (its first day):
             the earliest From month in views. None exactly when views is
@@ -6264,6 +6275,11 @@ def _calibration_problems(where: str, tenths: Any, problems: list[str]) -> None:
     """
     Check one trained kind's calibration: its tenths, each well formed, lowest forecast first.
 
+    It holds 1 to MODEL_CALIBRATION_BINS tenths, and exactly that many when
+    the rows of its well-formed tenths add up to at least that many (the
+    training cuts its hours into that many slices, fewer only when there
+    are fewer hours).
+
     Args:
         where (str): The kind's entry, in words.
         tenths (Any): ModelResults.calibration[kind].
@@ -6272,7 +6288,11 @@ def _calibration_problems(where: str, tenths: Any, problems: list[str]) -> None:
     if not isinstance(tenths, tuple):
         problems.append(f"{where} is a {type(tenths).__name__}, not a tuple")
         return
+    if not 1 <= len(tenths) <= MODEL_CALIBRATION_BINS:
+        problems.append(f"{where} has {len(tenths)} tenths, not 1 to "
+                        f"{MODEL_CALIBRATION_BINS}")
     previous = None
+    rows_counted = 0
     for number, tenth in enumerate(tenths, start=1):
         here = f"{where} tenth {number}"
         if not (isinstance(tenth, tuple) and len(tenth) == 4):
@@ -6285,15 +6305,20 @@ def _calibration_problems(where: str, tenths: Any, problems: list[str]) -> None:
         if not (_is_count(rows) and rows >= 1 and _is_count(events) and 1 <= events <= rows):
             problems.append(f"{here}: its rows are not a whole number of at least 1 with "
                             f"events from 1 to rows")
+        else:
+            rows_counted += rows
         if _is_figure(mean, 0.0, 1.0):
             if previous is not None and mean < previous:
                 problems.append(f"{here}: its mean forecast is below the tenth before it")
             previous = mean
+    if 1 <= len(tenths) < MODEL_CALIBRATION_BINS <= rows_counted:
+        problems.append(f"{where} has {len(tenths)} tenths, though its {rows_counted} rows fill "
+                        f"all {MODEL_CALIBRATION_BINS}")
 
 
 def _importance_problems(where: str, columns: Any, problems: list[str]) -> None:
     """
-    Check one trained kind's heaviest input columns: each named once, heaviest first.
+    Check one trained kind's heaviest input columns: 1 to MODEL_IMPORTANCE_TOP, each named once, heaviest first.
 
     Args:
         where (str): The kind's entry, in words.
@@ -6303,6 +6328,8 @@ def _importance_problems(where: str, columns: Any, problems: list[str]) -> None:
     if not isinstance(columns, tuple):
         problems.append(f"{where} is a {type(columns).__name__}, not a tuple")
         return
+    if not 1 <= len(columns) <= MODEL_IMPORTANCE_TOP:
+        problems.append(f"{where} lists {len(columns)} columns, not 1 to {MODEL_IMPORTANCE_TOP}")
     seen: set[str] = set()
     previous = None
     for number, entry in enumerate(columns, start=1):
