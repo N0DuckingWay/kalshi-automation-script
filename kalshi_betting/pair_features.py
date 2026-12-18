@@ -1,7 +1,7 @@
 """
 File: pair_features.py
 Author: Zachary Hoffman
-Last edited by: Zachary Hoffman
+Last edited by: Claude
 
 Purpose:
     The names of the pair database's columns, and what each one means in
@@ -39,8 +39,11 @@ Dependencies:
     stated deadlines, same_event_ladder and SAME_DAY), numpy and the standard
     library. pair_db.py imports it for the column names, the list of columns
     a model may read and the one-hot name check, and its writer
-    (write_pair_data) for every column's computation;
-    tests/pair_data_fixture.py and the tests import it too.
+    (write_pair_data) for every column's computation; model_lab.py imports
+    it for the column names (SNAPSHOT_COLUMNS and PAIR_INPUT_COLUMNS), the
+    list of columns a model may read and the one-hot name check;
+    tests/pair_data_fixture.py, tests/model_lab_fixture.py and the tests
+    import it too.
 
 Notes:
     SNAPSHOT_COLUMNS and COLUMN_MEANINGS are built once, when the module is
@@ -271,10 +274,10 @@ def _window_meanings(suffix: str, seconds: int) -> dict[str, str]:
             f"How many contracts of contract {name} traded over the last "
             f"{words}: the sum of the volumes of its hourly candles that ended "
             f"after the moment {earlier} earlier and up to and including this "
-            "hour, skipping a candle that does not give its volume. 0 when it "
-            "has earlier candles but none in the window; empty (NULL) when it "
-            "has no candle at or before this hour, or no candle in the window "
-            "gives its volume.")
+            "hour, skipping a candle whose volume is missing or not a finite "
+            "number. 0 when it has earlier candles but none in the window; "
+            "empty (NULL) when it has no candle at or before this hour, or when "
+            "candles ended in the window but every one of them was skipped.")
     return meanings
 
 

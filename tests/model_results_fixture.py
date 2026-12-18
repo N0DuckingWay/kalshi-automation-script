@@ -1,0 +1,764 @@
+"""
+File: model_results_fixture.py
+Author: Zachary Hoffman
+Last edited by: Zachary Hoffman
+
+Purpose:
+    Builds the test models' results: a small, made-up but realistic
+    backtester.ModelResults (the four models' and the saved live settings'
+    results, laid out for the dashboard's Models tab: ModelView and
+    ModelResults in kalshi_betting/backtester.py), so a test, or a page
+    drawn from that layout, can read one without training a model.
+    model_results(saved=..., trained=...) builds it. Every value is fixed
+    here (nothing is random), and each call builds new objects, so a test
+    may change what it is handed. Within one call, each view has its own
+    dicts, but the two views of a month hold the very same replays
+    (SweepPoint objects), as the layout asks, so a change to a replay
+    itself shows in both. It holds:
+
+      - Data through 17 December 2026, trained at 15:20:00 UTC that day.
+        Four tested months, September to December 2026 (first_month is
+        1 September 2026), each with both row sets ("all" hours and
+        "monday", the Monday 9am Pacific checkpoint hour): eight views.
+      - Columns: Logit, Random forest, XGBoost and Neural network (the
+        trained kinds, all four by default), then the saved settings'
+        column. `saved` picks the saved settings: "band" (the default:
+        "Band 20–80% · k 0.75", the spread band 20% to 80% with tier floors
+        off and k 0.75), "category_k" ("Per-category k"), "model" (model
+        mode with the XGBoost model, so XGBoost's column is the saved
+        settings and there is no column of their own) or None (nothing
+        saved, no column of their own).
+      - Kept settings: with settings saved, a 10% size cap, rebalancing on
+        with a 5-cent minimum price movement, until 7 days before maturity
+        and a 3-day wait after a trade, and the Sports category excluded;
+        with nothing saved, the run's own (config.BUDGET_FRACTION as the
+        cap, rebalancing off, config.REBALANCE_MIN_DAYS_SINCE_TRADE days'
+        wait, nothing excluded).
+      - Twelve pairs a replay can trade (BETS), each two rungs of one
+        event's deadline ladder whose later deadline falls by 3 December
+        2026 (so the 14-day settlement rule keeps every one), entered on a
+        Monday from 7 September to 30 November and settled by 4 December.
+        Eight paid $1 a pair (both contracts YES, or both NO) and four paid
+        $0 (A NO with B YES). Two are Sports pairs, which the saved
+        exclusion drops (trades_excluded counts them). Each column trades
+        its own subset at its own sizes (COLUMN_SKIPS, COLUMN_SIZES). The
+        saved settings' column skips the two pairs whose YES-ask gap (B's
+        YES ask minus A's) is under 20 cents, so with saved="band" every
+        trade of its column lies inside its band of 20 to 80 cents. A
+        view's replay holds the column's trades entered from the view's
+        start on, with a daily equity curve from $1,000 (built by
+        backtester._build_equity_curve, every trade valued at its cost
+        while open) from the day before the start to 17 December. No pair
+        is entered in December, so December's replays hold no trade and
+        their curves stay flat at $1,000.
+      - Forecast scores for every row and column: in December's "all" view
+        (412 rows, 6 events) every range is None (too few events) and
+        Neural network's precision is None (no hour it would buy), with a
+        recall of 0; December's "monday" view counts no rows (its pairs
+        were open only from 1 to 3 December, which holds no Monday), so
+        every figure there is None.
+      - The hourly first-buy check, calibration (ten tenths), the 20
+        heaviest input columns (named from pair_features' columns and the
+        test pair database's one-hot columns), history (one entry per
+        tested month; Neural network's September model was not
+        calibrated), the pairs left out of training (all three outcomes,
+        each month), final model files named
+        <kind>-20261217T152000Z-<first 8 digits of digest>.joblib with
+        SHA-256 digests of fixed text, and a reason for each kind left out
+        of `trained`. With trained=() nothing is trained: no views, no
+        first month, and empty per-kind tables.
+
+Dependencies:
+    Imports kalshi_betting.backtester (BacktestTrade, SweepPoint,
+    ModelView, ModelResults and _build_equity_curve, the one definition of
+    a daily equity curve), config (the model constants, the run's own
+    settings, the fee, a pair's mid spread and the payout per contract),
+    pair_features (the
+    pair database's input column names) and tests/pair_data_fixture.py
+    (its one-hot column names). tests/test_model_results.py imports it.
+
+Notes:
+    The forecast scores, counts and calibration figures are made up to
+    look like a real run's; they are not worked out from the trades or
+    from a database. The trades are consistent with themselves: each fee
+    is config.fee_leg_exact at the full fee (a multiplier of 1.0) on each
+    leg, each profit follows from the prices and the outcome, and each
+    trade's balance_at_entry is its replay's portfolio value at the end of
+    the day before it entered. Every replay records the run's k, 0.75
+    (SweepPoint.k). Each trade records the k it was priced at
+    (interval_discount): a band column's 0.75, a per-category k column's
+    the k of the pair's category (CATEGORY_KS) and a model column's the k
+    that turns the pair's mid spread into that column's made-up forecast
+    (forecast and model_k: the pair's cost plus the kind's edge in
+    MODEL_EDGES, and (1 - forecast) / mid spread). Every trade's forecast,
+    1 - k x mid spread, beats its cost plus fee per pair, so Kelly would
+    buy it.
+"""
+import hashlib
+import math
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timedelta
+
+from kalshi_betting import backtester, config, pair_features
+
+from . import pair_data_fixture
+
+# The last day of data, when the training ran, and the day the saved settings were read
+DATA_THROUGH = date(2026, 12, 17)
+TRAINED_AT = datetime(2026, 12, 17, 15, 20, tzinfo=UTC)
+SAVED_READ_ON = date(2026, 12, 17)
+# The four tested months: each view's From month (ModelView.start)
+MONTHS = (date(2026, 9, 1), date(2026, 10, 1), date(2026, 11, 1), date(2026, 12, 1))
+# Each replay's starting portfolio value, in dollars
+START_BALANCE = 1_000.0
+# The saved settings' column names, and the kind the "model" choice trades
+BAND_NAME = "Band 20–80% · k 0.75"
+CATEGORY_K_NAME = "Per-category k"
+SAVED_MODEL_KIND = "xgboost"
+# The four choices of `saved`
+SAVED_CHOICES = ("band", "category_k", "model", None)
+# The Kalshi category the saved settings exclude
+EXCLUDED_CATEGORY = "Sports"
+# The run's single k, which every replay records (SweepPoint.k)
+RUN_K = 0.75
+
+
+@dataclass(frozen=True)
+class Bet:
+    """
+    One pair a replay can trade: two rungs of one event's deadline ladder, and how it went.
+
+    Attributes:
+        event (str): The event's ticker, shared by both contracts.
+        question (str): Both titles' words before their deadline.
+        deadline_a (date): The deadline contract A's wording states (the earlier).
+        deadline_b (date): The deadline contract B's wording states (the later).
+        category (str): The pair's Kalshi category.
+        entry (date): The Monday it was bought.
+        close_a (date): The day contract A's market closed.
+        settled_a (date): The day contract A settled.
+        close_b (date): The day contract B's market closed.
+        settled_b (date): The day contract B settled.
+        yes_ask_a (float): A's YES ask at entry, in dollars: the price of
+            its leg (YES on A).
+        no_ask_a (float): A's NO ask at entry, in dollars.
+        yes_ask_b (float): B's YES ask at entry, in dollars.
+        no_ask_b (float): B's NO ask at entry, in dollars: the price of its
+            leg (NO on B).
+        outcome_a (str): How A settled, "yes" or "no".
+        outcome_b (str): How B settled, "yes" or "no".
+        contracts (int): The contracts bought on each leg at a column size of 1.
+    """
+    event: str
+    question: str
+    deadline_a: date
+    deadline_b: date
+    category: str
+    entry: date
+    close_a: date
+    settled_a: date
+    close_b: date
+    settled_b: date
+    yes_ask_a: float
+    no_ask_a: float
+    yes_ask_b: float
+    no_ask_b: float
+    outcome_a: str
+    outcome_b: str
+    contracts: int
+
+
+def _bet(event, question, deadlines, category, entry, closes, quotes, outcomes, contracts):
+    """
+    Build one Bet from its parts, each date written "YYYY-MM-DD".
+
+    Args:
+        event (str): The event's ticker.
+        question (str): The titles' words before their deadline.
+        deadlines (tuple[str, str]): A's and B's stated deadlines.
+        category (str): The Kalshi category.
+        entry (str): The Monday it was bought.
+        closes (tuple[str, str, str, str]): A's close and settlement days,
+            then B's.
+        quotes (tuple[float, float, float, float]): A's YES and NO asks,
+            then B's, in dollars.
+        outcomes (tuple[str, str]): How A and B settled.
+        contracts (int): The contracts on each leg at a column size of 1.
+
+    Returns:
+        Bet: The pair.
+    """
+    day = date.fromisoformat
+    return Bet(event, question, day(deadlines[0]), day(deadlines[1]), category, day(entry),
+               *(day(d) for d in closes), *quotes, *outcomes, contracts)
+
+
+# The twelve pairs, in the order they were entered. Every YES-ask gap (B's YES
+# ask minus A's) but two lies inside the saved band of 20 to 80 cents; the
+# two under it, KXBTC150 (9 cents) and KXFARMBILL (13 cents), are the ones the
+# saved settings' column does not trade
+BETS = (
+    _bet("KXBTC150-26", "Will Bitcoin reach $150,000", ("2026-09-30", "2026-10-31"), "Crypto",
+         "2026-09-07", ("2026-09-30", "2026-10-01", "2026-10-31", "2026-11-01"),
+         (0.06, 0.95, 0.15, 0.86), ("no", "no"), 40),
+    _bet("KXFEDCUT-26", "Will the Fed cut rates", ("2026-09-30", "2026-10-31"), "Economics",
+         "2026-09-14", ("2026-09-30", "2026-10-01", "2026-10-28", "2026-10-28"),
+         (0.08, 0.93, 0.62, 0.40), ("no", "yes"), 25),
+    _bet("KXSHUTDOWN-26", "Will the federal government shut down",
+         ("2026-10-15", "2026-10-31"), "Politics",
+         "2026-09-21", ("2026-10-01", "2026-10-01", "2026-10-01", "2026-10-01"),
+         (0.55, 0.46, 0.77, 0.24), ("yes", "yes"), 60),
+    _bet("KXBILLSCLINCH-26", "Will the Bills clinch a playoff spot",
+         ("2026-11-16", "2026-11-30"), "Sports",
+         "2026-10-05", ("2026-11-16", "2026-11-17", "2026-11-30", "2026-12-01"),
+         (0.10, 0.91, 0.32, 0.69), ("no", "no"), 30),
+    _bet("KXETH6000-26", "Will Ethereum reach $6,000", ("2026-10-31", "2026-11-30"), "Crypto",
+         "2026-10-12", ("2026-10-31", "2026-11-01", "2026-11-12", "2026-11-12"),
+         (0.07, 0.94, 0.29, 0.72), ("no", "yes"), 35),
+    _bet("KXSTARSHIPORBIT-26", "Will Starship reach orbit", ("2026-10-31", "2026-11-30"),
+         "Science and Technology",
+         "2026-10-19", ("2026-10-24", "2026-10-24", "2026-10-24", "2026-10-24"),
+         (0.40, 0.61, 0.63, 0.38), ("yes", "yes"), 50),
+    _bet("KXFARMBILL-26", "Will Congress pass a farm bill", ("2026-11-15", "2026-12-01"),
+         "Politics",
+         "2026-10-26", ("2026-11-15", "2026-11-16", "2026-12-01", "2026-12-02"),
+         (0.12, 0.89, 0.25, 0.76), ("no", "no"), 45),
+    _bet("KXGASUNDER3-26", "Will the US average gas price fall below $3",
+         ("2026-11-15", "2026-11-30"), "Economics",
+         "2026-11-02", ("2026-11-09", "2026-11-09", "2026-11-09", "2026-11-09"),
+         (0.45, 0.56, 0.67, 0.34), ("yes", "yes"), 55),
+    _bet("KXGIANTSCOACH-26", "Will the Giants fire their head coach",
+         ("2026-11-22", "2026-12-01"), "Sports",
+         "2026-11-09", ("2026-11-22", "2026-11-23", "2026-11-27", "2026-11-27"),
+         (0.20, 0.81, 0.43, 0.58), ("no", "yes"), 20),
+    _bet("KXSOL400-26", "Will Solana reach $400", ("2026-11-20", "2026-11-30"), "Crypto",
+         "2026-11-16", ("2026-11-20", "2026-11-21", "2026-11-30", "2026-12-01"),
+         (0.05, 0.96, 0.27, 0.74), ("no", "no"), 60),
+    _bet("KXFOLDIPHONE-26", "Will Apple announce a foldable iPhone",
+         ("2026-11-27", "2026-12-03"), "Companies",
+         "2026-11-23", ("2026-11-27", "2026-11-28", "2026-12-02", "2026-12-02"),
+         (0.10, 0.91, 0.34, 0.67), ("no", "yes"), 30),
+    _bet("KXCHISNOW-26", "Will Chicago get an inch of snow", ("2026-11-30", "2026-12-03"),
+         "Climate and Weather",
+         "2026-11-30", ("2026-11-30", "2026-12-01", "2026-12-03", "2026-12-04"),
+         (0.20, 0.81, 0.42, 0.59), ("no", "no"), 65),
+)
+
+# Which of BETS (by position) each column does not trade, and the size it
+# trades the rest at (contracts = round(Bet.contracts x size)); "saved" is
+# the saved settings' own column, which skips the two pairs under its band
+COLUMN_SKIPS = {"logit": {2, 7}, "random_forest": {4, 10}, "xgboost": {1, 8},
+                "neural_network": {5, 9, 11}, "saved": {0, 6}}
+COLUMN_SIZES = {"logit": 1.0, "random_forest": 1.3, "xgboost": 1.6, "neural_network": 0.7,
+                "saved": 1.0}
+# Each model column's made-up forecast of a pair: the pair's cost (A's YES
+# ask plus B's NO ask) plus this edge, in dollars, which beats the cost plus
+# the fee per pair of every bet, so the model would buy each one
+MODEL_EDGES = {"logit": 0.04, "random_forest": 0.05, "xgboost": 0.06, "neural_network": 0.045}
+# The per-category k column's k for each category
+CATEGORY_KS = {"Crypto": 0.8, "Economics": 0.7, "Politics": 0.75, "Sports": 0.75,
+               "Science and Technology": 0.7, "Companies": 0.7, "Climate and Weather": 0.8}
+# The 18 input columns of pair_features' own that the importance lists name
+# (two one-hot columns of the test pair database make 20)
+_IMPORTANT_COLUMNS = (
+    "mid_spread", "gate_mid_spread", "b_hours_to_deadline", "a_hours_to_deadline",
+    "break_even", "cost", "ask_spread", "bid_spread", "b_yes_bid", "a_yes_ask", "gap_days",
+    "mid_spread_chg_1d", "b_mid_chg_1w", "a_volume_1d", "b_open_interest", "a_quote_age_h",
+    "ladder", "fee")
+_IMPORTANT_ONEHOTS = ("a_cat_crypto", "a_tag_btc")
+
+
+def _ticker(bet: Bet, deadline: date) -> str:
+    """
+    Name one of a bet's contracts: its event ticker and its deadline.
+
+    Args:
+        bet (Bet): The pair.
+        deadline (date): The contract's stated deadline.
+
+    Returns:
+        str: e.g. "KXBTC150-26-SEP30".
+    """
+    return f"{bet.event}-{deadline.strftime('%b').upper()}{deadline.day:02d}"
+
+
+def _title(bet: Bet, deadline: date) -> str:
+    """
+    Title one of a bet's contracts: its question and its deadline.
+
+    Args:
+        bet (Bet): The pair.
+        deadline (date): The contract's stated deadline.
+
+    Returns:
+        str: e.g. "Will Bitcoin reach $150,000 by Sep 30, 2026?".
+    """
+    return f"{bet.question} by {deadline.strftime('%b')} {deadline.day}, {deadline.year}?"
+
+
+def forecast(bet: Bet, kind: str) -> float:
+    """
+    One model column's made-up forecast that a bet pays: its cost plus the kind's edge.
+
+    Args:
+        bet (Bet): The pair.
+        kind (str): The model kind (a key of MODEL_EDGES).
+
+    Returns:
+        float: The chance the pair pays, from 0 to 1, rounded to 4 decimals.
+    """
+    return round(bet.yes_ask_a + bet.no_ask_b + MODEL_EDGES[kind], 4)
+
+
+def model_k(bet: Bet, kind: str) -> float:
+    """
+    The k a model column's trade of a bet carries: the one that turns its mid spread into the forecast.
+
+    A model column prices each pair at its forecast p, so its trade records
+    the k with 1 - k x mid spread = p: (1 - p) / mid spread, with no upper
+    limit.
+
+    Args:
+        bet (Bet): The pair.
+        kind (str): The model kind.
+
+    Returns:
+        float: The k, above 0.
+    """
+    # The pair's mid spread from its four asks, as the backtest's Kelly gate reads it
+    mid = config.time_series_mid_spread(bet.yes_ask_a, bet.no_ask_a, bet.yes_ask_b, bet.no_ask_b)
+    return (1.0 - forecast(bet, kind)) / mid
+
+
+def _trade(bet: Bet, size: float, *, kalshi_category: str | None,
+           interval_discount: float | None) -> backtester.BacktestTrade:
+    """
+    Record one bought pair as the backtest records a trade, valued at its cost while open.
+
+    Its balance_at_entry and kelly_fraction are placeholders here, at
+    START_BALANCE; _replay sets both from the replay's curve.
+
+    Args:
+        bet (Bet): The pair.
+        size (float): The column's size: the contracts are Bet.contracts
+            times it, rounded, at least 1.
+        kalshi_category (str | None): The category the trade records
+            (only the per-category k column's trades carry one).
+        interval_discount (float | None): The k the trade records.
+
+    Returns:
+        backtester.BacktestTrade: The trade.
+    """
+    n = max(1, round(bet.contracts * size))
+    price_a, price_b = bet.yes_ask_a, bet.no_ask_b
+    total_cost = n * (price_a + price_b)
+    # Each leg's exact fee at the full fee, as a backtest charges it
+    fees = (config.fee_leg_exact(n, price_a, multiplier=1.0)
+            + config.fee_leg_exact(n, price_b, multiplier=1.0))
+    # YES on A and NO on B: a pair pays $1 unless A settled NO and B YES
+    lost = (bet.outcome_a, bet.outcome_b) == ("no", "yes")
+    actual_payoff = 0.0 if lost else n * config.CONTRACT_PAYOUT_DOLLARS
+    expected_payoff = n * config.CONTRACT_PAYOUT_DOLLARS - total_cost - fees
+    profit = actual_payoff - total_cost - fees
+    exit_date = max(bet.settled_a, bet.settled_b)
+    holding_days = (exit_date - bet.entry).days
+    profit_ratio = profit / (total_cost + fees)
+    # The backtest's own record of a trade, which a replay's trades list holds
+    return backtester.BacktestTrade(
+        pair_type="time_series", ticker_a=_ticker(bet, bet.deadline_a),
+        ticker_b=_ticker(bet, bet.deadline_b), title_a=_title(bet, bet.deadline_a),
+        title_b=_title(bet, bet.deadline_b), category=bet.category, entry_date=bet.entry,
+        exit_date=exit_date, entry_pA=bet.yes_ask_a, entry_pB=bet.yes_ask_b,
+        entry_nA=bet.no_ask_a, entry_nB=bet.no_ask_b, n=n, total_cost=total_cost, fees=fees,
+        outcome_a=bet.outcome_a, outcome_b=bet.outcome_b, actual_payoff=actual_payoff,
+        profit=profit, profit_ratio=profit_ratio,
+        monthly_profit_ratio=profit_ratio * 30 / holding_days,
+        kelly_fraction=round(total_cost / START_BALANCE, 4), expected_payoff=expected_payoff,
+        slippage=profit - expected_payoff, holding_days=holding_days,
+        balance_at_entry=START_BALANCE,
+        deadline_gap_days=(bet.deadline_b - bet.deadline_a).days, event_ticker=bet.event,
+        same_event_ladder=True,
+        subtitle_a=f"By {bet.deadline_a.strftime('%b')} {bet.deadline_a.day}",
+        subtitle_b=f"By {bet.deadline_b.strftime('%b')} {bet.deadline_b.day}",
+        close_date_a=bet.close_a, close_date_b=bet.close_b, settled_date_a=bet.settled_a,
+        settled_date_b=bet.settled_b,
+        settled_ts=datetime(exit_date.year, exit_date.month, exit_date.day, 20,
+                            tzinfo=UTC).timestamp(),
+        fill_price_a=price_a, fill_price_b=price_b, kalshi_category=kalshi_category,
+        interval_discount=interval_discount)
+
+
+def _replay(column: str, start: date, kept: dict, saved: str | None
+            ) -> tuple[backtester.SweepPoint, int]:
+    """
+    Build one column's replay from a From month's first day, the saved exclusions applied.
+
+    Args:
+        column (str): A model kind, or "saved" for the saved settings' column.
+        start (date): The From month's first day.
+        kept (dict): The kept settings (ModelResults.kept_settings).
+        saved (str | None): The saved choice, which sets the saved column's
+            band, k and category k.
+
+    Returns:
+        tuple[backtester.SweepPoint, int]: The replay, and how many trades
+            the exclusions dropped from it.
+    """
+    bets = [bet for number, bet in enumerate(BETS)
+            if number not in COLUMN_SKIPS[column] and bet.entry >= start]
+    kept_bets = [bet for bet in bets if bet.category not in kept["exclude_categories"]]
+    per_category = column == "saved" and saved == "category_k"
+    trades = []
+    for bet in kept_bets:
+        if per_category:
+            k_of_trade = CATEGORY_KS[bet.category]
+        elif column == "saved":
+            k_of_trade = RUN_K
+        else:
+            k_of_trade = model_k(bet, column)
+        trades.append(_trade(bet, COLUMN_SIZES[column],
+                             kalshi_category=bet.category if per_category else None,
+                             interval_discount=k_of_trade))
+    # The one definition of a daily equity curve, run to the last day of data
+    curve = backtester._build_equity_curve(trades, start, START_BALANCE, end_date=DATA_THROUGH)
+    value_on = dict(zip(curve["date"], curve["portfolio_value"], strict=True))
+    trades = [replace(t, balance_at_entry=value_on[t.entry_date - timedelta(days=1)],
+                      kelly_fraction=round(
+                          t.total_cost / value_on[t.entry_date - timedelta(days=1)], 4))
+              for t in trades]
+    rebalance = kept["rebalance"]
+    band = (0.2, 0.8) if column == "saved" and saved == "band" else (0.0, 1.0)
+    digest = (hashlib.sha256(b"model_results_fixture per-category k table").hexdigest()
+              if per_category else None)
+    # The backtest's own record of one simulated run, which a view's replays hold
+    point = backtester.SweepPoint(
+        k=RUN_K, trades=trades, equity_df=curve, spread_band=band, population="all",
+        tier_floors=False, size_cap=kept["size_cap"], add_to_held=rebalance,
+        trim_to_kelly=rebalance, min_move=kept["min_price_move"],
+        moves=() if rebalance else None,
+        rebalance_min_days_to_maturity=kept["rebalance_min_days_to_maturity"],
+        rebalance_days_left=() if rebalance else None,
+        rebalance_wait_days=kept["rebalance_wait_days"] if rebalance else None,
+        rebalance_waits=() if rebalance else None, daily_rebalance=rebalance,
+        category_k_digest=digest)
+    return point, len(bets) - len(kept_bets)
+
+
+def _kept_settings(saved: str | None) -> dict:
+    """
+    The settings every column ran with: the saved ones, or the run's own when nothing was saved.
+
+    Args:
+        saved (str | None): The saved choice.
+
+    Returns:
+        dict: ModelResults.kept_settings.
+    """
+    if saved is None:
+        return {"size_cap": config.BUDGET_FRACTION, "rebalance": False, "min_price_move": None,
+                "rebalance_min_days_to_maturity": None,
+                "rebalance_wait_days": config.REBALANCE_MIN_DAYS_SINCE_TRADE,
+                "exclude_categories": (), "exclude_tags": (), "source": "the run's own"}
+    return {"size_cap": 0.10, "rebalance": True, "min_price_move": 0.05,
+            "rebalance_min_days_to_maturity": 7, "rebalance_wait_days": 3,
+            "exclude_categories": (EXCLUDED_CATEGORY,), "exclude_tags": (),
+            "source": "saved live defaults"}
+
+
+def _clipped(value: float, least: float, most: float) -> float:
+    """
+    Hold a figure to its bounds and round it to 4 decimals.
+
+    Args:
+        value (float): The figure.
+        least (float): The lowest it may be.
+        most (float): The highest it may be.
+
+    Returns:
+        float: The figure, held to [least, most], rounded.
+    """
+    return round(min(max(value, least), most), 4)
+
+
+# Each forecast row's figure for each column at the September "all" view
+# (Logit, Random forest, XGBoost, Neural network, the saved settings), how
+# much it moves per later month, and the half-width of its 90% range
+_METRIC_BASES = {
+    "accuracy_ratio": ((0.24, 0.31, 0.35, 0.28, 0.12), -0.03, 0.09),
+    "precision": ((0.84, 0.86, 0.87, 0.85, 0.81), -0.01, 0.04),
+    "recall": ((0.62, 0.55, 0.58, 0.49, 0.71), -0.02, 0.06),
+    "brier_score": ((0.168, 0.159, 0.155, 0.163, 0.181), 0.004, 0.02),
+    "log_loss": ((0.512, 0.489, 0.481, 0.503, 0.547), 0.01, 0.05),
+}
+# Each row's bounds where they are not 0 to 1
+_METRIC_LIMITS = {"accuracy_ratio": (-1.0, 1.0), "log_loss": (0.0, math.inf)}
+
+
+def _metrics(columns: tuple[str, ...], slots: tuple[int, ...], month: int, row_set: str
+             ) -> dict[str, dict[str, tuple[float | None, float | None, float | None]]]:
+    """
+    Make up one view's forecast scores: every row of config.MODEL_METRICS for every column.
+
+    Args:
+        columns (tuple[str, ...]): The view's columns.
+        slots (tuple[int, ...]): Each column's place in _METRIC_BASES (0 to
+            3 for the four kinds, 4 for the saved settings).
+        month (int): The From month's place in MONTHS (0 for September).
+        row_set (str): The view's row set.
+
+    Returns:
+        dict: ModelView.metrics.
+    """
+    december = month == len(MONTHS) - 1
+    monday = row_set == "monday"
+    rows: dict[str, dict[str, tuple[float | None, float | None, float | None]]] = {}
+    for metric in config.MODEL_METRICS:
+        rows[metric] = {}
+        least, most = _METRIC_LIMITS.get(metric, (0.0, 1.0))
+        for column, slot in zip(columns, slots, strict=True):
+            if december and monday:
+                # No row in the view: nothing can be worked out
+                rows[metric][column] = (None, None, None)
+                continue
+            if metric == "share_paid":
+                value, width = 0.772 - 0.006 * month + (0.015 if monday else 0.0), 0.035
+            else:
+                bases, step, width = _METRIC_BASES[metric]
+                value = bases[slot] + step * month - (0.02 if monday else 0.0)
+                width += 0.01 * month + (0.05 if monday else 0.0)
+            if december and slot == 3 and metric in ("precision", "recall"):
+                # Neural network would buy no hour of December: no precision, recall 0
+                value = None if metric == "precision" else 0.0
+            if december:
+                # Six events: too few for a range
+                rows[metric][column] = (
+                    None if value is None else _clipped(value, least, most), None, None)
+            else:
+                rows[metric][column] = (_clipped(value, least, most),
+                                        _clipped(value - width, least, most),
+                                        _clipped(value + width, least, most))
+    return rows
+
+
+# Each view's rows and events, by From month: the "all" hours, then the Monday 9am hours
+_ROWS = {"all": (45_880, 35_440, 20_975, 412), "monday": (318, 244, 141, 0)}
+_EVENTS = {"all": (212, 171, 118, 6), "monday": (64, 51, 33, 0)}
+# By From month: the pairs the 14-day rule set aside, and the saved settings'
+# trades in them
+_SET_ASIDE_PAIRS = (46, 45, 43, 38)
+_SAVED_TRADES_SET_ASIDE = (7, 7, 6, 4)
+
+
+def _views(trained: tuple[str, ...], saved: str | None, saved_name: str | None,
+           kept: dict) -> dict[tuple[date, str], backtester.ModelView]:
+    """
+    Build both row sets' views for every tested month, sharing each month's replays.
+
+    Args:
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
+        saved (str | None): The saved choice.
+        saved_name (str | None): The saved settings' column name, when they have one.
+        kept (dict): The kept settings.
+
+    Returns:
+        dict: ModelResults.views; {} when nothing was trained.
+    """
+    if not trained:
+        return {}
+    keys = trained + (("saved",) if saved_name else ())
+    columns = tuple(config.MODEL_NAMES[kind] for kind in trained) + (
+        (saved_name,) if saved_name else ())
+    slots = tuple(config.MODEL_KINDS.index(kind) for kind in trained) + (
+        (len(config.MODEL_KINDS),) if saved_name else ())
+    views = {}
+    for month, start in enumerate(MONTHS):
+        built = {column: _replay(key, start, kept, saved)
+                 for key, column in zip(keys, columns, strict=True)}
+        replays = {column: point for column, (point, _) in built.items()}
+        excluded = {column: count for column, (_, count) in built.items()}
+        for row_set in config.MODEL_ROW_SETS:
+            # One view of the layout; each view has its own dicts, while the
+            # two row sets of a month hold the very same SweepPoints
+            views[(start, row_set)] = backtester.ModelView(
+                start=start, end=DATA_THROUGH, row_set=row_set, rows=_ROWS[row_set][month],
+                events=_EVENTS[row_set][month], set_aside_pairs=_SET_ASIDE_PAIRS[month],
+                saved_trades_set_aside=(_SAVED_TRADES_SET_ASIDE[month] if saved_name
+                                        else None),
+                columns=columns, metrics=_metrics(columns, slots, month, row_set),
+                replays=dict(replays), trades_excluded=dict(excluded))
+    return views
+
+
+def _entry_check(slot: int) -> dict:
+    """
+    Make up one kind's hourly first-buy check.
+
+    Args:
+        slot (int): The kind's place in config.MODEL_KINDS.
+
+    Returns:
+        dict: ModelResults.entry_check[kind].
+    """
+    monday = {"pairs": 610, "events": 139, "bought": (402, 431, 447, 388)[slot],
+              "bought_events": (118, 123, 126, 115)[slot],
+              "paid": (331, 362, 379, 314)[slot],
+              "mean_p": (0.861, 0.874, 0.879, 0.856)[slot]}
+    short = {"pairs": 212, "events": 58, "bought": (131, 140, 152, 97)[slot],
+             "bought_events": (44, 47, 49, 36)[slot], "paid": (97, 108, 119, 70)[slot],
+             "mean_p": (0.843, 0.852, 0.861, 0.838)[slot]}
+    bought = monday["bought"] + short["bought"]
+    whole = {"pairs": 822, "events": 151, "bought": bought,
+             "bought_events": (127, 132, 135, 121)[slot],
+             "paid": monday["paid"] + short["paid"],
+             "mean_p": round((monday["mean_p"] * monday["bought"]
+                              + short["mean_p"] * short["bought"]) / bought, 4)}
+    return {"all": whole, "monday_eligible": monday, "short_lived": short}
+
+
+def _calibration(slot: int) -> tuple:
+    """
+    Make up one kind's calibration: ten tenths, lowest forecast first.
+
+    Args:
+        slot (int): The kind's place in config.MODEL_KINDS.
+
+    Returns:
+        tuple: ModelResults.calibration[kind].
+    """
+    misses = (-0.03, 0.02, -0.01, 0.03, -0.02, 0.01, 0.0, -0.015, 0.012, -0.008)
+    events = (19, 24, 28, 31, 35, 38, 41, 44, 47, 52)
+    tenths = []
+    for tenth in range(10):
+        mean = round(0.42 + 0.06 * tenth + 0.004 * slot, 4)
+        share = _clipped(mean + misses[tenth] * (1 + 0.25 * slot), 0.0, 1.0)
+        tenths.append((mean, share, _ROWS["all"][0] // 10, events[tenth]))
+    return tuple(tenths)
+
+
+def input_columns() -> tuple[str, ...]:
+    """
+    The 20 input columns the importance lists name, each one the pair database's.
+
+    Returns:
+        tuple[str, ...]: 18 of pair_features' columns, then two one-hot
+            columns of the test pair database.
+
+    Raises:
+        AssertionError: If a name is not one of the pair database's model
+            input columns, so the fixture never drifts from them.
+    """
+    # The test pair database's one-hot columns, so two of the names are real ones
+    onehots = tuple(column.name for column in pair_data_fixture.onehot_columns())
+    # Every column a model may read from that database, which each name must be
+    allowed = set(pair_features.model_input_columns(onehots))
+    names = _IMPORTANT_COLUMNS + _IMPORTANT_ONEHOTS
+    assert set(names) <= allowed, sorted(set(names) - allowed)
+    return names
+
+
+def _importance(slot: int) -> tuple:
+    """
+    Make up one kind's 20 heaviest input columns, heaviest first.
+
+    Args:
+        slot (int): The kind's place in config.MODEL_KINDS.
+
+    Returns:
+        tuple: ModelResults.importance[kind].
+    """
+    names = input_columns()
+    # Each kind ranks the columns its own way: the list turned by 3 places a kind
+    ranked = names[3 * slot:] + names[:3 * slot]
+    return tuple((name, round((0.10 + 0.01 * slot) * 0.86 ** place, 4))
+                 for place, name in enumerate(ranked))
+
+
+def _history(kind: str, slot: int) -> tuple:
+    """
+    Make up one kind's month-by-month record: one entry per tested month.
+
+    Args:
+        kind (str): The kind.
+        slot (int): Its place in config.MODEL_KINDS.
+
+    Returns:
+        tuple: ModelResults.history[kind].
+    """
+    rows = (10_440, 14_465, 20_563, 412)
+    training_pairs = (1_812, 1_955, 2_104, 2_236)
+    training_events = (268, 287, 301, 318)
+    calibration_events = (40, 43, 45, 48)
+    return tuple(
+        (start, round((0.27, 0.33, 0.36, 0.30)[slot] - 0.02 * month, 4),
+         round((0.165, 0.157, 0.152, 0.161)[slot] + 0.003 * month, 4), rows[month],
+         training_pairs[month], training_events[month], calibration_events[month],
+         not (kind == "neural_network" and month == 0))
+        for month, start in enumerate(MONTHS))
+
+
+def _final_model(kind: str) -> tuple:
+    """
+    Name one kind's final model file: its name, a SHA-256 of fixed text, and its dates.
+
+    Args:
+        kind (str): The kind.
+
+    Returns:
+        tuple: (kind, file, digest, trained_at, data_through).
+    """
+    digest = hashlib.sha256(f"model_results_fixture {kind}".encode()).hexdigest()
+    file = f"{kind}-{TRAINED_AT.strftime('%Y%m%dT%H%M%SZ')}-{digest[:8]}.joblib"
+    return (kind, file, digest, TRAINED_AT, DATA_THROUGH)
+
+
+def model_results(*, saved: str | None = "band",
+                  trained: tuple[str, ...] = config.MODEL_KINDS) -> backtester.ModelResults:
+    """
+    Build the test models' results (see the module docstring for what they hold).
+
+    Args:
+        saved (str | None): The saved settings: "band" (a column named
+            BAND_NAME), "category_k" (a column named CATEGORY_K_NAME),
+            "model" (model mode with SAVED_MODEL_KIND, no column of their
+            own) or None (nothing saved).
+        trained (tuple[str, ...]): The kinds that were trained, any of
+            config.MODEL_KINDS in any order; the rest go to not_trained with
+            a reason. () trains nothing: no views and no tested month.
+
+    Returns:
+        backtester.ModelResults: New results, which
+            backtester.model_results_problems finds nothing wrong with.
+
+    Raises:
+        ValueError: If saved is not one of SAVED_CHOICES, or trained names
+            something that is not a model kind.
+    """
+    if saved not in SAVED_CHOICES:
+        raise ValueError(f"saved must be one of {SAVED_CHOICES}, not {saved!r}")
+    unknown = [kind for kind in trained if kind not in config.MODEL_KINDS]
+    if unknown:
+        raise ValueError(f"not model kinds: {unknown}")
+    kinds = tuple(kind for kind in config.MODEL_KINDS if kind in trained)
+    saved_name = {"band": BAND_NAME, "category_k": CATEGORY_K_NAME}.get(saved)
+    kept = _kept_settings(saved)
+    views = _views(kinds, saved, saved_name, kept)
+    slot = {kind: config.MODEL_KINDS.index(kind) for kind in kinds}
+    # The layout's whole results, which backtester.model_results_problems checks
+    return backtester.ModelResults(
+        saved_name=saved_name,
+        saved_model_kind=SAVED_MODEL_KIND if saved == "model" else None,
+        saved_read_on=None if saved is None else SAVED_READ_ON,
+        kept_settings=kept, views=views,
+        entry_check={kind: _entry_check(slot[kind]) for kind in kinds},
+        calibration={kind: _calibration(slot[kind]) for kind in kinds},
+        importance={kind: _importance(slot[kind]) for kind in kinds},
+        history={kind: _history(kind, slot[kind]) for kind in kinds},
+        settle_dropped=({start: {"yes/yes": 3 + month, "no/no": 11 + 2 * month,
+                                 "no/yes": 2 + month % 2}
+                         for month, start in enumerate(MONTHS)} if kinds else {}),
+        first_month=MONTHS[0] if kinds else None, data_through=DATA_THROUGH,
+        trained_at=TRAINED_AT,
+        final_models=tuple(_final_model(kind) for kind in kinds),
+        not_trained={kind: (f"The {config.MODEL_NAMES[kind]} model was not trained: its "
+                            f"library could not be loaded.")
+                     for kind in config.MODEL_KINDS if kind not in kinds})

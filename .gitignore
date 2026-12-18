@@ -72,6 +72,14 @@ eda_dashboard.html
 /pair_data.sqlite-shm
 /.pair_data.sqlite.*.tmp
 /.pair_data.sqlite.*.tmp-journal
+# The models folder (config.MODELS_DIRNAME) model_lab writes: each kind's
+# final model files, their manifest, the kept forecasts and each tested
+# month's models. Large, made from one checkout's pair database, and pickles
+# (loading one runs code), so never shared
+/models/
+# model_lab's log (config.MODEL_LAB_LOG_FILENAME), named here as well as by
+# *.log above
+kalshi_model_lab.log
 
 # Saved live trading defaults (operator state, written by
 # config.save_live_defaults when defaults_server's confirmation page is
