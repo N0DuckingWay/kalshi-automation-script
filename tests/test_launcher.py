@@ -582,8 +582,8 @@ def test_help_is_printed_and_nothing_starts(tmp_path, arguments):
     assert result.returncode == 0, result.stderr
     assert result.stdout.startswith("usage: start_dashboard.sh [--seed] [--no-browser]\n")
     assert "--seed" in result.stdout and "--no-browser" in result.stdout
-    # It names the dashboard's tabs, the Trading, Scheduler and Pairs tabs among them
-    assert ("Live trading, Backtest, Trading, Scheduler, Data and Pairs tabs"
+    # It names the dashboard's tabs, the Trading, Scheduler, Pairs and Models tabs among them
+    assert ("Live trading, Backtest, Trading, Scheduler, Data, Pairs and Models tabs"
             in " ".join(result.stdout.split()))
     assert result.stderr == ""
     # Not even the import check ran

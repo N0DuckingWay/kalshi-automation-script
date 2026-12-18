@@ -39,7 +39,8 @@ Purpose:
     DASHBOARD_FILES_DIRNAME beside it must be kept with it.
     A small Terms link under the title jumps to a Terms section after the
     last of them: the backtest page's share of the dictionary of scores in
-    glossary.py (the Data page and the Pairs page render their own shares of the same text).
+    glossary.py (the Data page, the Pairs page and the Models page render
+    their own shares of the same text).
 
     A sticky filter bar at the top of the page — Per-category k ("No":
     every scenario at the one k the k select chooses; "Yes", on a page that
@@ -516,7 +517,8 @@ Dependencies:
     treasury.py. Uses plotly, numpy, pandas, and yfinance (all external).
     Called by backtest.py after run_backtest_sweep() completes;
     live_portfolio.py imports its _sharpe and _sortino, so the Live trading
-    tab's ratios are this page's own.
+    tab's ratios are this page's own, and model_page.py calls its
+    _point_kpis, so the Models page's money rows are too.
 
 Notes:
     The HTML file loads Plotly.js from the CDN (cdn.plot.ly), pinned by its

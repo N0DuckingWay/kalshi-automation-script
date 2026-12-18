@@ -145,8 +145,8 @@ Dependencies:
     CalibrationObservation, IntervalCalibrationBucket, IntervalCalibration,
     OutcomeLabelCoverage, CapSweep, SIZE_CAP_SWEEP, CategoryKResults,
     ModelView, ModelResults and model_results_problems (the models' results,
-    laid out for the dashboard's Models tab, which no page draws yet, and
-    their one shape check; a backtest handed a training run builds a
+    laid out for the Models page that model_page.py draws and the dashboard's
+    Models tab shows, and their one shape check; a backtest handed a training run builds a
     ModelResults from its model replays, and every full backtest run,
     unless --no-models, hands it one, or the training's failure reason)
     and BacktestSweep

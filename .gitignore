@@ -55,6 +55,12 @@ eda_dashboard.html
 # place (one per process); a build stopped part way can leave one behind
 /.backtest_filter_names.json.*.tmp
 /.k_table.json.*.tmp
+# The Models page (config.MODEL_PAGE_FILENAME), which model_page.build_model_page
+# writes from the models' results, and the temporary file it is written to
+# before it is renamed into place (".model_dashboard.html.<process id>.tmp"); a
+# write stopped part way can leave one behind
+/model_dashboard.html
+/.model_dashboard.html.*.tmp
 # What a full backtest run saves for the dashboard (config.BACKTEST_SWEEP_FILENAME):
 # `python3 -m kalshi_betting.backtest --dashboard-only` rebuilds the page from it.
 # Large, specific to one run, and a pickle (loading one runs code), so never shared

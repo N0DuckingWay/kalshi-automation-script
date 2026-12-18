@@ -9,12 +9,15 @@ Purpose:
     only its own terms, every cell is escaped, the Terms link points at the
     section's id, the heading clears the sticky filter bar, the tier-floor
     figures and the Rebalance wait match config's, the Rebalance, Min. price
-    movement and "Rebalance until" entries sit after Size cap on the backtest
-    page alone, the Per-category k entry sits just before Spread band on the
+    movement and "Rebalance until" entries sit after Size cap, the Rebalance entry
+    on the backtest and Models pages and the other two on the backtest page
+    alone, the Per-category k entry sits just before Spread band on the
     backtest page alone and names what it holds, the Pairs page lists the five
     terms it shares with the others and the terms of its own, its Quote age
-    entry names config's limit, and the module imports only the standard
-    library.
+    entry names config's limit, the Models page lists the entries it shows (the
+    backtest figures its money rows use, tagged for both pages, and its own
+    forecast terms) and no other page's list changes, and the module imports
+    only the standard library.
 """
 
 import ast
@@ -40,8 +43,8 @@ class TestTerms:
         assert len(names) == len(set(names))
 
     def test_the_dictionary_stays_brief(self):
-        # Room for the three pages' terms together: the backtest page's, the
-        # Data page's and the Pairs page's
+        # Room for the pages' terms together: the backtest page's, the Data
+        # page's, the Pairs page's and the Models page's
         assert 15 <= len(glossary.TERMS) <= 60
 
     def test_the_renamed_terms_are_named_as_asked(self):
@@ -65,19 +68,24 @@ class TestTerms:
                "days apart" in text
         assert f"at least {long_}" in text
 
-    def test_the_rebalance_terms_follow_size_cap_on_the_backtest_page_alone(self):
+    def test_the_rebalance_terms_follow_size_cap_on_the_backtest_page(self):
         # They name three choices of the backtest page's filter bar, which sit
         # right after Size cap there, in the bar's order, so the Data page
-        # does not list them
+        # does not list them. The Models page shows the Rebalance entry alone,
+        # in its note on what every column ran with; the other two name menus
+        # of the backtest page's bar
         names = [entry[0] for entry in glossary.TERMS]
         at = names.index("Size cap")
         rebalancing = ["Rebalance", "Min. price movement", "Rebalance until"]
         assert names[at + 1:at + 4] == rebalancing
         pages = {entry[0]: entry[3] for entry in glossary.TERMS}
-        for name in rebalancing:
+        assert pages["Rebalance"] == (glossary.PAGE_BACKTEST, glossary.PAGE_MODELS)
+        for name in rebalancing[1:]:
             assert pages[name] == (glossary.PAGE_BACKTEST,), name
         data = {t for t, _, _ in glossary.terms_for(glossary.PAGE_DATA)}
         assert not data & set(rebalancing)
+        models = {t for t, _, _ in glossary.terms_for(glossary.PAGE_MODELS)}
+        assert models & set(rebalancing) == {"Rebalance"}
 
     def test_per_category_k_comes_first_of_the_bar_s_terms_on_the_backtest_page(self):
         # The bar puts its Per-category k menu first, before Spread band; the
@@ -136,6 +144,22 @@ class TestTerms:
         text = {t: m for t, m, _, _ in glossary.TERMS}["Quote age"]
         assert f"more than {config.PAIR_FEATURE_MAX_CARRY_HOURS} hours old" in text
 
+    def test_the_settlement_entries_name_the_days_config_holds(self):
+        # The two entries type out the days (this module imports only the standard
+        # library), so config's rule and the entries move together
+        texts = {t: m for t, m, _, _ in glossary.TERMS}
+        days = config.MODEL_LABEL_SETTLE_DAYS
+        assert f"{days}-day settlement rule" in texts
+        assert f"later deadline plus {days} days falls on or before the last day of data" in (
+            texts[f"{days}-day settlement rule"])
+        assert f"passed at least {days} days before that month began" in (
+            texts["Walk-forward testing"])
+
+    def test_the_event_entry_says_events_are_groups_pairs_join_together(self):
+        text = {t: m for t, m, _, _ in glossary.TERMS}["Event"]
+        assert "group of Kalshi events that pairs join together" in text
+        assert "share an event on either contract" in text
+
 
 class TestPages:
     def test_a_page_lists_only_its_own_terms(self):
@@ -147,6 +171,73 @@ class TestPages:
         assert "Share settled Yes" in data and "Share settled Yes" not in backtest
         assert "Sharpe ratio" in backtest and "Sharpe ratio" not in data
         assert backtest & data  # shared terms exist
+
+    def test_the_models_page_lists_its_own_terms_and_the_backtest_figures_it_shows(self):
+        models = [t for t, _, _ in glossary.terms_for(glossary.PAGE_MODELS)]
+        backtest = {t for t, _, _ in glossary.terms_for(glossary.PAGE_BACKTEST)}
+        data = {t for t, _, _ in glossary.terms_for(glossary.PAGE_DATA)}
+        own = [name for name, _, _, pages in glossary.TERMS
+               if pages == (glossary.PAGE_MODELS,)]
+        # The Models page's own terms are on no other page, and come last
+        pairs = {t for t, _, _ in glossary.terms_for(glossary.PAGE_PAIRS)}
+        assert own and not set(own) & (backtest | data | pairs)
+        assert models[-len(own):] == own
+        # The money rows read as the backtest page defines them
+        for name in ("Total return", "Win rate", "Max drawdown", "Portfolio value",
+                     "Sharpe ratio", "Sortino ratio", "Size cap", "Rebalance"):
+            assert name in models and name in backtest, name
+        # Its forecast terms carry their own names, so the entries the backtest
+        # and Data pages show for the Brier score and the log loss stay as they were
+        for name in ("Brier score (models)", "Log loss (models)", "Share paid (models)"):
+            assert name in own, name
+        assert "Brier score" in data and "Brier score" in backtest
+        assert "Brier score" not in models and "Log loss" not in models
+
+    def test_the_models_page_lists_the_calibration_curve_and_the_hourly_entry_check(self):
+        # The calibration curve's entry is the one the backtest and Data pages show,
+        # tagged for the Models page too and worded as before; the hourly entry check
+        # is the Models page's own and sits last
+        pages = {t: p for t, _, _, p in glossary.TERMS}
+        assert pages["Calibration curve (reliability chart)"] == (
+            glossary.PAGE_BACKTEST, glossary.PAGE_DATA, glossary.PAGE_MODELS)
+        assert pages["Hourly entry check"] == (glossary.PAGE_MODELS,)
+        models = [t for t, _, _ in glossary.terms_for(glossary.PAGE_MODELS)]
+        assert "Calibration curve (reliability chart)" in models
+        assert models[-1] == "Hourly entry check"
+        text = {t: m for t, m, _, _ in glossary.TERMS}["Hourly entry check"]
+        assert "break-even" in text and "Monday 9am" in text
+
+    def test_the_backtest_and_data_pages_list_the_terms_they_listed_before_the_models_page(self):
+        # The Models page tags some entries for itself; neither older page gained
+        # or lost a term, or changed its order, because of it
+        assert [t for t, _, _ in glossary.terms_for(glossary.PAGE_BACKTEST)] == [
+            "Total return", "Win rate", "Mean / median return per trade",
+            "Median monthly return", "Max drawdown", "Portfolio value", "Sharpe ratio",
+            "Sortino ratio", "Time-series pair", "Ladder / cross-event pair",
+            "In-between outcome", "Mid spread", "Per-category k", "Spread band", "Tier floors",
+            "Kelly fraction", "Size cap", "Rebalance", "Min. price movement",
+            "Rebalance until", "Skip if closing within", "Fills", "k", "k̂ (empirical k)",
+            "k̂ − k", "95% CI (under k̂)", "Brier score", "Log loss",
+            "Calibration curve (reliability chart)", "Slippage", "Split-half check (H1 / H2)",
+            "Top event (return without it)"]
+        assert [t for t, _, _ in glossary.terms_for(glossary.PAGE_DATA)] == [
+            "Time-series pair", "Ladder / cross-event pair", "In-between outcome", "Mid spread",
+            "k", "k̂ (empirical k)", "k̂ − k", "95% CI (under k̂)", "Brier score",
+            "Calibration curve (reliability chart)", "Share settled Yes",
+            "Favourite–longshot gap", "Combo market"]
+
+    def test_the_models_page_shows_its_terms_by_their_plain_names(self):
+        # An entry keyed "Brier score (models)" reads "Brier score" in the Terms table,
+        # as the page's rows do, and no name shows twice
+        assert glossary.term_label("Brier score (models)") == "Brier score"
+        assert glossary.term_label("Brier score") == "Brier score"
+        out = glossary.terms_section_html(glossary.PAGE_MODELS)
+        assert "(models)" not in out
+        for name in ("Brier score", "Log loss", "Share paid"):
+            assert f"font-weight:bold; white-space:nowrap;'>{name}</td>" in out, name
+        for page in glossary.PAGES:
+            labels = [glossary.term_label(t) for t, _, _ in glossary.terms_for(page)]
+            assert len(labels) == len(set(labels)), page
 
     def test_the_rendered_section_lists_only_its_pages_terms(self):
         backtest = glossary.terms_section_html(glossary.PAGE_BACKTEST)
@@ -171,9 +262,11 @@ class TestPages:
         pages = {entry[0]: entry[3] for entry in glossary.TERMS}
         for name in own:
             assert pages[name] == (glossary.PAGE_PAIRS,), name
-        # The shared five are shown on all three pages
+        # The shared five are shown on the backtest, Data and Pairs pages, and
+        # not on the Models page
         for name in shared:
-            assert set(pages[name]) == set(glossary.PAGES), name
+            assert set(pages[name]) == {glossary.PAGE_BACKTEST, glossary.PAGE_DATA,
+                                        glossary.PAGE_PAIRS}, name
 
     def test_the_pairs_page_shows_none_of_the_other_pages_own_terms(self):
         pairs = {t for t, _, _ in glossary.terms_for(glossary.PAGE_PAIRS)}
@@ -185,10 +278,10 @@ class TestPages:
         assert "Sharpe ratio" not in pairs and "Share settled Yes" not in pairs
         assert "Share paid" not in others and "Correlation" not in others
 
-    def test_the_other_two_pages_gain_none_of_the_pairs_pages_own_terms(self):
+    def test_the_other_pages_gain_none_of_the_pairs_pages_own_terms(self):
         own = {entry[0] for entry in glossary.TERMS if entry[3] == (glossary.PAGE_PAIRS,)}
         assert len(own) == 12
-        for page in (glossary.PAGE_BACKTEST, glossary.PAGE_DATA):
+        for page in (glossary.PAGE_BACKTEST, glossary.PAGE_DATA, glossary.PAGE_MODELS):
             assert not own & {t for t, _, _ in glossary.terms_for(page)}, page
 
     def test_the_backtest_and_data_pages_keep_the_terms_they_had(self):
@@ -219,8 +312,8 @@ class TestPages:
 
     @pytest.mark.parametrize("call", [glossary.terms_for, glossary.terms_link_html,
                                       glossary.terms_section_html])
-    def test_the_three_pages_are_accepted(self, call):
-        assert glossary.PAGES == ("backtest", "data", "pairs")
+    def test_the_four_pages_are_accepted(self, call):
+        assert glossary.PAGES == ("backtest", "data", "pairs", "models")
         for page in glossary.PAGES:
             assert call(page)
 

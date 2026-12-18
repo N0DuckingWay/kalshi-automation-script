@@ -7,14 +7,14 @@ Purpose:
     The short dictionary of the scores and terms the dashboards show: what
     each one means and why it is useful. Each term is tagged with the pages
     that show it, and a page lists only its own. The backtest dashboard, the
-    Data page and the Pairs page all render it from here, so a term reads the
-    same on each. Reporting only: nothing that trades, sizes or backtests
-    reads it.
+    Data page, the Pairs page and the Models page all render it from here, so
+    a term reads the same on each. Reporting only: nothing that trades, sizes
+    or backtests reads it.
 
 Dependencies:
     The standard library only (html). dashboard.py imports it for the backtest
     page's Terms link and section, eda.py does the same for the Data page and
-    pair_page.py for the Pairs page.
+    pair_page.py for the Pairs page and model_page.py for the Models page.
 
 Notes:
     Each definition describes how this codebase computes the figure, not the
@@ -24,25 +24,42 @@ Notes:
     tier-floor figures in the "Tier floors" entry are typed out here, because
     this module imports only the standard library; a test holds them equal to
     config's MIN_PRICE_DIFF_SHORT_GAP, MIN_PRICE_DIFF_LONG_GAP and
-    SHORT_DEADLINE_GAP_DAYS, and the 168 hours of the "Quote age" entry
-    equal to config's PAIR_FEATURE_MAX_CARRY_HOURS. The "Rebalance" entry names
+    SHORT_DEADLINE_GAP_DAYS, the 168 hours of the "Quote age" entry equal to
+    config's PAIR_FEATURE_MAX_CARRY_HOURS, and the 14 days of the "14-day
+    settlement rule" and "Walk-forward testing" entries equal to config's
+    MODEL_LABEL_SETTLE_DAYS. The "Rebalance" entry names
     the menu its wait is picked on, never a number of days. The terms tagged
     for the Pairs page alone describe the pair database's columns as
-    pair_features.COLUMN_MEANINGS words them.
+    pair_features.COLUMN_MEANINGS words them. The terms the Models page shares
+    with the backtest page are the backtest page's own entries, tagged for
+    both; the calibration curve's entry is on the backtest, Data and Models
+    pages.
+    The Models page's own entries for the Brier score, the log loss and the
+    share paid carry "(models)" in their names, because the entries the
+    backtest and Data pages show for the first two describe those pages'
+    own figures, and a term's name is its key. The Models page's Terms
+    section shows each of them without the "(models)" (term_label), so its
+    Terms read as the rows and notes of the page do.
 """
 
 import html
 
-# The three pages that show terms
+# The four pages that show terms
 PAGE_BACKTEST = "backtest"
 PAGE_DATA = "data"
 PAGE_PAIRS = "pairs"
-PAGES = (PAGE_BACKTEST, PAGE_DATA, PAGE_PAIRS)
+PAGE_MODELS = "models"
+PAGES = (PAGE_BACKTEST, PAGE_DATA, PAGE_PAIRS, PAGE_MODELS)
 _BOTH = (PAGE_BACKTEST, PAGE_DATA)
 _ALL = (PAGE_BACKTEST, PAGE_DATA, PAGE_PAIRS)
 _BACKTEST = (PAGE_BACKTEST,)
 _DATA = (PAGE_DATA,)
 _PAIRS = (PAGE_PAIRS,)
+_MODELS = (PAGE_MODELS,)
+# The backtest figures the Models page's money rows and notes use as they are
+_BACKTEST_MODELS = (PAGE_BACKTEST, PAGE_MODELS)
+# The one term the backtest, Data and Models pages share: the calibration curve
+_BACKTEST_DATA_MODELS = (PAGE_BACKTEST, PAGE_DATA, PAGE_MODELS)
 
 # (term, what it means, why it is useful, the pages that show it), in display
 # order; a page lists only the terms tagged with it
@@ -51,12 +68,12 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "How much the portfolio value grew or shrank from the starting balance to the "
      "end of the period, as a percent.",
      "The plainest answer to whether it made money.",
-     _BACKTEST),
+     _BACKTEST_MODELS),
     ("Win rate",
      "The share of trades whose profit, after fees, was above zero.",
      "Read with the mean and median return: it shows whether gains come from many "
      "small wins or a few large ones.",
-     _BACKTEST),
+     _BACKTEST_MODELS),
     ("Mean / median return per trade",
      "The average and the middle one of every trade's profit divided by what it "
      "cost with fees; each trade counts once, whatever its size.",
@@ -72,22 +89,22 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "a percent of that high; open trades count at market prices.",
      "The worst stretch you would have sat through, so a guide to how much risk "
      "the strategy carries.",
-     _BACKTEST),
+     _BACKTEST_MODELS),
     ("Portfolio value",
      "Cash plus every open trade valued at market (the ask of the side held).",
      "Returns are measured on it and each new trade is sized on it, not on idle "
      "cash alone.",
-     _BACKTEST),
+     _BACKTEST_MODELS),
     ("Sharpe ratio",
      "Average daily return above the 8-week T-bill yield (charged only on money in "
      "open trades), divided by how much daily returns vary, scaled to a year.",
      "Return per unit of risk, so strategies with different swings can be compared.",
-     _BACKTEST),
+     _BACKTEST_MODELS),
     ("Sortino ratio",
      "Like Sharpe, but only the days that fell below the T-bill hurdle count as "
      "risk.",
      "Large gains do not count against the strategy, only the swings that hurt.",
-     _BACKTEST),
+     _BACKTEST_MODELS),
     ("Time-series pair",
      "Two markets asking the same question with different deadlines; the bot buys "
      "Yes on the earlier one and No on the later one.",
@@ -230,7 +247,7 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "The most of the portfolio value one new trade may stake, whatever the Kelly "
      "fraction says.",
      "Limits how much one wrong forecast can cost.",
-     _BACKTEST),
+     _BACKTEST_MODELS),
     ("Rebalance",
      "Yes: every day a held pair is topped up to its Kelly size (its Kelly "
      "fraction of the portfolio value, held to the size cap) when it has room, and "
@@ -240,7 +257,7 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "once and held. Live runs follow the saved setting.",
      "Shows whether keeping every pair at the size Kelly wants beats buying once "
      "and holding.",
-     _BACKTEST),
+     _BACKTEST_MODELS),
     ("Min. price movement",
      "Used only with Rebalance yes. A held pair is topped up or sold down only "
      "once its total price, the side held on each market added together, has "
@@ -319,7 +336,7 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "how often the event really happened.",
      "Points on the diagonal mean the forecasts are fair; points off it show where "
      "they are wrong.",
-     _BOTH),
+     _BACKTEST_DATA_MODELS),
     ("Share settled Yes",
      "Of the markets that settled Yes or No, the fraction that settled Yes.",
      "Shows how often a category's questions come true.",
@@ -352,10 +369,110 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Most listed markets are combos; the bot never pairs two of them, so they "
      "are shown apart.",
      _DATA),
+    ("Accuracy ratio",
+     "2 × AUC − 1, where AUC (area under the curve) is the chance that a pair that "
+     "paid got a higher forecast than a pair that did not, the two picked at "
+     "random. 1 is a perfect ranking, 0 a coin flip and below 0 worse than a coin "
+     "flip.",
+     "Shows whether a model puts the pairs that pay above the ones that do not, "
+     "whatever size its forecasts are.",
+     _MODELS),
+    ("Precision",
+     "Of the hours in which the forecast would have bought the pair (it beat the "
+     "pair's break-even), the share whose pair paid. n/a when the forecast would "
+     "never have bought.",
+     "Shows whether the hours a model likes really pay. It says nothing about the "
+     "hours the model skips.",
+     _MODELS),
+    ("Recall",
+     "Of the hours whose pair paid, the share in which the forecast would have "
+     "bought the pair.",
+     "Shows how many of the paying hours a model would have found. A forecast that "
+     "buys every hour has a recall of 100% and a precision no better than the share "
+     "paid.",
+     _MODELS),
+    ("Brier score (models)",
+     "The average of (forecast − result) squared over the hours counted, the "
+     "forecast being the chance the model gave and the result 1 for a pair that "
+     "paid and 0 for one that did not.",
+     "One number for how well a model's forecasts match what happened: 0 is "
+     "perfect, always forecasting 50% scores 0.25, and lower is better.",
+     _MODELS),
+    ("Log loss (models)",
+     "The average of minus the natural log of the chance the model gave to what "
+     "happened, over the hours counted. A confident forecast that turns out wrong "
+     "costs far more than an unsure one.",
+     "Shows whether a model claims certainty it has not earned; 0 is perfect and "
+     "lower is better.",
+     _MODELS),
+    ("Share paid (models)",
+     "Of the hours counted, the share whose pair paid $1 instead of $0. It is the "
+     "same in every column, because no forecast changes it.",
+     "The base rate the other rows are read against: a forecast is worth something "
+     "only if it does better than knowing the share paid alone.",
+     _MODELS),
+    ("Break-even",
+     "A pair's cost plus its fee, in dollars, for a pair that pays $1. A forecast "
+     "chance above it says buying the pair would make money on average, so the "
+     "forecast would buy.",
+     "Decides which hours a forecast would buy, which Precision and Recall count.",
+     _MODELS),
+    ("Event",
+     "A group of Kalshi events that pairs join together: pairs that share an event "
+     "on either contract fall in one group, and the pairs of a group resolve "
+     "together, because one outcome decides them all.",
+     "Pairs on one event are not separate pieces of evidence, so the number of "
+     "events, not of rows or pairs, is how many separate outcomes a figure rests "
+     "on.",
+     _MODELS),
+    ("90% range",
+     "A range around a figure that should hold the true value 90 times out of 100, "
+     "worked out by resampling whole events, because all of one event's rows "
+     "resolve together. Left out when there are too few events.",
+     "A wide range means too little data to tell the models apart.",
+     _MODELS),
+    ("14-day settlement rule",
+     "Every column trades, and is scored on, only the pairs whose later deadline "
+     "plus 14 days falls on or before the last day of data. A YES settles at once "
+     "but a NO only after its deadline, so without the rule the newest months "
+     "would hold mostly the pairs whose event happened early.",
+     "Keeps the newest months from looking better or worse than they are: pairs "
+     "still waiting to settle are set aside, not guessed.",
+     _MODELS),
+    ("Walk-forward testing",
+     "Each tested month is scored with a model trained only on pairs whose later "
+     "deadline passed at least 14 days before that month began, with both "
+     "contracts settled, so a model never learned from an hour it is scored on.",
+     "The honest test of a forecast on history: a model trained on later data "
+     "would look better than it could have been at the time.",
+     _MODELS),
+    ("Saved settings",
+     "The last column replays your saved live settings, as they were on the day "
+     "shown under its name, with the same size cap, rebalancing and exclusions as "
+     "the models. It is named by their spread band and k, or Per-category k. "
+     "Saved settings that trade a model have no column of their own: that "
+     "model's column is marked (saved).",
+     "Shows whether a model would have done better than the settings you had saved "
+     "on that day.",
+     _MODELS),
+    ("Hourly entry check",
+     "Each model's forecast checked against every pair of the tested months, hour by "
+     "hour: whether it ever beat the pair's break-even, so the model would have "
+     "bought the pair, and whether the pairs it would have bought paid. A pair counts "
+     "once, at its first such hour. The pairs are split by whether a Monday 9am "
+     "checkpoint, the only time the replays buy, fell while they were open.",
+     "The replays buy only at the weekly checkpoint, while a live run looks every "
+     "hour, so this shows whether a model's forecasts would have paid if it could "
+     "buy at any hour.",
+     _MODELS),
 )
 
 # The id of the Terms section and the fragment the header link points at
 TERMS_ANCHOR = "terms"
+
+# What the Models page's own entries add to a name that another page's entry
+# already has (a term's name is its key); a Terms section leaves it off
+_KEY_SUFFIX = " (models)"
 
 _LINK_STYLE = "font-size:13px; font-family:sans-serif;"
 # scroll-margin-top keeps a jump to #terms below the page's sticky filter bar
@@ -383,7 +500,7 @@ def _check_page(page: str) -> str:
     Check that a page name is one of PAGES.
 
     Args:
-        page (str): PAGE_BACKTEST, PAGE_DATA or PAGE_PAIRS.
+        page (str): PAGE_BACKTEST, PAGE_DATA, PAGE_PAIRS or PAGE_MODELS.
 
     Returns:
         str: The same name.
@@ -396,12 +513,31 @@ def _check_page(page: str) -> str:
     return page
 
 
+def term_label(term: str) -> str:
+    """
+    The name a Terms section shows for a term.
+
+    A term's name is its key, so an entry the Models page words for itself
+    carries a suffix when another page's entry already has the plain name.
+    A reader of the Models page should see the plain name, as the page's own
+    rows and notes use it.
+
+    Args:
+        term (str): A TERMS entry's name.
+
+    Returns:
+        str: The name without the " (models)" suffix, or the name itself when
+            it has none.
+    """
+    return term.removesuffix(_KEY_SUFFIX)
+
+
 def terms_for(page: str) -> tuple[tuple[str, str, str], ...]:
     """
     The terms one page shows, in display order.
 
     Args:
-        page (str): PAGE_BACKTEST, PAGE_DATA or PAGE_PAIRS.
+        page (str): PAGE_BACKTEST, PAGE_DATA, PAGE_PAIRS or PAGE_MODELS.
 
     Returns:
         tuple[tuple[str, str, str], ...]: (term, what it means, why it helps)
@@ -421,7 +557,8 @@ def terms_link_html(page: str) -> str:
     The small header link that jumps to the page's Terms section.
 
     Args:
-        page (str): PAGE_BACKTEST, PAGE_DATA or PAGE_PAIRS, the page the link sits on.
+        page (str): PAGE_BACKTEST, PAGE_DATA, PAGE_PAIRS or PAGE_MODELS, the page the
+            link sits on.
 
     Returns:
         str: An anchor whose href is "#" + TERMS_ANCHOR.
@@ -440,11 +577,11 @@ def terms_section_html(page: str) -> str:
     each means and why it helps.
 
     Every cell goes through html.escape, so a term holding markup characters
-    shows as text.
+    shows as text. Each term's name is shown as term_label gives it.
 
     Args:
-        page (str): PAGE_BACKTEST, PAGE_DATA or PAGE_PAIRS; only that page's terms
-            are listed.
+        page (str): PAGE_BACKTEST, PAGE_DATA, PAGE_PAIRS or PAGE_MODELS; only that
+            page's terms are listed.
 
     Returns:
         str: HTML for the section; the heading carries id=TERMS_ANCHOR.
@@ -454,7 +591,7 @@ def terms_section_html(page: str) -> str:
     """
     rows = "".join(
         f"<tr><td style='{_TD_STYLE} font-weight:bold; white-space:nowrap;'>"
-        f"{html.escape(term)}</td>"
+        f"{html.escape(term_label(term))}</td>"
         f"<td style='{_TD_STYLE}'>{html.escape(meaning)}</td>"
         f"<td style='{_TD_STYLE}'>{html.escape(reason)}</td></tr>"
         for term, meaning, reason in terms_for(page))
