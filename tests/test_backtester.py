@@ -32727,7 +32727,11 @@ class TestModelReplayWalk:
             "Model forecasts missing (model XGBoost 1a2b3c4d, band 0-1 with the tier floors "
             "off, all, cap 50%): 4 on days priced (no forecast that day: 1, markets the other "
             "way round: 3), 0 on held pairs (no forecast that day: 0, markets the other way "
-            "round: 0); lone legs left alone: 0 trims, 0 add-ons; e.g. "
+            "round: 0); lone legs left alone: 0 trims, 0 add-ons; a day with no forecast row "
+            "is expected on the last days before the last day of data, since the daily "
+            "forecasts end at the last checkpoint hour the pair database holds a row for "
+            "(only pairs settled by its last day of data, each row before its markets "
+            "close); e.g. "
             f"XA / XB on {_LADDER_M1} (a day priced: no forecast that day); "
             f"YA / YB on {_LADDER_M1} (a day priced: markets the other way round); "
             f"YA / YB on {_LADDER_M2} (a day priced: markets the other way round); "
@@ -32738,6 +32742,29 @@ class TestModelReplayWalk:
         assert _completion_lines(caplog) == []
         # CONTROL: with no model, X is bought on Monday 1 and Y too, at the run's k
         assert sorted(_traded(self._sim([x, y]))) == [("XA", _LADDER_M1), ("YA", _LADDER_M1)]
+
+    def test_only_a_day_with_no_forecast_row_gets_the_last_days_reason(self, caplog):
+        # Y's forecasts are stored the other way round, so every miss is
+        # "markets the other way round": the line then gives no reason about
+        # the last days, which only explains a day with no forecast row
+        y = _ladder_record(_ladder_market("YA", "EVY-1", "2026-02-10"),
+                           _ladder_market("YB", "EVY-2", "2026-03-20"), "y",
+                           [_LADDER_M1, _LADDER_M2, _LADDER_M3])
+        reason = "a day with no forecast row is expected on the last days before the last day"
+        with caplog.at_level(logging.INFO):
+            self._sim([y], model=_lookup(_forecast_rows({("YB", "YA"): 0.9})))
+        (line,) = _miss_lines(caplog)
+        assert "3 on days priced (no forecast that day: 0, markets the other way round: 3)" in line
+        assert reason not in line
+        # CONTROL: one day with no row at all brings the reason in
+        caplog.clear()
+        rows = _forecast_rows({("YA", "YB"): 0.9})
+        del rows[("YA", "YB", _ck(_LADDER_M1))]
+        with caplog.at_level(logging.INFO):
+            self._sim([y], model=_lookup(rows))
+        (line,) = _miss_lines(caplog)
+        assert "(no forecast that day: 1, markets the other way round: 0)" in line
+        assert reason in line
 
     def test_the_examples_stop_at_the_integrity_limit(self, caplog):
         x = _ladder_record(_ladder_market("XA", "EVX-1", "2026-02-10"),

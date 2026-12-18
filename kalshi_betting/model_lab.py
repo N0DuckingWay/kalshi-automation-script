@@ -74,11 +74,13 @@ Dependencies:
     backtester imports it inside the functions that build the Models tab's
     results (backtester._forecast_lookups, _model_views and _model_results),
     which read daily_forecasts, scored_rows, would_buy, forecast_metrics and
-    the TrainingRun a backtest is handed. Nothing
-    calls train or train_in_process from a backtest or a live run yet:
-    train is called by
-    this module's command line (main) and the tests, train_in_process by
-    the tests. The command line reads the manifest and checks pins through
+    the TrainingRun a backtest is handed. Every full backtest run calls
+    train_in_process (backtest._train_models, after the pair database's
+    rebuild and before the sweep, unless --no-models) and hands the
+    TrainingRun it returns, or its one-line failure reason, to the
+    backtester; train is called by this module's command line (main),
+    train_in_process's own training process and the tests. No live run
+    calls either. The command line reads the manifest and checks pins through
     config's read_model_manifest and check_model_pin.
 
 Notes:
@@ -3212,8 +3214,11 @@ def train_in_process(db_file: Path | str, out_dir: Path | str, *, log_file: Path
     training constants this process reads from config now (_Constants),
     handed over whole; every other config value it reads for itself, from
     config.py as it is on disk, so a value patched only in this process
-    does not reach it. Its result comes back through a pipe. The backtest
-    run does not call it yet.
+    does not reach it. Its result comes back through a pipe. Every full
+    backtest run calls it (backtest._train_models), on the pair database on
+    disk, into config.MODELS_DIR; a returned reason, such as another
+    training run holding the models folder's lock, is one WARNING there and
+    the backtest goes on.
 
     Args:
         db_file (Path | str): The pair database.

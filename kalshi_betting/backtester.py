@@ -147,7 +147,8 @@ Dependencies:
     ModelView, ModelResults and model_results_problems (the models' results,
     laid out for the dashboard's Models tab, which no page draws yet, and
     their one shape check; a backtest handed a training run builds a
-    ModelResults from its model replays, and nothing hands it one yet)
+    ModelResults from its model replays, and every full backtest run,
+    unless --no-models, hands it one, or the training's failure reason)
     and BacktestSweep
     (BacktestTrade, BacktestSweep,
     IntervalCalibration, OutcomeLabelCoverage and SweepPoint are consumed by
@@ -184,9 +185,10 @@ Dependencies:
     series_labels from historical.py (the filing the saved exclusions
     read); it imports model_lab (the forecasts file's readers, the one
     would-buy rule and the forecast scores) only inside the functions that
-    read it (_forecast_lookups, _model_views and _model_results), so a
-    backtest loads it only when handed a training run, and model_lab never
-    imports this module.
+    read it (_forecast_lookups, _model_views and _model_results), and
+    model_lab never imports this module. (backtest.py imports model_lab on
+    every run, so a backtest process always has it loaded; its readers need
+    neither scikit-learn nor XGBoost.)
 
 Notes:
     The backtester works in two passes. A pair can pass the entry checks on
@@ -5409,7 +5411,9 @@ class ModelResults:
     file carries its own moment). A backtest builds one (_model_results)
     when run_backtest_sweep is handed a training run, or training's failure
     reason, and keeps it on BacktestSweep.models only when this check finds
-    no problem; nothing hands run_backtest_sweep a training run yet. The
+    no problem; every full backtest run (backtest.main) hands
+    run_backtest_sweep a training run or its failure reason, unless
+    --no-models. The
     tests build them too (tests/model_results_fixture.py, and
     tests/test_model_lab.py from a training run's fields).
 
@@ -17971,16 +17975,29 @@ def _simulate_at_discount(
     if model is not None:
         # A model replay's days with no forecast and the lone legs it left
         # alone: one line, zero counts included, at INFO even on a quiet run,
-        # so no miss goes unseen
+        # so no miss goes unseen. When some day had no forecast row, the line
+        # adds why such a miss is expected on the replay's last days (it may
+        # also come from an earlier day, which the counts do not separate):
+        # the replay walks to the last day of data, but the training's daily
+        # forecasts end at the last checkpoint hour the pair database holds a
+        # row for (it holds only pairs settled by its last day of data, and a
+        # pair's rows stop before its markets close)
+        no_row = any(n for (_where, why), n in forecast_misses.items()
+                     if why == _FORECAST_NO_ROW)
         logging.info(
             "Model forecasts missing (%s): %d on days priced (%s), %d on held pairs (%s); "
-            "lone legs left alone: %d trims, %d add-ons%s",
+            "lone legs left alone: %d trims, %d add-ons%s%s",
             run_label,
             sum(n for (where, _why), n in forecast_misses.items() if where == "a day priced"),
             _miss_reasons_text(forecast_misses, "a day priced"),
             sum(n for (where, _why), n in forecast_misses.items() if where == "a held pair"),
             _miss_reasons_text(forecast_misses, "a held pair"),
             lone_trims_skipped, lone_adds_skipped,
+            "" if not no_row else (
+                "; a day with no forecast row is expected on the last days before the last "
+                "day of data, since the daily forecasts end at the last checkpoint hour the "
+                "pair database holds a row for (only pairs settled by its last day of data, "
+                "each row before its markets close)"),
             "" if not forecast_examples else "; e.g. " + "; ".join(forecast_examples),
         )
     logging.log(
@@ -20322,10 +20339,9 @@ def _forecast_lookups(model_run: Any) -> dict[str, _ForecastLookup]:
 
     Each kind's forecasts at the daily checkpoints are read from the run's
     forecasts file (model_lab.daily_forecasts) and its final model's pin
-    from the run's final_models. model_lab is imported only inside the
-    Models tab's functions (this one, _model_views and _model_results), so
-    a backtest handed no model_run never loads it (its readers need
-    neither scikit-learn nor XGBoost).
+    from the run's final_models. This module imports model_lab only inside
+    the Models tab's functions (this one, _model_views and _model_results);
+    its readers need neither scikit-learn nor XGBoost.
 
     Args:
         model_run (model_lab.TrainingRun): A training run with a forecasts file.
@@ -22704,8 +22720,9 @@ def run_backtest_sweep(
             trained for that reason. A window too short to hold a Monday
             checkpoint has no entry to replay: a training run's replays
             then hold no trade beside its scores and tables. None (default)
-            runs none of it and leaves models None. Nothing calls this with
-            a training run yet.
+            runs none of it and leaves models None. backtest.main hands it
+            the training run of every full run (backtest._train_models),
+            or the reason there is none, and None with --no-models.
 
     Returns:
         BacktestSweep: primary (the effective-discount, primary-band result),

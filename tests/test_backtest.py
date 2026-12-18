@@ -120,7 +120,7 @@ import pandas as pd
 import pytest
 from kalshi_python_sync.exceptions import ApiException
 
-from kalshi_betting import backtest, backtester, config, dashboard, pair_db
+from kalshi_betting import backtest, backtester, config, dashboard, model_lab, pair_db
 from kalshi_betting.auth import AccountBalance
 from kalshi_betting.backtester import (
     BacktestSweep,
@@ -189,9 +189,14 @@ def cli(monkeypatch, tmp_path):
     "pair_data" lists each pair-database rebuild's arguments (the two
     clients and the keyword arguments), and "pair_data_result" is what the
     rebuild returns (a PairDataSummary, None for one not rebuilt, or an
-    exception to raise). "order" lists, in order, the depth model's load
-    ("load_depth_model"), the rebuild ("pair_data") and the sweep
-    ("run_backtest_sweep"). "pages" lists the pages built, in order ("backtest",
+    exception to raise). "training" lists each training's arguments
+    (model_lab.train_in_process's, never the real one, which would start a
+    training process) and "train_result" is what it returns (a
+    model_lab.TrainingRun, a reason, or an exception to raise); it is only
+    called when a file sits at config.PAIR_DATA_FILE, which no test has
+    unless it writes one. "order" lists, in order, the depth model's load
+    ("load_depth_model"), the rebuild ("pair_data"), the training ("train")
+    and the sweep ("run_backtest_sweep"). "pages" lists the pages built, in order ("backtest",
     "data", "pairs"); "pairs" lists the Pairs page builder's keyword arguments
     and "pairs_result" is what it returns (a path, None, or an exception to
     raise).
@@ -304,7 +309,54 @@ def cli(monkeypatch, tmp_path):
         return calls["pair_data_result"]
 
     monkeypatch.setattr(backtest, "_refresh_pair_data", _fake_refresh)
+    # Never the real training (it would start a process and write the models
+    # folder): each call is recorded
+    calls["training"] = []
+    calls["train_result"] = _training_run(tmp_path)
+
+    def _fake_train(db_file, out_dir, **kwargs):
+        calls["training"].append(((db_file, out_dir), kwargs))
+        calls["order"].append("train")
+        if isinstance(calls["train_result"], BaseException):
+            raise calls["train_result"]
+        return calls["train_result"]
+
+    monkeypatch.setattr(model_lab, "train_in_process", _fake_train)
     return calls
+
+
+def _training_run(folder: Path, **changes) -> model_lab.TrainingRun:
+    """
+    What a training run returns: a made-up run of the four kinds over two months.
+
+    Logit and the random forest are trained (Logit trained both months and
+    its final model; the random forest trained one month, reused the other
+    and reused its final model); XGBoost and the neural network were not.
+
+    Args:
+        folder (Path): The folder its models folder is said to be in.
+        **changes: Fields to set otherwise.
+
+    Returns:
+        model_lab.TrainingRun: The run.
+    """
+    months = (date(2026, 1, 1), date(2026, 2, 1))
+    run = model_lab.TrainingRun(
+        entry_check={}, calibration={}, importance={}, history={}, settle_dropped={},
+        first_month=months[0], data_through=date(2026, 2, 20),
+        trained_at=datetime(2026, 2, 21, 9, 0, tzinfo=UTC),
+        final_models=(("logit", "logit-a.joblib", "a" * 64, None, date(2026, 2, 20)),
+                      ("random_forest", "random_forest-b.joblib", "b" * 64, None,
+                       date(2026, 2, 20))),
+        not_trained={"xgboost": "XGBoost could not be loaded",
+                     "neural_network": "its fit failed"},
+        out_dir=folder / config.MODELS_DIRNAME,
+        predictions_file=folder / config.MODELS_DIRNAME / config.MODEL_PREDICTIONS_FILENAME,
+        tested_months=months, months_trained={"logit": months, "random_forest": months[1:]},
+        months_reused={"logit": (), "random_forest": months[:1]},
+        rows_scored={"logit": 1_200, "random_forest": 300}, finals_trained=("logit",),
+        seconds=90.0, peak_mib=1_270.0)
+    return dataclasses.replace(run, **changes)
 
 
 def _pair_data_summary(folder: Path) -> PairDataSummary:
@@ -2170,6 +2222,270 @@ class TestPairDataFlags:
         assert "--no-pair-page" in only
 
 
+def _training_lines(caplog) -> list[logging.LogRecord]:
+    """
+    The records the models' training logged in main(), before and after it.
+
+    Args:
+        caplog: pytest's log capture.
+
+    Returns:
+        list[logging.LogRecord]: Every record whose message starts "Training the",
+            "Training finished", "Models not trained" or "Models:".
+    """
+    return [r for r in caplog.records if r.getMessage().startswith(
+        ("Training the", "Training finished", "Models not trained", "Models:"))]
+
+
+class TestModelTraining:
+    """Every full run trains the models on the pair database on disk, after the
+    rebuild and before the sweep, in a separate process (model_lab.train_in_process,
+    stubbed here), and hands the sweep the training run; --no-models skips it; no
+    database file, a training that fails and one that raises are each one WARNING
+    and the sweep is handed the reason, the run going on to its pages and its
+    usual exit; --pair-data-only and --dashboard-only never train."""
+
+    @pytest.fixture
+    def database(self):
+        """
+        Put a file where the pair database is read, so the run trains (the stub never opens it).
+
+        Returns:
+            Path: The file.
+        """
+        config.PAIR_DATA_FILE.write_bytes(b"a pair database")
+        return config.PAIR_DATA_FILE
+
+    def test_a_full_run_trains_between_the_rebuild_and_the_sweep(self, cli, monkeypatch,
+                                                                 database, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)    # returns: exit 0
+        assert cli["order"] == ["load_depth_model", "pair_data", "train", "run_backtest_sweep"]
+        # The database on disk, the models folder and the training's own log,
+        # each read when the run trains, so the tests' guards hold
+        assert cli["training"] == [((database, config.MODELS_DIR),
+                                    {"log_file": config.MODEL_LAB_LOG_FILE})]
+        # The sweep is handed the very run, and the pages follow as before
+        assert cli["sweep_kwargs"]["model_run"] is cli["train_result"]
+        assert cli["pages"] == ["backtest", "data", "pairs"]
+        before, after = _training_lines(caplog)
+        assert before.levelno == logging.INFO
+        assert before.getMessage().startswith(
+            f"Training the 4 models (Logit, Random forest, XGBoost, Neural network) on "
+            f"{database} (the database this run rebuilt) into {config.MODELS_DIR}, in a "
+            "separate process: ")
+        assert "--no-models skips it" in before.getMessage()
+        # What a later run trains again: changed month models, and the final
+        # models whenever the last day of data moved
+        assert ("a later run trains again only the month models whose data or settings "
+                "changed and the four final models whenever the database's last day of data "
+                "moved") in before.getMessage()
+        assert before.getMessage().endswith(f"progress in {config.MODEL_LAB_LOG_FILE}")
+        assert after.levelno == logging.INFO
+        assert re.fullmatch(
+            r"Training finished in \d+\.\d min: Logit: 2 tested months trained, 0 reused, final "
+            r"model trained; Random forest: 1 tested month trained, 1 reused, final model "
+            r"reused; XGBoost not trained \(XGBoost could not be loaded\); Neural network not "
+            r"trained \(its fit failed\)\. 2 tested months \(2026-01 to 2026-02\), 1,500 "
+            r"forecasts made this run \(hourly rows, added up over the kinds\), forecasts "
+            r"file "
+            + re.escape(str(cli["train_result"].predictions_file))
+            + r"; peak memory of the training process 1,270 MiB", after.getMessage())
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING
+                    and r.getMessage().startswith("Models")]
+
+    @pytest.mark.parametrize(("flags", "rebuilt", "named"), [
+        ((), None, "the database from before: this run's rebuild did not replace it"),
+        (("--no-pair-data",), "unused", "the database as it was: --no-pair-data"),
+    ], ids=["rebuild not done", "no pair data"])
+    def test_the_line_before_names_which_database_it_trains_on(self, cli, monkeypatch, database,
+                                                               caplog, flags, rebuilt, named):
+        if rebuilt is None:
+            cli["pair_data_result"] = None
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, *flags)
+        before = _training_lines(caplog)[0].getMessage()
+        assert f" on {database} ({named}) into " in before
+        assert len(cli["training"]) == 1
+        assert cli["sweep_kwargs"]["model_run"] is cli["train_result"]
+
+    def test_no_models_trains_nothing(self, cli, monkeypatch, database, caplog):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, "--no-models")    # returns: exit 0
+        assert cli["training"] == []
+        assert cli["order"] == ["load_depth_model", "pair_data", "run_backtest_sweep"]
+        # None: the sweep builds no Models tab results at all
+        assert cli["sweep_kwargs"]["model_run"] is None
+        assert [r.getMessage() for r in _training_lines(caplog)] == [
+            "Models: not trained this run (--no-models)"]
+        assert "dashboard" in cli
+
+    def test_with_no_database_file_nothing_trains_and_the_sweep_is_told_why(self, cli,
+                                                                           monkeypatch, caplog):
+        # No file at config.PAIR_DATA_FILE (the rebuild here is a stand-in)
+        assert not config.PAIR_DATA_FILE.exists()
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)    # returns: exit 0
+        assert cli["training"] == []
+        reason = "no pair database: run a full backtest without --no-pair-data first"
+        assert cli["sweep_kwargs"]["model_run"] == reason
+        [warning] = _training_lines(caplog)
+        assert warning.levelno == logging.WARNING
+        assert warning.getMessage() == (
+            f"Models not trained: {reason} (there is no file at {config.PAIR_DATA_FILE}); the "
+            "backtest goes on, and its model results keep the reason")
+        assert "dashboard" in cli
+
+    def test_with_no_file_after_a_refused_rebuild_the_reason_names_the_rebuild(
+            self, cli, monkeypatch, caplog):
+        # A first full run whose rebuild wrote nothing: the reason must not
+        # tell it to run without --no-pair-data, which it already did
+        cli["pair_data_result"] = None
+        assert not config.PAIR_DATA_FILE.exists()
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)    # returns: exit 0
+        assert cli["training"] == []
+        reason = ("no pair database: this run's rebuild did not write one (its WARNING above "
+                  "says why)")
+        assert cli["sweep_kwargs"]["model_run"] == reason
+        [warning] = _training_lines(caplog)
+        assert warning.levelno == logging.WARNING
+        assert warning.getMessage().startswith(f"Models not trained: {reason} (there is no ")
+        # CONTROL: --no-pair-data with no file keeps the first reason
+        caplog.clear()
+        _run(monkeypatch, "--no-pair-data")
+        assert cli["sweep_kwargs"]["model_run"] == backtest._NO_PAIR_DATABASE
+
+    def test_a_failed_training_is_one_warning_and_the_sweep_gets_its_reason(
+            self, cli, monkeypatch, database, caplog):
+        # Another training run holding the models folder: train_in_process
+        # returns the reason, never raises
+        reason = ("the training failed: ModelLabError: another training run is writing "
+                  f"{config.MODELS_DIR}")
+        cli["train_result"] = reason
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)    # returns: exit 0
+        assert cli["sweep_kwargs"]["model_run"] == reason
+        warnings = [r for r in _training_lines(caplog) if r.levelno == logging.WARNING]
+        [warning] = warnings
+        assert re.fullmatch(
+            r"Models not trained after \d+\.\d min: " + re.escape(reason)
+            + r"; the backtest goes on, and its model results keep the reason \("
+            + re.escape(str(config.MODEL_LAB_LOG_FILE)) + r" has the details\)",
+            warning.getMessage())
+        assert cli["pages"] == ["backtest", "data", "pairs"]
+
+    def test_a_training_that_raises_is_one_warning_and_the_run_goes_on(self, cli, monkeypatch,
+                                                                       database, caplog):
+        cli["train_result"] = RuntimeError("the training process could not be started")
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)    # returns: exit 0
+        assert cli["sweep_kwargs"]["model_run"] == (
+            "the training could not be run: RuntimeError: the training process could not be "
+            "started")
+        [warning] = [r for r in _training_lines(caplog) if r.levelno == logging.WARNING]
+        assert warning.getMessage() == (
+            "Models not trained: the training could not be run (RuntimeError: the training "
+            "process could not be started); the backtest goes on, and its model results keep "
+            "the reason")
+        # With the traceback, for whoever reads the log
+        assert warning.exc_info is not None
+        assert cli["pages"] == ["backtest", "data", "pairs"]
+
+    @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(3)],
+                             ids=["interrupt", "exit"])
+    def test_an_interrupt_during_the_training_still_stops_the_run(self, cli, monkeypatch,
+                                                                  database, stop):
+        # Only errors are caught: Ctrl-C stops the run before the sweep
+        cli["train_result"] = stop
+        with pytest.raises(type(stop)):
+            _run(monkeypatch)
+        assert "sweep_kwargs" not in cli and cli["pages"] == []
+
+    def test_a_run_that_trains_no_kind_is_a_warning(self, cli, monkeypatch, database, caplog):
+        cli["train_result"] = _training_run(
+            config.PROJECT_ROOT, final_models=(), finals_trained=(), months_trained={},
+            months_reused={}, rows_scored={},
+            not_trained=dict.fromkeys(config.MODEL_KINDS, "no month passed the gate"))
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        # The run is still handed on: its model results keep each kind's reason
+        assert cli["sweep_kwargs"]["model_run"] is cli["train_result"]
+        after = _training_lines(caplog)[-1]
+        assert after.levelno == logging.WARNING
+        assert "Logit not trained (no month passed the gate)" in after.getMessage()
+        assert after.getMessage().endswith(
+            "No kind of model was trained; the model results keep each kind's reason")
+
+    def test_one_tested_month_and_one_forecast_read_in_the_singular(self):
+        run = _training_run(config.PROJECT_ROOT, tested_months=(date(2026, 1, 1),),
+                            rows_scored={"logit": 1})
+        summary = backtest._training_summary(run, 0.5)
+        assert summary.startswith("Training finished in 0.5 min: ")
+        assert (". 1 tested month (2026-01), 1 forecast made this run (hourly rows, added up "
+                "over the kinds), forecasts file ") in summary
+
+    def test_a_summary_that_cannot_be_put_together_still_hands_the_run_on(
+            self, cli, monkeypatch, database, caplog):
+        # A run whose fields the log line cannot read: one WARNING with the
+        # traceback, and the sweep still gets the run itself
+        cli["train_result"] = _training_run(config.PROJECT_ROOT, tested_months=(None,))
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)    # returns: exit 0
+        assert cli["sweep_kwargs"]["model_run"] is cli["train_result"]
+        [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING
+                     and r.getMessage().startswith("Training finished")]
+        assert re.fullmatch(
+            r"Training finished in \d+\.\d min, but its summary could not be put together "
+            r"\(.+\); the backtest goes on with the run as it came back", warning.getMessage())
+        assert warning.exc_info is not None
+        assert cli["pages"] == ["backtest", "data", "pairs"]
+
+    def test_a_failed_training_changes_nothing_else_in_the_run(self, cli, monkeypatch,
+                                                               database, caplog):
+        # The same run with a training that works and one that fails: the
+        # same sweep arguments but model_run, the same pages, the same return
+        _run(monkeypatch)
+        trained = dict(cli["sweep_kwargs"])
+        pages = list(cli["pages"])
+        cli["pages"].clear()
+        cli["train_result"] = "the training failed: ValueError: a bad constant"
+        _run(monkeypatch)    # returns: exit 0
+        failed = dict(cli["sweep_kwargs"])
+        assert failed.pop("model_run") == "the training failed: ValueError: a bad constant"
+        trained.pop("model_run")
+        assert failed.keys() == trained.keys()
+        for key in failed:
+            assert failed[key] is trained[key] or failed[key] == trained[key], key
+        assert cli["pages"] == pages
+
+    def test_pair_data_only_never_trains(self, cli, monkeypatch, database):
+        _run(monkeypatch, "--pair-data-only")    # returns: exit 0
+        assert cli["training"] == []
+        assert cli["order"] == ["pair_data"]
+
+    def test_dashboard_only_never_trains(self, rebuild, monkeypatch, database):
+        # The rebuild fixture makes model_lab's training and its forecast
+        # readers fail the test if called; the page is still rebuilt
+        _run(monkeypatch, "--dashboard-only")
+        assert "dashboard" in rebuild
+
+    def test_dashboard_only_refuses_no_models(self, rebuild, monkeypatch, capsys):
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--dashboard-only", "--no-models")
+        assert exc.value.code == 2
+        err = " ".join(capsys.readouterr().err.split())
+        assert ("--no-models cannot be used with --dashboard-only: the page is rebuilt from the "
+                "saved run, with that run's settings") in err
+
+    def test_the_help_says_what_it_skips(self, monkeypatch, capsys):
+        text = _option_help(monkeypatch, capsys, "--no-models", "--dashboard-only")
+        assert config.MODEL_LAB_LOG_FILENAME in text
+        assert f"{config.MODELS_DIRNAME}/" in text
+        assert "A failed training is one WARNING" in text
+        assert "every live run refuses model mode" in text
+
+
 # The real rebuild, kept before the cli fixture puts its stand-in in its place
 _REAL_REFRESH = backtest._refresh_pair_data
 # ... and the real Pairs page builder, likewise
@@ -2275,6 +2591,8 @@ class TestRefreshPairData:
                                       f"{config.PAIR_DATA_START_DATE}"))
         assert "--no-pair-data skips this" in messages[before]
         assert "(from the cache when it holds them)" in messages[before]
+        # The first build has no old file, so no floor on the pairs it keeps
+        assert messages[before].endswith("; no old file to keep pairs from")
         [after] = [m for m in messages if m.startswith("Pair database rebuilt in ")]
         # The size in MiB, as the writer's own line gives it
         assert f", {summary.size_bytes / (1024 * 1024):.1f} MiB; " in after
@@ -2341,7 +2659,10 @@ class TestRefreshPairData:
         assert kwargs["provenance"] is listed.provenance
         assert kwargs["series_categories"] is _RAIN_SERIES
         assert kwargs["out"] == config.PAIR_DATA_FILE
-        assert set(kwargs) == {"series_categories", "data_through", "out", "provenance"}
+        # With no old file there is no floor on the pairs the new one keeps
+        assert kwargs["min_pairs"] is None
+        assert set(kwargs) == {"series_categories", "data_through", "out", "provenance",
+                               "min_pairs"}
 
     @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(3)],
                              ids=["interrupt", "exit"])
@@ -2404,6 +2725,152 @@ class TestRefreshPairData:
         # With the traceback, for whoever reads the log
         assert warning.exc_info is not None
 
+    @staticmethod
+    def _listed(markets: int, failures: int) -> backtester.PotentialPairList:
+        """
+        A list of potential pairs on a number of markets, two to a pair, with its fill's failures.
+
+        Args:
+            markets (int): How many distinct markets its pairs name (even).
+            failures (int): Its provenance's candle_fill_failures.
+
+        Returns:
+            backtester.PotentialPairList: The list (never handed to the real writer).
+        """
+        pairs = tuple(SimpleNamespace(leg_1=SimpleNamespace(ticker=f"M{2 * i}"),
+                                      leg_2=SimpleNamespace(ticker=f"M{2 * i + 1}"))
+                      for i in range(markets // 2))
+        provenance = dict.fromkeys(pair_db.PROVENANCE_KEYS, 0)
+        provenance["candle_fill_failures"] = failures
+        return backtester.PotentialPairList(pairs=pairs, candles_for=lambda ticker: None,
+                                            provenance=provenance,
+                                            data_through=date(2026, 3, 6))
+
+    def _writer(self, monkeypatch) -> list:
+        """
+        Put a stand-in writer in the real one's place, recording each call.
+
+        Returns:
+            list: The keyword arguments of each call.
+        """
+        handed: list = []
+
+        def write(*args, **kwargs):
+            handed.append(kwargs)
+            return _pair_data_summary(config.PAIR_DATA_FILE.parent)
+
+        monkeypatch.setattr(backtest, "write_pair_data", write)
+        return handed
+
+    @pytest.mark.parametrize(("markets", "failures", "refused"), [
+        (20, 1, False), (20, 2, True), (40, 2, False), (40, 3, True), (2, 1, True)],
+        ids=["1 of 20", "2 of 20", "2 of 40", "3 of 40", "1 of 2"])
+    def test_a_fill_that_missed_more_than_its_share_keeps_the_old_database(
+            self, monkeypatch, old_database, caplog, markets, failures, refused):
+        # More than config.PAIR_DATA_MAX_FAILED_SHARE (5%) of the list's
+        # markets with no candles: refused; exactly 5% or less: built
+        monkeypatch.setattr(backtest, "potential_pairs",
+                            lambda *a, **k: self._listed(markets, failures))
+        handed = self._writer(monkeypatch)
+        result = self._refresh()
+        assert config.PAIR_DATA_FILE.read_bytes() == old_database
+        if not refused:
+            assert result is not None and len(handed) == 1
+            assert _rebuild_warnings(caplog) == []
+            return
+        assert result is None and handed == []
+        assert [r.getMessage() for r in _rebuild_warnings(caplog)] == [
+            f"Pair database not rebuilt: the candle fill got no candles for {failures} of the "
+            f"list's {markets} markets, more than the 5% it may miss "
+            "(config.PAIR_DATA_MAX_FAILED_SHARE): Kalshi may have failed or limited the "
+            "requests, which the next run asks again, or markets that miss on every run (no "
+            "close time, none served, or no candle in the window) may have passed the share, "
+            "which only raising it lets through; the old database, if any, is unchanged"]
+
+    @pytest.mark.parametrize(("share", "markets", "failures", "refused"), [
+        (0.5, 2, 1, False), (0.49, 2, 1, True), (0.29, 100, 29, False), (0.29, 100, 30, True)],
+        ids=["1 of 2 at 0.5", "1 of 2 at 0.49", "29 of 100 at 0.29", "30 of 100 at 0.29"])
+    def test_the_failed_share_is_read_from_config(self, monkeypatch, old_database, share,
+                                                  markets, failures, refused):
+        # 1 of 2 markets missed: exactly a share of 0.5, just past one of
+        # 0.49. 0.29 times 100 is 28.999999999999996 in floating-point
+        # arithmetic, so 29 misses of 100 pass only because the bound is
+        # rounded before it is compared
+        assert 0.29 * 100 < 29
+        monkeypatch.setattr(config, "PAIR_DATA_MAX_FAILED_SHARE", share)
+        monkeypatch.setattr(backtest, "potential_pairs",
+                            lambda *a, **k: self._listed(markets, failures))
+        handed = self._writer(monkeypatch)
+        assert (self._refresh() is None) is refused
+        assert len(handed) == (0 if refused else 1)
+
+    @pytest.fixture
+    def fixture_database(self, pair_data_db):
+        """
+        The test pair database (four pairs) as the old file, with its bytes.
+
+        Returns:
+            bytes: Its bytes.
+        """
+        return pair_data_db.read_bytes()
+
+    def test_a_build_that_keeps_too_few_pairs_keeps_the_old_database(
+            self, rain, fixture_database, caplog):
+        # The old file holds 4 pairs, so the new one must keep 4 (90%,
+        # rounded up); the rain markets make 1
+        caplog.set_level(logging.INFO)
+        assert self._refresh() is None
+        assert config.PAIR_DATA_FILE.read_bytes() == fixture_database
+        # Nothing left beside it: the writer removed its temporary file
+        assert sorted(p.name for p in config.PAIR_DATA_FILE.parent.iterdir()
+                      if p.name.startswith(".")) == []
+        [before] = [m for m in caplog.messages if m.startswith("Pair database: rebuilding")]
+        assert before.endswith("; it must keep at least 4 of the old file's 4 pairs (90%, "
+                               "config.PAIR_DATA_MIN_KEPT_SHARE)")
+        assert [r.getMessage() for r in _rebuild_warnings(caplog)] == [
+            "Pair database not rebuilt: the build was refused (the new database would hold 1 "
+            "pair, fewer than the 4 it must keep: 90% of the old file's 4 pairs, "
+            "config.PAIR_DATA_MIN_KEPT_SHARE); the old database is unchanged. If the pairing "
+            "rules changed on purpose and dropped those pairs, move "
+            f"{config.PAIR_DATA_FILE} aside and run again: with no old file there is no floor"]
+
+    @pytest.mark.parametrize(("share", "refused"), [(0.25, False), (0.26, True)])
+    def test_a_build_just_inside_the_floor_is_swapped_in(self, rain, fixture_database,
+                                                         monkeypatch, share, refused):
+        # 1 pair kept of the old file's 4: exactly 25%, or just short of 26%
+        monkeypatch.setattr(config, "PAIR_DATA_MIN_KEPT_SHARE", share)
+        summary = self._refresh()
+        if refused:
+            assert summary is None
+            assert config.PAIR_DATA_FILE.read_bytes() == fixture_database
+        else:
+            assert summary is not None and summary.pairs == 1
+            assert pair_db.stored_pair_count(config.PAIR_DATA_FILE) == 1
+
+    def test_an_old_file_that_cannot_be_read_sets_no_floor(self, rain, old_database, caplog):
+        # Not a pair database: no count, so no floor, and the build replaces it
+        caplog.set_level(logging.INFO)
+        summary = self._refresh()
+        assert summary is not None and summary.pairs == 1
+        assert pair_db.stored_pair_count(config.PAIR_DATA_FILE) == 1
+        [before] = [m for m in caplog.messages if m.startswith("Pair database: rebuilding")]
+        assert before.endswith("; no old file to keep pairs from")
+
+    def test_the_floor_rounds_up_and_never_past_a_whole_share(self, monkeypatch, tmp_path):
+        # 90% of 3,209 pairs is 2,888.1: the new file must keep 2,889
+        counts = iter((3_209, 10, 0))
+        monkeypatch.setattr(backtest, "stored_pair_count", lambda path: next(counts))
+        assert [backtest._pairs_to_keep(tmp_path / "db") for _ in range(3)] == [
+            (3_209, 2_889), (10, 9), (0, 0)]
+        # 7% of 100 pairs is 7 exactly, but floating-point arithmetic gives
+        # 7.000000000000001, which rounded up without the guard would be 8
+        assert 0.07 * 100 > 7
+        monkeypatch.setattr(config, "PAIR_DATA_MIN_KEPT_SHARE", 0.07)
+        monkeypatch.setattr(backtest, "stored_pair_count", lambda path: 100)
+        assert backtest._pairs_to_keep(tmp_path / "db") == (100, 7)
+        monkeypatch.setattr(backtest, "stored_pair_count", lambda path: None)
+        assert backtest._pairs_to_keep(tmp_path / "db") == (None, None)
+
     @pytest.mark.parametrize(("flags", "use_cache"), [((), True), (("--no-cache",), False)],
                              ids=["cache", "no cache"])
     def test_a_run_hands_its_use_cache_to_the_list(self, cli, monkeypatch, flags, use_cache):
@@ -2421,7 +2888,12 @@ class TestRefreshPairData:
     def test_a_failed_rebuild_changes_nothing_else_in_the_run(self, cli, monkeypatch, caplog,
                                                              tmp_path):
         # The same run twice, once with a rebuild that raises: the same sweep,
-        # the same page, the same return (exit 0), one WARNING more
+        # the same page, the same return (exit 0), one WARNING more. An old
+        # database sits on disk, so both runs train (the stub) on a file:
+        # with none, the second run's training reason would name its failed
+        # rebuild and differ from the first's
+        config.PAIR_DATA_FILE.write_bytes(b"an old pair database")
+
         def write_page(*args, **kwargs):
             cli["pages"].append("backtest")
             page = tmp_path / "dashboard.html"
@@ -2451,6 +2923,8 @@ class TestRefreshPairData:
             added.remove(message)
         assert added == ["Pair database not rebuilt (RuntimeError: the archive could not be "
                          "read); the old database, if any, is unchanged"]
+        assert config.PAIR_DATA_FILE.read_bytes() == b"an old pair database"
+        assert len(cli["training"]) == 2
         messages = [r.getMessage() for r in caplog.records]
         assert messages[-2] == "Open the HTML file in a browser to view the interactive charts."
 
@@ -2865,8 +3339,13 @@ def rebuild(cli, monkeypatch, tmp_path):
 
     for name in ("build_historical_client", "build_prod_live_client", "read_account_balance",
                  "run_backtest_sweep", "load_series_categories",
-                 "load_series_fee_multipliers", "load_depth_model", "_refresh_pair_data"):
+                 "load_series_fee_multipliers", "load_depth_model", "_refresh_pair_data",
+                 "_train_models"):
         monkeypatch.setattr(backtest, name, forbidden(name))
+    # ... and never a training, or a read of the forecasts file a training wrote:
+    # the Models tab's results are the saved sweep's own
+    for name in ("train", "train_in_process", "daily_forecasts", "scored_rows"):
+        monkeypatch.setattr(model_lab, name, forbidden(f"model_lab.{name}"))
     return cli
 
 
@@ -3171,6 +3650,7 @@ class TestDashboardOnly:
         ["--spread-max", "0.9"], ["--no-band-sweep"],
         ["--buy-min-days-to-close", "3"], ["--buy-min-days-to-close", "0"],
         ["--no-buy-min-days-to-close"], ["--no-pair-data"], ["--pair-data-only"],
+        ["--no-models"],
     ])
     def test_a_flag_that_shapes_a_run_is_refused(self, rebuild, monkeypatch, capsys, argv):
         with pytest.raises(SystemExit) as exc:

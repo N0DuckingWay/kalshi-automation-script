@@ -702,6 +702,13 @@ class TestPairDataFile:
         assert config.PAIR_DATA_LEG_CACHE_SIZE == 64
         assert config.PAIR_DATA_INSERT_BATCH_ROWS == 5_000
 
+    def test_the_two_rebuild_refusal_shares(self):
+        # A backtest run keeps the old database when the candle fill failed
+        # for more than 5% of the list's markets, or when the new file would
+        # keep fewer than 90% of the old file's pairs
+        assert config.PAIR_DATA_MAX_FAILED_SHARE == 0.05
+        assert config.PAIR_DATA_MIN_KEPT_SHARE == 0.90
+
     def test_git_ignores_the_database_and_every_file_beside_it(self):
         ignored = (pathlib.Path(config.PROJECT_ROOT) / ".gitignore").read_text(
             encoding="utf-8").splitlines()

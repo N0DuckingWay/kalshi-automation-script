@@ -1529,6 +1529,29 @@ PAIR_DATA_LEG_CACHE_SIZE = 64
 # per one-hot column): with the roughly 870 one-hot columns Kalshi's
 # categories and tags can give, a batch is about 35 MB
 PAIR_DATA_INSERT_BATCH_ROWS = 5_000
+# The largest share of the markets in the list of potential pairs whose candle
+# fill may fail before a backtest run refuses to rebuild the pair database:
+# 0.05, 5%. The pairs of the markets a fill got no candles for would be left
+# out as no_candles, so past this share backtest._refresh_pair_data keeps the
+# old file, with one WARNING. A miss is either a request Kalshi failed or
+# limited (not cached, so the next run asks Kalshi again) or a market that
+# misses on every run (no close time to end a request at, none served by
+# either endpoint, or no candle in its window); should misses of that second
+# kind ever pass this share, every rebuild is refused until it is raised.
+# The real rebuild of 17 December 2026 got no candles for 22 of its list's
+# 2,292 markets (about 1%), well inside this share
+PAIR_DATA_MAX_FAILED_SHARE = 0.05
+# The smallest share of the old pair database's pairs a rebuild must keep:
+# 0.90, 90%. backtest._refresh_pair_data counts the pairs the old file holds
+# (pair_db.stored_pair_count, through the read-only reader) and hands
+# pair_db.write_pair_data the least it may keep; a build that would keep fewer
+# is refused before it takes the old file's place, and the old file stays, with
+# one WARNING. With no old file, or one that cannot be read, there is no such
+# floor. Settled markets only ever join the list, so a sound rebuild keeps
+# about as many pairs as the last one or more: the real database of
+# 17 December 2026 holds 3,209 pairs, so a rebuild of it must keep at least
+# 2,889
+PAIR_DATA_MIN_KEPT_SHARE = 0.90
 
 # The models' results, laid out for the dashboard's Models tab, which no page
 # draws yet (backtester.ModelResults, one ModelView per "From" month and row
@@ -1630,8 +1653,12 @@ MODEL_MAX_QUOTE_DRIFT = 0.02
 # them month by month ("walk-forward"): each tested month has its own model,
 # which learned only from pairs whose outcome was known before that month
 # began and is scored on that month's hours. A final model of each kind is
-# then built the same way from every pair known by the last day of data. No
-# backtest simulation and no live run reads the models yet.
+# then built the same way from every pair known by the last day of data.
+# Every full backtest run trains them (backtest._train_models calls
+# model_lab.train_in_process into MODELS_DIR, after the pair database's rebuild
+# and before the sweep; --no-models skips it) and replays each trained model
+# for the Models tab's results. No live run reads the models: every live run
+# refuses model mode for now (exit 2).
 # The models folder's name, and the folder: PROJECT_ROOT / "models". It holds
 # each kind's final model files (MODEL_FILE_PATTERN), the list of them
 # (MODEL_MANIFEST_FILENAME), the kept forecasts (MODEL_PREDICTIONS_FILENAME)
@@ -1672,8 +1699,9 @@ MODEL_MANIFEST_FORMAT = "model-manifest-v1"
 MODEL_FILE_FORMAT = "model-file-v1"
 # The log file a training run writes, in PROJECT_ROOT: when it started, one
 # line for each tested month and kind (trained or reused), and how it
-# finished or why it failed. model_lab's command line reads MODEL_LAB_LOG_FILE
-# when it runs, so tests can point it elsewhere
+# finished or why it failed. model_lab's command line and a backtest run's
+# training (backtest._train_models) read MODEL_LAB_LOG_FILE when they run, so
+# tests can point it elsewhere
 MODEL_LAB_LOG_FILENAME = "kalshi_model_lab.log"
 MODEL_LAB_LOG_FILE = PROJECT_ROOT / MODEL_LAB_LOG_FILENAME
 # The days after contract B's stated deadline before a pair's outcome counts

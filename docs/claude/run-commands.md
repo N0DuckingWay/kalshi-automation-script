@@ -459,7 +459,8 @@ python3 -m kalshi_betting.backtest --sell-workers 4
 # dashboard step. --sell-workers applies. The flags that shape a run (--start-date, --balance,
 # --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep, the scheduled-close, stale-quote, volume-cap and "Skip if closing
-# within" flags, --no-pair-data and --pair-data-only) are refused with it (exit 2). It ends by
+# within" flags, --no-pair-data, --pair-data-only and --no-models) are refused with it (exit 2).
+# It never trains the models: the saved run keeps its Models tab results. It ends by
 # building the Data page, then the Pairs page, as a full run does (--no-eda and --no-pair-page skip them). A missing file exits 2, a damaged one 1
 # (a file saved in an earlier format, before the one Rebalance family, before the live category filter became a list of categories to exclude, before per-category k's
 # results were saved or before each trade recorded the moment it paid out, counts as damaged: run the backtest again)
@@ -505,7 +506,8 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-pair-page
 # config.PAIR_DATA_FILE: every potential time-series pair settled since 2024-01-01,
 # config.PAIR_DATA_START_DATE, one row per pair per hour; see
 # known-gotchas/pair-data-and-models.md). By default every full run rebuilds it right after it
-# reads Kalshi's series listing and fee multipliers and before its sweep: the database's own
+# reads Kalshi's series listing and fee multipliers and before it trains the models and runs its
+# sweep: the database's own
 # settled-market list (its own cache file, put together from the cached day files the first
 # time, the longest rebuild, and brought up to date on each later day), the candle fill for its
 # markets (from the cache when a file covers the request, else one fetch from Kalshi each) and
@@ -516,15 +518,39 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-pair-page
 # each market's open, can be wider than a later --start-date asks for, but the backtest keeps only
 # the candles inside its own window (backtester._candles_in_window), so how wide those files are
 # never changes its results (see known-gotchas/pair-data-and-models.md). A failed rebuild
-# (a list with no pair, a candle fill that got no market's candles, a refused build, any other
-# error) is one WARNING ending "the old database, if any, is unchanged": the old file stays and
+# (a list with no pair, a candle fill that got no candles for more than 5% of its markets,
+# config.PAIR_DATA_MAX_FAILED_SHARE, a build that would keep fewer than 90% of the old file's
+# pairs, config.PAIR_DATA_MIN_KEPT_SHARE, another refused build, any other error) is one WARNING ending "the old database, if any, is unchanged": the old file stays and
 # the backtest goes on, its exit code unchanged. With this flag the run logs one INFO line saying
-# the file was left as it was. Not with --pair-data-only (exit 2) or --dashboard-only (exit 2)
+# the file was left as it was, and the models are trained on that file. Not with
+# --pair-data-only (exit 2) or --dashboard-only (exit 2)
 python3 -m kalshi_betting.backtest --no-pair-data
+
+# A backtest without training the four models, and without the Models tab's replays of them.
+# By default every full run trains them right after the pair database's step and before its
+# sweep, in a separate process (so their memory is given back before the sweep), on whatever
+# pair database is on disk (the one this run rebuilt, the old one a refused or failed rebuild
+# kept, or the one --no-pair-data left), into models/ in the repo root, with progress in
+# kalshi_model_lab.log; then the backtest replays each trained model and the saved live
+# settings from each tested month for the Models tab's results (see "The model replays" in
+# known-gotchas/pair-data-and-models.md). The training is the one python3 -m
+# kalshi_betting.model_lab runs: measured on 2026-12-17 on the 3,209 pairs of that day's
+# database, 503 s (about 8 minutes, 1,270 MiB peak) on an empty models folder and 65 s (996 MiB)
+# when nothing had changed, since a later run trains again only the month models whose data or
+# settings changed and the four final models whenever the database's last day of data moved
+# (which a rebuild on a later day does). One INFO line before (naming which database it trains
+# on) and one after (minutes, each kind's months trained and reused, peak memory). No database
+# file, a training that fails, or one refused because another training run (the command line,
+# say) is writing the models folder is one WARNING: the backtest goes on, its exit code
+# unchanged, and its model results (BacktestSweep.models) keep the reason. With this flag the
+# run logs "Models: not trained this run (--no-models)" and builds no Models tab results. --pair-data-only and --dashboard-only never train;
+# --dashboard-only refuses this flag (exit 2)
+python3 -m kalshi_betting.backtest --no-models
 
 # Rebuild the pair database and stop: builds the two clients, reads Kalshi's series listing and
 # the fee multipliers as a full run does, rebuilds the database and exits — no account read, no
-# depth model, no backtest, no saved inputs, no backtest page and no Data page, but then the
+# depth model, no model training, no backtest, no saved inputs, no backtest page and no Data
+# page, but then the
 # Pairs page, built from the database just written (--no-pair-page skips it; the other pages are
 # left as they were). Exits 0 when the database was written and 1
 # (with "backtest: the pair database was not rebuilt; kalshi_backtest.log says why") when it was
@@ -542,17 +568,21 @@ sqlite3 -readonly pair_data.sqlite "SELECT count(*) FROM modelling"
 
 # Train the four models (logistic regression, random forest, XGBoost, neural network) on the
 # pair database already on disk and test them month by month (model_lab.py; see "The models"
-# in known-gotchas/pair-data-and-models.md). No request to Kalshi and no backtest: it reads
+# in known-gotchas/pair-data-and-models.md), as every full backtest run does before its sweep,
+# without the backtest. No request to Kalshi: it reads
 # pair_data.sqlite read-only (--db names another file) and writes into models/ in the repo
 # root (config.MODELS_DIR, gitignored; --out names another folder, which may be outside the
 # repo root): each kind's final model file, the manifest that lists them (manifest.json), the
 # kept forecasts (predictions.sqlite) and each tested month's models (walk_forward/). A later
-# run trains again only the months whose data or settings changed. One run at a time writes a
-# folder: a second run on the same folder stops at once with one line saying another run is
-# writing it. Its lines go to the terminal and to kalshi_model_lab.log in the repo root; it
-# ends by printing each kind's final model file (or why there is none), the
-# files' paths, its time and peak memory. Exits 0 when at least one kind has a final model and
-# 1 when none has or the training failed (one line names the error; the log has the details)
+# run trains again only the month models whose data or settings changed, and the four final
+# models whenever the database's last day of data moved. One run at a time writes a folder: a
+# second run on the same folder stops at once with one line saying another run is writing it.
+# Its lines go to the terminal and to kalshi_model_lab.log in the repo root; it ends by
+# printing each kind's final model file (or why there is none), the files' paths, its time
+# and peak memory (503 s and 1,270 MiB on an empty folder, 65 s and 996 MiB with nothing new,
+# on the real database of 2026-12-17). Exits 0 when at least one kind
+# has a final model and 1 when none has or the training failed (one line names the error; the
+# log has the details)
 python3 -m kalshi_betting.model_lab
 python3 -m kalshi_betting.model_lab --db pair_data.sqlite --out models
 
