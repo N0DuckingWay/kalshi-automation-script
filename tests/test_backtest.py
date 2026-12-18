@@ -3074,7 +3074,7 @@ class TestDashboardOnly:
             _rewrite_header(path, format="backtest-sweep-v11")
         elif damage == "before the saved model":
             # The format a run saved before BacktestSweep held live_model, the
-            # saved live defaults' model pin
+            # saved live defaults' model pin, and models, the models' results
             _rewrite_header(path, format="backtest-sweep-v12")
         elif damage == "before daily rebalancing":
             # The format a run saved before the backtest rebalanced every day:

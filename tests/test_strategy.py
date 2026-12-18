@@ -2136,15 +2136,20 @@ def _series_listing_problems(source: str) -> list[str]:
     Check that backtester.py hands Kalshi's /series listing on and never loads or reads it itself.
 
     Per-category k files each k-hat observation by historical.listed_category,
-    the rule live runs file a pair's category by, so the listing reaches the
-    backtester under the name series_categories. The rules:
+    the rule live runs file a pair's category by, and the Models tab's
+    replays drop the trades the saved live defaults exclude, filing each by
+    historical.series_labels as the Backtest tab's filter reads it, so the
+    listing reaches the backtester under the name series_categories. The
+    rules:
     - Every use of that name hands the whole listing on, as one argument of
       a call, to a parameter of that same name: of a function or class
       defined in backtester.py (a class through its __init__), of such a
-      function bound by functools.partial (by keyword), or of
-      historical.listed_category, the one historical function it may reach.
-      The only other use allowed is a test of it being missing or empty:
-      not series_categories, series_categories is None or is not None.
+      function bound by functools.partial (by keyword), of
+      historical.listed_category, or of historical.series_labels from
+      _without_excluded alone (the Models tab's exclusion filter): the two
+      historical functions it may reach. The only other use allowed is a
+      test of it being missing or empty: not series_categories,
+      series_categories is None or is not None.
     - Every function that takes the listing hands it on at least once, so
       none takes it only to file by something else.
     - What a call hands to a parameter of that name is that name, or None
@@ -2156,9 +2161,9 @@ def _series_listing_problems(source: str) -> list[str]:
       an attribute named keywords, where a functools.partial keeps what it
       was handed by keyword.
     - Nothing in the module hides a function or class that takes the
-      listing, or listed_category (a nested def, a parameter, an import or
-      an assignment of the same name), so a call by name reaches the
-      definition this check reads.
+      listing, listed_category or series_labels (a nested def, a parameter,
+      an import or an assignment of the same name), so a call by name
+      reaches the definition this check reads.
     - No name through which historical loads the listing appears
       (_SERIES_LISTING_LOADERS).
     - At least one call hands it to listed_category.
@@ -2183,11 +2188,15 @@ def _series_listing_problems(source: str) -> list[str]:
            if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
     filing_import = [alias for node in tree.body
                      if isinstance(node, ast.ImportFrom) and node.module == "historical"
-                     for alias in node.names if alias.name == "listed_category"]
+                     for alias in node.names if alias.name in ("listed_category", "series_labels")]
     from_historical = {alias.asname or alias.name for node in tree.body
                        if isinstance(node, ast.ImportFrom) and node.module == "historical"
                        for alias in node.names}
     filing_parameters = list(inspect.signature(historical.listed_category).parameters)
+    # The other filing rule the listing may reach, and the one function that
+    # may hand it there: the Models tab's exclusion filter
+    labels_parameters = list(inspect.signature(historical.series_labels).parameters)
+    labels_filer = "_without_excluded"
 
     def parameters(node: ast.AST) -> tuple[list[str], set[str]]:
         """A function's positional parameters (a class's __init__'s, after
@@ -2205,7 +2214,14 @@ def _series_listing_problems(source: str) -> list[str]:
     # The module's functions and classes that take the listing, and the filing
     # rule: a call to one by name must reach the definition read here
     takers = {name for name, node in own.items() if listing in parameters(node)[1]}
-    hidden = takers | {"listed_category"}
+    hidden = takers | {"listed_category", "series_labels"}
+
+    def enclosing(node: ast.AST) -> str | None:
+        """The name of the module-level function or class a node sits in;
+        None at the module's top level."""
+        while parents.get(node) is not None and parents[node] is not tree:
+            node = parents[node]
+        return getattr(node, "name", None)
 
     def handoff_problem(call: ast.Call, position: int | None, keyword: str | None) -> str | None:
         """Why handing the listing to this call (at this position, or by this
@@ -2219,13 +2235,20 @@ def _series_listing_problems(source: str) -> list[str]:
                 bound = keyword if keyword in named else None
             return None if bound == listing else f"hands the listing to {callee} as {bound}"
         if callee in from_historical:
-            if callee != "listed_category":
+            if callee == "series_labels" and enclosing(call) == labels_filer:
+                rule_parameters = labels_parameters
+            elif callee == "series_labels":
+                return (f"hands the listing to historical's series_labels from "
+                        f"{enclosing(call)}, not {labels_filer}")
+            elif callee == "listed_category":
+                rule_parameters = filing_parameters
+            else:
                 return f"hands the listing to historical's {callee}"
             if position is not None:
-                bound = filing_parameters[position] if position < len(filing_parameters) else None
+                bound = rule_parameters[position] if position < len(rule_parameters) else None
             else:
                 bound = keyword
-            return None if bound == listing else f"hands the listing to listed_category as {bound}"
+            return None if bound == listing else f"hands the listing to {callee} as {bound}"
         if callee == "functools.partial":
             target = ast.unparse(call.args[0]) if call.args else None
             if keyword == listing and target in own and listing in parameters(own[target])[1]:
@@ -2241,6 +2264,8 @@ def _series_listing_problems(source: str) -> list[str]:
             positional = parameters(own[callee])[0]
         elif callee == "listed_category":
             positional = filing_parameters
+        elif callee == "series_labels":
+            positional = labels_parameters
         elif (callee == "functools.partial" and call.args
               and ast.unparse(call.args[0]) in takers):
             # The partial's first argument is the function; the rest bind its
@@ -3274,6 +3299,7 @@ class TestTimeSeriesKellyParity:
             assert len([f for f in found if f[0] == name]) == len(every_call), name
             assert mids_in_defs == len(every_mid), name
         assert sorted(found) == [("backtester", "_in_between_forecast"),
+                                 ("backtester", "_saved_forecasts"),
                                  ("backtester", "_simulate_at_discount"),
                                  ("config", "held_pair_win_prob"),
                                  ("dashboard", "_kelly_fraction"),
@@ -3306,6 +3332,10 @@ class TestTimeSeriesKellyParity:
             ("seller", "_trim_one"): [["1.0 - no_bid_a", "1.0 - yes_bid_a", "1.0 - no_bid_b",
                                        "1.0 - yes_bid_b"]],
             ("backtester", "_simulate_at_discount"): [["pA", "nA", "pB", "nB"]],
+            # The Models tab scores the saved settings' forecast at each
+            # scored hour's four asks as the pair database holds them (the
+            # NO asks as the candles store them, as the Kelly gate reads them)
+            ("backtester", "_saved_forecasts"): [["yes_a", "no_a", "yes_b", "no_b"]],
             ("backtester", "_interval_calibration"): [["entry['pA']", "entry['nA']",
                                                         "entry['pB']", "entry['nB']"]],
             ("dashboard", "_kelly_fraction"): [["pA", "nA", "pB", "nB"]],
@@ -3439,8 +3469,13 @@ class TestTimeSeriesKellyParity:
 
         assert bound("pair_k") == [
             "None if monday_settings is None else pair_interval_discount(monday_settings, "
-            "kalshi_category, spread)"]
+            "kalshi_category, spread, model_p=model_p)"]
         assert bound("monday_settings") == ["settings_on(entry_date)"]
+        # ... and in a model replay at the model's forecast for the pair that
+        # day, read through the replay's one lookup (None with no model)
+        assert bound("model_p") == [
+            "None if model is None else forecast_on('a day priced', mA['ticker'], "
+            "mB['ticker'], entry_date)"]
         assert bound("kalshi_category") == ["_record_category(entry, series_categories)"]
         assert _function_calls(backtester, "_record_category", "listed_category")
 
@@ -4000,9 +4035,11 @@ class TestTimeSeriesKellyParity:
             assert not _calls_to(defs[caller], "_extract_pairs"), caller
             assert not _calls_to(defs[caller], "_group_by_normalized_title"), caller
         # ... and nothing in the backtester names the same-title search, its
-        # close gate, its sport and competition check, the series_labels
-        # filing that check read the /series listing through, or the
-        # listing's loader
+        # close gate, its sport and competition check or the listing's
+        # loader; the series_labels filing that check read the /series
+        # listing through is named by one function alone, the Models tab's
+        # exclusion filter (_without_excluded), which files each replayed
+        # trade as the Backtest tab's filter reads it
         named = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Name):
@@ -4020,21 +4057,27 @@ class TestTimeSeriesKellyParity:
         assert "_extract_pairs" in named and "_group_by_normalized_title" in named
         for gone in ("_group_by_exact_title", "_st_group_key", "closes_apart",
                      "close_gap_bound_text", "labels_differ", "competitions_differ",
-                     "load_event_competitions", "series_labels",
-                     "load_series_categories"):
+                     "load_event_competitions", "load_series_categories"):
             assert gone not in named, gone
+        naming_labels = {node.name for node in tree.body
+                         if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                         and any(isinstance(n, ast.Name) and n.id == "series_labels"
+                                 for n in ast.walk(node))}
+        assert naming_labels == {"_without_excluded"}
         # Kalshi's /series listing (series_categories) is in the backtester
-        # for one reason: per-category k files each k-hat observation by
+        # for two reasons: per-category k files each k-hat observation by
         # historical.listed_category, the rule live runs file a pair's
         # category by, so a backtest candidate counts in the table row a
-        # live pair of its series reads. The backtester never loads it (no
-        # name historical loads it through appears here: it is handed in)
-        # and never reads it itself: every use hands the whole listing on,
-        # under the same name, to a function of this module or to
-        # listed_category, the one historical function it reaches, or tests
-        # it for being missing or empty; every function that takes it hands
-        # it on, and no call hands a listing made up on the spot
-        # (_series_listing_problems)
+        # live pair of its series reads; and the Models tab's replays drop
+        # the trades the saved live defaults exclude, filing each by
+        # historical.series_labels (from _without_excluded alone). The
+        # backtester never loads it (no name historical loads it through
+        # appears here: it is handed in) and never reads it itself: every
+        # use hands the whole listing on, under the same name, to a
+        # function of this module or to one of those two historical
+        # functions, or tests it for being missing or empty; every function
+        # that takes it hands it on, and no call hands a listing made up on
+        # the spot (_series_listing_problems)
         assert "series_categories" in named
         assert _series_listing_problems(inspect.getsource(backtester)) == []
         assert backtester.listed_category is historical.listed_category
@@ -4063,7 +4106,9 @@ class TestTimeSeriesKellyParity:
                  "series_categories=series_categories,\n")
         filed_here = "        category = _observation_category(o, series_categories)\n"
         built = "        self._all_time = self._build(self._kept, built_from=built_from)\n"
-        for text in (filing, signature, empty, bound, filed_here, built):
+        labels_call = ("            if keeps(*series_labels(trade.event_ticker, trade.category, "
+                       "series_categories))]\n")
+        for text in (filing, signature, empty, bound, filed_here, built, labels_call):
             assert source.count(text) == 1, text
         guess = "    return infer_category(observation.event_ticker)\n"
         made_up = '{"KXA": ("Politics", ())}'
@@ -4116,6 +4161,17 @@ class TestTimeSeriesKellyParity:
             "a class of its name": source + "\n\nclass series_categories:\n    pass\n",
             "historical's cache read": source + (
                 "\nfrom .historical import _SERIES_CATEGORIES_CACHE\n"),
+            # series_labels is reached from the Models tab's exclusion filter
+            # alone, and there only as its listing
+            "series_labels reached from another function": source.replace(
+                filing, "    return series_labels(observation.event_ticker, '', "
+                        "series_categories)[0]\n"),
+            "series_labels handed the listing as another argument": source.replace(
+                labels_call, labels_call.replace(
+                    "trade.category, series_categories", "series_categories, None")),
+            "a nested function hides series_labels": source.replace(
+                empty, empty + "    def series_labels(o, listing):\n"
+                               "        return listing.get(o)\n"),
         }
         for name, mutant in mutants.items():
             assert mutant != source, name
@@ -4243,8 +4299,11 @@ class TestTimeSeriesKellyParity:
         # rest of the code reads them through (DR-75; its .get default
         # matters, since hand-built entries have no "later"). This checks that
         # the key is written — as a string or as a keyword argument,
-        # dict(e, later=...) — only in those two and in _split_halves, which
-        # trims the list, anywhere in the package; and, with the last two
+        # dict(e, later=...) — only in those two, in _split_halves, which
+        # trims the list, and in _entries_from, which cuts its start (the
+        # Models tab replays each pair from a month's first day on: a new
+        # first Monday, with "later" the Mondays after it), anywhere in the
+        # package; and, with the last two
         # asserts, that the calibration and the split date, which must use
         # only the first Monday, never read the rest. An unrelated "later"
         # anywhere in the package fails this too: add it to the allowed places
@@ -4268,10 +4327,14 @@ class TestTimeSeriesKellyParity:
         writer = ("kalshi_betting.backtester", "_find_entry")
         reader = ("kalshi_betting.backtester", "_entry_mondays")
         truncator = ("kalshi_betting.backtester", "_split_halves")
-        assert found <= {writer, reader, truncator}, homes
+        start_cutter = ("kalshi_betting.backtester", "_entries_from")
+        assert found <= {writer, reader, truncator, start_cutter}, homes
         # Not vacuous: the writer spells it (a renamed key would otherwise
-        # leave nothing to check), and so do the one reader and the truncator
+        # leave nothing to check), and so do the one reader and the two cutters
         assert writer in found and reader in found and truncator in found
+        assert start_cutter in found
+        # The start cutter reads the Mondays through the one reader too
+        assert _function_calls(backtester, "_entries_from", "_entry_mondays")
         # ... the count line, the Kelly gate, the excluding-top-event check and
         # the sweeps' event census read the Mondays through that reader ...
         for function in ("_log_qualifying_mondays", "_simulate_at_discount",
@@ -5836,14 +5899,17 @@ class TestTimeSeriesKellyParity:
                     and node.name == "_simulate_at_discount")
         [decided, counted, capped] = _calls_to(walk, "_kelly_trim")
         assert [ast.unparse(arg) for arg in decided.args] == [
-            "position", "d", "value", "day_settings", "cap"] and not decided.keywords
+            "position", "d", "value", "day_settings", "cap"]
+        # ... and, in a model replay, that day's forecast for the pair
+        # (trim_p, None with no model)
+        assert [ast.unparse(kw) for kw in decided.keywords] == ["model_p=trim_p"]
         # The second call only counts the trims the stale-quote check held
         # back, and the third those the volume cap cut or held back: the same
         # arguments with that one check skipped, read for nothing but the count
         for call, skipped in ((counted, "stale_check=False"), (capped, "volume_cap=False")):
             assert [ast.unparse(arg) for arg in call.args] == [
                 ast.unparse(arg) for arg in decided.args]
-            assert [ast.unparse(kw) for kw in call.keywords] == [skipped]
+            assert [ast.unparse(kw) for kw in call.keywords] == [skipped, "model_p=trim_p"]
         plans = _calls_to(walk, "planned_trims")
         assert sorted(ast.unparse(call) for call in plans) == [
             "planned_trims(d, value, open_now, day_settings)",
@@ -5894,10 +5960,11 @@ class TestTimeSeriesKellyParity:
             "1.0 - yes_bid_b"]
         # ... at the pair's own k: the checkpoint's settings, and the Kalshi
         # category the trade was filed under (its per-category k table row),
-        # with no model score (the backtest never simulates model mode)
+        # and the model's forecast for the pair that day in a Models-tab
+        # replay (None in every other run)
         assert [(kw.arg, ast.unparse(kw.value)) for kw in forecast.keywords] == [
             ("settings", "settings"), ("category", "first.kalshi_category"),
-            ("model_p", "None")]
+            ("model_p", "model_p")]
         unpacked = [node for node in ast.walk(trim_rule) if isinstance(node, ast.Assign)
                     and ast.unparse(node.value) == "bids"]
         assert [ast.unparse(node.targets[0]) for node in unpacked] == [
@@ -6100,10 +6167,12 @@ class TestTimeSeriesKellyParity:
         # waits it simulates (_resolve_wait_days), the live-rule clause that
         # names a saved wait only when it differs (_live_rebalance_note) and
         # per-category k's record of the wait its runs used when the run read
-        # no saved one (_category_k_results)
+        # no saved one (_category_k_results), and the Models tab's record of
+        # the same when no settings were saved (_saved_rule)
         assert callers("_resolve_rebalance_min_days") == {
             "_simulate_at_discount", "run_backtest_sweep", "_resolve_rebalance_wait",
-            "base_wait", "_resolve_wait_days", "_live_rebalance_note", "_category_k_results"}
+            "base_wait", "_resolve_wait_days", "_live_rebalance_note", "_category_k_results",
+            "_saved_rule"}
         assert not [node for node in ast.walk(tree) if isinstance(node, ast.Name)
                     and node.id == "REBALANCE_MIN_DAYS_SINCE_TRADE"
                     and isinstance(node.ctx, ast.Load)
@@ -6483,13 +6552,15 @@ class TestTimeSeriesKellyParity:
             "rebalance": "bool(add_to_held or trim_to_kelly)"}
         assert _bound_from(func, built) == ["settings"]
         # Every other settings object it makes is a copy of that one: with a
-        # day's per-category k table in it (settings_on), and with no cap
+        # day's per-category k table in it (settings_on), with no cap
         # for cap_free_from (at the table with the smallest k on a run given
-        # tables). None is ever built with category_k=None (the option off),
-        # or from settings built anywhere else
+        # tables), and, in a model replay, with the pin of the model whose
+        # forecasts it reads (model mode on). None is ever built with
+        # category_k=None (the option off), or from settings built anywhere else
         copies = sorted(ast.unparse(call) for call in _calls_to(func, "replace")
                         if call.args and "settings" in ast.unparse(call.args[0]))
         assert copies == ["replace(settings, category_k=table)",
+                          "replace(settings, model=model.pin)",
                           "replace(settings, size_cap=1.0)",
                           "replace(settings, size_cap=1.0, category_k=lowest)"]
         assert [_bound_from(func, call) for call in _calls_to(func, "replace")
@@ -7107,10 +7178,12 @@ class TestTimeSeriesKellyParity:
         # code that finds the other choices' entries names it:
         # _close_choice_entries (a band sweep's, once per Tier floors
         # setting) and _sweep_from_candidates' branch for a run without a
-        # band sweep, and per-category k's own scan in _sweep_from_candidates
-        # (its fixed rules: "off", the tier floors off, band 0-1), when no
-        # family already holds its entries. Every other pass, the run's own
-        # included, leaves it out and applies the run's minimum
+        # band sweep, per-category k's own scan in _sweep_from_candidates
+        # (its fixed rules: "off", the tier floors off, band 0-1), and the
+        # Models tab's two scans there (model mode's fixed rules, the same
+        # as per-category k's, and the saved settings' own rules), each when
+        # no family already holds its entries. Every other pass, the run's
+        # own included, leaves it out and applies the run's minimum
         functions = {node.name: node for node in ast.walk(ast.parse(inspect.getsource(backtester)))
                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
         naming: dict[str, list] = {}
@@ -7137,7 +7210,19 @@ class TestTimeSeriesKellyParity:
                     and ast.unparse(n.test) == "close_days and (not band_sweep)"]
         [loop] = [n for n in branch.body if isinstance(n, ast.For)]
         assert (ast.unparse(loop.target), ast.unparse(loop.iter)) == ("days", "close_days")
-        call, own_scan = naming["_sweep_from_candidates"]
+        call, own_scan, model_scan, saved_scan = naming["_sweep_from_candidates"]
+        # ... the Models tab's two, inside the branch its replays open: model
+        # mode's entries (per-category k's fixed rules) and the saved
+        # settings' own, each scanned only when no list already holds them
+        [models_tab] = [n for n in sweep.body if isinstance(n, ast.If)
+                        and ast.unparse(n.test) == "replays_wanted"
+                        and _calls_to(n, "_entries_for_band")]
+        assert _calls_to(models_tab, "_entries_for_band") == [model_scan, saved_scan]
+        assert ast.unparse(model_scan) == ("_entries_for_band(candidates, no_band, "
+                                           "tier_floors=False, _close_days=0)")
+        assert ast.unparse(saved_scan) == (
+            "_entries_for_band(candidates, band, tier_floors=saved_rule.settings.tier_floors, "
+            "_close_days=close or 0)")
         assert call in [c for stmt in loop.body for c in _calls_to(stmt, "_entries_for_band")]
         assert chosen(call) == "days"
         # ... and per-category k's one scan of its own, inside the branch

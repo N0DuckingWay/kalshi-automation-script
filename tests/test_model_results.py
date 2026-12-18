@@ -603,6 +603,14 @@ def _late_trade(results: ModelResults) -> None:
     point.trades.append(replace(point.trades[0], entry_date=date(2027, 1, 4)))
 
 
+def _opens_apart(results: ModelResults) -> None:
+    """Start September's XGBoost replay from $1 more than the other columns' replays."""
+    point = _view(results).replays["XGBoost"]
+    curve = point.equity_df.copy()
+    curve.iloc[0, curve.columns.get_loc("portfolio_value")] += 1.0
+    point.equity_df = curve
+
+
 def _untrain_everything(results: ModelResults) -> None:
     """Mark every kind not trained, keeping the views."""
     results.not_trained = dict.fromkeys(config.MODEL_KINDS, "Its library could not be loaded.")
@@ -829,6 +837,8 @@ _RULES = [
      "(2026-08-31) to its end (2026-12-17)"),
     ({}, _curve_two_rows, "the replay of 'Logit' is not one row a day"),
     ({}, _curve_gap, "the replay of 'Logit' has a portfolio value that is not a finite number"),
+    # Every column starts from the same money
+    ({}, _opens_apart, "its replays start from different portfolio values"),
     ({}, _early_trade, "holds a trade entered before the view's start 2026-10-01"),
     ({}, _late_trade, "holds a trade entered after the view's end 2026-12-17"),
     ({}, _share_one_replay, "the replays of 'Logit' and 'XGBoost' are one object"),

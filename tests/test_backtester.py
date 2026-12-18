@@ -82,7 +82,12 @@ from kalshi_betting.scanner import CandidatePair, HeldPair, pair_held
 from kalshi_betting.strategy import compute_trade
 
 from . import claude_docs
-from .conftest import apply_pre_toggle_defaults, make_k_table, save_config_live_defaults
+from .conftest import (
+    apply_pre_toggle_defaults,
+    make_k_table,
+    make_model_pin,
+    save_config_live_defaults,
+)
 from .test_scheduler import _host_zone
 
 
@@ -12697,11 +12702,15 @@ class TestTheBacktestFindsNoSameTitlePair:
         for func in (backtester._prepare_candidates, backtester._prepare_entries,
                      run_backtest):
             assert "series_categories" not in inspect.signature(func).parameters, func.__name__
-        # The sweep takes it for per-category k alone: run_backtest_sweep hands
-        # it only to _sweep_from_candidates, which hands it only to
-        # _category_k_results, after every entry pass
-        for name, callee in (("run_backtest_sweep", "_sweep_from_candidates"),
-                             ("_sweep_from_candidates", "_category_k_results")):
+        # The sweep takes it for per-category k and the Models tab alone:
+        # run_backtest_sweep hands it only to _sweep_from_candidates, which
+        # hands it only to _category_k_results and _model_results, after every
+        # entry pass, and, on a window with no Monday checkpoint (no entry
+        # pass at all), to _model_results
+        for name, callees in (("run_backtest_sweep",
+                               ["_sweep_from_candidates", "_model_results"]),
+                              ("_sweep_from_candidates",
+                               ["_category_k_results", "_model_results"])):
             func = ast.parse(textwrap.dedent(inspect.getsource(getattr(backtester, name))))
             param = inspect.signature(getattr(backtester, name)).parameters["series_categories"]
             assert param.default is None and param.kind is param.KEYWORD_ONLY, name
@@ -12711,7 +12720,7 @@ class TestTheBacktestFindsNoSameTitlePair:
                          and isinstance(kw.value, ast.Name) and kw.value.id == "series_categories"]
             loads = [node for node in ast.walk(func) if isinstance(node, ast.Name)
                      and node.id == "series_categories" and isinstance(node.ctx, ast.Load)]
-            assert handed_to == [callee] and len(loads) == 1, name
+            assert handed_to == callees and len(loads) == len(callees), name
 
 
 # ─── SS-1: key every eligible record, materialize only the groupable subset ──
@@ -17193,18 +17202,30 @@ class TestLiveRuleLine:
 
     def test_ast_no_simulation_is_handed_a_model(self):
         # The saved live defaults reach a simulation only as numbers (the
-        # per-trade cap and the wait after a trade, per-category k's runs);
-        # every LiveSettings the backtester simulates with is built here with
-        # no model, or copied from one with the model left as it is, so a
-        # saved model-mode file fills live_model and nothing else
+        # per-trade cap and the wait after a trade, per-category k's runs)
+        # and, for the Models tab, as the saved settings' own rules; every
+        # LiveSettings the backtester simulates with is built here with no
+        # model, or copied from one with the model left as it is, but for a
+        # Models-tab replay's: the walk's own settings with the pin of the
+        # trained model whose forecasts it reads (model.pin, from the
+        # training run, never the saved file's), so a saved model-mode file
+        # fills live_model and nothing else
         tree = ast.parse(inspect.getsource(backtester))
         built = [call for call in ast.walk(tree) if isinstance(call, ast.Call)
                  and getattr(call.func, "id", None) in ("LiveSettings", "replace")]
         assert built
         unpacked = []
+        pinned = []
         for call in built:
-            assert "model" not in [kw.arg for kw in call.keywords], ast.unparse(call)
+            if "model" in [kw.arg for kw in call.keywords]:
+                pinned.append(ast.unparse(call))
             unpacked += [ast.unparse(kw.value) for kw in call.keywords if kw.arg is None]
+        assert pinned == ["replace(settings, model=model.pin)"]
+        walk = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                    and node.name == "_simulate_at_discount")
+        assert [ast.unparse(call) for call in ast.walk(walk) if isinstance(call, ast.Call)
+                and getattr(call.func, "id", None) == "replace"
+                and "model" in [kw.arg for kw in call.keywords]] == pinned
         # Two calls unpack a mapping: a trade's figures, and per-category k's
         # held toggles, which name no model
         assert sorted(unpacked) == ["figures(pairs, part_cost, part_fees)", "fixed"]
@@ -32216,3 +32237,1686 @@ class TestRestedDaysReached:
         assert "rested_days_reached((day - last_trade).days, min_days)" in source
         assert "rested_days_reached(days, wait_days)" in inspect.getsource(
             backtester.RebalanceSweep.wait_grid)
+
+
+# ─── The Models tab's replays: model mode in the backtest's walk ─────────────
+
+
+def _every_day(start: date, end: date) -> list[date]:
+    """Every calendar day from start to end, both included."""
+    return [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
+
+
+def _forecast_rows(chances: dict, start: date = date(2026, 1, 1),
+                   end: date = date(2026, 4, 1)) -> dict:
+    """
+    Build a forecasts file's daily rows: each pair's forecast at every day's checkpoint.
+
+    Args:
+        chances (dict): (ticker A, ticker B) -> the forecast, a number or a
+            function of the day, in the order the file stores the pair.
+        start (date): The first day with a row.
+        end (date): The last day with a row.
+
+    Returns:
+        dict: (ticker A, ticker B, the checkpoint in Unix seconds) -> the
+            forecast, as model_lab.daily_forecasts gives them.
+    """
+    return {(a, b, _ck(day)): (chance(day) if callable(chance) else chance)
+            for (a, b), chance in chances.items() for day in _every_day(start, end)}
+
+
+def _lookup(rows: dict, kind: str = "xgboost") -> backtester._ForecastLookup:
+    """One kind's forecast lookup over these rows, pinned to make_model_pin's file of that kind."""
+    return backtester._ForecastLookup(kind, make_model_pin(kind), rows)
+
+
+def _clipped(p: float) -> float:
+    """A forecast held within config.MODEL_PROBABILITY_BOUNDS, as model mode reads it."""
+    low, high = config.MODEL_PROBABILITY_BOUNDS
+    return min(high, max(low, p))
+
+
+def _priced_at(trade) -> float:
+    """The chance a trade was sized at: 1 - its k x its entry day's mid spread."""
+    spread = time_series_mid_spread(trade.entry_pA, trade.entry_nA, trade.entry_pB,
+                                    trade.entry_nB)
+    return time_series_profit_prob(spread, k=trade.interval_discount)
+
+
+def _miss_lines(caplog) -> list[str]:
+    """Every "Model forecasts missing" line logged."""
+    return [r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("Model forecasts missing")]
+
+# The moment make_model_pin's files were trained: the stamp in their names
+_PIN_TRAINED_AT = datetime(2026, 12, 16, 9, 30, tzinfo=UTC)
+
+
+def _training_run(kinds: tuple[str, ...], months: tuple[date, ...], through: date, *,
+                  predictions_file="predictions.sqlite"):
+    """
+    A training run of these kinds over these tested months, its tables made up and small.
+
+    Each trained kind's final model is make_model_pin's file; its tables
+    (the hourly first-buy check, calibration and importance from the model
+    results' fixture, one history entry per month) keep the results'
+    layout. A kind not trained is in not_trained.
+
+    Args:
+        kinds (tuple[str, ...]): The kinds trained.
+        months (tuple[date, ...]): The tested months' first days, in order.
+        through (date): The last day of data.
+        predictions_file: The forecasts file's path (None: no month was tested).
+
+    Returns:
+        model_lab.TrainingRun: The run.
+    """
+    from pathlib import Path
+
+    from kalshi_betting import model_lab
+
+    from . import model_results_fixture as fx
+    trained = [kind for kind in config.MODEL_KINDS if kind in kinds]
+    slot = {kind: config.MODEL_KINDS.index(kind) for kind in trained}
+    return model_lab.TrainingRun(
+        entry_check={kind: fx._entry_check(slot[kind]) for kind in trained},
+        calibration={kind: fx._calibration(slot[kind]) for kind in trained},
+        importance={kind: fx._importance(slot[kind]) for kind in trained},
+        history={kind: tuple((month, 0.3, 0.16, 100, 500, 60, 10, True) for month in months)
+                 for kind in trained},
+        settle_dropped=({month: dict.fromkeys(config.MODEL_OUTCOMES, 0) for month in months}
+                        if trained else {}),
+        first_month=months[0] if trained and months else None, data_through=through,
+        trained_at=_PIN_TRAINED_AT,
+        final_models=tuple((kind, make_model_pin(kind).file, make_model_pin(kind).digest,
+                            _PIN_TRAINED_AT, through) for kind in trained),
+        not_trained={kind: f"The {config.MODEL_NAMES[kind]} model was not trained: its "
+                           f"library could not be loaded."
+                     for kind in config.MODEL_KINDS if kind not in trained},
+        out_dir=Path("models"), predictions_file=predictions_file, tested_months=tuple(months))
+
+
+def _scored(hours: list[tuple]):
+    """
+    One kind's scored rows, in the shape model_lab.scored_rows gives them.
+
+    Args:
+        hours (list[tuple]): (ticker A, ticker B, the hour in Unix seconds,
+            the forecast, 1 when the pair paid else 0, the break-even in
+            dollars, the event group's name, the four asks), in any order.
+
+    Returns:
+        model_lab.ScoredRows: The rows in (ticker A, ticker B, hour) order,
+            pairs and groups numbered by first appearance, as the reader
+            numbers them.
+    """
+    from kalshi_betting import model_lab
+    hours = sorted(hours, key=lambda hour: (hour[0], hour[1], hour[2]))
+    pairs: dict[tuple[str, str], int] = {}
+    groups: dict[str, int] = {}
+    pair = np.array([pairs.setdefault((h[0], h[1]), len(pairs)) for h in hours], dtype=np.int64)
+    group = np.array([groups.setdefault(h[6], len(groups)) for h in hours], dtype=np.int64)
+    return model_lab.ScoredRows(
+        tickers=tuple(pairs), groups=tuple(groups), pair=pair,
+        ts=np.array([h[2] for h in hours], dtype=np.int64),
+        p=np.array([h[3] for h in hours], dtype=np.float64),
+        paid=np.array([h[4] for h in hours], dtype=np.int8),
+        break_even=np.array([h[5] for h in hours], dtype=np.float64), group=group,
+        asks=(np.array([h[7] for h in hours], dtype=np.float64) if hours
+              else np.zeros((0, 4), dtype=np.float64)))
+
+
+def _stub_scored(monkeypatch, hours: dict[str, list[tuple]], monday: set[int]) -> None:
+    """
+    Stub model_lab.scored_rows: each kind's hours from start_ts on, "monday" only those in `monday`.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+        hours (dict[str, list[tuple]]): Kind -> its hours (_scored's shape).
+        monday (set[int]): The hours at a Monday checkpoint.
+    """
+    from kalshi_betting import model_lab
+
+    def scored_rows(_file, kind, start_ts, row_set):
+        """The kind's hours from start_ts on, in the row set."""
+        return _scored([hour for hour in hours[kind] if hour[2] >= start_ts
+                        and (row_set == "all" or hour[2] in monday)])
+
+    monkeypatch.setattr(model_lab, "scored_rows", scored_rows)
+
+
+def _hour(day: date, hour: int) -> int:
+    """An hour of a day, in UTC, in Unix seconds."""
+    return int(datetime(day.year, day.month, day.day, hour, tzinfo=UTC).timestamp())
+
+
+
+class TestForecastLookup:
+    """backtester._ForecastLookup finds a pair's forecast at a checkpoint with
+    its tickers in either order, and gives it only when the forecasts file's
+    market A is the backtest's market A; any other miss says why."""
+
+    def test_it_finds_a_pair_in_either_order_and_names_each_miss(self):
+        rows = {("A1", "B1", 100): 0.7, ("B2", "A2", 100): 0.6}
+        lookup = _lookup(rows, "logit")
+        assert (lookup.kind, lookup.pin, len(lookup)) == ("logit", make_model_pin("logit"), 2)
+        assert lookup.forecast("A1", "B1", 100) == (0.7, None)
+        assert lookup("A1", "B1", 100) == 0.7
+        # The file holds A2 / B2 the other way round: the replay's A is its B
+        assert lookup.forecast("A2", "B2", 100) == (None, backtester._FORECAST_OTHER_ORDER)
+        assert lookup.forecast("B2", "A2", 100) == (0.6, None)
+        assert lookup.forecast("B1", "A1", 100) == (None, backtester._FORECAST_OTHER_ORDER)
+        # Another checkpoint, or a pair the file never scored
+        assert lookup.forecast("A1", "B1", 101) == (None, backtester._FORECAST_NO_ROW)
+        assert lookup.forecast("A1", "C1", 100) == (None, backtester._FORECAST_NO_ROW)
+        assert lookup("A1", "B1", 101) is None
+
+    def test_the_checkpoint_is_the_scheduled_run_s(self):
+        # The key is the day's 9am Pacific checkpoint, the moment
+        # model_lab.daily_forecasts' rows sit at
+        day = date(2026, 3, 9)
+        assert _ck(day) == int(config.SCHEDULED_RUN.instant(day).timestamp())
+        assert backtester._checkpoint_epoch(SCHEDULED_RUN, day) == _ck(day)
+
+    def test_one_lookup_per_trained_kind_in_model_kinds_order(self, monkeypatch):
+        from kalshi_betting import model_lab
+        read = []
+
+        def daily_forecasts(predictions_file, kind):
+            """Each kind's rows, recording which file and kind were read."""
+            read.append((predictions_file, kind))
+            return {("A", "B", 100): {"xgboost": 0.8, "logit": 0.6}[kind]}
+
+        monkeypatch.setattr(model_lab, "daily_forecasts", daily_forecasts)
+        pins = {kind: make_model_pin(kind) for kind in ("xgboost", "logit")}
+        run = SimpleNamespace(
+            predictions_file="predictions.sqlite",
+            final_models=tuple((pin.kind, pin.file, pin.digest, "2026-12-16T09:30:00Z",
+                                date(2026, 12, 15)) for pin in pins.values()))
+        lookups = backtester._forecast_lookups(run)
+        # Logit comes before XGBoost in config.MODEL_KINDS
+        assert list(lookups) == ["logit", "xgboost"]
+        assert [lookups[kind].pin for kind in lookups] == [pins["logit"], pins["xgboost"]]
+        assert lookups["logit"]("A", "B", 100) == 0.6 and lookups["xgboost"]("A", "B", 100) == 0.8
+        assert sorted(read) == [("predictions.sqlite", "logit"),
+                                ("predictions.sqlite", "xgboost")]
+
+
+class TestEntriesFrom:
+    """backtester._entries_from keeps each pair's qualifying days from a
+    month's first day on (and up to the last day of data), as a fresh replay
+    from that day can buy them, and never edits the shared records."""
+
+    @staticmethod
+    def _record(daily: bool = True) -> dict:
+        """
+        A pair qualifying on Mondays 1-3, each at its own quotes, with two days between Mondays.
+
+        Args:
+            daily (bool): Whether the record lists its days between Mondays
+                (a daily-rebalancing run's records do).
+
+        Returns:
+            dict: The record.
+        """
+        rec = _ladder_record(_ladder_market("FA", "EVF-1", "2026-03-20"),
+                             _ladder_market("FB", "EVF-2", "2026-03-30"), "f",
+                             [(_LADDER_M1, 0.20, 0.60, 0.40), (_LADDER_M2, 0.21, 0.61, 0.39),
+                              (_LADDER_M3, 0.22, 0.62, 0.38)])
+        if daily:
+            entry = rec["entry"]
+            between = tuple({**entry["later"][0], "entry_date": day}
+                            for day in (date(2026, 1, 8), date(2026, 1, 15)))
+            rec["entry"] = {**entry, "rebalance_days": between}
+        return rec
+
+    @staticmethod
+    def _days(rec: dict) -> tuple[list[date], list[date]]:
+        """A record's qualifying Mondays and its days between Mondays."""
+        entry = rec["entry"]
+        return ([m["entry_date"] for m in backtester._entry_mondays(entry)],
+                [d["entry_date"] for d in backtester._rebalance_days(entry)])
+
+    def test_a_pair_with_nothing_cut_keeps_its_own_record(self):
+        rec = self._record()
+        (kept,) = backtester._entries_from([rec], date(2026, 1, 1))
+        assert kept is rec
+        (kept,) = backtester._entries_from([rec], _LADDER_M1, through=date(2026, 4, 1))
+        assert kept is rec
+
+    def test_a_later_start_makes_a_new_first_monday(self):
+        rec = self._record()
+        before = copy.deepcopy(rec)
+        (cut,) = backtester._entries_from([rec], date(2026, 1, 10))
+        assert cut is not rec and cut["entry"] is not rec["entry"]
+        assert self._days(cut) == ([_LADDER_M2, _LADDER_M3], [date(2026, 1, 15)])
+        # The new first Monday carries Monday 2's own date and quotes, and the
+        # record's other keys are the pair's own
+        entry = cut["entry"]
+        assert (entry["entry_date"], entry["pA"], entry["pB"], entry["nB"]) == (
+            _LADDER_M2, 0.21, 0.61, 0.39)
+        assert entry["mA"] is rec["entry"]["mA"] and entry["mB"] is rec["entry"]["mB"]
+        assert {key: value for key, value in cut.items() if key != "entry"} == {
+            key: value for key, value in rec.items() if key != "entry"}
+        assert set(entry) == set(rec["entry"])
+        # The shared record is unchanged
+        assert rec == before
+
+    def test_the_last_day_cuts_the_end(self):
+        rec = self._record()
+        (cut,) = backtester._entries_from([rec], date(2026, 1, 1), through=date(2026, 1, 12))
+        assert self._days(cut) == ([_LADDER_M1, _LADDER_M2], [date(2026, 1, 8)])
+        assert cut["entry"]["entry_date"] == _LADDER_M1 and cut is not rec
+        # Both ends at once: Monday 2 alone
+        (cut,) = backtester._entries_from([rec], date(2026, 1, 9), through=date(2026, 1, 12))
+        assert self._days(cut) == ([_LADDER_M2], [])
+
+    def test_a_pair_with_no_monday_in_the_span_is_dropped(self):
+        rec = self._record()
+        # Only a day between Mondays is left (01-15): it may add to a held
+        # pair, never buy one, so the pair is dropped
+        assert backtester._entries_from([rec], date(2026, 1, 13),
+                                        through=date(2026, 1, 16)) == []
+        assert backtester._entries_from([rec], date(2026, 1, 20)) == []
+        assert backtester._entries_from([rec], date(2026, 1, 1),
+                                        through=date(2026, 1, 4)) == []
+
+    def test_a_weekly_record_gains_no_days_between_mondays(self):
+        rec = self._record(daily=False)
+        (cut,) = backtester._entries_from([rec], date(2026, 1, 6))
+        assert "rebalance_days" not in cut["entry"]
+        assert self._days(cut) == ([_LADDER_M2, _LADDER_M3], [])
+
+    def test_the_order_is_kept(self):
+        first, second = self._record(), self._record()
+        dropped = _ladder_record(_ladder_market("GA", "EVG-1", "2026-03-20"),
+                                 _ladder_market("GB", "EVG-2", "2026-03-30"), "g",
+                                 [_LADDER_M1])
+        kept = backtester._entries_from([first, dropped, second], date(2026, 1, 6))
+        assert [rec["entry"]["mA"]["ticker"] for rec in kept] == ["FA", "FA"]
+        assert kept[0]["entry"] is not kept[1]["entry"]
+
+
+def _deadline_market(ticker: str, event: str, question: str, deadline: date,
+                     paid_out: str, result: str = "no") -> dict:
+    """
+    A cumulative "by <deadline>" market that pays out on `paid_out`.
+
+    Args:
+        ticker (str): Its ticker.
+        event (str): Its event ticker.
+        question (str): Its question; two markets of one pair share it.
+        deadline (date): The last day its wording includes.
+        paid_out (str): The day it closes and pays out, at noon UTC.
+        result (str): How it settled.
+
+    Returns:
+        dict: The market, as _ladder_market's with a title whose deadline can be read.
+    """
+    return {**_ladder_market(ticker, event, paid_out, result=result),
+            "title": f"Will {question} happen by {deadline:%B} {deadline.day}, {deadline.year}?"}
+
+
+class TestSettlesBy:
+    """backtester._settles_by: the 14-day settlement rule every Models-tab
+    replay trades under (config.MODEL_LABEL_SETTLE_DAYS)."""
+
+    @staticmethod
+    def _rec(deadline_a: date, deadline_b: date) -> dict:
+        """A pair whose two markets state these deadlines."""
+        return _ladder_record(
+            _deadline_market("XA", "EVX-1", "x", deadline_a, "2026-02-10"),
+            _deadline_market("XB", "EVX-2", "x", deadline_b, "2026-03-20"), "x", [_LADDER_M1])
+
+    def test_the_later_deadline_plus_14_days_must_be_on_or_before_the_last_day(self):
+        assert config.MODEL_LABEL_SETTLE_DAYS == 14
+        rec = self._rec(date(2026, 2, 10), date(2026, 3, 20))
+        assert backtester._settles_by(rec, date(2026, 4, 3))
+        assert not backtester._settles_by(rec, date(2026, 4, 2))
+        # The later of the two decides, whichever market states it
+        assert not backtester._settles_by(self._rec(date(2026, 3, 25), date(2026, 3, 20)),
+                                          date(2026, 4, 3))
+
+    def test_a_deadline_that_cannot_be_read_sets_the_pair_aside(self):
+        rec = _ladder_record(_ladder_market("YA", "EVY-1", "2026-02-10"),
+                             _deadline_market("YB", "EVY-2", "y", date(2026, 3, 20),
+                                              "2026-03-20"), "y", [_LADDER_M1])
+        assert backtester._stated_deadline_dict(
+            rec["entry"]["mA"], backtester._deadline_profile_dict(rec["entry"]["mA"])) is None
+        assert not backtester._settles_by(rec, date(2030, 1, 1))
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestModelReplayWalk:
+    """_simulate_at_discount(model=...): a Models-tab replay. Each pair is
+    bought, added to and trimmed at the model's forecast for that pair and
+    day (config.pair_interval_discount with model_p, and config.
+    held_pair_kelly_prob with model_p in the trim), held within
+    config.MODEL_PROBABILITY_BOUNDS; a pair with no forecast that day is
+    neither priced nor trimmed, and each miss is counted and logged; a lone
+    leg is neither trimmed nor added to. The fixtures are per-category k's
+    (TestPerCategoryKSimulation), the lone-leg trim's (TestLoneLegTrim) and
+    the lone-leg add-on's (TestAddToALoneLeg), each run at model mode's
+    fixed rules: tier floors off, band 0-1."""
+
+    _START = date(2026, 1, 1)
+    _END = date(2026, 4, 1)
+    _BALANCE = 10_000.0
+
+    def _sim(self, records, *, cap: float = 0.50, k: float = 0.80, **kw):
+        """Simulate at model mode's fixed rules from 2026-01-01 with $10,000, at run k 0.80."""
+        return backtester._simulate_at_discount(
+            records, self._START, self._BALANCE, k=k, size_cap=cap, end_date=self._END,
+            tier_floors=False, spread_band=(0.0, 1.0), **kw)
+
+    def test_every_trade_is_sized_at_the_day_s_forecast(self, caplog):
+        # SA/SB at 0.93 and PA/PB at 0.9995, which model mode holds at 0.999.
+        # With rebalancing on, the add-ons and trims are priced the same way
+        rows = _forecast_rows({("SA", "SB"): 0.93, ("PA", "PB"): 0.9995})
+        for options in ({}, {"add_to_held": True, "trim_to_kelly": True}):
+            records = TestPerCategoryKSimulation._rebalanced()
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                point = self._sim(records, model=_lookup(rows), **options)
+            assert {t.ticker_a for t in point.trades} == {"SA", "PA"}
+            for trade in point.trades:
+                forecast = rows[(trade.ticker_a, trade.ticker_b, _ck(trade.entry_date))]
+                assert _priced_at(trade) == pytest.approx(_clipped(forecast), abs=1e-12)
+                # The k it was sized at is the one that prices the forecast
+                assert trade.interval_discount == config.model_interval_discount(
+                    forecast, time_series_mid_spread(trade.entry_pA, trade.entry_nA,
+                                                     trade.entry_pB, trade.entry_nB))
+            # The run is named by its model, never by the run's k
+            (line,) = _completion_lines(caplog)
+            assert line.startswith("Backtest complete at model XGBoost 1a2b3c4d, band 0-1 "
+                                   "with the tier floors off, all, cap 50%")
+            assert "k=0.800" not in caplog.text
+            assert point.k == 0.80
+            # No forecast was missing. (SA pays out $0 on 02-10, so SB is a
+            # lone leg from then on, which a rebalancing run leaves alone)
+            (missing,) = _miss_lines(caplog)
+            assert re.fullmatch(
+                re.escape("Model forecasts missing ("
+                          + line[len("Backtest complete at "):line.index(":")]
+                          + "): 0 on days priced (no forecast that day: 0, markets the other "
+                          "way round: 0), 0 on held pairs (no forecast that day: 0, markets the "
+                          "other way round: 0); lone legs left alone: ")
+                + ("0" if not options else r"[1-9]\d*") + re.escape(" trims, 0 add-ons"),
+                missing), missing
+        # The rebalancing run added on and trimmed
+        assert any(t.add_on for t in point.trades) and any(t.sold for t in point.trades)
+        # CONTROL: with no model the same trades are priced at the run's k,
+        # never at the forecast, so the check above fails
+        plain = self._sim(TestPerCategoryKSimulation._rebalanced())
+        assert plain.trades and all(
+            _priced_at(t) != pytest.approx(
+                _clipped(rows[(t.ticker_a, t.ticker_b, _ck(t.entry_date))]), abs=1e-6)
+            for t in plain.trades)
+
+    def test_every_trim_prices_at_the_day_s_forecast(self, monkeypatch):
+        # SA/SB is bought on Monday 1 at 0.95 and trimmed as its forecast
+        # falls to 0.90 on Monday 2; Monday 3's 0.9995 is held at 0.999
+        def sa_sb(day: date) -> float:
+            """0.95 to Monday 1, 0.90 from Monday 2, 0.9995 from Monday 3."""
+            return 0.95 if day < _LADDER_M2 else (0.90 if day < _LADDER_M3 else 0.9995)
+
+        rows = _forecast_rows({("SA", "SB"): sa_sb, ("OA", "OB"): 0.95})
+        trims, priced = [], []
+        real_trim, real_prob = backtester._kelly_trim, backtester.held_pair_kelly_prob
+
+        def kelly_trim(position, day, value, settings, cap, **kw):
+            """The real trim, recording each pair, day and forecast it was handed."""
+            trims.append((position[0].ticker_a, position[0].ticker_b, day, kw.get("model_p")))
+            return real_trim(position, day, value, settings, cap, **kw)
+
+        def kelly_prob(*args, **kw):
+            """The real chance a trim reads, recording the forecast and the chance."""
+            priced.append((kw["model_p"], real_prob(*args, **kw)))
+            return priced[-1][1]
+
+        monkeypatch.setattr(backtester, "_kelly_trim", kelly_trim)
+        monkeypatch.setattr(backtester, "held_pair_kelly_prob", kelly_prob)
+        point = self._sim(TestPerCategoryKSimulation._bought_and_later(), cap=1.0,
+                          trim_to_kelly=True, model=_lookup(rows))
+        assert any(t.sold for t in point.trades)
+        assert trims and priced
+        # Each trim was handed that day's forecast for its pair ...
+        for ticker_a, ticker_b, day, model_p in trims:
+            assert model_p == rows[(ticker_a, ticker_b, _ck(day))]
+        assert {day for _a, _b, day, _p in trims} >= {_LADDER_M2, _LADDER_M3}
+        # ... and priced the pair at it, held within the bounds
+        for model_p, chance in priced:
+            assert chance == pytest.approx(_clipped(model_p), abs=1e-12)
+        assert any(model_p == 0.9995 for model_p, _chance in priced)
+
+    def test_a_held_pair_with_no_forecast_that_day_is_not_trimmed(self, caplog):
+        # Monday 2's forecast for SA/SB is missing: the trim there is not
+        # made (a miss on a held pair), and Monday 3's still is
+        rows = _forecast_rows({("SA", "SB"): lambda day: 0.95 if day < _LADDER_M2 else 0.90,
+                               ("OA", "OB"): 0.95})
+        del rows[("SA", "SB", _ck(_LADDER_M2))]
+        with caplog.at_level(logging.INFO):
+            point = self._sim(TestPerCategoryKSimulation._bought_and_later(), cap=1.0,
+                              trim_to_kelly=True, model=_lookup(rows))
+        sold_on = {t.exit_date for t in point.trades if t.sold}
+        assert _LADDER_M2 not in sold_on and _LADDER_M3 in sold_on
+        (line,) = _miss_lines(caplog)
+        assert ("0 on days priced (no forecast that day: 0, markets the other way round: 0), "
+                "1 on held pairs (no forecast that day: 1, markets the other way round: 0)"
+                in line)
+        assert line.endswith(f"; e.g. SA / SB on {_LADDER_M2} (a held pair: no forecast "
+                             "that day)")
+
+    def test_a_forecast_miss_is_counted_and_logged(self, caplog):
+        # X qualifies on Mondays 1-3 with no forecast on Monday 1; Y's
+        # forecasts are stored the other way round. X is bought on Monday 2
+        # at its forecast; Y is never priced, at the forecast or at any k
+        x = _ladder_record(_ladder_market("XA", "EVX-1", "2026-02-10"),
+                           _ladder_market("XB", "EVX-2", "2026-03-20"), "x",
+                           [_LADDER_M1, _LADDER_M2, _LADDER_M3])
+        y = _ladder_record(_ladder_market("YA", "EVY-1", "2026-02-10"),
+                           _ladder_market("YB", "EVY-2", "2026-03-20"), "y",
+                           [_LADDER_M1, _LADDER_M2, _LADDER_M3])
+        rows = _forecast_rows({("XA", "XB"): 0.9, ("YB", "YA"): 0.9})
+        del rows[("XA", "XB", _ck(_LADDER_M1))]
+        with caplog.at_level(logging.INFO):
+            point = self._sim([x, y], model=_lookup(rows), quiet=True)
+        assert [(t.ticker_a, t.entry_date) for t in point.trades] == [("XA", _LADDER_M2)]
+        assert _miss_lines(caplog) == [
+            "Model forecasts missing (model XGBoost 1a2b3c4d, band 0-1 with the tier floors "
+            "off, all, cap 50%): 4 on days priced (no forecast that day: 1, markets the other "
+            "way round: 3), 0 on held pairs (no forecast that day: 0, markets the other way "
+            "round: 0); lone legs left alone: 0 trims, 0 add-ons; e.g. "
+            f"XA / XB on {_LADDER_M1} (a day priced: no forecast that day); "
+            f"YA / YB on {_LADDER_M1} (a day priced: markets the other way round); "
+            f"YA / YB on {_LADDER_M2} (a day priced: markets the other way round); "
+            f"YA / YB on {_LADDER_M3} (a day priced: markets the other way round)"]
+        # Logged at INFO on a quiet run too, where the completion line is DEBUG
+        assert [r.levelno for r in caplog.records
+                if r.getMessage().startswith("Model forecasts missing")] == [logging.INFO]
+        assert _completion_lines(caplog) == []
+        # CONTROL: with no model, X is bought on Monday 1 and Y too, at the run's k
+        assert sorted(_traded(self._sim([x, y]))) == [("XA", _LADDER_M1), ("YA", _LADDER_M1)]
+
+    def test_the_examples_stop_at_the_integrity_limit(self, caplog):
+        x = _ladder_record(_ladder_market("XA", "EVX-1", "2026-02-10"),
+                           _ladder_market("XB", "EVX-2", "2026-03-20"), "x",
+                           [_LADDER_M1, _LADDER_M2, _LADDER_M3])
+        with caplog.at_level(logging.INFO):
+            self._sim([x], model=_lookup({}))
+        (line,) = _miss_lines(caplog)
+        assert "3 on days priced (no forecast that day: 3, " in line
+        assert line.count(" (a day priced: no forecast that day)") == 3
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            backtester._simulate_at_discount(
+                [x] * 5, self._START, self._BALANCE, k=0.80, end_date=self._END,
+                tier_floors=False, spread_band=(0.0, 1.0), model=_lookup({}))
+        (line,) = _miss_lines(caplog)
+        assert "15 on days priced" in line
+        assert line.count(" (a day priced: no forecast that day)") == (
+            backtester.INTEGRITY_MAX_EXAMPLES)
+
+    def test_a_lone_leg_is_never_trimmed(self, caplog):
+        # LA pays out $0 on the YES held on 01-14; from Monday 3 LB's NO is a
+        # lone leg, which the run with no model trims at the 20% cap and k 0.75
+        suite = TestLoneLegTrim()
+        rows = _forecast_rows({("LA", "LB"): 0.80})
+        plain = self._sim(suite._records(), cap=0.20, k=0.75, trim_to_kelly=True)
+        assert [t.exit_date for t in plain.trades if t.sold] == [_LADDER_M3]
+        with caplog.at_level(logging.INFO):
+            point = self._sim(suite._records(), cap=0.20, trim_to_kelly=True,
+                              model=_lookup(rows))
+        (held,) = point.trades
+        assert not held.sold and held.ticker_a == "LA"
+        (line,) = _miss_lines(caplog)
+        left_alone = int(re.search(r"lone legs left alone: (\d+) trims, 0 add-ons$",
+                                   line).group(1))
+        assert left_alone >= 1
+        assert "0 on held pairs" in line
+
+    def test_a_lone_leg_is_never_added_to(self, caplog):
+        # P (YES PA / NO PB) on Monday 1, PA paying out on 01-10; Q (YES QA /
+        # NO PB) on Monday 2, which the run with no model adds to PB alone
+        rows = _forecast_rows({("PA", "PB"): 0.95, ("QA", "PB"): 0.95})
+        p, q = TestAddToALoneLeg._held_and_new()
+        plain = backtester._simulate_at_discount(
+            [p, q], self._START, self._BALANCE, k=0.85, end_date=self._END, add_to_held=True,
+            tier_floors=False, spread_band=(0.0, 1.0))
+        assert _traded(plain) == [("PA", _LADDER_M1), ("QA", _LADDER_M2)]
+        assert plain.trades[1].add_on
+        with caplog.at_level(logging.INFO):
+            point = backtester._simulate_at_discount(
+                [p, q], self._START, self._BALANCE, k=0.85, end_date=self._END,
+                add_to_held=True, tier_floors=False, spread_band=(0.0, 1.0),
+                model=_lookup(rows))
+        assert _traded(point) == [("PA", _LADDER_M1)]
+        (line,) = _miss_lines(caplog)
+        assert line.endswith("lone legs left alone: 0 trims, 1 add-ons")
+
+    @pytest.mark.parametrize("rule, value", [
+        ("tier_floors", {"tier_floors": True}),
+        ("spread_band", {"spread_band": (0.2, 0.8)}),
+        ("buy_min_days_to_close", {"buy_min_days_to_close": 7}),
+        ("sell_at", {"sell_at": 0.5}),
+        ("day_tables", {"day_tables": SimpleNamespace(table_on=lambda day: None,
+                                                      all_time=make_k_table(0.5))}),
+    ])
+    def test_entries_found_under_any_other_rules_are_refused(self, rule, value):
+        options = {"tier_floors": False, "spread_band": (0.0, 1.0), **value}
+        with pytest.raises(ValueError, match=rf"a model replay \(model\) takes entries found "
+                                             rf"under model mode's rules only: {rule} must be"):
+            backtester._simulate_at_discount(
+                [], self._START, self._BALANCE, end_date=self._END,
+                model=_lookup({}), **options)
+
+    def test_with_no_model_the_walk_is_unchanged(self, caplog):
+        # model=None is the default: the same run, and no forecast line
+        records = TestPerCategoryKSimulation._rebalanced()
+        with caplog.at_level(logging.INFO):
+            default = self._sim(records, add_to_held=True, trim_to_kelly=True)
+            explicit = self._sim(records, add_to_held=True, trim_to_kelly=True, model=None)
+        assert [astuple(t) for t in default.trades] == [astuple(t) for t in explicit.trades]
+        pd.testing.assert_frame_equal(default.equity_df, explicit.equity_df, check_exact=True)
+        assert _miss_lines(caplog) == []
+
+
+def _kept_problems(kept: dict, saved: bool) -> list[str]:
+    """What the models' results' shape check finds wrong with kept settings."""
+    problems: list[str] = []
+    backtester._kept_settings_problems(kept, saved, problems)
+    return problems
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestSavedRule:
+    """backtester._saved_rule reads the saved live defaults as the Models tab's
+    replays use them: settings at a k or with per-category k have a column of
+    their own, model mode stands for its kind's column, and with nothing
+    saved every column keeps the run's own values."""
+
+    _READ_ON = date(2026, 12, 17)
+
+    def test_nothing_saved_keeps_the_run_s_own(self):
+        rule = backtester._saved_rule(None, self._READ_ON, 0.20)
+        assert (rule.name, rule.model_kind, rule.read_on, rule.settings) == (
+            None, None, None, None)
+        assert rule.kept == {
+            "size_cap": 0.20, "rebalance": False, "min_price_move": None,
+            "rebalance_min_days_to_maturity": None,
+            "rebalance_wait_days": backtester.REBALANCE_MIN_DAYS_SINCE_TRADE,
+            "exclude_categories": (), "exclude_tags": (), "source": "the run's own"}
+        assert _kept_problems(rule.kept, saved=False) == []
+
+    def test_settings_at_a_k_have_a_column_of_their_own(self):
+        live = dc_replace(config.live_settings(), tier_floors=False, spread_band=(0.2, 0.8),
+                          interval_discount=0.75, size_cap=0.10, rebalance=True,
+                          min_price_move=0.05, rebalance_min_days_to_maturity=7,
+                          rebalance_wait_days=3, exclude_categories=("Sports",),
+                          exclude_tags=("Basketball",))
+        rule = backtester._saved_rule(live, self._READ_ON, 0.20)
+        assert (rule.name, rule.model_kind, rule.read_on) == (
+            "Band 20–80% · k 0.75", None, self._READ_ON)
+        assert rule.settings is live
+        assert rule.kept == {
+            "size_cap": 0.10, "rebalance": True, "min_price_move": 0.05,
+            "rebalance_min_days_to_maturity": 7, "rebalance_wait_days": 3,
+            "exclude_categories": ("Sports",), "exclude_tags": ("Basketball",),
+            "source": "saved live defaults"}
+        assert _kept_problems(rule.kept, saved=True) == []
+        # Until maturity is None, and no exclusion is an empty tuple
+        plain = dc_replace(live, rebalance_min_days_to_maturity=0, exclude_categories=None,
+                           exclude_tags=None)
+        kept = backtester._saved_rule(plain, self._READ_ON, 0.20).kept
+        assert (kept["rebalance_min_days_to_maturity"], kept["exclude_categories"],
+                kept["exclude_tags"]) == (None, (), ())
+        assert _kept_problems(kept, saved=True) == []
+
+    @pytest.mark.parametrize("band, k, name", [
+        ((0.2, 0.8), 0.75, "Band 20–80% · k 0.75"),
+        ((0.0, 1.0), 0.8, "Band 0–100% · k 0.80"),
+        ((0.025, 0.5), 0.755, "Band 2.5–50% · k 0.755"),
+    ])
+    def test_the_column_is_named_by_its_band_and_k(self, band, k, name):
+        live = dc_replace(config.live_settings(), spread_band=band, interval_discount=k)
+        assert backtester._saved_column_name(live) == name
+
+    def test_per_category_k_is_its_own_column(self):
+        live = dc_replace(config.live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
+                          category_k=make_k_table(0.6))
+        rule = backtester._saved_rule(live, self._READ_ON, 0.20)
+        assert (rule.name, rule.model_kind, rule.settings) == ("Per-category k", None, live)
+        assert rule.kept["source"] == "saved live defaults"
+
+    def test_model_mode_stands_for_its_kind_s_column(self):
+        live = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                          model=make_model_pin("random_forest"), size_cap=0.30)
+        rule = backtester._saved_rule(live, self._READ_ON, 0.20)
+        assert (rule.name, rule.model_kind, rule.read_on, rule.settings) == (
+            None, "random_forest", self._READ_ON, None)
+        assert rule.kept["size_cap"] == 0.30 and rule.kept["source"] == "saved live defaults"
+        assert _kept_problems(rule.kept, saved=True) == []
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestSavedEntriesFound:
+    """backtester._saved_entries_found takes the saved settings' entries from
+    the list a sweep already holds under their rules, or says one more scan
+    is needed (None)."""
+
+    _NO_BAND = (0.0, 1.0)
+
+    def _found(self, live, own_close=None, **lists):
+        """Look the settings' entries up among distinct marker lists."""
+        given = {"entries_by_band": {(0.2, 0.8): ["own 20-80"], self._NO_BAND: ["own 0-1"],
+                                     (0.3, 0.8): ["own 30-80"]},
+                 "tier_off_entries": {(0.2, 0.8): ["off 20-80"]},
+                 "close_entries": {7: {(0.2, 0.8): ["close 7 20-80"]}},
+                 "close_off_entries": {7: {(0.2, 0.8): ["close 7 off 20-80"]}}}
+        given.update(lists)
+        return backtester._saved_entries_found(live, model_entries=["model"],
+                                               no_band=self._NO_BAND, own_close=own_close,
+                                               **given)
+
+    def _live(self, **changes):
+        return dc_replace(config.live_settings(), **changes)
+
+    def test_each_rule_finds_its_list(self):
+        assert backtester._tier_floors_bind((0.2, 0.8))
+        assert not backtester._tier_floors_bind((0.3, 0.8))
+        assert self._found(self._live(spread_band=(0.2, 0.8))) == ["own 20-80"]
+        assert self._found(self._live(spread_band=(0.2, 0.8), tier_floors=False)) == [
+            "off 20-80"]
+        # Tier floors off at a band they never bind: the tier-on run's pairs
+        assert self._found(self._live(spread_band=(0.3, 0.8), tier_floors=False)) == [
+            "own 30-80"]
+        assert self._found(self._live(spread_band=(0.2, 0.8),
+                                      buy_min_days_to_close=7)) == ["close 7 20-80"]
+        assert self._found(self._live(spread_band=(0.2, 0.8), tier_floors=False,
+                                      buy_min_days_to_close=7)) == ["close 7 off 20-80"]
+        # The run's own choice is 7 days: the run's own lists hold it, and off
+        # is a choice of the close family's
+        assert self._found(self._live(spread_band=(0.2, 0.8), buy_min_days_to_close=7),
+                           own_close=7) == ["own 20-80"]
+        assert self._found(self._live(spread_band=(0.2, 0.8)), own_close=7,
+                           close_entries={0: {(0.2, 0.8): ["close off 20-80"]}}) == [
+            "close off 20-80"]
+
+    def test_model_mode_s_rules_find_the_model_entries(self):
+        live = self._live(spread_band=(0.0, 1.0), tier_floors=False)
+        assert self._found(live) == ["model"]
+        per_category = self._live(**config.CATEGORY_K_FIXED_TOGGLES,
+                                  category_k=make_k_table(0.6))
+        assert self._found(per_category) == ["model"]
+        # ... but the tier-off family's own list comes first when it has one
+        assert self._found(live, tier_off_entries={self._NO_BAND: ["off 0-1"]}) == [
+            "off 0-1"]
+
+    def test_a_rule_no_list_holds_needs_a_scan(self):
+        assert self._found(self._live(spread_band=(0.1, 0.9))) is None
+        assert self._found(self._live(spread_band=(0.2, 0.8), buy_min_days_to_close=14)) is None
+        # Band 0-1 with the tier floors on is never model mode's rule
+        assert self._found(self._live(spread_band=(0.0, 1.0))) == ["own 0-1"]
+        assert self._found(self._live(spread_band=(0.0, 1.0)), entries_by_band={}) is None
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestWithoutExcluded:
+    """backtester._without_excluded applies the saved exclusions to one
+    replay as the Backtest tab applies them: the one filter rule
+    (config.trade_filter_for) on the one filing rule
+    (historical.series_labels), then the curve built again."""
+
+    _START, _END, _BALANCE = date(2026, 1, 1), date(2026, 4, 1), 10_000.0
+
+    def test_trades_in_an_excluded_category_are_dropped_and_the_curve_rebuilt(self):
+        point = TestPerCategoryKSimulation()._sim(TestPerCategoryKSimulation._rebalanced(),
+                                                  k=0.80)
+        assert {t.ticker_a for t in point.trades} == {"SA", "PA"}
+        listing = {historical.series_ticker("EVS-1"): ("Economics", ("Fed",)),
+                   historical.series_ticker("EVA-1"): ("Sports", ("Basketball",))}
+        assert {t.event_ticker for t in point.trades} == {"EVS-1", "EVA-1"}
+        keeps = config.trade_filter_for(("Economics",), ())
+        kept, dropped = backtester._without_excluded(point, keeps, listing, self._START,
+                                                     self._BALANCE, self._END)
+        assert dropped == sum(1 for t in point.trades if t.ticker_a == "SA") > 0
+        assert [t.ticker_a for t in kept.trades] == [
+            t.ticker_a for t in point.trades if t.ticker_a != "SA"]
+        pd.testing.assert_frame_equal(
+            kept.equity_df, backtester._build_equity_curve(kept.trades, self._START,
+                                                           self._BALANCE, end_date=self._END))
+        # Every other field is the replay's own, and the replay is not edited
+        assert (kept.k, kept.size_cap, kept.spread_band) == (
+            point.k, point.size_cap, point.spread_band)
+        assert len(point.trades) == len(kept.trades) + dropped
+        # A tag tied to its category drops that tag alone
+        keeps = config.trade_filter_for((), ("Sports · Basketball",))
+        kept, dropped = backtester._without_excluded(point, keeps, listing, self._START,
+                                                     self._BALANCE, self._END)
+        assert {t.ticker_a for t in kept.trades} == {"SA"} and dropped > 0
+
+    def test_nothing_excluded_returns_the_replay_itself(self):
+        point = TestPerCategoryKSimulation()._sim(TestPerCategoryKSimulation._rebalanced(),
+                                                  k=0.80)
+        kept, dropped = backtester._without_excluded(point, None, {}, self._START,
+                                                     self._BALANCE, self._END)
+        assert kept is point and dropped == 0
+        # A filter that drops nothing keeps the replay too
+        keeps = config.trade_filter_for(("Weather",), ())
+        kept, dropped = backtester._without_excluded(point, keeps, {}, self._START,
+                                                     self._BALANCE, self._END)
+        assert kept is point and dropped == 0
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestModelReplays:
+    """backtester._model_replays: every trained kind and the saved settings,
+    each replayed from the first day of each tested month ("From" month) to
+    the last day of data with nothing held and the sweep's starting balance,
+    on the pairs the 14-day settlement rule keeps, the saved exclusions
+    applied after.
+
+    The fixture: K (YES KA / NO KB, "by February 10" and "by March 10")
+    qualifies on Monday 1 (01-05) and on 02-02; S (YES SA / NO SB, "by March
+    1" and "by March 25") on Monday 1 and on 02-09. The data runs through
+    03-31, so K is kept (03-10 + 14 days = 03-24) and S is set aside
+    (03-25 + 14 days = 04-08). Both pay out a win. The months tested are
+    January and February; the models are Logit (0.85 on every pair and day)
+    and XGBoost (0.90)."""
+
+    _START = date(2026, 1, 1)
+    _THROUGH = date(2026, 3, 31)
+    _JAN, _FEB = date(2026, 1, 1), date(2026, 2, 1)
+    _BALANCE = 10_000.0
+    _P = {"logit": 0.85, "xgboost": 0.90}
+
+    @staticmethod
+    def _records() -> list[dict]:
+        """K and S, unquoted (every trade valued at cost until it pays out)."""
+        k = _ladder_record(
+            _deadline_market("KA", "EVK-1", "k", date(2026, 2, 10), "2026-02-10"),
+            _deadline_market("KB", "EVK-2", "k", date(2026, 3, 10), "2026-03-10"), "k",
+            [_LADDER_M1, date(2026, 2, 2)])
+        s = _ladder_record(
+            _deadline_market("SA", "EVS-1", "s", date(2026, 3, 1), "2026-03-01"),
+            _deadline_market("SB", "EVS-2", "s", date(2026, 3, 25), "2026-03-25"), "s",
+            [_LADDER_M1, date(2026, 2, 9)])
+        return [k, s]
+
+    def _run(self, monkeypatch, *, kinds=("xgboost", "logit")) -> SimpleNamespace:
+        """
+        A training run of these kinds, its forecasts file's rows stubbed.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+            kinds (tuple[str, ...]): The kinds trained.
+
+        Returns:
+            SimpleNamespace: The run's fields _model_replays reads.
+        """
+        from kalshi_betting import model_lab
+        monkeypatch.setattr(model_lab, "daily_forecasts", lambda _file, kind: _forecast_rows(
+            {("KA", "KB"): self._P[kind], ("SA", "SB"): self._P[kind]},
+            end=self._THROUGH))
+        pins = [make_model_pin(kind) for kind in kinds]
+        return SimpleNamespace(
+            predictions_file="predictions.sqlite", first_month=self._JAN,
+            data_through=self._THROUGH, tested_months=(self._JAN, self._FEB),
+            final_models=tuple((pin.kind, pin.file, pin.digest, "2026-12-16T09:30:00Z",
+                                self._THROUGH) for pin in pins))
+
+    @staticmethod
+    def _saved(**changes) -> config.LiveSettings:
+        """Saved settings at k 0.75, band 0-1, tier floors off, a 20% cap, with these changes."""
+        return dc_replace(config.live_settings(), **{
+            "tier_floors": False, "spread_band": (0.0, 1.0), "interval_discount": 0.75,
+            "size_cap": 0.20, **changes})
+
+    def _replays(self, monkeypatch, saved, *, records=None, listing=None, **kw):
+        """_model_replays on the fixture, the saved settings handed in as read on 12-17."""
+        records = self._records() if records is None else records
+        rule = backtester._saved_rule(saved, date(2026, 12, 17), 0.20)
+        return backtester._model_replays(
+            kw.pop("model_run", None) or self._run(monkeypatch), entries=records, saved=rule,
+            saved_entries=records if rule.name is not None else None,
+            start_date=kw.pop("start_date", self._START), initial_balance=self._BALANCE,
+            run_k=0.80, series_categories=listing, **kw)
+
+    def test_every_column_is_replayed_from_each_month_on_the_pairs_kept(self, monkeypatch):
+        out = self._replays(monkeypatch, self._saved())
+        assert out.months == (self._JAN, self._FEB) and out.data_through == self._THROUGH
+        assert out.columns == ("Logit", "XGBoost", "Band 0–100% · k 0.75")
+        assert out.saved.name == "Band 0–100% · k 0.75" and out.day_tables is None
+        bought = {self._JAN: _LADDER_M1, self._FEB: date(2026, 2, 2)}
+        for month in out.months:
+            row = out.replays[month]
+            assert set(row) == set(out.columns)
+            assert len({id(point) for point in row.values()}) == len(out.columns)
+            for column, point in row.items():
+                # K alone, bought on the month's first qualifying Monday
+                assert [(t.ticker_a, t.entry_date) for t in point.trades
+                        if not t.add_on] == [("KA", bought[month])], column
+                assert all(month <= t.entry_date <= self._THROUGH for t in point.trades)
+                # One row a day from the day before the month to the last day
+                # of data, starting from the sweep's starting balance
+                curve = point.equity_df
+                assert list(curve["date"]) == _every_day(month - timedelta(days=1),
+                                                         self._THROUGH)
+                assert curve["portfolio_value"].iloc[0] == self._BALANCE
+            # Each model's trades at its forecast; the saved settings' at k 0.75
+            for kind, name in (("logit", "Logit"), ("xgboost", "XGBoost")):
+                (trade,) = row[name].trades
+                assert _priced_at(trade) == pytest.approx(self._P[kind], abs=1e-12)
+            assert row["Band 0–100% · k 0.75"].trades[0].interval_discount == 0.75
+            assert out.trades_excluded[month] == dict.fromkeys(out.columns, 0)
+        # S is set aside in every month, and the saved settings would have
+        # bought it once in each
+        assert out.set_aside_pairs == {self._JAN: 1, self._FEB: 1}
+        assert out.saved_trades_set_aside == {self._JAN: 1, self._FEB: 1}
+
+    def test_the_replay_is_the_walk_from_the_month_with_the_kept_settings(self, monkeypatch):
+        saved = self._saved(rebalance=True, rebalance_wait_days=3, size_cap=0.30)
+        out = self._replays(monkeypatch, saved)
+        (k_record, _s) = self._records()
+        options = backtester._model_replay_options(out.saved.kept, 0.80)
+        assert options["add_to_held"] is options["trim_to_kelly"] is True
+        assert (options["size_cap"], options["rebalance_wait_days"]) == (0.30, 3)
+        for month in out.months:
+            fresh = backtester._simulate_at_discount(
+                backtester._entries_from([k_record], month, through=self._THROUGH), month,
+                self._BALANCE, end_date=self._THROUGH, quiet=True,
+                model=_lookup(_forecast_rows({("KA", "KB"): 0.90, ("SA", "SB"): 0.90},
+                                             end=self._THROUGH)), **options)
+            got = out.replays[month]["XGBoost"]
+            assert [astuple(t) for t in got.trades] == [astuple(t) for t in fresh.trades]
+            pd.testing.assert_frame_equal(got.equity_df, fresh.equity_df, check_exact=True)
+            assert got.size_cap == 0.30 and got.k == 0.80
+
+    def test_the_saved_exclusions_drop_trades_from_every_column(self, monkeypatch):
+        listing = {historical.series_ticker("EVK-1"): ("Economics", ()),
+                   historical.series_ticker("EVS-1"): ("Sports", ())}
+        out = self._replays(monkeypatch, self._saved(exclude_categories=("Economics",)),
+                            listing=listing)
+        for month in out.months:
+            assert out.trades_excluded[month] == dict.fromkeys(out.columns, 1)
+            for point in out.replays[month].values():
+                assert point.trades == []
+                assert set(point.equity_df["portfolio_value"]) == {self._BALANCE}
+        # The set-aside S trades are counted after the exclusions too (Sports
+        # is kept); with Sports excluded as well, none is left to count
+        assert out.saved_trades_set_aside == {self._JAN: 1, self._FEB: 1}
+        out = self._replays(monkeypatch, self._saved(exclude_categories=("Economics", "Sports")),
+                            listing=listing)
+        assert out.saved_trades_set_aside == {self._JAN: 0, self._FEB: 0}
+
+    def test_saved_model_mode_has_no_column_of_its_own(self, monkeypatch):
+        saved = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                           model=make_model_pin("logit"))
+        out = self._replays(monkeypatch, saved)
+        assert out.columns == ("Logit", "XGBoost")
+        assert (out.saved.name, out.saved.model_kind) == (None, "logit")
+        assert out.saved_trades_set_aside == {self._JAN: None, self._FEB: None}
+
+    def test_with_nothing_saved_every_column_keeps_the_run_s_own(self, monkeypatch):
+        out = self._replays(monkeypatch, None, model_run=self._run(monkeypatch,
+                                                                   kinds=("xgboost",)))
+        assert out.columns == ("XGBoost",)
+        assert out.saved.kept["source"] == "the run's own"
+        assert out.replays[self._JAN]["XGBoost"].size_cap == 0.20
+
+    def test_per_category_k_saved_replays_with_each_day_s_table(self, monkeypatch):
+        table = make_k_table(0.6, categories=("Economics",))
+        built = []
+
+        def day_tables(entries, series_categories, *, start_date, last_day):
+            """One table for every day, recording what it was built from."""
+            built.append((len(entries), start_date, last_day))
+            return (), SimpleNamespace(all_time=table, table_on=lambda day: table)
+
+        monkeypatch.setattr(backtester, "_category_k_day_tables", day_tables)
+        listing = _filed_under(self._records())
+        saved = dc_replace(config.live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
+                           category_k=make_k_table(0.4, categories=("Economics",)),
+                           size_cap=0.20)
+        out = self._replays(monkeypatch, saved, listing=listing)
+        assert built == [(2, self._START, self._THROUGH)]
+        assert out.columns[-1] == "Per-category k" and out.day_tables.all_time is table
+        (trade,) = out.replays[self._JAN]["Per-category k"].trades
+        # Sized at the walk-forward table's k, never the saved table's
+        assert (trade.interval_discount, trade.kalshi_category) == (0.6, "Economics")
+
+    def test_per_category_k_with_no_table_keeps_no_results(self, monkeypatch, caplog):
+        # With no table the saved settings' column can be neither replayed
+        # nor scored, and results without it would say nothing was saved and
+        # run every model column without the saved cap, rebalancing and
+        # exclusions: no replay runs and nothing is kept
+        saved = dc_replace(config.live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
+                           category_k=make_k_table(0.4), size_cap=0.10, rebalance=True)
+        walked = []
+        monkeypatch.setattr(backtester, "_simulate_at_discount",
+                            lambda *a, **kw: walked.append(kw))
+        with caplog.at_level(logging.WARNING):
+            out = self._replays(monkeypatch, saved, listing=None)
+        assert out is None and walked == []
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+            "Models tab: the saved settings (per-category k) cannot be replayed: no "
+            "per-category k table could be built (the category listing was not read, or no "
+            "candidate had a band and a settlement day), so this run keeps no model results"]
+        # ... and the results built from such replays are None, where a
+        # training failure's still name the saved settings and their kept values
+        rule = backtester._saved_rule(saved, date(2026, 12, 17), 0.20)
+        common = {"saved": rule, "entries": self._records(), "saved_entries": self._records(),
+                  "start_date": self._START, "initial_balance": self._BALANCE, "run_k": 0.80,
+                  "series_categories": None}
+        assert backtester._model_results(self._run(monkeypatch), **common) is None
+        failed = backtester._model_results("training failed", **common)
+        assert (failed.saved_name, failed.saved_read_on) == ("Per-category k", date(2026, 12, 17))
+        assert (failed.kept_settings["size_cap"], failed.kept_settings["rebalance"],
+                failed.kept_settings["source"]) == (0.10, True, "saved live defaults")
+
+    def test_a_month_before_the_sweep_s_start_is_named(self, monkeypatch, caplog):
+        with caplog.at_level(logging.INFO):
+            self._replays(monkeypatch, self._saved(), start_date=date(2026, 1, 15))
+        assert ("Models tab: the From month(s) 2026-01 begin before this run's start date "
+                "2026-01-15; their replays hold no trade before it, as the backtest has no "
+                "entry before it") in caplog.text
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            self._replays(monkeypatch, self._saved())
+        assert "begin before this run's start date" not in caplog.text
+        # One line per From month, and one forecast line per model replay
+        assert [r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("Models tab: From ")] == [
+            "Models tab: From 2026-01: 1 pair(s) kept and 1 set aside by the 14-day "
+            "settlement rule; replaying 3 column(s) to 2026-03-31",
+            "Models tab: From 2026-02: 1 pair(s) kept and 1 set aside by the 14-day "
+            "settlement rule; replaying 3 column(s) to 2026-03-31"]
+        assert len(_miss_lines(caplog)) == 4
+
+    @pytest.mark.parametrize("model_run, wanted", [
+        (None, False), ("training failed: no data", False),
+        (SimpleNamespace(predictions_file=None, first_month=None, data_through=None,
+                         final_models=(), tested_months=()), False),
+        (SimpleNamespace(predictions_file="p", first_month=date(2026, 1, 1),
+                         data_through=date(2026, 3, 1), final_models=(),
+                         tested_months=(date(2026, 1, 1),)), False),
+        (SimpleNamespace(predictions_file="p", first_month=date(2026, 1, 1),
+                         data_through=date(2026, 3, 1), final_models=(("logit",),),
+                         tested_months=(date(2026, 1, 1),)), True),
+    ], ids=["none", "a failure", "nothing tested", "nothing trained", "trained"])
+    def test_replays_run_only_for_a_training_run_with_forecasts(self, model_run, wanted):
+        assert backtester._replays_wanted(model_run) is wanted
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestSweepModelReplays:
+    """run_backtest_sweep(model_run=...) replays the models after the run's
+    own families, on the entries model mode's rules find, and changes no
+    other result; with model_run None no model work runs at all.
+    TestRunBacktestSweep's fixture (EA/EB, "by February 1" and "by February
+    14", Monday 1 only), with the data through 03-01."""
+
+    _THROUGH = date(2026, 3, 1)
+
+    # EA/EB's two scored hours: Monday 1's checkpoint (17:00 UTC, 9am
+    # Pacific) and the Wednesday after, each with the same four asks
+    _MONDAY_HOUR = _hour(_LADDER_M1, 17)
+    _HOURS = ((_MONDAY_HOUR, 0.9), (_hour(date(2026, 1, 7), 12), 0.8))
+
+    def _model_run(self, monkeypatch, through: date | None = None):
+        """
+        An XGBoost training run tested on January, its forecasts file's rows stubbed.
+
+        Its daily forecasts are 0.9 for EA/EB every day; its scored hours
+        are _HOURS (paid, break-even $0.72, asks 0.30 / 0.70 / 0.60 / 0.40).
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+            through (date | None): The last day of data (None: _THROUGH).
+
+        Returns:
+            model_lab.TrainingRun: The run.
+        """
+        from kalshi_betting import model_lab
+        through = self._THROUGH if through is None else through
+        monkeypatch.setattr(model_lab, "daily_forecasts", lambda _file, kind: _forecast_rows(
+            {("EA", "EB"): 0.9}, end=through))
+        _stub_scored(monkeypatch, {"xgboost": [
+            ("EA", "EB", moment, p, 1, 0.72, "EA-EVENT", (0.30, 0.70, 0.60, 0.40))
+            for moment, p in self._HOURS]}, {self._MONDAY_HOUR})
+        return _training_run(("xgboost",), (date(2026, 1, 1),), through)
+
+    def _spied(self, monkeypatch) -> list:
+        """Record every _model_replays call's keywords and result."""
+        calls = []
+        real = backtester._model_replays
+
+        def spy(model_run, **kw):
+            calls.append((kw, real(model_run, **kw)))
+            return calls[-1][1]
+
+        monkeypatch.setattr(backtester, "_model_replays", spy)
+        return calls
+
+    @staticmethod
+    def _same_sweep(a, b) -> None:
+        """Two sweeps hold the same results: every point's trades and curve, and the rest."""
+        for left, right in zip([a.primary, *a.points, *a.scenarios],
+                               [b.primary, *b.points, *b.scenarios], strict=True):
+            assert [astuple(t) for t in left.trades] == [astuple(t) for t in right.trades]
+            pd.testing.assert_frame_equal(left.equity_df, right.equity_df, check_exact=True)
+        for name in ("calibration", "label_coverage", "calibrations_by_band", "split_date",
+                     "live_rebalance", "live_size_cap", "live_model", "category_k"):
+            assert getattr(a, name) == getattr(b, name), name
+
+    def test_no_model_run_runs_no_model_work(self, monkeypatch):
+        calls = self._spied(monkeypatch)
+        result = TestRunBacktestSweep()._sweep(monkeypatch)
+        assert calls == [] and result.models is None
+
+    def test_a_model_run_replays_the_models_and_changes_nothing_else(self, monkeypatch, caplog):
+        plain = TestRunBacktestSweep()._sweep(monkeypatch)
+        calls = self._spied(monkeypatch)
+        with caplog.at_level(logging.INFO):
+            result = TestRunBacktestSweep()._sweep(monkeypatch,
+                                                   model_run=self._model_run(monkeypatch))
+        self._same_sweep(plain, result)
+        ((kw, out),) = calls
+        # The entries model mode's rules find: EA/EB, its quotes attached
+        assert [rec["entry"]["mA"]["ticker"] for rec in kw["entries"]] == ["EA"]
+        assert kw["entries"][0]["leg_quotes"]
+        assert kw["run_k"] == result.primary.k and kw["initial_balance"] == 10_000.0
+        # Nothing saved: every column keeps the run's own values
+        assert kw["saved"].kept["source"] == "the run's own" and kw["saved_entries"] is None
+        assert out.columns == ("XGBoost",)
+        (trade,) = out.replays[date(2026, 1, 1)]["XGBoost"].trades
+        assert (trade.ticker_a, trade.entry_date) == ("EA", _LADDER_M1)
+        assert _priced_at(trade) == pytest.approx(0.9, abs=1e-12)
+        assert ("Models tab: replayed 1 From month(s) x 1 column(s) (XGBoost) to 2026-03-01"
+                in caplog.text)
+        # ... and laid out in the results the sweep keeps, which keep their layout
+        models = result.models
+        assert backtester.model_results_problems(models) == []
+        assert list(models.views) == [(date(2026, 1, 1), "all"), (date(2026, 1, 1), "monday")]
+        for view in models.views.values():
+            assert view.replays["XGBoost"] is out.replays[date(2026, 1, 1)]["XGBoost"]
+        assert (models.views[(date(2026, 1, 1), "all")].rows,
+                models.views[(date(2026, 1, 1), "monday")].rows) == (2, 1)
+        assert models.kept_settings == kw["saved"].kept and models.saved_name is None
+
+    def test_a_training_failure_runs_no_replay(self, monkeypatch):
+        calls = self._spied(monkeypatch)
+        result = TestRunBacktestSweep()._sweep(monkeypatch, model_run="training failed")
+        assert calls == []
+        # The results hold the saved settings and the reason alone
+        assert backtester.model_results_problems(result.models) == []
+        assert result.models.views == {} and result.models.final_models == ()
+        assert result.models.not_trained == dict.fromkeys(config.MODEL_KINDS, "training failed")
+
+    def test_results_that_break_their_layout_are_not_kept(self, monkeypatch, caplog):
+        monkeypatch.setattr(backtester, "model_results_problems", lambda results: [
+            "views: one problem", "replays: another"])
+        with caplog.at_level(logging.WARNING):
+            result = TestRunBacktestSweep()._sweep(monkeypatch,
+                                                   model_run=self._model_run(monkeypatch))
+        assert result.models is None
+        assert ("Models tab: the model results break their layout, so this run keeps none: "
+                "views: one problem; replays: another") in caplog.text
+
+    def test_the_sweep_with_the_results_pickles_naming_no_config_class(self, monkeypatch):
+        # The saved settings are pinned to config's own (a column of their
+        # own), whose LiveSettings the replays read; the pickled sweep still
+        # names no class of config.py
+        from .test_model_results import _globals_loaded, _globals_named
+        saved = config.live_settings()
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        result = TestRunBacktestSweep()._sweep(monkeypatch,
+                                               model_run=self._model_run(monkeypatch))
+        assert result.models.saved_name == "Band 0–100% · k 0.75"
+        data = pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL)
+        named = _globals_named(data)
+        assert named == _globals_loaded(data)
+        assert {("kalshi_betting.backtester", "ModelResults"),
+                ("kalshi_betting.backtester", "ModelView")} <= named
+        assert not any(module.startswith("kalshi_betting.config") for module, _ in named)
+        loaded = pickle.loads(data)
+        assert backtester.model_results_problems(loaded.models) == []
+        assert (loaded.models.views[(date(2026, 1, 1), "all")].replays["XGBoost"]
+                is loaded.models.views[(date(2026, 1, 1), "monday")].replays["XGBoost"])
+
+    def test_the_saved_column_counts_its_trades_in_pairs_set_aside(self, monkeypatch):
+        # With the data through 02-20, EA/EB ("by February 14" + 14 days =
+        # 02-28) is set aside: no column trades it, and the saved settings'
+        # replay without the rule counts the run's own trade in it
+        saved = config.live_settings()
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        calls = self._spied(monkeypatch)
+        result = TestRunBacktestSweep()._sweep(
+            monkeypatch, model_run=self._model_run(monkeypatch, through=date(2026, 2, 20)))
+        ((_kw, out),) = calls
+        assert all(not point.trades for point in out.replays[date(2026, 1, 1)].values())
+        for row_set in config.MODEL_ROW_SETS:
+            view = result.models.views[(date(2026, 1, 1), row_set)]
+            assert (view.set_aside_pairs, view.saved_trades_set_aside) == (
+                1, len(result.primary.trades))
+        assert len(result.primary.trades) == 1
+
+    def test_saved_settings_that_rebalance_give_every_entry_daily_quotes(self, monkeypatch):
+        # The saved settings are read before the quotes are built, so the
+        # replays walk every day; with no model run the quotes stay weekly
+        saved = dc_replace(config.live_settings(), rebalance=True)
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        daily = []
+        real = backtester._attach_leg_quotes
+
+        def attach(*args, **kw):
+            daily.append(kw["daily"])
+            return real(*args, **kw)
+
+        monkeypatch.setattr(backtester, "_attach_leg_quotes", attach)
+        TestRunBacktestSweep()._sweep(monkeypatch)
+        calls = self._spied(monkeypatch)
+        TestRunBacktestSweep()._sweep(monkeypatch, model_run=self._model_run(monkeypatch))
+        assert daily == [False, True]
+        ((kw, out),) = calls
+        assert kw["saved"].kept["rebalance"] is True
+        assert {q.checkpoint_days for rec in kw["entries"]
+                for q in rec["leg_quotes"].values()} == {1}
+
+    def test_the_saved_replay_over_the_whole_run_is_the_backtest_tab_s_scenario(
+            self, monkeypatch):
+        # The saved settings are the run's own rule (pre_toggle_defaults' tier
+        # floors on, band 0-1, k 0.75, a 20% cap): their replay from the
+        # run's start, without the 14-day rule, is the run's own result
+        saved = config.live_settings()
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        calls = self._spied(monkeypatch)
+        result = TestRunBacktestSweep()._sweep(monkeypatch,
+                                               model_run=self._model_run(monkeypatch))
+        ((kw, out),) = calls
+        assert out.columns == ("XGBoost", "Band 0–100% · k 0.75")
+        whole = backtester._simulate_at_discount(
+            kw["saved_entries"], date(2026, 1, 1), 10_000.0,
+            end_date=backtester._curve_end_date(result.primary),
+            **backtester._saved_replay_options(saved, None))
+        assert result.primary.trades
+        assert [astuple(t) for t in whole.trades] == [astuple(t) for t in result.primary.trades]
+        pd.testing.assert_frame_equal(whole.equity_df, result.primary.equity_df,
+                                      check_exact=True)
+        # ... and so are the trades of the replay that counts the saved
+        # settings' trades in pairs set aside: the same walk from the From
+        # month's first day (here the run's start) to the last day of data
+        counted = backtester._saved_replay(
+            backtester._entries_from(kw["saved_entries"], date(2026, 1, 1),
+                                     through=self._THROUGH),
+            date(2026, 1, 1), 10_000.0, self._THROUGH,
+            backtester._saved_replay_options(saved, None), series_categories=None)
+        assert [astuple(t) for t in counted.trades] == [
+            astuple(t) for t in result.primary.trades]
+
+    @pytest.mark.parametrize("family", ["rebalance", "tier floors off", "skip if closing within"])
+    def test_the_saved_replay_is_each_family_s_scenario(self, monkeypatch, family):
+        # The saved replay's walk keywords (_saved_replay_options) are built
+        # apart from the families' own: for saved settings that rebalance,
+        # that trade with the tier floors off, or that skip markets closing
+        # within 7 days, the replay over the whole run, without the 14-day
+        # rule, is that family's scenario at the saved band, k and size cap
+        changes, families = {
+            "rebalance": ({"rebalance": True}, {"rebalance_sweep": True}),
+            "tier floors off": ({"tier_floors": False},
+                                {"band_sweep": True, "tier_off_sweep": True}),
+            "skip if closing within": ({"buy_min_days_to_close": 7}, {"close_sweep": True}),
+        }[family]
+        saved = dc_replace(config.live_settings(), **changes)
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        calls = self._spied(monkeypatch)
+        result = TestRunBacktestSweep()._sweep(monkeypatch,
+                                               model_run=self._model_run(monkeypatch), **families)
+        ((kw, out),) = calls
+        assert out.saved.settings is saved
+        band, k, cap = saved.spread_band, saved.interval_discount, saved.size_cap
+        if family == "rebalance":
+            assert saved.rebalance_wait_days == result.rebalance_sweep.base_wait
+            scenario = result.rebalance_sweep.sweep().cell(band, k)[cap]["all"]
+        elif family == "tier floors off":
+            [scenario] = [point for point in result.tier_off_scenarios
+                          if (point.spread_band, point.k, point.population) == (band, k, "all")]
+            assert scenario.size_cap == cap and scenario.tier_floors is False
+        else:
+            scenario = result.close_sweep.cell(7, band, k)[cap]["all"]
+        whole = backtester._simulate_at_discount(
+            kw["saved_entries"], date(2026, 1, 1), 10_000.0,
+            end_date=backtester._curve_end_date(scenario),
+            **backtester._saved_replay_options(saved, None))
+        assert scenario.trades
+        assert [astuple(t) for t in whole.trades] == [astuple(t) for t in scenario.trades]
+        pd.testing.assert_frame_equal(whole.equity_df, scenario.equity_df, check_exact=True)
+
+    def test_daily_quotes_for_the_replays_change_no_other_figure(self, monkeypatch):
+        # Saved settings that rebalance give every entry daily quotes (above)
+        # on a run with neither the Rebalance family nor per-category k: every
+        # other result still holds the same trades and curves, only each
+        # trade's stored quotes are on the daily grid, which reads the same on
+        # every Monday (as with the Rebalance family, TestRebalanceSweep)
+        saved = dc_replace(config.live_settings(), rebalance=True)
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        families = {"band_sweep": True, "tier_off_sweep": True}
+        plain = TestRunBacktestSweep()._sweep(monkeypatch, **families)
+        result = TestRunBacktestSweep()._sweep(monkeypatch,
+                                               model_run=self._model_run(monkeypatch), **families)
+        assert result.models is not None
+
+        def figures(point) -> list:
+            """Every field of every trade but its stored quotes."""
+            return [tuple(getattr(t, f.name) for f in fields(t) if f.name != "marks")
+                    for t in point.trades]
+
+        def grids(point) -> set:
+            """The checkpoint grids (7 weekly, 1 daily) of a point's trades' quotes."""
+            return {quotes.checkpoint_days for t in point.trades if t.marks
+                    for quotes in t.marks}
+
+        points = [(a, b) for a, b in zip(
+            [plain.primary, *plain.points, *plain.scenarios, *plain.tier_off_scenarios],
+            [result.primary, *result.points, *result.scenarios, *result.tier_off_scenarios],
+            strict=True)]
+        assert len(points) > 2 and plain.primary.trades
+        for left, right in points:
+            assert figures(left) == figures(right)
+            pd.testing.assert_frame_equal(left.equity_df, right.equity_df, check_exact=True)
+        assert (grids(plain.primary), grids(result.primary)) == ({7}, {1})
+        for name in ("calibration", "label_coverage", "calibrations_by_band", "split_date"):
+            assert getattr(plain, name) == getattr(result, name), name
+
+    def test_a_window_with_no_monday_still_keeps_the_results(self, monkeypatch):
+        # A window too short to hold a Monday checkpoint has no entry to
+        # replay (the feasibility check's None, stubbed here so the clock
+        # the layout check reads stays the real one): a training failure
+        # still names its reason and the saved settings, and a training run
+        # keeps its scores and tables beside replays that hold no trade
+        monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
+
+        def sweep(**kw):
+            """The infeasible window's sweep, from 2026-01-01 with $10,000."""
+            return run_backtest_sweep(hist_client=MagicMock(), live_client=MagicMock(),
+                                      start_date=date(2026, 1, 1), initial_balance=10_000.0,
+                                      sweep=False, **kw)
+
+        failed = sweep(model_run="training failed").models
+        assert backtester.model_results_problems(failed) == []
+        assert failed.views == {} and failed.kept_settings["source"] == "the run's own"
+        assert failed.not_trained == dict.fromkeys(config.MODEL_KINDS, "training failed")
+        result = sweep(model_run=self._model_run(monkeypatch))
+        models = result.models
+        assert backtester.model_results_problems(models) == []
+        assert list(models.views) == [(date(2026, 1, 1), "all"), (date(2026, 1, 1), "monday")]
+        for view in models.views.values():
+            assert set(view.replays) == {"XGBoost"}
+            assert all(not point.trades for point in view.replays.values())
+        assert models.views[(date(2026, 1, 1), "all")].rows == 2
+        assert result.primary.trades == [] and sweep().models is None
+
+
+def _two_k_table(category_k: float, band_k: float) -> config.KTable:
+    """
+    A per-category k table whose Economics cells hold one k and whose bands (every category together) another.
+
+    Args:
+        category_k (float): The k of every Economics cell.
+        band_k (float): The k of every band's cell and of the whole table.
+
+    Returns:
+        config.KTable: The table.
+    """
+    def cell(k: float, count: int) -> config.KCell:
+        """One cell that measured k on count candidates, using its own k."""
+        return config.KCell(count=count, measured=k, k=k, source="own")
+
+    return config.KTable(
+        cells=(("Economics", (cell(category_k, 40),) * config.CATEGORY_K_BAND_COUNT),),
+        bands=(cell(band_k, 100),) * config.CATEGORY_K_BAND_COUNT, overall=cell(band_k, 500),
+        min_count=12.0, built_from="test table")
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestModelResults:
+    """backtester._model_results lays the Models tab's replays out beside
+    their forecast scores in a ModelResults that keeps its layout, and keeps
+    the saved settings alone for a training failure or a run with nothing
+    to replay.
+
+    The replays are TestModelReplays' (K kept, S set aside; January and
+    February tested; data through 03-31). The forecasts file's scored hours
+    (stubbed) are K's (KA/KB, event group "EVK-1", paid $1, asks 0.20 /
+    0.80 / 0.60 / 0.40: a mid spread of $0.40) on 01-05, 01-14, 02-02 and
+    02-20, and those of three pairs the entries do not hold: Q's (QA/QB,
+    group "EVD-1", paid $0, asks 0.05 / 0.99 / 0.30 / 0.72: A with no YES
+    bid, a mid spread of $0.26) on 01-20 and 02-09, R's (group "EVC-1",
+    paid $1, a mid spread of $0.28) on 01-12 and 02-16, and T's (group
+    "EVB-1", paid $0, a mid spread of $0.195) on 01-26 and 02-23. The
+    Monday checkpoint hours (17:00 UTC, 9am Pacific) are 01-05, 01-12,
+    01-26, 02-02, 02-09 and 02-16. The groups' names sort the other way
+    from the order they are read in, so the scores' ranges show whether
+    groups are numbered by name."""
+
+    _JAN, _FEB = TestModelReplays._JAN, TestModelReplays._FEB
+    _THROUGH = TestModelReplays._THROUGH
+    _BALANCE = TestModelReplays._BALANCE
+    _K_ASKS = (0.20, 0.80, 0.60, 0.40)
+    _Q_ASKS = (0.05, 0.99, 0.30, 0.72)
+    _R_ASKS = (0.10, 0.88, 0.40, 0.62)
+    _T_ASKS = (0.15, 0.85, 0.35, 0.66)
+    # (ticker A, ticker B, hour, logit's forecast, xgboost's, paid,
+    # break-even, group, asks)
+    _HOURS = (
+        ("KA", "KB", _hour(date(2026, 1, 5), 17), 0.85, 0.90, 1, 0.62, "EVK-1", _K_ASKS),
+        ("KA", "KB", _hour(date(2026, 1, 14), 3), 0.55, 0.65, 1, 0.62, "EVK-1", _K_ASKS),
+        ("KA", "KB", _hour(date(2026, 2, 2), 17), 0.75, 0.95, 1, 0.62, "EVK-1", _K_ASKS),
+        ("KA", "KB", _hour(date(2026, 2, 20), 8), 0.70, 0.60, 1, 0.62, "EVK-1", _K_ASKS),
+        ("QA", "QB", _hour(date(2026, 1, 20), 10), 0.60, 0.70, 0, 0.79, "EVD-1", _Q_ASKS),
+        ("QA", "QB", _hour(date(2026, 2, 9), 17), 0.82, 0.40, 0, 0.79, "EVD-1", _Q_ASKS),
+        ("RA", "RB", _hour(date(2026, 1, 12), 17), 0.78, 0.88, 1, 0.74, "EVC-1", _R_ASKS),
+        ("RA", "RB", _hour(date(2026, 2, 16), 17), 0.66, 0.91, 1, 0.74, "EVC-1", _R_ASKS),
+        ("TA", "TB", _hour(date(2026, 1, 26), 17), 0.90, 0.35, 0, 0.83, "EVB-1", _T_ASKS),
+        ("TA", "TB", _hour(date(2026, 2, 23), 2), 0.45, 0.50, 0, 0.83, "EVB-1", _T_ASKS),
+    )
+    _MONDAYS = {_hour(day, 17) for day in (date(2026, 1, 5), date(2026, 1, 12),
+                                            date(2026, 1, 26), date(2026, 2, 2),
+                                            date(2026, 2, 9), date(2026, 2, 16))}
+
+    def _run(self, monkeypatch, kinds=("xgboost", "logit"), **changes):
+        """
+        A training run of these kinds on January and February, its forecasts file stubbed.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+            kinds (tuple[str, ...]): The kinds trained.
+            **changes: TrainingRun fields to change.
+
+        Returns:
+            model_lab.TrainingRun: The run.
+        """
+        from kalshi_betting import model_lab
+        place = {"logit": 3, "xgboost": 4}
+        monkeypatch.setattr(model_lab, "daily_forecasts", lambda _file, kind: _forecast_rows(
+            {("KA", "KB"): TestModelReplays._P[kind], ("SA", "SB"): TestModelReplays._P[kind]},
+            end=self._THROUGH))
+        _stub_scored(monkeypatch, {kind: [(h[0], h[1], h[2], h[place[kind]], *h[5:])
+                                          for h in self._HOURS] for kind in place},
+                     self._MONDAYS)
+        return dc_replace(_training_run(kinds, (self._JAN, self._FEB), self._THROUGH),
+                          **changes)
+
+    def _results(self, monkeypatch, saved, *, model_run=None, listing=None):
+        """_model_results on the fixture, the saved settings read on 12-17."""
+        rule = backtester._saved_rule(saved, date(2026, 12, 17), 0.20)
+        records = TestModelReplays._records()
+        return backtester._model_results(
+            self._run(monkeypatch) if model_run is None else model_run, saved=rule,
+            entries=records, saved_entries=records if rule.name is not None else None,
+            start_date=self._JAN, initial_balance=self._BALANCE, run_k=0.80,
+            series_categories=listing)
+
+    def _expected(self, column_p: np.ndarray, start: date, row_set: str) -> dict:
+        """forecast_metrics on the fixture's hours from start on, groups named, at MODEL_SEED."""
+        from kalshi_betting import model_lab
+        rows = sorted(self._HOURS, key=lambda h: (h[0], h[1], h[2]))
+        keep = np.array([h[2] >= backtester._day_start_ts(start)
+                         and (row_set == "all" or h[2] in self._MONDAYS) for h in rows])
+        p = np.asarray(column_p, dtype=np.float64)[keep]
+        be = np.array([h[6] for h in rows])[keep]
+        return model_lab.forecast_metrics(
+            p, np.array([h[5] for h in rows])[keep], model_lab.would_buy(p, be),
+            np.array([h[7] for h in rows], dtype=object)[keep], seed=config.MODEL_SEED)
+
+    def test_the_results_lay_the_replays_beside_their_scores(self, monkeypatch, caplog):
+        saved = TestModelReplays._saved()
+        with caplog.at_level(logging.INFO):
+            results = self._results(monkeypatch, saved)
+        assert backtester.model_results_problems(results) == []
+        columns = ("Logit", "XGBoost", "Band 0–100% · k 0.75")
+        assert (results.saved_name, results.saved_model_kind, results.saved_read_on) == (
+            columns[-1], None, date(2026, 12, 17))
+        assert results.kept_settings["source"] == "saved live defaults"
+        assert list(results.views) == [(self._JAN, "all"), (self._JAN, "monday"),
+                                       (self._FEB, "all"), (self._FEB, "monday")]
+        # The training run's own tables, as it filled them
+        run = self._run(monkeypatch)
+        for name in ("entry_check", "calibration", "importance", "history", "settle_dropped",
+                     "first_month", "data_through", "trained_at", "final_models",
+                     "not_trained"):
+            assert getattr(results, name) == getattr(run, name), name
+        assert results.cap_replays is None and results.held_rebalance is None
+        rows = sorted(self._HOURS, key=lambda h: (h[0], h[1], h[2]))
+        # The saved settings' forecast: 1 - 0.75 x the mid spread of each hour's asks
+        saved_p = np.array([time_series_profit_prob(time_series_mid_spread(*h[8]), k=0.75)
+                            for h in rows])
+        assert saved_p.tolist() == pytest.approx(
+            [0.70] * 4 + [0.805] * 2 + [1 - 0.75 * 0.28] * 2 + [1 - 0.75 * 0.195] * 2,
+            abs=1e-12)
+        forecast = {"Logit": np.array([h[3] for h in rows]),
+                    "XGBoost": np.array([h[4] for h in rows]), columns[-1]: saved_p}
+        counts = {(self._JAN, "all"): (10, 4), (self._JAN, "monday"): (6, 4),
+                  (self._FEB, "all"): (5, 4), (self._FEB, "monday"): (3, 3)}
+        for (month, row_set), view in results.views.items():
+            assert (view.start, view.end, view.row_set) == (month, self._THROUGH, row_set)
+            assert (view.rows, view.events) == counts[(month, row_set)]
+            assert type(view.rows) is int and type(view.events) is int
+            assert view.columns == columns
+            # Each column's scores: forecast_metrics on its forecasts, the
+            # one would-buy rule for every column, the groups by name
+            for column in columns:
+                expected = self._expected(forecast[column], month, row_set)
+                for metric in config.MODEL_METRICS:
+                    if metric != "share_paid":
+                        assert view.metrics[metric][column] == expected[metric], (
+                            month, row_set, column, metric)
+            # The share paid is one cell in every column
+            assert len({view.metrics["share_paid"][column] for column in columns}) == 1
+            # The month's replays and counts, the same objects in both row sets
+            other = results.views[(month, "monday" if row_set == "all" else "all")]
+            for column in columns:
+                assert view.replays[column] is other.replays[column]
+            assert view.replays is not other.replays and view.metrics is not other.metrics
+            assert (view.set_aside_pairs, view.saved_trades_set_aside) == (1, 1)
+            assert view.trades_excluded == dict.fromkeys(columns, 0)
+        assert ("Models tab: replayed 2 From month(s) x 3 column(s) (Logit, XGBoost, Band "
+                "0–100% · k 0.75) to 2026-03-31") in caplog.text
+
+    def test_every_replay_of_a_view_starts_from_the_sweep_s_balance(self, monkeypatch):
+        for saved in (TestModelReplays._saved(), None,
+                      dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                                 model=make_model_pin("xgboost"))):
+            results = self._results(monkeypatch, saved)
+            assert backtester.model_results_problems(results) == []
+            for view in results.views.values():
+                assert {point.equity_df["date"].iloc[0] for point in view.replays.values()} == {
+                    view.start - timedelta(days=1)}
+                assert {point.equity_df["portfolio_value"].iloc[0]
+                        for point in view.replays.values()} == {self._BALANCE}
+
+    def test_model_mode_saved_stands_for_its_kind_s_column(self, monkeypatch):
+        saved = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                           model=make_model_pin("xgboost"))
+        results = self._results(monkeypatch, saved)
+        assert backtester.model_results_problems(results) == []
+        assert (results.saved_name, results.saved_model_kind) == (None, "xgboost")
+        for view in results.views.values():
+            assert view.columns == ("Logit", "XGBoost")
+            assert view.saved_trades_set_aside is None
+
+    def test_per_category_k_forecasts_each_month_at_its_own_table(self, monkeypatch, caplog):
+        # January reads a table whose Economics cells hold k 0.6 and its
+        # bands 0.9; February one at 0.5 and 0.8. K is filed under Economics
+        # by its market A's event ticker (EVK-1, from the entries); Q's, R's
+        # and T's markets are not in the entries and their series are not
+        # listed, so they read their band's k
+        jan, feb = _two_k_table(0.6, 0.9), _two_k_table(0.5, 0.8)
+        monkeypatch.setattr(backtester, "_category_k_day_tables", lambda *a, **kw: ((), (
+            SimpleNamespace(all_time=jan, table_on=lambda day: jan if day < self._FEB else feb))))
+        saved = dc_replace(config.live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
+                           category_k=make_k_table(0.4, categories=("Economics",)),
+                           size_cap=0.20)
+        seen = []
+        real = backtester._saved_forecasts
+
+        def spy(rows, *args, **kw):
+            seen.append((rows, real(rows, *args, **kw)))
+            return seen[-1][1]
+
+        monkeypatch.setattr(backtester, "_saved_forecasts", spy)
+        with caplog.at_level(logging.INFO):
+            results = self._results(monkeypatch, saved,
+                                    listing=_filed_under(TestModelReplays._records()))
+        assert backtester.model_results_problems(results) == []
+        assert results.saved_name == "Per-category k"
+        (all_rows, all_p), (monday_rows, monday_p) = seen
+        spreads = {"KA": 0.40, "QA": 0.26, "RA": 0.28, "TA": 0.195}
+        want = {("KA", self._JAN): 1 - 0.6 * spreads["KA"],
+                ("KA", self._FEB): 1 - 0.5 * spreads["KA"]}
+        for ticker in ("QA", "RA", "TA"):
+            want[(ticker, self._JAN)] = 1 - 0.9 * spreads[ticker]
+            want[(ticker, self._FEB)] = 1 - 0.8 * spreads[ticker]
+        for rows, p in ((all_rows, all_p), (monday_rows, monday_p)):
+            for place, moment in enumerate(rows.ts):
+                month = datetime.fromtimestamp(int(moment), tz=UTC).date().replace(day=1)
+                ticker_a = rows.tickers[int(rows.pair[place])][0]
+                assert p[place] == pytest.approx(want[(ticker_a, month)], abs=1e-12)
+        # January's table is the all-time one (as table_on gives it before
+        # enough candidates have settled), which knows later outcomes: named
+        lines = [r.getMessage() for r in caplog.records
+                 if r.getMessage().startswith("Models tab: the saved settings' forecast")]
+        assert lines == [
+            "Models tab: the saved settings' forecast reads the all-time per-category k "
+            "table, which knows outcomes from after the month began, in 2026-01: fewer than "
+            f"{backtester.CATEGORY_K_MIN_TABLE_CANDIDATES} candidates had settled before the "
+            "month, or its own table was too large to keep"] + [
+            f"Models tab: the saved settings' forecast read {count} scored hour(s) at their "
+            "band's k, their pair's series having no category in Kalshi's listing"
+            for count in (6, 4)]
+
+    def test_the_saved_forecast_reads_a_candle_whose_a_has_no_bid_as_the_kelly_gate(self):
+        # A with no YES bid: its NO ask as the candles store it (0.99). The
+        # saved settings' forecast on that hour is the Kelly gate's on the
+        # same candle, never one from the midpoint a missing bid leaves out
+        record = _ladder_record(
+            _deadline_market("QA", "EVA-1", "q", date(2026, 2, 10), "2026-02-10"),
+            _deadline_market("QB", "EVA-2", "q", date(2026, 3, 10), "2026-03-10"), "q",
+            [(_LADDER_M1, 0.03, 0.50, 0.52)])
+        record["entry"]["nA"] = 0.99
+        saved = TestModelReplays._saved()
+        point = backtester._simulate_at_discount(
+            [record], date(2026, 1, 1), 10_000.0, end_date=date(2026, 3, 31), quiet=True,
+            series_categories=None, **backtester._saved_replay_options(saved, None))
+        (trade,) = point.trades
+        assert trade.entry_nA == 0.99
+        rows = _scored([("QA", "QB", _hour(_LADDER_M1, 17), 0.5, 0, 0.58, "EVA-1",
+                         (0.03, 0.99, 0.50, 0.52))])
+        (p,) = backtester._saved_forecasts(rows, saved, None, {}, series_categories=None)
+        assert p == _priced_at(trade)
+        # Not the forecast at the strict midpoint (a bid of 0, a NO ask of 1)
+        assert p != time_series_profit_prob(time_series_mid_spread(0.03, 1.0, 0.50, 0.52),
+                                             k=0.75)
+
+    def test_a_training_failure_keeps_the_saved_settings_alone(self, monkeypatch, caplog):
+        saved = TestModelReplays._saved()
+        with caplog.at_level(logging.INFO):
+            results = self._results(
+                monkeypatch, saved,
+                model_run="the training failed: ModelLabError: no pair database")
+        assert backtester.model_results_problems(results) == []
+        assert results.saved_name == "Band 0–100% · k 0.75" and results.views == {}
+        assert results.not_trained == dict.fromkeys(
+            config.MODEL_KINDS, "the training failed: ModelLabError: no pair database")
+        assert (results.final_models, results.first_month, results.data_through,
+                results.trained_at) == ((), None, None, None)
+        assert ("Models tab: no model was trained (the training failed: ModelLabError: no "
+                "pair database); the results hold the saved settings alone") in caplog.text
+        # A blank reason still names one in words
+        blank = self._results(monkeypatch, None, model_run="  ")
+        assert blank.not_trained == dict.fromkeys(config.MODEL_KINDS,
+                                                  "the training failed and gave no reason")
+        assert backtester.model_results_problems(blank) == []
+
+    def test_a_run_with_no_forecasts_file_has_no_views(self, monkeypatch):
+        # No month passed the gate: nothing written, nothing trained
+        run = _training_run((), (), self._THROUGH, predictions_file=None)
+        results = self._results(monkeypatch, TestModelReplays._saved(), model_run=run)
+        assert backtester.model_results_problems(results) == []
+        assert results.views == {} and results.first_month is None
+        assert set(results.not_trained) == set(config.MODEL_KINDS)
+        assert results.settle_dropped == {}
+
+    def test_a_run_that_trained_no_kind_has_no_views(self, monkeypatch):
+        # Months tested, but no kind trained: they are still listed, with no view
+        run = _training_run((), (self._JAN, self._FEB), self._THROUGH)
+        assert run.tested_months and run.first_month is None
+        results = self._results(monkeypatch, None, model_run=run)
+        assert backtester.model_results_problems(results) == []
+        assert results.views == {} and results.settle_dropped == {}
+        assert results.kept_settings["source"] == "the run's own"
+
+    def test_only_the_trained_kinds_are_columns(self, monkeypatch):
+        run = self._run(monkeypatch, kinds=("xgboost",))
+        results = self._results(monkeypatch, TestModelReplays._saved(), model_run=run)
+        assert backtester.model_results_problems(results) == []
+        assert {view.columns for view in results.views.values()} == {
+            ("XGBoost", "Band 0–100% · k 0.75")}
+        assert set(results.not_trained) == {"logit", "random_forest", "neural_network"}
+
+    def test_an_unreadable_forecasts_file_keeps_no_results(self, monkeypatch, tmp_path,
+                                                           caplog):
+        # The real readers (nothing stubbed), on a file that is not there
+        run = _training_run(("xgboost", "logit"), (self._JAN, self._FEB), self._THROUGH,
+                            predictions_file=tmp_path / "gone.sqlite")
+        with caplog.at_level(logging.WARNING):
+            results = self._results(monkeypatch, None, model_run=run)
+        assert results is None
+        assert ("Models tab: the forecasts file could not be read (no forecasts file at "
+                f"{tmp_path / 'gone.sqlite'}), so this run keeps no model results"
+                in caplog.text)
+
+    def test_a_forecasts_file_whose_tables_cannot_be_read_keeps_no_results(
+            self, monkeypatch, tmp_path, caplog):
+        # The real readers on a file whose format row reads right but which
+        # holds no forecasts table: sqlite's own error, caught like a file
+        # of another format, so the run keeps its other results
+        import sqlite3
+        path = tmp_path / "predictions.sqlite"
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT INTO meta VALUES ('format', ?)",
+                     (config.MODEL_PREDICTIONS_FORMAT,))
+        conn.commit()
+        conn.close()
+        run = _training_run(("xgboost",), (self._JAN, self._FEB), self._THROUGH,
+                            predictions_file=path)
+        with caplog.at_level(logging.WARNING):
+            results = self._results(monkeypatch, None, model_run=run)
+        assert results is None
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+            "Models tab: the forecasts file could not be read (no such table: forecasts), so "
+            "this run keeps no model results"]
+
+    def test_kinds_with_different_hours_keep_no_results(self, monkeypatch, caplog):
+        run = self._run(monkeypatch)
+        from kalshi_betting import model_lab
+        stubbed = model_lab.scored_rows
+
+        def short_logit(file, kind, start_ts, row_set):
+            """Logit's rows without their last hour."""
+            rows = stubbed(file, kind, start_ts, row_set)
+            if kind != "logit":
+                return rows
+            return _scored([(*rows.tickers[int(rows.pair[i])], int(rows.ts[i]),
+                             float(rows.p[i]), int(rows.paid[i]), float(rows.break_even[i]),
+                             rows.groups[int(rows.group[i])], tuple(rows.asks[i]))
+                            for i in range(len(rows.p) - 1)])
+
+        monkeypatch.setattr(model_lab, "scored_rows", short_logit)
+        with caplog.at_level(logging.WARNING):
+            results = self._results(monkeypatch, None, model_run=run)
+        assert results is None
+        assert ("Models tab: the forecasts file holds other 'all' hours for XGBoost than for "
+                "Logit, so this run keeps no model results") in caplog.text

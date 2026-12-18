@@ -58,6 +58,7 @@ from kalshi_betting.scanner import (
 )
 
 from .conftest import make_model_pin
+from .test_backtester import _ladder_market, _ladder_record
 
 # The backtest's checkpoint date, and the live run's moment set to that
 # checkpoint (Monday 2026-01-12, 09:00 Los Angeles = 17:00 UTC)
@@ -2799,6 +2800,108 @@ class TestTrimsInModelMode:
             case.world.trims(monkeypatch, _model_trim_settings(), model_score=0.97)
         assert scorer.asked == [] and case.world.calls == _NO_READS
         assert case.world.fill_reads == 0
+
+
+class TestModelTrimParityWithTheBacktest:
+    """In model mode, seller.plan_trims sells the count the backtest's model
+    replays sell of the same pair at the same quotes, portfolio value, caps
+    and model chance (backtester._kelly_trim handed that day's forecast as
+    model_p), and values the sale alike; neither path trims a lone leg, nor
+    adds to one. The model twin of TestTrimParityWithTheBacktest, on its
+    cases."""
+
+    @pytest.mark.parametrize("p", [0.70, 0.97])
+    @pytest.mark.parametrize("name", list(_TRIM_PARITY_CASES))
+    def test_the_same_count_and_the_same_sale(self, monkeypatch, name, p):
+        build, value_cents, caps = _TRIM_PARITY_CASES[name]
+        case = build()
+        cap = caps.get("cap", 1.0)
+        settings = _model_trim_settings(cap=cap)
+        decision, sale = backtester._kelly_trim([case.trade], _D, case.value(value_cents),
+                                                settings, cap, model_p=p)
+        scorer = _Scorer({frozenset((_A, _B)): config.ModelScore(p, _quotes_of(case))})
+        plans = case.world.trims(monkeypatch, settings,
+                                 cash_cents=value_cents - case.positions_cents,
+                                 positions_value_cents=case.positions_cents, model_score=scorer)
+        assert [plan.count for plan in plans] == ([decision.sell] if decision.sell else [])
+        if not decision.sell:
+            return
+        (plan,) = plans
+        sold, ((sale_value, _fees, (price_a, price_b)),) = sale
+        assert sold == [decision.sell]
+        assert plan.proceeds_dollars == pytest.approx(sale_value, abs=1e-9)
+        assert plan.walked[_A][0] == pytest.approx(price_a, abs=1e-12)
+        assert plan.walked[_B][0] == pytest.approx(price_b, abs=1e-12)
+
+    def test_the_cases_sell_and_keep(self):
+        # Not vacuous: at 97% the pair past its cap sells part of itself (19
+        # of its 30) and the pair within its share keeps everything; at 70%,
+        # below what one pair sells for, the chance decides and all 30 go
+        counts = {}
+        for name, p in (("a time-series pair past its size cap", 0.97),
+                        ("a time-series pair within its share", 0.97),
+                        ("a time-series pair past its size cap", 0.70)):
+            build, value_cents, caps = _TRIM_PARITY_CASES[name]
+            case = build()
+            cap = caps.get("cap", 1.0)
+            counts[name, p] = backtester._kelly_trim(
+                [case.trade], _D, case.value(value_cents), _model_trim_settings(cap=cap), cap,
+                model_p=p)[0].sell
+        assert counts == {("a time-series pair past its size cap", 0.97): 19,
+                          ("a time-series pair within its share", 0.97): 0,
+                          ("a time-series pair past its size cap", 0.70): 30}
+
+    @pytest.mark.parametrize("name", list(_LONE_TRIM_PARITY_CASES))
+    def test_a_lone_leg_is_trimmed_on_neither_path(self, monkeypatch, name):
+        # The model cannot score a lone leg: live leaves it alone, and the
+        # backtest's model replay never hands it a forecast, so its trim reads
+        # no chance and sells nothing (the walk skips it before that:
+        # tests/test_backtester.py's TestModelReplayWalk)
+        build, value_cents, caps, _sells = _LONE_TRIM_PARITY_CASES[name]
+        case = build()
+        assert backtester._lone_leg(case.trade, _D) is True
+        cap = caps.get("cap", 1.0)
+        settings = _model_trim_settings(cap=cap)
+        decision, sale = backtester._kelly_trim([case.trade], _D, case.value(value_cents),
+                                                settings, cap, model_p=None)
+        assert (decision.sell, sale) == (0, None)
+        scorer = _Scorer({})
+        assert case.world.trims(monkeypatch, settings,
+                                cash_cents=value_cents - case.positions_cents,
+                                positions_value_cents=case.positions_cents,
+                                model_score=scorer) == []
+        assert scorer.asked == []
+
+    def test_a_lone_leg_is_added_to_on_neither_path(self, monkeypatch, caplog):
+        # Live: the add-on planner leaves the lone leg out in model mode
+        add_on = _lone(_add_on_case())
+        pairs = held_pairs(dict(add_on.world.positions), add_on.world.labels(),
+                           dict(add_on.world.markets), log=False)
+        assert set(pairs) == {_LONE_KEY}
+        monkeypatch.setattr(seller, "get_fill_times", lambda client: add_on.world.fills)
+        assert seller.plan_add_ons(MagicMock(), pairs, dict(add_on.world.markets),
+                                   settings=_model_trim_settings(), now=_NOW) == {}
+        # The backtest: P (YES PA / NO PB) is bought on Monday 1 and PA pays
+        # out $0 on 01-10; Q (YES QA / NO PB) would add to PB alone on Monday
+        # 2, as it does with no model, but the model replay leaves it alone
+        start, m1, m2 = date(2026, 1, 1), date(2026, 1, 5), date(2026, 1, 12)
+        pb = _ladder_market("PB", "EVB-1", "2026-03-20")
+        p = _ladder_record(_ladder_market("PA", "EVA-1", "2026-01-10"), pb, "q",
+                           [(m1, 0.20, 0.45, 0.55)])
+        q = _ladder_record(_ladder_market("QA", "EVQ-1", "2026-03-20"), pb, "q",
+                           [(m2, 0.20, 0.70, 0.30)])
+        options = {"k": 0.85, "end_date": date(2026, 4, 1), "add_to_held": True,
+                   "tier_floors": False, "spread_band": (0.0, 1.0)}
+        plain = backtester._simulate_at_discount([p, q], start, 10_000.0, **options)
+        assert [(t.ticker_a, t.add_on) for t in plain.trades] == [("PA", False), ("QA", True)]
+        rows = {(a, b, int(backtester._checkpoint_datetime(day).timestamp())): 0.95
+                for a, b in (("PA", "PB"), ("QA", "PB")) for day in (m1, m2)}
+        lookup = backtester._ForecastLookup("xgboost", make_model_pin(), rows)
+        with caplog.at_level(logging.INFO):
+            point = backtester._simulate_at_discount([p, q], start, 10_000.0, model=lookup,
+                                                     **options)
+        assert [(t.ticker_a, t.add_on) for t in point.trades] == [("PA", False)]
+        assert "lone legs left alone: 0 trims, 1 add-ons" in caplog.text
 
 
 # ─── The wait after a trade, however often the bot runs ───────────────────────
@@ -5594,11 +5697,11 @@ class TestIsolation:
         assert [ast.unparse(arg) for arg in theirs.args][1:5] == [
             ast.unparse(arg) for arg in forecast.args][1:5]
         # ... at the pair's own k too: the checkpoint's settings and the
-        # category the trade was filed under, and no model score (the backtest
-        # never simulates model mode)
+        # category the trade was filed under, and the model's forecast for
+        # the pair that day in a Models-tab replay (None in every other run)
         assert [(kw.arg, ast.unparse(kw.value)) for kw in theirs.keywords] == [
             ("settings", "settings"), ("category", "first.kalshi_category"),
-            ("model_p", "None")]
+            ("model_p", "model_p")]
         # The rule's own arguments, in its order
         (decided,) = _calls_of("_trim_one", "kelly_trim_count")
         assert [ast.unparse(arg) for arg in decided.args] == [

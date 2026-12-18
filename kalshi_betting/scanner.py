@@ -1302,7 +1302,9 @@ class CandidatePair:
             prices the pair at it (strategy.pair_k hands it to
             pair_interval_discount, which gives the k at which the forecast
             equals it), and a pair in model mode without one is not sized.
-            Nothing sets it yet: every live run refuses model mode.
+            Only the backtest's model replays set it (backtester's
+            _candidate_pair, the model's forecast for the pair that day);
+            no live code does, since every live run refuses model mode.
             Enrichment and compute_trade copy it through dc_replace, so it
             reaches spec.pair.
         top_asks (tuple | None): The four asks at the tops of the two order

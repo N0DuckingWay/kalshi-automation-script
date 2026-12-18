@@ -42,8 +42,10 @@ Purpose:
     (config.MODEL_PREDICTIONS_FILENAME), which daily_forecasts and
     scored_rows read. The run scores each tested month (its accuracy ratio
     and Brier score) with no ranges; forecast_metrics works out all six
-    forecast scores with their 90% ranges, for the backtest's views of the
-    results (no backtest calls it yet).
+    forecast scores with their 90% ranges for the backtest's views of the
+    results (backtester._model_views, which backtester._model_results runs
+    when a backtest is handed a training run), on the hours scored_rows
+    reads.
 
     The command line, python3 -m kalshi_betting.model_lab [--db PATH]
     [--out DIR], runs train() on the pair database already on disk
@@ -68,7 +70,11 @@ Dependencies:
     the functions that need them, so importing this module stays light. It
     imports none of the backtester, scanner, strategy or trader itself
     (pair_features brings in scanner and historical, never trader or
-    strategy), and nothing on the live trading path imports it. Nothing
+    strategy), and nothing on the live trading path imports it. The
+    backtester imports it inside the functions that build the Models tab's
+    results (backtester._forecast_lookups, _model_views and _model_results),
+    which read daily_forecasts, scored_rows, would_buy, forecast_metrics and
+    the TrainingRun a backtest is handed. Nothing
     calls train or train_in_process from a backtest or a live run yet:
     train is called by
     this module's command line (main) and the tests, train_in_process by
@@ -821,9 +827,9 @@ def forecast_metrics(p, paid, would_buy, groups, *, seed: int
     resample's accuracy ratio reads each group's forecasts in
     config.MODEL_METRIC_BINS bins of chance. A range always holds its score.
     The training run does not call it: it scores each kind's months with the
-    same exact scores and no ranges. It is for the backtest's views of the
-    results, which can score the models' and the saved settings' forecasts
-    with it the same way (no backtest calls it yet). numpy only.
+    same exact scores and no ranges. The backtest's views of the results
+    (backtester._model_views) score the models' and the saved settings'
+    forecasts with it the same way, at config.MODEL_SEED. numpy only.
 
     Args:
         p: Forecasts that each row's pair pays (0 to 1), one per row.
@@ -2154,8 +2160,8 @@ def daily_forecasts(predictions_file: Path | str, kind: str) -> dict[tuple[str, 
     month to the last day of data, each forecast by the model of the month
     it falls in; the database's pairs include those whose later deadline is
     still too recent to be a test pair, which no tested model learned from.
-    It is for the backtest's model replays, to read a held or new pair's
-    forecast for a day; no backtest reads it yet.
+    The backtest's model replays read it (backtester._forecast_lookups,
+    for _model_replays), for a held or new pair's forecast on a day.
 
     Args:
         predictions_file (Path | str): The forecasts file a training run wrote.
@@ -2194,7 +2200,9 @@ def scored_rows(predictions_file: Path | str, kind: str, start_ts: int, row_set:
     9am Pacific checkpoint hour. Each comes with its pair's outcome, its
     break-even, its event group and its four asks as the database holds
     them, so the saved settings' own forecast can be worked out on the same
-    rows without reading the database again.
+    rows without reading the database again. The backtest's views of the
+    results (backtester._model_views) read it, once per kind and row set
+    from the first From month on.
 
     Args:
         predictions_file (Path | str): The forecasts file a training run wrote.

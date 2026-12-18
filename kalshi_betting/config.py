@@ -1219,8 +1219,10 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # (BacktestSweep and the lazy families it holds) change, so an older file is
 # refused rather than misread. v13 adds BacktestSweep.live_model, the saved
 # live defaults' model pin (model mode) as a plain (kind, file, digest)
-# tuple, or None with model mode off; a v12 file's sweep lacks it, so it is
-# refused and the next build simulates again. (v12 added
+# tuple, or None with model mode off, and BacktestSweep.models, the models'
+# results (backtester.ModelResults, None unless the run was handed a
+# training run); a v12 file's sweep lacks both, so it is refused and the
+# next build simulates again. (v12 added
 # BacktestTrade.settled_ts, the exact
 # moment (Unix seconds) a trade's later market paid out; the walk pays the
 # trade out, and frees its two markets, at the first checkpoint at or after
@@ -1532,12 +1534,16 @@ PAIR_DATA_INSERT_BATCH_ROWS = 5_000
 # draws yet (backtester.ModelResults, one ModelView per "From" month and row
 # set, and backtester.model_results_problems, the layout's one shape check). A
 # model here forecasts the chance that a time-series pair pays, from the pair
-# database's columns. The backtester binds eight model constants by value:
-# the five below, MODEL_FILE_PATTERN, and MODEL_CALIBRATION_BINS and
-# MODEL_IMPORTANCE_TOP in the "Model training" block. A change to any of
-# them, a page name included, changes the backtest's code fingerprint: the
-# next --dashboard-only then refuses the saved sweep until a full backtest
-# run saves a new one (or --accept-changed-simulator is passed).
+# database's columns. The backtester binds eleven model constants by value:
+# for the results' layout, the five below, MODEL_FILE_PATTERN, and
+# MODEL_CALIBRATION_BINS and MODEL_IMPORTANCE_TOP in the "Model training"
+# block; for the models' replays and scores, MODEL_FIXED_TOGGLES (model
+# mode's block), and MODEL_LABEL_SETTLE_DAYS and MODEL_SEED (the "Model
+# training" block). A test that patches one patches the backtester's
+# binding. A change to any of them, a page name included, changes the
+# backtest's code fingerprint: the next --dashboard-only then refuses the
+# saved sweep until a full backtest run saves a new one (or
+# --accept-changed-simulator is passed).
 # The four kinds of model, in the order every table and menu shows them: a
 # logistic regression ("logit"), a random forest, XGBoost (gradient-boosted
 # trees) and a small neural network. ModelResults names each kind by these
@@ -7730,32 +7736,42 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
     reads a pair's k here, as do a live Kelly trim (seller._trim_one,
     through held_pair_kelly_prob) and the sell warnings
     (rebalance_change_warnings), so none of them reads it differently. The
-    backtest reads it in four places: its simulation's Kelly gate
+    backtest reads it in five places: its simulation's Kelly gate
     (backtester._simulate_at_discount) calls it at each candidate Monday,
     and its sizing (the live sizer, through backtester._size_trade) and
     its Kelly trims (backtester._kelly_trim, through held_pair_kelly_prob)
     read it, each with that day's settings: the simulation's own on a
-    single-k run, or a copy of them holding that day's per-category k
-    table; and per-category k's forecast scores
-    (backtester._category_k_results) read each scored candidate's k here,
-    under the table of the Monday that priced it. The log lines that name a
+    single-k run, a copy of them holding that day's per-category k table,
+    or in a Models-tab model replay a copy holding the pin of the trained
+    model whose forecasts it reads, with that day's forecast for the pair
+    as model_p at the gate (the candidate carries it to the sizer as
+    CandidatePair.model_p) and at each trim; per-category k's forecast
+    scores (backtester._category_k_results) read each scored candidate's k
+    here, under the table of the Monday that priced it; and the Models
+    tab's scores of the saved settings (backtester._saved_forecasts) read
+    each scored hour's k here, under the saved settings or a copy holding
+    the table of the hour's month. The log lines that name a
     pair's k (pair_k_text) do not call it: they read the same cell
     themselves, through KTable.lookup, and a test holds the k they name
     equal to this one's.
 
     Args:
         settings (LiveSettings): The run's toggles (in the backtest, that
-            day's: the simulation's own, or a copy holding that day's table;
-            per-category k's forecast scores hand settings holding the table
-            of the Monday that priced the candidate).
+            day's: the simulation's own, a copy holding that day's table, or
+            in a model replay a copy holding the model's pin; per-category
+            k's forecast scores hand settings holding the table of the
+            Monday that priced the candidate, and the saved settings' scores
+            the saved settings or a copy holding the table of the hour's
+            month).
         category (str | None): The pair's Kalshi category; None when it has
             none (its series is not in Kalshi's category listing).
         mid_spread (float | None): The pair's mid spread, in dollars
             (time_series_mid_spread); None when it has none.
         model_p: In model mode, the pinned model's chance that the pair pays
-            (scanner.CandidatePair.model_p for a buy, a trim's ModelScore.p),
-            or None when the pair has no score. Must be None while model
-            mode is off.
+            (scanner.CandidatePair.model_p for a buy, a trim's ModelScore.p,
+            and in the backtest only a model replay's forecast for the pair
+            that day), or None when the pair has no score. Must be None
+            while model mode is off.
 
     Returns:
         float | None: The k: in [0, 1] as the run's k (in (0, 1]) or a
@@ -7916,9 +7932,9 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
             day's: the simulation's own, or a copy holding that day's table).
         category (str | None): The pair's Kalshi category; None when it has none.
         model_p: In model mode, the model's chance the pair pays (a live
-            trim's ModelScore.p, once quotes_held passed), or None when the
-            pair has no score; always None while model mode is off (the
-            backtest's trim passes None).
+            trim's ModelScore.p, once quotes_held passed; a backtest model
+            replay's trim, that day's forecast for the pair), or None when
+            the pair has no score. Always None while model mode is off.
 
     Returns:
         float | None: The chance, in [0, 1]; None when the pair has no k

@@ -986,6 +986,47 @@ def test_a_run_that_trains_no_kind_still_fills_the_model_results_layout(base_db,
     assert backtester.model_results_problems(results) == []
 
 
+def test_the_backtest_builds_the_model_results_from_a_run_s_forecasts_file(base_run):
+    """The backtest's builder reads the run's forecasts file: each view scores its month's hours on, the saved settings at 1 - k x each hour's mid spread."""
+    saved = replace(config.live_settings(), tier_floors=False, spread_band=(0.0, 1.0),
+                    interval_discount=_REPLAY_K, size_cap=0.2)
+    rule = backtester._saved_rule(saved, date(2026, 12, 17), 0.2)
+    # No entries: every replay holds no trade, and the scores are the file's
+    results = backtester._model_results(
+        base_run, saved=rule, entries=[], saved_entries=[],
+        start_date=base_run.tested_months[0], initial_balance=1_000.0, run_k=_REPLAY_K,
+        series_categories=None)
+    assert backtester.model_results_problems(results) == []
+    trained = tuple(kind for kind, *_ in base_run.final_models)
+    assert trained
+    columns = (*(config.MODEL_NAMES[kind] for kind in trained), rule.name)
+    assert list(results.views) == [(start, row_set) for start in base_run.tested_months
+                                   for row_set in config.MODEL_ROW_SETS]
+    scored = 0
+    for (start, row_set), view in results.views.items():
+        assert view.columns == columns
+        forecasts = {}
+        for kind in trained:
+            # The same hours a read from the view's own month gives
+            rows = model_lab.scored_rows(base_run.predictions_file, kind, _ts(start), row_set)
+            forecasts[config.MODEL_NAMES[kind]] = rows.p
+        names = np.array(rows.groups, dtype=object)[rows.group]
+        assert (view.rows, view.events) == (len(rows.p), len(set(names.tolist())))
+        scored += view.rows
+        forecasts[rule.name] = np.array([
+            config.time_series_profit_prob(config.time_series_mid_spread(*map(float, asks)),
+                                           k=_REPLAY_K) for asks in rows.asks])
+        for column, p in forecasts.items():
+            want = model_lab.forecast_metrics(p, rows.paid, model_lab.would_buy(
+                p, rows.break_even), names, seed=config.MODEL_SEED)
+            for metric in config.MODEL_METRICS:
+                if metric != "share_paid":
+                    assert view.metrics[metric][column] == want[metric], (start, row_set,
+                                                                          column, metric)
+            assert view.metrics["share_paid"][column] == view.metrics["share_paid"][columns[0]]
+    assert scored
+
+
 # ── The manifest, the model check and the command line ────────────────────────
 
 @pytest.fixture
