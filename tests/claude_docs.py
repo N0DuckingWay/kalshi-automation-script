@@ -8,7 +8,9 @@ Purpose:
     them: the root CLAUDE.md and every Markdown file under docs/claude/, in
     one fixed order. The root file is kept short and indexes the rest, so a
     test that looks for a sentence reads all of them as one text, and moving
-    a paragraph from one notes file to another never breaks it.
+    a paragraph from one notes file to another never breaks it. Also the
+    guide for people: the short README.md and the pages under docs/guide/
+    that hold its detail, read the same way.
 
 Dependencies:
     The standard library only. Imported by the tests that read the notes
@@ -29,6 +31,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ROOT_NOTES = REPO_ROOT / "CLAUDE.md"
 # The detailed notes, read only when a task needs them
 NOTES_DIR = REPO_ROOT / "docs" / "claude"
+# The guide's pages, which hold the detail the short README.md leaves out
+GUIDE_DIR = REPO_ROOT / "docs" / "guide"
 
 
 def notes_paths() -> list[pathlib.Path]:
@@ -60,3 +64,24 @@ def notes_lines() -> list[str]:
         list[str]: the lines of notes_text().
     """
     return notes_text().splitlines()
+
+
+def guide_paths() -> list[pathlib.Path]:
+    """
+    README.md, then every guide page under docs/guide/.
+
+    Returns:
+        list[pathlib.Path]: README.md first, then each docs/guide/ Markdown
+        file sorted by path, so every test reads them in the same order.
+    """
+    return [REPO_ROOT / "README.md", *sorted(GUIDE_DIR.glob("*.md"))]
+
+
+def guide_text() -> str:
+    """
+    README.md and every guide page's text, in guide_paths() order, as one string.
+
+    Returns:
+        str: the files' texts joined by a blank line.
+    """
+    return "\n\n".join(path.read_text(encoding="utf-8") for path in guide_paths())

@@ -530,7 +530,7 @@ def _credit(row: dict) -> Credit:
     """
     Read one credit record.
 
-    Kalshi gives the amount as dollar text (amount_dollars, e.g. "1.5600")
+    Kalshi gives the amount as dollar text (amount_dollars, e.g. "2.4000")
     and the time it made the credit as ISO text (created_time).
 
     Args:

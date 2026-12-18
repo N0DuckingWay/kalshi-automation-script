@@ -557,19 +557,19 @@ class TestNotes:
     def test_the_credits_note_says_how_much_of_the_profit_kalshi_paid_in(self):
         # Kalshi's credits count as profit, so the note under the cash check
         # says what they add up to, interest apart from the rest
-        reward = Credit(START + timedelta(days=29), D("20.0000"), "incentive", "UXR Survey")
-        interest = Credit(START + timedelta(days=39), D("1.5600"), INTEREST_CREDIT,
+        reward = Credit(START + timedelta(days=29), D("25.0000"), "incentive", "Promotional reward")
+        interest = Credit(START + timedelta(days=39), D("2.4000"), INTEREST_CREDIT,
                           "Interest for October 2026")
         notes = payload(_view(credits=(reward, interest)))["notes"]
-        assert notes[2] == ("Since the bot's first trade Kalshi has paid $21.56 into the "
-                            "account outside any trade: $1.56 of interest and $20.00 of other "
+        assert notes[2] == ("Since the bot's first trade Kalshi has paid $27.40 into the "
+                            "account outside any trade: $2.40 of interest and $25.00 of other "
                             "credits, such as rewards. Profit and total return count them.")
         assert payload(_view(credits=(interest,)))["notes"][2] == (
-            "Since the bot's first trade Kalshi has paid $1.56 into the account outside any "
-            "trade: $1.56 of interest. Profit and total return count them.")
+            "Since the bot's first trade Kalshi has paid $2.40 into the account outside any "
+            "trade: $2.40 of interest. Profit and total return count them.")
         assert payload(_view(credits=(reward,)))["notes"][2].startswith(
-            "Since the bot's first trade Kalshi has paid $20.00 into the account outside any "
-            "trade: $20.00 of other credits, such as rewards.")
+            "Since the bot's first trade Kalshi has paid $25.00 into the account outside any "
+            "trade: $25.00 of other credits, such as rewards.")
         # No credit, or credits adding up to nothing: no note
         nothing = dataclasses.replace(reward, amount=D(0))
         for credits in ((), (nothing,)):

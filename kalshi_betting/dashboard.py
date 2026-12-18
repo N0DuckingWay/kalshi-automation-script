@@ -6749,8 +6749,8 @@ def _starting_balance_text(initial_balance: float, source: str | None) -> str:
 
     Returns:
         str: The text with &, < and > escaped for the page, such as
-            "$211.42 (the account's value at 2026-10-02 21:30 UTC: cash
-            $116.15 + open positions $95.27)", or "$10,000.00" with no source.
+            "$480.65 (the account's value at 2026-10-02 21:30 UTC: cash
+            $300.40 + open positions $180.25)", or "$10,000.00" with no source.
     """
     text = f"${initial_balance:,.2f}"
     if isinstance(source, str) and source:

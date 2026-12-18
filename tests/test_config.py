@@ -1431,7 +1431,7 @@ class TestLiveSettings:
                 _settings(buy_min_days_to_close=bad)
 
     @pytest.mark.parametrize("doc, stale", [
-        ("README.md", "since live trading has no such setting"),
+        ("guide", "since live trading has no such setting"),
         ("CLAUDE.md", "there is no live setting to save it as"),
         ("CLAUDE.md", "What is missing: a toggle on `LiveSettings`"),
         ("CLAUDE.md", "missing for the minimum: a `trim_min_rise` setting on `LiveSettings`"),
@@ -1440,10 +1440,10 @@ class TestLiveSettings:
         # Rebalancing and its minimum are live settings, so neither document may
         # say live trading lacks a trim setting
         assert {"rebalance", "min_price_move"} <= set(config.LIVE_TOGGLE_FIELDS)
-        # "CLAUDE.md" is the notes as a whole: the root file and docs/claude/
+        # "CLAUDE.md" is the notes as a whole: the root file and docs/claude/;
+        # "guide" is README.md with every page under docs/guide/
         text = (claude_docs.notes_text() if doc == "CLAUDE.md" else
-                (pathlib.Path(__file__).resolve().parent.parent / doc).read_text(
-                    encoding="utf-8"))
+                claude_docs.guide_text())
         # Whitespace is collapsed, so a sentence wrapped over lines still matches
         assert stale not in " ".join(text.split())
 
