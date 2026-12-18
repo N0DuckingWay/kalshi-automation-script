@@ -10640,10 +10640,13 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
 
     @staticmethod
     def _raw(doc: str) -> str:
-        """A document of the repo root; "CLAUDE.md" is the notes as a whole, the
-        root file and every file under docs/claude/."""
+        """A document of the repo; "CLAUDE.md" is the notes as a whole, the
+        root file and every file under docs/claude/, and "guide" is README.md
+        with every page under docs/guide/."""
         if doc == "CLAUDE.md":
             return claude_docs.notes_text()
+        if doc == "guide":
+            return claude_docs.guide_text()
         return (pathlib.Path(__file__).resolve().parent.parent / doc).read_text(
             encoding="utf-8")
 
@@ -10658,9 +10661,12 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         return cls._raw(doc).splitlines()
 
     @classmethod
-    def _readme_section(cls, heading: str) -> str:
-        """One section of README.md, from its heading to the next heading of its level."""
-        return "\n".join(cls._lines("README.md")).split(heading, 1)[1].split("\n### ", 1)[0]
+    def _guide_section(cls, heading: str) -> str:
+        """One section of the guide's live-trading page (docs/guide/live-trading.md,
+        which holds the live steps the short README.md leaves out), from its
+        heading to the next heading of its level."""
+        return ("\n".join(cls._lines("docs/guide/live-trading.md"))
+                .split(heading, 1)[1].split("\n### ", 1)[0])
 
     @staticmethod
     def _source_text(obj) -> str:
@@ -10693,7 +10699,7 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
 
     @pytest.mark.parametrize("doc, stale", [
         # A run with rebalancing on and no sell level sells part of a held pair
-        ("README.md", "A live run sells only when a sell level is saved"),
+        ("guide", "A live run sells only when a sell level is saved"),
         # A live run with a minimum set holds its trims back by the same test
         ("CLAUDE.md", "`trim_min_rise` (backtest only).**"),
         ("CLAUDE.md", "it needs the Kelly trim itself brought to live first"),
@@ -10722,13 +10728,13 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
     ])
     def test_no_document_or_module_says_live_trading_does_not_trim(self, stale):
         root = pathlib.Path(__file__).resolve().parent.parent
-        paths = [root / "README.md", *claude_docs.notes_paths(),
+        paths = [*claude_docs.guide_paths(), *claude_docs.notes_paths(),
                  *sorted((root / "kalshi_betting").glob("*.py"))]
         for path in paths:
             found = re.search(stale, self._running_text(path), re.IGNORECASE)
             assert found is None, f"{path.name} still says {found.group(0)!r}"
 
-    @pytest.mark.parametrize("doc", ["CLAUDE.md", "README.md"])
+    @pytest.mark.parametrize("doc", ["CLAUDE.md", "guide"])
     def test_no_document_names_a_flag_main_py_no_longer_has(self, doc):
         # Rebalance replaced the adding and trimming flags; a document that
         # still gives one would send a reader to a usage error
@@ -10777,10 +10783,9 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         ]
         places = [steps.index(part) for part in order]
         assert places == sorted(places)
-        # README gives the same steps in a section beside live selling's
-        readme = self._text("README.md")
-        assert "### Turn on live trimming" not in readme
-        section = self._readme_section("### Turn on live rebalancing")
+        # The guide gives the same steps in a section beside live selling's
+        assert "### Turn on live trimming" not in self._text("guide")
+        section = self._guide_section("### Turn on live rebalancing")
         assert ("python3 -m kalshi_betting.main --mode prod --dry-run --rebalance "
                 "--min-price-move 10") in section
         heads = ["1. **Save the live defaults with rebalancing off.**",
@@ -10790,13 +10795,14 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         assert places == sorted(places)
         # The data-flow diagram has the trim step between the take-profit plans and
         # the sales, under the one setting
-        assert (readme.index("seller.plan_sales()")
-                < readme.index("seller.plan_trims() — with rebalance on")
-                < readme.index("trader.sell_positions()"))
+        flow = self._text("docs/guide/architecture.md")
+        assert (flow.index("seller.plan_sales()")
+                < flow.index("seller.plan_trims() — with rebalance on")
+                < flow.index("trader.sell_positions()"))
         # ... and the add-on step after the held pairs are found, before the finder
-        assert (readme.index("scanner.held_pairs() — with rebalance on")
-                < readme.index("seller.plan_add_ons() — with rebalance on")
-                < readme.index("scanner.find_time_series_pairs()"))
+        assert (flow.index("scanner.held_pairs() — with rebalance on")
+                < flow.index("seller.plan_add_ons() — with rebalance on")
+                < flow.index("scanner.find_time_series_pairs()"))
 
     def test_the_step_texts_are_what_the_code_says(self):
         # The "Live settings:" words the steps tell a reader to look for, and the
@@ -10811,7 +10817,7 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         rows = config.live_settings_changes(step_one, config.LIVE_DEFAULTS_SEED)
         changed = sum(1 for *_, change in rows if change)
         assert f"the page shows {changed} of {len(rows)} settings change" in steps
-        section = self._readme_section("### Turn on live rebalancing")
+        section = self._guide_section("### Turn on live rebalancing")
         assert f"the page shows {changed} of {len(rows)} settings change" in section
         # The add-on lines step (3) names, as seller logs them
         assert '"Add-on check: %s' in self._source_text(seller_mod._add_on_one)
@@ -10828,7 +10834,7 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         remedy = "do not delete the file: a Confirm and save on those pages replaces it"
         assert remedy in self._source_text(main._resolve_live_settings)
         assert remedy in claude
-        assert remedy in self._text("README.md")
+        assert remedy in self._text("guide")
         notice = ("The saved live defaults were saved before Rebalance. Below: their values, "
                   "read as")
         # Rendered for a file saved before Rebalance, proposing exactly its values
@@ -10841,7 +10847,7 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         link = "this link was built before Rebalance (it names"
         assert link in self._source_text(defaults_server._proposal)
         assert link in claude
-        section = " ".join(self._readme_section(
+        section = " ".join(self._guide_section(
             "### Save the live defaults (do this first after upgrading)").split())
         assert "Do not delete the file" in section
         # A file that did only one of the two is saved as Rebalance no and turned on
@@ -10858,18 +10864,18 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         [sell] = [x for x in claude
                   if x.startswith("**Measured and first-run order for selling.**")]
 
-        def readme_step(heading: str, start: str) -> str:
-            [line] = [x for x in self._readme_section(heading).splitlines()
+        def guide_step(heading: str, start: str) -> str:
+            [line] = [x for x in self._guide_section(heading).splitlines()
                       if x.startswith(start)]
             return line
 
         for step in (self._rebalance_steps().split("(4) ", 1)[1].split("(5) ", 1)[0],
-                     readme_step("### Turn on live rebalancing", "4. **Save the setting.**")):
+                     guide_step("### Turn on live rebalancing", "4. **Save the setting.**")):
             assert "also sends no selling" in step
             assert "names no sell level" in step
             assert "sends `rebalance` and `min_price_move` together" in step
         for step in (sell.split("(3) ", 1)[1],
-                     readme_step("### Turn on live selling", "3. **Save the level.**")):
+                     guide_step("### Turn on live selling", "3. **Save the level.**")):
             assert "also sends rebalancing off" in step
             assert "names no rebalance setting" in step
 
@@ -10879,7 +10885,7 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         # price movement together, as the two live settings, so a scenario with
         # Rebalance no, saved there, turns a saved live rebalance off; the wait
         # after a trade has no off, so Rebalance no leaves the tab's own wait
-        section = self._readme_section("### The Trading tab")
+        section = self._guide_section("### The Trading tab")
         bullet = " ".join(section.split("- **A choice on the Backtest tab's bar**", 1)[1]
                           .split("- **A change on the Trading tab**", 1)[0].split())
         assert "rebalance, Min. price movement and Wait after a trade, Sell level" in bullet
@@ -10891,12 +10897,12 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
     def test_the_live_tab_counts_a_trim_among_the_bots_sales(self):
         # A run with rebalance on and no sell level sells part of held pairs
         # before it buys, and its trim rows start "[sale: " like any sale row
-        section = " ".join(self._readme_section("### Live trading tab").split())
+        section = " ".join(self._guide_section("### Live trading tab").split())
         assert "(a run with a sell level saved sells before it buys)" not in section
         bullet = section.split("- **The bot's sales**", 1)[1].split(" - **", 1)[0]
         assert "`rebalance`" in bullet
 
-    @pytest.mark.parametrize("doc", ["CLAUDE.md", "README.md"])
+    @pytest.mark.parametrize("doc", ["CLAUDE.md", "docs/guide/architecture.md"])
     def test_the_config_rows_say_a_live_run_reads_the_saved_rebalance_settings(self, doc):
         # The live trim and add-ons read the run's LiveSettings, never config.py's
         # own REBALANCE or MIN_PRICE_MOVE, and the config.py rows must say so
@@ -10913,7 +10919,8 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         # The trim's price then reads a held market's candles over the days before
         # its pair's last fill, which can be weeks back, through recent_candles
         assert "recent_candles(" in inspect.getsource(seller_mod._Reads.ask_then)
-        [row] = [x for x in self._lines("README.md") if x.startswith("| `historical.py` |")]
+        [row] = [x for x in self._lines("docs/guide/architecture.md")
+                 if x.startswith("| `historical.py` |")]
         candles = row.split("`recent_candles()`", 1)[1]
         assert "last few days" not in candles
         assert "a trim's price then" in candles

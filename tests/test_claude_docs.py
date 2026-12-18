@@ -13,7 +13,7 @@ Purpose:
     grows past its cap, when a docs/claude/ file is missing from the root's
     index (or the index names one that does not exist), or when a notes
     file would be loaded with every request after all. One more test keeps
-    the notes and README.md from naming the same-title cap's command-line
+    the notes, README.md and the guide (docs/guide/) from naming the same-title cap's command-line
     flag, which main.py refuses (the bot trades time-series pairs only), so
     no reader copies a command that exits 2. Another keeps them from naming
     deleted same-title code (the same-title finder and the SAME_TITLE_
@@ -181,7 +181,7 @@ class TestRootClaudeMd:
 
 
 class TestRetiredNames:
-    """Neither the notes nor README.md name the same-title cap's old
+    """Neither the notes, README.md nor the guide names the same-title cap's old
     command-line flag (main.py refuses it) or deleted same-title code (the
     same-title finder, the SAME_TITLE_ constants), outside a dated decision
     record, which keeps the wording its decision was taken with."""
@@ -197,9 +197,9 @@ class TestRetiredNames:
                   "**Addendum to the 2026-09-27 decision record — e.** f", "",
                   f"{record} g", "# A heading", "h"]
         assert _dated_record_lines(sample) == dict.fromkeys([*range(2, 9), 11], record)
-        # Every notes file and README.md, each read on its own, so a record never
+        # Every notes file, README.md and every guide page, each read on its own, so a record never
         # runs on into the next file
-        paths = [*claude_docs.notes_paths(), claude_docs.REPO_ROOT / "README.md"]
+        paths = [*claude_docs.notes_paths(), *claude_docs.guide_paths()]
         leads, named_in_a_record = set(), []
         for path in paths:
             lines = path.read_text(encoding="utf-8").splitlines()
@@ -246,12 +246,12 @@ class TestRetiredNames:
             assert defined is None, (
                 f"{module.name} defines {defined.group(0)!r}, so it is live code again: "
                 "change REMOVED_SAME_TITLE_CODE, and the notes that describe it in words")
-        # Every notes file and README.md, each read on its own. Only a dated
+        # Every notes file, README.md and every guide page, each read on its own. Only a dated
         # decision record's lines are skipped. A dated clause inside an ordinary
         # paragraph or an addendum ("until 2026-11-09 ...") is not: it describes
         # the deleted code in words, as a sentence-level date rule could not be
         # told apart from the many dated measurements in ordinary paragraphs
-        paths = [*claude_docs.notes_paths(), claude_docs.REPO_ROOT / "README.md"]
+        paths = [*claude_docs.notes_paths(), *claude_docs.guide_paths()]
         named_in_a_record = []
         for path in paths:
             lines = path.read_text(encoding="utf-8").splitlines()
