@@ -20,9 +20,9 @@ Dependencies:
     CLAUDE.md's pipeline-isolation rule), defaults_server.py, the local pages
     that save the live defaults and start live trading runs with them, and
     live_dashboard.py, the read-only local server of the dashboard's tab page
-    (its Live trading, Backtest, Trading, Scheduler, Data and Pairs tabs, and
-    a Run tab once a run starts; the Trading, Scheduler and Run tabs frame
-    defaults_server.py's pages).
+    (its Live trading, Backtest, Trading, Scheduler, Data, Pairs and Models
+    tabs, and a Run tab once a run starts; the Trading, Scheduler and Run
+    tabs frame defaults_server.py's pages).
 
 Notes:
     PROJECT_ROOT is derived from __file__ so the package works correctly on any
@@ -1354,10 +1354,10 @@ LIVE_CASH_CHECK_ABOVE_PER_SHARD_DOLLARS = "0.01"
 LIVE_CASH_SHOWN_STEP_DOLLARS = "0.0001"
 
 # Where live_dashboard.py listens: the tab page and its account data on one
-# port, the backtest, Data and Pairs pages on another. Two ports are two web
-# origins, so nothing on those three pages (or the chart library they load
-# from the web) can read the account, and nothing on either port can press the
-# defaults server's buttons (DEFAULTS_SERVER_PORT). Loopback only.
+# port, the backtest, Data, Pairs and Models pages on another. Two ports are
+# two web origins, so nothing on those four pages (or the chart library they
+# load from the web) can read the account, and nothing on either port can
+# press the defaults server's buttons (DEFAULTS_SERVER_PORT). Loopback only.
 LIVE_DASHBOARD_HOST = "127.0.0.1"
 LIVE_DASHBOARD_PORT = 8766
 LIVE_BACKTEST_PORT = 8767
@@ -1366,7 +1366,7 @@ LIVE_BACKTEST_PORT = 8767
 # name one machine but are two web origins. They are the only pages that may
 # show the defaults server's pages (its trading page and its run pages) in a
 # frame, and the only pages those pages tell, when framed, what they show.
-# The pages on LIVE_BACKTEST_PORT (the backtest, Data and Pairs pages) are neither
+# The pages on LIVE_BACKTEST_PORT (the backtest, Data, Pairs and Models pages) are neither
 LIVE_DASHBOARD_ORIGINS = (f"http://{LIVE_DASHBOARD_HOST}:{LIVE_DASHBOARD_PORT}",
                           f"http://localhost:{LIVE_DASHBOARD_PORT}")
 
@@ -1494,14 +1494,15 @@ PAIR_DATA_LEG_CACHE_SIZE = 64
 # categories and tags can give, a batch is about 35 MB
 PAIR_DATA_INSERT_BATCH_ROWS = 5_000
 
-# The models' results, laid out for the dashboard's Models tab, which no page
-# draws yet (backtester.ModelResults, one ModelView per "From" month and row
-# set, and backtester.model_results_problems, the layout's one shape check). A
-# model here forecasts the chance that a time-series pair pays, from the pair
-# database's columns. The backtester reads all five constants below, so a
-# change to any of them, a page name included, changes the backtest's code
-# fingerprint: the next --dashboard-only then refuses the saved sweep until a
-# full backtest run saves a new one (or --accept-changed-simulator is passed).
+# The models' results, laid out for the Models page (model_page.py draws them
+# and the dashboard's Models tab shows that page; backtester.ModelResults, one
+# ModelView per "From" month and row set, and backtester.model_results_problems,
+# the layout's one shape check). A model here forecasts the chance that a
+# time-series pair pays, from the pair database's columns. The backtester
+# reads all five constants below, so a change to any of them, a page name
+# included, changes the backtest's code fingerprint: the next --dashboard-only
+# then refuses the saved sweep until a full backtest run saves a new one (or
+# --accept-changed-simulator is passed).
 # The four kinds of model, in the order every table and menu shows them: a
 # logistic regression ("logit"), a random forest, XGBoost (gradient-boosted
 # trees) and a small neural network. ModelResults names each kind by these
@@ -1545,11 +1546,11 @@ MODEL_OUTCOMES: tuple[str, ...] = ("yes/yes", "no/no", "no/yes")
 
 # The Models page's file name, for the project's root beside the backtest and
 # Data pages. model_page.build_model_page writes the page to whatever path its
-# caller gives it, and the callers read this name to make that path: the
-# backtest, which will write the page after its own, and the dashboard's
-# Models tab, which will serve it (neither does yet). model_page.py and the
-# backtester never read it, so it is not one of the five constants above, and
-# changing it leaves the backtest's code fingerprint alone.
+# caller gives it, and the callers read this name to make that path. The
+# dashboard's Models tab reads it on each request to serve the page; no
+# backtest writes the page so far. model_page.py and the backtester never read
+# it, so it is not one of the five constants above, and changing it leaves the
+# backtest's code fingerprint alone.
 MODEL_PAGE_FILENAME = "model_dashboard.html"
 
 # Seconds the live dashboard waits on a silent connection before dropping it.
@@ -1595,8 +1596,8 @@ LIVE_DASHBOARD_HEALTH_MAX_BYTES = 65_536
 # A file the live dashboard sends is copied in blocks of this many bytes.
 LIVE_DASHBOARD_FILE_BLOCK_BYTES = 1_048_576
 
-# How long, in seconds, the live dashboard's Backtest, Data or Pairs tab may
-# stay hidden before its frame is emptied, so the browser frees the page it held
+# How long, in seconds, the live dashboard's Backtest, Data, Pairs or Models
+# tab may stay hidden before its frame is emptied, so the browser frees the page it held
 # (read only by live_dashboard.py, which writes it into the tab page's
 # script). Going back to the tab loads the page again, at the run's own
 # scenario; going back sooner finds it as it was left.
@@ -1604,8 +1605,8 @@ LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS = 300
 
 # The chart library the Live tab loads: the same Plotly build the backtest
 # page loads, and its integrity hash (the sha384 of that file, so the browser
-# runs it only when it is exactly that file). The Data page (eda.py) loads the
-# same copy.
+# runs it only when it is exactly that file). The Data page (eda.py), the Pairs
+# page (pair_page.py) and the Models page (model_page.py) load the same copy.
 LIVE_DASHBOARD_PLOTLY_URL = "https://cdn.plot.ly/plotly-2.30.0.min.js"
 LIVE_DASHBOARD_PLOTLY_SRI = "sha384-H7GB7Kme/VbPI/0S4LNq7OixFNVRgRGE8kyqTntBuiXle1KBm8KWLQh/Ah6bXCYW"
 

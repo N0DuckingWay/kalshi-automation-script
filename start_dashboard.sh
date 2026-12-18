@@ -12,7 +12,10 @@
 # backtest rebuilds (or python3 -m kalshi_betting.eda); Pairs,
 # pair_data_page.html, the report on the pair database, which each backtest
 # also rebuilds (or python3 -m kalshi_betting.backtest --pair-data-only; until
-# that file exists, the tab shows a short note that there is no page yet); and Run, the
+# that file exists, the tab shows a short note that there is no page yet);
+# Models, model_dashboard.html, the comparison of four kinds of model with
+# your saved settings (no backtest builds it so far; until that file exists,
+# the tab shows a short note that there is no page yet); and Run, the
 # latest run's page, shown once a run starts. It opens the page in the
 # browser. The live-defaults server (kalshi_betting.defaults_server) serves
 # the pages the Trading, Scheduler and Run tabs show; it opens nothing
@@ -44,9 +47,10 @@ usage() {
   cat <<'EOF'
 usage: start_dashboard.sh [--seed] [--no-browser]
 
-Start the live dashboard (its Live trading, Backtest, Trading, Scheduler, Data and Pairs tabs) and the
-live-defaults server (the Trading tab's pages, where the live defaults are saved and
-live runs are started) from this checkout, and open the page on its Live trading tab.
+Start the live dashboard (its Live trading, Backtest, Trading, Scheduler, Data,
+Pairs and Models tabs) and the live-defaults server (the Trading tab's pages,
+where the live defaults are saved and live runs are started) from this checkout,
+and open the page on its Live trading tab.
 
   --seed        open the trading page proposing the seed values instead
   --no-browser  open nothing; only log the addresses

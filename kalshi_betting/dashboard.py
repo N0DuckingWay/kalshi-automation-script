@@ -39,7 +39,8 @@ Purpose:
     DASHBOARD_FILES_DIRNAME beside it must be kept with it.
     A small Terms link under the title jumps to a Terms section after the
     last of them: the backtest page's share of the dictionary of scores in
-    glossary.py (the Data page and the Pairs page render their own shares of the same text).
+    glossary.py (the Data page, the Pairs page and the Models page render
+    their own shares of the same text).
 
     A sticky filter bar at the top of the page — Per-category k ("No":
     every scenario at the one k the k select chooses; "Yes", on a page that

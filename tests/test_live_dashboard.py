@@ -1,13 +1,14 @@
 """Tests for live_dashboard.py: what the Live trading tab shows (payload), the
 tab page's server (one read of the account at a time, refusals of every
 request not from its own page), the backtest page's server (the page and its
-chunk files, and nothing outside them, the Data page at /eda/ and the Pairs page
-at /pairs/), the socket side, main()'s start and its reuse of a running dashboard, the page's script (run under
+chunk files, and nothing outside them, the Data page at /eda/, the Pairs page
+at /pairs/ and the Models page at /models/), the socket side, main()'s start
+and its reuse of a running dashboard, the page's script (run under
 tests/js/live_harness.js with node or jsc, skipping without either), including
-the Trading and Run tabs (the frames that show the live-defaults server's pages
-and the messages those pages and the backtest page send), the checks that the
-tab page and the live-defaults server name each other alike (the one place
-these tests read defaults_server), and the rules that keep the dashboard
+the Trading and Run tabs (the frames that show the live-defaults server's
+pages and the messages those pages and the backtest page send), the checks
+that the tab page and the live-defaults server name each other alike (the one
+place these tests read defaults_server), and the rules that keep the dashboard
 read-only and away from the order path.
 
 All offline: the Kalshi client is never built for real (historical's builder
@@ -704,16 +705,18 @@ class TestPageApp:
         [frame_src] = [p for p in csp.split("; ") if p.startswith("frame-src ")]
         assert frame_src == (f"frame-src http://127.0.0.1:{config.LIVE_BACKTEST_PORT} "
                              f"http://127.0.0.1:{config.DEFAULTS_SERVER_PORT}")
-        # The backtest, Data and Pairs addresses, the trading and run pages' addresses
+        # The backtest, Data, Pairs and Models addresses, the trading and run pages' addresses
         # and the request header are written into the script; every page it
         # frames is on an origin frame-src allows
         assert json.dumps(live_dashboard.BACKTEST_URL) in script
         assert json.dumps(live_dashboard.DATA_URL) in script
         assert json.dumps(live_dashboard.PAIRS_URL) in script
+        assert json.dumps(live_dashboard.MODELS_URL) in script
         assert live_dashboard.DATA_URL == f"http://127.0.0.1:{config.LIVE_BACKTEST_PORT}/eda/"
         assert live_dashboard.PAIRS_URL == f"http://127.0.0.1:{config.LIVE_BACKTEST_PORT}/pairs/"
+        assert live_dashboard.MODELS_URL == f"http://127.0.0.1:{config.LIVE_BACKTEST_PORT}/models/"
         for url in (live_dashboard.BACKTEST_URL, live_dashboard.DATA_URL,
-                    live_dashboard.PAIRS_URL):
+                    live_dashboard.PAIRS_URL, live_dashboard.MODELS_URL):
             assert url.startswith(frame_src.split()[1] + "/"), url
         assert json.dumps(config.LIVE_DASHBOARD_REQUEST_HEADER) in script
         for url, value in (("TRADING_URL", live_dashboard.TRADING_URL),
@@ -735,25 +738,27 @@ class TestPageApp:
                          r'aria-controls="panel-data">Data</button>', page)
         assert re.search(r'id="tab-pairs" role="tab" aria-selected="false" '
                          r'aria-controls="panel-pairs">Pairs</button>', page)
+        assert re.search(r'id="tab-models" role="tab" aria-selected="false" '
+                         r'aria-controls="panel-models">Models</button>', page)
         # The Run tab is hidden until the first run is reported
         assert re.search(r'id="tab-run" role="tab" aria-selected="false" '
                          r'aria-controls="panel-run" hidden>Run</button>', page)
         assert re.search(r'id="tab-scheduler" role="tab" aria-selected="false" '
                          r'aria-controls="panel-scheduler">Scheduler</button>', page)
-        # Seven tab buttons, in order (Pairs right after Data, Run last), and nothing
-        # else in the tab list
+        # Eight tab buttons, in order (Pairs right after Data, Models right after Pairs, Run
+        # last), and nothing else in the tab list
         assert re.findall(r'role="tab"[^>]*>([^<]+)</button>', page) == [
-            "Live trading", "Backtest", "Trading", "Scheduler", "Data", "Pairs", "Run"]
+            "Live trading", "Backtest", "Trading", "Scheduler", "Data", "Pairs", "Models", "Run"]
         tablist = page.split('<div class="tabs" role="tablist">', 1)[1].split("</div>", 1)[0]
-        assert re.findall(r"<(\w+)", tablist) == ["button"] * 7
-        for name in ("backtest", "trading", "scheduler", "data", "pairs", "run"):
+        assert re.findall(r"<(\w+)", tablist) == ["button"] * 8
+        for name in ("backtest", "trading", "scheduler", "data", "pairs", "models", "run"):
             assert re.search(rf'<section id="panel-{name}" role="tabpanel" '
                              rf'aria-labelledby="tab-{name}" hidden>', page)
         # Only the Run tab button starts hidden; the page opens on Live trading
         assert _hidden_at_start() == ["tab-run", "live-warnings", "live-empty",
                                       "live-holdings-empty", "panel-backtest", "panel-trading",
                                       "panel-scheduler", "panel-data", "panel-pairs",
-                                      "panel-run"]
+                                      "panel-models", "panel-run"]
         for i, (label, _, _) in enumerate(config.LIVE_DASHBOARD_PERIODS):
             pressed = "true" if i == 0 else "false"
             assert f'id="period-{i}" aria-pressed="{pressed}">{label}</button>' in page
@@ -766,12 +771,14 @@ class TestPageApp:
                                                  ("scheduler-frame", "Scheduler"),
                                                  ("data-frame", "Data"),
                                                  ("pairs-frame", "Pairs"),
+                                                 ("models-frame", "Models"),
                                                  ("run-frame", "Latest run")]
-        # Six frames in all, each in its tab's panel
-        assert page.count("<iframe") == 6
+        # Seven frames in all, each in its tab's panel
+        assert page.count("<iframe") == 7
         for frame, panel in (("backtest-frame", "backtest"), ("trading-frame", "trading"),
                              ("scheduler-frame", "scheduler"), ("data-frame", "data"),
-                             ("pairs-frame", "pairs"), ("run-frame", "run")):
+                             ("pairs-frame", "pairs"), ("models-frame", "models"),
+                             ("run-frame", "run")):
             section = page.split(f'<section id="panel-{panel}"', 1)[1].split("</section>", 1)[0]
             assert f'<iframe id="{frame}"' in section
         sandboxes = {i: sandbox.split() for i, _, sandbox in frames}
@@ -789,6 +796,10 @@ class TestPageApp:
         assert sandboxes["pairs-frame"] == ["allow-scripts", "allow-same-origin",
                                             "allow-downloads"]
         assert sandboxes["pairs-frame"] == sandboxes["data-frame"]
+        # So does the Models page, in the same words again
+        assert sandboxes["models-frame"] == ["allow-scripts", "allow-same-origin",
+                                             "allow-downloads"]
+        assert sandboxes["models-frame"] == sandboxes["data-frame"]
         # The trading page: its scripts and its own form, in its own origin
         # (without it the browser sends the form's Origin as "null", which the
         # live-defaults server refuses); no window, no download
@@ -799,13 +810,14 @@ class TestPageApp:
         # A run page: its one script, in its own origin, and nothing more
         assert sandboxes["run-frame"] == ["allow-scripts", "allow-same-origin"]
         # No frame may open a window
-        for frame in ("backtest-frame", "data-frame", "pairs-frame", "trading-frame", "run-frame"):
+        for frame in ("backtest-frame", "data-frame", "pairs-frame", "models-frame",
+                      "trading-frame", "run-frame"):
             assert not [s for s in sandboxes[frame] if "popups" in s], frame
         assert "allow-popups" not in live_dashboard._FRAME_SANDBOX
         # The page lets any of its frames load the live-defaults server's pages (frame-src),
         # so the backtest page could point its own frame at the trading page: the Backtest,
-        # Data and Pairs frames may never send a form, so its buttons do nothing there
-        for frame in ("backtest-frame", "data-frame", "pairs-frame"):
+        # Data, Pairs and Models frames may never send a form, so its buttons do nothing there
+        for frame in ("backtest-frame", "data-frame", "pairs-frame", "models-frame"):
             assert "allow-forms" not in sandboxes[frame], frame
         # No frame is given an address in the markup: the script sets each
         assert ' src="' not in page.split('<section id="panel-backtest"', 1)[1].split(
@@ -826,17 +838,20 @@ class TestPageApp:
         assert ('<details id="live-area-details"><summary>The chart\'s figures</summary>'
                 in page)
 
-    def test_the_pairs_frame_may_do_what_the_data_frame_may_and_never_send_a_form(self):
-        # One definition of the words: the Pairs page is served as the Data page is, so its
-        # frame may do exactly what the Data page's may (a chart's download needs
-        # allow-downloads) and no more
+    def test_the_pairs_and_models_frames_may_do_what_the_data_frame_may_and_never_send_a_form(
+            self):
+        # One definition of the words: the Pairs and Models pages are served as the Data page
+        # is, so their frames may do exactly what the Data page's may (a chart's download
+        # needs allow-downloads) and no more
         assert live_dashboard._PAIRS_FRAME_SANDBOX == live_dashboard._DATA_FRAME_SANDBOX
+        assert live_dashboard._MODELS_FRAME_SANDBOX == live_dashboard._DATA_FRAME_SANDBOX
         allowed = {"allow-scripts", "allow-same-origin", "allow-downloads"}
         # The tab page lets any of its frames load the live-defaults server's pages
         # (frame-src), so no frame of a page from the backtest port's server may send a
         # form, open a window, ask the reader anything or move the tab page
         for sandbox in (live_dashboard._FRAME_SANDBOX, live_dashboard._DATA_FRAME_SANDBOX,
-                        live_dashboard._PAIRS_FRAME_SANDBOX):
+                        live_dashboard._PAIRS_FRAME_SANDBOX,
+                        live_dashboard._MODELS_FRAME_SANDBOX):
             assert set(sandbox.split()) == allowed, sandbox
             for word in ("allow-forms", "allow-popups", "allow-modals", "allow-top-navigation"):
                 assert word not in sandbox, (word, sandbox)
@@ -847,15 +862,16 @@ class TestPageApp:
         [tabs] = re.findall(r"var TABS = \[([^\]]*)\];", script)
         names = re.findall(r"'(\w+)'", tabs)
         assert names == re.findall(r'<button type="button" id="tab-(\w+)" role="tab"', page)
-        assert names == ["live", "backtest", "trading", "scheduler", "data", "pairs", "run"]
-        # FRAMES: the three pages of the backtest port's server, each in its own tab's frame,
+        assert names == ["live", "backtest", "trading", "scheduler", "data", "pairs", "models",
+                         "run"]
+        # FRAMES: the four pages of the backtest port's server, each in its own tab's frame,
         # loaded on the tab's first visit and emptied after the delay
         [frames] = re.findall(r"var FRAMES = \{(.*?)\};", script, re.S)
         assert re.findall(r"(\w+): \['([\w-]+)', (\w+)\]", frames) == [
             ("backtest", "backtest-frame", "BACKTEST_URL"), ("data", "data-frame", "DATA_URL"),
-            ("pairs", "pairs-frame", "PAIRS_URL")]
+            ("pairs", "pairs-frame", "PAIRS_URL"), ("models", "models-frame", "MODELS_URL")]
         for name, frame in (("backtest", "backtest-frame"), ("data", "data-frame"),
-                            ("pairs", "pairs-frame")):
+                            ("pairs", "pairs-frame"), ("models", "models-frame")):
             section = page.split(f'<section id="panel-{name}"', 1)[1].split("</section>", 1)[0]
             assert f'<iframe id="{frame}"' in section
 
@@ -868,7 +884,8 @@ class TestPageApp:
         holding = {name for name, body in re.findall(
             r'<section id="panel-(\w+)"[^>]*>(.*?)</section>', live_dashboard._SHELL, re.S)
             if "<iframe" in body}
-        assert sized == holding == {"backtest", "trading", "scheduler", "data", "pairs", "run"}
+        assert sized == holding == {"backtest", "trading", "scheduler", "data", "pairs", "models",
+                                    "run"}
 
     def test_health_names_this_checkout_and_its_code(self):
         response = _get(PageApp(), "/health")
@@ -1018,6 +1035,7 @@ class TestPageApp:
         assert _get(PageApp(), "/backtest/").status == 404
         assert _get(PageApp(), "/eda/").status == 404
         assert _get(PageApp(), "/pairs/").status == 404
+        assert _get(PageApp(), "/models/").status == 404
 
     def test_a_page_app_built_without_a_reader_refuses_to_read(self):
         response = _get(PageApp(), "/api/live", headers=LIVE_HEADER)
@@ -1028,13 +1046,14 @@ class TestPageApp:
 
 @pytest.fixture
 def checkout(tmp_path, monkeypatch):
-    """config.PROJECT_ROOT at a folder of its own, holding a backtest page, the Data and Pairs pages and one chunk file."""
+    """config.PROJECT_ROOT at a folder of its own, holding a backtest page, the Data, Pairs and Models pages and one chunk file."""
     root = tmp_path / "checkout"
     chunks = root / config.DASHBOARD_FILES_DIRNAME / "build1"
     chunks.mkdir(parents=True)
     (root / config.DASHBOARD_FILENAME).write_text("<html>the backtest</html>", encoding="utf-8")
     (root / config.EDA_DASHBOARD_FILENAME).write_text("<html>the data</html>", encoding="utf-8")
     (root / config.PAIR_DATA_PAGE_FILENAME).write_text("<html>the pairs</html>", encoding="utf-8")
+    (root / config.MODEL_PAGE_FILENAME).write_text("<html>the models</html>", encoding="utf-8")
     (chunks / "chunk-3.js").write_text("window.__dashChunk(1);", encoding="utf-8")
     (chunks / "notes.txt").write_text("not a chunk", encoding="utf-8")
     (root / "secrets.js").write_text("outside", encoding="utf-8")
@@ -1107,7 +1126,12 @@ class TestBacktestApp:
                        f"/pairs/{config.PAIR_DATA_PAGE_FILENAME}", "/pairs/x.js",
                        "/pairs/index.html", "/pairs//", "/pairs/../backtest/",
                        "/pairs/../secrets.js", "/pairs/%2e%2e/secrets.js", "/pairs/eda/",
-                       "/pairs.html", "/Pairs/", "/PAIRS/"):
+                       "/pairs.html", "/Pairs/", "/PAIRS/",
+                       f"/{config.MODEL_PAGE_FILENAME}",
+                       f"/models/{config.MODEL_PAGE_FILENAME}", "/models/x.js",
+                       "/models/index.html", "/models//", "/models/../backtest/",
+                       "/models/../secrets.js", "/models/%2e%2e/secrets.js", "/models/eda/",
+                       "/models.html", "/Models/", "/MODELS/"):
             assert _backtest(target).status == 404, target
 
     def test_an_unchanged_file_is_304(self, checkout):
@@ -1189,27 +1213,44 @@ class TestBacktestApp:
         assert BacktestApp().handle(request).status == 403
 
 
+# The pages the backtest page's port serves besides the backtest page itself: each one's
+# address without its closing slash, and the config constant that names its file
+_FRAMED_PAGES = (("/eda", "EDA_DASHBOARD_FILENAME"), ("/pairs", "PAIR_DATA_PAGE_FILENAME"),
+                 ("/models", "MODEL_PAGE_FILENAME"))
+
+
 class _FramedPageRoutes:
     """
-    What the Data page (/eda/) and the Pairs page (/pairs/) share on the backtest page's port.
+    What the Data page (/eda/), the Pairs page (/pairs/) and the Models page (/models/) share on the backtest page's port.
 
     Each is one file under config.PROJECT_ROOT (named by a config constant, read when
     a request is handled) shown at its address, with a short note in its place while the
     file is missing, under the backtest page's rules: its Host, method and cross-site
     checks, its framing headers and its 304 answers. A subclass names the route, the
-    config constant of the file's name, the words its no-page note must hold and the other
-    page, so each test holds for both pages and each page is checked to be its own file.
+    config constant of the file's name and the words its no-page note must hold, so each
+    test holds for every page and each page is checked to be its own file, apart from the
+    others.
     """
 
     route: str
     name_in_config: str
     no_page_words: tuple[str, ...]
-    other_route: str
-    other_name_in_config: str
 
     def _name(self) -> str:
         """The file's name, as config gives it now."""
         return getattr(config, self.name_in_config)
+
+    def _others(self) -> list[tuple[str, str]]:
+        """The address and file name, as config gives them now, of each other framed page."""
+        return [(route, getattr(config, name)) for route, name in _FRAMED_PAGES
+                if route != self.route]
+
+    def test_it_is_one_of_the_framed_pages(self):
+        assert (self.route, self.name_in_config) in _FRAMED_PAGES
+        # Three pages, three addresses and three files: none shares its file with another
+        names = [getattr(config, name) for _, name in _FRAMED_PAGES]
+        assert len(set(names)) == len(names) == 3
+        assert len({route for route, _ in _FRAMED_PAGES}) == 3
 
     def test_the_address_without_its_slash_is_sent_on(self, checkout):
         response = _backtest(self.route)
@@ -1224,11 +1265,11 @@ class _FramedPageRoutes:
         assert response.status == 200
         assert response.body == checkout / self._name()
         assert response.content_type == "text/html; charset=utf-8"
-        # Each page is its own file: the backtest page and the other page are still theirs
+        # Each page is its own file: the backtest page and the other pages are still theirs
         assert _backtest("/backtest/").body == checkout / config.DASHBOARD_FILENAME
-        other = getattr(config, self.other_name_in_config)
-        assert _backtest(f"{self.other_route}/").body == checkout / other
-        assert self._name() != other
+        for route, name in self._others():
+            assert _backtest(f"{route}/").body == checkout / name, route
+            assert self._name() != name
 
     def test_no_page_yet(self, checkout):
         (checkout / self._name()).unlink()
@@ -1241,9 +1282,9 @@ class _FramedPageRoutes:
         assert "<script" not in response.body
         # Framed like a page
         assert dict(response.headers)["Content-Security-Policy"].startswith("frame-ancestors ")
-        # The other page is not touched by it
-        assert _backtest(f"{self.other_route}/").body == checkout / getattr(
-            config, self.other_name_in_config)
+        # The other pages are not touched by it
+        for route, name in self._others():
+            assert _backtest(f"{route}/").body == checkout / name, route
 
     def test_a_directory_in_place_of_the_page_is_the_no_page_note(self, checkout):
         # Only a regular file is served: a folder of that name is no page
@@ -1359,7 +1400,7 @@ class _FramedPageRoutes:
 
     @pytest.mark.parametrize("tail", [
         "x.js", "/", "index.html", "../backtest/", "../secrets.js", "%2e%2e/secrets.js",
-        "..%2fsecrets.js", "%2e%2e%2fbacktest%2f", "a/b", "eda/", "pairs/", "\\"])
+        "..%2fsecrets.js", "%2e%2e%2fbacktest%2f", "a/b", "eda/", "pairs/", "models/", "\\"])
     def test_nothing_else_is_reached_through_its_address(self, checkout, tail):
         # The one file each of these addresses reads is its page: the same address with
         # anything after the slash, however spelled, is a plain 404
@@ -1388,8 +1429,6 @@ class TestDataPageRoute(_FramedPageRoutes):
     name_in_config = "EDA_DASHBOARD_FILENAME"
     no_page_words = ("There is no Data page yet", "python3 -m kalshi_betting.backtest",
                      "python3 -m kalshi_betting.eda", "choose the Data tab again")
-    other_route = "/pairs"
-    other_name_in_config = "PAIR_DATA_PAGE_FILENAME"
 
 
 class TestPairsPageRoute(_FramedPageRoutes):
@@ -1401,8 +1440,6 @@ class TestPairsPageRoute(_FramedPageRoutes):
                      "python3 -m kalshi_betting.backtest",
                      "python3 -m kalshi_betting.backtest --pair-data-only",
                      "reload the dashboard and choose the Pairs tab")
-    other_route = "/eda"
-    other_name_in_config = "EDA_DASHBOARD_FILENAME"
 
     def test_the_note_names_only_commands_that_exist(self, checkout):
         # The note offers the backtest, which builds the page at its end, and the
@@ -1416,6 +1453,54 @@ class TestPairsPageRoute(_FramedPageRoutes):
         options = {option for action in backtest._build_parser()._actions
                    for option in action.option_strings}
         assert "--pair-data-only" in options and "--pair-data-only" in body
+
+
+class TestModelsPageRoute(_FramedPageRoutes):
+    """/models/ on the backtest page's port: the Models page, served exactly as the Data page is."""
+
+    route = "/models"
+    name_in_config = "MODEL_PAGE_FILENAME"
+    no_page_words = ("There is no Models page yet", config.MODEL_PAGE_FILENAME,
+                     "no backtest builds it so far",
+                     "reload the dashboard and choose the Models tab")
+
+    def test_the_note_names_no_command(self, checkout):
+        # No backtest builds this page so far, so the note offers no command and no flag:
+        # all it can say is where the file goes. It must not claim that live trading uses
+        # the models either
+        (checkout / config.MODEL_PAGE_FILENAME).unlink()
+        body = _backtest("/models/").body
+        assert "<title>No Models page yet</title>" in body
+        for words in ("python3", "kalshi_betting", " --", "<a ", "<script", "<form"):
+            assert words not in body, words
+        assert "live trading" not in body.lower()
+        # Only its words are in it: the file's name once, and nothing from the request
+        assert body.count(config.MODEL_PAGE_FILENAME) == 1
+        assert _backtest("/models/?x=%3Cscript%3E").body == body
+
+    def test_the_note_names_the_four_kinds_of_model_config_names(self, checkout):
+        # The note types the four names by hand (the dashboard reads no model constant but
+        # the page's file name), so this is the one place they are held to config's
+        (checkout / config.MODEL_PAGE_FILENAME).unlink()
+        body = _backtest("/models/").body
+        names = list(config.MODEL_NAMES.values())
+        assert len(names) == 4
+        for name in names:
+            assert name in body, name
+
+    def test_nothing_the_request_says_picks_the_file(self, checkout):
+        # The one file read is config's, under config's project folder: a query, a header
+        # or a path naming another file changes nothing, and the page's own name is no address
+        page = checkout / config.MODEL_PAGE_FILENAME
+        hostile = {"X-Original-URL": "/secrets.js", "Referer": "http://127.0.0.1/../secrets.js",
+                   "X-File": "../secrets.js"}
+        for target in ("/models/?file=../secrets.js", "/models/?name=secrets.js&path=/etc/passwd",
+                       "/models/?page=%2e%2e/secrets.js"):
+            assert _backtest(target, headers=hostile).body == page, target
+        for target in ("/models/../secrets.js", "/models/..%2fsecrets.js",
+                       "/models/%2e%2e%2fsecrets.js", "/models/secrets.js"):
+            assert _backtest(target, headers=hostile).status == 404, target
+        assert (checkout / "secrets.js").read_text(encoding="utf-8") == "outside"
 
 
 # ---- the socket side --------------------------------------------------------------
@@ -1491,9 +1576,10 @@ class TestOverASocket:
         assert status == 200 and body == b"" and int(headers["Content-Length"]) == len(data)
 
     @pytest.mark.parametrize("route, name_in_config", [
-        ("/eda", "EDA_DASHBOARD_FILENAME"), ("/pairs", "PAIR_DATA_PAGE_FILENAME")])
-    def test_the_data_and_pairs_pages_are_sent_whole(self, serve, checkout, monkeypatch, route,
-                                                     name_in_config):
+        ("/eda", "EDA_DASHBOARD_FILENAME"), ("/pairs", "PAIR_DATA_PAGE_FILENAME"),
+        ("/models", "MODEL_PAGE_FILENAME")])
+    def test_the_data_pairs_and_models_pages_are_sent_whole(self, serve, checkout, monkeypatch,
+                                                            route, name_in_config):
         monkeypatch.setattr(config, "LIVE_DASHBOARD_FILE_BLOCK_BYTES", 4096)
         page = checkout / getattr(config, name_in_config)
         data = os.urandom(100_000)
@@ -1851,8 +1937,8 @@ class TestMain:
         assert run_main["rates"].wait(5)
         assert f"Live dashboard at {self.BASE}/" in log and "Live dashboard stopped" in log
         # The line that gives the page's address names every tab the page has but Run
-        assert (f"Open {self.BASE}/ for the Live trading, Backtest, Trading, Scheduler, Data "
-                "and Pairs tabs") in log
+        assert (f"Open {self.BASE}/ for the Live trading, Backtest, Trading, Scheduler, Data, "
+                "Pairs and Models tabs") in log
         assert run_main["asked"] == []
 
     def test_the_help_names_the_tabs_the_page_has(self, capsys):
@@ -1860,7 +1946,7 @@ class TestMain:
             live_dashboard.main(["--help"])
         assert stopped.value.code == 0
         text = " ".join(capsys.readouterr().out.split())
-        assert "its Backtest, Data and Pairs tabs" in text
+        assert "its Backtest, Data, Pairs and Models tabs" in text
         assert "its Trading, Scheduler and Run tabs" in text
 
     def test_no_browser(self, run_main):
@@ -2220,14 +2306,17 @@ class TestPageScript:
         assert backtest["el"]["panel-backtest"]["hidden"] is False
         assert backtest["el"]["tab-backtest"]["attrs"]["aria-selected"] == "true"
         assert backtest["el"]["tab-live"]["attrs"]["aria-selected"] == "false"
-        # The Data and Pairs tabs stay shut, and their pages unloaded
+        # The Data, Pairs and Models tabs stay shut, and their pages unloaded
         assert backtest["el"]["tab-data"]["attrs"]["aria-selected"] == "false"
         assert backtest["el"]["panel-data"]["hidden"] is True
         assert backtest["el"]["tab-pairs"]["attrs"]["aria-selected"] == "false"
         assert backtest["el"]["panel-pairs"]["hidden"] is True
+        assert backtest["el"]["tab-models"]["attrs"]["aria-selected"] == "false"
+        assert backtest["el"]["panel-models"]["hidden"] is True
         # (an element the script never touched is not in the snapshot)
         assert backtest["el"].get("data-frame", {"src": ""})["src"] == ""
         assert backtest["el"].get("pairs-frame", {"src": ""})["src"] == ""
+        assert backtest["el"].get("models-frame", {"src": ""})["src"] == ""
         assert backtest["srcSets"] == _AT_START + 1
         live = snaps["live"]
         assert [(p["call"], p["id"]) for p in live["plots"]] == [
@@ -2236,6 +2325,7 @@ class TestPageScript:
         assert live["el"]["panel-backtest"]["hidden"] is True
         assert live["el"]["panel-data"]["hidden"] is True
         assert live["el"]["panel-pairs"]["hidden"] is True
+        assert live["el"]["panel-models"]["hidden"] is True
         assert snaps["again"]["srcSets"] == _AT_START + 1
 
     def test_the_data_tab_loads_its_page_once(self, tmp_path):
@@ -2249,39 +2339,42 @@ class TestPageScript:
 
         def tabs(snap):
             el = snap["el"]
-            names = ("live", "backtest", "trading", "data", "pairs", "run")
+            names = ("live", "backtest", "trading", "data", "pairs", "models", "run")
             return ([el[f"tab-{t}"]["attrs"]["aria-selected"] for t in names],
                     [el[f"panel-{t}"]["hidden"] for t in names])
 
         first = snaps["data"]
-        assert tabs(first) == (["false", "false", "false", "true", "false", "false"],
-                               [True, True, True, False, True, True])
+        assert tabs(first) == (["false", "false", "false", "true", "false", "false", "false"],
+                               [True, True, True, False, True, True, True])
         assert first["el"]["data-frame"]["src"] == live_dashboard.DATA_URL
         assert first["el"].get("backtest-frame", {"src": ""})["src"] == ""
         assert first["el"].get("pairs-frame", {"src": ""})["src"] == ""
+        assert first["el"].get("models-frame", {"src": ""})["src"] == ""
         assert first["srcSets"] == _AT_START + 1
         # Choosing the Data tab draws and resizes no Live chart (a snapshot's
         # plots are the calls since the one before it)
         assert first["plots"] == []
         backtest = snaps["backtest"]
-        assert tabs(backtest) == (["false", "true", "false", "false", "false", "false"],
-                                  [True, False, True, True, True, True])
+        assert tabs(backtest) == (["false", "true", "false", "false", "false", "false", "false"],
+                                  [True, False, True, True, True, True, True])
         assert backtest["el"]["backtest-frame"]["src"] == live_dashboard.BACKTEST_URL
         assert backtest["srcSets"] == _AT_START + 2
-        assert tabs(snaps["data-again"]) == (["false", "false", "false", "true", "false", "false"],
-                                             [True, True, True, False, True, True])
+        assert tabs(snaps["data-again"]) == (
+            ["false", "false", "false", "true", "false", "false", "false"],
+            [True, True, True, False, True, True, True])
         assert snaps["data-again"]["srcSets"] == _AT_START + 2
         live = snaps["live"]
-        assert tabs(live) == (["true", "false", "false", "false", "false", "false"],
-                              [False, True, True, True, True, True])
+        assert tabs(live) == (["true", "false", "false", "false", "false", "false", "false"],
+                              [False, True, True, True, True, True, True])
         assert [(p["call"], p["id"]) for p in live["plots"]] == [
             ("resize", "live-area"), ("resize", "live-groups")]
         # Each frame loaded once, however often its tab was chosen
         assert snaps["again"]["srcSets"] == _AT_START + 2
         assert snaps["again"]["loads"] == {"trading-frame": 1, "data-frame": 1,
                                            "backtest-frame": 1}
-        assert tabs(snaps["again"]) == (["false", "false", "false", "true", "false", "false"],
-                                        [True, True, True, False, True, True])
+        assert tabs(snaps["again"]) == (
+            ["false", "false", "false", "true", "false", "false", "false"],
+            [True, True, True, False, True, True, True])
 
     def test_the_pairs_tab_loads_its_page_once(self, tmp_path):
         data = payload(_view())
@@ -2296,39 +2389,89 @@ class TestPageScript:
 
         def tabs(snap):
             el = snap["el"]
-            names = ("live", "backtest", "trading", "data", "pairs", "run")
+            names = ("live", "backtest", "trading", "data", "pairs", "models", "run")
             return ([el[f"tab-{t}"]["attrs"]["aria-selected"] for t in names],
                     [el[f"panel-{t}"]["hidden"] for t in names])
 
         first = snaps["pairs"]
-        assert tabs(first) == (["false", "false", "false", "false", "true", "false"],
-                               [True, True, True, True, False, True])
+        assert tabs(first) == (["false", "false", "false", "false", "true", "false", "false"],
+                               [True, True, True, True, False, True, True])
         assert first["el"]["pairs-frame"]["src"] == live_dashboard.PAIRS_URL
         # No other page frame is loaded by it
         assert first["el"].get("backtest-frame", {"src": ""})["src"] == ""
         assert first["el"].get("data-frame", {"src": ""})["src"] == ""
+        assert first["el"].get("models-frame", {"src": ""})["src"] == ""
         assert first["srcSets"] == _AT_START + 1
         # Choosing the Pairs tab draws and resizes no Live chart
         assert first["plots"] == []
         # The Data tab loads the Data page (and only it); the Pairs frame keeps its page
         data_tab = snaps["data"]
-        assert tabs(data_tab) == (["false", "false", "false", "true", "false", "false"],
-                                  [True, True, True, False, True, True])
+        assert tabs(data_tab) == (["false", "false", "false", "true", "false", "false", "false"],
+                                  [True, True, True, False, True, True, True])
         assert data_tab["el"]["data-frame"]["src"] == live_dashboard.DATA_URL
         assert data_tab["el"]["pairs-frame"]["src"] == live_dashboard.PAIRS_URL
         assert data_tab["srcSets"] == _AT_START + 2
         assert snaps["pairs-again"]["srcSets"] == _AT_START + 2
         live = snaps["live"]
-        assert tabs(live) == (["true", "false", "false", "false", "false", "false"],
-                              [False, True, True, True, True, True])
+        assert tabs(live) == (["true", "false", "false", "false", "false", "false", "false"],
+                              [False, True, True, True, True, True, True])
         assert [(p["call"], p["id"]) for p in live["plots"]] == [
             ("resize", "live-area"), ("resize", "live-groups")]
         # Each frame loaded once, however often its tab was chosen
         assert snaps["again"]["srcSets"] == _AT_START + 3
         assert snaps["again"]["loads"] == {"trading-frame": 1, "pairs-frame": 1,
                                            "data-frame": 1, "backtest-frame": 1}
-        assert tabs(snaps["again"]) == (["false", "false", "false", "false", "true", "false"],
-                                        [True, True, True, True, False, True])
+        assert tabs(snaps["again"]) == (
+            ["false", "false", "false", "false", "true", "false", "false"],
+            [True, True, True, True, False, True, True])
+
+    def test_the_models_tab_loads_its_page_once(self, tmp_path):
+        data = payload(_view())
+        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
+            ["settle"], ["snap", "shown"], ["click", "tab-models"], ["snap", "models"],
+            ["click", "tab-pairs"], ["snap", "pairs"], ["click", "tab-models"],
+            ["snap", "models-again"], ["click", "tab-live"], ["snap", "live"],
+            ["click", "tab-backtest"], ["click", "tab-models"], ["snap", "again"]])
+        # Nothing loads the Models page until its tab is chosen
+        assert snaps["shown"]["srcSets"] == _AT_START
+        assert snaps["shown"]["loads"] == {"trading-frame": 1}
+
+        def tabs(snap):
+            el = snap["el"]
+            names = ("live", "backtest", "trading", "data", "pairs", "models", "run")
+            return ([el[f"tab-{t}"]["attrs"]["aria-selected"] for t in names],
+                    [el[f"panel-{t}"]["hidden"] for t in names])
+
+        first = snaps["models"]
+        assert tabs(first) == (["false", "false", "false", "false", "false", "true", "false"],
+                               [True, True, True, True, True, False, True])
+        assert first["el"]["models-frame"]["src"] == live_dashboard.MODELS_URL
+        # No other page frame is loaded by it
+        for frame in ("backtest-frame", "data-frame", "pairs-frame"):
+            assert first["el"].get(frame, {"src": ""})["src"] == "", frame
+        assert first["srcSets"] == _AT_START + 1
+        # Choosing the Models tab draws and resizes no Live chart
+        assert first["plots"] == []
+        # The Pairs tab loads the Pairs page (and only it); the Models frame keeps its page
+        pairs_tab = snaps["pairs"]
+        assert tabs(pairs_tab) == (["false", "false", "false", "false", "true", "false", "false"],
+                                   [True, True, True, True, False, True, True])
+        assert pairs_tab["el"]["pairs-frame"]["src"] == live_dashboard.PAIRS_URL
+        assert pairs_tab["el"]["models-frame"]["src"] == live_dashboard.MODELS_URL
+        assert pairs_tab["srcSets"] == _AT_START + 2
+        assert snaps["models-again"]["srcSets"] == _AT_START + 2
+        live = snaps["live"]
+        assert tabs(live) == (["true", "false", "false", "false", "false", "false", "false"],
+                              [False, True, True, True, True, True, True])
+        assert [(p["call"], p["id"]) for p in live["plots"]] == [
+            ("resize", "live-area"), ("resize", "live-groups")]
+        # Each frame loaded once, however often its tab was chosen
+        assert snaps["again"]["srcSets"] == _AT_START + 3
+        assert snaps["again"]["loads"] == {"trading-frame": 1, "models-frame": 1,
+                                           "pairs-frame": 1, "backtest-frame": 1}
+        assert tabs(snaps["again"]) == (["false", "false", "false", "false", "false", "true",
+                                         "false"],
+                                        [True, True, True, True, True, False, True])
 
     def test_a_frame_hidden_past_the_delay_is_emptied_and_loads_again(self, tmp_path):
         data = payload(_view())
@@ -2431,6 +2574,33 @@ class TestPageScript:
         assert (again["srcSets"], again["replaced"]) == (_AT_START + 2, 1)
         assert again["el"]["panel-pairs"]["hidden"] is False
 
+    def test_the_models_frame_is_emptied_and_loaded_again_the_same_way(self, tmp_path):
+        data = payload(_view())
+        delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
+        snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
+            ["settle"], ["click", "tab-models"], ["click", "tab-live"], ["snap", "hidden"],
+            ["click", "tab-models"], ["snap", "back"], ["click", "tab-live"], ["timers"],
+            ["snap", "emptied"], ["click", "tab-models"], ["snap", "again"]])
+        hidden = snaps["hidden"]
+        assert hidden["el"]["models-frame"]["src"] == live_dashboard.MODELS_URL
+        assert (hidden["srcSets"], hidden["timers"]) == (_AT_START + 1, [delay])
+        # Back before the delay: the timer is cancelled and nothing is set
+        assert (snaps["back"]["srcSets"], snaps["back"]["timers"]) == (_AT_START + 1, [])
+        # Hidden again and left past the delay: swapped for a copy with no address (nothing
+        # navigated, so the browser's Back history is left as it was)
+        emptied = snaps["emptied"]
+        assert emptied["el"]["models-frame"]["src"] == ""
+        assert (emptied["srcSets"], emptied["timers"], emptied["replaced"]) == (
+            _AT_START + 1, [], 1)
+        # The other pages' frames were never opened, so they were never touched
+        for frame in ("backtest-frame", "data-frame", "pairs-frame"):
+            assert emptied["el"].get(frame, {"src": ""})["src"] == "", frame
+        # Choosing the tab again loads the page into the copy
+        again = snaps["again"]
+        assert again["el"]["models-frame"]["src"] == live_dashboard.MODELS_URL
+        assert (again["srcSets"], again["replaced"]) == (_AT_START + 2, 1)
+        assert again["el"]["panel-models"]["hidden"] is False
+
     def test_each_hidden_frame_has_a_timer_of_its_own(self, tmp_path):
         data = payload(_view())
         delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
@@ -2450,22 +2620,24 @@ class TestPageScript:
         assert (emptied["srcSets"], emptied["timers"], emptied["replaced"]) == (
             _AT_START + 2, [], 2)
 
-    def test_the_backtest_data_and_pairs_frames_each_have_a_timer_of_their_own(self, tmp_path):
+    def test_the_four_page_frames_each_have_a_timer_of_their_own(self, tmp_path):
         data = payload(_view())
         delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
         snaps = _run_live_script(tmp_path, [{"status": 200, "body": data}], [
             ["settle"], ["click", "tab-backtest"], ["click", "tab-data"], ["snap", "data"],
-            ["click", "tab-pairs"], ["snap", "pairs"], ["click", "tab-live"], ["snap", "live"],
+            ["click", "tab-pairs"], ["snap", "pairs"], ["click", "tab-models"],
+            ["snap", "models"], ["click", "tab-live"], ["snap", "live"],
             ["timers"], ["snap", "emptied"]])
         # Each tab left behind starts one timer, and the tab shown has none
         assert snaps["data"]["timers"] == [delay]
         assert snaps["pairs"]["timers"] == [delay, delay]
-        assert snaps["live"]["timers"] == [delay, delay, delay]
+        assert snaps["models"]["timers"] == [delay, delay, delay]
+        assert snaps["live"]["timers"] == [delay, delay, delay, delay]
         emptied = snaps["emptied"]
-        for frame in ("backtest-frame", "data-frame", "pairs-frame"):
+        for frame in ("backtest-frame", "data-frame", "pairs-frame", "models-frame"):
             assert emptied["el"][frame]["src"] == "", frame
         assert (emptied["srcSets"], emptied["timers"], emptied["replaced"]) == (
-            _AT_START + 3, [], 3)
+            _AT_START + 4, [], 4)
 
     def test_a_frame_never_opened_has_no_timer(self, tmp_path):
         data = payload(_view())
@@ -2479,6 +2651,7 @@ class TestPageScript:
         assert emptied["el"]["backtest-frame"]["src"] == ""
         assert emptied["el"].get("data-frame", {"src": ""})["src"] == ""
         assert emptied["el"].get("pairs-frame", {"src": ""})["src"] == ""
+        assert emptied["el"].get("models-frame", {"src": ""})["src"] == ""
         assert (emptied["srcSets"], emptied["replaced"]) == (_AT_START + 1, 1)
 
     def test_the_delay_in_the_script_is_the_configured_one(self, monkeypatch):
@@ -2565,7 +2738,7 @@ class TestPageScript:
 
 # The tabs the message tests read; the Scheduler tab, which takes no part in any
 # message, has its own tests (TestSchedulerTab)
-_TABS = ("live", "backtest", "trading", "data", "pairs", "run")
+_TABS = ("live", "backtest", "trading", "data", "pairs", "models", "run")
 _DEFAULTS = live_dashboard._DEFAULTS_ORIGIN
 _BACKTEST = live_dashboard._BACKTEST_ORIGIN
 _TRADING_URL = live_dashboard.TRADING_URL
@@ -2847,7 +3020,7 @@ class TestTradingAndRunTabs:
         ("trading-frame", "null"), ("trading-frame", "https://evil.test"),
         # The live-defaults server's origin, but another window
         ("run-frame", _DEFAULTS), ("backtest-frame", _DEFAULTS), ("data-frame", _DEFAULTS),
-        ("pairs-frame", _DEFAULTS), (None, _DEFAULTS),
+        ("pairs-frame", _DEFAULTS), ("models-frame", _DEFAULTS), (None, _DEFAULTS),
         # The page the Trading frame held before the tab page replaced the frame
         ("old:trading-frame", _DEFAULTS),
     ])
@@ -2866,8 +3039,8 @@ class TestTradingAndRunTabs:
         assert sent["el"].get("run-frame", {"src": ""})["src"] == ""
         assert "run-frame" not in sent["loads"]
         assert sent["el"]["tab-run"]["hidden"] is True
-        assert _shown(sent) == (["false", "false", "true", "false", "false", "false"],
-                                [True, True, False, True, True, True])
+        assert _shown(sent) == (["false", "false", "true", "false", "false", "false", "false"],
+                                [True, True, False, True, True, True, True])
         # (loaded at start, and again when the Trading tab was chosen)
         assert sent["loads"]["trading-frame"] == 2
         # No proposal kept: coming back to the tab, and Reload, each load the trading page as
@@ -2879,8 +3052,10 @@ class TestTradingAndRunTabs:
         # The backtest frame's window, but another origin
         ("backtest-frame", _DEFAULTS), ("backtest-frame", f"http://localhost:{config.LIVE_BACKTEST_PORT}"),
         ("backtest-frame", "null"),
-        # The backtest origin, but another window: the Data and Pairs pages share that origin
-        ("data-frame", _BACKTEST), ("pairs-frame", _BACKTEST), ("trading-frame", _BACKTEST),
+        # The backtest origin, but another window: the Data, Pairs and Models pages share
+        # that origin
+        ("data-frame", _BACKTEST), ("pairs-frame", _BACKTEST), ("models-frame", _BACKTEST),
+        ("trading-frame", _BACKTEST),
         ("run-frame", _BACKTEST), (None, _BACKTEST),
     ])
     def test_a_backtest_message_from_another_origin_or_window_is_ignored(self, tmp_path, source,
@@ -2940,7 +3115,7 @@ class TestTradingAndRunTabs:
         assert snaps["later"]["posted"] == [_apply(_Q)]
         assert snaps["left"]["posted"] == [_apply(_Q2)]
 
-    @pytest.mark.parametrize("shown", ["live", "trading", "data", "pairs", "run"])
+    @pytest.mark.parametrize("shown", ["live", "trading", "data", "pairs", "models", "run"])
     def test_a_late_choice_on_the_backtest_bar_puts_that_bar_back(self, tmp_path, shown):
         # The proposal on the Trading tab must never change while the reader is on another
         # tab, and the two bars must not disagree: a choice that arrives after the reader
@@ -3012,8 +3187,8 @@ class TestTradingAndRunTabs:
         # The run's page in the Run frame, its tab shown and chosen
         assert el["run-frame"]["src"] == _RUN_URL + _RUN
         assert el["tab-run"]["hidden"] is False
-        assert _shown(run) == (["false", "false", "false", "false", "false", "true"],
-                               [True, True, True, True, True, False])
+        assert _shown(run) == (["false", "false", "false", "false", "false", "false", "true"],
+                               [True, True, True, True, True, True, False])
         # The Trading frame back on the trading page for the same proposal (loaded at start,
         # when its tab was chosen and after the run), each frame a fresh copy
         assert el["trading-frame"]["src"] == f"{_TRADING_URL}?{_Q}"
@@ -3021,7 +3196,7 @@ class TestTradingAndRunTabs:
         assert run["replaced"] == 3
         assert run["posted"] == [] and run["timers"] == []
 
-    @pytest.mark.parametrize("shown", ["live", "backtest", "data", "pairs"])
+    @pytest.mark.parametrize("shown", ["live", "backtest", "data", "pairs", "models"])
     def test_a_run_reported_while_another_tab_is_shown_leaves_that_tab(self, tmp_path, shown):
         snap = _relay(tmp_path, [
             ["click", f"tab-{shown}"], _from_trading({"type": "kalshi-run", "run": _RUN}),
@@ -3058,7 +3233,8 @@ class TestTradingAndRunTabs:
 
     @pytest.mark.parametrize("source, origin", [
         ("run-frame", _DEFAULTS), ("backtest-frame", _BACKTEST), ("backtest-frame", _DEFAULTS),
-        ("data-frame", _BACKTEST), ("pairs-frame", _BACKTEST), (None, _DEFAULTS),
+        ("data-frame", _BACKTEST), ("pairs-frame", _BACKTEST), ("models-frame", _BACKTEST),
+        (None, _DEFAULTS),
         # The pages the Trading and Run frames held before the tab page replaced them
         ("old:trading-frame", _DEFAULTS), ("old:run-frame", _DEFAULTS)])
     def test_a_run_reported_by_any_other_frame_is_ignored(self, tmp_path, source, origin):
@@ -3072,8 +3248,8 @@ class TestTradingAndRunTabs:
         assert after["el"]["run-frame"]["src"] == _RUN_URL + _RUN
         assert after["loads"] == before["loads"] == {"trading-frame": 4, "run-frame": 1}
         assert _shown(after) == _shown(before) == (
-            ["false", "false", "true", "false", "false", "false"],
-            [True, True, False, True, True, True])
+            ["false", "false", "true", "false", "false", "false", "false"],
+            [True, True, False, True, True, True, True])
 
     def test_a_run_reported_by_another_frame_before_any_run_shows_nothing(self, tmp_path):
         snap = _relay(tmp_path, [
@@ -3170,23 +3346,25 @@ class TestTradingAndRunTabs:
         assert proposal["el"]["trading-frame"]["src"] == f"{_TRADING_URL}?{_Q}"
         assert (proposal["loads"], proposal["replaced"]) == ({"trading-frame": 4}, 3)
 
-    def test_only_the_backtest_data_and_pairs_frames_are_emptied(self, tmp_path):
+    def test_only_the_backtest_data_pairs_and_models_frames_are_emptied(self, tmp_path):
         delay = config.LIVE_DASHBOARD_FRAME_UNLOAD_SECONDS * 1000
         snaps = _relay(tmp_path, [
             ["click", "tab-trading"], _from_trading({"type": "kalshi-run", "run": _RUN}),
             ["snap", "run"], ["click", "tab-backtest"], ["click", "tab-data"],
-            ["click", "tab-pairs"], ["click", "tab-trading"], ["click", "tab-run"],
-            ["click", "tab-live"], ["snap", "hidden"], ["timers"], ["snap", "emptied"],
-            ["click", "tab-trading"], ["click", "tab-run"], ["snap", "back"]])
+            ["click", "tab-pairs"], ["click", "tab-models"], ["click", "tab-trading"],
+            ["click", "tab-run"], ["click", "tab-live"], ["snap", "hidden"], ["timers"],
+            ["snap", "emptied"], ["click", "tab-trading"], ["click", "tab-run"],
+            ["snap", "back"]])
         # Choosing the Trading or Run tab, or leaving one, starts no timer
         assert snaps["run"]["timers"] == []
-        # Only the three frames the tab page loads on demand get one each
-        assert snaps["hidden"]["timers"] == [delay, delay, delay]
+        # Only the four frames the tab page loads on demand get one each
+        assert snaps["hidden"]["timers"] == [delay, delay, delay, delay]
         emptied = snaps["emptied"]
-        assert emptied["replaced"] - snaps["hidden"]["replaced"] == 3
+        assert emptied["replaced"] - snaps["hidden"]["replaced"] == 4
         assert emptied["el"]["backtest-frame"]["src"] == ""
         assert emptied["el"]["data-frame"]["src"] == ""
         assert emptied["el"]["pairs-frame"]["src"] == ""
+        assert emptied["el"]["models-frame"]["src"] == ""
         # The Trading and Run frames keep their pages
         assert emptied["el"]["trading-frame"]["src"] == _TRADING_URL
         assert emptied["el"]["run-frame"]["src"] == _RUN_URL + _RUN
@@ -3194,13 +3372,13 @@ class TestTradingAndRunTabs:
         # leaves the Run frame's page as it was; no timer is started
         back = snaps["back"]
         assert back["loads"] == {"trading-frame": 5, "run-frame": 1, "backtest-frame": 1,
-                                 "data-frame": 1, "pairs-frame": 1}
+                                 "data-frame": 1, "pairs-frame": 1, "models-frame": 1}
         assert (back["timers"], back["replaced"]) == ([], emptied["replaced"] + 1)
 
     def test_the_script_points_frames_only_at_its_own_addresses(self):
         script = live_dashboard._SCRIPT
-        # Every address it sets on a frame: the backtest, Data and Pairs pages' (FRAMES), the
-        # trading page's at start, and the one point() puts on a fresh copy of a frame
+        # Every address it sets on a frame: the backtest, Data, Pairs and Models pages'
+        # (FRAMES), the trading page's at start, and the one point() puts on a fresh copy of a frame
         assert Counter(re.findall(r"\.src = ([^;]+);", script)) == Counter({
             "FRAMES[name][1]": 1, "TRADING_URL": 1, "url": 1})
         # point() is given only the trading page's address (with a checked query, through
@@ -3228,7 +3406,7 @@ class TestTradingAndRunTabs:
                 in script)
         assert "var RUN_ID = /^[0-9a-f]{16}$/;" in script
         # One message listener, taking each frame's messages only from its window and origin:
-        # the Data and Pairs frames are never listened to
+        # the Data, Pairs and Models frames are never listened to
         assert script.count("addEventListener('message'") == 1
         assert re.findall(r"sentBy\(e, '([\w-]+)', (\w+)\)", script) == [
             ("trading-frame", "DEFAULTS_ORIGIN"), ("backtest-frame", "BACKTEST_ORIGIN")]
@@ -3468,20 +3646,21 @@ class TestIsolation:
         loaded = set(json.loads(done.stdout.strip().splitlines()[-1]))
         assert "kalshi_betting.live_dashboard" in loaded
         # Nor the Data page's builder, nor the backtest that runs it, nor the Pairs
-        # page's builder: the Data and Pairs tabs serve the pages they write, from
-        # disk. The pair database's own modules (pair_db, pair_features) are not in
-        # this list: the backtester, which the dashboard already loads, imports them
-        # for its list of potential pairs, so they are loaded here without the
-        # dashboard asking; test_it_never_opens_the_pair_database checks that the
-        # dashboard's own imports never name them
+        # page's builder, nor the Models page's builder: the Data, Pairs and Models tabs
+        # serve the pages they write, from disk. The pair database's own modules
+        # (pair_db, pair_features) are not in this list: the backtester, which the
+        # dashboard already loads, imports them for its list of potential pairs, so they
+        # are loaded here without the dashboard asking; test_it_never_opens_the_pair_database
+        # checks that the dashboard's own imports never name them
         for name in ("trader", "main", "scheduler", "run_lock", "defaults_server", "v2_probe",
-                     "eda", "backtest", "pair_page"):
+                     "eda", "backtest", "pair_page", "model_page"):
             assert f"kalshi_betting.{name}" not in loaded, name
 
     def test_it_never_opens_the_pair_database(self):
-        # The Pairs tab serves the page pair_page.build_pair_page wrote, from disk: this
-        # module imports no database library, and its one use of the database's name is
-        # config's, for the note shown while there is no page
+        # The Pairs tab serves the page pair_page.build_pair_page wrote, and the Models tab
+        # the page model_page.build_model_page wrote, each from disk: this module imports
+        # no database or model library, and its one use of the database's name is config's,
+        # for the note shown while there is no Pairs page
         tree = ast.parse(inspect.getsource(live_dashboard))
         imported = set()
         for node in ast.walk(tree):
@@ -3490,19 +3669,24 @@ class TestIsolation:
             elif isinstance(node, ast.ImportFrom) and not node.level:
                 imported.add((node.module or "").split(".")[0])
         assert not imported & {"sqlite3", "pandas", "numpy", "plotly", "sklearn", "xgboost"}
-        # Nor does it import the Pairs page's builder or the pair database's modules,
-        # by an absolute or a relative import, at module level or inside a function
+        # Nor does it import the Pairs or Models page's builder or the pair database's
+        # modules, by an absolute or a relative import, at module level or inside a function
         named = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 named |= {(node.module or "").split(".")[-1]} | {alias.name for alias in node.names}
             elif isinstance(node, ast.Import):
                 named |= {alias.name.split(".")[-1] for alias in node.names}
-        assert not named & {"pair_page", "pair_db", "pair_features"}
+        assert not named & {"pair_page", "pair_db", "pair_features", "model_page"}
         used = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
                 and isinstance(node.value, ast.Name) and node.value.id == "config"
                 and node.attr.startswith("PAIR_")}
         assert used == {"PAIR_DATA_PAGE_FILENAME", "PAIR_DATA_FILENAME"}
+        # The one thing it reads of the Models page's settings is the page's file name
+        used = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name) and node.value.id == "config"
+                and node.attr.startswith("MODEL_")}
+        assert used == {"MODEL_PAGE_FILENAME"}
 
 
 class TestSchedulerTab:

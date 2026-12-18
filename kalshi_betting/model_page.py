@@ -33,8 +33,9 @@ Purpose:
     while the others still draw, and a page that cannot be written leaves any
     earlier page as it was.
 
-    Nothing calls build_model_page() yet: the backtest will build the page
-    after its own, and the dashboard's Models tab will show it.
+    Nothing calls build_model_page() so far, so no backtest builds the page.
+    The dashboard's Models tab shows the file (config.MODEL_PAGE_FILENAME) if
+    one is in the project folder, and does not import this module.
 
 Dependencies:
     The standard library, backtester (the results' classes and
@@ -47,7 +48,7 @@ Dependencies:
     (_plotly), not at the top of the module, so a failed import is caught for
     one build and a test can stand in for it; dashboard loads plotly anyway.
     It imports no module that places orders, serves the dashboard or trains a
-    model. Only backtest.py will import it.
+    model. Only backtest.py may import it, and nothing does so far.
 
 Notes:
     - The figures are never worked out here, except for the profit chart's

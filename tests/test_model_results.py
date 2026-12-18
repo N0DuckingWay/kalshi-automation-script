@@ -4,10 +4,10 @@ Author: Zachary Hoffman
 Last edited by: Zachary Hoffman
 
 Purpose:
-    Tests the models' results layout (laid out for the dashboard's Models
-    tab, which no page draws yet), for the four kinds of model that
-    forecast whether a time-series pair pays and for the saved live
-    settings. It checks config.py's five model
+    Tests the models' results layout (laid out for the Models page that
+    model_page.py draws and the dashboard's Models tab shows), for the four
+    kinds of model that forecast whether a time-series pair pays and for the
+    saved live settings. It checks config.py's five model
     constants, the field lists of backtester.ModelView and ModelResults
     (whatever reads the results reads them by these names, so they are
     pinned by name and order here and in the notes),

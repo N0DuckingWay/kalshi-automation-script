@@ -567,8 +567,11 @@ python3 -m kalshi_betting.scheduler
 # Data, eda_dashboard.html (what backtest_cache/ holds, rebuilt at the end of each
 # backtest), Pairs, pair_data_page.html (the report on the pair database, which
 # pair_page.build_pair_page writes, at the end of each backtest or after --pair-data-only; the
-# tab shows a short note until a page has been made), and Run, the latest run's page, shown
-# once a run starts. The Trading tab opens
+# tab shows a short note until a page has been made), Models, model_dashboard.html (the
+# comparison of four kinds of model with the saved live settings, which
+# model_page.build_model_page can write; no backtest builds it so far, so the tab shows a
+# short note until that file is in the project folder), and Run, the latest run's page,
+# shown once a run starts. The Trading tab opens
 # on the live defaults in force (an outdated file's values in their new form; with none
 # saved, the seed values); its dropdowns, the backtest bar's fourteen settings, propose other
 # values (Per-category k: No, Yes for the saved table, or with none saved the backtest's
