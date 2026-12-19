@@ -33328,11 +33328,25 @@ class TestSweepModelReplays:
 
     @staticmethod
     def _same_sweep(a, b) -> None:
-        """Two sweeps hold the same results: every point's trades and curve, and the rest."""
+        """
+        Two sweeps hold the same results: every point's trades and curve, and the rest.
+
+        `b` is a run with model replays, which gives every entry daily quotes
+        (three of the Backtest tab's four rebalancing choices rebalance), so
+        each of its trades' stored quotes are on the daily grid while `a`'s
+        are on the weekly one; every other field of every trade is equal.
+        """
         for left, right in zip([a.primary, *a.points, *a.scenarios],
                                [b.primary, *b.points, *b.scenarios], strict=True):
-            assert [astuple(t) for t in left.trades] == [astuple(t) for t in right.trades]
+            assert [tuple(getattr(t, f.name) for f in fields(t) if f.name != "marks")
+                    for t in left.trades] == [
+                tuple(getattr(t, f.name) for f in fields(t) if f.name != "marks")
+                for t in right.trades]
+            # The stored quotes: weekly without replays, daily with them
+            assert {q.checkpoint_days for t in left.trades if t.marks for q in t.marks} <= {7}
+            assert {q.checkpoint_days for t in right.trades if t.marks for q in t.marks} <= {1}
             pd.testing.assert_frame_equal(left.equity_df, right.equity_df, check_exact=True)
+        assert any(t.marks for t in b.primary.trades)
         for name in ("calibration", "label_coverage", "calibrations_by_band", "split_date",
                      "live_rebalance", "live_size_cap", "live_model", "category_k"):
             assert getattr(a, name) == getattr(b, name), name
@@ -33429,9 +33443,11 @@ class TestSweepModelReplays:
                 1, len(result.primary.trades))
         assert len(result.primary.trades) == 1
 
-    def test_saved_settings_that_rebalance_give_every_entry_daily_quotes(self, monkeypatch):
-        # The saved settings are read before the quotes are built, so the
-        # replays walk every day; with no model run the quotes stay weekly
+    def test_a_run_with_replays_gives_every_entry_daily_quotes(self, monkeypatch):
+        # Whether there are replays is known before the quotes are built, so
+        # a run with replays gives every entry daily quotes (here with saved
+        # settings that rebalance; the next test has saved settings that do
+        # not); with no model run the quotes stay weekly
         saved = dc_replace(config.live_settings(), rebalance=True)
         monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
         daily = []
@@ -33450,6 +33466,55 @@ class TestSweepModelReplays:
         assert kw["saved"].kept["rebalance"] is True
         assert {q.checkpoint_days for rec in kw["entries"]
                 for q in rec["leg_quotes"].values()} == {1}
+
+    def test_replays_give_every_entry_daily_quotes_whatever_the_saved_rebalance(
+            self, monkeypatch):
+        # Three of the Backtest tab's four rebalancing choices rebalance, so
+        # a run with replays walks every day even when the saved settings do
+        # not rebalance; a training failure replays nothing and keeps the
+        # weekly quotes
+        saved = dc_replace(config.live_settings(), rebalance=False)
+        monkeypatch.setattr(backtester, "_live_settings_for_report", lambda: saved)
+        daily = []
+        real = backtester._attach_leg_quotes
+
+        def attach(*args, **kw):
+            daily.append(kw["daily"])
+            return real(*args, **kw)
+
+        monkeypatch.setattr(backtester, "_attach_leg_quotes", attach)
+        result = TestRunBacktestSweep()._sweep(monkeypatch,
+                                               model_run=self._model_run(monkeypatch))
+        TestRunBacktestSweep()._sweep(monkeypatch, model_run="training failed")
+        assert daily == [True, False]
+        assert result.models.kept_settings["rebalance"] is False
+        assert result.models.cap_replays
+
+    @pytest.mark.parametrize("cap_sweep", [False, True])
+    def test_the_backtest_tab_s_replays_run_at_every_cap_its_menu_offers(
+            self, monkeypatch, cap_sweep):
+        # The size-cap grid with the run's own cap when the size-cap sweep
+        # runs, else the run's own cap alone; every curve ends where the
+        # primary's ends
+        result = TestRunBacktestSweep()._sweep(monkeypatch, cap_sweep=cap_sweep,
+                                               model_run=self._model_run(monkeypatch))
+        models = result.models
+        assert backtester.model_results_problems(models) == []
+        own = result.primary.size_cap
+        caps = (tuple(sorted(set(backtester.SIZE_CAP_SWEEP) | {own})) if cap_sweep
+                else (own,))
+        assert list(models.cap_replays) == [("xgboost", cap, choice) for cap in caps
+                                            for choice in ("no", "maturity", "1", "7")]
+        assert all(type(cap) is float for _kind, cap, _choice in models.cap_replays)
+        end = backtester._curve_end_date(result.primary)
+        for (_kind, cap, _choice), point in models.cap_replays.items():
+            assert point.size_cap == cap
+            assert point.equity_df["date"].iloc[0] == date(2026, 1, 1) - timedelta(days=1)
+            assert point.equity_df["date"].iloc[-1] == end
+            (trade,) = [t for t in point.trades if not t.add_on]
+            assert (trade.ticker_a, trade.entry_date) == ("EA", _LADDER_M1)
+        # Nothing saved: no minimum price movement and this module's wait
+        assert models.held_rebalance == (None, backtester.REBALANCE_MIN_DAYS_SINCE_TRADE)
 
     def test_the_saved_replay_over_the_whole_run_is_the_backtest_tab_s_scenario(
             self, monkeypatch):
@@ -33521,8 +33586,9 @@ class TestSweepModelReplays:
         pd.testing.assert_frame_equal(whole.equity_df, scenario.equity_df, check_exact=True)
 
     def test_daily_quotes_for_the_replays_change_no_other_figure(self, monkeypatch):
-        # Saved settings that rebalance give every entry daily quotes (above)
-        # on a run with neither the Rebalance family nor per-category k: every
+        # A run with replays gives every entry daily quotes (above), here
+        # with saved settings that rebalance, on a run with neither the
+        # Rebalance family nor per-category k: every
         # other result still holds the same trades and curves, only each
         # trade's stored quotes are on the daily grid, which reads the same on
         # every Monday (as with the Rebalance family, TestRebalanceSweep)
@@ -33582,6 +33648,9 @@ class TestSweepModelReplays:
             assert set(view.replays) == {"XGBoost"}
             assert all(not point.trades for point in view.replays.values())
         assert models.views[(date(2026, 1, 1), "all")].rows == 2
+        # No entry, no caps handed in: no Backtest tab replay either
+        assert models.cap_replays is None and models.held_rebalance is None
+        assert failed.cap_replays is None and failed.held_rebalance is None
         assert result.primary.trades == [] and sweep().models is None
 
 
@@ -33675,15 +33744,28 @@ class TestModelResults:
         return dc_replace(_training_run(kinds, (self._JAN, self._FEB), self._THROUGH),
                           **changes)
 
-    def _results(self, monkeypatch, saved, *, model_run=None, listing=None):
-        """_model_results on the fixture, the saved settings read on 12-17."""
+    def _results(self, monkeypatch, saved, *, model_run=None, listing=None, **kw):
+        """
+        _model_results on the fixture, the saved settings read on 12-17.
+
+        Args:
+            monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
+            saved (config.LiveSettings | None): The saved settings.
+            model_run: The training run (None: _run's).
+            listing (Mapping | None): Kalshi's /series listing.
+            **kw: _model_results' caps and end_date, for the Backtest tab's
+                model replays (none by default).
+
+        Returns:
+            ModelResults | None: The results.
+        """
         rule = backtester._saved_rule(saved, date(2026, 12, 17), 0.20)
         records = TestModelReplays._records()
         return backtester._model_results(
             self._run(monkeypatch) if model_run is None else model_run, saved=rule,
             entries=records, saved_entries=records if rule.name is not None else None,
             start_date=self._JAN, initial_balance=self._BALANCE, run_k=0.80,
-            series_categories=listing)
+            series_categories=listing, **kw)
 
     def _expected(self, column_p: np.ndarray, start: date, row_set: str) -> dict:
         """forecast_metrics on the fixture's hours from start on, groups named, at MODEL_SEED."""
@@ -33700,7 +33782,8 @@ class TestModelResults:
     def test_the_results_lay_the_replays_beside_their_scores(self, monkeypatch, caplog):
         saved = TestModelReplays._saved()
         with caplog.at_level(logging.INFO):
-            results = self._results(monkeypatch, saved)
+            results = self._results(monkeypatch, saved, caps=(0.5, 0.2),
+                                    end_date=self._THROUGH)
         assert backtester.model_results_problems(results) == []
         columns = ("Logit", "XGBoost", "Band 0–100% · k 0.75")
         assert (results.saved_name, results.saved_model_kind, results.saved_read_on) == (
@@ -33714,7 +33797,15 @@ class TestModelResults:
                      "first_month", "data_through", "trained_at", "final_models",
                      "not_trained"):
             assert getattr(results, name) == getattr(run, name), name
-        assert results.cap_replays is None and results.held_rebalance is None
+        # The Backtest tab's model replays: every trained kind at each cap
+        # (ascending) and rebalancing choice, with what the kept settings
+        # hold (no minimum price movement, a 7-day wait)
+        assert list(results.cap_replays) == [
+            (kind, cap, choice) for kind in ("logit", "xgboost") for cap in (0.2, 0.5)
+            for choice in ("no", "maturity", "1", "7")]
+        assert results.held_rebalance == (None, saved.rebalance_wait_days) == (None, 7)
+        for (_kind, cap, _choice), point in results.cap_replays.items():
+            assert point.size_cap == cap and point.equity_df["date"].iloc[-1] == self._THROUGH
         rows = sorted(self._HOURS, key=lambda h: (h[0], h[1], h[2]))
         # The saved settings' forecast: 1 - 0.75 x the mid spread of each hour's asks
         saved_p = np.array([time_series_profit_prob(time_series_mid_spread(*h[8]), k=0.75)
@@ -33947,3 +34038,325 @@ class TestModelResults:
         assert results is None
         assert ("Models tab: the forecasts file holds other 'all' hours for XGBoost than for "
                 "Logit, so this run keeps no model results") in caplog.text
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestModelCapReplays:
+    """backtester._model_cap_replays and its place in _model_results: the
+    Backtest tab's model replays. Every trained kind is replayed at every
+    size cap the tab's Size cap menu offers and each of the four
+    rebalancing choices (no; yes until maturity, 1 day, 7 days), each over
+    the run's own dates, trading only from the models' first tested month,
+    with neither the 14-day settlement rule nor the saved exclusions
+    applied. The rebalancing choices hold the kept minimum price movement
+    and wait after a trade (ModelResults.held_rebalance).
+
+    TestModelReplays' fixture: K (KA/KB) qualifies on 01-05 and 02-02, S
+    (SA/SB) on 01-05 and 02-09; the data runs through 03-31, which keeps K
+    and sets S aside under the 14-day rule. Logit forecasts 0.85 and
+    XGBoost 0.90 for every pair and day."""
+
+    _START, _THROUGH = TestModelReplays._START, TestModelReplays._THROUGH
+    _JAN, _FEB = TestModelReplays._JAN, TestModelReplays._FEB
+    _BALANCE = TestModelReplays._BALANCE
+    _CHOICES = ("no", "maturity", "1", "7")
+
+    @staticmethod
+    def _lookups(kinds=("logit", "xgboost")) -> dict:
+        """Each kind's lookup over TestModelReplays' daily forecasts, in MODEL_KINDS order."""
+        return {kind: _lookup(_forecast_rows(
+            {("KA", "KB"): TestModelReplays._P[kind], ("SA", "SB"): TestModelReplays._P[kind]},
+            end=TestModelReplays._THROUGH), kind)
+                for kind in config.MODEL_KINDS if kind in kinds}
+
+    def _replays(self, *, caps=(0.2,), first_month=None, records=None, lookups=None, **kw):
+        """
+        _model_cap_replays on the fixture, from 01-01 with $10,000 to 03-31.
+
+        Args:
+            caps (tuple[float, ...]): The size caps.
+            first_month (date | None): The models' first tested month (None: January).
+            records (list[dict] | None): The entries (None: K and S).
+            lookups (dict | None): The kinds' lookups (None: Logit and XGBoost).
+            **kw: Other keywords to change (held_move, held_wait, start_date).
+
+        Returns:
+            dict: The replays.
+        """
+        options = {"first_month": self._JAN if first_month is None else first_month,
+                   "start_date": self._START, "initial_balance": self._BALANCE,
+                   "end_date": self._THROUGH, "caps": caps, "held_move": 0.05, "held_wait": 3,
+                   "run_k": 0.80, "series_categories": None, **kw}
+        return backtester._model_cap_replays(
+            self._lookups() if lookups is None else lookups,
+            TestModelReplays._records() if records is None else records, **options)
+
+    def _spied(self, monkeypatch) -> list:
+        """Record every _simulate_at_discount call's entries and keywords."""
+        calls = []
+        real = backtester._simulate_at_discount
+
+        def spy(entries, start, balance, **kw):
+            calls.append((entries, start, balance, kw))
+            return real(entries, start, balance, **kw)
+
+        monkeypatch.setattr(backtester, "_simulate_at_discount", spy)
+        return calls
+
+    def test_the_keys_are_every_kind_cap_and_choice(self, caplog):
+        with caplog.at_level(logging.INFO):
+            out = self._replays(caps=(0.5, 0.2))
+        assert list(out) == [(kind, cap, choice) for kind in ("logit", "xgboost")
+                             for cap in (0.2, 0.5) for choice in self._CHOICES]
+        assert [key for key, _rebalance, _until in backtester._rebalance_choices()] == list(
+            self._CHOICES)
+        for (_kind, cap, choice), point in out.items():
+            assert type(cap) is float and point.size_cap == cap
+            assert point.add_to_held is point.trim_to_kelly is (choice != "no")
+        # One INFO line for the whole set
+        (line,) = [r.getMessage() for r in caplog.records
+                   if r.getMessage().startswith("Backtest tab: replayed")]
+        assert re.fullmatch(
+            r"Backtest tab: replayed 2 model\(s\) \(Logit, XGBoost\) x 2 size cap\(s\) \(cap "
+            r"20%, cap 50%\) x 4 rebalancing choice\(s\) \(no, maturity, 1, 7\) from "
+            r"2026-01-01 to 2026-03-31, trading from 2026-01: (\d+) simulated, (\d+) shared "
+            r"with a smaller cap, in \d+\.\d s", line), line
+
+    def test_each_replay_is_the_walk_with_the_documented_arguments(self, monkeypatch):
+        calls = self._spied(monkeypatch)
+        lookups = self._lookups()
+        out = self._replays(caps=(0.2,), lookups=lookups)
+        assert len(calls) == 8
+        for entries, start, balance, kw in calls:
+            assert (start, balance) == (self._START, self._BALANCE)
+            assert [rec["entry"]["mA"]["ticker"] for rec in entries] == ["KA", "SA"]
+            fixed = {"k": 0.80, "spread_band": config.MODEL_FIXED_TOGGLES["spread_band"],
+                     "population": "all", "tier_floors": False, "size_cap": 0.2,
+                     "buy_min_days_to_close": None, "quiet": True, "end_date": self._THROUGH,
+                     "series_categories": None}
+            assert {name: kw[name] for name in fixed} == fixed
+            assert any(kw["model"] is lookup for lookup in lookups.values())
+            rebalance = kw["add_to_held"]
+            assert kw["trim_to_kelly"] is rebalance
+            # The choice that does not rebalance passes no move, until or
+            # wait; the three that do pass the held move and wait
+            until = kw["rebalance_min_days_to_maturity"]
+            if rebalance:
+                assert (kw["min_move"], kw["rebalance_wait_days"]) == (0.05, 3)
+                assert until in (None, 1, 7)
+            else:
+                assert (kw["min_move"], until, kw["rebalance_wait_days"]) == (None, None, None)
+        monkeypatch.undo()
+        # One replay is the direct walk with those arguments: XGBoost, the
+        # cap 20% and "Rebalance yes until 7 days"
+        direct = backtester._simulate_at_discount(
+            TestModelReplays._records(), self._START, self._BALANCE, k=0.80,
+            spread_band=(0.0, 1.0), population="all", tier_floors=False, size_cap=0.2,
+            add_to_held=True, trim_to_kelly=True, min_move=0.05,
+            rebalance_min_days_to_maturity=7, rebalance_wait_days=3,
+            buy_min_days_to_close=None, quiet=True, end_date=self._THROUGH,
+            series_categories=None, model=lookups["xgboost"])
+        got = out[("xgboost", 0.2, "7")]
+        assert direct.trades
+        assert [astuple(t) for t in got.trades] == [astuple(t) for t in direct.trades]
+        pd.testing.assert_frame_equal(got.equity_df, direct.equity_df, check_exact=True)
+        # ... and "Rebalance no" is the walk with none of the three
+        plain = backtester._simulate_at_discount(
+            TestModelReplays._records(), self._START, self._BALANCE, k=0.80,
+            spread_band=(0.0, 1.0), population="all", tier_floors=False, size_cap=0.2,
+            buy_min_days_to_close=None, quiet=True, end_date=self._THROUGH,
+            series_categories=None, model=lookups["xgboost"])
+        assert [astuple(t) for t in out[("xgboost", 0.2, "no")].trades] == [
+            astuple(t) for t in plain.trades]
+
+    def test_the_replays_run_on_the_run_s_dates_and_trade_from_the_first_month(self):
+        out = self._replays(first_month=self._FEB)
+        for key, point in out.items():
+            curve = point.equity_df
+            # The run's own dates: from the day before its start to its last day
+            assert list(curve["date"]) == _every_day(self._START - timedelta(days=1),
+                                                     self._THROUGH), key
+            # No trade before the first month, and the curve flat until then
+            assert point.trades and all(t.entry_date >= self._FEB for t in point.trades), key
+            before = curve[curve["date"] < self._FEB]
+            assert set(before["portfolio_value"]) == {self._BALANCE}, key
+        # K and S are each bought on their first February Monday
+        assert sorted((t.ticker_a, t.entry_date) for t in out[("logit", 0.2, "no")].trades) == [
+            ("KA", date(2026, 2, 2)), ("SA", date(2026, 2, 9))]
+
+    def test_a_first_month_on_or_before_the_start_cuts_nothing(self, monkeypatch):
+        calls = self._spied(monkeypatch)
+        records = TestModelReplays._records()
+        early = self._replays(first_month=date(2025, 12, 1), records=records)
+        # The records handed to the walk are the very ones given
+        assert calls
+        for entries, _start, _balance, _kw in calls:
+            assert len(entries) == len(records)
+            assert all(rec is given for rec, given in zip(entries, records, strict=True))
+        same = self._replays(first_month=self._JAN)
+        for key, point in early.items():
+            assert [astuple(t) for t in point.trades] == [astuple(t) for t in same[key].trades]
+        assert sorted((t.ticker_a, t.entry_date) for t in early[("logit", 0.2, "no")].trades) == [
+            ("KA", _LADDER_M1), ("SA", _LADDER_M1)]
+
+    def test_neither_the_exclusions_nor_the_14_day_rule_apply(self, monkeypatch):
+        # The saved settings exclude Economics, K's category: the Models
+        # tab's replays drop K's trades and never trade S (set aside by the
+        # 14-day rule), while the Backtest tab's replays trade both
+        listing = {historical.series_ticker("EVK-1"): ("Economics", ()),
+                   historical.series_ticker("EVS-1"): ("Sports", ())}
+        saved = TestModelReplays._saved(exclude_categories=("Economics",))
+        results = TestModelResults()._results(monkeypatch, saved, listing=listing,
+                                              caps=(0.2,), end_date=self._THROUGH)
+        assert backtester.model_results_problems(results) == []
+        for view in results.views.values():
+            assert all(not point.trades for point in view.replays.values())
+            assert view.trades_excluded == dict.fromkeys(view.columns, 1)
+        for key, point in results.cap_replays.items():
+            assert {t.ticker_a for t in point.trades} == {"KA", "SA"}, key
+
+    def test_larger_caps_share_a_run_above_its_sharing_floor(self, caplog):
+        # With no synthetic book a point shares from its peak Kelly share:
+        # every cap from the first simulated cap at or above it on is that
+        # point with its own size cap, holding the very same trades and curve
+        caps = (0.1, 0.3, 0.5, 0.7, 0.9, 1.0)
+        with caplog.at_level(logging.INFO):
+            out = self._replays(caps=caps, lookups=self._lookups(("logit",)))
+        shared = 0
+        for choice in self._CHOICES:
+            points = [out[("logit", cap, choice)] for cap in caps]
+            [first] = [number for number, (cap, point) in enumerate(zip(caps, points, strict=True))
+                       if backtester._sharing_floor(point) is not None
+                       and cap >= backtester._sharing_floor(point)][:1]
+            assert 0 < first < len(caps) - 1, choice
+            owner = points[first]
+            for cap, point in zip(caps[first + 1:], points[first + 1:], strict=True):
+                assert point is not owner and point.size_cap == cap
+                # Every other field is the owner's own object: its trades
+                # and curve included
+                for name in (f.name for f in fields(point) if f.name != "size_cap"):
+                    assert getattr(point, name) is getattr(owner, name), name
+                shared += 1
+            # Below it each cap is its own run
+            assert len({id(point.trades) for point in points[:first + 1]}) == first + 1
+        assert shared
+        assert (f"{len(caps) * 4 - shared} simulated, {shared} shared with a smaller cap"
+                in caplog.text)
+
+    def test_in_model_mode_with_synthetic_books_every_cap_below_1_is_simulated(
+            self, monkeypatch, caplog):
+        # In model mode the live bound on the search is the cap itself, so
+        # once a synthetic book is walked a point shares only from a cap of
+        # 1 (no cap): every cap below it is simulated
+        model_settings = dc_replace(config.live_settings(), **config.MODEL_FIXED_TOGGLES,
+                                    model=make_model_pin("logit"), size_cap=1.0)
+        assert config.max_kelly_fraction("time_series", model_settings) == 1.0
+        real = backtester._simulate_at_discount
+
+        def walked(*args, **kw):
+            """The real walk, its point marked as having walked a synthetic book."""
+            return dc_replace(real(*args, **kw), cap_free_from=1.0)
+
+        monkeypatch.setattr(backtester, "_simulate_at_discount", walked)
+        caps = (0.1, 0.3, 0.5, 0.7, 0.9, 1.0)
+        with caplog.at_level(logging.INFO):
+            out = self._replays(caps=caps, lookups=self._lookups(("logit",)))
+        assert len({id(point.trades) for point in out.values()}) == len(caps) * 4
+        assert f"{len(caps) * 4} simulated, 0 shared with a smaller cap" in caplog.text
+
+    def test_held_rebalance_is_the_kept_move_and_wait(self, monkeypatch):
+        # Saved with rebalancing on: their move and wait, each handed to the
+        # walk. Saved with rebalancing off: no move, and the wait they keep.
+        # Nothing saved: no move and this module's wait, which the walk is
+        # handed as None and reads itself, as the Rebalance family's runs do
+        for saved, held, walk_wait in (
+                (TestModelReplays._saved(rebalance=True, min_price_move=0.05,
+                                         rebalance_wait_days=3), (0.05, 3), 3),
+                (TestModelReplays._saved(rebalance=False, rebalance_wait_days=3), (None, 3), 3),
+                (None, (None, backtester.REBALANCE_MIN_DAYS_SINCE_TRADE), None)):
+            results = TestModelResults()._results(monkeypatch, saved, caps=(0.2,),
+                                                  end_date=self._THROUGH)
+            assert backtester.model_results_problems(results) == []
+            assert results.held_rebalance == held
+            assert type(results.held_rebalance[1]) is int
+            move, _wait = held
+            for (_kind, _cap, choice), point in results.cap_replays.items():
+                if choice == "no":
+                    assert (point.min_move, point.rebalance_wait_days) == (None, None)
+                else:
+                    assert (point.min_move, point.rebalance_wait_days) == (move, walk_wait)
+        assert backtester.REBALANCE_MIN_DAYS_SINCE_TRADE == 7
+
+    @pytest.mark.parametrize("wait", [0, 5, 7])
+    def test_nothing_saved_holds_any_wait_the_module_may_set(self, monkeypatch, wait):
+        # With nothing saved the wait held is this module's own, which may be
+        # any wait from 0 (no wait) to the most a run allows, not only one of
+        # the live setting's choices (1, 2, 3 or 7 days). The walk is handed
+        # none and reads it itself, so the replays are built at every such
+        # wait, and each rebalancing replay is the walk with the module's wait
+        monkeypatch.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", wait)
+        calls = self._spied(monkeypatch)
+        results = TestModelResults()._results(monkeypatch, None, caps=(0.2,),
+                                              end_date=self._THROUGH)
+        assert backtester.model_results_problems(results) == []
+        assert results.held_rebalance == (None, wait)
+        assert len(results.cap_replays) == 2 * 4
+        # Nothing saved rebalances the Models tab's replays, so every walk
+        # that rebalances is one of the three rebalancing choices', per kind
+        rebalancing = [kw for _entries, _start, _balance, kw in calls if kw.get("add_to_held")]
+        assert len(rebalancing) == 2 * 3
+        assert all(kw["rebalance_wait_days"] is None for kw in rebalancing)
+        # ... which the walk reads as the module's wait
+        assert backtester._resolve_rebalance_wait(None, True) == wait
+
+    def test_the_forecasts_file_is_read_once(self, monkeypatch):
+        from kalshi_betting import model_lab
+        lookups, read = [], []
+        real_lookups = backtester._forecast_lookups
+        model_run = TestModelResults()._run(monkeypatch)
+        stubbed = model_lab.daily_forecasts
+
+        def forecast_lookups(run):
+            lookups.append(run)
+            return real_lookups(run)
+
+        def daily_forecasts(file, kind):
+            read.append(kind)
+            return stubbed(file, kind)
+
+        monkeypatch.setattr(backtester, "_forecast_lookups", forecast_lookups)
+        monkeypatch.setattr(model_lab, "daily_forecasts", daily_forecasts)
+        results = TestModelResults()._results(monkeypatch, TestModelReplays._saved(),
+                                              model_run=model_run, caps=(0.2, 0.5),
+                                              end_date=self._THROUGH)
+        assert results.cap_replays and results.views
+        assert lookups == [model_run] and sorted(read) == ["logit", "xgboost"]
+
+    def test_nothing_is_replayed_without_caps_a_training_run_or_anything_to_replay(
+            self, monkeypatch):
+        saved = TestModelReplays._saved()
+        replayed = []
+        monkeypatch.setattr(backtester, "_model_cap_replays",
+                            lambda *a, **kw: replayed.append(kw) or {})
+        # No caps (the empty-candidates path hands none)
+        results = TestModelResults()._results(monkeypatch, saved)
+        assert results.views and results.cap_replays is None
+        assert results.held_rebalance is None
+        # A training failure's reason
+        rule = backtester._saved_rule(saved, date(2026, 12, 17), 0.20)
+        failed = backtester._model_results(
+            "training failed", saved=rule, entries=[], saved_entries=[],
+            start_date=self._START, initial_balance=self._BALANCE, run_k=0.80,
+            series_categories=None, caps=(0.2,), end_date=self._THROUGH)
+        assert backtester.model_results_problems(failed) == []
+        assert failed.cap_replays is None and failed.held_rebalance is None
+        # Training runs that left nothing to replay: no forecasts file, or
+        # months tested but no kind trained
+        for run in (_training_run((), (), self._THROUGH, predictions_file=None),
+                    _training_run((), (self._JAN, self._FEB), self._THROUGH)):
+            empty = TestModelResults()._results(monkeypatch, saved, model_run=run,
+                                                caps=(0.2,), end_date=self._THROUGH)
+            assert backtester.model_results_problems(empty) == []
+            assert empty.views == {} and empty.cap_replays is None
+            assert empty.held_rebalance is None
+        assert replayed == []

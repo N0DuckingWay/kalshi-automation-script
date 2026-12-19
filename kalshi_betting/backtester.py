@@ -147,7 +147,9 @@ Dependencies:
     ModelView, ModelResults and model_results_problems (the models' results,
     laid out for the Models page that model_page.py draws and the dashboard's
     Models tab shows, and their one shape check; a backtest handed a training run builds a
-    ModelResults from its model replays, and every full backtest run,
+    ModelResults from its model replays, including each trained model
+    replayed at every size cap and rebalancing choice for the Backtest tab
+    (no page reads those yet), and every full backtest run,
     unless --no-models, hands it one, or the training's failure reason)
     and BacktestSweep
     (BacktestTrade, BacktestSweep,
@@ -2979,8 +2981,11 @@ class _Candidates:
             another of the menu's choices (its private _close_days, for
             _sweep_from_candidates' close_sweep).
         daily_rebalance (bool): Whether this run rebalances held pairs every
-            day (it builds the Rebalance family, or per-category k's four
-            runs, three of which rebalance): every entry pass then also
+            day (it builds the Rebalance family, per-category k's four runs,
+            three of which rebalance, or model replays (_replays_wanted),
+            whose saved settings' column may rebalance and whose replays for
+            the Backtest tab rebalance on three of their four choices):
+            every entry pass then also
             lists each pair's qualifying days between Mondays (_find_entry's
             daily), and the run's quotes hold a checkpoint every day
             (_attach_leg_quotes' daily). False (the default) on every other
@@ -5394,7 +5399,8 @@ class ModelResults:
     last day of data; the other fields hold what lies behind them: the
     hourly first-buy check, calibration, the heaviest input columns, each
     month's training, the pairs left out of training, and the final model
-    files.
+    files. cap_replays holds, for the Backtest tab, each trained model
+    replayed over the whole run at every size cap and rebalancing choice.
 
     A kind is trained when final_models holds its file, and every kind of
     config.MODEL_KINDS is in exactly one of final_models and not_trained.
@@ -5547,10 +5553,38 @@ class ModelResults:
             no class of its own.
         not_trained (dict[str, str]): Kind -> why it has no results, in
             plain words for a page to show (a non-empty string).
-        cap_replays (dict | None): Kept for the Backtest tab's model
-            replays, which nothing fills yet: None.
-        held_rebalance (tuple | None): Kept for the Backtest tab's model
-            replays too, which nothing fills yet: None.
+        cap_replays (dict | None): The model replays kept for the Backtest
+            tab (no page reads them yet): every trained kind replayed at
+            every size cap the tab's Size cap menu offers and every
+            rebalancing choice, over the whole run (_model_cap_replays).
+            (kind, cap, choice) -> SweepPoint: kind a trained kind (one
+            final_models names); cap a builtin float above
+            0 and at most 1 (a share of the portfolio value), each cap the
+            menu offers (the size-cap grid with the run's own cap, or the
+            run's own cap alone); choice one of the four keys of
+            _rebalance_choices: "no" (Rebalance no), "maturity" (Rebalance
+            yes until maturity) and "1" and "7" (Rebalance yes until that
+            many days before the later market's close). Every trained kind
+            has the same caps, and every cap all four choices. Each value is
+            one replay in model mode stamped with its key's cap (its
+            size_cap) whose trades are a list: from the run's start date,
+            with the run's starting balance, to the day the run's primary
+            curve ends, buying only from first_month on (its curve flat
+            before then), with neither the 14-day settlement rule nor the
+            saved exclusions applied (a page that shows one must drop the
+            excluded trades itself). Above the cap a replay shares from
+            (_sharing_floor) every larger cap holds that replay's trades and
+            curve under its own size_cap. None when nothing was replayed for
+            the Backtest tab: a training failure, a training run with
+            nothing to replay, or a run that found no candidate pair at all
+            (which hands _model_results no caps).
+        held_rebalance (tuple | None): (min_price_move, rebalance_wait_days):
+            the minimum price movement (dollars, a float above 0, or None
+            for no minimum) and the wait after a trade (whole days, from 0
+            to config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX) every rebalancing
+            replay of cap_replays held: kept_settings' own values, the saved
+            live defaults' or, with none saved, the run's own. Set exactly
+            when cap_replays is.
         columns_used (dict[str, tuple[int, ...]] | None): By kind in
             history: how many input columns each tested month's model read,
             one whole number of at least 1 per history entry, in the same
@@ -5647,6 +5681,42 @@ def _is_figure(value: Any, low: float, high: float) -> bool:
     return isinstance(value, float) and math.isfinite(value) and low <= value <= high
 
 
+def _is_wait(value: Any) -> bool:
+    """
+    Whether a value is a wait after a trade a run can use.
+
+    Args:
+        value (Any): The value.
+
+    Returns:
+        bool: True for an int (never a bool) that config.rebalance_min_days,
+            the one rule for a wait, accepts: from 0 (no wait) to
+            config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX days.
+    """
+    if not _is_count(value):
+        return False
+    try:
+        # The one rule for a wait, which every run's wait is checked by
+        rebalance_min_days(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_minimum_price_move(value: Any) -> bool:
+    """
+    Whether a value is a minimum price movement a run can hold.
+
+    Args:
+        value (Any): The value.
+
+    Returns:
+        bool: True for None (no minimum) or a finite float (a numpy float64
+            counts) above 0, in dollars.
+    """
+    return value is None or (_is_figure(value, 0.0, math.inf) and value > 0.0)
+
+
 def _is_day(value: Any) -> bool:
     """
     Whether a value is a calendar day: a date that is not a datetime.
@@ -5696,7 +5766,7 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
     unforeseen shape: the kinds first (which kinds are trained decides the
     columns every view must have), then the saved settings, the kept
     settings, the views, the four per-kind tables, the months left out of
-    training and the dates.
+    training, the dates, and the Backtest tab's model replays.
 
     Args:
         results (Any): What was handed to model_results_problems.
@@ -5729,10 +5799,7 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
     _history_problems(results.history, trained, starts, problems)
     _settle_dropped_problems(results.settle_dropped, starts, problems)
     _model_dates_problems(results, trained, starts, problems)
-    if results.cap_replays is not None and not isinstance(results.cap_replays, dict):
-        problems.append("cap_replays is neither None nor a dict")
-    if results.held_rebalance is not None and not isinstance(results.held_rebalance, tuple):
-        problems.append("held_rebalance is neither None nor a tuple")
+    _cap_replays_problems(results, trained, problems)
     # Results saved before this field existed unpickle without it: None
     _columns_used_problems(getattr(results, "columns_used", None), results.history, problems)
 
@@ -5890,27 +5957,6 @@ def _kept_settings_problems(kept: Any, saved: bool, problems: list[str]) -> None
         """
         return _is_count(value) and value >= 1
 
-    def wait(value: Any) -> bool:
-        """
-        Whether a value is a wait after a trade a run can use.
-
-        Args:
-            value (Any): The value.
-
-        Returns:
-            bool: True for an int (never a bool) that config.rebalance_min_days,
-                the one rule for a wait, accepts: from 0 (no wait) to
-                config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX days.
-        """
-        if not _is_count(value):
-            return False
-        try:
-            # The one rule for a wait, which every run's wait is checked by
-            rebalance_min_days(value)
-        except ValueError:
-            return False
-        return True
-
     def names(value: Any) -> bool:
         """
         Whether a value is a tuple of names in words.
@@ -5927,12 +5973,11 @@ def _kept_settings_problems(kept: Any, saved: bool, problems: list[str]) -> None
         "size_cap": (lambda x: _is_figure(x, 0.0, 1.0) and x > 0.0,
                      "a float above 0 and at most 1"),
         "rebalance": (lambda x: isinstance(x, bool), "True or False"),
-        "min_price_move": (lambda x: x is None or (_is_figure(x, 0.0, math.inf) and x > 0.0),
-                           "None or a float above 0"),
+        "min_price_move": (_is_minimum_price_move, "None or a float above 0"),
         "rebalance_min_days_to_maturity": (lambda x: x is None or positive_whole(x),
                                            "None or a whole number of at least 1"),
-        "rebalance_wait_days": (wait, "a whole number from 0 (no wait) to "
-                                      "config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX"),
+        "rebalance_wait_days": (_is_wait, "a whole number from 0 (no wait) to "
+                                          "config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX"),
         "exclude_categories": (names, "a tuple of names"),
         "exclude_tags": (names, "a tuple of names"),
         "source": (lambda x: x in (_LIVE_RULE_LABEL, _RUNS_OWN_LABEL),
@@ -6547,6 +6592,114 @@ def _model_dates_problems(results: ModelResults, trained: tuple[str, ...],
                         f"UTC datetime (a plain datetime whose tzinfo is datetime.UTC)")
     elif trained and trained_at is None:
         problems.append("trained_at is None, though final_models holds a file")
+
+
+def _cap_replays_problems(results: ModelResults, trained: tuple[str, ...],
+                          problems: list[str]) -> None:
+    """
+    Check cap_replays and held_rebalance: set together, only beside views, each of its shape.
+
+    Both are None, or both set and then only when views holds views (a
+    training run with replays). Each cap_replays key is a (kind, cap,
+    choice) tuple: a trained kind, a builtin float cap above 0 and at most
+    1, and one of the four rebalancing choices' keys (_rebalance_choices);
+    every trained kind has the same (cap, choice) keys, and every cap all
+    four choices. Each value is a SweepPoint stamped with its key's cap
+    whose trades are a list. held_rebalance is (min_price_move,
+    rebalance_wait_days), each as kept_settings allows it, and kept_settings'
+    own two values.
+
+    Args:
+        results (ModelResults): The results.
+        trained (tuple[str, ...]): The trained kinds.
+        problems (list[str]): Where each problem is added.
+    """
+    replays, held = results.cap_replays, results.held_rebalance
+    if (replays is None) != (held is None):
+        problems.append("cap_replays and held_rebalance are not both None or both set: the "
+                        "Backtest tab's model replays record what they held")
+    if replays is not None and not isinstance(replays, dict):
+        problems.append("cap_replays is neither None nor a dict")
+        replays = None
+    if held is not None and not isinstance(held, tuple):
+        problems.append("held_rebalance is neither None nor a tuple")
+        held = None
+    if replays is not None and not (isinstance(results.views, dict) and results.views):
+        problems.append("cap_replays is set, though views holds no view: only a training run "
+                        "with replays fills it")
+    if held is not None:
+        if len(held) != 2:
+            problems.append("held_rebalance is not a (min_price_move, rebalance_wait_days) "
+                            "tuple")
+        else:
+            move, wait = held
+            if not _is_minimum_price_move(move):
+                problems.append(f"held_rebalance's min_price_move is {move!r}, not None or a "
+                                f"float above 0")
+            if not _is_wait(wait):
+                problems.append(f"held_rebalance's rebalance_wait_days is {wait!r}, not a whole "
+                                f"number from 0 (no wait) to "
+                                f"config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX")
+            kept = results.kept_settings
+            if (isinstance(kept, dict)
+                    and (move, wait) != (kept.get("min_price_move"),
+                                         kept.get("rebalance_wait_days"))):
+                problems.append(f"held_rebalance {held!r} is not kept_settings' minimum price "
+                                f"move and wait after a trade")
+    if replays is None:
+        return
+    # The four rebalancing choices' keys, as the replays are keyed, each
+    # with its name as the Backtest tab's menus word it
+    named = {key: ("Rebalance no" if not rebalance
+                   else "Rebalance yes until maturity" if until is None
+                   else f"Rebalance yes until {until} day(s) before the close")
+             for key, rebalance, until in _rebalance_choices()}
+    choices = set(named)
+    by_kind: dict[str, set[tuple[float, str]]] = {kind: set() for kind in trained}
+    for key, point in replays.items():
+        if not isinstance(key, tuple) or len(key) != 3:
+            problems.append(f"cap_replays key {key!r} is not a (kind, cap, choice) tuple")
+            continue
+        kind, cap, choice = key
+        if kind not in trained:
+            problems.append(f"cap_replays key {key!r} names {kind!r}, which is not a trained "
+                            f"kind")
+            continue
+        if not (type(cap) is float and math.isfinite(cap) and 0.0 < cap <= 1.0):
+            problems.append(f"cap_replays key {key!r}: its cap is not a float above 0 and at "
+                            f"most 1")
+            continue
+        if choice not in choices:
+            problems.append(f"cap_replays key {key!r}: its choice is not a rebalancing "
+                            f"choice's key ({', '.join(repr(name) for name in named)})")
+            continue
+        by_kind[kind].add((cap, choice))
+        if not isinstance(point, SweepPoint):
+            problems.append(f"cap_replays[{key!r}] is a {type(point).__name__}, not a "
+                            f"SweepPoint")
+            continue
+        if point.size_cap != cap:
+            problems.append(f"cap_replays[{key!r}] is stamped with the size cap "
+                            f"{point.size_cap!r}, not its key's")
+        if not isinstance(point.trades, list):
+            problems.append(f"cap_replays[{key!r}]'s trades are a "
+                            f"{type(point.trades).__name__}, not a list")
+    if not trained:
+        return
+    first, *rest = trained
+    for kind in rest:
+        if by_kind[kind] != by_kind[first]:
+            problems.append(f"cap_replays holds other caps or choices for {kind!r} than for "
+                            f"{first!r}: every trained kind has the same")
+    if not by_kind[first]:
+        problems.append("cap_replays holds no replay, though it is set")
+    for cap in sorted({cap for cap, _choice in by_kind[first]}):
+        missing = choices - {choice for held_cap, choice in by_kind[first] if held_cap == cap}
+        if missing:
+            problems.append(f"cap_replays has no replay at "
+                            f"{', '.join(named[key] for key in named if key in missing)} for "
+                            f"{first!r} at the cap {cap!r}: every cap has every rebalancing "
+                            f"choice")
 
 
 @dataclass
@@ -7362,6 +7515,35 @@ def _resolve_maturity_days() -> tuple[int, ...]:
         raise ValueError(f"REBALANCE_MATURITY_DAYS names a value twice: "
                          f"{REBALANCE_MATURITY_DAYS!r}")
     return tuple(sorted(held_back))
+
+
+def _rebalance_choices() -> tuple[tuple[str, bool, int | None], ...]:
+    """
+    Name the four rebalancing choices a run is replayed at, each with its page key.
+
+    Rebalancing here means adding to held pairs and trimming them toward
+    their Kelly size, the two together. The choices are "Rebalance no",
+    "Rebalance yes until maturity", and "Rebalance yes until" each other
+    choice of this module's REBALANCE_MATURITY_DAYS (1 and 7 days: no
+    rebalance once the pair's later market is that close to its close).
+    Per-category k's four runs (_category_k_results) and the Backtest tab's
+    model replays (_model_cap_replays, ModelResults.cap_replays) both read
+    them here, so the two are keyed alike, and the models' results' shape
+    check (_check_model_results) reads the keys here too.
+
+    Returns:
+        tuple[tuple[str, bool, int | None], ...]: (key, rebalance, until)
+            for each choice, in the order the page lists them: ("no", False,
+            None), ("maturity", True, None), then (str(days), True, days)
+            for each days of _resolve_maturity_days, ascending.
+
+    Raises:
+        ValueError: From _resolve_maturity_days for a bad
+            REBALANCE_MATURITY_DAYS.
+    """
+    return (("no", False, None), ("maturity", True, None),
+            # The other "Rebalance until" choices, each checked as one walk checks it
+            *((str(days), True, days) for days in _resolve_maturity_days()))
 
 
 def _resolve_wait_days() -> tuple[int, ...]:
@@ -19324,11 +19506,10 @@ def _category_k_results(
         return results
 
     # The four runs: Rebalance no, then yes until maturity and until each
-    # other "Rebalance until" choice, keyed as the page keys them
-    choices = [("no", False, None), ("maturity", True, None),
-               *((str(days), True, days) for days in _resolve_maturity_days())]
+    # other "Rebalance until" choice, keyed as the page keys them (the one
+    # list the Backtest tab's model replays read too)
     runs: dict[str, SweepPoint] = {}
-    for key, rebalance, until in choices:
+    for key, rebalance, until in _rebalance_choices():
         # Called directly, never through _sim_options' forwarding callers,
         # so the tables, the listing and the fixed "Skip if closing within"
         # reach the simulation; each pair is bought, added to and trimmed at
@@ -19777,8 +19958,9 @@ def _entries_from(entries: list[dict], start: date, *,
     that loses days gets a new record and a new entry dict beside the old.
     A pair with no qualifying Monday in the span is dropped (a day between
     Mondays may only add to a pair already held, never buy it). It is the
-    backtest's one way to start a replay part-way through a run; the model
-    replays read it (_model_replays).
+    backtest's one way to start a replay part-way through a run; both sets
+    of model replays read it (the Models tab's, _model_replays, and the ones
+    kept for the Backtest tab, _model_cap_replays).
 
     Args:
         entries (list[dict]): Prepared entry records, in scan order.
@@ -20630,16 +20812,58 @@ def _saved_entries_found(
     return found
 
 
+def _model_mode_options(*, run_k: float, size_cap: float, rebalance: bool,
+                        min_move: float | None, until: int | None,
+                        wait: int | None) -> dict:
+    """
+    Name the _simulate_at_discount keywords of one replay in model mode.
+
+    The one definition of a model replay's walk keywords, for the Models
+    tab's columns (_model_replay_options) and the Backtest tab's replays at
+    each size cap and rebalancing choice (_model_cap_replays). Model mode's
+    fixed rules (config.MODEL_FIXED_TOGGLES: tier floors off, band 0-1, no
+    selling, no "Skip if closing within"), the given size cap, and
+    rebalancing: adding to held pairs and trimming them together, as a live
+    run with rebalance on does both, with the given minimum price move,
+    "Rebalance until" and wait after a trade. The walk refuses each of those
+    three on a replay that does not rebalance, so they are passed only when
+    it does. The run's k is only stamped on each point (model mode never
+    reads it).
+
+    Args:
+        run_k (float): The run's own k, in (0, 1].
+        size_cap (float): The most one trade may put in, as a share of the
+            portfolio value (above 0, at most 1).
+        rebalance (bool): Whether held pairs are added to and trimmed.
+        min_move (float | None): The least move, in dollars, of a held
+            pair's total price before a rebalance; None for no minimum.
+        until (int | None): "Rebalance until": the fewest whole days a held
+            position's later market must be from its close for a rebalance;
+            None for until maturity.
+        wait (int | None): The whole days a held pair must go without a
+            trade before a rebalance; None for the walk's own.
+
+    Returns:
+        dict: The keywords, without the entries, start, balance, end and model.
+    """
+    model_fixed = MODEL_FIXED_TOGGLES
+    return {"k": run_k, "spread_band": model_fixed["spread_band"], "population": "all",
+            "tier_floors": model_fixed["tier_floors"], "size_cap": size_cap,
+            "add_to_held": rebalance, "trim_to_kelly": rebalance,
+            # Each refused on a run that does not rebalance
+            "min_move": min_move if rebalance else None,
+            "rebalance_min_days_to_maturity": until if rebalance else None,
+            "rebalance_wait_days": wait if rebalance else None,
+            "buy_min_days_to_close": model_fixed["buy_min_days_to_close"]}
+
+
 def _model_replay_options(kept: dict, run_k: float) -> dict:
     """
     Name the _simulate_at_discount keywords every model column's replay runs with.
 
-    Model mode's fixed rules (config.MODEL_FIXED_TOGGLES: tier floors off,
-    band 0-1, no selling, no "Skip if closing within"), and the kept
-    settings' size cap and rebalancing: adding to held pairs and trimming
-    them together, as a live run with rebalance on does both, with the kept
-    minimum price move, "Rebalance until" and wait after a trade. The run's
-    k is only stamped on each point (model mode never reads it).
+    Model mode's fixed rules and the kept settings' size cap and
+    rebalancing, with the kept minimum price move, "Rebalance until" and
+    wait after a trade (_model_mode_options, the one definition).
 
     Args:
         kept (dict): _SavedRule.kept.
@@ -20648,17 +20872,10 @@ def _model_replay_options(kept: dict, run_k: float) -> dict:
     Returns:
         dict: The keywords, without the entries, start, balance and end.
     """
-    rebalance = kept["rebalance"]
-    model_fixed = MODEL_FIXED_TOGGLES
-    return {"k": run_k, "spread_band": model_fixed["spread_band"], "population": "all",
-            "tier_floors": model_fixed["tier_floors"], "size_cap": kept["size_cap"],
-            "add_to_held": rebalance, "trim_to_kelly": rebalance,
-            # Each refused on a run that does not rebalance
-            "min_move": kept["min_price_move"] if rebalance else None,
-            "rebalance_min_days_to_maturity": (kept["rebalance_min_days_to_maturity"]
-                                               if rebalance else None),
-            "rebalance_wait_days": kept["rebalance_wait_days"] if rebalance else None,
-            "buy_min_days_to_close": model_fixed["buy_min_days_to_close"]}
+    return _model_mode_options(
+        run_k=run_k, size_cap=kept["size_cap"], rebalance=kept["rebalance"],
+        min_move=kept["min_price_move"], until=kept["rebalance_min_days_to_maturity"],
+        wait=kept["rebalance_wait_days"])
 
 
 def _saved_replay_options(live: LiveSettings, day_tables: Any) -> dict:
@@ -20845,6 +21062,7 @@ def _model_replays(
     initial_balance: float,
     run_k: float,
     series_categories: Mapping | None,
+    lookups: Mapping[str, _ForecastLookup] | None = None,
 ) -> _ModelReplays:
     """
     Replay every trained kind of model, and the saved settings, from each tested month to the last day of data.
@@ -20881,7 +21099,7 @@ def _model_replays(
     Args:
         model_run (model_lab.TrainingRun): A training run _replays_wanted accepts.
         entries (list[dict]): The entries model mode's rules find, with their
-            quotes (daily ones when the kept settings rebalance).
+            quotes (daily ones on a run with replays).
         saved (_SavedRule): _saved_rule's reading of the saved settings.
         saved_entries (list[dict] | None): The entries the saved settings'
             own rules find, with their quotes, when they have a column of
@@ -20892,6 +21110,10 @@ def _model_replays(
         run_k (float): The run's own k, stamped on each model replay's point.
         series_categories (Mapping | None): Kalshi's /series listing, which
             files each trade for the exclusions and the per-category k tables.
+        lookups (Mapping[str, _ForecastLookup] | None): Keyword-only. Each
+            trained kind's forecasts (_forecast_lookups' dict), when the
+            caller has read them already, so the forecasts file is read once
+            per run; None (default) reads them here.
 
     Returns:
         _ModelReplays | None: Every From month's replays and counts; None,
@@ -20900,7 +21122,7 @@ def _model_replays(
 
     Raises:
         model_lab.ModelLabError: If the forecasts file is missing or not of
-            its format (_forecast_lookups).
+            its format (_forecast_lookups, when lookups is None).
         sqlite3.Error: If its tables cannot be read.
     """
     data_through = model_run.data_through
@@ -20929,8 +21151,9 @@ def _model_replays(
                             "listing was not read, or no candidate had a band and a "
                             "settlement day), so this run keeps no model results")
             return None
-    # Forecasts by pair and day, one lookup per trained kind
-    lookups = _forecast_lookups(model_run)
+    if lookups is None:
+        # Forecasts by pair and day, one lookup per trained kind
+        lookups = _forecast_lookups(model_run)
     # The 14-day settlement rule, read once per record
     kept_entries: list[dict] = []
     set_aside: list[dict] = []
@@ -20999,6 +21222,144 @@ def _model_replays(
                          columns=columns, replays=replays, trades_excluded=trades_excluded,
                          set_aside_pairs=set_aside_pairs,
                          saved_trades_set_aside=saved_trades_set_aside, day_tables=day_tables)
+
+
+def _model_cap_replays(
+    lookups: Mapping[str, _ForecastLookup],
+    entries: list[dict],
+    *,
+    first_month: date,
+    start_date: date,
+    initial_balance: float,
+    end_date: date | None,
+    caps: tuple[float, ...],
+    held_move: float | None,
+    held_wait: int | None,
+    run_k: float,
+    series_categories: Mapping | None,
+) -> dict[tuple[str, float, str], SweepPoint]:
+    """
+    Replay every trained model at every size cap and rebalancing choice for the Backtest tab.
+
+    These replays are kept for the Backtest tab, to show what a trained
+    model would have traded (ModelResults.cap_replays; no page reads them
+    yet). Each replay is one walk
+    (_simulate_at_discount) in model mode: each pair is bought, added to
+    and trimmed at that kind's forecast for it that day (its
+    _ForecastLookup), under model mode's fixed rules (tier floors off, band
+    0-1, no selling, "Skip if closing within" off; _model_mode_options, the
+    keywords the Models tab's model columns use too). Each runs:
+      * at one size cap of `caps` (the caps the tab's Size cap menu offers)
+        and one of the four rebalancing choices of _rebalance_choices
+        (Rebalance no; yes until maturity; yes until 1 day; yes until 7
+        days). The three that rebalance add to and trim held pairs with
+        the held minimum price movement and wait after a trade (held_move
+        and held_wait, the saved live defaults' or, with none saved, no
+        minimum and the walk's own wait); the walk refuses both on the one
+        that does not, so it gets neither;
+      * on the run's own dates, from start_date with initial_balance to
+        end_date (the day the run's primary curve ends), so every replay's
+        daily curve sits on the tab's one date axis;
+      * on the entries model mode's rules find, cut to first_month, the
+        model's first tested month (_entries_from): no forecast exists
+        before it, so no pair is bought before it and the curve stays at
+        the starting balance until then. With first_month on or before
+        start_date nothing is cut;
+      * on every pair: neither the 14-day settlement rule (_settles_by,
+        the Models tab's like-for-like comparison) nor the saved
+        exclusions apply here. Each replay holds every trade the model
+        would have made, so a page that shows one must drop the excluded
+        categories' and tags' trades itself.
+    For each kind and choice the caps are walked in ascending order, as
+    CapSweep shares its cells: once a simulated point's cap is at or above
+    the cap it shares from (_sharing_floor), every larger cap is that point
+    with its own size_cap stamped on (dataclasses.replace: the same trades
+    list and curve). In model mode a forecast can ask for any share of the
+    account, so once a replay walks a synthetic order book (the depth
+    model every full run has) the cap it shares from is exactly 1 (no
+    cap): every cap below 1 is simulated, and only a replay that never
+    walked a book shares. The log line counts how many were simulated.
+
+    Logs one INFO line for the whole set (the kinds, caps and choices, how
+    many replays were simulated and how many shared, the first month and
+    the seconds taken). Each replay is quiet, but the walk logs its forecast
+    misses on one INFO line per replay, as for every model replay.
+
+    Args:
+        lookups (Mapping[str, _ForecastLookup]): Each trained kind's
+            forecasts, in config.MODEL_KINDS order (_forecast_lookups).
+        entries (list[dict]): The entries model mode's rules find, with
+            their quotes (daily ones, for the replays that rebalance).
+        first_month (date): The first day of the models' first tested month.
+        start_date (date): The sweep's start date: every replay's first day.
+        initial_balance (float): The sweep's starting balance, in dollars.
+        end_date (date | None): The day every replay's curve ends (the run's
+            primary curve's last day); None reads today (UTC), as a walk does.
+        caps (tuple[float, ...]): The size caps, each above 0 and at most 1.
+        held_move (float | None): The minimum price movement the
+            rebalancing replays hold, in dollars; None for no minimum.
+        held_wait (int | None): The wait after a trade they hold, in whole
+            days: one of config.REBALANCE_WAIT_DAYS_CHOICES (the saved live
+            setting's), or None for the walk's own (this module's
+            REBALANCE_MIN_DAYS_SINCE_TRADE, which a run with nothing saved
+            holds).
+        run_k (float): The run's own k, stamped on each point (model mode
+            never reads it).
+        series_categories (Mapping | None): Kalshi's /series listing, handed
+            to each walk as the Models tab's model replays hand it.
+
+    Returns:
+        dict[tuple[str, float, str], SweepPoint]: (kind, cap as a builtin
+            float, choice key) -> its replay, for every kind of lookups,
+            every cap and every choice, in that order (caps ascending).
+
+    Raises:
+        ValueError: From _simulate_at_discount for a bad cap or wait, or
+            from _resolve_maturity_days for a bad REBALANCE_MATURITY_DAYS.
+    """
+    started = time.monotonic()
+    choices = _rebalance_choices()
+    ordered = tuple(sorted(float(cap) for cap in caps))
+    # No forecast exists before the first tested month, so no pair is bought
+    # before it; a first month on or before the start cuts nothing
+    records = _entries_from(entries, first_month)
+    found: dict[tuple[str, float, str], SweepPoint] = {}
+    simulated = shared = 0
+    for kind, lookup in lookups.items():
+        for key, rebalance, until in choices:
+            # The point every larger cap shares, once one is found
+            reuse: SweepPoint | None = None
+            for cap in ordered:
+                if reuse is not None:
+                    found[(kind, cap, key)] = replace(reuse, size_cap=cap)
+                    shared += 1
+                    continue
+                point = _simulate_at_discount(
+                    records, start_date, initial_balance, quiet=True, end_date=end_date,
+                    series_categories=series_categories, model=lookup,
+                    # Model mode's fixed rules, this cap and this choice, with
+                    # the held movement and wait on the choices that rebalance
+                    **_model_mode_options(run_k=run_k, size_cap=cap, rebalance=rebalance,
+                                          min_move=held_move, until=until, wait=held_wait))
+                simulated += 1
+                # The first point at or above the cap it shares from sizes as
+                # every larger cap
+                floor = _sharing_floor(point)
+                if floor is not None and cap >= floor:
+                    reuse = point
+                found[(kind, cap, key)] = point
+    # Kind, then cap, then choice, whatever order they were simulated in
+    replays = {(kind, cap, key): found[(kind, cap, key)]
+               for kind in lookups for cap in ordered for key, _rebalance, _until in choices}
+    logging.info("Backtest tab: replayed %d model(s) (%s) x %d size cap(s) (%s) x %d "
+                 "rebalancing choice(s) (%s) from %s to %s, trading from %s: %d simulated, "
+                 "%d shared with a smaller cap, in %.1f s",
+                 len(lookups), ", ".join(MODEL_NAMES[kind] for kind in lookups), len(ordered),
+                 ", ".join(_cap_label(cap) for cap in ordered), len(choices),
+                 ", ".join(key for key, _rebalance, _until in choices), start_date,
+                 "today" if end_date is None else end_date, first_month.strftime("%Y-%m"),
+                 simulated, shared, time.monotonic() - started)
+    return replays
 
 
 def _market_event_tickers(entries: list[dict]) -> dict[str, str]:
@@ -21294,9 +21655,14 @@ def _model_results(
     initial_balance: float,
     run_k: float,
     series_categories: Mapping | None,
+    caps: tuple[float, ...] | None = None,
+    end_date: date | None = None,
 ) -> ModelResults | None:
     """
-    Build the Models tab's results from a training run (or its failure) and the saved settings.
+    Build the models' results from a training run (or its failure) and the saved settings.
+
+    They are the Models tab's results and, beside them, the model replays
+    kept for the Backtest tab.
 
     Three cases. A training run with something to replay (_replays_wanted):
     every trained kind and the saved settings are replayed from each tested
@@ -21309,10 +21675,16 @@ def _model_results(
     or no kind trained): its tables, and no views. A training failure's
     one-line reason (a str): no views, no tables, and every kind not
     trained for that reason. In every case the saved settings' fields are
-    the saved rule's. cap_replays and held_rebalance stay None. The results
-    are kept only when they can be built whole and model_results_problems
-    finds nothing wrong with them, so no page reads a broken or partial
-    layout.
+    the saved rule's. With something to replay and caps given, the
+    Backtest tab's model replays are built too: every trained kind at every
+    cap and rebalancing choice over the whole run (_model_cap_replays, into
+    cap_replays), with the minimum price movement and wait after a trade
+    they held (held_rebalance: the kept settings' own). The forecasts file
+    is read once (_forecast_lookups), and both sets of replays read the
+    same lookups. In the other two cases, or with caps None, cap_replays
+    and held_rebalance stay None. The results are kept only when they can
+    be built whole and model_results_problems finds nothing wrong with
+    them, so no page reads a broken or partial layout.
 
     Args:
         model_run (Any): A model_lab.TrainingRun, or training's one-line
@@ -21328,6 +21700,14 @@ def _model_results(
             every replay's.
         run_k (float): The run's own k, stamped on each model replay's point.
         series_categories (Mapping | None): Kalshi's /series listing.
+        caps (tuple[float, ...] | None): Keyword-only. The size caps the
+            Backtest tab's Size cap menu offers (each above 0 and at most
+            1), at which the Backtest tab's model replays run; None
+            (default) runs none of them, and cap_replays and held_rebalance
+            stay None.
+        end_date (date | None): Keyword-only. The day those replays' curves
+            end (the run's primary curve's last day); None reads today
+            (UTC), as a walk does.
 
     Returns:
         ModelResults | None: The results; None when the forecasts file
@@ -21356,10 +21736,13 @@ def _model_results(
                          "tables alone")
         else:
             try:
+                # Forecasts by pair and day, one lookup per trained kind, read
+                # once for both sets of replays
+                lookups = _forecast_lookups(model_run)
                 replayed = _model_replays(
                     model_run, entries=entries, saved=saved, saved_entries=saved_entries,
                     start_date=start_date, initial_balance=initial_balance, run_k=run_k,
-                    series_categories=series_categories)
+                    series_categories=series_categories, lookups=lookups)
                 if replayed is None:
                     return None
                 logging.info("Models tab: replayed %d From month(s) x %d column(s) (%s) to %s",
@@ -21381,6 +21764,24 @@ def _model_results(
                 return None
             if views is None:
                 return None
+        cap_replays = held_rebalance = None
+        if caps is not None and _replays_wanted(model_run):
+            # The Backtest tab's model replays: every trained kind at every
+            # cap its Size cap menu offers and every rebalancing choice, over
+            # the run's own dates, trading from the first tested month, at
+            # the minimum price movement and wait the kept settings hold
+            held_rebalance = (saved.kept["min_price_move"], saved.kept["rebalance_wait_days"])
+            # A walk takes a wait handed to it only from the live setting's
+            # choices (1, 2, 3 or 7 days). With nothing saved the wait held is
+            # this module's own, which the walk reads itself when handed none,
+            # as the Rebalance family's runs do; saved settings hand their own
+            walk_wait = (None if saved.kept["source"] == _RUNS_OWN_LABEL
+                         else held_rebalance[1])
+            cap_replays = _model_cap_replays(
+                lookups, entries, first_month=model_run.first_month, start_date=start_date,
+                initial_balance=initial_balance, end_date=end_date, caps=caps,
+                held_move=held_rebalance[0], held_wait=walk_wait, run_k=run_k,
+                series_categories=series_categories)
         results = ModelResults(
             saved_name=saved.name, saved_model_kind=saved.model_kind,
             saved_read_on=saved.read_on, kept_settings=dict(saved.kept), views=views,
@@ -21389,7 +21790,8 @@ def _model_results(
             settle_dropped=dict(model_run.settle_dropped), first_month=model_run.first_month,
             data_through=model_run.data_through, trained_at=model_run.trained_at,
             final_models=tuple(model_run.final_models),
-            not_trained=dict(model_run.not_trained),
+            not_trained=dict(model_run.not_trained), cap_replays=cap_replays,
+            held_rebalance=held_rebalance,
             # A training run from before kinds chose their columns has none
             columns_used=dict(getattr(model_run, "columns_used", {})) or None)
     # The layout's one shape check: results that break it are not kept
@@ -21607,9 +22009,10 @@ def _sweep_from_candidates(
 
     With model_run given, the saved live defaults are read before the daily
     flag is set, and what the Models tab keeps of them is worked out
-    (_saved_rule). With a training run with forecasts (_replays_wanted), a
-    run whose saved settings rebalance also checks held pairs every day,
-    and Phase 1 takes the entries model mode's fixed
+    (_saved_rule). With a training run with forecasts (_replays_wanted), the
+    run checks held pairs every day, whatever the saved settings say (three
+    of the Backtest tab's four rebalancing choices rebalance), and Phase 1
+    takes the entries model mode's fixed
     rules find (config.MODEL_FIXED_TOGGLES: the same rules as per-category
     k's) from per-category k's entries, the close family's or the tier-off
     family's when one holds them, else one more full entry pass; and, when
@@ -21622,15 +22025,19 @@ def _sweep_from_candidates(
     it replays every trained kind and the saved settings from each tested
     month to the last day of data (_model_replays), scores their forecasts
     on the forecasts file's test hours and lays both out
-    (BacktestSweep.models). A training failure's reason, or a run with
+    (BacktestSweep.models); it also replays every trained kind for the
+    Backtest tab at every size cap its Size cap menu offers (the size-cap
+    grid with cap_sweep, the run's own cap alone without) and each of the
+    four rebalancing choices, from the start date to the day the primary
+    curve ends, trading from the first tested month (_model_cap_replays,
+    ModelResults.cap_replays). A training failure's reason, or a run with
     nothing to replay, gives results holding the saved settings and the
     run's own tables alone. Nothing else of the run reads the replays or
     the scores: every other result holds the trades, curves and counts of
-    a run without model_run. The one difference: when the replays check
-    held pairs every day, every entry's quotes, and so each trade's stored
-    quotes (BacktestTrade.marks), are on the daily grid, which reads the
-    same as the weekly one on every Monday, as on a run with the Rebalance
-    family.
+    a run without model_run. The one difference: with replays, every
+    entry's quotes, and so each trade's stored quotes
+    (BacktestTrade.marks), are on the daily grid, which reads the same as
+    the weekly one on every Monday, as on a run with the Rebalance family.
 
     Args:
         candidates (_Candidates): _prepare_candidates() output. CONSUMED: its
@@ -21781,9 +22188,9 @@ def _sweep_from_candidates(
     replays_wanted = _replays_wanted(model_run)
     saved_rule = None
     if model_run is not None:
-        # The saved live defaults, read before the daily flag below, as the
-        # replays rebalance when the saved settings do: run_backtest_sweep's
-        # read, or our own for a direct caller
+        # The saved live defaults, read before the entry passes, whose
+        # settings the replays keep: run_backtest_sweep's read, or our own
+        # for a direct caller
         if live is _LIVE_NOT_READ:
             live = _live_settings_for_report()
             live_read_on = datetime.now(SCHEDULED_RUN.zone()).date()
@@ -21793,12 +22200,15 @@ def _sweep_from_candidates(
         saved_rule = _saved_rule(live if isinstance(live, LiveSettings) else None,
                                  live_read_on, _resolve_size_cap(None))
     # A run with the Rebalance family, or with per-category k (three of its
-    # four runs rebalance), or whose model replays rebalance, checks held
-    # pairs every day, so every entry pass below also lists the days between
-    # Mondays and every quote gets a daily checkpoint; every other run keeps
-    # the weekly ones
-    candidates.daily_rebalance = bool(rebalance_sweep or category_k_sweep
-                                      or (replays_wanted and saved_rule.kept["rebalance"]))
+    # four runs rebalance), or with model replays (three of the Backtest
+    # tab's four rebalancing choices rebalance, whatever the saved settings
+    # say), checks held pairs every day, so every entry pass below also
+    # lists the days between Mondays and every quote gets a daily
+    # checkpoint; every other run keeps the weekly ones. A walk that
+    # rebalances nothing reads the same figures either way, but the daily
+    # lists and quotes cost time and memory on a run that would otherwise
+    # keep the weekly ones (no Rebalance family and no per-category k)
+    candidates.daily_rebalance = bool(rebalance_sweep or category_k_sweep or replays_wanted)
     start_date = candidates.start_date
     primary_band = time_series_spread_band(spread_band)
     # The saved live defaults: run_backtest_sweep's read, or our own for a
@@ -22403,11 +22813,17 @@ def _sweep_from_candidates(
         # on the pairs the 14-day settlement rule keeps, with their forecast
         # scores (a training failure, or a run with nothing to replay, keeps
         # the saved settings and the run's own tables alone); None when they
-        # could not be built whole. Nothing else of the sweep reads them
+        # could not be built whole. With something to replay, every trained
+        # kind is also replayed for the Backtest tab at every size cap its
+        # menu offers (the size-cap grid when it ran, else the run's own cap)
+        # and every rebalancing choice, its curves ending where the primary's
+        # ends. Nothing else of the sweep reads them
         models = _model_results(
             model_run, saved=saved_rule, entries=model_entries, saved_entries=saved_entries,
             start_date=start_date, initial_balance=initial_balance, run_k=effective_k,
-            series_categories=series_categories)
+            series_categories=series_categories,
+            caps=tuple(float(cap) for cap in (caps if cap_sweep else (primary.size_cap,))),
+            end_date=_curve_end_date(primary))
 
     return BacktestSweep(
         primary=primary, points=points, calibration=calibration,
