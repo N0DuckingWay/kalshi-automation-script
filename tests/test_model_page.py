@@ -495,6 +495,9 @@ class TestPage:
     def test_each_kept_setting_is_worded(self, tmp_path, changes, expected):
         results = fx.model_results(saved="band")
         results.kept_settings.update(changes)
+        # What the Backtest tab's model replays held is the kept settings' own
+        kept = results.kept_settings
+        results.held_rebalance = (kept["min_price_move"], kept["rebalance_wait_days"])
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "s.html", results)
         notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
@@ -1240,6 +1243,8 @@ class TestLowerSections:
         results.first_month = None
         results.history = dict.fromkeys(results.history, ())
         results.settle_dropped = {}
+        # With no tested month nothing was replayed for the Backtest tab either
+        results.cap_replays = results.held_rebalance = None
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "x.html", results)
         assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "notes"]
@@ -1838,6 +1843,18 @@ class TestIsolation:
 # ─── Files and constants ──────────────────────────────────────────────────────
 
 class TestFiles:
+    def test_the_backtest_tab_s_model_replays_change_nothing_on_the_page(self, tmp_path):
+        # The results also hold the Backtest tab's model replays (cap_replays
+        # and held_rebalance), which this page never reads: it builds the
+        # same page from results with them as from results without
+        for saved in fx.SAVED_CHOICES:
+            filled = fx.model_results(saved=saved)
+            assert filled.cap_replays and filled.held_rebalance is not None
+            bare = fx.model_results(saved=saved, cap_replays=False)
+            assert bare.cap_replays is None
+            assert (_build(tmp_path / f"filled-{saved}.html", filled, rates=RATES)
+                    == _build(tmp_path / f"bare-{saved}.html", bare, rates=RATES))
+
     def test_the_page_and_the_results_layout_read_the_same_figures(self):
         # The page reads config's figures; the shape check binds them by value, so the
         # two must agree for the page to list what the layout lets a kind hold

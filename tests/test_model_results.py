@@ -39,7 +39,9 @@ import re
 import sys
 from dataclasses import MISSING, fields, replace
 from datetime import date, datetime, timedelta, timezone
+from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -60,6 +62,22 @@ RESULTS_FIELDS = ("saved_name", "saved_model_kind", "saved_read_on", "kept_setti
 SEPTEMBER, OCTOBER, NOVEMBER, DECEMBER = fx.MONTHS
 
 
+def _assert_same_point(point: SweepPoint, twin: SweepPoint, where: Any) -> None:
+    """
+    Assert two replays hold the same values, field by field, the curve included.
+
+    Args:
+        point (SweepPoint): One.
+        twin (SweepPoint): The other.
+        where (Any): Where they are, named if the assertion fails.
+    """
+    assert point.trades == twin.trades, where
+    pd.testing.assert_frame_equal(point.equity_df, twin.equity_df)
+    for field in fields(SweepPoint):
+        if field.name not in ("trades", "equity_df"):
+            assert getattr(point, field.name) == getattr(twin, field.name), (where, field.name)
+
+
 def _assert_same_results(a: ModelResults, b: ModelResults) -> None:
     """
     Assert two results hold the same values, field by field, curves included.
@@ -69,7 +87,7 @@ def _assert_same_results(a: ModelResults, b: ModelResults) -> None:
         b (ModelResults): The other.
     """
     for field in fields(ModelResults):
-        if field.name != "views":
+        if field.name not in ("views", "cap_replays"):
             assert getattr(a, field.name) == getattr(b, field.name), field.name
     assert list(a.views) == list(b.views)
     for key, view in a.views.items():
@@ -79,12 +97,12 @@ def _assert_same_results(a: ModelResults, b: ModelResults) -> None:
                 assert getattr(view, field.name) == getattr(other, field.name), (key, field.name)
         assert list(view.replays) == list(other.replays)
         for column, point in view.replays.items():
-            twin = other.replays[column]
-            assert point.trades == twin.trades, (key, column)
-            pd.testing.assert_frame_equal(point.equity_df, twin.equity_df)
-            for field in fields(SweepPoint):
-                if field.name not in ("trades", "equity_df"):
-                    assert getattr(point, field.name) == getattr(twin, field.name), field.name
+            _assert_same_point(point, other.replays[column], (key, column))
+    assert (a.cap_replays is None) == (b.cap_replays is None)
+    if a.cap_replays is not None:
+        assert list(a.cap_replays) == list(b.cap_replays)
+        for key, point in a.cap_replays.items():
+            _assert_same_point(point, b.cap_replays[key], key)
 
 
 class TestTheConstants:
@@ -149,8 +167,9 @@ class TestTheFieldLists:
 
     def test_model_results_fields(self):
         assert tuple(field.name for field in fields(ModelResults)) == RESULTS_FIELDS
-        # Only the last two have a default, None: kept for the Backtest tab's
-        # model replays, which nothing fills yet
+        # Only the last two have a default, None: the Backtest tab's model
+        # replays and what they held, which a run with no replays leaves
+        # unset
         defaults = {field.name: field.default for field in fields(ModelResults)
                     if field.default is not MISSING}
         assert all(field.default_factory is MISSING for field in fields(ModelResults))
@@ -410,10 +429,12 @@ class TestTheFixture:
 
     def test_a_wait_of_0_days_is_no_wait(self):
         # config.rebalance_min_days accepts 0 (no wait), so the run's own
-        # settings may carry it
+        # settings may carry it, and so may what the Backtest tab's model
+        # replays held, which is the kept settings' own
         for saved in fx.SAVED_CHOICES:
             results = fx.model_results(saved=saved)
             results.kept_settings["rebalance_wait_days"] = 0
+            results.held_rebalance = (results.held_rebalance[0], 0)
             assert model_results_problems(results) == []
 
     def test_a_saved_model_kind_that_was_not_trained(self):
@@ -425,6 +446,86 @@ class TestTheFixture:
         for view in results.views.values():
             assert view.columns == ("Logit", "Random forest")
             assert view.saved_trades_set_aside is None
+
+    @pytest.mark.parametrize("saved", fx.SAVED_CHOICES)
+    def test_the_backtest_tab_s_model_replays(self, saved):
+        # Every trained kind at both caps and the four rebalancing choices,
+        # each stamped with its key's cap, holding what the kept settings hold
+        results = fx.model_results(saved=saved, trained=("logit", "xgboost"))
+        choices = [key for key, _rebalance, _until in backtester._rebalance_choices()]
+        assert choices == ["no", "maturity", "1", "7"]
+        assert list(results.cap_replays) == [(kind, cap, choice)
+                                             for kind in ("logit", "xgboost")
+                                             for cap in fx.CAP_REPLAY_CAPS
+                                             for choice in choices]
+        kept = results.kept_settings
+        assert results.held_rebalance == (kept["min_price_move"], kept["rebalance_wait_days"])
+        first_trade = min(bet.entry for bet in fx.BETS)
+        # The k each kind's trade of each pair carries, by the pair's two tickers
+        model_ks = {(kind, fx._ticker(bet, bet.deadline_a), fx._ticker(bet, bet.deadline_b)):
+                    fx.model_k(bet, kind)
+                    for kind in ("logit", "xgboost") for bet in (*fx.BETS, *fx.CAP_ONLY_BETS)}
+        assert len(model_ks) == 2 * (len(fx.BETS) + len(fx.CAP_ONLY_BETS))
+        for (kind, cap, choice), point in results.cap_replays.items():
+            assert type(cap) is float and point.size_cap == cap
+            assert point.add_to_held is point.trim_to_kelly is (choice != "no")
+            # The run's own dates, flat at the starting balance until the
+            # first trade in September
+            curve = point.equity_df
+            assert curve["date"].iloc[0] == fx.CAP_REPLAY_START - timedelta(days=1)
+            assert curve["date"].iloc[-1] == fx.DATA_THROUGH
+            before = curve[curve["date"] < first_trade]
+            assert len(before) > 30
+            assert set(before["portfolio_value"]) == {fx.START_BALANCE}
+            # Nothing excluded: the Sports pairs are traded, and so is the
+            # pair only these replays hold, which the 14-day rule sets aside
+            categories = {trade.category for trade in point.trades}
+            assert {"Sports", "Entertainment"} <= categories, (kind, cap, choice)
+            # Each trade priced at the kind's forecast: it carries the k that
+            # turns its pair's mid spread into that forecast
+            for trade in point.trades:
+                assert trade.interval_discount == model_ks[
+                    (kind, trade.ticker_a, trade.ticker_b)]
+        (only,) = fx.CAP_ONLY_BETS
+        assert only.deadline_b + timedelta(days=14) > fx.DATA_THROUGH
+        assert only.category not in {bet.category for bet in fx.BETS}
+        # No view's replay holds that category
+        assert not any(trade.category == only.category for view in results.views.values()
+                       for point in view.replays.values() for trade in point.trades)
+        # A larger cap trades more
+        assert (len(results.cap_replays[("logit", 0.1, "no")].trades)
+                == len(results.cap_replays[("logit", 0.05, "no")].trades))
+        assert (sum(t.n for t in results.cap_replays[("logit", 0.1, "no")].trades)
+                > sum(t.n for t in results.cap_replays[("logit", 0.05, "no")].trades))
+
+    @pytest.mark.parametrize("saved", fx.SAVED_CHOICES)
+    def test_a_variant_without_the_backtest_tab_s_replays(self, saved):
+        # As on a run that replayed none: both None, every rule kept, and
+        # everything else the same as the filled results
+        bare = fx.model_results(saved=saved, cap_replays=False)
+        assert model_results_problems(bare) == []
+        assert bare.cap_replays is None and bare.held_rebalance is None
+        filled = fx.model_results(saved=saved)
+        filled.cap_replays = filled.held_rebalance = None
+        _assert_same_results(bare, filled)
+        # Nothing trained: nothing replayed either
+        untrained = fx.model_results(saved=saved, trained=())
+        assert untrained.cap_replays is None and untrained.held_rebalance is None
+
+    def test_with_nothing_saved_the_replays_hold_the_run_s_own_wait(self):
+        # The wait held is the run's own; as in a real run, each rebalancing
+        # replay's walk is handed no wait and reads that one itself, so its
+        # point records none asked for
+        results = fx.model_results(saved=None)
+        assert results.held_rebalance == (None, config.REBALANCE_MIN_DAYS_SINCE_TRADE)
+        point = results.cap_replays[("logit", 0.05, "maturity")]
+        assert point.add_to_held is True
+        assert (point.min_move, point.rebalance_wait_days) == (None, None)
+        assert results.cap_replays[("logit", 0.05, "no")].rebalance_wait_days is None
+        # Saved settings hand their own wait to every rebalancing replay
+        saved = fx.model_results(saved="band")
+        assert saved.cap_replays[("logit", 0.05, "maturity")].rebalance_wait_days == (
+            saved.kept_settings["rebalance_wait_days"])
 
 
 def _view(results: ModelResults, month: date = SEPTEMBER, row_set: str = "all") -> ModelView:
@@ -595,6 +696,31 @@ def _curve_gap(results: ModelResults) -> None:
     curve = point.equity_df.copy()
     curve.iloc[5, curve.columns.get_loc("portfolio_value")] = math.nan
     point.equity_df = curve
+
+
+def _rekey(results: ModelResults, old: tuple, new: Any) -> None:
+    """
+    Move one of cap_replays' replays from one key to another.
+
+    Args:
+        results (ModelResults): The results.
+        old (tuple): The key it is under.
+        new (Any): The key to put it under.
+    """
+    results.cap_replays[new] = results.cap_replays.pop(old)
+
+
+def _drop_choice(results: ModelResults, cap: float, choice: str) -> None:
+    """
+    Remove one cap's one rebalancing choice from every kind's Backtest tab replays.
+
+    Args:
+        results (ModelResults): The results.
+        cap (float): The cap.
+        choice (str): The choice's key.
+    """
+    for kind, _file, _digest, _moment, _day in results.final_models:
+        del results.cap_replays[(kind, cap, choice)]
 
 
 def _late_trade(results: ModelResults) -> None:
@@ -954,9 +1080,67 @@ _RULES = [
      "neither None nor a timezone-aware UTC datetime"),
     ({}, lambda r: setattr(r, "trained_at", None),
      "trained_at is None, though final_models holds a file"),
-    # The two fields nothing fills yet
+    # The Backtest tab's model replays and what they held
     ({}, lambda r: setattr(r, "cap_replays", []), "cap_replays is neither None nor a dict"),
     ({}, lambda r: setattr(r, "held_rebalance", []), "held_rebalance is neither None nor a tuple"),
+    ({}, lambda r: setattr(r, "cap_replays", None),
+     "cap_replays and held_rebalance are not both None or both set"),
+    ({}, lambda r: setattr(r, "held_rebalance", None),
+     "cap_replays and held_rebalance are not both None or both set"),
+    ({"cap_replays": False}, lambda r: setattr(r, "held_rebalance", (0.05, 3)),
+     "cap_replays and held_rebalance are not both None or both set"),
+    ({"trained": ()}, lambda r: (setattr(r, "cap_replays", {}),
+                                 setattr(r, "held_rebalance", (0.05, 3))),
+     "cap_replays is set, though views holds no view"),
+    ({}, lambda r: setattr(r, "held_rebalance", (0.05,)),
+     "held_rebalance is not a (min_price_move, rebalance_wait_days) tuple"),
+    ({}, lambda r: setattr(r, "held_rebalance", (0.0, 3)),
+     "held_rebalance's min_price_move is 0.0, not None or a float above 0"),
+    ({}, lambda r: setattr(r, "held_rebalance", (math.nan, 3)),
+     "held_rebalance's min_price_move is nan"),
+    ({}, lambda r: setattr(r, "held_rebalance", (0.05, True)),
+     "held_rebalance's rebalance_wait_days is True, not a whole number"),
+    ({}, lambda r: setattr(r, "held_rebalance", (0.05, config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX
+                                                 + 1)),
+     "held_rebalance's rebalance_wait_days is 31, not a whole number"),
+    ({}, lambda r: setattr(r, "held_rebalance", (0.05, 4)),
+     "held_rebalance (0.05, 4) is not kept_settings' minimum price move and wait"),
+    ({}, lambda r: setattr(r, "held_rebalance", (None, 3)),
+     "held_rebalance (None, 3) is not kept_settings' minimum price move and wait"),
+    ({}, lambda r: _rekey(r, ("logit", 0.05, "no"), ("logit", 0.05)),
+     "cap_replays key ('logit', 0.05) is not a (kind, cap, choice) tuple"),
+    ({"trained": ("random_forest",)},
+     lambda r: _rekey(r, ("random_forest", 0.05, "no"), ("logit", 0.05, "no")),
+     "cap_replays key ('logit', 0.05, 'no') names 'logit', which is not a trained kind"),
+    ({}, lambda r: _rekey(r, ("logit", 0.1, "no"), ("logit", 1, "no")),
+     "cap_replays key ('logit', 1, 'no'): its cap is not a float above 0 and at most 1"),
+    ({}, lambda r: _rekey(r, ("logit", 0.05, "no"), ("logit", np.float64(0.05), "no")),
+     "its cap is not a float above 0 and at most 1"),
+    ({}, lambda r: _rekey(r, ("logit", 0.05, "no"), ("logit", 0.0, "no")),
+     "cap_replays key ('logit', 0.0, 'no'): its cap is not a float above 0"),
+    ({}, lambda r: _rekey(r, ("logit", 0.05, "no"), ("logit", 1.5, "no")),
+     "cap_replays key ('logit', 1.5, 'no'): its cap is not a float above 0"),
+    ({}, lambda r: _rekey(r, ("logit", 0.05, "no"), ("logit", math.inf, "no")),
+     "cap_replays key ('logit', inf, 'no'): its cap is not a float above 0"),
+    ({}, lambda r: _rekey(r, ("logit", 0.05, "7"), ("logit", 0.05, "14")),
+     "cap_replays key ('logit', 0.05, '14'): its choice is not a rebalancing choice's key "
+     "('no', 'maturity', '1', '7')"),
+    ({}, lambda r: r.cap_replays.update({("logit", 0.05, "no"): {}}),
+     "cap_replays[('logit', 0.05, 'no')] is a dict, not a SweepPoint"),
+    ({}, lambda r: r.cap_replays.update({("logit", 0.05, "no"): replace(
+        r.cap_replays[("logit", 0.05, "no")], size_cap=0.1)}),
+     "cap_replays[('logit', 0.05, 'no')] is stamped with the size cap 0.1, not its key's"),
+    ({}, lambda r: setattr(r.cap_replays[("logit", 0.05, "no")], "trades", ()),
+     "cap_replays[('logit', 0.05, 'no')]'s trades are a tuple, not a list"),
+    ({}, lambda r: r.cap_replays.pop(("xgboost", 0.1, "maturity")),
+     "cap_replays holds other caps or choices for 'xgboost' than for 'logit'"),
+    ({}, lambda r: r.cap_replays.update({("neural_network", 0.2, "no"): replace(
+        r.cap_replays[("neural_network", 0.1, "no")], size_cap=0.2)}),
+     "cap_replays holds other caps or choices for 'neural_network' than for 'logit'"),
+    ({}, lambda r: _drop_choice(r, 0.05, "7"),
+     "cap_replays has no replay at Rebalance yes until 7 day(s) before the close for 'logit' "
+     "at the cap 0.05: every cap has every"),
+    ({}, lambda r: setattr(r, "cap_replays", {}), "cap_replays holds no replay, though it is set"),
     # The last guard: a shape no rule foresaw is reported, not raised
     ({}, lambda r: setattr(_view(r), "start", _Unequal()),
      "the results could not be checked to the end (RuntimeError: cannot compare)"),
