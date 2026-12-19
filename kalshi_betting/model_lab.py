@@ -2168,7 +2168,8 @@ def daily_forecasts(predictions_file: Path | str, kind: str) -> dict[tuple[str, 
     it falls in; the database's pairs include those whose later deadline is
     still too recent to be a test pair, which no tested model learned from.
     The backtest's model replays read it (backtester._forecast_lookups,
-    for _model_replays), for a held or new pair's forecast on a day.
+    read once for both the Models tab's replays and those kept for the
+    Backtest tab), for a held or new pair's forecast on a day.
 
     Args:
         predictions_file (Path | str): The forecasts file a training run wrote.
