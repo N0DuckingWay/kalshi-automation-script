@@ -7307,9 +7307,26 @@ class TestQuotesHeld:
     """config.quotes_held, model mode's one 2-cent test: each of a pair's four
     asks, and its mid spread, within MODEL_MAX_QUOTE_DRIFT of the model row's;
     a NO ask above 0.99 reads as 0.99 on both sides; anything it cannot read
-    fails it, and it never raises."""
+    fails it, and it never raises. config.quote_drift, the largest of those
+    five moves, which it tests, reads alike and gives None for what it cannot
+    read."""
 
     _ROW = (0.30, 0.70, 0.60, 0.40)
+
+    def test_the_drift_is_the_largest_of_the_five_moves(self):
+        assert config.quote_drift(self._ROW, self._ROW) == 0.0
+        # A 3c move in B's YES ask moves the mid spread 1.5c: the ask's move is the largest
+        assert config.quote_drift(self._ROW, (0.30, 0.70, 0.63, 0.40)) == pytest.approx(0.03)
+        # Every ask 2c away, the mid spread 4c: the mid spread's move is the largest
+        assert config.quote_drift(self._ROW, (0.32, 0.68, 0.58, 0.42)) == pytest.approx(0.04)
+        # A missing bid reads alike on both sides
+        assert config.quote_drift((0.30, 0.99, 0.60, 0.40), (0.30, 1.0, 0.60, 0.40)) == 0.0
+
+    @pytest.mark.parametrize("bad", [None, (0.3, math.nan, 0.6, 0.4), (0.3, 0.7, 0.6),
+                                     "0.3,0.7,0.6,0.4", (0.3, True, 0.6, 0.4), MagicMock()])
+    def test_the_drift_of_quotes_it_cannot_read_is_none(self, bad):
+        assert config.quote_drift(self._ROW, bad) is None
+        assert config.quote_drift(bad, self._ROW) is None
 
     def test_the_drift_allowed_is_two_cents(self):
         assert config.MODEL_MAX_QUOTE_DRIFT == 0.02

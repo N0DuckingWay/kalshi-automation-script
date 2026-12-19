@@ -19,7 +19,8 @@ Dependencies:
     exit-code constants from config.py — the EXIT_* imports are what let run_job() map the
     subprocess's exit code to a distinct log level/message rather than
     treating every nonzero code identically — and read_saved_live_defaults,
-    which _check_live_defaults reads once at daemon start. Imports run_lock,
+    which _check_live_defaults reads once at daemon start, with
+    check_model_pin and MODEL_NAMES for saved defaults in model mode. Imports run_lock,
     whose holder record names the run that stopped a scheduled run with
     EXIT_RUN_IN_PROGRESS. Spawns kalshi_betting.main as a
     subprocess (via sys.executable, in a session of its own) rather than
@@ -46,7 +47,11 @@ Notes:
     present in secrets.json and the PEM key file, and live defaults must be
     saved: with none saved, or a saved file that is refused, every run exits 2
     (logged as "Job failed (exit 2)", and the slot is spent), and main() logs
-    an ERROR saying so as soon as the daemon starts (_check_live_defaults). To
+    an ERROR saying so as soon as the daemon starts (_check_live_defaults).
+    Saved defaults in model mode are refused too: a real-money run refuses
+    model mode for now, so every scheduled run exits 2, and the daemon logs
+    an ERROR saying so at start, with a second one when the pinned model
+    file cannot be used (config.check_model_pin). To
     change the run times, edit config.SCHEDULER_RUN_TIMES. The backtest does
     not follow them: it enters trades once a week, at config.SCHEDULED_RUN.
 
@@ -183,6 +188,7 @@ from .config import (
     EXIT_SKIPPED_LOW_BALANCE,
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
+    MODEL_NAMES,
     PROJECT_ROOT,
     SCHEDULED_RUNS_DIRNAME,
     SCHEDULER_BLIND_MAX_RETRIES,
@@ -191,6 +197,7 @@ from .config import (
     SCHEDULER_RUN_TIMES,
     SCHEDULER_STATE_FILENAME,
     LiveDefaultsOutdated,
+    check_model_pin,
     read_saved_live_defaults,
 )
 
@@ -1818,8 +1825,18 @@ def _check_live_defaults() -> None:
     (LiveDefaultsOutdated), that it must be saved again through the defaults
     server, whose pages offer its settings in their new form; for any other
     refused one, that it must be fixed, or deleted before new defaults are
-    saved (the defaults server will not save over it). Nothing is logged when
-    a usable file is saved.
+    saved (the defaults server will not save over it).
+
+    Saved defaults in model mode (a pinned model file in place of k) are
+    refused by every scheduled run for now, since each is a real-money run
+    and main.py runs model mode only as a dry run: one ERROR says so, naming
+    the model and the fix (save new defaults with model-based trading off on
+    the dashboard's Trading tab). Before it, when the pinned file cannot be
+    used (config.check_model_pin: missing, changed, not in the models
+    folder's list, or trained under other library versions), a second ERROR
+    names the problem and its fix (train the models again, then save the
+    defaults again on the Trading tab). Nothing is logged when a usable file
+    out of model mode is saved.
 
     Returns:
         None
@@ -1854,6 +1871,30 @@ def _check_live_defaults() -> None:
                       "that directory with ./start_dashboard.sh --seed (or python3 -m "
                       "kalshi_betting.defaults_server --seed), or in the dashboard's "
                       "Trading tab (./start_dashboard.sh)", PROJECT_ROOT)
+        return
+    if saved.model is not None:
+        # The pinned model file first: a run in model mode loads it and exits
+        # 2 when it cannot be used, so its fix is named on its own
+        try:
+            # config's one check of a pinned model file: None when it can be used
+            problem = check_model_pin(saved.model)
+        except Exception as exc:     # anything unexpected while reading the models folder
+            # The daemon must still register its run jobs, so the check's own
+            # failure is the problem named
+            problem = f"it could not be checked: {type(exc).__name__}: {exc}"
+        if problem is not None:
+            logging.error("The saved live defaults pin the model file %s, which cannot be "
+                          "used (%s): every run in model mode will exit 2 until the models "
+                          "are trained again (python3 -m kalshi_betting.model_lab, run in %s) "
+                          "and the live defaults are saved again with the new file on the "
+                          "dashboard's Trading tab", saved.model.file, problem, PROJECT_ROOT)
+        # Every scheduled run trades real money, which main.py refuses in
+        # model mode for now (exit 2), whatever the file
+        logging.error("The saved live defaults turn model-based trading on (%s %s), which "
+                      "every real-money run refuses for now: every scheduled run will exit "
+                      "2 until new live defaults are saved with model-based trading off on "
+                      "the dashboard's Trading tab (./start_dashboard.sh)",
+                      MODEL_NAMES[saved.model.kind], saved.model.file)
 
 
 def _setup_logging(log_path: pathlib.Path, *, console: bool = True) -> None:
