@@ -56,7 +56,7 @@ VIEW_FIELDS = ("start", "end", "row_set", "rows", "events", "set_aside_pairs",
 RESULTS_FIELDS = ("saved_name", "saved_model_kind", "saved_read_on", "kept_settings", "views",
                   "entry_check", "calibration", "importance", "history", "settle_dropped",
                   "first_month", "data_through", "trained_at", "final_models", "not_trained",
-                  "cap_replays", "held_rebalance")
+                  "cap_replays", "held_rebalance", "columns_used")
 SEPTEMBER, OCTOBER, NOVEMBER, DECEMBER = fx.MONTHS
 
 
@@ -149,12 +149,13 @@ class TestTheFieldLists:
 
     def test_model_results_fields(self):
         assert tuple(field.name for field in fields(ModelResults)) == RESULTS_FIELDS
-        # Only the last two have a default, None: kept for the Backtest tab's
-        # model replays, which nothing fills yet
+        # Only the last three have a default, None: two kept for the Backtest
+        # tab's model replays, which nothing fills yet, and the column counts,
+        # which results saved before them lack
         defaults = {field.name: field.default for field in fields(ModelResults)
                     if field.default is not MISSING}
         assert all(field.default_factory is MISSING for field in fields(ModelResults))
-        assert defaults == {"cap_replays": None, "held_rebalance": None}
+        assert defaults == {"cap_replays": None, "held_rebalance": None, "columns_used": None}
 
     def test_both_are_mutable_dataclasses(self):
         # Mutable, like CategoryKResults, so a backtest can fill them in parts
@@ -957,6 +958,18 @@ _RULES = [
     # The two fields nothing fills yet
     ({}, lambda r: setattr(r, "cap_replays", []), "cap_replays is neither None nor a dict"),
     ({}, lambda r: setattr(r, "held_rebalance", []), "held_rebalance is neither None nor a tuple"),
+    # The column counts: None, or one count of at least 1 per history entry
+    ({}, lambda r: setattr(r, "columns_used", []), "columns_used is a list, not None or a dict"),
+    ({"trained": ("logit",)}, lambda r: setattr(r, "columns_used", {"xgboost": (1, 1, 1, 1)}),
+     "columns_used names 'xgboost', which has no history"),
+    ({}, lambda r: setattr(r, "columns_used", {"logit": [5, 5, 5, 5]}),
+     "columns_used['logit'] is a list, not a tuple"),
+    ({}, lambda r: setattr(r, "columns_used", {"logit": (5, 5)}),
+     "columns_used['logit'] holds 2 counts, not one for each of its 4 history entries"),
+    ({}, lambda r: setattr(r, "columns_used", {"logit": (5, 0, 5, 5)}),
+     "columns_used['logit']: its counts are not all whole numbers of at least 1"),
+    ({}, lambda r: setattr(r, "columns_used", {"logit": (5, True, 5, 5)}),
+     "columns_used['logit']: its counts are not all whole numbers of at least 1"),
     # The last guard: a shape no rule foresaw is reported, not raised
     ({}, lambda r: setattr(_view(r), "start", _Unequal()),
      "the results could not be checked to the end (RuntimeError: cannot compare)"),
@@ -1101,3 +1114,21 @@ class TestPickling:
         # The two row sets of a month still share one replay
         assert (loaded.views[(SEPTEMBER, "all")].replays["Logit"]
                 is loaded.views[(SEPTEMBER, "monday")].replays["Logit"])
+
+    def test_results_saved_before_the_column_counts_load_with_none(self):
+        # Results pickled before ModelResults had columns_used hold no such
+        # attribute: they load with the class's default, None, and keep the layout
+        results = fx.model_results()
+        del results.__dict__["columns_used"]
+        loaded = pickle.loads(pickle.dumps(results, protocol=pickle.HIGHEST_PROTOCOL))
+        assert "columns_used" not in loaded.__dict__ and loaded.columns_used is None
+        assert model_results_problems(loaded) == []
+
+    def test_column_counts_load_back_and_keep_the_layout(self):
+        results = fx.model_results()
+        results.columns_used = {kind: (len(config.MODEL_KINDS),) * len(fx.MONTHS)
+                                for kind in results.history}
+        results.columns_used["neural_network"] = (1,) * len(fx.MONTHS)
+        assert model_results_problems(results) == []
+        loaded = pickle.loads(pickle.dumps(results, protocol=pickle.HIGHEST_PROTOCOL))
+        assert loaded.columns_used == results.columns_used

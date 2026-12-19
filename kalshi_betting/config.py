@@ -1766,6 +1766,31 @@ MODEL_PARAMS: dict[str, dict] = {
                 "colsample_bytree": 0.8, "tree_method": "hist", "n_jobs": 4},
     "neural_network": {"hidden_layer_sizes": (64, 32), "alpha": 1e-3, "early_stopping": True},
 }
+# The ways a kind of model can choose its input columns (MODEL_FEATURE_SELECTION):
+#   full: every column of the month (the database's model input columns,
+#     less the one-hot columns too few event groups carry)
+#   spread_only: only MODEL_SPREAD_ONLY_COLUMNS
+MODEL_COLUMN_METHODS: tuple[str, ...] = ("full", "spread_only")
+# Which columns each kind of model reads, one of MODEL_COLUMN_METHODS per
+# kind. The neural network reads the mid spread alone; the other three read
+# every column. An experiment on the real pair database (12 tested months,
+# 703,848 scored hours, December 2026) compared seven ways of choosing each
+# kind's columns month by month against every column. Its rule, fixed before
+# the results were seen, recommended exactly one change: the neural network
+# on the spread alone, whose Brier score fell from 0.249 to 0.177 and whose
+# accuracy ratio rose from 0.125 to 0.675. That is still worse than the saved
+# settings' fixed k (Brier 0.148, accuracy ratio 0.771). A change here gives
+# only that kind's month models and final model new keys, so only they are
+# trained again; a kind on "full" keeps its keys
+MODEL_FEATURE_SELECTION: dict[str, str] = {
+    "logit": "full", "random_forest": "full", "xgboost": "full",
+    "neural_network": "spread_only",
+}
+# The columns a "spread_only" kind reads: the mid spread at the gate's quotes
+# (gate_mid_spread, the one figure the fixed-k forecast reads). Each must be a
+# column every model keeps (one of pair_features.SNAPSHOT_COLUMNS or
+# PAIR_INPUT_COLUMNS, never a one-hot column), so every month has it
+MODEL_SPREAD_ONLY_COLUMNS: tuple[str, ...] = ("gate_mid_spread",)
 # The most test hours of one tested month the forecast scores count:
 # 1,000,000. Every test hour's forecast is kept; when a month has more test
 # hours than this, the scores read only those whose row_draw is below
@@ -5331,6 +5356,12 @@ class ModelEntry:
         calibration_events (int): How many of those groups were kept back
             from its first fit to calibrate it; 0 when it was not calibrated.
         calibrated (bool): Whether it was calibrated on those groups.
+        column_method (str | None): How its kind chose its input columns
+            (one of MODEL_COLUMN_METHODS, MODEL_FEATURE_SELECTION's value
+            when it was trained); None for an entry written before kinds
+            chose their columns, whose file reads every column of its month.
+        column_count (int | None): How many input columns the file reads
+            (at least 1); None exactly when column_method is None.
     """
     kind: str
     file: str
@@ -5347,6 +5378,8 @@ class ModelEntry:
     training_events: int
     calibration_events: int
     calibrated: bool
+    column_method: str | None = None
+    column_count: int | None = None
 
 
 def model_entry_to_json(entry: ModelEntry) -> dict:
@@ -5365,8 +5398,14 @@ def model_entry_to_json(entry: ModelEntry) -> dict:
             "versions": {name: version, ...}, "scores": {"tested_months",
             "first_month" (YYYY-MM-DD or None), "accuracy_ratio",
             "brier_score", "test_hours"}, "training": {"pairs", "events",
-            "calibration_events", "calibrated"}}.
+            "calibration_events", "calibrated", and "column_method" and
+            "column_count" when the entry records them}}.
     """
+    training = {"pairs": entry.training_pairs, "events": entry.training_events,
+                "calibration_events": entry.calibration_events,
+                "calibrated": entry.calibrated}
+    if entry.column_method is not None:
+        training.update(column_method=entry.column_method, column_count=entry.column_count)
     return {
         "kind": entry.kind, "file": entry.file, "digest": entry.digest,
         "trained_at": entry.trained_at.astimezone(UTC).strftime(MODEL_MOMENT_FORMAT),
@@ -5377,9 +5416,7 @@ def model_entry_to_json(entry: ModelEntry) -> dict:
                                    if entry.first_month is not None else None),
                    "accuracy_ratio": entry.accuracy_ratio,
                    "brier_score": entry.brier_score, "test_hours": entry.test_hours},
-        "training": {"pairs": entry.training_pairs, "events": entry.training_events,
-                     "calibration_events": entry.calibration_events,
-                     "calibrated": entry.calibrated},
+        "training": training,
     }
 
 
@@ -5390,6 +5427,10 @@ _MODEL_ENTRY_KEYS = ("kind", "file", "digest", "trained_at", "data_through", "ve
 _MODEL_ENTRY_SCORE_KEYS = ("tested_months", "first_month", "accuracy_ratio", "brier_score",
                            "test_hours")
 _MODEL_ENTRY_TRAINING_KEYS = ("pairs", "events", "calibration_events", "calibrated")
+# The keys an entry's "training" object holds besides those when it records how
+# its kind chose its input columns (both or neither: an entry written before
+# kinds chose their columns has neither)
+_MODEL_ENTRY_COLUMN_KEYS = ("column_method", "column_count")
 
 
 def _entry_count(value, where: str) -> int:
@@ -5476,7 +5517,10 @@ def model_entry_from_obj(obj) -> ModelEntry:
     MODEL_MOMENT_FORMAT, and the days are written YYYY-MM-DD; the versions
     are an object of text -> text; every count is a whole number of 0 or
     more; the accuracy ratio is null or from -1 to 1, the Brier score null
-    or from 0 to 1; and calibrated is true or false.
+    or from 0 to 1; and calibrated is true or false. The "training" object's
+    "column_method" (one of MODEL_COLUMN_METHODS) and "column_count" (at
+    least 1) come both or neither: an entry written before kinds chose
+    their columns has neither, and reads as None for both.
 
     Args:
         obj: The entry as json.loads read it.
@@ -5521,10 +5565,22 @@ def model_entry_from_obj(obj) -> ModelEntry:
     if not isinstance(training, dict):
         raise ValueError(f"the manifest entry's training must be an object, got "
                          f"{_json_kind(training)}")
-    _exact_keys(training, _MODEL_ENTRY_TRAINING_KEYS, "the manifest entry's training")
+    recorded = any(key in training for key in _MODEL_ENTRY_COLUMN_KEYS)
+    _exact_keys(training, _MODEL_ENTRY_TRAINING_KEYS
+                + (_MODEL_ENTRY_COLUMN_KEYS if recorded else ()),
+                "the manifest entry's training")
     if type(training["calibrated"]) is not bool:
         raise ValueError(f"the manifest entry's calibrated must be true or false, got "
                          f"{training['calibrated']!r}")
+    column_method = column_count = None
+    if recorded:
+        column_method = training["column_method"]
+        if type(column_method) is not str or column_method not in MODEL_COLUMN_METHODS:
+            raise ValueError(f"the manifest entry's column_method must be one of "
+                             f"{MODEL_COLUMN_METHODS}, got {column_method!r}")
+        column_count = _entry_count(training["column_count"], "column_count")
+        if column_count < 1:
+            raise ValueError("the manifest entry's column_count must be at least 1, got 0")
     first_month = scores["first_month"]
     return ModelEntry(
         kind=pin.kind, file=pin.file, digest=pin.digest, trained_at=trained_at,
@@ -5539,7 +5595,8 @@ def model_entry_from_obj(obj) -> ModelEntry:
         training_events=_entry_count(training["events"], "training events"),
         calibration_events=_entry_count(training["calibration_events"],
                                         "calibration events"),
-        calibrated=training["calibrated"])
+        calibrated=training["calibrated"], column_method=column_method,
+        column_count=column_count)
 
 
 def read_model_manifest() -> tuple[ModelEntry, ...]:

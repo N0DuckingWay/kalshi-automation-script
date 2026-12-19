@@ -1114,6 +1114,23 @@ class TestLowerSections:
         notes = _notes(_section(pages["band"], "months"))
         assert "newest events kept back from its training to calibrate it" in notes[0]
 
+    def test_by_month_shows_the_columns_each_model_read_when_the_results_say(self, tmp_path):
+        results = fx.model_results(saved="band")
+        results.columns_used = {"logit": (72, 76, 76, 78), "neural_network": (1, 1, 1, 1)}
+        assert not backtester.model_results_problems(results)
+        tables = _tables(_section(_build(tmp_path / "x.html", results), "months"))
+        by_kind = dict(zip(config.MODEL_KINDS, tables, strict=False))
+        for kind, counts in results.columns_used.items():
+            rows = by_kind[kind]
+            assert [c.text for c in rows[0]][-1] == "Columns used"
+            assert rows[0][-1].css == "num" and "input columns" in rows[0][-1].title
+            assert [row[-1].text for row in rows[1:]] == [f"{count:,}" for count in counts]
+            assert [[c.text for c in row[:-1]] for row in rows[1:]] == _expected_history(
+                results, kind)
+        # A kind the counts do not name keeps the table without the column
+        for kind in ("random_forest", "xgboost"):
+            assert [c.text for c in by_kind[kind][0]][-1] == "Calibrated"
+
     def test_a_month_without_a_score_says_n_a(self, tmp_path):
         results = fx.model_results(saved="band")
         month, _, _, *rest = results.history["logit"][0]

@@ -75,7 +75,12 @@ from kalshi_betting import backtester, config, model_lab, pair_db, pair_features
 # The repository root, so a separate Python process imports this checkout's package
 _ROOT = Path(__file__).resolve().parents[1]
 
-# Small gates and tiny models, so a whole training run takes a few seconds
+# How each kind chooses its columns as config.py ships it, read before the
+# module's fixture patches it: the neural network on the spread alone
+_SHIPPED_SELECTION = dict(config.MODEL_FEATURE_SELECTION)
+# Small gates and tiny models, so a whole training run takes a few seconds.
+# Every kind reads every column in the base run, as before kinds chose their
+# columns; spread_run trains again with the shipped choice
 _SMALL = {
     "MODEL_MIN_TRAIN_PAIRS": 20,
     "MODEL_MIN_TRAIN_EVENTS": 6,
@@ -92,6 +97,7 @@ _SMALL = {
                     "tree_method": "hist"},
         "neural_network": {"hidden_layer_sizes": [8], "alpha": 1e-3, "max_iter": 30},
     },
+    "MODEL_FEATURE_SELECTION": dict.fromkeys(config.MODEL_KINDS, "full"),
 }
 # The k each empty replay records (any k: a replay with no trades never uses it)
 _REPLAY_K = 0.75
@@ -805,6 +811,8 @@ def test_final_model_files_are_named_hashed_and_hold_what_a_run_needs(base_run, 
         assert set(held["onehot"]) == {name for name in held["columns"]
                                        if name in facts.onehot_map}
         assert held["onehot"]["a_tag_btc"] == ("tag", "a", "BTC")
+        # Every kind reads every column in the base run
+        assert held["column_method"] == "full"
         assert held["history"] == [[entry[0].isoformat(), *entry[1:]]
                                    for entry in base_run.history[kind]]
         assert held["columns"][:len(pair_features.SNAPSHOT_COLUMNS)] == list(
@@ -823,7 +831,8 @@ def test_final_model_files_are_named_hashed_and_hold_what_a_run_needs(base_run, 
             brier_score=entry["scores"]["brier_score"],
             test_hours=sum(month[3] for month in base_run.history[kind]),
             training_pairs=held["training_pairs"], training_events=held["training_events"],
-            calibration_events=held["calibration_events"], calibrated=held["calibrated"]))
+            calibration_events=held["calibration_events"], calibrated=held["calibrated"],
+            column_method="full", column_count=len(held["columns"])))
     assert len(entries) == len(config.MODEL_KINDS)
 
 
@@ -889,7 +898,7 @@ def test_train_in_process_returns_what_train_returns(base_db, base_run, tmp_path
     assert isinstance(other, model_lab.TrainingRun), other
     for name in ("entry_check", "calibration", "importance", "history", "settle_dropped",
                  "first_month", "data_through", "not_trained", "tested_months",
-                 "months_trained", "rows_scored"):
+                 "months_trained", "rows_scored", "columns_used"):
         assert getattr(other, name) == getattr(base_run, name), name
     assert [(kind, data_through) for kind, _, _, _, data_through in other.final_models] == [
         (kind, data_through) for kind, _, _, _, data_through in base_run.final_models]
@@ -903,6 +912,270 @@ def test_train_in_process_says_why_it_failed(tmp_path):
     result = model_lab.train_in_process(broken, tmp_path / "models",
                                         log_file=tmp_path / "lab.log")
     assert isinstance(result, str) and result.startswith("the training failed: PairDataError")
+
+
+# ── Each kind's own columns ────────────────────────────────────────────────────
+
+@pytest.fixture(scope="module")
+def spread_run(base_db, base_run, tmp_path_factory) -> model_lab.TrainingRun:
+    """The base run's models folder trained again with each kind's columns as config.py ships them."""
+    folder = tmp_path_factory.mktemp("lab_spread")
+    out = _copy_models(base_run, folder / "models")
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(config, "MODEL_FEATURE_SELECTION", dict(_SHIPPED_SELECTION))
+        return model_lab.train(base_db, out, log_file=folder / "lab.log")
+
+
+def _key_before_columns(kind: str, label: str, training, constants, versions: dict) -> str:
+    """
+    A model's key as it was worked out before kinds chose their columns.
+
+    Args:
+        kind (str): The kind.
+        label (str): Its month (YYYY-MM) or "final <last day of data>".
+        training: The month's training set (model_lab._TrainingSet).
+        constants: The run's constants (model_lab._Constants).
+        versions (dict): The installed library versions.
+
+    Returns:
+        str: The SHA-256 of the seven parts, each followed by a zero byte.
+    """
+    digest = hashlib.sha256()
+    for part in (kind, label, json.dumps(constants.params[kind], sort_keys=True),
+                 str(constants.seed), training.digest, json.dumps(versions, sort_keys=True),
+                 config.MODEL_FILE_FORMAT):
+        digest.update(part.encode())
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
+def _forecasts(run: model_lab.TrainingRun, kind: str) -> dict[tuple[str, str, int], float]:
+    """Every forecast of one kind a run kept, by (ticker A, ticker B, hour)."""
+    return {(a, b, ts): p for a, b, ts, p in _rows(
+        run.predictions_file, "SELECT ticker_a, ticker_b, ts, p FROM forecasts WHERE kind = ?",
+        (kind,))}
+
+
+def _month_keys(run: model_lab.TrainingRun) -> dict[tuple[str, str], tuple[str, list[str]]]:
+    """Each kind and month's model key and input columns, from a run's months table."""
+    return {(kind, month): (key, json.loads(columns)) for kind, month, key, columns in _rows(
+        run.predictions_file, "SELECT kind, month, key, columns FROM months")}
+
+
+def test_config_ships_the_neural_network_on_the_spread_alone():
+    """The experiment's one recommended change: the neural network reads gate_mid_spread only."""
+    assert _SHIPPED_SELECTION == {"logit": "full", "random_forest": "full", "xgboost": "full",
+                                  "neural_network": "spread_only"}
+    assert config.MODEL_SPREAD_ONLY_COLUMNS == ("gate_mid_spread",)
+    assert config.MODEL_COLUMN_METHODS == ("full", "spread_only")
+
+
+def test_full_kinds_keep_the_keys_they_had_before_kinds_chose_columns(base_db, base_run, facts):
+    """Every "full" month and final key is the seven-part key of before, so nothing retrains."""
+    constants = model_lab._constants_now()
+    versions = config.installed_model_libraries()
+    stored = _month_keys(base_run)
+    finals = dict(_rows(base_run.predictions_file, "SELECT kind, key FROM finals"))
+    conn = pair_db.open_read_only(base_db)
+    try:
+        for month in base_run.tested_months:
+            plan = model_lab._plan(facts, month, constants)
+            training = model_lab._training_set(conn, facts, plan, constants)
+            label = model_lab._month_text(month)
+            for kind in config.MODEL_KINDS:
+                old = _key_before_columns(kind, label, training, constants, versions)
+                assert model_lab._model_key(kind, label, training, constants, versions) == old
+                assert stored[(kind, label)] == (old, list(plan.columns))
+            assert [base_run.columns_used[kind][base_run.tested_months.index(month)]
+                    for kind in config.MODEL_KINDS] == [len(plan.columns)] * 4
+        plan = model_lab._plan(facts, facts.data_through + timedelta(days=1), constants)
+        training = model_lab._training_set(conn, facts, plan, constants)
+        label = f"final {facts.data_through.isoformat()}"
+        for kind in config.MODEL_KINDS:
+            assert finals[kind] == _key_before_columns(kind, label, training, constants,
+                                                       versions)
+    finally:
+        conn.close()
+
+
+def test_a_changed_method_retrains_only_its_kind(base_run, spread_run):
+    """Moving the neural network to the spread alone re-keys only its months; the rest keep their forecasts."""
+    assert spread_run.months_trained["neural_network"] == base_run.tested_months
+    assert spread_run.finals_trained == ("neural_network",)
+    for kind in config.MODEL_KINDS[:3]:
+        assert spread_run.months_trained[kind] == () and spread_run.rows_scored[kind] == 0
+        assert spread_run.months_reused[kind] == base_run.tested_months
+        assert _forecasts(spread_run, kind) == _forecasts(base_run, kind), kind
+        assert spread_run.history[kind] == base_run.history[kind]
+        assert spread_run.columns_used[kind] == base_run.columns_used[kind]
+    before, after = _month_keys(base_run), _month_keys(spread_run)
+    assert set(before) == set(after)
+    for (kind, month), (key, _) in after.items():
+        assert (key != before[(kind, month)][0]) == (kind == "neural_network"), (kind, month)
+    assert set(_forecasts(spread_run, "neural_network")) == set(
+        _forecasts(base_run, "neural_network"))
+    # The base run's four files, then the new neural network file: the manifest only gains
+    manifest = json.loads((spread_run.out_dir / config.MODEL_MANIFEST_FILENAME).read_text())
+    assert [entry["file"] for entry in manifest["models"]] == (
+        [file for _, file, *_ in base_run.final_models] + [spread_run.final_models[3][1]])
+
+
+def test_a_spread_only_kind_s_files_and_tables_hold_its_one_column(spread_run):
+    """The neural network's month files, months table, final file and manifest entry each name gate_mid_spread alone."""
+    import joblib
+    keys = _month_keys(spread_run)
+    for month in spread_run.tested_months:
+        key, columns = keys[("neural_network", model_lab._month_text(month))]
+        assert columns == ["gate_mid_spread"]
+        held = joblib.load(model_lab._month_file(spread_run.out_dir, "neural_network", month,
+                                                 key))
+        assert held["columns"] == ["gate_mid_spread"] and held["key"] == key
+        forecasts = held["model"].predict_proba(np.full((4, 1), 0.1, dtype=np.float32))[:, 1]
+        assert ((forecasts >= 0) & (forecasts <= 1)).all()
+    assert spread_run.columns_used["neural_network"] == (1,) * len(spread_run.tested_months)
+    kind, file, digest, *_ = spread_run.final_models[3]
+    assert kind == "neural_network"
+    final = joblib.load(spread_run.out_dir / file)
+    assert final["columns"] == ["gate_mid_spread"] and final["onehot"] == {}
+    assert final["column_method"] == "spread_only" and final["column_count"] == 1
+    assert set(spread_run.importance.get("neural_network", (("gate_mid_spread", 1.0),))) <= {
+        ("gate_mid_spread", 1.0)}
+    manifest = json.loads((spread_run.out_dir / config.MODEL_MANIFEST_FILENAME).read_text())
+    entry = next(obj for obj in manifest["models"] if obj["file"] == file)
+    assert entry["training"]["column_method"] == "spread_only"
+    assert entry["training"]["column_count"] == 1
+    # The other kinds' final files are the base run's, reused
+    for kind, file, *_ in spread_run.final_models[:3]:
+        assert joblib.load(spread_run.out_dir / file)["column_method"] == "full", kind
+
+
+def test_a_spread_only_forecast_is_its_month_model_fitted_on_that_column(base_db, spread_run,
+                                                                         facts):
+    """A month's neural network forecasts equal a fit on the month's training rows' gate_mid_spread alone, to the last bit."""
+    constants = model_lab._constants_now()
+    month = spread_run.tested_months[1]
+    conn = pair_db.open_read_only(base_db)
+    try:
+        plan = model_lab._plan(facts, month, constants)
+        training = model_lab._training_set(conn, facts, plan, constants)
+        test_pair = facts.deadline_b + constants.settle_days <= facts.data_through.toordinal()
+        rows = model_lab._month_rows(conn, facts, month, test_pair, constants)
+    finally:
+        conn.close()
+    place = plan.columns.index("gate_mid_spread")
+    one = replace(training, plan=replace(plan, columns=("gate_mid_spread",),
+                                         column_index=plan.column_index[[place]]),
+                  inputs=np.ascontiguousarray(training.inputs[:, [place]]))
+    model, _ = model_lab._fit("neural_network", one, constants)
+    expected = model_lab._forecast(
+        model, rows.inputs[:, [list(facts.columns).index("gate_mid_spread")]])
+    kept = _forecasts(spread_run, "neural_network")
+    got = np.array([kept[(facts.ticker_a[int(pair)], facts.ticker_b[int(pair)], int(ts))]
+                    for pair, ts in zip(rows.pair, rows.ts, strict=True)])
+    assert len(got) > 0
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_a_kept_one_column_model_forecasts_new_rows(extra_db, spread_run, tmp_path,
+                                                   monkeypatch):
+    """New test pairs are forecast by the kept one-column month models, exactly as a fresh run would."""
+    monkeypatch.setattr(config, "MODEL_FEATURE_SELECTION", dict(_SHIPPED_SELECTION))
+    out = _copy_models(spread_run, tmp_path / "models")
+    again = model_lab.train(extra_db, out, log_file=tmp_path / "lab.log")
+    assert all(months == () for months in again.months_trained.values())
+    (new_rows,), = _rows(again.predictions_file,
+                         "SELECT COUNT(*) FROM test_rows WHERE ticker_a LIKE 'KXEXTRA-%'")
+    assert new_rows > 0 and again.rows_scored["neural_network"] == new_rows
+    fresh = model_lab.train(extra_db, tmp_path / "fresh", log_file=tmp_path / "fresh.log")
+    for kind in config.MODEL_KINDS:
+        assert _forecasts(again, kind) == _forecasts(fresh, kind), kind
+    assert again.columns_used == fresh.columns_used
+
+
+def test_a_month_file_naming_a_column_the_database_lacks_is_trained_again(base_db, spread_run,
+                                                                         tmp_path, monkeypatch):
+    """A kept month model whose file names an unknown column is never used: that month is trained again."""
+    import joblib
+    monkeypatch.setattr(config, "MODEL_FEATURE_SELECTION", dict(_SHIPPED_SELECTION))
+    out = _copy_models(spread_run, tmp_path / "models")
+    month = spread_run.tested_months[2]
+    key, _ = _month_keys(spread_run)[("neural_network", model_lab._month_text(month))]
+    path = model_lab._month_file(out, "neural_network", month, key)
+    held = joblib.load(path)
+    held["columns"] = ["no_such_column"]
+    joblib.dump(held, path)
+    # Its rows lose their forecasts, so the run must read the kept file to forecast them
+    conn = sqlite3.connect(out / config.MODEL_PREDICTIONS_FILENAME)
+    with conn:
+        conn.execute("DELETE FROM forecasts WHERE kind = 'neural_network' AND key = ?", (key,))
+    conn.close()
+    again = model_lab.train(base_db, out, log_file=tmp_path / "lab.log")
+    assert again.months_trained["neural_network"] == (month,)
+    assert joblib.load(path)["columns"] == ["gate_mid_spread"]
+    assert _forecasts(again, "neural_network") == _forecasts(spread_run, "neural_network")
+
+
+def test_the_one_column_final_model_passes_the_model_check(spread_run, tmp_path, monkeypatch):
+    """The neural network's one-column file and its manifest entry round-trip through read_model_manifest and check_model_pin."""
+    folder = _copy_models(spread_run, tmp_path / "pinned")
+    monkeypatch.setattr(config, "MODELS_DIR", folder)
+    for pin in _pins(spread_run):
+        assert config.check_model_pin(pin) is None, pin
+    entries = config.read_model_manifest()
+    assert len(entries) == len(config.MODEL_KINDS) + 1
+    newest = entries[0]
+    assert (newest.kind, newest.file) == spread_run.final_models[3][:2]
+    assert (newest.column_method, newest.column_count) == ("spread_only", 1)
+    assert all(entry.column_method == "full" and entry.column_count > 1 for entry in entries[1:])
+    for entry in entries:
+        assert config.model_entry_from_obj(config.model_entry_to_json(entry)) == entry
+
+
+@pytest.mark.parametrize("name, value, words", [
+    ("MODEL_FEATURE_SELECTION", {"logit": "full", "random_forest": "full", "xgboost": "full"},
+     "MODEL_FEATURE_SELECTION must name"),
+    ("MODEL_FEATURE_SELECTION", {**dict.fromkeys(config.MODEL_KINDS, "full"), "svm": "full"},
+     "MODEL_FEATURE_SELECTION must name"),
+    ("MODEL_FEATURE_SELECTION", {**dict.fromkeys(config.MODEL_KINDS, "full"),
+                                 "logit": "l1_logit"}, "MODEL_FEATURE_SELECTION must name"),
+    ("MODEL_FEATURE_SELECTION", [("logit", "full")], "MODEL_FEATURE_SELECTION must name"),
+    ("MODEL_SPREAD_ONLY_COLUMNS", (), "MODEL_SPREAD_ONLY_COLUMNS must be"),
+    ("MODEL_SPREAD_ONLY_COLUMNS", ["gate_mid_spread"], "MODEL_SPREAD_ONLY_COLUMNS must be"),
+    ("MODEL_SPREAD_ONLY_COLUMNS", ("no_such_column",), "MODEL_SPREAD_ONLY_COLUMNS must be"),
+    ("MODEL_SPREAD_ONLY_COLUMNS", ("a_tag_btc",), "MODEL_SPREAD_ONLY_COLUMNS must be"),
+    ("MODEL_SPREAD_ONLY_COLUMNS", ("gate_mid_spread", "gate_mid_spread"),
+     "MODEL_SPREAD_ONLY_COLUMNS must be"),
+], ids=["a kind missing", "an unknown kind", "an unknown method", "not a mapping",
+        "no column", "a list", "an unknown column", "a one-hot column", "a column twice"])
+def test_a_bad_column_choice_is_refused(name, value, words, monkeypatch):
+    """_constants_now refuses each way the column choice can be wrong."""
+    monkeypatch.setattr(config, name, value)
+    with pytest.raises(ValueError, match=words):
+        model_lab._constants_now()
+
+
+def test_a_manifest_entry_records_its_column_choice_both_keys_or_neither():
+    """An entry reads with both column keys or neither, and refuses one alone or a bad value."""
+    moment = datetime(2026, 12, 2, 8, 0, 0, tzinfo=UTC)
+    old = _entry_json("logit", moment, "a" * 64)
+    assert "column_method" not in old["training"]
+    entry = config.model_entry_from_obj(old)
+    assert (entry.column_method, entry.column_count) == (None, None)
+    assert config.model_entry_to_json(entry) == old
+    new = _entry_json("neural_network", moment, "b" * 64,
+                      training={**old["training"], "column_method": "spread_only", "column_count": 1})
+    entry = config.model_entry_from_obj(new)
+    assert (entry.column_method, entry.column_count) == ("spread_only", 1)
+    assert config.model_entry_to_json(entry) == new
+    for training, words in (
+            ({**old["training"], "column_method": "full"}, 'training lacks "column_count"'),
+            ({**old["training"], "column_count": 3}, 'training lacks "column_method"'),
+            ({**new["training"], "column_method": "l1"}, "column_method must be one of"),
+            ({**new["training"], "column_count": 0}, "column_count must be at least 1"),
+            ({**new["training"], "column_count": True},
+             "column_count must be a whole number")):
+        with pytest.raises(ValueError, match=words):
+            config.model_entry_from_obj({**new, "training": training})
 
 
 # ── The results' layout ────────────────────────────────────────────────────────
@@ -1025,6 +1298,9 @@ def test_the_backtest_builds_the_model_results_from_a_run_s_forecasts_file(base_
                                                                           column, metric)
             assert view.metrics["share_paid"][column] == view.metrics["share_paid"][columns[0]]
     assert scored
+    # The column counts come over from the run as they are
+    assert results.columns_used == base_run.columns_used
+    assert set(results.columns_used) == set(trained)
 
 
 # ── The manifest, the model check and the command line ────────────────────────

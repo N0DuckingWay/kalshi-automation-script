@@ -297,6 +297,12 @@ MONTHS_TIPS = {
     6: "The newest events kept back from training to calibrate the model.",
     7: "Whether the model was calibrated on its calibration events.",
 }
+# The column a model's table gains when the results say how many input columns
+# each month's model read (ModelResults.columns_used), and its hover text
+MONTHS_COLUMNS_HEADER = "Columns used"
+MONTHS_COLUMNS_TIP = ("How many input columns the month's model read: every column of the "
+                      "month, or fewer for a model set to read only some (the neural network "
+                      "reads the mid spread alone).")
 MONTHS_MISSING = "month-by-month figures"
 LEFT_OUT_HEADING = "Pairs left out of training"
 LEFT_OUT_EMPTY = "No pairs were left out of any month's training."
@@ -1794,19 +1800,29 @@ def _months_section(ctx: _Build, reg: _Reg) -> str:
 
     Returns:
         str: HTML for the body: a small table for each model (its accuracy
-            ratio, Brier score and training for each tested month), then the
+            ratio, Brier score and training for each tested month, and how
+            many input columns each month's model read when the results say),
+            then the
             pairs left out of training; each part says so in one line when it
             has nothing to show.
     """
     results = ctx.results
     kinds = _kinds_with(results, results.history)
+    # Results saved before models chose their columns have no column counts
+    columns_used = getattr(results, "columns_used", None) or {}
     if kinds:
         parts = [_note(MONTHS_LEAD)]
         for kind in kinds:
             parts.append(f"<h3>{_esc(config.MODEL_NAMES[kind])}</h3>")
-            parts.append(_table(MONTHS_HEADERS,
-                                [_history_row(entry) for entry in results.history[kind]],
-                                numeric=tuple(range(1, 7)), tips=MONTHS_TIPS))
+            rows = [_history_row(entry) for entry in results.history[kind]]
+            headers, numeric, tips = MONTHS_HEADERS, tuple(range(1, 7)), MONTHS_TIPS
+            counts = columns_used.get(kind)
+            if isinstance(counts, tuple) and len(counts) == len(rows):
+                rows = [[*row, _count_text(count)] for row, count in zip(rows, counts, strict=True)]
+                headers = (*MONTHS_HEADERS, MONTHS_COLUMNS_HEADER)
+                numeric = (*numeric, len(MONTHS_HEADERS))
+                tips = {**MONTHS_TIPS, len(MONTHS_HEADERS): MONTHS_COLUMNS_TIP}
+            parts.append(_table(headers, rows, numeric=numeric, tips=tips))
         parts.append(_missing_note(results, kinds, MONTHS_MISSING))
     else:
         parts = [_note(MONTHS_EMPTY)]

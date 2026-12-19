@@ -5551,6 +5551,13 @@ class ModelResults:
             replays, which nothing fills yet: None.
         held_rebalance (tuple | None): Kept for the Backtest tab's model
             replays too, which nothing fills yet: None.
+        columns_used (dict[str, tuple[int, ...]] | None): By kind in
+            history: how many input columns each tested month's model read,
+            one whole number of at least 1 per history entry, in the same
+            order (every column of the month for a kind on "full", fewer for
+            another config.MODEL_FEATURE_SELECTION method). None for results
+            saved before kinds chose their columns, whose page leaves the
+            figure out; a kind it does not name has no figure either.
     """
     saved_name: str | None
     saved_model_kind: str | None
@@ -5569,6 +5576,7 @@ class ModelResults:
     not_trained: dict[str, str]
     cap_replays: dict | None = None
     held_rebalance: tuple | None = None
+    columns_used: dict | None = None
 
 
 def model_results_problems(results: ModelResults) -> list[str]:
@@ -5725,6 +5733,8 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
         problems.append("cap_replays is neither None nor a dict")
     if results.held_rebalance is not None and not isinstance(results.held_rebalance, tuple):
         problems.append("held_rebalance is neither None nor a tuple")
+    # Results saved before this field existed unpickle without it: None
+    _columns_used_problems(getattr(results, "columns_used", None), results.history, problems)
 
 
 def _model_kind_problems(results: ModelResults, problems: list[str]) -> tuple[str, ...]:
@@ -6448,6 +6458,36 @@ def _history_problems(history: Any, trained: tuple[str, ...], starts: list[date]
         if listed != starts:
             problems.append(f"{where}: its months {[m.isoformat() for m in listed]} are not "
                             f"the tested months {[m.isoformat() for m in starts]} in order")
+
+
+def _columns_used_problems(columns_used: Any, history: Any, problems: list[str]) -> None:
+    """
+    Check columns_used: None, or by kind in history one column count per history entry.
+
+    Args:
+        columns_used (Any): ModelResults.columns_used.
+        history (Any): ModelResults.history (checked on its own by _history_problems).
+        problems (list[str]): Where each problem is added.
+    """
+    if columns_used is None:
+        return
+    if not isinstance(columns_used, dict):
+        problems.append(f"columns_used is a {type(columns_used).__name__}, not None or a dict")
+        return
+    for kind, counts in columns_used.items():
+        where = f"columns_used[{kind!r}]"
+        months = history.get(kind) if isinstance(history, dict) else None
+        if not isinstance(months, tuple):
+            problems.append(f"columns_used names {kind!r}, which has no history")
+            continue
+        if not isinstance(counts, tuple):
+            problems.append(f"{where} is a {type(counts).__name__}, not a tuple")
+            continue
+        if len(counts) != len(months):
+            problems.append(f"{where} holds {len(counts)} counts, not one for each of its "
+                            f"{len(months)} history entries")
+        if not all(_is_count(count) and count >= 1 for count in counts):
+            problems.append(f"{where}: its counts are not all whole numbers of at least 1")
 
 
 def _settle_dropped_problems(settle_dropped: Any, starts: list[date],
@@ -21349,7 +21389,9 @@ def _model_results(
             settle_dropped=dict(model_run.settle_dropped), first_month=model_run.first_month,
             data_through=model_run.data_through, trained_at=model_run.trained_at,
             final_models=tuple(model_run.final_models),
-            not_trained=dict(model_run.not_trained))
+            not_trained=dict(model_run.not_trained),
+            # A training run from before kinds chose their columns has none
+            columns_used=dict(getattr(model_run, "columns_used", {})) or None)
     # The layout's one shape check: results that break it are not kept
     problems = model_results_problems(results)
     if problems:

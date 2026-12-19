@@ -94,12 +94,17 @@ Notes:
       gives a month the same rows. Rows after contract A's stated
       deadline has passed, while A's market is still open, are kept: a live
       run sees the same rows for a pair the finder still lists.
-    - Columns. Each month's model reads the database's model input columns
+    - Columns. A month's columns are the database's model input columns
       (its meta table's list, every value from candles at or before the
       hour), less each one-hot column (one Kalshi category or tag on one
       contract) that its pairs carry on fewer than
-      config.MODEL_MIN_ONEHOT_EVENTS event groups. Each model keeps its own
-      list. Values are read as 32-bit floats; an empty value is NaN.
+      config.MODEL_MIN_ONEHOT_EVENTS event groups. Each kind then reads its
+      own share of them, by its config.MODEL_FEATURE_SELECTION method:
+      "full" reads them all, "spread_only" only
+      config.MODEL_SPREAD_ONLY_COLUMNS (the neural network reads the mid
+      spread alone). Each model file keeps its own list, and a kept month
+      model forecasts from the columns its file lists. Values are read as
+      32-bit floats; an empty value is NaN.
     - Calibration. The month's training groups are put in order of their
       newest later deadline, and the newest are kept back until they hold
       config.MODEL_CALIBRATION_SHARE of the pairs and
@@ -117,9 +122,12 @@ Notes:
       forecast never comes from a model that learned from its pair: a pair
       learns a month's model only when all its rows are before that month.
     - Reuse. A month model's key is a SHA-256 of its kind, month, settings,
-      seed, columns, training rows and outcomes, calibration split, library
-      versions and file format. A later run trains a month again only when
-      its key changed (or its file is missing), and then scores all its
+      seed, the month's columns, training rows and outcomes, calibration
+      split, library versions and file format, and, for a kind whose column
+      method is not "full", the method and its columns (a "full" kind's key
+      has neither, so it keeps its key from before kinds chose columns). A
+      later run trains a month again only when its key changed (or its file
+      is missing, or names a column the database lacks), and then scores all its
       hours again; otherwise it scores only the hours with no forecast yet,
       or whose values changed. A final model is reused the same way while
       its key, the last day of data and its kind's month-by-month scores
@@ -139,6 +147,7 @@ Notes:
 """
 import argparse
 import contextlib
+import dataclasses
 import fcntl
 import hashlib
 import json
@@ -365,6 +374,12 @@ class TrainingRun:
         seconds (float): How long the run took.
         peak_mib (float | None): The process's peak memory by the end, in
             MiB; None when the system does not report it.
+        columns_used (dict[str, tuple[int, ...]]): By trained kind, how
+            many input columns each tested month's model reads, one count
+            (at least 1) per history entry, in the same order: every column
+            of the month for a kind on "full", fewer for another
+            config.MODEL_FEATURE_SELECTION method. The shape of the
+            backtester's ModelResults.columns_used.
     """
     entry_check: dict[str, dict]
     calibration: dict[str, tuple]
@@ -385,6 +400,7 @@ class TrainingRun:
     finals_trained: tuple[str, ...] = ()
     seconds: float = 0.0
     peak_mib: float | None = None
+    columns_used: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -456,6 +472,10 @@ class _Constants:
         range_level (float): config.MODEL_RANGE_LEVEL.
         resamples (int): config.MODEL_BOOTSTRAP_RESAMPLES.
         metric_bins (int): config.MODEL_METRIC_BINS.
+        column_methods (dict[str, str]): A copy of
+            config.MODEL_FEATURE_SELECTION: kind -> how it chooses its input
+            columns (one of config.MODEL_COLUMN_METHODS).
+        spread_only_columns (tuple[str, ...]): config.MODEL_SPREAD_ONLY_COLUMNS.
     """
     settle_days: int
     max_rows: int
@@ -474,6 +494,8 @@ class _Constants:
     range_level: float
     resamples: int
     metric_bins: int
+    column_methods: dict
+    spread_only_columns: tuple[str, ...]
 
 
 def _constants_now() -> _Constants:
@@ -487,14 +509,36 @@ def _constants_now() -> _Constants:
     Raises:
         ValueError: If a count is not a whole number of at least 1 (the
             settle days and the event and pair gates may be 0), a share or
-            level is not between 0 and 1, or MODEL_PARAMS does not hold a
-            dict for exactly the kinds of config.MODEL_KINDS.
+            level is not between 0 and 1, MODEL_PARAMS does not hold a
+            dict for exactly the kinds of config.MODEL_KINDS,
+            MODEL_FEATURE_SELECTION does not hold one of
+            config.MODEL_COLUMN_METHODS for exactly those kinds, or
+            MODEL_SPREAD_ONLY_COLUMNS is not a non-empty tuple of distinct
+            columns every model keeps (pair_features.SNAPSHOT_COLUMNS and
+            PAIR_INPUT_COLUMNS; a one-hot column may be missing from a month).
     """
     params = config.MODEL_PARAMS
     if not isinstance(params, Mapping) or set(params) != set(config.MODEL_KINDS) or not all(
             isinstance(params[kind], Mapping) for kind in config.MODEL_KINDS):
         raise ValueError("config.MODEL_PARAMS must hold one dict of settings for each kind "
                          f"of {config.MODEL_KINDS}")
+    methods = config.MODEL_FEATURE_SELECTION
+    if (not isinstance(methods, Mapping) or set(methods) != set(config.MODEL_KINDS)
+            or not all(isinstance(methods[kind], str)
+                       and methods[kind] in config.MODEL_COLUMN_METHODS
+                       for kind in config.MODEL_KINDS)):
+        raise ValueError("config.MODEL_FEATURE_SELECTION must name one of "
+                         f"{config.MODEL_COLUMN_METHODS} for each kind of {config.MODEL_KINDS}, "
+                         f"got {methods!r}")
+    # The columns every month's model keeps (_plan drops only one-hot columns)
+    always_kept = pair_features.SNAPSHOT_COLUMNS + pair_features.PAIR_INPUT_COLUMNS
+    spread_only = config.MODEL_SPREAD_ONLY_COLUMNS
+    if (not isinstance(spread_only, tuple) or not spread_only
+            or len(set(spread_only)) != len(spread_only)
+            or not all(isinstance(name, str) and name in always_kept for name in spread_only)):
+        raise ValueError("config.MODEL_SPREAD_ONLY_COLUMNS must be a non-empty tuple of "
+                         "distinct columns every model keeps (pair_features.SNAPSHOT_COLUMNS "
+                         f"or PAIR_INPUT_COLUMNS), got {spread_only!r}")
     constants = _Constants(
         settle_days=config.MODEL_LABEL_SETTLE_DAYS, max_rows=config.MODEL_TRAIN_MAX_ROWS,
         min_pairs=config.MODEL_MIN_TRAIN_PAIRS, min_events=config.MODEL_MIN_TRAIN_EVENTS,
@@ -508,7 +552,9 @@ def _constants_now() -> _Constants:
         permutation_rows=config.MODEL_PERMUTATION_ROWS,
         permutation_repeats=config.MODEL_PERMUTATION_REPEATS,
         range_level=config.MODEL_RANGE_LEVEL, resamples=config.MODEL_BOOTSTRAP_RESAMPLES,
-        metric_bins=config.MODEL_METRIC_BINS)
+        metric_bins=config.MODEL_METRIC_BINS,
+        column_methods={kind: methods[kind] for kind in config.MODEL_KINDS},
+        spread_only_columns=spread_only)
     for name in ("settle_days", "min_pairs", "min_events", "min_onehot_events",
                  "min_calibration_events", "seed"):
         value = getattr(constants, name)
@@ -1492,26 +1538,120 @@ def _training_set(conn: sqlite3.Connection, db: _Database, plan: _Plan,
                         digest=digest.hexdigest())
 
 
+def _kind_places(kind: str, plan: _Plan, constants: _Constants) -> np.ndarray:
+    """
+    Choose a kind's own input columns from its plan's columns, by its column method.
+
+    "full" keeps every column of the plan; "spread_only" keeps
+    constants.spread_only_columns. Either way the columns stay in the
+    plan's order.
+
+    Args:
+        kind (str): The kind.
+        plan (_Plan): The model's plan (its columns are the month's).
+        constants (_Constants): The run's constants (column_methods,
+            spread_only_columns).
+
+    Returns:
+        np.ndarray: int64 places in plan.columns, ascending, at least one.
+
+    Raises:
+        ModelLabError: If a column the method names is not among the plan's
+            (never, while _constants_now admits only columns every plan keeps).
+    """
+    if constants.column_methods[kind] == "full":
+        return np.arange(len(plan.columns), dtype=np.int64)
+    where = {name: place for place, name in enumerate(plan.columns)}
+    missing = [name for name in constants.spread_only_columns if name not in where]
+    if missing:
+        raise ModelLabError(f"the {config.MODEL_NAMES[kind]} model reads {missing[0]!r}, "
+                            "which is not one of its month's columns")
+    return np.array(sorted(where[name] for name in constants.spread_only_columns),
+                    dtype=np.int64)
+
+
+def _kind_training(kind: str, training: _TrainingSet, constants: _Constants) -> _TrainingSet:
+    """
+    A training set narrowed to one kind's own input columns (_kind_places).
+
+    A "full" kind gets the training set itself. Any other gets a copy whose
+    plan's columns and column places, and whose inputs, hold only its
+    columns; its rows, outcomes, calibration split and digest (which covers
+    every column of the month) are the same, so _model_key adds the method
+    and its columns to the key.
+
+    Args:
+        kind (str): The kind.
+        training (_TrainingSet): The month's training set, every column.
+        constants (_Constants): The run's constants.
+
+    Returns:
+        _TrainingSet: The kind's training set.
+    """
+    if constants.column_methods[kind] == "full":
+        return training
+    places = _kind_places(kind, training.plan, constants)
+    plan = dataclasses.replace(training.plan, column_index=training.plan.column_index[places],
+                               columns=tuple(training.plan.columns[place] for place in places))
+    return dataclasses.replace(training, plan=plan,
+                               inputs=np.ascontiguousarray(training.inputs[:, places]))
+
+
+def _file_places(db: _Database, payload: dict) -> np.ndarray | None:
+    """
+    Find the input columns a kept model file reads, as places in the database's columns.
+
+    Args:
+        db (_Database): The database's facts.
+        payload (dict): What the model file holds; its "columns" is the
+            list of column names the model reads, in order.
+
+    Returns:
+        np.ndarray | None: int64 places in db.columns, in the file's order.
+            Returns None if the file lists no columns, or names one this
+            database does not have.
+    """
+    names = payload.get("columns")
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+        return None
+    where = {name: place for place, name in enumerate(db.columns)}
+    if any(name not in where for name in names):
+        return None
+    return np.array([where[name] for name in names], dtype=np.int64)
+
+
 def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Constants,
                versions: dict[str, str]) -> str:
     """
     The key of one model: a SHA-256 of everything it learned from and how.
 
+    A kind whose column method is not "full" also has its method and its
+    columns' names in the key; a "full" kind's key has neither, so it is the
+    same as before kinds chose their columns.
+
     Args:
         kind (str): The model's kind.
         label (str): Its month (YYYY-MM), or "final <last day of data>".
-        training (_TrainingSet): Its training rows (their digest covers the
-            columns, values, outcomes and calibration split).
-        constants (_Constants): The run's constants (the kind's settings and the seed).
+        training (_TrainingSet): Its month's training rows, every column
+            (their digest covers the columns, values, outcomes and
+            calibration split).
+        constants (_Constants): The run's constants (the kind's settings,
+            the seed and the kind's column method).
         versions (dict[str, str]): The installed library versions.
 
     Returns:
         str: 64 lower-case hex digits.
     """
+    parts = [kind, label, json.dumps(constants.params[kind], sort_keys=True),
+             str(constants.seed), training.digest, json.dumps(versions, sort_keys=True),
+             config.MODEL_FILE_FORMAT]
+    method = constants.column_methods[kind]
+    if method != "full":
+        places = _kind_places(kind, training.plan, constants)
+        parts.append(json.dumps({"method": method,
+                                 "columns": [training.plan.columns[place] for place in places]}))
     digest = hashlib.sha256()
-    for part in (kind, label, json.dumps(constants.params[kind], sort_keys=True),
-                 str(constants.seed), training.digest, json.dumps(versions, sort_keys=True),
-                 config.MODEL_FILE_FORMAT):
+    for part in parts:
         digest.update(part.encode())
         digest.update(b"\x00")
     return digest.hexdigest()
@@ -2800,7 +2940,8 @@ def _train_logged(db_file: Path, out_dir: Path, constants: _Constants, started: 
         months_trained={kind: tuple(value) for kind, value in run["trained"].items()},
         months_reused={kind: tuple(value) for kind, value in run["reused"].items()},
         rows_scored=dict(run["scored"]), finals_trained=tuple(run["finals_trained"]),
-        seconds=seconds, peak_mib=peak)
+        seconds=seconds, peak_mib=peak,
+        columns_used=dict(run["columns_used"]) if any_trained else {})
 
 
 def _empty_run(db: _Database, out_dir: Path, trained_at: datetime, started: float,
@@ -2850,7 +2991,9 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
         dict: "not_trained", "settle_dropped", "records" (kind -> month ->
             (training pairs, events, calibration events, calibrated)),
             "versions", "scores" (kind -> _history_and_calibration's four
-            parts), "trained", "reused", "scored" (by kind with a final
+            parts), "columns_used" (by kind with a final model, how many
+            input columns each tested month's model reads, in month order),
+            "trained", "reused", "scored" (by kind with a final
             model), "finals" (_final_models' dict) and "finals_trained".
     """
     test_pair = db.deadline_b + constants.settle_days <= db.data_through.toordinal()
@@ -2859,6 +3002,8 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     reused = {kind: [] for kind in active}
     scored = dict.fromkeys(active, 0)
     records: dict[str, dict[date, tuple[int, int, int, bool]]] = {kind: {} for kind in active}
+    # Kind -> month -> how many input columns that month's model reads
+    column_counts: dict[str, dict[date, int]] = {kind: {} for kind in active}
     settle_dropped: dict[date, dict[str, int]] = {}
     draws: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     old_months = {(kind, month): (key, stamp) for kind, month, key, stamp in pconn.execute(
@@ -2878,12 +3023,16 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
             break
         for kind in list(active):
             began = time.monotonic()
+            # The month's training set narrowed to this kind's own columns
+            kind_training = _kind_training(kind, training, constants)
             key = _model_key(kind, _month_text(month), training, constants, versions)
             path = _month_file(out_dir, kind, month, key)
             old_key, old_stamp = old_months.get((kind, _month_text(month)), (None, None))
             model = None
             status = "reused"
             places = np.zeros(0, dtype=np.int64)
+            # The model's input columns, as places in the database's columns
+            column_index = kind_training.plan.column_index
             stamp = old_stamp if old_key == key else None
             if path.is_file():
                 places = _unscored(pconn, db, rows, kind, key)
@@ -2891,28 +3040,36 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                     # The kept model is read only when it has rows to forecast,
                     # or when this file does not yet say when it was trained
                     payload = _load_month_model(path, kind, key)
+                    file_index = None if payload is None else _file_places(db, payload)
                     if payload is None:
+                        status = "trained"
+                    elif file_index is None:
+                        logger.info("Model training: %s names a column this database does "
+                                    "not have; training it again", path.name)
                         status = "trained"
                     else:
                         model = payload["model"]
+                        # A kept model reads the columns its own file lists
+                        column_index = file_index
                         stamp = stamp or str(payload.get("trained_at") or "") or None
             else:
                 status = "trained"
             warned = 0
             try:
                 if status == "trained":
-                    model, warned = _fit(kind, training, constants)
+                    model, warned = _fit(kind, kind_training, constants)
+                    column_index = kind_training.plan.column_index
                     stamp = datetime.now(UTC).strftime(config.MODEL_MOMENT_FORMAT)
                     _dump({"format": config.MODEL_FILE_FORMAT, "kind": kind,
                            "month": _month_text(month), "key": key, "model": model,
-                           "columns": list(training.plan.columns), "trained_at": stamp,
+                           "columns": list(kind_training.plan.columns), "trained_at": stamp,
                            "calibrated": training.calibrated, "versions": versions}, path)
                     if old_key is not None and old_key != key:
                         pconn.execute("DELETE FROM forecasts WHERE kind = ? AND key = ?",
                                       (kind, old_key))
                     places = np.arange(len(rows.pair), dtype=np.int64)
                 if len(places):
-                    p = _forecast(model, rows.inputs[places][:, training.plan.column_index])
+                    p = _forecast(model, rows.inputs[places][:, column_index])
                     _store_forecasts(pconn, db, rows, places, kind, key, p)
             except Exception as exc:
                 not_trained[kind] = _not_trained_reason(
@@ -2926,22 +3083,26 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
             calibration_events = training.plan.calibration_events if training.calibrated else 0
             records[kind][month] = (int(len(plan.pairs)), plan.events, calibration_events,
                                     training.calibrated)
+            column_counts[kind][month] = int(len(kind_training.plan.columns))
             pconn.execute(
                 "INSERT OR REPLACE INTO months VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (kind, _month_text(month), key, path.name,
                  stamp or datetime.now(UTC).strftime(config.MODEL_MOMENT_FORMAT),
                  int(len(plan.pairs)), plan.events, calibration_events,
                  int(training.calibrated), int(len(training.paid)),
-                 json.dumps(list(training.plan.columns))))
+                 json.dumps(list(kind_training.plan.columns))))
             logger.info("Model training: %s %s %s: %d pairs on %d event groups, %d rows, "
-                        "calibrated %s, %d rows forecast, %.1f s%s",
+                        "%d columns, calibrated %s, %d rows forecast, %.1f s%s",
                         config.MODEL_NAMES[kind], _month_text(month), status, len(plan.pairs),
-                        plan.events, len(training.paid),
+                        plan.events, len(training.paid), len(kind_training.plan.columns),
                         "yes" if training.calibrated else f"no ({training.why_uncalibrated})",
                         len(places), time.monotonic() - began,
                         f"; {warned} warnings from the library" if warned else "")
         pconn.commit()
+        # Let the month's rows go before the next month's are read (a "full" kind's
+        # training set is the month's own)
         del rows, training
+        kind_training = None
     # Each kind's months scored on their sampled test hours, before the final
     # models, whose files hold them
     scores = {kind: _history_and_calibration(pconn, kind, months, records[kind], constants)
@@ -2951,6 +3112,8 @@ def _walk_forward(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
         {kind: scores[kind][0] for kind in active})
     return {"not_trained": not_trained, "settle_dropped": settle_dropped, "records": records,
             "versions": versions, "scores": scores,
+            "columns_used": {kind: tuple(column_counts[kind][month] for month in months)
+                             for kind in active if kind in finals},
             "trained": {kind: trained[kind] for kind in trained if kind in finals},
             "reused": {kind: reused[kind] for kind in reused if kind in finals},
             "scored": {kind: scored[kind] for kind in scored if kind in finals},
@@ -2981,8 +3144,11 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     Build or reuse each kind's final model: learned from every pair known by the day after the data.
 
     It is built exactly as a month's model, with the cutoff the day after
-    the last day of data, and its file also holds its kind's
-    month-by-month scores. A kind's earlier final file is reused when its
+    the last day of data, reading its kind's own columns (_kind_training),
+    and its file also holds its kind's month-by-month scores and how its
+    kind chose its columns ("column_method") and how many it reads
+    ("column_count"); a file written before kinds chose their columns holds
+    neither, and reads every column of its month. A kind's earlier final file is reused when its
     key, the last day of data and those scores are unchanged and the file's
     bytes still match its SHA-256; otherwise a new file is written.
 
@@ -3002,7 +3168,9 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     Returns:
         tuple[dict, list[str]]: kind -> {"file", "digest", "trained_at",
             "importance", "training": (pairs, events, calibration events,
-            calibrated)}, and the kinds whose file this run wrote.
+            calibrated), "column_method" (the kind's
+            config.MODEL_FEATURE_SELECTION method) and "column_count" (how
+            many input columns it reads)}, and the kinds whose file this run wrote.
     """
     if not kinds:
         return {}, []
@@ -3031,6 +3199,11 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
     written: list[str] = []
     for kind in kinds:
         began = time.monotonic()
+        # The final training set narrowed to this kind's own columns
+        kind_training = _kind_training(kind, training, constants)
+        # How the kind chose its columns, and how many it reads, for its file and manifest entry
+        columns = {"column_method": constants.column_methods[kind],
+                   "column_count": len(kind_training.plan.columns)}
         key = _model_key(kind, label, training, constants, versions)
         history = _history_json(histories[kind])
         held = prior.get(kind)
@@ -3042,18 +3215,20 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                                                             ).replace(tzinfo=UTC),
                             "importance": tuple((str(name), float(weight))
                                                 for name, weight in json.loads(held[6])),
-                            "training": facts}
+                            "training": facts, **columns}
             logger.info("Model training: %s final model reused: %s", config.MODEL_NAMES[kind],
                         held[1])
             continue
         try:
-            model, warned = _fit(kind, training, constants)
-            importance = _importance(kind, model, training, constants)
+            model, warned = _fit(kind, kind_training, constants)
+            importance = _importance(kind, model, kind_training, constants)
             stamp = datetime.now(UTC).replace(microsecond=0)
             payload = {"format": config.MODEL_FILE_FORMAT, "kind": kind, "model": model,
-                       "columns": list(training.plan.columns),
-                       "onehot": {name: db.onehot_map[name] for name in training.plan.columns
+                       "columns": list(kind_training.plan.columns),
+                       "onehot": {name: db.onehot_map[name]
+                                  for name in kind_training.plan.columns
                                   if name in db.onehot_map},
+                       **columns,
                        "pair_data_format": config.PAIR_DATA_FORMAT,
                        "trained_at": stamp.strftime(config.MODEL_MOMENT_FORMAT),
                        "data_through": db.data_through.isoformat(), "versions": versions,
@@ -3072,11 +3247,12 @@ def _final_models(conn: sqlite3.Connection, pconn: sqlite3.Connection, db: _Data
                        db.data_through.isoformat(), history,
                        json.dumps([list(item) for item in importance])))
         finals[kind] = {"file": name, "digest": digest, "trained_at": stamp,
-                        "importance": importance, "training": facts}
+                        "importance": importance, "training": facts, **columns}
         written.append(kind)
         logger.info("Model training: %s final model trained: %s (%d pairs on %d event groups, "
-                    "%d rows, calibrated %s, %.1f s%s)", config.MODEL_NAMES[kind], name,
-                    facts[0], facts[1], len(training.paid), "yes" if facts[3] else "no",
+                    "%d rows, %d columns, calibrated %s, %.1f s%s)", config.MODEL_NAMES[kind],
+                    name, facts[0], facts[1], len(training.paid), columns["column_count"],
+                    "yes" if facts[3] else "no",
                     time.monotonic() - began,
                     f"; {warned} warnings from the library" if warned else "")
     return finals, written
@@ -3125,7 +3301,8 @@ def _results(pconn: sqlite3.Connection, db: _Database, months: list[date], run: 
             tested_months=len(months), first_month=months[0],
             accuracy_ratio=pooled["accuracy_ratio"], brier_score=pooled["brier_score"],
             test_hours=hours, training_pairs=pairs, training_events=events,
-            calibration_events=calibration_events, calibrated=calibrated))
+            calibration_events=calibration_events, calibrated=calibrated,
+            column_method=final["column_method"], column_count=final["column_count"]))
     out["final_models"] = tuple(final_models)
     return out
 
