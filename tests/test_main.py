@@ -139,6 +139,7 @@ from kalshi_betting import (
     model_live,
     reporter,
     run_lock,
+    scheduler,
 )
 from kalshi_betting import scanner as scanner_mod
 from kalshi_betting import seller as seller_mod
@@ -15184,6 +15185,28 @@ class TestModelModeIsRefused:
         assert seen["code"] == EXIT_OK and seen["mode"] == argv[1]
         assert seen["settings"] == saved and seen["model"].pin == pin
         assert loads == [pin]
+
+    def test_a_scheduled_run_over_saved_defaults_in_model_mode_exits_2(
+            self, monkeypatch, tmp_path):
+        # The scheduler starts main.py with exactly these arguments, pinned on
+        # its source: no --dry-run and no model flag, so every scheduled run
+        # trades real money and saved defaults in model mode are exit 2,
+        # before logging, a model load, a client or a result file
+        tree = ast.parse(inspect.getsource(scheduler.run_job))
+        [spawn] = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                   and isinstance(node.func, ast.Attribute) and node.func.attr == "Popen"]
+        spawned = spawn.args[0].elts
+        assert len(spawned) == 7
+        assert [ast.literal_eval(part) for part in spawned[1:6]] == [
+            "-m", "kalshi_betting.main", "--mode", "prod", "--result-file"]
+        pin = make_model_pin()
+        _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=pin)
+        result = tmp_path / "result.json"
+        seen = _main_with(monkeypatch, ["--mode", "prod", "--result-file", str(result)],
+                          model_live=_model_loader(lambda pin: pytest.fail("loaded")))
+        assert seen["code"] == 2
+        assert not seen["logging_set_up"] and not seen["client_built"]
+        assert "settings" not in seen and not result.exists()
 
     def test_the_model_is_loaded_before_logging_or_a_client(self, monkeypatch):
         _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())

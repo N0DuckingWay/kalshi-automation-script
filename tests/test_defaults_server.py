@@ -10755,6 +10755,25 @@ class TestScheduler:
         assert _post(app, self._fields(page), target="/scheduler").status == 409
         assert calls == []
 
+    def test_saved_defaults_in_model_mode_start_no_scheduler(self):
+        # Every run the scheduler starts trades real money, which main.py
+        # refuses in model mode for now (exit 2), so the page offers no button
+        # and a post starts nothing
+        config.save_live_defaults(replace(config.LIVE_DEFAULTS_SEED,
+                                          **config.MODEL_FIXED_TOGGLES,
+                                          model=make_model_pin()), source="")
+        calls = []
+        app = _app(start_process=self._starter(calls))
+        page = _get(app, "/scheduler").body
+        text = " ".join(html.unescape(page).split())
+        assert ("The saved live defaults turn model-based trading on, which every scheduled "
+                "run refuses for now (each exits with code 2): save new live defaults with "
+                "model-based trading off first, in the Trading tab") in text
+        assert 'id="start-scheduler"' not in page
+        answer = _post(app, self._fields(page), target="/scheduler")
+        assert answer.status == 409 and "Nothing was started." in html.unescape(answer.body)
+        assert calls == []
+
     def test_a_scheduler_already_running_blocks_a_second(self):
         self._save()
         calls = []

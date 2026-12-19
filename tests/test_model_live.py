@@ -114,7 +114,8 @@ from kalshi_betting import (
 )
 
 from . import pair_data_fixture as fx
-from .test_pair_db import _fixture_candles_for, _fixture_pairs, _write
+from .test_pair_db import _fixture_candles_for, _fixture_pairs, _leg_of, _write
+from .test_pair_features import _fixture_candles
 
 # The repository root, so a separate Python process imports this checkout's package
 _ROOT = Path(__file__).resolve().parents[1]
@@ -1527,3 +1528,239 @@ class TestHeldScorer:
     def test_reads_for_another_hour_are_a_mistake(self):
         with pytest.raises(ValueError, match="not the scoring hour"):
             _scorer(reads=model_live.CandleReads(object(), _SCORE_HOUR + _HOUR))
+
+
+# ── Parity: the live paths give the database's row ─────────────────────────────
+
+# The quiet pair's row hour: 2025-06-10 12:00 UTC
+_QUIET_HOUR = int(datetime(2025, 6, 10, 12, tzinfo=UTC).timestamp())
+_DAY = 24 * _HOUR
+
+
+def _quiet_pair(old_candle_days: int) -> tuple[fx.Contract, fx.Contract]:
+    """
+    A pair on two events whose contract B trades rarely, for the parity tests.
+
+    Contract A (deadline Jun 20, 2025) has a candle every hour for the two
+    days up to _QUIET_HOUR. Contract B (deadline Jun 28, 2025) is quiet: one
+    candle old_candle_days days before _QUIET_HOUR and, when that is at most
+    30 days, one more 3 hours before it, so its quote at the hour is fresh;
+    with an older candle it has that candle alone.
+
+    Args:
+        old_candle_days (int): How many days before the hour B's old candle ended.
+
+    Returns:
+        tuple[fx.Contract, fx.Contract]: Contract A, then contract B.
+    """
+    start = _QUIET_HOUR - 48 * _HOUR
+    a_candles = tuple(fx.Candle(start + i * _HOUR, 0.30 + 0.001 * i, 0.27 + 0.001 * i,
+                                10 + i, 500 + i) for i in range(49))
+    b_candles = (fx.Candle(_QUIET_HOUR - old_candle_days * _DAY, 0.42, 0.37, 12, 300),)
+    if old_candle_days <= 30:
+        b_candles += (fx.Candle(_QUIET_HOUR - 3 * _HOUR, 0.46, 0.43, 5, 310),)
+    opened = _QUIET_HOUR - 60 * _DAY
+    a = fx.Contract(
+        "KXFEDCUTA-25JUN20", "KXFEDCUTA-25JUN20", "KXFEDCUTA", "Fed cut by Jun 20, 2025?",
+        "Will the Fed cut rates by Jun 20, 2025?", "By Jun 20, 2025", "Economics", ("Fed",),
+        date(2025, 6, 20), opened, int(datetime(2025, 6, 20, 22, tzinfo=UTC).timestamp()),
+        int(datetime(2025, 6, 21, 14, tzinfo=UTC).timestamp()), "no", 1.0, a_candles)
+    b = fx.Contract(
+        "KXFEDCUTB-25JUN28", "KXFEDCUTB-25JUN28", "KXFEDCUTB", "Fed cut by Jun 28, 2025?",
+        "Will the Fed cut rates by Jun 28, 2025?", "By Jun 28, 2025", "Economics", ("Fed",),
+        date(2025, 6, 28), opened, int(datetime(2025, 6, 28, 22, tzinfo=UTC).timestamp()),
+        int(datetime(2025, 6, 29, 14, tzinfo=UTC).timestamp()), "no", 1.0, b_candles)
+    return a, b
+
+
+def _write_pair(path: Path, a: fx.Contract, b: fx.Contract) -> dict:
+    """
+    Write one pair with the pair database's own writer, and give its contracts' candles.
+
+    Args:
+        path (Path): Where the database goes.
+        a (fx.Contract): Contract A.
+        b (fx.Contract): Contract B.
+
+    Returns:
+        dict: Ticker -> its candles as the candle reads give them.
+    """
+    candles = {c.ticker: _fixture_candles(c) for c in (a, b)}
+    key = scanner.time_series_group_key(f"{a.event_title} | {a.title}", a.subtitle)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write(path, [pair_db.PotentialPair(_leg_of(a), _leg_of(b), key)], candles.get,
+           series={c.series: (c.category, c.tags) for c in (a, b)})
+    return candles
+
+
+def _row_at(stored: list[dict], hour_ts: int) -> dict:
+    """
+    The database's row for one hour.
+
+    Args:
+        stored (list[dict]): The pair's rows (_stored).
+        hour_ts (int): The hour.
+
+    Returns:
+        dict: The row.
+    """
+    [row] = [row for row in stored if row["ts"] == hour_ts]
+    return row
+
+
+def _stored_inputs(row: dict, columns) -> np.ndarray:
+    """
+    A database row's values for these columns, as the model reads them.
+
+    Args:
+        row (dict): The database's row.
+        columns: The model's columns, in its order.
+
+    Returns:
+        np.ndarray: One row of float32, NaN for an empty value.
+    """
+    return np.array([[np.nan if row[name] is None else row[name] for name in columns]],
+                    dtype=np.float32)
+
+
+class TestLivePathsGiveTheDatabaseRow:
+    """
+    Parity between live scoring and the pair database: for a ladder, a pair
+    on two events and a pair one of whose markets trades rarely, a run
+    started in the middle of an hour scores each pair (score_pairs) and each
+    held pair (HeldScorer, on the same reads) at the model's forecast of the
+    database writer's own row for the last whole hour before the run, in
+    the model's column order, reading each market once. A quiet market's
+    whole row is the database's while its old candle is within the 37 days
+    the run reads; one whose every candle is older differs only in its
+    quote age and its volumes (the database counts from a candle the run
+    does not read), and is never scored, having no quote.
+    """
+
+    @staticmethod
+    def _cases(tmp_path, which: str) -> tuple[Path, fx.Contract, fx.Contract, dict, int]:
+        """
+        One parity case: its database, its two contracts, their candles and the row's hour.
+
+        Args:
+            tmp_path (Path): The test's folder.
+            which (str): "ladder", "two-events" or "quiet".
+
+        Returns:
+            tuple: The database, contract A, contract B, the candles by
+                ticker and the hour of the latest row whose four asks are all
+                there.
+        """
+        if which == "quiet":
+            a, b = _quiet_pair(20)
+        else:
+            a, b = fx.PAIRS[0 if which == "ladder" else 3]
+        path = tmp_path / which / "pair_data.sqlite"
+        candles = _write_pair(path, a, b)
+        _onehot, stored = _stored(path, a.ticker)
+        hour = [row for row in stored if all(row[name] is not None for name in (
+            "a_yes_ask", "a_no_ask", "b_yes_ask", "b_no_ask"))][-1]["ts"]
+        return path, a, b, candles, hour
+
+    @pytest.mark.parametrize("which", ["ladder", "two-events", "quiet"])
+    def test_a_run_started_mid_hour_scores_new_and_held_pairs_at_the_database_row(
+            self, tmp_path, monkeypatch, which):
+        path, a, b, candles, hour = self._cases(tmp_path, which)
+        onehot, stored = _stored(path, a.ticker)
+        want = _row_at(stored, hour)
+        columns = pair_features.model_input_columns(onehot)
+        model = model_live.load_pinned_model(_pin_payload(_payload(columns, onehot)))
+        calls = []
+        _stub_reads(monkeypatch, candles, calls)
+        # Every input row handed to the model, through the one forecast rule
+        handed = []
+        real_forecast = model_live.forecast
+
+        def spy(estimator, inputs):
+            """Record the rows the model is handed, then forecast as the real rule does."""
+            handed.append(np.array(inputs, copy=True))
+            return real_forecast(estimator, inputs)
+
+        monkeypatch.setattr(model_live, "forecast", spy)
+        series = {c.series: (c.category or "", c.tags) for c in (a, b)}
+        # 37 minutes into the hour after the row's: the last whole hour is the row's
+        now = datetime.fromtimestamp(hour + _HOUR + 37 * 60, tz=UTC)
+        assert model_live.scoring_hour(now) == hour
+        reads = model_live.CandleReads(object(), model_live.scoring_hour(now))
+        quotes = (want["a_yes_ask"], want["a_no_ask"], want["b_yes_ask"], want["b_no_ask"])
+        [got], report = model_live.score_pairs(
+            object(), [_candidate(_market_of(a), _market_of(b), top_asks=quotes)], model,
+            now=now, series_categories=series, reads=reads)
+        # The model was handed the database's whole row, in its column order
+        stored_inputs = _stored_inputs(want, columns)
+        [inputs] = handed
+        assert inputs.shape == (1, len(columns)) and inputs.dtype == np.float32
+        assert np.array_equal(inputs, stored_inputs, equal_nan=True)
+        expected = float(real_forecast(model.estimator, stored_inputs)[0])
+        assert got.model_p == expected and report.not_scored == ()
+        assert report.hour_ts == hour and report.scored[0].largest_drift == 0.0
+        # The same pair held: the same chance, at the row's four asks, from the same reads
+        scorer = model_live.HeldScorer(
+            object(), model, hour=hour, series_categories=series,
+            markets_by_ticker={a.ticker: _market_of(a), b.ticker: _market_of(b)}, reads=reads)
+        score = scorer(_held(yes=a.ticker, no=b.ticker))
+        assert score == config.ModelScore(p=expected, row_quotes=quotes)
+        assert len(handed) == 2 and np.array_equal(handed[1], stored_inputs, equal_nan=True)
+        assert sorted(call[0] for call in calls) == sorted([a.ticker, b.ticker])
+
+    def test_a_quiet_market_s_whole_row_is_the_database_row(self, tmp_path, monkeypatch):
+        # B's only candle older than three hours ended 20 days before the
+        # hour: inside the 30-day volume window, too old to carry its quote
+        a, b = _quiet_pair(20)
+        path = tmp_path / "quiet" / "pair_data.sqlite"
+        candles = _write_pair(path, a, b)
+        onehot, stored = _stored(path, a.ticker)
+        _stub_reads(monkeypatch, candles)
+        columns = pair_features.model_input_columns(onehot)
+        model = _loaded(columns, onehot)
+        hours = [row["ts"] for row in stored]
+        assert _QUIET_HOUR in hours and hours[0] == _QUIET_HOUR - 48 * _HOUR
+        for hour_ts in hours:
+            want = _row_at(stored, hour_ts)
+            row = model_live.build_row(_market_of(a), _market_of(b),
+                                       model_live.CandleReads(object(), hour_ts),
+                                       series_categories={c.series: (c.category, c.tags)
+                                                          for c in (a, b)}, model=model)
+            assert list(row.values) == list(columns)
+            for name in columns:
+                assert _same(row.values[name], want[name]), (hour_ts, name)
+            assert np.array_equal(row.inputs, _stored_inputs(want, columns), equal_nan=True)
+        # The old candle counts in B's month of volume, and its quote is stale
+        last = _row_at(stored, _QUIET_HOUR)
+        assert last["b_volume_1m"] == 12 + 5 and last["b_mid_chg_1m"] is None
+
+    def test_a_market_quiet_past_the_read_window_differs_only_in_unscored_columns(
+            self, tmp_path, monkeypatch):
+        # B's one candle ended 40 days before the hour (10 days before the
+        # 30-day window's start, past the 37 days a run reads): the database
+        # still counts its quote's age and its volumes (0), the live row has
+        # no candle to count from (empty). Neither has a quote, so the pair
+        # is never scored either way
+        a, b = _quiet_pair(40)
+        path = tmp_path / "stale" / "pair_data.sqlite"
+        candles = _write_pair(path, a, b)
+        onehot, stored = _stored(path, a.ticker)
+        _stub_reads(monkeypatch, candles)
+        columns = pair_features.model_input_columns(onehot)
+        series = {c.series: (c.category, c.tags) for c in (a, b)}
+        want = _row_at(stored, _QUIET_HOUR)
+        row = model_live.build_row(_market_of(a), _market_of(b),
+                                   model_live.CandleReads(object(), _QUIET_HOUR),
+                                   series_categories=series, model=_loaded(columns, onehot))
+        differ = [name for name in columns if not _same(row.values[name], want[name])]
+        volumes = [f"b_volume_{suffix}" for suffix, _seconds in config.PAIR_FEATURE_WINDOWS]
+        assert differ == ["b_quote_age_h", *volumes]
+        assert want["b_quote_age_h"] == 40 * 24 and math.isnan(row.values["b_quote_age_h"])
+        assert all(want[name] == 0 and math.isnan(row.values[name]) for name in volumes)
+        assert want["b_yes_ask"] is None and math.isnan(row.values["b_yes_ask"])
+        model = model_live.load_pinned_model(_pin_payload(_payload(columns, onehot)))
+        [got], report = model_live.score_pairs(
+            object(), [_candidate(_market_of(a), _market_of(b))], model,
+            now=datetime.fromtimestamp(_QUIET_HOUR + _HOUR, tz=UTC),
+            series_categories=series)
+        assert got.model_p is None and _one_reason(report) == model_live.NO_CURRENT_QUOTE

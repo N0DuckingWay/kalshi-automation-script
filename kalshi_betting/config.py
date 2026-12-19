@@ -1656,8 +1656,10 @@ MODEL_MAX_QUOTE_DRIFT = 0.02
 # hourly candles, under 1,000 candles, so one request per market), and
 # recent_candles pauses RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS (0.05 s)
 # after each request, so at most 4 requests are in flight at once, a small
-# multiple of the one-at-a-time rate live selling already reads at. How
-# long a run's reads take has not been measured. A read Kalshi turns away
+# multiple of the one-at-a-time rate live selling already reads at. In the
+# first production dry run in model mode (18 December 2026) the scorer of
+# pairs to buy read 126 markets in about 5 seconds (about 25 a second),
+# with no HTTP 429 and no retry. A read Kalshi turns away
 # for its rate limit (HTTP 429) is retried with a pause, as every read-only
 # request is, and a read that still fails leaves its pairs unscored. A run
 # reads them only in model mode (a dev run or a production dry run)

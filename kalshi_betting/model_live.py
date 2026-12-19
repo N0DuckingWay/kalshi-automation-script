@@ -44,7 +44,7 @@ Purpose:
     every other pair keeps model_p None and is not bought. Its ScoreReport
     says what it scored and why it scored the rest not. HeldScorer is the
     scorer written for a live Kelly trim in model mode, scoring one held
-    pair (seller._trim_one would ask it, and runs the 2-cent test itself).
+    pair (seller._trim_one asks it, and runs the 2-cent test itself).
     Both build each row with build_row from one shared CandleReads, so a
     market is read once per run. main.py loads the model and calls both in
     a dev run or a production dry run in model mode; a real-money run
@@ -61,7 +61,8 @@ Dependencies:
     Besides those, numpy and the standard library; joblib (which loads
     scikit-learn and XGBoost models as it unpickles them) is imported only
     inside load_pinned_model, so importing this module stays light.
-    model_lab imports it for forecast. It imports nothing of the backtest,
+    main.py imports it (a dev run or a production dry run in model mode)
+    and model_lab imports it for forecast. It imports nothing of the backtest,
     the pair database's writer, the model training, the depth model, the
     dashboards or the order code (trader.py).
 

@@ -5537,8 +5537,10 @@ class _App:
 
         In order: a server built without a process starter starts nothing; a
         scheduler already running (this server's own, or any holding the
-        machine's scheduler lock) blocks a second; and with no live defaults
-        saved every run it made would refuse to start.
+        machine's scheduler lock) blocks a second; with no live defaults
+        saved every run it made would refuse to start; and with saved
+        defaults in model mode every run it made would exit 2, since a
+        real-money run refuses model mode for now.
 
         Args:
             current (LiveSettings | None): The live defaults in force.
@@ -5552,6 +5554,10 @@ class _App:
             text = "A scheduler is already running"
         elif current is None:
             text = "Save the live defaults first, in the Trading tab"
+        elif current.model is not None:
+            text = ("The saved live defaults turn model-based trading on, which every "
+                    "scheduled run refuses for now (each exits with code 2): save new live "
+                    "defaults with model-based trading off first, in the Trading tab")
         else:
             return None
         return _Notice(text, html.escape(text))
