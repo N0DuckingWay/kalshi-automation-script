@@ -1409,6 +1409,52 @@ class TestAModelOfFewColumnsRunsEveryTest:
         assert report.scored[0].largest_drift == 0.0
 
 
+class _Recording:
+    """A fitted model's stand-in that keeps every input it is asked to forecast."""
+
+    def __init__(self, width: int):
+        self.n_features_in_ = width
+        self.seen: list[np.ndarray] = []
+
+    def predict_proba(self, inputs):
+        self.seen.append(np.array(inputs))
+        return np.tile([0.2, 0.8], (len(inputs), 1))
+
+
+class TestAOneColumnSpreadModelRunsEveryTest(TestAModelOfFewColumnsRunsEveryTest):
+    """
+    The neural network as model_lab trains it now: it reads gate_mid_spread
+    alone (config.MODEL_SPREAD_ONLY_COLUMNS). Every test of the class above
+    runs for it too (a 169-hour-old quote and a 3-cent move refused, a fresh
+    quote scored as the database row), and the model is handed only that
+    one column.
+    """
+
+    _COLUMNS = config.MODEL_SPREAD_ONLY_COLUMNS
+
+    def test_the_columns_are_the_spread_alone(self):
+        assert self._COLUMNS == ("gate_mid_spread",)
+
+    def test_the_model_is_handed_only_the_row_s_mid_spread(self, monkeypatch):
+        _quotes_now(monkeypatch)
+        estimator = _Recording(1)
+        [got], report = _score([_candidate()], _model(self._COLUMNS, estimator=estimator))
+        assert got.model_p == 0.8
+        [inputs] = estimator.seen
+        assert inputs.shape == (1, 1)
+        assert float(inputs[0, 0]) == pytest.approx(report.scored[0].row_mid_spread, abs=1e-6)
+
+    def test_a_held_pair_with_a_quote_older_than_168_hours_is_refused(self, monkeypatch):
+        _quotes_now(monkeypatch, a=[_candle(_SCORE_HOUR - 169 * _HOUR, 0.58, 0.56)])
+        assert _scorer(_model(self._COLUMNS))(_held()) == model_live.NO_CURRENT_QUOTE
+
+    def test_a_file_recording_its_column_choice_loads(self):
+        pin = _pin_payload(_payload(self._COLUMNS, {}, column_method="spread_only",
+                                    column_count=1))
+        model = model_live.load_pinned_model(pin)
+        assert model.columns == ("gate_mid_spread",) and model.onehot == {}
+
+
 def _held(yes: str = _A.ticker, no: str = _B.ticker) -> scanner.HeldPair:
     """
     A held exact pair: YES on one market, NO on the other.
