@@ -5556,7 +5556,11 @@ def read_model_manifest() -> tuple[ModelEntry, ...]:
     model_entry_from_obj refuses is skipped and the rest are kept. The
     manifest says what was trained, for showing; check_model_pin checks a
     model file against its own bytes before trusting it. Its callers are
-    check_model_pin and model_lab's --show-pins.
+    check_model_pin, model_lab's --show-pins and the defaults server, which
+    reads it once itself for each request to its trading page, to turn a
+    model file's fingerprint in a proposal back into that file's pin and to
+    check that a pin is exactly one of its entries (check_model_pin, which
+    the server calls before a save or a run, reads it once more).
 
     Returns:
         tuple[ModelEntry, ...]: The entries, the most recently trained first
@@ -5595,8 +5599,10 @@ def check_model_pin(pin) -> str | None:
     library versions that entry records must be the installed ones
     (installed_model_libraries), since a model pickled under other versions
     may not load, or may forecast differently. The checks run in that order
-    and the first that fails is named. Standard library only. Its one
-    caller is model_lab's --show-pins; nothing loads a model file yet.
+    and the first that fails is named. Standard library only. Its callers
+    are model_lab's --show-pins and the defaults server, which refuses to
+    save, trade or dry-run settings with a model whose file fails it;
+    nothing loads a model file yet.
 
     Args:
         pin: The pin to check (anything but a ModelPin fails).

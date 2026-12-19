@@ -24,11 +24,11 @@ Purpose:
 
     Its pages:
       - /confirm, the trading page. With no address fields it proposes the
-        live defaults in force, exactly as they are (or, for a file an older
-        version saved, that file's values in their new form; with none saved,
-        the seed values, config.LIVE_DEFAULTS_SEED); with fields in its
-        address (from a link, --seed, or its own dropdown bar) it proposes
-        those. At its top, a bar of dropdowns (the backtest page's filter
+        live defaults in force, exactly as they are, a saved model included
+        (or, for a file an older version saved, that file's values in their
+        new form; with none saved, the seed values,
+        config.LIVE_DEFAULTS_SEED); with fields in its address (from a link,
+        --seed, or its own dropdown bar) it proposes those. At its top, a bar of dropdowns (the backtest page's filter
         bar's fourteen controls, in that bar's order and words) shows the
         proposal; choosing another value shows the page again proposing it,
         and nothing is written on the way. Under the bar it shows the live
@@ -76,8 +76,9 @@ Purpose:
     The live dashboard's tab page shows the trading page as its Trading tab
     and the latest run's page as its Run tab, each in a frame: those two
     pages tell the tab page, through the browser's postMessage, what they
-    show (the trading page its proposal, as its address's query; a run page
-    its run's id), and nothing else. No page of this server listens for
+    show (the trading page its proposal, as its address's query, which
+    names every field, the model's fingerprint included; a run page its
+    run's id), and nothing else. No page of this server listens for
     messages, so nothing another page sends can change what a page proposes
     or press its buttons.
 
@@ -122,8 +123,16 @@ Dependencies:
     REBALANCE_WAIT_DAYS_CHOICES, TAKE_PROFIT_LEVELS, TAKE_PROFIT_MIN_DAYS), the
     backtest page's names file (BACKTEST_FILTER_NAMES_*),
     LIVE_DASHBOARD_ORIGINS (the only pages that may frame this server's),
-    count_text (a run page writes an add-on's held count exactly) and
-    SALE_KIND_KELLY_TRIM (a run page marks a Kelly trim). From run_lock:
+    count_text (a run page writes an add-on's held count exactly),
+    SALE_KIND_KELLY_TRIM (a run page marks a Kelly trim), and model mode's
+    pieces: ModelPin (the pin a model field's fingerprint is turned back
+    into), ModelEntry (one entry of the models folder's list),
+    MODEL_FIXED_TOGGLES (the toggles model mode holds fixed),
+    read_model_manifest (the one reader of that list, which this server
+    calls through the module as config.read_model_manifest, once per
+    request) and check_model_pin (the check of a pinned model file before a
+    save, trade or dry run, called the same way; it reads the list once more
+    for itself). From run_lock:
     held() and holder(), to refuse a real-money run while another live
     trading run holds the machine's lock, and scheduler_held() and
     scheduler_holder(), to tell whether a scheduler daemon is running, from
@@ -134,10 +143,11 @@ Dependencies:
     It reads config.LIVE_DEFAULTS_FILE, config.PROJECT_ROOT,
     config.LIVE_RUNS_DIR and config.LIVE_RUN_LOCK_FILE through the module at
     call time, so the tests' redirects reach it; read_k_table_file reads
-    config.K_TABLE_FILE the same way. Nothing imports this module:
-    it is a tool a person runs, and tests/test_defaults_server.py checks that
-    no other module of the package imports it, and that it imports nothing
-    of the package but config and run_lock.
+    config.K_TABLE_FILE the same way, and read_model_manifest and
+    check_model_pin read config.MODELS_DIR that way too. Nothing imports
+    this module: it is a tool a person runs, and tests/test_defaults_server.py
+    checks that no other module of the package imports it, and that it
+    imports nothing of the package but config and run_lock.
 
 Notes:
     It listens on 127.0.0.1 only, answers one request at a time (so two
@@ -195,9 +205,23 @@ Notes:
     instead, with a banner naming the table (and a POST from a page that is
     not stale is refused). A link that leaves the field out keeps the saved
     choice, and with a table saved it may not move a toggle the table holds
-    fixed (config.CATEGORY_K_FIXED_TOGGLES). The dropdown bar's
-    Per-category k menu offers No, Yes (the saved table, or with none saved
-    the proposal's own or else the backtest's latest) and Yes (new table)
+    fixed (config.CATEGORY_K_FIXED_TOGGLES). A link names model mode (its
+    model field: trading at a trained model's forecast of the chance a pair
+    pays, in place of k) as off or by the model file's fingerprint (the 64
+    hex digits of its SHA-256), never as the pin itself: the page proposes
+    the saved pin, or else the entry of the models folder's list
+    (config.read_model_manifest, read afresh for each request) with that
+    fingerprint. A fingerprint neither has proposes nothing, as a gone
+    table does, with a banner of its own. A link that leaves the field out
+    keeps the saved choice, and with a model saved it may not move a toggle
+    model mode holds fixed (config.MODEL_FIXED_TOGGLES). No save, trade or
+    dry run with a model goes ahead unless the model is exactly an entry of
+    that list and its file passes config.check_model_pin (its fingerprint,
+    its place in the list and the library versions it was trained under);
+    turning model mode off is never checked. Every live run still refuses
+    model mode (main.py exits 2). The dropdown bar's Per-category k menu
+    offers No, Yes (the saved table, or with none saved the proposal's own
+    or else the backtest's latest) and Yes (new table)
     (the backtest's latest, where it differs from the saved one), each table
     only when a save of it would be taken, but for the proposal's own table,
     which is always offered and selected, as every dropdown's own value is;
@@ -326,6 +350,7 @@ from .config import (
     LIVE_DEFAULTS_SOURCE_PATTERN,
     LIVE_RUN_RESULT_FORMAT,
     MIN_PRICE_MOVES,
+    MODEL_FIXED_TOGGLES,
     REBALANCE_MATURITY_DAYS,
     REBALANCE_WAIT_DAYS_CHOICES,
     SALE_KIND_KELLY_TRIM,
@@ -341,6 +366,8 @@ from .config import (
     LiveDefaultsError,
     LiveDefaultsOutdated,
     LiveSettings,
+    ModelEntry,
+    ModelPin,
     check_filter_name,
     count_text,
     describe_live_settings,
@@ -363,8 +390,11 @@ from .config import (
 # the POST body; the signed text is built from exactly these, as raw strings.
 # category_k (per-category k) comes first, as its menu does in the dropdown
 # bar: "off", or the digest of the per-category k table to use
-# (config.KTable.digest), which _proposal turns back into that table
-_FIELDS = ("category_k", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
+# (config.KTable.digest), which _proposal turns back into that table. model
+# (model mode) follows it, since both choose what prices a pair: "off", or the
+# fingerprint of the model file to trade with (config.ModelPin.digest, the
+# file's SHA-256), which _proposal turns back into that file's pin
+_FIELDS = ("category_k", "model", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
            "rebalance", "min_price_move", "rebalance_min_days_to_maturity",
            "rebalance_wait_days", "sell_at", "sell_min_days", "buy_min_days_to_close",
            "exclude_category", "exclude_tag", "source")
@@ -381,18 +411,20 @@ _RETIRED_FIELDS = ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise", "categ
 _REQUIRED = ("tier_floors", "spread_min", "spread_max", "k", "size_cap")
 # The fields a request may give more than once: one per excluded category or tag named
 _REPEATABLE = ("exclude_category", "exclude_tag")
-# The largest number of fields a query or form may hold: the fourteen of its
-# sixteen fields given once (the two name lists, exclude_category and
+# The largest number of fields a query or form may hold: the fifteen of its
+# seventeen fields given once (the two name lists, exclude_category and
 # exclude_tag, are counted below), the fingerprint, nonce, token, action and
 # acknowledgement, with one to spare, plus the most categories and tags a link
 # may name; more is refused unread
-_MAX_FIELDS = 20 + 2 * DEFAULTS_SERVER_MAX_FILTER_NAMES
+_MAX_FIELDS = 21 + 2 * DEFAULTS_SERVER_MAX_FILTER_NAMES
 # A plain decimal number in ASCII digits: no underscores, spaces, digits of
 # other scripts, "nan" or "inf"
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", re.ASCII)
 # A whole number of days: one to six ASCII digits, with no sign or spaces
 _WHOLE_NUMBER = re.compile(r"\d{1,6}", re.ASCII)
-# A token or fingerprint: 64 lower-case hex digits (a SHA-256 hex digest)
+# A token or fingerprint: 64 lower-case hex digits (a SHA-256 hex digest). A
+# model file's fingerprint (config.ModelPin.digest), as the model field spells
+# it, is one too
 _HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 # A per-category k table's digest as the category_k field spells it: exactly
 # as many lower-case hex digits as config.KTable.digest gives
@@ -545,14 +577,16 @@ def _query_value(name: str, value: object) -> str:
     closing within" days as off, a minimum of days, "Skip if closing within"
     days and the wait after a trade as their digits, per-category k as off or
     its table's digest (config.KTable.digest, which _proposal turns back into
-    the table), and every other number as its repr (the exact float).
+    the table), model mode as off or the pinned file's fingerprint
+    (config.ModelPin.digest, its 64 hex digits, which _proposal turns back
+    into the pin), and every other number as its repr (the exact float).
 
     Args:
         name (str): A proposal field's name (one of _FIELDS, but for
             exclude_category, exclude_tag and source).
         value (object): Its value, as LiveSettings holds it (spread_min and
             spread_max are the band's two ends, k is interval_discount,
-            category_k is a KTable or None).
+            category_k is a KTable or None, model a ModelPin or None).
 
     Returns:
         str: The field's value in the query.
@@ -563,7 +597,7 @@ def _query_value(name: str, value: object) -> str:
         return str(value or 0)
     if value is None:
         return "off"
-    if name == "category_k":
+    if name in ("category_k", "model"):
         return value.digest
     if name in ("sell_min_days", "buy_min_days_to_close", "rebalance_wait_days"):
         return str(value)
@@ -756,6 +790,15 @@ _TABLE_GONE_BANNER = ("The per-category k table asked for ({detail}) is no longe
                       "nor the backtest's latest: another save or a new backtest replaced it. "
                       "The page below proposes the saved live defaults as they are instead "
                       "(the seed values when none are saved).")
+
+# The banner shown in place of a proposal whose model file is not in the
+# models folder's list: {detail} is _ModelGone.detail (the field and the first
+# 8 digits of its fingerprint). The page under it proposes what the trading
+# page proposes with no address fields: the saved live defaults as they are
+_MODEL_GONE_BANNER = ("The model file asked for ({detail}) is not in the models folder's list "
+                      "of trained model files any more, and it is not the saved one. The page "
+                      "below proposes the saved live defaults as they are instead (the seed "
+                      "values when none are saved).")
 
 # The banner shown when Confirm and trade is pressed without ticking the
 # acknowledgement the last run's attention banner asks for
@@ -1228,6 +1271,41 @@ class _TableGone(ValueError):
                          f"({self.detail})")
 
 
+class _ModelGone(ValueError):
+    """
+    _proposal's refusal of a model fingerprint that names no model file it can find.
+
+    The model field names a trained model file by its fingerprint (the 64
+    hex digits of its SHA-256). This one is neither the saved live
+    defaults' pin nor any entry of the models folder's list
+    (config.read_model_manifest): another save replaced the saved pin, or
+    the list was replaced or removed, after the page that sent it was
+    built, or the link was made by hand. _proposal
+    raises it only once every other rule has passed, so a proposal that
+    breaks another rule is refused for that rule. The request handlers treat
+    it as they treat _TableGone: a trading page asked for with such a
+    fingerprint (_App._get_confirm), or posted from a page built on live
+    defaults that have since changed (_App._post_confirm), shows the saved
+    live defaults as they are instead, saying why (_MODEL_GONE_BANNER); a
+    POST from a page that is not stale is refused.
+
+    Attributes:
+        detail (str): The field and the first 8 digits of its value
+            ("model <8 hex digits>").
+    """
+
+    def __init__(self, digest: str) -> None:
+        """
+        Word the refusal for a fingerprint no model file in reach has.
+
+        Args:
+            digest (str): The model field's value: 64 lower-case hex digits.
+        """
+        self.detail = f"model {digest[:8]}"
+        super().__init__(f"this model file is not in the models folder's list of trained "
+                         f"model files any more; reload the page ({self.detail})")
+
+
 def _response_headers(response: _Response) -> list[tuple[str, str]]:
     """
     List the headers a response is sent with (Content-Length aside).
@@ -1453,7 +1531,11 @@ def _kept_base(current: LiveSettings | None,
     The live defaults in force; with a file an older version saved, that
     file's values in their new form (LiveDefaultsOutdated.proposal), so a link
     that names only some fields keeps the rest as the file had them; None when
-    neither can be read, so the left-out fields take the seed's.
+    neither can be read, so the left-out fields take the seed's. Its
+    per-category k table and its model pin are also the saved ones a link's
+    category_k digest and model fingerprint are first looked for in
+    (_table_named, _model_named), so the saved values can always be proposed
+    as they are.
 
     Args:
         current (LiveSettings | None): The live defaults in force, or None.
@@ -1534,8 +1616,120 @@ def _table_named(text: str, current: LiveSettings | None,
     raise _TableGone(text, latest.refusal)
 
 
+def _model_list() -> tuple[ModelEntry, ...]:
+    """
+    Read the models folder's list of trained model files: the server's own read of it; never raises.
+
+    The list is the manifest model training writes (config.MODELS_DIR /
+    config.MODEL_MANIFEST_FILENAME), one entry per final model file: its
+    kind, file name and fingerprint, when it was trained and how it scored.
+    The server reads it afresh once per request and hands that one reading
+    to the proposal and to its own list check before a save or a run
+    (_model_refusal), so they see one list; config.check_model_pin, which
+    runs after that check, reads the list once more for itself. Training
+    may add entries at any time, so a reading is never kept between
+    requests.
+
+    Returns:
+        tuple[ModelEntry, ...]: The entries, the most recently trained first;
+            () when there is no list or it cannot be read.
+    """
+    # Cross-module: config's one reader of the list (standard library only,
+    # never raises: a missing or unreadable file is no entries, a damaged
+    # entry is skipped). Called through the module, so it reads the models
+    # folder config points at when it is called
+    return config.read_model_manifest()
+
+
+def _model_named(text: str, current: LiveSettings | None,
+                 models: tuple[ModelEntry, ...] | None) -> ModelPin | None:
+    """
+    Turn a request's model field back into the model pin it names.
+
+    "off" is no model (model mode off). Any other value must be a model
+    file's fingerprint (config.ModelPin.digest: exactly 64 lower-case hex
+    digits): the saved pin, when the saved live defaults hold one with that
+    fingerprint (even if the models folder's list no longer names it, so the
+    saved values can always be shown); otherwise the pin of the list's entry
+    with that fingerprint, built from the entry's kind, file and
+    fingerprint. Two entries with that fingerprint but a different kind or
+    file are refused, since the field cannot say which one it means. A
+    fingerprint neither has is refused with _ModelGone.
+
+    Args:
+        text (str): The field's value.
+        current (LiveSettings | None): The saved values (_kept_base), whose
+            pin is the saved one; None when none are saved.
+        models (tuple[ModelEntry, ...] | None): The models folder's list as
+            the request handler read it (_model_list), so the proposal and
+            the check before a save or a run see one list; None reads it now.
+
+    Returns:
+        ModelPin | None: The pin, or None for "off".
+
+    Raises:
+        ValueError: If the value is neither "off" nor 64 lower-case hex
+            digits, or if two entries of the list share the fingerprint.
+        _ModelGone: If neither the saved pin nor any entry of the list has
+            that fingerprint.
+    """
+    if text == "off":
+        return None
+    if not _HEX64.fullmatch(text):
+        raise ValueError("model must be off or a model file's fingerprint (64 lower-case hex "
+                         f"digits), got {text!r}")
+    saved = None if current is None else current.model
+    if saved is not None and saved.digest == text:
+        return saved
+    listed = models if models is not None else _model_list()
+    # Each distinct file the list gives this fingerprint
+    named = sorted({(entry.kind, entry.file) for entry in listed if entry.digest == text})
+    if len(named) > 1:
+        raise ValueError(f"model {text[:8]} names {len(named)} different files in the models "
+                         f"folder's list ({', '.join(file for _, file in named)}), so it cannot "
+                         "say which one to use")
+    if not named:
+        raise _ModelGone(text)
+    [(kind, file)] = named
+    return ModelPin(kind=kind, file=file, digest=text)
+
+
+def _model_refusal(pin: ModelPin, models: tuple[ModelEntry, ...]) -> str | None:
+    """
+    Say why a pinned model file may not be saved, traded or dry-run; None when it may.
+
+    Two checks, in order. First, the pin must be exactly an entry of the
+    models folder's list as this request read it, by kind, file and
+    fingerprint: this server's own rule, which holds whatever
+    config.check_model_pin checks. Then the file must pass
+    config.check_model_pin: a regular file in the models folder, not a link,
+    whose SHA-256 is the pin's fingerprint, listed in the list by its kind,
+    file and fingerprint, and trained under the library versions installed
+    now (a model saved under other versions may not load, or may forecast
+    differently).
+
+    Args:
+        pin (ModelPin): The proposal's pin.
+        models (tuple[ModelEntry, ...]): The models folder's list as the
+            request handler read it (_model_list).
+
+    Returns:
+        str | None: The first failure, one plain sentence; None when both pass.
+    """
+    if not any((entry.kind, entry.file, entry.digest) == (pin.kind, pin.file, pin.digest)
+               for entry in models):
+        return (f"the model file {pin.file} is not listed in the models folder's list of "
+                "trained model files")
+    # Cross-module: config's one check of a pinned model file (standard
+    # library only; it reads the file's bytes, the list and the installed
+    # library versions). Called through the module, so it reads the models
+    # folder config points at when it is called
+    return config.check_model_pin(pin)
+
+
 def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
-              table_file: _TableFile | None = None) -> tuple[LiveSettings, str]:
+              table_file: _TableFile | None = None,
+              models: tuple[ModelEntry, ...] | None = None) -> tuple[LiveSettings, str]:
     """
     Turn a confirmation request's fields into the proposed live defaults.
 
@@ -1595,7 +1789,28 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     a message of its own (pick No on the Trading tab first), before
     LiveSettings' own check, so a link made without the option (a backtest
     page's, or one made by hand) never turns it off, nor is turned into
-    something it did not say.
+    something it did not say; naming a model is one such move.
+
+    model (model mode: trading at a trained model's forecast of the chance a
+    pair pays, in place of k) is "off" or a model file's fingerprint
+    (_model_named): the saved pin when the saved defaults hold one with that
+    fingerprint, otherwise the pin of the models folder's list entry
+    (models) with it; a fingerprint neither has is refused (_ModelGone),
+    naming the field, but only once every other rule has passed (checked
+    with model mode off). Were both a table and a model gone, the table's
+    refusal (_TableGone) would be the one raised, but no link reaches that:
+    one naming both is refused first. A model turns model mode on,
+    and LiveSettings then refuses any value but the fixed one of each
+    toggle model mode holds fixed (config.MODEL_FIXED_TOGGLES), naming each.
+    Left out, the proposal keeps the saved choice, or the seed's (off) when
+    none is saved or the link carries the seed's note. With a model kept
+    that way, a link that moves any toggle model mode holds fixed (naming a
+    per-category k table among them) is refused with a message of its own
+    (pick No under Model based trading on the Trading tab first), before
+    LiveSettings' own check, as for a kept table. A link that names both a
+    table and a model is refused, since the two cannot both be on. Whether
+    the model's file may be used is not checked here: _App._post_confirm
+    checks it before any save or run (_model_refusal).
 
     Args:
         params (dict[str, list[str]]): The request's fields (_params).
@@ -1607,6 +1822,10 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
             per-category k table file, as the request handler read it for
             this request (_backtest_table); None (default) reads it when a
             digest needs it.
+        models (tuple[ModelEntry, ...] | None): Keyword-only. The models
+            folder's list of trained model files, as the request handler
+            read it for this request (_model_list); None (default) reads it
+            when a fingerprint needs it.
 
     Returns:
         tuple[LiveSettings, str]: The proposed defaults and the source note.
@@ -1617,11 +1836,17 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
             or tag only past the cap); a malformed value (two spaces in a row
             included); the same category or tag twice; a source of another
             shape; a link without category_k that moves a toggle the saved
-            table holds fixed; anything LiveSettings refuses; or the seed's
-            note on other values.
+            table holds fixed (naming a model included); a link without
+            model that moves a toggle the saved model holds fixed; a link
+            naming both a table and a model; a model fingerprint that two
+            entries of the list share; anything LiveSettings refuses; or the
+            seed's note on other values.
         _TableGone: If category_k is a digest no table the server can find
             has (a ValueError, raised only when no other rule refuses the
             proposal).
+        _ModelGone: If model is a fingerprint no model file the server can
+            find has (a ValueError, raised only when no other rule refuses
+            the proposal, a gone table's included).
     """
     retired = [field_name for field_name in _RETIRED_FIELDS if field_name in params]
     # The same-title cap was the last of these changes, and a page built before
@@ -1751,6 +1976,39 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
         "sell_min_days": sell_min_days,
         "buy_min_days_to_close": buy_min_days_to_close,
     }
+    # Model mode: "off", or a model file's fingerprint, turned back into the
+    # saved pin or the pin of the list's entry with it. A fingerprint neither
+    # has is held back until every other rule has passed
+    model_gone = None
+    if "model" in value:
+        try:
+            model = _model_named(value["model"], current, models)
+        except _ModelGone as exc:
+            # The other rules are checked with model mode off, so a proposal
+            # that breaks one is refused for it, not for the model
+            model, model_gone = None, exc
+    else:
+        # Left out: the saved choice (or the seed's off) is kept
+        model = _kept("model", current, source)
+        if model is not None:
+            # A link that does not name the option may not move what the kept
+            # model holds fixed: checked on the values LiveSettings reads every
+            # other rule into first (a 0 for "Skip if closing within" is off),
+            # before its own refusal, whose words assume the option was asked
+            # for. Per-category k is one of those toggles: a link naming a
+            # table's digest moves it, whether or not the table can be found
+            # (any other spelling but "off" is refused below, by the field's
+            # own check, naming the field)
+            held = LiveSettings(**toggles)
+            moved = [f"{name} {getattr(held, name)!r}"
+                     for name, fixed in MODEL_FIXED_TOGGLES.items()
+                     if name != "category_k" and getattr(held, name) != fixed]
+            if _TABLE_DIGEST.fullmatch(value.get("category_k", "off")):
+                moved.append(f"category_k {value['category_k']}")
+            if moved:
+                raise ValueError("model-based trading is on: pick No under Model based trading "
+                                 "on the Trading tab first, or reopen this page from the "
+                                 f"Trading tab (this link sets {', '.join(moved)})")
     # A digest no table has, held back until every other rule has passed
     gone = None
     if "category_k" in value:
@@ -1773,20 +2031,39 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
             moved = [f"{name} {getattr(held, name)!r}"
                      for name, fixed in CATEGORY_K_FIXED_TOGGLES.items()
                      if getattr(held, name) != fixed]
+            # Model mode needs per-category k off, so a link naming a model
+            # (found or not) moves the kept table too
+            if value.get("model", "off") != "off":
+                moved.append(f"model {value['model'][:8]}")
             if moved:
                 raise ValueError("per-category k is on: pick No on the Trading tab first, or "
                                  "reopen this page from the Trading tab (this link sets "
                                  f"{', '.join(moved)})")
+    # A link naming both a table and a model asks for two ways of pricing a
+    # pair at once, which LiveSettings refuses too; refused here first, in
+    # words that name the two fields and say what to do (and before a table
+    # or a model that cannot be found is reported)
+    if value.get("category_k", "off") != "off" and value.get("model", "off") != "off":
+        raise ValueError("per-category k and model-based trading cannot both be on: pick No "
+                         "under one of them on the Trading tab (this link sets category_k "
+                         f"{value['category_k']} and model {value['model'][:8]})")
     # LiveSettings checks every value (the band, k, the cap on its grid, the
     # names and a tied tag's two halves, a minimum without its switch, the
-    # values a per-category k table holds fixed) and names the field it refuses
-    settings = LiveSettings(**toggles, category_k=category_k)
+    # values a per-category k table or a model holds fixed) and names the
+    # field it refuses
+    settings = LiveSettings(**toggles, category_k=category_k, model=model)
     # The seed's note names the seed values, so it may label nothing else
     if source == LIVE_DEFAULTS_SEED_SOURCE and settings != LIVE_DEFAULTS_SEED:
         raise ValueError("the seed values' note may label only the seed values "
                          "(config.LIVE_DEFAULTS_SEED)")
+    # A table or a model that cannot be found, once nothing else refuses the
+    # proposal. A link cannot leave both gone (naming both is refused above,
+    # and a kept one refuses the other's move); were both gone, the table's
+    # refusal would be the one raised
     if gone is not None:
         raise gone
+    if model_gone is not None:
+        raise model_gone
     return settings, source
 
 
@@ -1796,7 +2073,10 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
 
     The fields come in _FIELDS order. Per-category k (category_k) is written
     first, as off or its table's digest (config.KTable.digest), which
-    _proposal turns back into the saved table or the backtest's latest one.
+    _proposal turns back into the saved table or the backtest's latest one;
+    model mode (model) right after it, as off or the pinned model file's
+    fingerprint (config.ModelPin.digest), which _proposal turns back into
+    the saved pin or the pin of the models folder's list entry with it.
     Numbers are written as their repr (the exact float, which _proposal reads
     back as the same number), switches as on or off, an unset minimum price
     movement, sell level, minimum of days or "Skip if closing within" days as
@@ -1804,7 +2084,8 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
     trade as its days, and each excluded
     category and each excluded tag as a field of its own, in the values'
     order. Every field is named, so the page proposes these settings whatever
-    is saved, as long as the table it names is still one _proposal can find.
+    is saved, as long as the table and the model file it names are still
+    ones _proposal can find.
 
     Args:
         values (LiveSettings): The settings to propose.
@@ -1816,6 +2097,7 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
     # Each field's value as the dropdown bar's choices spell it too
     pairs = [(name, _query_value(name, value)) for name, value in (
         ("category_k", values.category_k),
+        ("model", values.model),
         ("tier_floors", values.tier_floors),
         ("spread_min", values.spread_band[0]),
         ("spread_max", values.spread_band[1]),
@@ -2907,7 +3189,10 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     fixed values until they are changed.
 
     The spread band dropdown has no name: two hidden fields, spread_min and
-    spread_max, carry it (the bar script copies a choice into them). With
+    spread_max, carry it (the bar script copies a choice into them). A third
+    hidden field, model, carries the proposal's model mode as the query
+    spells it (off, or the pinned model file's fingerprint), which no
+    dropdown shows, so a choice made on the bar keeps it. With
     per-category k off, each menu lists the names the proposal excludes,
     ticked, then the names file's others (_listed), and a grey note says
     when that file could not be used. A hidden source field keeps the page's
@@ -2949,7 +3234,11 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
               f"<input type=\"hidden\" name=\"spread_min\" "
               f"value=\"{_query_value('spread_min', band[0])}\">"
               f"<input type=\"hidden\" name=\"spread_max\" "
-              f"value=\"{_query_value('spread_max', band[1])}\">"]
+              f"value=\"{_query_value('spread_max', band[1])}\">"
+              # The proposal's model mode, which no dropdown shows: off, or the
+              # pinned file's fingerprint, so a choice made on the bar keeps it
+              f"<input type=\"hidden\" name=\"model\" "
+              f"value=\"{_query_value('model', settings.model)}\">"]
     # Each dropdown's values, as LiveSettings holds them; "maturity" (0 days)
     # and "Skip if closing within" off (0 days) are None there, and a choice
     # that does not apply is not offered
@@ -5101,10 +5390,12 @@ class _App:
         the saved values differently, or refuse them, those buttons would
         dry-run, save or trade something else, so no form is shown. The page
         says why, says whether live runs use the file, and links to the seed
-        values, where one Confirm and save replaces the file. Live defaults
-        in force that turn model mode on (LiveSettings.model) are one such
-        file, since no link carries a model, and every live run refuses them
-        (main.py exits 2), so the page says that instead.
+        values, where one Confirm and save replaces the file. A saved model
+        (LiveSettings.model) is carried as its fingerprint, so live defaults
+        in force that turn model mode on reach this page only when something
+        else in them cannot be carried; every live run refuses model mode
+        (main.py exits 2), so for them the page says that, rather than that
+        live runs still use them.
 
         Args:
             outdated (LiveDefaultsOutdated | None): The refusal of a file an
@@ -5123,7 +5414,8 @@ class _App:
         path = html.escape(str(config.LIVE_DEFAULTS_FILE.absolute()))
         seed = html.escape("/confirm?" + _seed_query())
         if outdated is None and current is not None and current.model is not None:
-            # Every live run refuses model mode, so these defaults trade nothing
+            # Every live run refuses model mode, so these defaults trade
+            # nothing; what cannot be carried is something else in them
             state = ("The live defaults in force turn model-based trading on, which every live "
                      "run refuses for now (each exits with code 2 before reading any market), "
                      "and they hold something this trading page cannot carry as it is: "
@@ -5353,7 +5645,7 @@ class _App:
 
     def _home_page(self, status: int, current: LiveSettings | None,
                    outdated: LiveDefaultsOutdated | None, *, banner: str | None,
-                   table_file: _TableFile) -> _Response:
+                   table_file: _TableFile, models: tuple[ModelEntry, ...]) -> _Response:
         """
         Show the trading page as it opens with no address fields: the saved values as they are.
 
@@ -5367,7 +5659,9 @@ class _App:
         the same name twice or in two letter cases, more than
         DEFAULTS_SERVER_MAX_FILTER_NAMES of them), and a page whose buttons
         would act on anything but the saved values is not shown
-        (_uncarried_file says why instead).
+        (_uncarried_file says why instead). A saved model pin always comes
+        back: the model field names it by its fingerprint, which is looked
+        for in the saved values first.
 
         Args:
             status (int): The status of the page when it is shown: 200 for
@@ -5381,6 +5675,9 @@ class _App:
                 everything else, or None.
             table_file (_TableFile): Keyword-only. The backtest's latest
                 per-category k table file, as read for this request.
+            models (tuple[ModelEntry, ...]): Keyword-only. The models
+                folder's list of trained model files, as read for this
+                request (_model_list).
 
         Returns:
             _Response: The page with that status; 409 when the saved values
@@ -5392,7 +5689,7 @@ class _App:
         base = _kept_base(current, outdated)
         try:
             params = _params(_home_query(current, outdated))
-            settings, source = _proposal(params, base, table_file=table_file)
+            settings, source = _proposal(params, base, table_file=table_file, models=models)
         except ValueError as exc:
             if base is not None:
                 # The saved values themselves hold something a link cannot carry
@@ -5418,11 +5715,15 @@ class _App:
         the seed values. A query whose only fault is a per-category k table
         no longer saved nor the backtest's latest (_TableGone: another save,
         or a new backtest, replaced it since the page that sent the query was
-        shown) gets that same page, with a banner naming the table
-        (_TABLE_GONE_BANNER), rather than a refusal: the dashboard's Trading
-        tab asks again with the query the trading page last told it, so a
-        refusal there would show on every visit until the browser reloads
-        the dashboard, while this page tells the tab its own query.
+        shown), or a model file neither saved nor in the models folder's list
+        (_ModelGone), gets that same page, with a banner naming the table
+        (_TABLE_GONE_BANNER) or the model (_MODEL_GONE_BANNER), rather than a
+        refusal: the dashboard's Trading tab asks again with the query the
+        trading page last told it, so a refusal there would show on every
+        visit until the browser reloads the dashboard, while this page tells
+        the tab its own query. The server reads the backtest's table file
+        and the models folder's list once each for the request, so the
+        proposal and the page see one of each.
 
         Args:
             query (str): The query string (after "?"); "" for none.
@@ -5430,11 +5731,11 @@ class _App:
         Returns:
             _Response: 200 with the page; 400 when the query's proposal is
                 refused; 409 when the saved file is refused, when the query
-                names a table that is gone (the saved values' page), or,
-                with no query or such a table, when the saved values cannot
-                be carried as they are. A file an older version saved counts
-                as nothing in force, so the page can be shown and a save
-                replaces it.
+                names a table or a model that is gone (the saved values'
+                page), or, with no query or such a table or model, when the
+                saved values cannot be carried as they are. A file an older
+                version saved counts as nothing in force, so the page can be
+                shown and a save replaces it.
         """
         outdated = None
         try:
@@ -5447,25 +5748,30 @@ class _App:
         # The backtest's latest per-category k table, read once for this
         # request, so the proposal's digest and the bar's menu see one file
         latest = _backtest_table()
+        # The models folder's list, read once for this request too
+        models = _model_list()
         if not query:
             # The defaults in force proposed as they are (an older file's
             # values in their new form, or the seed's with none saved), so
             # every button acts on them
-            return self._home_page(200, current, outdated, banner=None, table_file=latest)
+            return self._home_page(200, current, outdated, banner=None, table_file=latest,
+                                   models=models)
         try:
             params = _params(query)
             # A left-out field keeps the saved value, an outdated file's included
             settings, source = _proposal(params, _kept_base(current, outdated),
-                                         table_file=latest)
-        except _TableGone as exc:
-            # The table the query names was replaced since its page was shown:
-            # the saved values' page, saying so, which tells the dashboard's
-            # Trading tab a query it can ask for again
-            logging.warning("Showing the saved live defaults in place of a proposal whose "
-                            "per-category k table is gone: %s", _log_safe(str(exc)))
+                                         table_file=latest, models=models)
+        except (_TableGone, _ModelGone) as exc:
+            # The table or model file the query names was replaced since its
+            # page was shown: the saved values' page, saying so, which tells
+            # the dashboard's Trading tab a query it can ask for again
+            what = "per-category k table" if isinstance(exc, _TableGone) else "model file"
+            banner = _TABLE_GONE_BANNER if isinstance(exc, _TableGone) else _MODEL_GONE_BANNER
+            logging.warning("Showing the saved live defaults in place of a proposal whose %s "
+                            "is gone: %s", what, _log_safe(str(exc)))
             return self._home_page(409, current, outdated,
-                                   banner=_TABLE_GONE_BANNER.format(detail=exc.detail),
-                                   table_file=latest)
+                                   banner=banner.format(detail=exc.detail),
+                                   table_file=latest, models=models)
         except ValueError as exc:
             return self._refuse(400, "These settings cannot be saved", str(exc))
         return _Response(200, self._render_confirm(current, settings=settings, source=source,
@@ -5826,19 +6132,31 @@ class _App:
         so a save replaces it); the proposal must be valid (a field it leaves
         out keeps the saved value, _kept_base); the defaults in force must
         still be the ones the page was built on (else the page is shown again
-        against them). One refusal waits for that last check: a per-category k
-        table the page names by its digest that neither the saved defaults nor
-        the backtest's table file holds any more (_TableGone, raised only when
-        no other rule refuses the proposal). When the defaults changed since
-        the page was built (another save replaced the table it named), the
-        page cannot be shown again as it was, so the trading page shows the
-        saved values as they are (_home_page), with the stale banner and one
-        naming the table; otherwise it is refused (400), as a table file
-        replaced by a new backtest since the page was built is.
-        Then, for "trade" and "dry_run": refused while a run is
-        blocked, "dry_run" while no defaults are saved, and "trade" while the
-        last real-money run needs attention and its box is not ticked — every
-        one of these before anything is saved. Only then is the nonce marked
+        against them). Two refusals wait for that last check: a per-category
+        k table the page names by its digest that neither the saved defaults
+        nor the backtest's table file holds any more (_TableGone), and a model
+        file the page names by its fingerprint that neither the saved
+        defaults nor the models folder's list holds (_ModelGone), each raised
+        only when no other rule refuses the proposal. When the defaults
+        changed since the page was built (another save replaced the table or
+        model it named), the page cannot be shown again as it was, so the
+        trading page shows the saved values as they are (_home_page), with
+        the stale banner and one naming the table or the model; otherwise it
+        is refused (400), as a table file replaced by a new backtest since
+        the page was built is. Then, when the proposal turns model mode on,
+        for every action: the pin must be exactly an entry of the models
+        folder's list and its file must pass config.check_model_pin
+        (_model_refusal), else 409, with nothing saved or run and the nonce
+        not used, so the same page works again once the file is put right.
+        A proposal with model mode off is never checked, so turning model
+        mode off works even when the saved pin's file is gone. The server
+        reads the backtest's table file and the models folder's list once
+        each for the request, so the proposal, its own list check and any
+        page shown again see one of each (config.check_model_pin reads the
+        list once more for itself). Then, for "trade" and "dry_run": refused
+        while a run is blocked, "dry_run" while no defaults are saved, and
+        "trade" while the last real-money run needs attention and its box is
+        not ticked — every one of these before anything is saved. Only then is the nonce marked
         used. The saved file is written (the one write of it) only when the
         proposal changes something and the action is "save" or "trade": a
         save or a trade of unchanged settings keeps the file, its save time
@@ -5880,25 +6198,32 @@ class _App:
         # The backtest's latest per-category k table, read once for this
         # request, so the proposal's digest and any page shown again see one file
         latest = _backtest_table()
+        # The models folder's list, read once for this request too, so the
+        # proposal's fingerprint and the model check below see one list
+        models = _model_list()
         try:
             # A left-out field keeps the saved value, an outdated file's included
-            settings, source = _proposal(form, base, table_file=latest)
-        except _TableGone as exc:
+            settings, source = _proposal(form, base, table_file=latest, models=models)
+        except (_TableGone, _ModelGone) as exc:
             # The page named a per-category k table no longer saved nor the
-            # backtest's latest, and broke no other rule
+            # backtest's latest, or a model file neither saved nor listed,
+            # and broke no other rule
             if not stale:
                 return self._refuse(400, "These settings cannot be saved", str(exc))
-            # Another save replaced the defaults (and the table) the page was
-            # built on, so it cannot be shown again as it was: the trading
-            # page shows the defaults in force as they are, saying why, never
-            # the page's other values with per-category k switched under them
+            # Another save replaced the defaults (and the table or model) the
+            # page was built on, so it cannot be shown again as it was: the
+            # trading page shows the defaults in force as they are, saying
+            # why, never the page's other values with per-category k or model
+            # mode switched under them
+            what = "per-category k table" if isinstance(exc, _TableGone) else "model file"
+            banner = _TABLE_GONE_BANNER if isinstance(exc, _TableGone) else _MODEL_GONE_BANNER
             logging.warning("Refused a POST from a page built on other live defaults whose "
-                            "per-category k table is gone; showing the defaults in force: %s",
+                            "%s is gone; showing the defaults in force: %s", what,
                             _log_safe(str(exc)))
             return self._home_page(
                 409, current, outdated,
-                banner=f"{_STALE_BANNER} {_TABLE_GONE_BANNER.format(detail=exc.detail)}",
-                table_file=latest)
+                banner=f"{_STALE_BANNER} {banner.format(detail=exc.detail)}",
+                table_file=latest, models=models)
         except ValueError as exc:
             return self._refuse(400, "These settings cannot be saved", str(exc))
         if stale:
@@ -5907,6 +6232,18 @@ class _App:
             return _Response(409, self._render_confirm(current, settings=settings, source=source,
                                                        params=form, banner=_STALE_BANNER,
                                                        outdated=outdated, table_file=latest))
+        if settings.model is not None:
+            # A model is saved, traded or dry-run only while its file is
+            # exactly an entry of the list read for this request and passes
+            # config's check of a pinned file; nothing is saved or run, and
+            # the nonce stays unused, when it does not. Model mode off is
+            # never checked, so a proposal turning it off always goes ahead
+            refusal = _model_refusal(settings.model, models)
+            if refusal is not None:
+                return self._refuse(
+                    409, "This model cannot be used",
+                    f"The model {live_setting_text('model', settings.model)} cannot be used: "
+                    f"{refusal}. Nothing was saved or traded.")
         # Whether any toggle differs from the defaults in force (with none in
         # force, every one does)
         changes = any(changed for *_, changed in live_settings_changes(current, settings))
