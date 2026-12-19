@@ -1675,11 +1675,9 @@ class TestLiveSettingsFlags:
         assert model_held == ("tier floors off, spread band none, sell at off, min days to "
                               "maturity any, skip if closing within off, per-category k off")
         assert (f"Sets {model_held} for this run, before the other flags; a flag that gives "
-                "one of those another value is refused. For now model mode runs only in a "
-                "dev run or a production dry run (--dry-run): a real-money run in model mode "
-                "exits 2, whether the saved live defaults or this flag turn it on, and so does "
-                "a run whose model file is missing or refused (default: the saved live "
-                "defaults)") in out
+                "one of those another value is refused. A real-money run in model mode "
+                "trades real money at the model's chances; a run whose model file is missing "
+                "or refused exits 2 before any request (default: the saved live defaults)") in out
         assert "Turn model mode off this run, whatever the saved live defaults say" in out
         # Per-category k names the toggles a table needs, from the one
         # definition, in the "Live settings:" line's labels and words, and the
@@ -1876,18 +1874,16 @@ class TestLogLiveSettings:
         "category_k": (["--category-k", config.k_table_text(make_k_table())],
                        f"per-category k on (table {make_k_table().digest}, 1 category, "
                        "k 0.80-0.80) (default: off)"),
-        # A real-money run refuses model mode for now: the run exits 2 with
-        # this reason before any line is logged
         "model": (["--model", json.dumps(config.model_pin_to_json(make_model_pin()))],
-                  "model trading runs only as a dry run (--dry-run) until it is put into "
-                  "production (--model chose XGBoost xgboost-20261216T093000Z-1a2b3c4d.joblib): "
-                  "add --dry-run, or run without --model"),
+                  "model XGBoost (file xgboost-20261216T093000Z-1a2b3c4d.joblib, fingerprint "
+                  "1a2b3c4d\u2026) (default: off)"),
     }
     # Extra saved defaults a flag needs: a minimum of days needs a sell level,
     # a minimum price move and days to maturity need rebalancing on, and a
     # table needs the tier floors off (the pinned toggles hold every other
     # toggle it fixes at its value)
-    _SAVED_FOR_FIELD = {"sell_min_days": {"sell_at": 0.85},
+    _SAVED_FOR_FIELD = {"model": dict(config.MODEL_FIXED_TOGGLES),
+                        "sell_min_days": {"sell_at": 0.85},
                         "min_price_move": {"rebalance": True},
                         "rebalance_min_days_to_maturity": {"rebalance": True},
                         "category_k": {"tier_floors": False}}
@@ -1901,13 +1897,13 @@ class TestLogLiveSettings:
         argv, mark = self._ONE_FLAG_PER_FIELD[field]
         if field in self._SAVED_FOR_FIELD:
             _save_live_defaults(**self._SAVED_FOR_FIELD[field])
-        code = _prod_until_the_balance_gate(monkeypatch, argv, caplog)
         if field == "model":
-            # Refused before logging is set up: no line, no WARNING, the reason
-            # on the error stream
-            assert code == 2 and caplog.records == []
-            assert mark in capsys.readouterr().err
-            return
+            # The model loads without reading a file; the run reads candles
+            # through the real CandleReads, which reads nothing before scoring
+            monkeypatch.setattr(main, "model_live", SimpleNamespace(
+                load_pinned_model=_loaded_model, ModelLoadError=model_live.ModelLoadError,
+                CandleReads=model_live.CandleReads, scoring_hour=model_live.scoring_hour))
+        code = _prod_until_the_balance_gate(monkeypatch, argv, caplog)
         assert code == EXIT_SKIPPED_LOW_BALANCE
         (line,) = [r.getMessage() for r in caplog.records
                    if r.getMessage().startswith("Live settings: tier floors")]
@@ -14530,7 +14526,7 @@ def _other_toggles(target: LiveSettings) -> LiveSettings:
     mode off meets defaults with it off too, since defaults holding a model
     hold tier floors off and no table (config.MODEL_FIXED_TOGGLES), and a
     target that differs in both would hold a table, which holds tier floors
-    off too (TestModelModeIsRefused covers --no-model over a saved model). A
+    off too (TestModelModeLoads covers --no-model over a saved model). A
     target with a table, or a model, meets defaults with none.
 
     Args:
@@ -15034,7 +15030,7 @@ class TestLiveSettingsArgv:
 
     @pytest.mark.parametrize("name", ["model-mode-on",
                                       "model-mode-a-logit-rebalancing-with-exclusions"])
-    def test_a_model_is_spelled_last_and_main_refuses_it_with_real_money(
+    def test_a_model_is_spelled_last_and_main_loads_it(
             self, monkeypatch, capsys, name):
         # The pin's compact JSON after "=", one argument, read back by the one
         # strict reader as an equal pin
@@ -15043,21 +15039,15 @@ class TestLiveSettingsArgv:
         assert argv[-1] == ("--model=" + json.dumps(config.model_pin_to_json(target.model),
                                                     separators=(",", ":")))
         assert [flag for flag in argv if "model" in flag] == [argv[-1]]
-        # The real-money run that command starts exits 2 before anything is
-        # logged or read
+        # The real-money run that command starts, and its dry run, each trade
+        # the spelled settings with the model loaded
         config.save_live_defaults(_other_toggles(target), source="")
-        seen = _main_with(monkeypatch, ["--mode", "prod", *argv],
-                          model_live=_model_loader(lambda pin: pytest.fail("loaded")))
-        assert seen["code"] == 2 and "settings" not in seen
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert _model_refused("--model", target.model, saved=False) in " ".join(
-            capsys.readouterr().err.split())
-        # ... and its dry run trades the spelled settings with the model loaded
-        loaded = []
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--dry-run", *argv],
-                          model_live=_model_loader(loaded.append))
-        assert seen["code"] == EXIT_OK and seen["settings"] == target
-        assert loaded == [target.model] and seen["model"].pin == target.model
+        for dry in ([], ["--dry-run"]):
+            loaded = []
+            seen = _main_with(monkeypatch, ["--mode", "prod", *dry, *argv],
+                              model_live=_model_loader(loaded.append))
+            assert seen["code"] == EXIT_OK and seen["settings"] == target
+            assert loaded == [target.model] and seen["model"].pin == target.model
 
 
 def _pin_json(pin: config.ModelPin) -> str:
@@ -15097,48 +15087,14 @@ def _model_loader(on_load, *, refuse: str | None = None) -> SimpleNamespace:
     return SimpleNamespace(load_pinned_model=load, ModelLoadError=model_live.ModelLoadError)
 
 
-# The toggles model mode holds fixed, in the "Live settings:" line's words, as
-# the refusal of saved defaults in model mode names them
-_MODEL_HELD = ("tier floors off, spread band none, sell at off, min days to maturity any, "
-               "skip if closing within off, per-category k off")
-
-
-def _model_refused(chosen: str, pin: config.ModelPin, *, saved: bool) -> str:
-    """
-    The reason main() gives for refusing a real-money run in model mode.
-
-    Args:
-        chosen (str): What turned model mode on: "--model" or "the saved live defaults".
-        pin (config.ModelPin): The model.
-        saved (bool): Keyword-only. Whether the saved live defaults hold a
-            model: then the way out is saving new defaults, or --no-model,
-            which keeps the saved values model mode holds fixed; otherwise
-            it is running without --model.
-
-    Returns:
-        str: The reason, as the error stream shows it.
-    """
-    if not saved:
-        way_out = "add --dry-run, or run without --model"
-    else:
-        way_out = ("add --dry-run, or save new live defaults with model mode off on the "
-                   "dashboard's Trading tab, or run with --no-model"
-                   + (" in place of --model" if chosen == "--model" else "")
-                   + ", which turns model mode off for this run alone and keeps the saved "
-                   f"values model mode holds fixed ({_MODEL_HELD})")
-    return (f"model trading runs only as a dry run (--dry-run) until it is put into "
-            f"production ({chosen} chose {config.MODEL_NAMES[pin.kind]} {pin.file}): "
-            f"{way_out}")
-
-
 @pytest.mark.usefixtures("pinned_config_toggles")
-class TestModelModeIsRefused:
-    """A real-money run refuses model mode for now: main() exits 2 right
-    after the run's settings are resolved, before logging is set up, a model
-    is loaded, a client is built or a run mode starts, whether the saved live
-    defaults or --model turn it on, naming the model and the way out. A dev
-    run or a production dry run in model mode loads the pinned model there
-    (a file it refuses is exit 2, naming the problem) and hands it to the run.
+class TestModelModeLoads:
+    """Every run in model mode, real-money and scheduled runs included,
+    loads the pinned model right after the run's settings are resolved,
+    before logging is set up, a client is built or a run mode starts,
+    whether the saved live defaults or --model turn it on, and hands it to
+    the run; a file the loader refuses is exit 2, naming the problem, with
+    nothing logged or requested.
     --model lays the toggles model mode holds fixed
     (config.MODEL_FIXED_TOGGLES) over the saved defaults and keeps the rest;
     --no-model turns a saved model off."""
@@ -15157,26 +15113,10 @@ class TestModelModeIsRefused:
         monkeypatch.setattr(main, "_resolve_live_settings", spy)
         return resolved
 
-    def test_saved_defaults_with_a_model_exit_2_in_a_real_money_run(self, monkeypatch, capsys):
-        pin = make_model_pin()
-        saved = _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=pin)
-        assert saved.model == pin
-        resolved = self._resolved(monkeypatch)
-        seen = _main_with(monkeypatch, ["--mode", "prod"],
-                          model_live=_model_loader(lambda pin: pytest.fail("loaded")))
-        assert seen["code"] == 2
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert "settings" not in seen and "mode" not in seen
-        # The settings were read first: the saved model is what is refused
-        assert [settings.model for settings in resolved] == [pin]
-        # The way out names adding --dry-run and saving new defaults first, and
-        # what --no-model keeps
-        assert _model_refused("the saved live defaults", pin, saved=True) in " ".join(
-            capsys.readouterr().err.split())
-
-    @pytest.mark.parametrize("argv", [["--mode", "dev"], ["--mode", "prod", "--dry-run"],
+    @pytest.mark.parametrize("argv", [["--mode", "dev"], ["--mode", "prod"],
+                                      ["--mode", "prod", "--dry-run"],
                                       ["--mode", "dev", "--dry-run"]])
-    def test_a_dev_run_or_a_dry_run_loads_the_saved_model_and_hands_it_on(
+    def test_every_run_mode_loads_the_saved_model_and_hands_it_on(
             self, monkeypatch, argv):
         pin = make_model_pin()
         saved = _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=pin)
@@ -15186,12 +15126,12 @@ class TestModelModeIsRefused:
         assert seen["settings"] == saved and seen["model"].pin == pin
         assert loads == [pin]
 
-    def test_a_scheduled_run_over_saved_defaults_in_model_mode_exits_2(
+    def test_a_scheduled_run_over_saved_defaults_in_model_mode_trades_the_model(
             self, monkeypatch, tmp_path):
         # The scheduler starts main.py with exactly these arguments, pinned on
         # its source: no --dry-run and no model flag, so every scheduled run
-        # trades real money and saved defaults in model mode are exit 2,
-        # before logging, a model load, a client or a result file
+        # trades real money, and over saved defaults in model mode it loads
+        # the saved model and hands it to the run
         tree = ast.parse(inspect.getsource(scheduler.run_job))
         [spawn] = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                    and isinstance(node.func, ast.Attribute) and node.func.attr == "Popen"]
@@ -15202,11 +15142,11 @@ class TestModelModeIsRefused:
         pin = make_model_pin()
         _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=pin)
         result = tmp_path / "result.json"
+        loads = []
         seen = _main_with(monkeypatch, ["--mode", "prod", "--result-file", str(result)],
-                          model_live=_model_loader(lambda pin: pytest.fail("loaded")))
-        assert seen["code"] == 2
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert "settings" not in seen and not result.exists()
+                          model_live=_model_loader(loads.append))
+        assert seen["code"] == EXIT_OK and seen["mode"] == "prod"
+        assert loads == [pin] and seen["model"].pin == pin
 
     def test_the_model_is_loaded_before_logging_or_a_client(self, monkeypatch):
         _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
@@ -15224,7 +15164,8 @@ class TestModelModeIsRefused:
         pin = make_model_pin()
         assert order == [("load", pin), "logging", "client", ("run", pin)]
 
-    @pytest.mark.parametrize("argv", [["--mode", "dev"], ["--mode", "prod", "--dry-run"]])
+    @pytest.mark.parametrize("argv", [["--mode", "dev"], ["--mode", "prod"],
+                                      ["--mode", "prod", "--dry-run"]])
     def test_a_model_file_refused_is_exit_2_naming_the_problem(self, monkeypatch, capsys, argv):
         _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
         seen = _main_with(monkeypatch, argv, model_live=_model_loader(
@@ -15252,17 +15193,16 @@ class TestModelModeIsRefused:
                           model_live=_model_loader(lambda pin: pytest.fail("loaded")))
         assert seen["code"] == EXIT_OK and seen["model"] is None
 
-    def test_a_model_flag_over_saved_defaults_in_model_mode_names_their_way_out(
-            self, monkeypatch, capsys):
-        # Running without --model would still meet the saved model, so the
-        # reason gives the saved defaults' way out, --no-model in --model's place
-        _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
+    def test_a_model_flag_over_saved_defaults_in_model_mode_trades_the_flag_s_model(
+            self, monkeypatch):
+        saved = _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
         pin = make_model_pin("logit", "0f1e2d3c")
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--model", _pin_json(pin)])
-        assert seen["code"] == 2 and not seen["logging_set_up"] and "settings" not in seen
-        err = " ".join(capsys.readouterr().err.split())
-        assert _model_refused("--model", pin, saved=True) in err
-        assert "run with --no-model in place of --model" in err
+        loads = []
+        seen = _main_with(monkeypatch, ["--mode", "prod", "--model", _pin_json(pin)],
+                          model_live=_model_loader(loads.append))
+        assert seen["code"] == EXIT_OK and seen["reference"] == saved
+        assert seen["settings"] == dataclasses.replace(saved, model=pin)
+        assert loads == [pin] and seen["model"].pin == pin
 
     def test_no_model_turns_a_saved_model_off_and_keeps_the_rest(self, monkeypatch):
         pin = make_model_pin("random_forest", "abcdef01")
@@ -15281,7 +15221,7 @@ class TestModelModeIsRefused:
         assert f"| k {saved.interval_discount:g} (unused: model mode on) |" in (
             describe_live_settings(saved))
 
-    def test_the_model_flag_keeps_every_toggle_it_does_not_fix(self, monkeypatch, capsys):
+    def test_the_model_flag_keeps_every_toggle_it_does_not_fix(self, monkeypatch):
         # Saved defaults shaped like a real account's: tier floors off, band
         # 0.2-0.8, k 0.75, a 10% cap, rebalancing on with a 7-day wait, one
         # excluded category and a 7-day "Skip if closing within"
@@ -15299,13 +15239,12 @@ class TestModelModeIsRefused:
                 settings.exclude_categories, settings.interval_discount) == (
             0.10, True, 7, ("Sports",), 0.75)
         assert (settings.spread_band, settings.buy_min_days_to_close) == ((0.0, 1.0), None)
-        # ... and the run it would start exits 2, naming the flag
+        # ... and the real-money run it starts trades exactly those settings
         resolved = self._resolved(monkeypatch)
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--model", _pin_json(pin)])
-        assert seen["code"] == 2 and not seen["logging_set_up"]
-        assert resolved == [settings]
-        assert _model_refused("--model", pin, saved=False) in " ".join(
-            capsys.readouterr().err.split())
+        seen = _main_with(monkeypatch, ["--mode", "prod", "--model", _pin_json(pin)],
+                          model_live=_model_loader(lambda pin: None))
+        assert seen["code"] == EXIT_OK and seen["settings"] == settings
+        assert resolved == [settings] and seen["model"].pin == pin
 
     @pytest.mark.parametrize("flags, given, named", [
         (["--tier-floors"], "--tier-floors/--no-tier-floors", "tier_floors True"),
@@ -15349,24 +15288,18 @@ class TestModelModeIsRefused:
         assert seen["code"] == 2 and not seen["logging_set_up"]
         assert "not allowed with argument" in capsys.readouterr().err
 
-    def test_the_gate_is_one_check_right_after_the_settings_are_resolved(self):
-        # One check straight after the settings are read, refusing model mode
-        # in a real-money run with a usage error, so a later change can lift it
-        # when model trading is put into production; then the one load of the
-        # model, also a usage error when it fails. No other part of main()
-        # reads the model, and both come before logging, a client or a run
+    def test_the_load_is_one_step_right_after_the_settings_are_resolved(self):
+        # The one load of the model straight after the settings are read, a
+        # usage error when it fails, and no check that refuses model mode for
+        # a kind of run. No other part of main() reads the model, and it comes
+        # before logging, a client or a run
         tree = ast.parse(inspect.getsource(main.main))
         body = tree.body[0].body
         (at,) = [i for i, node in enumerate(body) if isinstance(node, ast.Assign)
                  and ast.unparse(node) == "settings, reference = "
                                           "_resolve_live_settings(args, parser)"]
-        gate = body[at + 1]
-        assert isinstance(gate, ast.If) and ast.unparse(gate.test) == (
-            "settings.model is not None and args.mode == 'prod' and (not args.dry_run)")
-        assert not gate.orelse
-        assert ast.unparse(gate.body[-1]).startswith("parser.error(")
-        assert ast.unparse(body[at + 2]) == "model = None"
-        load = body[at + 3]
+        assert ast.unparse(body[at + 1]) == "model = None"
+        load = body[at + 2]
         assert isinstance(load, ast.If) and ast.unparse(load.test) == "settings.model is not None"
         assert not load.orelse
         (attempt,) = load.body
@@ -15378,15 +15311,14 @@ class TestModelModeIsRefused:
         assert ast.unparse(handler.body[-1]).startswith("parser.error(")
         reads = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute)
                  and node.attr == "model" and ast.unparse(node.value) == "settings"]
-        # The gate's test and the reason's kind and file; the load's test and its pin
-        assert len(reads) == 5
-        assert all(gate.lineno <= node.lineno <= gate.end_lineno
-                   or load.lineno <= node.lineno <= load.end_lineno for node in reads)
-        # Both before logging is set up: nothing but the two checks between the
-        # settings and the first line that logs
+        # The load's test and its pin
+        assert len(reads) == 2
+        assert all(load.lineno <= node.lineno <= load.end_lineno for node in reads)
+        # Before logging is set up: nothing but the load between the settings
+        # and the first line that logs
         (logs,) = [i for i, node in enumerate(body)
                    if "_setup_logging(" in ast.unparse(node)]
-        assert logs == at + 4
+        assert logs == at + 3
 
 
 class _ModelStandIn:
@@ -15481,15 +15413,15 @@ _MODEL_MODE = {**config.MODEL_FIXED_TOGGLES, "model": make_model_pin()}
 
 
 @pytest.mark.usefixtures("pinned_config_toggles")
-class TestModelModeDryRuns:
-    """A production dry run in model mode prices every pair at the loaded
+class TestModelModeRuns:
+    """A production run in model mode prices every pair at the loaded
     model's chance: its Kelly trims ask a scorer (model_live.HeldScorer) for
     each held pair past its wait, and each priced pair to buy or add to is
     scored (model_live.score_pairs) after enrichment and before sizing, both
     on the run's one set of candle reads at its scoring hour. A pair the
     model does not score is not bought, added to or trimmed. At the chance
     the run's k gives each pair, it plans exactly what the same dry run at k
-    plans. A real-money run handed a model sends nothing."""
+    plans. A real-money run sends that trim and those buys."""
 
     def test_a_held_pair_is_trimmed_at_the_model_s_chance(self, monkeypatch, caplog):
         exchange = _trim_exchange(monkeypatch)
@@ -15606,14 +15538,25 @@ class TestModelModeDryRuns:
         assert not any(m.startswith(("Model score", "Model scoring"))
                        for m in _messages(caplog))
 
-    def test_a_real_money_run_handed_a_model_sends_nothing(self, monkeypatch, caplog):
-        exchange = _trim_exchange(monkeypatch)
-        monkeypatch.setattr(main, "model_live", _ModelStandIn())
-        with pytest.raises(ValueError, match="runs only as a dry run"):
-            _run_selling(exchange, monkeypatch, caplog, dry_run=False,
-                         loaded=_loaded_model(_MODEL_MODE["model"]), rebalance=True,
-                         **_MODEL_MODE)
-        assert exchange.events == []
+    def test_a_real_money_run_sends_the_trim_and_the_buys(self, monkeypatch, caplog):
+        exchange = _trim_exchange(monkeypatch, after=_AFTER_TRIM_BALANCE)
+        stand_in = _ModelStandIn(held={frozenset(_SELL_TICKERS): config.ModelScore(
+            p=0.5, row_quotes=_TRIM_ROW_QUOTES)}, chance=_at_k(0.75))
+        monkeypatch.setattr(main, "model_live", stand_in)
+        code, _seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=False,
+                                           loaded=_loaded_model(_MODEL_MODE["model"]),
+                                           rebalance=True, **_MODEL_MODE)
+        assert code == EXIT_OK, _messages(caplog)[-5:]
+        # The trim at the model's chance: the YES sold by an ask and the NO
+        # closed by a YES bid, reduce-only, before any buy
+        assert [(ticker, side) for ticker, side, _count, _tif in _sale_orders(exchange)] == [
+            (_TICKER_SELL_EARLY, "ask"), (_TICKER_SELL_LATE, "bid")]
+        assert stand_in.held_asked == [frozenset(_SELL_TICKERS)]
+        [record] = report.sales
+        assert record.kind == config.SALE_KIND_KELLY_TRIM and record.status != "simulated"
+        # ... and the scored pairs bought
+        _sales, buys = exchange.orders()
+        assert buys and stand_in.scored
 
     @pytest.mark.parametrize("model_on, handed, why", [
         (True, False, "no loaded model was handed in"),

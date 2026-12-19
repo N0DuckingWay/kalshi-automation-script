@@ -182,8 +182,9 @@ Notes:
     beside the kind that was not trained, and the run goes on with its exit
     code unchanged. --no-models hands the sweep None, which builds no model
     results; the Models page, built anyway, then says so. --dashboard-only
-    and --pair-data-only never train. A real-money run refuses model mode
-    (exit 2): nothing here reaches live trading.
+    and --pair-data-only never train. Nothing here reaches live trading: a
+    live run trades with a model file only once it is picked on the
+    dashboard's Trading tab and saved (or given to main.py with --model).
 
     --sell-workers N sets how many worker processes the dashboard simulates
     its Sell select in (default: one less than the CPU count, at most
@@ -2389,8 +2390,8 @@ def _build_parser() -> argparse.ArgumentParser:
              "failed training is one WARNING, and the backtest goes on: the Models page lists "
              "the reason each kind was not trained, and with --no-models it says there are "
              "no results (so a run given --no-models without --no-model-page replaces an "
-             "earlier Models page with that note). Backtest only: a real-money run refuses "
-             "model mode",
+             "earlier Models page with that note). Backtest only: live runs trade with a model "
+             "only once it is picked on the dashboard's Trading tab and saved",
     )
     parser.add_argument(
         "--dashboard-only", action="store_true",

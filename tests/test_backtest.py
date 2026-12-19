@@ -2691,7 +2691,7 @@ class TestModelTraining:
         assert config.MODEL_LAB_LOG_FILENAME in text
         assert f"{config.MODELS_DIRNAME}/" in text
         assert "A failed training is one WARNING" in text
-        assert "a real-money run refuses model mode" in text
+        assert "live runs trade with a model only once it is picked" in text
 
 
 # The real rebuild, kept before the cli fixture puts its stand-in in its place

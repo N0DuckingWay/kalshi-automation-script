@@ -48,10 +48,11 @@ Notes:
     saved: with none saved, or a saved file that is refused, every run exits 2
     (logged as "Job failed (exit 2)", and the slot is spent), and main() logs
     an ERROR saying so as soon as the daemon starts (_check_live_defaults).
-    Saved defaults in model mode are refused too: a real-money run refuses
-    model mode for now, so every scheduled run exits 2, and the daemon logs
-    an ERROR saying so at start, with a second one when the pinned model
-    file cannot be used (config.check_model_pin). To
+    Saved defaults in model mode are traded too: every scheduled run sizes,
+    adds to and trims each pair at the pinned model's chance of paying. The
+    daemon names the model on an INFO line at start, or logs an ERROR when
+    the pinned file cannot be used (config.check_model_pin), since every
+    run then exits 2 before any request. To
     change the run times, edit config.SCHEDULER_RUN_TIMES. The backtest does
     not follow them: it enters trades once a week, at config.SCHEDULED_RUN.
 
@@ -1828,15 +1829,14 @@ def _check_live_defaults() -> None:
     saved (the defaults server will not save over it).
 
     Saved defaults in model mode (a pinned model file in place of k) are
-    refused by every scheduled run for now, since each is a real-money run
-    and main.py runs model mode only as a dry run: one ERROR says so, naming
-    the model and the fix (save new defaults with model-based trading off on
-    the dashboard's Trading tab). Before it, when the pinned file cannot be
-    used (config.check_model_pin: missing, changed, not in the models
-    folder's list, or trained under other library versions), a second ERROR
-    names the problem and its fix (train the models again, then save the
-    defaults again on the Trading tab). Nothing is logged when a usable file
-    out of model mode is saved.
+    traded by every scheduled run, with real money: when the pinned file
+    cannot be used (config.check_model_pin: missing, changed, not in the
+    models folder's list, or trained under other library versions), every
+    run exits 2 before any request, and an ERROR names the problem and its
+    fix (train the models again and save the defaults again with the new
+    file on the Trading tab, or turn model-based trading off there);
+    otherwise an INFO line names the model the runs will trade with.
+    Nothing is logged when usable defaults out of model mode are saved.
 
     Returns:
         None
@@ -1887,14 +1887,13 @@ def _check_live_defaults() -> None:
                           "used (%s): every run in model mode will exit 2 until the models "
                           "are trained again (python3 -m kalshi_betting.model_lab, run in %s) "
                           "and the live defaults are saved again with the new file on the "
-                          "dashboard's Trading tab", saved.model.file, problem, PROJECT_ROOT)
-        # Every scheduled run trades real money, which main.py refuses in
-        # model mode for now (exit 2), whatever the file
-        logging.error("The saved live defaults turn model-based trading on (%s %s), which "
-                      "every real-money run refuses for now: every scheduled run will exit "
-                      "2 until new live defaults are saved with model-based trading off on "
-                      "the dashboard's Trading tab (./start_dashboard.sh)",
-                      MODEL_NAMES[saved.model.kind], saved.model.file)
+                          "dashboard's Trading tab, or model-based trading is turned off "
+                          "there", saved.model.file, problem, PROJECT_ROOT)
+            return
+        # Every scheduled run trades real money at this model's chances
+        logging.info("The saved live defaults turn model-based trading on: every scheduled "
+                     "run trades real money at the chances %s (%s) gives each pair",
+                     MODEL_NAMES[saved.model.kind], saved.model.file)
 
 
 def _setup_logging(log_path: pathlib.Path, *, console: bool = True) -> None:

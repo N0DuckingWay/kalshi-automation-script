@@ -47,8 +47,8 @@ Purpose:
     pair (seller._trim_one asks it, and runs the 2-cent test itself).
     Both build each row with build_row from one shared CandleReads, so a
     market is read once per run. main.py loads the model and calls both in
-    a dev run or a production dry run in model mode; a real-money run
-    refuses model mode (main.py exits 2), so no order is sized on a model.
+    every run in model mode, real-money runs included, so these scores size
+    real orders once model mode is saved.
 
 Dependencies:
     From the package it imports config (the pin check, the file and

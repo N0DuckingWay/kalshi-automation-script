@@ -1219,9 +1219,11 @@ class TestLowerSections:
         assert _headings(section) == ["The final model files"]
         lead = _notes(section)[0]
         assert "built the same way as each tested month's model" in lead
-        assert "does not trade with them" in lead
-        # Nothing trades with these files yet, so the page must not say any run does
-        assert "live" not in section.lower()
+        # A live run trades with a file only once it is picked on the Trading
+        # tab and saved: the page says so and names no file as traded
+        assert lead.endswith("A live run trades with one only once it is picked under Model "
+                             "on the dashboard's Trading tab and saved.")
+        assert "traded" not in section.lower()
 
     def test_the_kinds_with_no_results_are_always_listed(self, pages):
         for name, kinds in (("two", ["XGBoost", "Neural network"]),
