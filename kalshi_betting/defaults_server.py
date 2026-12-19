@@ -70,9 +70,9 @@ Purpose:
         after the checks Confirm and trade goes through, and a table with one
         row per scheduled run: its date, time and a short line per trade. A
         red line under the scheduler's state says when the saved model's
-        file may not be used; while a model is saved Start scheduler is
-        refused, since for now every scheduled run, like every real-money
-        run, refuses model mode, whatever the model.
+        file may not be used, and Start scheduler is then refused, since
+        every run it started would stop before any request; with a usable
+        model saved, every scheduled run trades real money at its forecasts.
       - /runs/<id> shows one run: while it runs, its progress and the end of
         its output; once it ends, its outcome, read from the result file the
         run wrote (main.py --result-file) and the exit code, with each pair
@@ -243,8 +243,9 @@ Notes:
     those checks, the page says why in red and its three buttons are
     placeholders. Dry run works in model mode: the run gets every toggle as
     a flag, the pin as --model=<its JSON>, and main.py sizes it with the
-    model's forecasts. Every real-money run still refuses model mode
-    (main.py exits 2), so Confirm and trade in model mode stops there. The dropdown bar's first two dropdowns
+    model's forecasts, and Confirm and trade in model mode trades real money
+    at them, as every scheduled run does while model mode is saved. The
+    dropdown bar's first two dropdowns
     turn model mode on or off (Model based trading: No or Yes) and pick the
     model file (Model: each kind's newest file in that list, then the saved
     model, marked "(saved)", and the proposal's own, each file other than
@@ -514,9 +515,9 @@ _SCHEDULER_MONEY_LINE = ("Start scheduler places real orders: it runs the live b
 # The red line under the scheduler's state when the saved defaults' model may
 # not be used ({words}: the model as the settings table names it; {why}: the
 # first check it fails, _model_refusal)
-_SCHEDULER_MODEL_UNUSABLE = ("The saved model {words} cannot be used: {why}. To trade at a "
-                             "fixed k, pick No under Model based trading on the Trading tab "
-                             "and save.")
+_SCHEDULER_MODEL_UNUSABLE = ("The saved model {words} cannot be used: {why}. Every scheduled "
+                             "run would stop before trading. Pick another model, or No under "
+                             "Model based trading, on the Trading tab and save.")
 # The query the page a Confirm and save that changed nothing is sent to:
 # /saved, saying nothing was written
 _UNCHANGED_QUERY = "unchanged=1"
@@ -1909,6 +1910,27 @@ def _model_named(text: str, current: LiveSettings | None,
         raise _ModelGone(text)
     [(kind, file)] = named
     return ModelPin(kind=kind, file=file, digest=text)
+
+
+def _saved_model_refusal(current: LiveSettings | None) -> str | None:
+    """
+    Say why the saved live defaults' model file may not be used, or None.
+
+    The Scheduler tab and its Start scheduler press check the saved model as
+    a save or a run checks it (_model_refusal), from one reading of the
+    models folder's list (_model_list): every scheduled run loads that file
+    and stops before any request when it cannot.
+
+    Args:
+        current (LiveSettings | None): The live defaults in force, or None.
+
+    Returns:
+        str | None: The first check the file fails, in plain words; None
+            when it passes, or when no defaults or no model are saved.
+    """
+    if current is None or current.model is None:
+        return None
+    return _model_refusal(current.model, _model_list())
 
 
 def _model_refusal(pin: ModelPin, models: tuple[ModelEntry, ...]) -> str | None:
@@ -6121,9 +6143,8 @@ class _App:
         values, where one Confirm and save replaces the file. A saved model
         (LiveSettings.model) is carried as its fingerprint, so live defaults
         in force that turn model mode on reach this page only when something
-        else in them cannot be carried; every real-money run refuses model
-        mode (main.py exits 2), so for them the page says that, rather than
-        that live runs still use them.
+        else in them cannot be carried; live runs still trade them as saved,
+        model mode included.
 
         Args:
             outdated (LiveDefaultsOutdated | None): The refusal of a file an
@@ -6141,15 +6162,7 @@ class _App:
                         "the trading page: %s", _log_safe(why))
         path = html.escape(str(config.LIVE_DEFAULTS_FILE.absolute()))
         seed = html.escape("/confirm?" + _seed_query())
-        if outdated is None and current is not None and current.model is not None:
-            # Every real-money run refuses model mode, so these defaults trade
-            # nothing; what cannot be carried is something else in them
-            state = ("The live defaults in force turn model-based trading on, which every "
-                     "real-money run refuses for now (each exits with code 2 before reading any "
-                     "market), "
-                     "and they hold something this trading page cannot carry as it is: "
-                     f"{html.escape(why)}.")
-        elif outdated is None:
+        if outdated is None:
             state = ("The live defaults in force hold something this trading page cannot carry "
                      f"as it is: {html.escape(why)}. Every live run still uses them as saved, "
                      "but this page cannot dry-run, save or trade them unchanged.")
@@ -6595,7 +6608,8 @@ class _App:
         """
         return self._scheduler is not None and self._scheduler.poll() is None
 
-    def _scheduler_blocker(self, current: LiveSettings | None) -> _Notice | None:
+    def _scheduler_blocker(self, current: LiveSettings | None,
+                           model_refusal: str | None) -> _Notice | None:
         """
         Say why a scheduler cannot be started now, or None when it can.
 
@@ -6603,11 +6617,14 @@ class _App:
         scheduler already running (this server's own, or any holding the
         machine's scheduler lock) blocks a second; with no live defaults
         saved every run it made would refuse to start; and with saved
-        defaults in model mode every run it made would exit 2, since a
-        real-money run refuses model mode for now.
+        defaults in model mode whose model file may not be used every run it
+        made would exit 2 before any request.
 
         Args:
             current (LiveSettings | None): The live defaults in force.
+            model_refusal (str | None): Why the saved model's file may not be
+                used (_saved_model_refusal), or None when it may, or none is
+                saved.
 
         Returns:
             _Notice | None: The reason, or None.
@@ -6618,10 +6635,10 @@ class _App:
             text = "A scheduler is already running"
         elif current is None:
             text = "Save the live defaults first, in the Trading tab"
-        elif current.model is not None:
-            text = ("The saved live defaults turn model-based trading on, which every "
-                    "scheduled run refuses for now (each exits with code 2): save new live "
-                    "defaults with model-based trading off first, in the Trading tab")
+        elif model_refusal is not None:
+            text = ("The saved model file cannot be used, so every scheduled run would stop "
+                    "before trading: pick another model, or No under Model based trading, "
+                    "in the Trading tab and save")
         else:
             return None
         return _Notice(text, html.escape(text))
@@ -6657,10 +6674,10 @@ class _App:
         red line when the live defaults in force hold a model whose file may
         not be used (_model_refusal: not exactly an entry of the models
         folder's list, read once for the page, or refused by
-        config.check_model_pin). Start scheduler itself is offered only with
-        no model saved (_scheduler_blocker), since every scheduled run
-        refuses model mode for now, whatever the model; the red line names
-        what is wrong with the model's file on top of that.
+        config.check_model_pin). Start scheduler is then refused
+        (_scheduler_blocker), since every run it started would stop before
+        trading; with a usable model saved it is offered, and every
+        scheduled run trades real money at that model's forecasts.
 
         Args:
             current (LiveSettings | None): The live defaults in force.
@@ -6672,7 +6689,10 @@ class _App:
             str: The HTML page.
         """
         alive = self._own_scheduler_alive() or run_lock.scheduler_held()
-        blocker = self._scheduler_blocker(current)
+        # The saved model is checked as a save or a run checks it, from one
+        # reading of the models folder's list for this page
+        refusal = _saved_model_refusal(current)
+        blocker = self._scheduler_blocker(current, refusal)
         attention = self._attention()
         slot = _Slot("Start scheduler", "start-scheduler", "start",
                      None if blocker is None else blocker.html)
@@ -6699,13 +6719,9 @@ class _App:
         if outdated is not None:
             parts.append(_outdated_notice_html(outdated))
         parts.append(self._scheduler_status_html(alive))
-        if current is not None and current.model is not None:
-            # The saved model is checked as a save or a run checks it, from
-            # one reading of the models folder's list for this page
-            refusal = _model_refusal(current.model, _model_list())
-            if refusal is not None:
-                parts.append("<p class=\"banner\">" + html.escape(_SCHEDULER_MODEL_UNUSABLE.format(
-                    words=live_setting_text("model", current.model), why=refusal)) + "</p>")
+        if refusal is not None:
+            parts.append("<p class=\"banner\">" + html.escape(_SCHEDULER_MODEL_UNUSABLE.format(
+                words=live_setting_text("model", current.model), why=refusal)) + "</p>")
         parts += ["\n".join(form), "<h2>Runs</h2>", _scheduled_table(alive=alive)]
         return _page("Scheduler", "\n".join(parts),
                      scripts=(_CONFIRM_JS,) if blocker is None else (),
@@ -6764,7 +6780,7 @@ class _App:
         if _fingerprint(current, None) != posted_fingerprint:
             return _Response(409, self._render_scheduler(
                 current, banner=_STALE_BANNER, outdated=None))
-        blocker = self._scheduler_blocker(current)
+        blocker = self._scheduler_blocker(current, _saved_model_refusal(current))
         if blocker is not None:
             return self._refuse(409, "Not started", f"{blocker.text}. Nothing was started.")
         if not acked and self._attention() is not None:

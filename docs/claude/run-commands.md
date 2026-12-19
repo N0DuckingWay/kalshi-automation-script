@@ -235,15 +235,12 @@ python3 -m kalshi_betting.main --mode prod --dry-run --no-category-k
 # that is not such a pin exits 2). It sets the six toggles config.MODEL_FIXED_TOGGLES holds fixed
 # (tier floors off, spread band 0-1, no sell level or minimum of days, "Skip if closing within"
 # off, per-category k off) before the other flags, and a flag that gives one of those another
-# value exits 2 naming it. For now model mode runs only as a dry run: a real-money run with
-# --model, or with saved defaults in model mode, exits 2 before logging or any request, naming
-# the model and the way out (add --dry-run; or without --model, the run trades the saved
-# defaults; with saved defaults in model mode, save new ones on the dashboard's Trading tab, or
-# pass --no-model, which turns the saved model off for this run and keeps the saved values
-# model mode holds fixed). A dev run or a production dry run in model mode loads the model
-# file before logging or any request (exit 2 naming the problem when it is missing, changed or
-# refused), scores each priced pair with it and, in a production dry run, each held pair a
-# Kelly trim looks at, and logs one line per pair scored and a summary. A shorter start of the two flags that another flag shares (--mo or --mod, which also
+# value exits 2 naming it. Without --dry-run a production run in model mode trades real
+# money, the scheduled runs included while model mode is saved; --no-model turns a saved
+# model off for one run and keeps the saved values model mode holds fixed. Every run in model
+# mode loads the model file before logging or any request (exit 2 naming the problem when it
+# is missing, changed or refused), scores each priced pair with it and, in a production run,
+# each held pair a Kelly trim looks at, and logs one line per pair scored and a summary. A shorter start of the two flags that another flag shares (--mo or --mod, which also
 # start --mode, or --no-m, which also starts --no-min-price-move) exits 2 as ambiguous
 python3 -m kalshi_betting.main --mode prod --dry-run --model '<the pin JSON>'
 python3 -m kalshi_betting.main --mode prod --dry-run --no-model
@@ -607,8 +604,8 @@ python3 -m kalshi_betting.model_lab --db pair_data.sqlite --out models
 # (config.check_model_pin: still the bytes the manifest lists, trained under the library
 # versions installed now) as a ready --model='{"kind": ..., "file": ..., "digest": ...}'
 # argument, or say why that kind has none. Trains nothing; takes neither --db nor --out (exit
-# 2). Exits 0 when some kind has one and 1 when none has. Model mode runs only as a dry run
-# for now (a real-money run in model mode exits 2), so the argument trades nothing yet
+# 2). Exits 0 when some kind has one and 1 when none has. The argument trades real money in
+# a production run without --dry-run
 python3 -m kalshi_betting.model_lab --show-pins
 
 # Rebuild the Data page (eda_dashboard.html: what backtest_cache/ holds, price calibration,

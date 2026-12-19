@@ -1306,8 +1306,8 @@ class CandidatePair:
             _candidate_pair, the model's forecast for the pair that day),
             and so does the live scorer of priced pairs
             (model_live.score_pairs), only for a pair that passes all its
-            tests (a dev run or a production dry run in model mode; a
-            real-money run refuses model mode). Enrichment and compute_trade copy it
+            tests (any live run in model mode, real-money runs included).
+            Enrichment and compute_trade copy it
             through dc_replace, so it reaches spec.pair.
         top_asks (tuple | None): The four asks at the tops of the two order
             books enrichment read, in dollars, in this order: market A's

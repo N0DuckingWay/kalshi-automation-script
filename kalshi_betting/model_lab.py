@@ -27,8 +27,8 @@ Purpose:
     calibration split and every range count groups. A final model of each
     kind is then built the same way from every pair known by the day after
     the last day of data: the file a live run in model mode would name by
-    its pin (only a dev run or a production dry run takes model mode for
-    now; a real-money run refuses it).
+    its pin, real-money runs included, once it is picked on the dashboard's
+    Trading tab and saved.
 
     train() runs it all and returns a TrainingRun, which holds the parts of
     the backtester's ModelResults training can fill (the hourly first-buy
@@ -58,8 +58,8 @@ Purpose:
     each kind, the newest final model in config.MODELS_DIR that passes
     config.check_model_pin, as a ready
     --model='{"kind": ..., "file": ..., "digest": ...}' argument for
-    main.py (only a dev run or a production dry run takes model mode for
-    now).
+    main.py, which trades real money in a production run without
+    --dry-run.
 
 Dependencies:
     From the package it imports config (the training constants, the model
@@ -3272,8 +3272,8 @@ def _show_pins() -> int:
     passes. That one is printed as a ready main.py argument,
     --model='<config.model_pin_to_json's object as JSON>'. A kind with no
     file that passes is named, with what is wrong with its newest file. A
-    last line says that model mode runs only as a dry run for now, so the
-    arguments trade nothing yet.
+    last line says that such an argument trades real money in a production
+    run, and how to try it with no orders.
 
     Returns:
         int: 0 when at least one kind has a file that passes, else 1.
@@ -3305,8 +3305,9 @@ def _show_pins() -> int:
                 newest_problem = problem
         else:
             print(f"{name}: none passes the model check (the newest: {newest_problem})")
-    print("Model mode runs only as a dry run for now (main.py --mode prod with --model exits 2 "
-          "unless --dry-run is given), so these arguments trade nothing yet.")
+    print("Model mode trades real money: main.py --mode prod with one of these --model "
+          "arguments sends real orders sized at that model's forecasts. Add --dry-run to "
+          "try one with no orders.")
     return 0 if found else 1
 
 

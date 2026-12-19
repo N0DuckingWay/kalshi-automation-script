@@ -332,7 +332,8 @@ FINAL_HEADING = "The final model files"
 FINAL_NONE = "No final model file was built."
 FINAL_LEAD = ("A final model file is built the same way as each tested month's model, but at "
               "the latest date (the last day of data) instead of the start of a month. This "
-              "page lists the files; it does not trade with them.")
+              "page lists the files. A live run trades with one only once it is picked under "
+              "Model on the dashboard's Trading tab and saved.")
 FINAL_HEADERS = ("Model", "File", "Trained (UTC)", "Data through")
 NOT_TRAINED_HEADING = "Models with no results"
 NOT_TRAINED_LEAD = "These kinds of model have no results on this page, for the reason shown."

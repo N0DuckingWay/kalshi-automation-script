@@ -2170,11 +2170,10 @@ class TestHome:
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
         assert starter.calls == []
 
-    def test_saved_model_defaults_a_link_cannot_carry_say_every_run_refuses_them(self):
+    def test_saved_model_defaults_a_link_cannot_carry_say_live_runs_still_use_them(self):
         # Saved defaults in model mode that hold something else a link cannot
-        # carry (here a name with two spaces in a row) get no buttons; and
-        # every real-money run refuses model mode (main.py exits 2), so the page
-        # must not say live runs still use them
+        # carry (here a name with two spaces in a row) get no buttons; live
+        # runs trade them as saved, model mode included, and the page says so
         saved = _save(replace(_BASE_SETTINGS, **config.MODEL_FIXED_TOGGLES,
                               model=make_model_pin(),
                               exclude_categories=("Climate  and Weather",)))
@@ -2183,12 +2182,10 @@ class TestHome:
         response = _get(_app(start_process=starter), "/confirm")
         self._uncarried(response)
         text = " ".join(html.unescape(response.body).split())
-        assert ("The live defaults in force turn model-based trading on, which every "
-                "real-money run refuses for now (each exits with code 2 before reading any "
-                "market), and they "
-                "hold something this trading page cannot carry as it is: exclude_category "
-                "must not hold two spaces in a row") in text
-        assert "still uses them" not in text
+        assert ("The live defaults in force hold something this trading page cannot carry "
+                "as it is: exclude_category must not hold two spaces in a row, got ") in text
+        assert "Every live run still uses them as saved" in text
+        assert "refuses for now" not in text and "model-based trading on" not in text
         # Nothing was written or started
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
         assert config.read_saved_live_defaults() == saved
@@ -7833,8 +7830,7 @@ class TestModelConfirmation:
         # bar picked Yes over saved defaults with model mode off: Dry run
         # starts main.py with every toggle as a flag and the pin as
         # --model=<JSON>, and main.py's parser reads back exactly the
-        # settings, over a saved file holding the same ones (main.py then
-        # refuses model mode for itself, exit 2)
+        # settings, over a saved file holding the same ones
         from kalshi_betting import main
 
         _write_model()
@@ -7886,14 +7882,18 @@ class TestModelConfirmation:
         reads.clear()
         body = _get(app, "/scheduler").body
         assert "cannot be used" not in body and len(reads) == 2
-        # Its file gone: the red line right under the scheduler's state; Start
-        # scheduler is refused whenever a model is saved (_scheduler_blocker),
-        # good file or not
+        # A good model: Start scheduler is offered, and every scheduled run
+        # trades real money at its forecasts
+        assert 'id="start-scheduler"' in body
+        # Its file gone: the red line right under the scheduler's state, and
+        # Start scheduler refused (_scheduler_blocker)
         (config.MODELS_DIR / _PIN.file).unlink()
         why = config.check_model_pin(_PIN)
         line = html.escape(defaults_server._SCHEDULER_MODEL_UNUSABLE.format(
             words=config.live_setting_text("model", _PIN), why=why))
-        assert line.endswith("on the Trading tab and save.")
+        assert line.endswith("Every scheduled run would stop before trading. Pick another "
+                             "model, or No under Model based trading, on the Trading tab and "
+                             "save.")
         reads.clear()
         body = _get(app, "/scheduler").body
         # The page's one read; config.check_model_pin stops at the missing
@@ -7902,7 +7902,8 @@ class TestModelConfirmation:
         assert ("<p><strong>The scheduler is not running.</strong></p>\n"
                 f"<p class=\"banner\">{line}</p>") in body
         assert 'id="start-scheduler"' not in body
-        assert "turn model-based trading on, which every scheduled run refuses" in body
+        assert ("The saved model file cannot be used, so every scheduled run would stop "
+                "before trading") in html.unescape(body)
         # Shown while a scheduler runs too
         with _scheduler_running("2026-12-18T21:00:00Z"):
             running = _get(app, "/scheduler").body
@@ -12643,10 +12644,24 @@ class TestScheduler:
         assert _post(app, self._fields(page), target="/scheduler").status == 409
         assert calls == []
 
-    def test_saved_defaults_in_model_mode_start_no_scheduler(self):
-        # Every run the scheduler starts trades real money, which main.py
-        # refuses in model mode for now (exit 2), so the page offers no button
-        # and a post starts nothing
+    def test_saved_defaults_in_model_mode_start_a_scheduler_while_the_model_can_be_used(self):
+        # Every run the scheduler starts trades real money at the saved model's
+        # forecasts: with a usable file the button starts one, and the page
+        # names the model in the saved defaults it shows
+        pin = _write_model()
+        config.save_live_defaults(replace(config.LIVE_DEFAULTS_SEED,
+                                          **config.MODEL_FIXED_TOGGLES, model=pin), source="")
+        calls = []
+        app = _app(start_process=self._starter(calls))
+        page = _get(app, "/scheduler").body
+        assert 'id="start-scheduler"' in page and "cannot be used" not in page
+        assert html.escape(config.live_setting_text("model", pin)) in page
+        answer = _post(app, self._fields(page), target="/scheduler")
+        assert answer.status == 303 and len(calls) == 1
+
+    def test_saved_defaults_whose_model_cannot_be_used_start_no_scheduler(self):
+        # A pin no file backs: every run would exit 2 before any request, so
+        # the page offers no button and a post starts nothing
         config.save_live_defaults(replace(config.LIVE_DEFAULTS_SEED,
                                           **config.MODEL_FIXED_TOGGLES,
                                           model=make_model_pin()), source="")
@@ -12654,9 +12669,9 @@ class TestScheduler:
         app = _app(start_process=self._starter(calls))
         page = _get(app, "/scheduler").body
         text = " ".join(html.unescape(page).split())
-        assert ("The saved live defaults turn model-based trading on, which every scheduled "
-                "run refuses for now (each exits with code 2): save new live defaults with "
-                "model-based trading off first, in the Trading tab") in text
+        assert ("The saved model file cannot be used, so every scheduled run would stop "
+                "before trading: pick another model, or No under Model based trading, in the "
+                "Trading tab and save") in text
         assert 'id="start-scheduler"' not in page
         answer = _post(app, self._fields(page), target="/scheduler")
         assert answer.status == 409 and "Nothing was started." in html.unescape(answer.body)

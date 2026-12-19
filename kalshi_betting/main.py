@@ -52,14 +52,13 @@ Purpose:
     anything; it never falls back to config.py's values. The scheduler passes
     no toggle flags. Between finding pairs and pricing them,
     _filter_by_category trims the list. Model mode (LiveSettings.model, from
-    the saved live defaults or --model) runs only in a dev run or a
-    production dry run for now: main() refuses a real-money run in model
-    mode (exit 2) right after the settings are resolved, before logging or
-    any request, and otherwise loads the pinned model file there
-    (model_live.load_pinned_model; a file it refuses is exit 2 too). In
-    model mode each priced pair is scored with the model
+    the saved live defaults or --model) runs in every run mode, real-money
+    runs and scheduled runs included: main() loads the pinned model file
+    right after the settings are resolved, before logging or any request
+    (model_live.load_pinned_model; a file it refuses is exit 2, and nothing
+    is traded). In model mode each priced pair is scored with the model
     (model_live.score_pairs) and sized at its chance of paying, a pair it
-    does not score is not bought, and a production dry run hands its Kelly
+    does not score is not bought, and a production run hands its Kelly
     trims a scorer for each held pair (model_live.HeldScorer); both read
     each market's hourly candles at most once, at one scoring hour per run.
 
@@ -217,7 +216,6 @@ from .config import (
     LIVE_PEAK_RSS_WARN_MIB,
     MIN_BALANCE_CENTS,
     MODEL_FIXED_TOGGLES,
-    MODEL_NAMES,
     PRICE_MOVE_STEP_CENTS,
     PROJECT_ROOT,
     REBALANCE_MATURITY_DAYS,
@@ -903,26 +901,23 @@ def _value_after_sales(cash_cents: int, positions_value_cents: int | None,
     return checked_value_cents, portfolio_value_cents
 
 
-def _check_run_model(settings: LiveSettings, model, *, real_money: bool) -> None:
+def _check_run_model(settings: LiveSettings, model) -> None:
     """
     Refuse a run handed a loaded model that does not match its settings, before any request.
 
     _run_dev and _run_prod call it first. main() loads the model a run's
     settings name (model_live.load_pinned_model) and hands it in; a run in
-    model mode with no loaded model, a loaded model with model mode off, a
-    model whose pin is not the settings' pin, or a real-money run handed a
-    model is a mistake in the caller, so it raises rather than run at the
-    wrong chance or none.
+    model mode with no loaded model, a loaded model with model mode off, or
+    a model whose pin is not the settings' pin is a mistake in the caller,
+    so it raises rather than run, real money included, at the wrong chance
+    or none.
 
     Args:
         settings (LiveSettings): The run's settings.
         model (model_live.LoadedModel | None): The loaded model; None out of model mode.
-        real_money (bool): Keyword-only. Whether the run may send orders (a
-            production run without --dry-run).
 
     Raises:
-        ValueError: When the model and the settings disagree, or a real-money
-            run is handed a model.
+        ValueError: When the model and the settings disagree.
     """
     if settings.model is None and model is not None:
         raise ValueError("a loaded model was handed in while model mode is off")
@@ -932,9 +927,6 @@ def _check_run_model(settings: LiveSettings, model, *, real_money: bool) -> None
     if model is not None and model.pin != settings.model:
         raise ValueError(f"the loaded model ({model.pin.file}) is not the one the run's "
                          f"settings name ({settings.model.file})")
-    if model is not None and real_money:
-        raise ValueError("model trading runs only as a dry run (--dry-run) until it is put "
-                         "into production")
 
 
 def _log_model_scores(score_report, portfolio: list, settings: LiveSettings) -> None:
@@ -1891,9 +1883,8 @@ def _model_held_text() -> str:
     """
     Name each toggle model mode holds fixed, with its value, as the "Live settings:" line does.
 
-    --model's help names them, and so does main()'s refusal of a run whose
-    saved live defaults turn model mode on, since --no-model turns model
-    mode off for one run but keeps those saved values.
+    --model's help names them, since that flag sets them for the run
+    before the other flags.
 
     Returns:
         str: E.g. "tier floors off, spread band none, ..." for
@@ -1940,9 +1931,7 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     them, so the saved size cap, rebalance settings and exclusions carry
     over, and a flag whose value differs from a fixed one is refused by
     LiveSettings, naming each. --interval-discount is kept but unused in
-    model mode. --no-model turns model mode off. main() then refuses a
-    real-money run whose settings hold a model, saved or given (exit 2):
-    model mode runs only as a dev run or a production dry run for now. A
+    model mode. --no-model turns model mode off. A
     saved file an older version wrote
     (holding add_to_held_pairs, trim_to_kelly, trim_min_rise, categories,
     tags or same_title_size_cap) is refused too, with the remedy: save it again through the defaults server,
@@ -2150,9 +2139,7 @@ def _log_live_settings(settings: LiveSettings, reference: LiveSettings, *,
     neither side has a per-category k table, and otherwise the k a held pair
     is trimmed at, cell by cell, naming turning the table off for pairs whose
     series has no Kalshi category; turning model mode on or off, or a change
-    of model, has a sentence of its own, though main() refuses a real-money
-    run whose settings hold a model, the only run that WARNs, before this is
-    called).
+    of model, has a sentence of its own).
     Resolves neither object itself (TestLiveSettingsReachEverySite).
 
     Args:
@@ -2239,7 +2226,7 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     settings = live_settings() if settings is None else settings
     reference = settings if reference is None else reference
     # Before any request: the model, if any, is the one the settings name
-    _check_run_model(settings, model, real_money=False)
+    _check_run_model(settings, model)
     # The run's start, whose scoring hour every model score reads
     started = datetime.now(UTC)
     sandbox_balance_cents = int(args.sandbox_balance * 100)
@@ -2516,9 +2503,8 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     added to or trimmed (nor sold by the take-profit rule, whose sell level
     per-category k holds off, listing or not).
 
-    In model mode (a dry run only: a real-money run in model mode is
-    refused by main() and again here) every pair is priced at the loaded
-    model's chance of paying instead of a k. Its Kelly trims get a scorer
+    In model mode, real money or dry run alike, every pair is priced at
+    the loaded model's chance of paying instead of a k. Its Kelly trims get a scorer
     for each held pair (model_live.HeldScorer), asked only for a pair past
     its own wait; each priced pair to buy or add to is scored after
     enrichment and before sizing (model_live.score_pairs), and a pair it
@@ -2550,8 +2536,7 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
 
     Raises:
         ValueError: When settings is None and a config.py toggle is invalid,
-            or the model and the settings disagree, or a real-money run is
-            handed a model (_check_run_model).
+            or the model and the settings disagree (_check_run_model).
     """
     # What the run did, for main.py --result-file; without it nothing reads this one
     report = RunReport(dry_run=args.dry_run, started_at=datetime.now(UTC)) if report is None else report
@@ -2560,7 +2545,7 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     reference = settings if reference is None else reference
     # Before any request: the model, if any, is the one the settings name, and
     # never in a run that sends orders
-    _check_run_model(settings, model, real_money=not args.dry_run)
+    _check_run_model(settings, model)
     # The run's start, whose scoring hour every model score reads
     started = datetime.now(UTC)
     # In model mode, the run's one set of candle reads, at that scoring hour,
@@ -3565,11 +3550,9 @@ def _build_parser() -> argparse.ArgumentParser:
              "bytes), in one argument (quote it in a shell). Text that is not such a pin is "
              "refused. Sets " + _model_held_text() + " for this run, before the other "
              "flags; a flag that gives "
-             "one of those another value is refused. For now model mode runs only in a "
-             "dev run or a production dry run (--dry-run): a real-money run in model mode "
-             "exits 2, whether the saved live defaults or this flag turn it on, and so does "
-             "a run whose model file is missing or refused (default: the saved live "
-             "defaults)",
+             "one of those another value is refused. A real-money run in model mode "
+             "trades real money at the model's chances; a run whose model file is missing "
+             "or refused exits 2 before any request (default: the saved live defaults)",
     )
     model.add_argument(
         "--no-model", action="store_true", default=None,
@@ -3633,14 +3616,12 @@ def main() -> None:
     config.ORDER_API_VERSION is not "v2" (config.order_api_version_error),
     checks --max-horizon-days, resolves the run's settings and the saved live
     defaults they were built from (_resolve_live_settings: with no defaults
-    saved, a refused file or a bad flag it exits 2), exits 2 when those
+    saved, a refused file or a bad flag it exits 2), and, when those
     settings hold a model (model mode, from the saved live defaults or
-    --model) in a real-money run (prod without --dry-run), naming the model
-    and the remedy, and otherwise, in model mode, loads the pinned model
-    file (model_live.load_pinned_model), exiting 2 naming the problem when
-    it refuses the file — all before logging is configured or any request
-    is made — then configures logging, builds the
-    Kalshi client and runs _run_dev (sandbox simulation) or _run_prod (real
+    --model), loads the pinned model file (model_live.load_pinned_model),
+    exiting 2 naming the problem when it refuses the file — all before
+    logging is configured or any request is made — then configures
+    logging, builds the Kalshi client and runs _run_dev (sandbox simulation) or _run_prod (real
     trading). Once logging is configured it WARNs when --max-horizon-days is
     at or below the run's "Skip if closing within" days (below, no market can
     pass both; at equal, next to none can), and runs on. Ends with sys.exit()
@@ -3682,8 +3663,8 @@ def main() -> None:
     and a one-line error (_http.api_error_summary) when an exception stops
     it, which still propagates — before the handler is removed and the lock
     released. A usage error that exits 2 before logging is configured (a bad
-    flag, no or refused saved live defaults, model mode in a real-money run,
-    a model file refused, a non-v2 order path) and a kill signal leave no
+    flag, no or refused saved live defaults, a model file refused, a non-v2
+    order path) and a kill signal leave no
     file, so a caller reads the exit code first. Neither
     filling nor writing it changes the exit code.
 
@@ -3715,31 +3696,10 @@ def main() -> None:
     # Read and validated BEFORE logging is configured: no saved live defaults,
     # a refused file or a bad flag exits 2 with nothing logged or requested
     settings, reference = _resolve_live_settings(args, parser)
-    if settings.model is not None and args.mode == "prod" and not args.dry_run:
-        # Model mode trades no real money yet: a real-money run in model mode
-        # exits 2 here, before logging, the lock, a client or any request,
-        # with a reason the dashboard's Run tab shows. A dev run or a
-        # production dry run in model mode goes on
-        chosen = ("--model" if getattr(args, "model", None) is not None
-                  else "the saved live defaults")
-        if reference.model is None:
-            # Only the flag turned it on: the run without it trades the saved defaults
-            way_out = "add --dry-run, or run without --model"
-        else:
-            # The saved defaults turn it on. --no-model turns it off for one run
-            # but keeps every other saved value, the ones model mode held fixed
-            # included, which nobody chose for a run at k
-            way_out = ("add --dry-run, or save new live defaults with model mode off on the "
-                       "dashboard's Trading tab, or run with --no-model"
-                       + (" in place of --model" if chosen == "--model" else "")
-                       + ", which turns model mode off for this run alone and keeps the "
-                       f"saved values model mode holds fixed ({_model_held_text()})")
-        parser.error(f"model trading runs only as a dry run (--dry-run) until it is put "
-                     f"into production ({chosen} chose {MODEL_NAMES[settings.model.kind]} "
-                     f"{settings.model.file}): {way_out}")
-    # Model mode in a dev run or a production dry run: the pinned model file,
+    # Model mode (any run mode, real money included): the pinned model file,
     # loaded and checked before logging, the lock, a client or any request,
-    # so a missing, changed or refused file is exit 2 naming the problem
+    # so a missing, changed or refused file is exit 2 naming the problem and
+    # nothing is traded
     model = None
     if settings.model is not None:
         try:

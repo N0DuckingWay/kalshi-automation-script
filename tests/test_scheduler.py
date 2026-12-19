@@ -1253,8 +1253,9 @@ class TestStartupCatchUp:
 
 class TestCheckLiveDefaults:
     """_check_live_defaults: at daemon start, one ERROR when every scheduled run
-    would exit 2 for want of usable saved live defaults, naming the fix; nothing
-    when a usable file is saved. It never raises, so main() still registers the
+    would exit 2 for want of usable saved live defaults (or of their pinned
+    model file), naming the fix; an INFO line naming the model when usable
+    defaults in model mode are saved, and nothing for usable ones out of it. It never raises, so main() still registers the
     run jobs, and main() calls it before registering them and before the
     catch-up."""
 
@@ -1348,22 +1349,20 @@ class TestCheckLiveDefaults:
             config.live_settings(), **config.MODEL_FIXED_TOGGLES, model=pin), source="")
         return pin
 
-    def test_saved_defaults_in_model_mode_log_that_every_run_refuses_them(
+    def test_saved_defaults_in_model_mode_name_the_model_the_runs_trade_with(
             self, monkeypatch, caplog):
-        # A model file that passes every check: only the refusal of model mode
-        # in a real-money run is logged
+        # A model file that passes every check: no ERROR, and one INFO line
+        # naming the model every scheduled run trades real money with
         pin = self._save_model_mode()
         checked = []
         monkeypatch.setattr(scheduler, "check_model_pin", lambda p: checked.append(p))
         with caplog.at_level(logging.INFO):
             scheduler._check_live_defaults()
         assert checked == [pin]
-        (error,) = self._errors(caplog)
-        assert error == (
-            f"The saved live defaults turn model-based trading on (XGBoost {pin.file}), which "
-            "every real-money run refuses for now: every scheduled run will exit 2 until new "
-            "live defaults are saved with model-based trading off on the dashboard's Trading "
-            "tab (./start_dashboard.sh)")
+        assert self._errors(caplog) == []
+        assert [r.getMessage() for r in caplog.records if r.name == "root"] == [
+            "The saved live defaults turn model-based trading on: every scheduled run trades "
+            f"real money at the chances XGBoost ({pin.file}) gives each pair"]
 
     def test_a_pinned_model_file_that_cannot_be_used_is_named_first(self, caplog):
         # The real check, over the tests' empty models folder: the file is
@@ -1371,15 +1370,16 @@ class TestCheckLiveDefaults:
         pin = self._save_model_mode()
         with caplog.at_level(logging.INFO):
             scheduler._check_live_defaults()
-        first, second = self._errors(caplog)
+        (first,) = self._errors(caplog)
         assert first == (
             f"The saved live defaults pin the model file {pin.file}, which cannot be used "
             f"({config.check_model_pin(pin)}): every run in model mode will exit 2 until the "
             f"models are trained again (python3 -m kalshi_betting.model_lab, run in "
             f"{scheduler.PROJECT_ROOT}) and the live defaults are saved again with the new "
-            "file on the dashboard's Trading tab")
+            "file on the dashboard's Trading tab, or model-based trading is turned off there")
         assert "is not in the models folder" in first
-        assert second.startswith("The saved live defaults turn model-based trading on (")
+        # ... and no line says the runs will trade with it
+        assert not any("trades real money" in r.getMessage() for r in caplog.records)
 
     def test_a_pin_check_that_raises_is_named_and_never_escapes(self, monkeypatch, caplog):
         # Anything unexpected in the check of the models folder is the problem
@@ -1401,11 +1401,10 @@ class TestCheckLiveDefaults:
         monkeypatch.setattr(scheduler, "check_model_pin", broken)
         with caplog.at_level(logging.INFO):
             scheduler._check_live_defaults()
-        first, second = self._errors(caplog)
+        (first,) = self._errors(caplog)
         assert first.startswith(f"The saved live defaults pin the model file {pin.file}, "
                                 "which cannot be used (it could not be checked: ValueError: "
                                 "manifest unreadable): ")
-        assert second.startswith("The saved live defaults turn model-based trading on (")
 
     @pytest.mark.usefixtures("saved_live_defaults")
     def test_a_usable_file_logs_nothing(self, caplog):
