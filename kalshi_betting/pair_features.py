@@ -24,10 +24,12 @@ Purpose:
     price records) into arrays, pair_hours lists the hours a pair has rows
     for, snapshot_columns works out every hourly column for all of a pair's
     hours at once, pair_columns gives the two pair facts, onehot_row the
-    one-hot values, pair_paid what the pair paid, stated_order which of two
+    one-hot values, contract_labels the Kalshi category and tags a contract
+    is filed under, pair_paid what the pair paid, stated_order which of two
     stated deadlines comes first and deadline_end_ts the instant a stated
     deadline ends. pair_db.write_pair_data builds the pair database with
-    them, and the tests call them too.
+    them, model_live builds a live pair's row for a trained model with the
+    same functions, and the tests call them too.
 
 Dependencies:
     Imports config (the movement windows, PAIR_FEATURE_WINDOWS; the quote age
@@ -39,9 +41,13 @@ Dependencies:
     stated deadlines, same_event_ladder and SAME_DAY), numpy and the standard
     library. pair_db.py imports it for the column names, the list of columns
     a model may read and the one-hot name check, and its writer
-    (write_pair_data) for every column's computation; model_lab.py imports
+    (write_pair_data) for every column's computation and the filing rule
+    (contract_labels); model_lab.py imports
     it for the column names (SNAPSHOT_COLUMNS and PAIR_INPUT_COLUMNS), the
     list of columns a model may read and the one-hot name check;
+    model_live.py imports it to build a live pair's model row (every
+    hourly column, the two pair facts, the one-hot values and the filing
+    rule, contract_labels), and to check a model file's columns;
     tests/pair_data_fixture.py, tests/model_lab_fixture.py and the tests
     import it too.
 
@@ -777,7 +783,8 @@ def deadline_end_ts(deadline: date) -> int:
     includes ("by Mar 14, 2025" includes Mar 14). Each contract's hours to
     deadline (snapshot_columns) are measured to this moment, and this one
     helper is the only place it is worked out, so every reader measures to
-    the same moment. It is a fixed UTC moment, so a daylight-saving change
+    the same moment: the pair database's writer and the live model row
+    (model_live.build_row) alike. It is a fixed UTC moment, so a daylight-saving change
     anywhere moves nothing. Never the market's recorded close, which can
     give the outcome away.
 
@@ -810,6 +817,10 @@ def stated_order(deadline_1: date | None, deadline_2: date | None) -> tuple[int,
     orders every potential pair with it (pair_db._ordered_pairs, on each
     PotentialLeg's stated_deadline, which backtester.potential_pairs reads
     with the backtest's own reader, backtester._stated_deadline_dict).
+    Live model scoring checks with it that a pair's A is the earlier
+    (model_live._checked_pair, on deadlines read with the live finder's
+    own reader, scanner._stated), so a live pair is scored only in the
+    order the database stores it.
 
     Args:
         deadline_1 (date | None): The first contract's stated deadline;
@@ -1243,6 +1254,48 @@ def onehot_row(onehot: Iterable[Any],
         else:
             raise ValueError(f"one-hot column {column.name!r} has kind {column.kind!r}")
     return np.array(values, dtype=np.int64)
+
+
+def contract_labels(series: str, series_categories: Mapping[str, object]
+                    ) -> tuple[str | None, tuple[str, ...]]:
+    """
+    Read a contract's Kalshi category and tags from Kalshi's list of series.
+
+    The one rule for filing a contract under its labels, which onehot_row
+    then matches the one-hot columns against: the pair database's writer
+    files every stored contract with it (pair_db._contract_labels, which
+    turns its ValueError into the writer's PairDataError), and a live run
+    scoring a pair with a trained model (model_live) files each of the
+    pair's two contracts with it, so live reads a contract's one-hot values
+    exactly as the database stored them.
+
+    Args:
+        series (str): The contract's series ticker.
+        series_categories (Mapping[str, object]): historical.load_series_categories'
+            mapping, series ticker to (category, tags); "" for no category.
+
+    Returns:
+        tuple[str | None, tuple[str, ...]]: The category, None when the
+            series is not listed or its category is ""; and its tags in
+            Kalshi's order, () when the series is not listed. A tag of ""
+            names no tag and is dropped, and a repeated tag is kept once.
+
+    Raises:
+        ValueError: If the series' entry is not (category text, a tuple
+            or list of tag texts).
+    """
+    entry = series_categories.get(series)
+    if entry is None:
+        return None, ()
+    if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+        raise ValueError(f"series_categories[{series!r}] must be (category, tags), "
+                         f"not {entry!r}")
+    category, tags = entry
+    if (not isinstance(category, str) or not isinstance(tags, (tuple, list))
+            or not all(isinstance(tag, str) for tag in tags)):
+        raise ValueError(f"series_categories[{series!r}] must be (category text, tag "
+                         f"texts), not {entry!r}")
+    return category or None, tuple(tag for tag in dict.fromkeys(tags) if tag)
 
 
 def pair_paid(result_a: str, result_b: str) -> int | None:
