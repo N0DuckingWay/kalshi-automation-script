@@ -2126,8 +2126,8 @@ class TestHome:
 
     def test_saved_defaults_in_model_mode_get_no_buttons_and_say_every_run_refuses_them(self):
         # No link carries a model, so the page cannot propose these defaults
-        # as saved; and every live run refuses model mode (main.py exits 2),
-        # so the page must not say live runs still use them
+        # as saved; and every real-money run refuses model mode (main.py
+        # exits 2), so the page must not say live runs still use them
         saved = _save(replace(_BASE_SETTINGS, **config.MODEL_FIXED_TOGGLES,
                               model=make_model_pin()))
         before = config.LIVE_DEFAULTS_FILE.read_bytes()
@@ -2135,8 +2135,9 @@ class TestHome:
         response = _get(_app(start_process=starter), "/confirm")
         self._uncarried(response)
         text = " ".join(html.unescape(response.body).split())
-        assert ("The live defaults in force turn model-based trading on, which every live run "
-                "refuses for now (each exits with code 2 before reading any market), and they "
+        assert ("The live defaults in force turn model-based trading on, which every "
+                "real-money run refuses for now (each exits with code 2 before reading any "
+                "market), and they "
                 "hold something this trading page cannot carry as it is: model would read off "
                 "here, not XGBoost") in text
         assert "still uses them" not in text

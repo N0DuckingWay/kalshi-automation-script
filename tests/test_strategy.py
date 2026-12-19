@@ -6915,9 +6915,17 @@ class TestTimeSeriesKellyParity:
         assert trim_keywords["cash_cents"] == "cash_cents"
         assert trim_keywords["positions_value_cents"] == "checked_value_cents"
         assert trim_keywords["skip"] == "_plan_tickers(plans)"
-        # ... with no model scorer: a live run refuses model mode before it
-        # reads anything, so every trim it plans is sized at the run's k
-        assert trim_keywords["model_score"] == "None"
+        # ... with a model scorer only in model mode (a dry run: main() refuses a
+        # real-money run in model mode), built on the run's one set of candle
+        # reads at its scoring hour; otherwise none, so every trim is sized at
+        # the run's k
+        assert trim_keywords["model_score"] == "model_score"
+        [scorer] = _call_nodes(main, "_run_prod", "HeldScorer")
+        assert scorer.lineno < trims.lineno
+        assert {k.arg: ast.unparse(k.value) for k in scorer.keywords} == {
+            "hour": "model_reads.hour_ts", "series_categories": "series_categories",
+            "markets_by_ticker": "markets_by_ticker", "reads": "model_reads"}
+        assert [ast.unparse(arg) for arg in scorer.args] == ["client", "model"]
         # ... and on the run's one read of Kalshi's /series listing, which
         # files each held pair under the category per-category k trims it at
         assert trim_keywords["series_categories"] == "series_categories"

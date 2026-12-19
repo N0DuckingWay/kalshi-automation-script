@@ -6983,8 +6983,8 @@ def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
     and NO asks. Each candle also keeps its YES bid and open interest, so a live run
     has every candle field the pair database reads (pair_features.leg_history): the
     live model scoring (model_live.CandleReads) reads all six through leg_history,
-    to build a live pair's row exactly as the database would; no live run scores a
-    pair yet.
+    to build a live pair's row exactly as the database would, in a dev run or a
+    production dry run in model mode.
     Fetched and parsed as fetch_candlesticks does (read-only GETs), but never cached:
     a live sale gets the latest candles and touches nothing in backtest_cache/.
 

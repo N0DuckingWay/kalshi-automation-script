@@ -46,8 +46,9 @@ Purpose:
     scorer written for a live Kelly trim in model mode, scoring one held
     pair (seller._trim_one would ask it, and runs the 2-cent test itself).
     Both build each row with build_row from one shared CandleReads, so a
-    market is read once per run. Nothing in a live run calls this module
-    yet: every live run refuses model mode (main.py exits 2).
+    market is read once per run. main.py loads the model and calls both in
+    a dev run or a production dry run in model mode; a real-money run
+    refuses model mode (main.py exits 2), so no order is sized on a model.
 
 Dependencies:
     From the package it imports config (the pin check, the file and
@@ -987,8 +988,9 @@ def score_pairs(client: Any, pairs: list, model: LoadedModel, *, now: datetime,
       pair alone, logged and counted).
 
     The row is the whole row (build_row), whatever columns the model reads,
-    so these tests never depend on the model's own list of columns. No live
-    run calls this yet: every live run refuses model mode.
+    so these tests never depend on the model's own list of columns. main.py
+    calls it in model mode (a dev run or a production dry run) after
+    enrichment and before sizing.
 
     Args:
         client (Any): An authenticated KalshiClient for the production API.
@@ -1072,7 +1074,7 @@ class HeldScorer:
     The pinned model's scorer for one held pair, written for a live Kelly trim in model mode.
 
     seller._trim_one asks the scorer a live run hands plan_trims (none
-    does yet) for a scanner.HeldPair's score once that pair's own wait has
+    does only in model mode) for a scanner.HeldPair's score once that pair's own wait has
     passed, and trims the pair at the score's chance only when the score's
     four asks are within 2 cents of the books it then reads
     (config.quotes_held, run there). A HeldPair holds only tickers and
@@ -1081,8 +1083,8 @@ class HeldScorer:
     _trim_one orients it: the market whose YES is held is A. Its row is
     built by build_row, at the same hour and from the same candle reads as
     score_pairs (hand both the same CandleReads and each market is read
-    once per run). No live run uses it yet: every live run refuses model
-    mode.
+    once per run). main.py's production dry run in model mode hands one to
+    plan_trims.
 
     Attributes:
         reads (CandleReads): The candle reads it scores from.

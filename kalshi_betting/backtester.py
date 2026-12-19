@@ -6771,7 +6771,7 @@ class BacktestSweep:
             sweep names no config class for it; None for off (or not
             recorded). Reporting only: the backtest's runs never use it
             (the Models tab's replays read the saved settings themselves),
-            and every live run refuses it for now. A plain default, so a
+            and a real-money run refuses it for now. A plain default, so a
             hand-built sweep may leave it out.
         models (ModelResults | None): The Models tab's results: each trained
             kind of model and the saved live defaults replayed from each
@@ -15931,8 +15931,8 @@ def _simulate_at_discount(
 
     model (None, the default: no model) makes the run a model replay of the
     Models tab, in model mode: by the rules a live run with a pinned model
-    (config.LiveSettings.model) would trade by, though every live run
-    refuses model mode for now. It is a _ForecastLookup: one kind's
+    (config.LiveSettings.model) would trade by, though only a dev run or a
+    production dry run takes model mode for now. It is a _ForecastLookup: one kind's
     forecasts, by pair and day, of the chance the pair pays, and the pin of
     that kind's final model, which goes into the run's settings and only
     turns model pricing on.

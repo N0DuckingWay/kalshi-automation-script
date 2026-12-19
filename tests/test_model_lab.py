@@ -1256,7 +1256,7 @@ def test_show_pins_prints_a_ready_model_argument_for_each_kind(base_run, models_
     assert pins == _pins(base_run)
     assert all(config.check_model_pin(pin) is None for pin in pins)
     assert f"UTC on data through {fixture.DATA_THROUGH.isoformat()}:" in lines[1]
-    assert lines[-1].startswith("Every live run refuses model mode for now")
+    assert lines[-1].startswith("Model mode runs only as a dry run for now")
 
 
 def test_show_pins_names_a_kind_with_no_file_that_passes(base_run, models_dir, capsys):

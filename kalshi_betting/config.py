@@ -70,7 +70,8 @@ Notes:
     pair the k at which the forecast is the model's chance of paying
     (model_interval_discount), and quotes_held is the one test that a
     pair's quotes have not moved more than MODEL_MAX_QUOTE_DRIFT since the
-    model scored it. Every live run refuses model mode for now.
+    model scored it. Only a dev run or a production dry run takes model
+    mode for now; a real-money run refuses it.
     The model training's constants (MODELS_DIR and the files in it,
     MODEL_LABEL_SETTLE_DAYS, the gates, MODEL_PARAMS, MODEL_SEED and the
     rest of the "Model training" block) live here too, read by model_lab.py,
@@ -919,8 +920,8 @@ CATEGORY_K: "KTable | None" = None
 # config.py's own value of the model toggle (model mode, LiveSettings.model:
 # the one trained model file a run would size, add to and trim each pair
 # with, in place of k), read only by live_settings() (tests and direct
-# library calls): off. Live runs read the saved live defaults, and every live
-# run refuses model mode for now. Setting it also needs the toggles model
+# library calls): off. Live runs read the saved live defaults, and a
+# real-money run refuses model mode for now. Setting it also needs the toggles model
 # mode holds fixed at MODEL_FIXED_TOGGLES' values
 MODEL: "ModelPin | None" = None
 # The format tag a k table's JSON carries (k_table_to_json); a table with any
@@ -1614,8 +1615,8 @@ MODEL_OUTCOMES: tuple[str, ...] = ("yes/yes", "no/no", "no/yes")
 # trained model file by its SHA-256 fingerprint): each time-series pair is
 # sized, added to and trimmed at that model's forecast of the chance the pair
 # pays, in place of k (model_interval_discount, through the one k rule,
-# pair_interval_discount). Every live run refuses model mode for now: main.py
-# exits 2 when the run's settings hold a model.
+# pair_interval_discount). Only a dev run or a production dry run takes model
+# mode for now: main.py exits 2 when a real-money run's settings hold a model.
 # The lowest and highest chance a model's forecast is held to before it prices
 # a pair: 0.1% and 99.9%, so no forecast reads a pair as certain to pay
 # (which would make its k 0, a riskless bet) or certain to lose
@@ -1647,8 +1648,7 @@ MODEL_FILE_PATTERN = re.compile(
 # (quotes_held). A live Kelly trim in model mode (seller._trim_one) runs that
 # check, so a held pair whose quotes moved further is not trimmed on that
 # score, and so does the scorer of pairs to buy or add to
-# (model_live.score_pairs), which leaves such a pair unscored; no live run
-# calls that scorer yet
+# (model_live.score_pairs), which leaves such a pair unscored
 MODEL_MAX_QUOTE_DRIFT = 0.02
 # How many markets' recent hourly candles model_live reads at once when it
 # builds the rows a trained model scores live pairs on: 4 threads. Each
@@ -1659,8 +1659,8 @@ MODEL_MAX_QUOTE_DRIFT = 0.02
 # multiple of the one-at-a-time rate live selling already reads at. How
 # long a run's reads take has not been measured. A read Kalshi turns away
 # for its rate limit (HTTP 429) is retried with a pause, as every read-only
-# request is, and a read that still fails leaves its pairs unscored. No live
-# run reads candles for a model yet
+# request is, and a read that still fails leaves its pairs unscored. A run
+# reads them only in model mode (a dev run or a production dry run)
 MODEL_SCORE_READ_WORKERS = 4
 
 # ── Model training (model_lab.py) ─────────────────────────────────────────────
@@ -1672,8 +1672,9 @@ MODEL_SCORE_READ_WORKERS = 4
 # Every full backtest run trains them (backtest._train_models calls
 # model_lab.train_in_process into MODELS_DIR, after the pair database's rebuild
 # and before the sweep; --no-models skips it) and replays each trained model
-# for the Models tab's results. No live run reads the models: every live run
-# refuses model mode for now (exit 2).
+# for the Models tab's results. A dev run or a production dry run in model
+# mode loads the one file its pin names (model_live.load_pinned_model); a
+# real-money run refuses model mode for now (exit 2).
 # The models folder's name, and the folder: PROJECT_ROOT / "models". It holds
 # each kind's final model files (MODEL_FILE_PATTERN), the list of them
 # (MODEL_MANIFEST_FILENAME), the kept forecasts (MODEL_PREDICTIONS_FILENAME)
@@ -3491,7 +3492,7 @@ CANDLE_NO_ASK_CEILING = 0.99
 # selling reads a few days of candles per market, one market at a time, so a
 # short pause keeps it well inside the account's read limit. Live model
 # scoring (model_live) reads through it too, about 37 days per market on
-# MODEL_SCORE_READ_WORKERS threads; no live run scores a pair yet.
+# MODEL_SCORE_READ_WORKERS threads, in model mode.
 RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS = 0.05
 
 # The backtest's depth model (depth_model.py): a table of how many contracts
@@ -5076,10 +5077,11 @@ class ModelPin:
     of k (model_interval_discount). The pin names the model's file in the
     models folder by its bare name and by the SHA-256 of its bytes, which
     pins the exact file for the loader to check
-    (model_live.load_pinned_model, which no live run calls yet). The saved
-    live defaults hold a pin as model_pin_to_json's object, and main.py's
-    --model flag takes that object's JSON text (model_pin_from_json).
-    Every live run refuses model mode for now.
+    (model_live.load_pinned_model, which main.py calls in model mode). The
+    saved live defaults hold a pin as model_pin_to_json's object, and
+    main.py's --model flag takes that object's JSON text
+    (model_pin_from_json). Only a dev run or a production dry run takes
+    model mode for now; a real-money run refuses it.
 
     Attributes:
         kind (str): Which kind of model the file holds: one of MODEL_KINDS.
@@ -5614,8 +5616,8 @@ def check_model_pin(pin) -> str | None:
     may not load, or may forecast differently. The checks run in that order
     and the first that fails is named. Standard library only. Its callers
     are model_lab's --show-pins and model_live.load_pinned_model, which
-    loads a model file only once this check passes (no live run loads one
-    yet: every live run refuses model mode).
+    loads a model file only once this check passes (main.py loads one in a
+    dev run or a production dry run in model mode).
 
     Args:
         pin: The pin to check (anything but a ModelPin fails).
@@ -5806,8 +5808,8 @@ def quotes_held(row, live) -> bool:
     pairs to buy or add to (model_live.score_pairs), which hands it the
     model row's four asks and the tops of the order books enrichment read
     (scanner.CandidatePair.top_asks) and gives a pair the model's chance
-    only when it passes. No live run calls score_pairs yet (every live run
-    refuses model mode). It lives here, beside the k rule, so both share it
+    only when it passes (in a dev run or a production dry run in model
+    mode). It lives here, beside the k rule, so both share it
     without new imports.
 
     Args:
@@ -5939,8 +5941,8 @@ class LiveSettings:
             each; the size cap, the four rebalance settings and both
             exclusions stay free, and k is kept but unused. Anything but a
             ModelPin or None is refused. A saved file that leaves it out
-            reads it as off. Every live run refuses model mode for now
-            (main.py exits 2).
+            reads it as off. Only a dev run or a production dry run takes
+            model mode for now (a real-money run exits 2).
         origin (str): Where these toggles' defaults were read: the saved defaults
             file with when (and from what) it was saved, or LIVE_DEFAULTS_FROM_CONFIG
             for toggles built from this module's constants (the default).
@@ -9009,9 +9011,9 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     from it (pair_interval_discount), and the --interval-discount written
     beside it is kept but unused. Model mode comes last: --model= followed by
     the pin's compact JSON (model_pin_to_json's object, which main.py reads
-    back through model_pin_from_json as an equal pin), or --no-model. Every
-    live run refuses model mode for now (main.py exits 2), so a run started
-    with --model=... does not trade.
+    back through model_pin_from_json as an equal pin), or --no-model. A
+    real-money run refuses model mode for now (main.py exits 2), so a run
+    started with --model=... trades only as a dry run.
 
     Args:
         settings (LiveSettings): The settings to spell.
