@@ -41,8 +41,9 @@ Dependencies:
     Imports config (PAIR_DATA_FILE, PAIR_DATA_FORMAT, PAIR_DATA_START_DATE
     and the writer's two sizes, PAIR_DATA_LEG_CACHE_SIZE and
     PAIR_DATA_INSERT_BATCH_ROWS), pair_features (the snapshot column names,
-    the list of columns a model may read, the one-hot name check and every
-    column's computation), memory_use (the writer's peak memory), numpy and
+    the list of columns a model may read, the one-hot name check, every
+    column's computation and the rule that files a contract under its
+    category and tags, contract_labels), memory_use (the writer's peak memory), numpy and
     the standard library. It never imports the backtester. Imported by
     backtester (PotentialLeg and PotentialPair, which potential_pairs
     builds its list of), backtest (whose _refresh_pair_data hands that list
@@ -1386,6 +1387,11 @@ def _contract_labels(series: str, series_categories: Mapping[str, object]
     """
     Read a contract's Kalshi category and tags from Kalshi's list of series.
 
+    The rule itself is pair_features.contract_labels, which a live run
+    scoring a pair with a trained model also files each contract with, so
+    both read a contract's labels alike; this wrapper only turns its refusal
+    into the writer's own error.
+
     Args:
         series (str): The contract's series ticker.
         series_categories (Mapping[str, object]): historical.load_series_categories'
@@ -1401,18 +1407,11 @@ def _contract_labels(series: str, series_categories: Mapping[str, object]
         PairDataError: If the series' entry is not (category text, a tuple
             or list of tag texts).
     """
-    entry = series_categories.get(series)
-    if entry is None:
-        return None, ()
-    if not isinstance(entry, (tuple, list)) or len(entry) != 2:
-        raise PairDataError(f"series_categories[{series!r}] must be (category, tags), "
-                            f"not {entry!r}")
-    category, tags = entry
-    if (not isinstance(category, str) or not isinstance(tags, (tuple, list))
-            or not all(isinstance(tag, str) for tag in tags)):
-        raise PairDataError(f"series_categories[{series!r}] must be (category text, tag "
-                            f"texts), not {entry!r}")
-    return category or None, tuple(tag for tag in dict.fromkeys(tags) if tag)
+    try:
+        # The one filing rule, shared with live model scoring
+        return pair_features.contract_labels(series, series_categories)
+    except ValueError as exc:
+        raise PairDataError(str(exc)) from exc
 
 
 def _onehot_columns(stored: _Stored) -> tuple[OnehotColumn, ...]:

@@ -70,7 +70,8 @@ Notes:
     pair the k at which the forecast is the model's chance of paying
     (model_interval_discount), and quotes_held is the one test that a
     pair's quotes have not moved more than MODEL_MAX_QUOTE_DRIFT since the
-    model scored it. Every live run refuses model mode for now.
+    model scored it. Only a dev run or a production dry run takes model
+    mode for now; a real-money run refuses it.
     The model training's constants (MODELS_DIR and the files in it,
     MODEL_LABEL_SETTLE_DAYS, the gates, MODEL_PARAMS, MODEL_SEED and the
     rest of the "Model training" block) live here too, read by model_lab.py,
@@ -919,8 +920,8 @@ CATEGORY_K: "KTable | None" = None
 # config.py's own value of the model toggle (model mode, LiveSettings.model:
 # the one trained model file a run would size, add to and trim each pair
 # with, in place of k), read only by live_settings() (tests and direct
-# library calls): off. Live runs read the saved live defaults, and every live
-# run refuses model mode for now. Setting it also needs the toggles model
+# library calls): off. Live runs read the saved live defaults, and a
+# real-money run refuses model mode for now. Setting it also needs the toggles model
 # mode holds fixed at MODEL_FIXED_TOGGLES' values
 MODEL: "ModelPin | None" = None
 # The format tag a k table's JSON carries (k_table_to_json); a table with any
@@ -1614,8 +1615,8 @@ MODEL_OUTCOMES: tuple[str, ...] = ("yes/yes", "no/no", "no/yes")
 # trained model file by its SHA-256 fingerprint): each time-series pair is
 # sized, added to and trimmed at that model's forecast of the chance the pair
 # pays, in place of k (model_interval_discount, through the one k rule,
-# pair_interval_discount). Every live run refuses model mode for now: main.py
-# exits 2 when the run's settings hold a model.
+# pair_interval_discount). Only a dev run or a production dry run takes model
+# mode for now: main.py exits 2 when a real-money run's settings hold a model.
 # The lowest and highest chance a model's forecast is held to before it prices
 # a pair: 0.1% and 99.9%, so no forecast reads a pair as certain to pay
 # (which would make its k 0, a riskless bet) or certain to lose
@@ -1646,8 +1647,23 @@ MODEL_FILE_PATTERN = re.compile(
 # the order books a run has just read, for the score to be used: 2 cents
 # (quotes_held). A live Kelly trim in model mode (seller._trim_one) runs that
 # check, so a held pair whose quotes moved further is not trimmed on that
-# score; nothing scores a pair for a purchase yet
+# score, and so does the scorer of pairs to buy or add to
+# (model_live.score_pairs), which leaves such a pair unscored
 MODEL_MAX_QUOTE_DRIFT = 0.02
+# How many markets' recent hourly candles model_live reads at once when it
+# builds the rows a trained model scores live pairs on: 4 threads. Each
+# market is read once per run (historical.recent_candles, about 37 days of
+# hourly candles, under 1,000 candles, so one request per market), and
+# recent_candles pauses RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS (0.05 s)
+# after each request, so at most 4 requests are in flight at once, a small
+# multiple of the one-at-a-time rate live selling already reads at. In the
+# first production dry run in model mode (18 December 2026) the scorer of
+# pairs to buy read 126 markets in about 5 seconds (about 25 a second),
+# with no HTTP 429 and no retry. A read Kalshi turns away
+# for its rate limit (HTTP 429) is retried with a pause, as every read-only
+# request is, and a read that still fails leaves its pairs unscored. A run
+# reads them only in model mode (a dev run or a production dry run)
+MODEL_SCORE_READ_WORKERS = 4
 
 # ── Model training (model_lab.py) ─────────────────────────────────────────────
 # model_lab.py trains the four kinds of model on the pair database and tests
@@ -1658,8 +1674,9 @@ MODEL_MAX_QUOTE_DRIFT = 0.02
 # Every full backtest run trains them (backtest._train_models calls
 # model_lab.train_in_process into MODELS_DIR, after the pair database's rebuild
 # and before the sweep; --no-models skips it) and replays each trained model
-# for the Models tab's results. No live run reads the models: every live run
-# refuses model mode for now (exit 2).
+# for the Models tab's results. A dev run or a production dry run in model
+# mode loads the one file its pin names (model_live.load_pinned_model); a
+# real-money run refuses model mode for now (exit 2).
 # The models folder's name, and the folder: PROJECT_ROOT / "models". It holds
 # each kind's final model files (MODEL_FILE_PATTERN), the list of them
 # (MODEL_MANIFEST_FILENAME), the kept forecasts (MODEL_PREDICTIONS_FILENAME)
@@ -3500,7 +3517,9 @@ CANDLE_NO_ASK_CEILING = 0.99
 
 # Seconds historical.recent_candles pauses after each candlestick request: live
 # selling reads a few days of candles per market, one market at a time, so a
-# short pause keeps it well inside the account's read limit.
+# short pause keeps it well inside the account's read limit. Live model
+# scoring (model_live) reads through it too, about 37 days per market on
+# MODEL_SCORE_READ_WORKERS threads, in model mode.
 RECENT_CANDLES_RATE_LIMIT_SLEEP_SECONDS = 0.05
 
 # The backtest's depth model (depth_model.py): a table of how many contracts
@@ -5084,11 +5103,12 @@ class ModelPin:
     pair at a trained model's forecast of the chance the pair pays, in place
     of k (model_interval_discount). The pin names the model's file in the
     models folder by its bare name and by the SHA-256 of its bytes, which
-    pins the exact file for a run that loads it to check (nothing loads a
-    model file yet). The saved live defaults hold a pin as
-    model_pin_to_json's object, and main.py's --model flag takes that
-    object's JSON text (model_pin_from_json). Every live run refuses model
-    mode for now.
+    pins the exact file for the loader to check
+    (model_live.load_pinned_model, which main.py calls in model mode). The
+    saved live defaults hold a pin as model_pin_to_json's object, and
+    main.py's --model flag takes that object's JSON text
+    (model_pin_from_json). Only a dev run or a production dry run takes
+    model mode for now; a real-money run refuses it.
 
     Attributes:
         kind (str): Which kind of model the file holds: one of MODEL_KINDS.
@@ -5613,7 +5633,8 @@ def read_model_manifest() -> tuple[ModelEntry, ...]:
     model_entry_from_obj refuses is skipped and the rest are kept. The
     manifest says what was trained, for showing; check_model_pin checks a
     model file against its own bytes before trusting it. Its callers are
-    check_model_pin and model_lab's --show-pins.
+    check_model_pin (and through it model_live.load_pinned_model) and
+    model_lab's --show-pins.
 
     Returns:
         tuple[ModelEntry, ...]: The entries, the most recently trained first
@@ -5652,8 +5673,10 @@ def check_model_pin(pin) -> str | None:
     library versions that entry records must be the installed ones
     (installed_model_libraries), since a model pickled under other versions
     may not load, or may forecast differently. The checks run in that order
-    and the first that fails is named. Standard library only. Its one
-    caller is model_lab's --show-pins; nothing loads a model file yet.
+    and the first that fails is named. Standard library only. Its callers
+    are model_lab's --show-pins and model_live.load_pinned_model, which
+    loads a model file only once this check passes (main.py loads one in a
+    dev run or a production dry run in model mode).
 
     Args:
         pin: The pin to check (anything but a ModelPin fails).
@@ -5765,7 +5788,10 @@ def model_interval_discount(probability, mid_spread) -> float | None:
 
 def _real_ask(value) -> bool:
     """
-    Say whether one ask quotes_held is handed is a real, finite number.
+    Say whether one ask quote_drift is handed is a real, finite number.
+
+    quote_drift is called directly (model_live.score_pairs) and through
+    quotes_held, the 2-cent test.
 
     Args:
         value: The ask.
@@ -5779,19 +5805,15 @@ def _real_ask(value) -> bool:
             and math.isfinite(value))
 
 
-def quotes_held(row, live) -> bool:
+def quote_drift(row, live) -> float | None:
     """
-    Say whether a pair's quotes now are close enough to its model row's for the model's score to be used.
+    Say how far a pair's quotes have moved since its model row: the largest of five moves, in dollars.
 
-    The one 2-cent test of model mode: the model's score fits a pair only
-    when each of its four asks, and its mid spread, are within
-    MODEL_MAX_QUOTE_DRIFT (2 cents) of those the model scored it at. Its one
-    caller is a live Kelly trim (seller._trim_one), which hands it the
-    score's row_quotes and the four asks it has just read off the order
-    books, and trims a held pair on the score only when it passes. Nothing
-    scores a pair for a purchase or an add-on yet; it lives here, beside
-    the k rule, so the trim and that scoring can share it without new
-    imports.
+    The five moves are those of the four asks and of the mid spread, each
+    the size of the difference between the model row's value and the
+    value now. quotes_held tests the result against MODEL_MAX_QUOTE_DRIFT;
+    model_live.score_pairs also names it in its report, so the log can say
+    how far the quotes it passed had moved.
 
     Each side is four asks in this order: market A's (the earlier
     deadline's) YES ask, A's NO ask, market B's (the later deadline's) YES
@@ -5803,9 +5825,58 @@ def quotes_held(row, live) -> bool:
 
     Args:
         row: The model row's four asks (ModelScore.row_quotes).
-        live: The four asks just read off the books (a trim's, from the
-            held markets' best bids; scanner.CandidatePair.top_asks holds a
-            priced pair's in the same order).
+        live: The four asks just read off the books, in the same order.
+
+    Returns:
+        float | None: The largest move, in dollars (0 or more, finite); None
+            when either side is not four real, finite numbers (a bool, None,
+            a string or anything but a number is unreadable). Never raises.
+    """
+    try:
+        sides = []
+        for quotes in (row, live):
+            if not isinstance(quotes, (tuple, list)) or len(quotes) != 4 \
+                    or not all(_real_ask(quote) for quote in quotes):
+                return None
+            yes_a, no_a, yes_b, no_b = (float(quote) for quote in quotes)
+            # A market with no YES bid: 1.0 on a live book, 0.99 in a candle
+            no_a = min(no_a, CANDLE_NO_ASK_CEILING)
+            no_b = min(no_b, CANDLE_NO_ASK_CEILING)
+            sides.append((yes_a, no_a, yes_b, no_b,
+                          time_series_mid_spread(yes_a, no_a, yes_b, no_b)))
+        row_values, live_values = sides
+        if not all(math.isfinite(value) for value in (*row_values, *live_values)):
+            return None
+        return max(abs(then - now) for then, now in zip(row_values, live_values, strict=True))
+    except Exception:
+        # Anything it cannot read gives no drift, so no score is used
+        return None
+
+
+def quotes_held(row, live) -> bool:
+    """
+    Say whether a pair's quotes now are close enough to its model row's for the model's score to be used.
+
+    The one 2-cent test of model mode: the model's score fits a pair only
+    when each of its four asks, and its mid spread, are within
+    MODEL_MAX_QUOTE_DRIFT (2 cents) of those the model scored it at
+    (quote_drift gives the largest of those five moves). Two callers: a
+    live Kelly trim (seller._trim_one), which hands it the score's
+    row_quotes and the four asks it has just read off the order books and
+    trims a held pair on the score only when it passes; and the scorer of
+    pairs to buy or add to (model_live.score_pairs), which hands it the
+    model row's four asks and the tops of the order books enrichment read
+    (scanner.CandidatePair.top_asks) and gives a pair the model's chance
+    only when it passes (in a dev run or a production dry run in model
+    mode). It lives here, beside the k rule, so both share it
+    without new imports.
+
+    Args:
+        row: The model row's four asks (ModelScore.row_quotes), in
+            quote_drift's order.
+        live: The four asks just read off the books, in the same order (a
+            trim's, from the held markets' best bids; a pair to buy's, its
+            scanner.CandidatePair.top_asks).
 
     Returns:
         bool: True only when both sides are four real, finite numbers (a
@@ -5815,27 +5886,10 @@ def quotes_held(row, live) -> bool:
             cents passes despite float noise. Never raises: anything it
             cannot read is False.
     """
-    try:
-        sides = []
-        for quotes in (row, live):
-            if not isinstance(quotes, (tuple, list)) or len(quotes) != 4 \
-                    or not all(_real_ask(quote) for quote in quotes):
-                return False
-            yes_a, no_a, yes_b, no_b = (float(quote) for quote in quotes)
-            # A market with no YES bid: 1.0 on a live book, 0.99 in a candle
-            no_a = min(no_a, CANDLE_NO_ASK_CEILING)
-            no_b = min(no_b, CANDLE_NO_ASK_CEILING)
-            sides.append((yes_a, no_a, yes_b, no_b,
-                          time_series_mid_spread(yes_a, no_a, yes_b, no_b)))
-        row_values, live_values = sides
-        if not all(math.isfinite(value) for value in (*row_values, *live_values)):
-            return False
-        # Written as "at most", so a NaN that slipped through still fails
-        return all(abs(then - now) <= MODEL_MAX_QUOTE_DRIFT + PRICE_EPSILON
-                   for then, now in zip(row_values, live_values, strict=True))
-    except Exception:
-        # A check that cannot read its input fails closed: no score is used
-        return False
+    # The largest of the five moves; None when either side cannot be read
+    drift = quote_drift(row, live)
+    # Written as "at most", so a NaN that slipped through still fails
+    return drift is not None and drift <= MODEL_MAX_QUOTE_DRIFT + PRICE_EPSILON
 
 
 @dataclass(frozen=True)
@@ -5946,8 +6000,8 @@ class LiveSettings:
             each; the size cap, the four rebalance settings and both
             exclusions stay free, and k is kept but unused. Anything but a
             ModelPin or None is refused. A saved file that leaves it out
-            reads it as off. Every live run refuses model mode for now
-            (main.py exits 2).
+            reads it as off. Only a dev run or a production dry run takes
+            model mode for now (a real-money run exits 2).
         origin (str): Where these toggles' defaults were read: the saved defaults
             file with when (and from what) it was saved, or LIVE_DEFAULTS_FROM_CONFIG
             for toggles built from this module's constants (the default).
@@ -9016,9 +9070,9 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     from it (pair_interval_discount), and the --interval-discount written
     beside it is kept but unused. Model mode comes last: --model= followed by
     the pin's compact JSON (model_pin_to_json's object, which main.py reads
-    back through model_pin_from_json as an equal pin), or --no-model. Every
-    live run refuses model mode for now (main.py exits 2), so a run started
-    with --model=... does not trade.
+    back through model_pin_from_json as an equal pin), or --no-model. A
+    real-money run refuses model mode for now (main.py exits 2), so a run
+    started with --model=... trades only as a dry run.
 
     Args:
         settings (LiveSettings): The settings to spell.

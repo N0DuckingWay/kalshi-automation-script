@@ -3776,7 +3776,11 @@ class TestRecentCandles:
     """recent_candles reads a held market's last few days of candles for live
     selling: the live endpoint first and the archive on a 404, parsed exactly
     as fetch_candlesticks parses them, and never read from or written to the
-    candle cache, so a live run touches nothing under backtest_cache/."""
+    candle cache, so a live run touches nothing under backtest_cache/. Each
+    candle keeps six keys: the end time, the YES and NO asks, the volume, the
+    YES bid and the open interest, so a live run holds every candle field the
+    pair database reads (the seller reads the end time and the two asks; live
+    model scoring reads all six through pair_features.leg_history)."""
 
     OPEN = 1_700_000_000 - 1_700_000_000 % _HOUR
     CLOSE = OPEN + 72 * _HOUR
@@ -3809,7 +3813,9 @@ class TestRecentCandles:
     def test_parses_like_fetch_candlesticks(self, monkeypatch, tmp_path, caplog):
         payload = {"candlesticks": [
             # The live reply's shape: dollar strings under close_dollars, volume_fp
+            # and open_interest_fp
             {"end_period_ts": self.OPEN + _HOUR, "volume_fp": "0.00",
+             "open_interest_fp": "250.00",
              "yes_ask": {"close_dollars": "0.2000"}, "yes_bid": {"close_dollars": "0.1200"}},
             {"end_period_ts": self.OPEN + 5 * _HOUR, "volume_fp": "3.00",
              "yes_ask": {"close_dollars": "0.4500"}, "yes_bid": {"close_dollars": "0.0050"}},
@@ -3820,11 +3826,14 @@ class TestRecentCandles:
         endpoint = MagicMock(return_value=_raw_resp(payload))
         with caplog.at_level(logging.WARNING):
             recent = self._recent(monkeypatch, endpoint)
+        # The second candle names no open interest: it is kept as None, never
+        # left out, so every candle carries all six keys
         assert recent == [
             {"ts": self.OPEN + _HOUR, "yes_ask_close": 0.2, "no_ask_close": 0.88,
-             "volume": 0.0},
+             "volume": 0.0, "yes_bid_close": 0.12, "open_interest": 250.0},
             {"ts": self.OPEN + 5 * _HOUR, "yes_ask_close": 0.45,
-             "no_ask_close": historical.CANDLE_NO_ASK_CEILING, "volume": 3.0},
+             "no_ask_close": historical.CANDLE_NO_ASK_CEILING, "volume": 3.0,
+             "yes_bid_close": 0.005, "open_interest": None},
         ]
         assert "T1: dropped 1/3 malformed candles" in caplog.text
         # Hourly, over the window asked for
@@ -3841,9 +3850,14 @@ class TestRecentCandles:
             cached = historical.fetch_candlesticks(
                 MagicMock(), "T1", self.OPEN, self.CLOSE, use_cache=False,
                 rate_limit_sleep=0.0, series="KXSERIES", live_first=True)
-        # recent_candles keeps the four keys live selling reads; the rest of the
-        # hourly record is fetch_candlesticks'
-        assert set(recent[0]) == {"ts", "yes_ask_close", "no_ask_close", "volume"}
+        # recent_candles keeps six keys, every candle field the pair database
+        # reads: the end time, both asks, the volume, the YES bid and the open
+        # interest (the seller reads the end time and the two asks; live model
+        # scoring, model_live, reads all six through leg_history); the rest
+        # of the hourly record (the hour's price ranges and traded prices) is
+        # fetch_candlesticks' alone
+        assert all(set(c) == {"ts", "yes_ask_close", "no_ask_close", "volume",
+                              "yes_bid_close", "open_interest"} for c in recent)
         assert recent == [{k: c[k] for k in recent[0]} for c in cached]
 
     def test_asks_the_live_endpoint_first_and_stops_there(self, monkeypatch):

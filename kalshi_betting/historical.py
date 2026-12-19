@@ -71,7 +71,10 @@ Dependencies:
     walking a SettledCorpus raises when its file cannot be read.
     Also exports the candle bid rule a sale reads: usable_candle_ask and candle_sale_bids
     (read by backtester.py, and by bid_before) and bid_before (seller.py only), plus
-    recent_candles, seller.py's never-cached candle fetch. For seller.plan_trims:
+    recent_candles, the never-cached candle fetch of a live run (each candle
+    keeps the six fields the pair database reads; the seller reads its end
+    time and two asks, and model_live, which builds a live pair's model row,
+    reads all six through pair_features.leg_history). For seller.plan_trims:
     ask_before (a side's price at a past moment, which seller.plan_add_ons reads
     too) and candle_reads_bid (whether a candle could show a given best bid).
     usable_candle_ask is also read by eda.py (the Data page's prices) and by
@@ -6960,7 +6963,13 @@ def fetch_candlesticks(
         return []
 
 
-_RECENT_CANDLE_KEYS = ("ts", "yes_ask_close", "no_ask_close", "volume")
+# The keys recent_candles keeps from each hourly candle: its end time, the YES
+# and NO asks, the contracts traded in the hour, the YES bid close (as parsed,
+# not always a price) and the open interest. pair_features.leg_history reads
+# every one of them, for the pair database and for a live pair's model row
+# (model_live); live selling (seller.py) reads the end time and the two asks.
+_RECENT_CANDLE_KEYS = ("ts", "yes_ask_close", "no_ask_close", "volume",
+                       "yes_bid_close", "open_interest")
 
 
 def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
@@ -6970,7 +6979,12 @@ def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
 
     Read by seller.plan_sales (through bid_before, for the days before a sale), and by
     seller.plan_trims and seller.plan_add_ons (through ask_before, for a held market's
-    price when its pair last traded).
+    price when its pair last traded). Those read each candle's end time and its YES
+    and NO asks. Each candle also keeps its YES bid and open interest, so a live run
+    has every candle field the pair database reads (pair_features.leg_history): the
+    live model scoring (model_live.CandleReads) reads all six through leg_history,
+    to build a live pair's row exactly as the database would, in a dev run or a
+    production dry run in model mode.
     Fetched and parsed as fetch_candlesticks does (read-only GETs), but never cached:
     a live sale gets the latest candles and touches nothing in backtest_cache/.
 
@@ -6982,10 +6996,15 @@ def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
         end_ts (int): Window end, Unix seconds.
 
     Returns:
-        list[dict] | None: The candles with the four keys ts, yes_ask_close, no_ask_close and
-            volume, as fetch_candlesticks returns them ([] if none; a quiet market has hours
-            with no candle). None, with one WARNING, when any request
-            fails or an end time is not an integer: the earlier days are then unknown.
+        list[dict] | None: The candles with the six keys ts, yes_ask_close, no_ask_close,
+            volume, yes_bid_close and open_interest, as fetch_candlesticks returns them
+            (volume and open_interest are None when the hour's count cannot be read;
+            yes_bid_close is the parsed close as it came, which may not be a price at
+            all: not finite, below $0, or $1 or more, so read it only through
+            pair_features.leg_history, which keeps only a bid above $0 and below $1;
+            [] if no candles: a quiet market has hours with no candle). None, with one
+            WARNING, when any request fails or an end time is not an integer: the earlier
+            days are then unknown.
     """
     series = series_ticker(event_ticker if isinstance(event_ticker, str) else "")
     progress = {"request": 0}
@@ -7008,8 +7027,11 @@ def recent_candles(client: Any, ticker: str, event_ticker: str, start_ts: int,
         return None
     if dropped:
         logging.warning("%s: dropped %d/%d malformed candles", ticker, dropped, raw_count)
-    # Live selling reads the four keys it always has; the rest of the hourly
-    # record (fetch_candlesticks) is for the backtest.
+    # Keep the six keys the pair database reads (live selling reads three of
+    # them: the end time and the two asks; live model scoring reads all six
+    # through pair_features.leg_history); the rest of the hourly record
+    # (fetch_candlesticks: the hour's price ranges and traded prices) is for
+    # the backtest. The parse sets all six on every candle it returns.
     candles = [{key: c[key] for key in _RECENT_CANDLE_KEYS} for c in candles]
     # bid_before would raise on a non-integer end time (null, a string), so refuse the reply
     unplaced = sum(1 for c in candles
