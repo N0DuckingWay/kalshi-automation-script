@@ -3304,6 +3304,9 @@ class TestTimeSeriesKellyParity:
                                  ("backtester", "_simulate_at_discount"),
                                  ("config", "held_pair_win_prob"),
                                  ("dashboard", "_kelly_fraction"),
+                                 # A model replay's calibration: the forecast
+                                 # each trade was sized at, from its own k
+                                 ("dashboard", "_spread_observations"),
                                  ("strategy", "_kelly_p_at")]
         # The scores' forecast is handed only a calibration observation's
         # mid spread, never a price
@@ -3343,6 +3346,9 @@ class TestTimeSeriesKellyParity:
             ("dashboard", "_kelly_fraction"): [["pA", "nA", "pB", "nB"]],
             ("dashboard", "_entry_mid_spread"): [["t.entry_pA", "t.entry_nA", "t.entry_pB",
                                                   "t.entry_nB"]],
+            # A model replay's calibration reads the same four asks
+            ("dashboard", "_spread_observations"): [["t.entry_pA", "t.entry_nA", "t.entry_pB",
+                                                     "t.entry_nB"]],
             # The pair database's mid spread, at each hour and one window
             # earlier, on the real YES bids (a NO ask of 1 minus each) ...
             ("pair_features", "_pair_spreads"): [["qa.yes_ask", "1.0 - qa.yes_bid",
