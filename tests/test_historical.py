@@ -3779,7 +3779,8 @@ class TestRecentCandles:
     candle cache, so a live run touches nothing under backtest_cache/. Each
     candle keeps six keys: the end time, the YES and NO asks, the volume, the
     YES bid and the open interest, so a live run holds every candle field the
-    pair database reads (the seller reads the end time and the two asks)."""
+    pair database reads (the seller reads the end time and the two asks; live
+    model scoring reads all six through pair_features.leg_history)."""
 
     OPEN = 1_700_000_000 - 1_700_000_000 % _HOUR
     CLOSE = OPEN + 72 * _HOUR
@@ -3851,7 +3852,8 @@ class TestRecentCandles:
                 rate_limit_sleep=0.0, series="KXSERIES", live_first=True)
         # recent_candles keeps six keys, every candle field the pair database
         # reads: the end time, both asks, the volume, the YES bid and the open
-        # interest (the seller reads the end time and the two asks); the rest
+        # interest (the seller reads the end time and the two asks; live model
+        # scoring, model_live, reads all six through leg_history); the rest
         # of the hourly record (the hour's price ranges and traded prices) is
         # fetch_candlesticks' alone
         assert all(set(c) == {"ts", "yes_ask_close", "no_ask_close", "volume",

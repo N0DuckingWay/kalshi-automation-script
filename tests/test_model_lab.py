@@ -30,7 +30,7 @@ Purpose:
     python3 -m kalshi_betting.model_lab), that conftest's guards keep
     config.MODELS_DIR and config.MODEL_LAB_LOG_FILE off the checkout's
     models folder and training log, and that model_lab imports only config,
-    memory_use, pair_db and pair_features of the package.
+    memory_use, model_live, pair_db and pair_features of the package.
 
 Dependencies:
     kalshi_betting.model_lab, config (the training constants, MODELS_DIR,
@@ -1333,7 +1333,10 @@ def test_the_module_runs_as_a_command():
 
 
 def test_its_package_imports():
-    """model_lab imports config, memory_use, pair_db and pair_features from the package, nothing else."""
+    """
+    model_lab imports config, memory_use, model_live, pair_db and pair_features
+    from the package, nothing else.
+    """
     tree = ast.parse(inspect.getsource(model_lab))
     package = set()
     for node in ast.walk(tree):
@@ -1345,4 +1348,4 @@ def test_its_package_imports():
         elif isinstance(node, ast.Import):
             package |= {alias.name for alias in node.names
                         if alias.name.startswith("kalshi_betting")}
-    assert package == {"config", "memory_use", "pair_db", "pair_features"}
+    assert package == {"config", "memory_use", "model_live", "pair_db", "pair_features"}

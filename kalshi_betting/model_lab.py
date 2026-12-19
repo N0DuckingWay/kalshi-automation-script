@@ -64,13 +64,15 @@ Dependencies:
     kinds and names, the outcomes, the file-name pattern, the schedule's
     clock, the library versions and the manifest entry's form), pair_db (its
     read-only reader, open_read_only, and the meta key of the input
-    columns), pair_features (the column names and the one-hot name check)
-    and memory_use (the run's peak memory); besides those, numpy and the
+    columns), pair_features (the column names and the one-hot name check),
+    model_live (forecast, the one rule for reading a model's forecast,
+    shared with live model scoring) and memory_use (the run's peak memory);
+    besides those, numpy and the
     standard library. scikit-learn, XGBoost and joblib are imported inside
     the functions that need them, so importing this module stays light. It
     imports none of the backtester, scanner, strategy or trader itself
-    (pair_features brings in scanner and historical, never trader or
-    strategy), and nothing on the live trading path imports it. The
+    (pair_features and model_live bring in scanner and historical, never
+    trader or strategy), and nothing on the live trading path imports it. The
     backtester imports it inside the functions that build the Models tab's
     results (backtester._forecast_lookups, _model_views and _model_results),
     which read daily_forecasts, scored_rows, would_buy, forecast_metrics and
@@ -162,7 +164,7 @@ from typing import Any
 
 import numpy as np
 
-from . import config, memory_use, pair_db, pair_features
+from . import config, memory_use, model_live, pair_db, pair_features
 
 logger = logging.getLogger(__name__)
 
@@ -1636,18 +1638,19 @@ def _forecast(model: Any, inputs: np.ndarray) -> np.ndarray:
     """
     Give a fitted model's forecast that each row's pair pays.
 
+    The rule is model_live.forecast, which a live run in model mode reads
+    its forecasts through too, so training and live read a model alike.
+
     Args:
         model (Any): A fitted model of _fit.
         inputs (np.ndarray): float32 rows in the model's column order.
 
     Returns:
-        np.ndarray: float64 forecasts, 0 to 1.
+        np.ndarray: float64 forecasts, 0 to 1, or NaN where the model gave
+            no finite number.
     """
-    if len(inputs) == 0:
-        return np.zeros(0, dtype=np.float64)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        return np.clip(np.asarray(model.predict_proba(inputs)[:, 1], dtype=np.float64), 0.0, 1.0)
+    # The one forecast rule, shared with live model scoring
+    return model_live.forecast(model, inputs)
 
 
 def _base_model(model: Any) -> Any:

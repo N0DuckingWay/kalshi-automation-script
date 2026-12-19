@@ -29,6 +29,7 @@ from kalshi_betting import (
     dashboard,
     historical,
     main,
+    model_live,
     pair_db,
     pair_features,
     scanner,
@@ -3324,8 +3325,9 @@ class TestTimeSeriesKellyParity:
             ("config", "held_pair_kelly_prob"): [["yes_ask_a", "no_ask_a", "yes_ask_b",
                                                    "no_ask_b"]],
             # Model mode's 2-cent test works out each side's mid spread from
-            # its own four asks, in the same order
-            ("config", "quotes_held"): [["yes_a", "no_a", "yes_b", "no_b"]],
+            # its own four asks, in the same order (quote_drift, which
+            # quotes_held tests against the 2 cents)
+            ("config", "quote_drift"): [["yes_a", "no_a", "yes_b", "no_b"]],
             # A live Kelly trim's line names the k it read, in the band of the
             # mid spread of the four asks it hands held_pair_kelly_prob (each
             # 1 minus the other side's best bid), in the same order
@@ -3614,6 +3616,15 @@ class TestTimeSeriesKellyParity:
         assert _function_calls(pair_features, "pair_columns", "stated_order")
         assert _function_calls(pair_db, "_ordered_pairs", "stated_order")
         assert _function_calls(pair_db, "write_pair_data", "_ordered_pairs")
+        # Live model scoring checks that a pair's A is the earlier stated
+        # deadline through the same helper, reading each market's deadline
+        # with the live finder's own reader (scanner._stated over the
+        # market's deadline profile), before it builds the pair's row
+        assert _function_calls(model_live, "_checked_pair", "stated_order")
+        assert _function_calls(model_live, "_checked_pair", "_stated_deadline")
+        assert _function_calls(model_live, "_stated_deadline", "_stated")
+        assert _function_calls(model_live, "_stated_deadline", "_market_deadline_profile")
+        assert _function_calls(model_live, "build_row", "_checked_pair")
         # Every reader of the shared order, anywhere in the package: the two
         # finders and the entry step, the cross-event check, the held-pair
         # reader and the pair database. A new reader is added here on purpose
