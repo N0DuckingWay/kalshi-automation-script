@@ -28,17 +28,24 @@ Purpose:
         (or, for a file an older version saved, that file's values in their
         new form; with none saved, the seed values,
         config.LIVE_DEFAULTS_SEED); with fields in its address (from a link,
-        --seed, or its own dropdown bar) it proposes those. At its top, a bar of dropdowns (the backtest page's filter
-        bar's fourteen controls, in that bar's order and words) shows the
-        proposal; choosing another value shows the page again proposing it,
-        and nothing is written on the way. Under the bar it shows the live
+        --seed, or its own dropdown bar) it proposes those. At its top, a
+        bar of sixteen controls shows the proposal: model mode's two
+        dropdowns, Model based trading and Model (whether to trade at a
+        trained model's forecast of the chance a pair pays, in place of k,
+        and which model file), then the backtest page's filter bar's
+        fourteen controls, in that bar's order and words;
+        choosing another value shows the page again proposing it, and
+        nothing is written on the way. Under the bar it shows the live
         defaults in force beside the proposed ones with every change
         highlighted, in red what the change can sell or leave in place
         (turning per-category k off keeps the values its table held fixed;
-        turning it on with Rebalance yes lifts a minimum price move), and,
+        turning it on with Rebalance yes lifts a minimum price move; model
+        mode switches several settings off and lets one trade reach the
+        whole size cap; turning it off keeps the values it held fixed), and,
         when the proposal turns per-category k on or changes its table, that
         table whole: a k for each Kalshi category in each band of mid
-        spread. It offers three buttons, always in this order: Dry run
+        spread; with model mode on, the model to trade with, and how it
+        scored when tested month by month. It offers three buttons, always in this order: Dry run
         (runs the live bot with the proposed settings but sends no orders,
         and saves nothing), Confirm and save (writes the proposal, or, when
         nothing changes, writes nothing), and, last and set apart, Confirm
@@ -61,7 +68,11 @@ Purpose:
       - /scheduler, the dashboard's Scheduler tab: a Start scheduler button,
         which starts the scheduler daemon (python -m kalshi_betting.scheduler)
         after the checks Confirm and trade goes through, and a table with one
-        row per scheduled run: its date, time and a short line per trade.
+        row per scheduled run: its date, time and a short line per trade. A
+        red line under the scheduler's state says when the saved model's
+        file may not be used, and that every run the scheduler starts stops
+        before trading while a model is saved (for now every live run
+        refuses model mode, whatever the model).
       - /runs/<id> shows one run: while it runs, its progress and the end of
         its output; once it ends, its outcome, read from the result file the
         run wrote (main.py --result-file) and the exit code, with each pair
@@ -127,12 +138,19 @@ Dependencies:
     SALE_KIND_KELLY_TRIM (a run page marks a Kelly trim), and model mode's
     pieces: ModelPin (the pin a model field's fingerprint is turned back
     into), ModelEntry (one entry of the models folder's list),
-    MODEL_FIXED_TOGGLES (the toggles model mode holds fixed),
+    MODEL_FIXED_TOGGLES (the toggles model mode holds fixed, which the bar
+    holds at Yes), MODEL_KINDS and MODEL_NAMES (the Model menu's order of
+    kinds and each kind's name), MODEL_FILE_PATTERN (when a model file not
+    in the list was trained, read from its name),
     read_model_manifest (the one reader of that list, which this server
     calls through the module as config.read_model_manifest, once per
     request) and check_model_pin (the check of a pinned model file before a
-    save, trade or dry run, called the same way; it reads the list once more
-    for itself). From run_lock:
+    save, trade or dry run; before the bar's Model menu offers a file other
+    than the proposal's own; on every trading page in model mode, for the
+    proposal's own model, whose failure turns the three buttons into
+    placeholders; and on every Scheduler tab load while the saved defaults
+    hold a model; called the same way; it reads the list once more for
+    itself each time). From run_lock:
     held() and holder(), to refuse a real-money run while another live
     trading run holds the machine's lock, and scheduler_held() and
     scheduler_holder(), to tell whether a scheduler daemon is running, from
@@ -218,8 +236,23 @@ Notes:
     dry run with a model goes ahead unless the model is exactly an entry of
     that list and its file passes config.check_model_pin (its fingerprint,
     its place in the list and the library versions it was trained under);
-    turning model mode off is never checked. Every live run still refuses
-    model mode (main.py exits 2). The dropdown bar's Per-category k menu
+    turning model mode off is never checked; the page signs the file name
+    it shows beside the fingerprint, and a POST whose fingerprint now names
+    another file (the list was rewritten in between) shows the page again
+    instead of saving or running. When the proposal's model file fails
+    those checks, the page says why in red and its three buttons are
+    placeholders. Dry run works in model mode: the run gets every toggle as
+    a flag, the pin as --model=<its JSON>. Every live run still refuses
+    model mode (main.py exits 2). The dropdown bar's first two dropdowns
+    turn model mode on or off (Model based trading: No or Yes) and pick the
+    model file (Model: each kind's newest file in that list, then the saved
+    model, marked "(saved)", and the proposal's own, each file other than
+    the proposal's own only when it passes those checks and a save of it
+    would be taken); picking Yes makes the bar script set every toggle model
+    mode holds fixed to its fixed value, and the page for it offers each of
+    those toggles that value alone and k its own, while the size cap, the
+    four rebalance settings and both exclusions stay free. The dropdown
+    bar's Per-category k menu
     offers No, Yes (the saved table, or with none saved the proposal's own
     or else the backtest's latest) and Yes (new table)
     (the backtest's latest, where it differs from the saved one), each table
@@ -350,7 +383,10 @@ from .config import (
     LIVE_DEFAULTS_SOURCE_PATTERN,
     LIVE_RUN_RESULT_FORMAT,
     MIN_PRICE_MOVES,
+    MODEL_FILE_PATTERN,
     MODEL_FIXED_TOGGLES,
+    MODEL_KINDS,
+    MODEL_NAMES,
     REBALANCE_MATURITY_DAYS,
     REBALANCE_WAIT_DAYS_CHOICES,
     SALE_KIND_KELLY_TRIM,
@@ -413,10 +449,11 @@ _REQUIRED = ("tier_floors", "spread_min", "spread_max", "k", "size_cap")
 _REPEATABLE = ("exclude_category", "exclude_tag")
 # The largest number of fields a query or form may hold: the fifteen of its
 # seventeen fields given once (the two name lists, exclude_category and
-# exclude_tag, are counted below), the fingerprint, nonce, token, action and
-# acknowledgement, with one to spare, plus the most categories and tags a link
+# exclude_tag, are counted below), the fingerprint, nonce, token, action,
+# acknowledgement and the model file name a page in model mode signs
+# (model_file), with one to spare, plus the most categories and tags a link
 # may name; more is refused unread
-_MAX_FIELDS = 21 + 2 * DEFAULTS_SERVER_MAX_FILTER_NAMES
+_MAX_FIELDS = 22 + 2 * DEFAULTS_SERVER_MAX_FILTER_NAMES
 # A plain decimal number in ASCII digits: no underscores, spaces, digits of
 # other scripts, "nan" or "inf"
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", re.ASCII)
@@ -473,6 +510,14 @@ _LINE_NAME_CHARS = 70
 _SCHEDULER_MONEY_LINE = ("Start scheduler places real orders: it runs the live bot with the "
                          "saved defaults at every scheduled time, and at once if the latest "
                          "one has no run.")
+# The red line under the scheduler's state when the saved defaults' model may
+# not be used ({words}: the model as the settings table names it; {why}: the
+# first check it fails, _model_refusal)
+_SCHEDULER_MODEL_UNUSABLE = ("The saved model {words} cannot be used: {why}. Every run the "
+                             "scheduler starts stops before trading (exit 2) while the saved "
+                             "defaults hold a model: for now every live run refuses model "
+                             "mode, whatever the model. To trade at a fixed k, pick No under "
+                             "Model based trading on the Trading tab and save.")
 # The query the page a Confirm and save that changed nothing is sent to:
 # /saved, saying nothing was written
 _UNCHANGED_QUERY = "unchanged=1"
@@ -488,6 +533,9 @@ _ARMED_BUTTONS = ("confirm-dry-run", "confirm", "confirm-trade", "start-schedule
 # the same format), and the start time at the head of a run folder's name
 _TIME = "%Y-%m-%dT%H:%M:%SZ"
 _FOLDER_TIME = "%Y%m%dT%H%M%SZ"
+# The UTC moment a trained model file's name carries (config.MODEL_FILE_PATTERN's
+# "moment" group), when it was trained, to the second
+_MODEL_FILE_TIME = "%Y%m%dT%H%M%SZ"
 
 # The scripts the pages run, each allowed by its hash and nothing else.
 #
@@ -633,11 +681,32 @@ _HELD_FIELDS = {
        if name not in ("spread_band", "exclude_categories", "exclude_tags")},
 }
 
+# The dropdowns model mode holds fixed (config.MODEL_FIXED_TOGGLES: per-category
+# k off, tier floors off, the spread band 0-1, no "Skip if closing within", no
+# sell level and so no minimum of days for it), by the name the bar gives each
+# (the Spread band by its id), with the fixed value as the query spells it. The
+# bar script sets each to this value whenever Model based trading reads Yes, so
+# the bar never asks for a model with any other value, which the server would
+# refuse. k, the size cap, the four rebalance dropdowns and both Exclude menus
+# are not here: model mode leaves them as picked
+_MODEL_HELD_FIELDS = {
+    "tb-band": _band_value(MODEL_FIXED_TOGGLES["spread_band"]),
+    **{name: _query_value(name, value) for name, value in MODEL_FIXED_TOGGLES.items()
+       if name != "spread_band"},
+}
+
 # The bar script, the trading page's too: it sends the dropdown bar (the form
 # tb-form, which asks for the trading page again by GET and never posts) as
 # soon as one of its dropdowns changes; a menu's Apply button sends it too.
 # Either way the whole bar goes, every menu's ticks included. Before the bar is
-# sent, while its Per-category k menu reads anything but No (a table's
+# sent, it first reads Model based trading (tb-modelon, a dropdown that sends
+# no field of its own): at Yes it copies the Model menu's choice (tb-model, the
+# chosen file's fingerprint; it too sends no field) into the hidden model field
+# the server reads, and sets each dropdown model mode holds fixed to its fixed
+# value (_MODEL_HELD_FIELDS, written into the script as JSON; Per-category k to
+# No among them), leaving k, the size cap, the four rebalance dropdowns and
+# every Exclude tick as they are; at No it sets the model field to off. Then,
+# while its Per-category k menu reads anything but No (a table's
 # digest), it sets each dropdown a table holds fixed to its fixed value
 # (_HELD_FIELDS, written into the script as JSON) and unticks every box of
 # the two Exclude menus (a menu may hold no box, one, or several, which the
@@ -659,6 +728,7 @@ _BAR_JS = """
   if (!form) { return; }
   var f = form.elements;
   var HELD = __HELD__;
+  var MODEL_HELD = __MODEL_HELD__;
   function untick(name) {
     var boxes = f[name];
     if (!boxes) { return; }
@@ -666,6 +736,13 @@ _BAR_JS = """
     for (var i = 0; i < boxes.length; i++) { boxes[i].checked = false; }
   }
   function settle() {
+    var modelOn = f['tb-modelon'];
+    if (modelOn && modelOn.value === 'on') {
+      f['model'].value = f['tb-model'].value;
+      Object.keys(MODEL_HELD).forEach(function (name) { f[name].value = MODEL_HELD[name]; });
+    } else if (modelOn) {
+      f['model'].value = 'off';
+    }
     var table = f['category_k'];
     if (table && table.value !== 'off') {
       Object.keys(HELD).forEach(function (name) { f[name].value = HELD[name]; });
@@ -691,7 +768,8 @@ _BAR_JS = """
     selects[i].addEventListener('change', function () { send(); form.submit(); });
   }
 })();
-""".replace("__HELD__", json.dumps(_HELD_FIELDS))
+""".replace("__HELD__", json.dumps(_HELD_FIELDS)).replace(
+    "__MODEL_HELD__", json.dumps(_MODEL_HELD_FIELDS))
 
 # The notifier, the trading page's and every run page's: when the page is
 # shown in a frame, it sends the page's message (its body's
@@ -867,7 +945,8 @@ _CATEGORY_K_NO_TABLE = (f"no backtest table yet (a backtest writes {K_TABLE_FILE
 _CATEGORY_K_FILE_REFUSED = "the backtest's table file cannot be used ({refusal})"
 _CATEGORY_K_SAVE_REFUSED = "the live defaults could not be saved with it ({refusal})"
 # The grey note beside the Per-category k menu while it is on: which menus it
-# holds and why (each held one offers its one value), and that it excludes nothing
+# holds and why (each held one offers its one value), and that it excludes
+# nothing
 _CATEGORY_K_HELD_NOTE = (
     "Spread band, Tier floors, Skip if closing within, Min. price movement, Sell and "
     "Min. days to maturity are held while per-category k is on, at the values its table "
@@ -875,8 +954,60 @@ _CATEGORY_K_HELD_NOTE = (
     "the table. Size cap still caps each trade, and Wait after a trade still applies, each at "
     "the value picked before. Rebalance and Rebalance until stay free. "
     "Pick No to change the others.")
+# The sentence that note ends with when Model based trading offers Yes: picking
+# it turns per-category k off (the bar script sets Per-category k to No)
+_CATEGORY_K_HELD_MODEL = "Yes under Model based trading turns per-category k off."
 # What each Exclude menu says in place of its boxes while per-category k is on
 _CATEGORY_K_NOTHING_EXCLUDED = "Nothing is excluded while per-category k is on."
+
+# The bar's two model mode dropdowns, first on the bar, in the words the
+# backtest page's filter bar is to use for its own model menus (it has none
+# yet): "Model based trading" (No or Yes: size, add to and trim
+# each pair at a trained model's forecast of the chance it pays, in place of
+# k) and "Model" (which trained model file to trade with)
+_BAR_MODEL_ON_LABEL = "Model based trading"
+_BAR_MODEL_LABEL = "Model"
+# The two choices of Model based trading, each with the value its dropdown
+# gives (the bar script reads it; the dropdown itself sends no field)
+_MODEL_ON_CHOICES = (("off", "No"), ("on", "Yes"))
+# A Model menu option's words: the kind's name (config.MODEL_NAMES) and the
+# day the file was trained, in UTC ({when}: _MODEL_DAY, "Dec 18"); when two
+# options would read alike, each adds its UTC time to the minute
+# (_MODEL_DAY_TIME, "Dec 18 11:39 UTC"), and when two still would, to the
+# second (_MODEL_DAY_SECOND, "Dec 18 11:39:05 UTC"); two that read alike even
+# then each add their fingerprint's first 8 hex digits (_MODEL_OPTION_DIGEST)
+_MODEL_OPTION = "{name} · trained {when}"
+_MODEL_DAY = "{when:%b} {when.day}"
+_MODEL_DAY_TIME = "{when:%b} {when.day} {when:%H:%M} UTC"
+_MODEL_DAY_SECOND = "{when:%b} {when.day} {when:%H:%M:%S} UTC"
+_MODEL_OPTION_DIGEST = "{words} · {prefix}"
+# The mark after the saved live defaults' model
+_MODEL_SAVED_MARK = " (saved)"
+# What the Model menu holds when no model can be offered: one option, "none",
+# whose value is off
+_MODEL_NONE = "none"
+# The grey note when the models folder's list names no model file: there is
+# no list yet, it cannot be read, or it is empty
+_MODEL_NO_FILES = ("Model based trading: Yes is not offered: the models folder's list names "
+                   "no trained model file (none trained yet, or the list cannot be read; a "
+                   "full backtest run trains them into the models folder, or run python3 -m "
+                   "kalshi_betting.model_lab).")
+# The grey note when a listed model file is not offered ({choice}: its words in
+# the Model menu; {why}: the first check it fails, as plain text)
+_MODEL_NOT_OFFERED = "Model: {choice} is not offered: {why}."
+# The reason a file is not offered when the saved model has its fingerprint
+# under another file name ({prefix}: the fingerprint's first 8 hex digits):
+# the bar sends only the fingerprint, which then picks the saved model
+_MODEL_SAME_AS_SAVED = ("the saved model has the same contents (fingerprint {prefix}) under "
+                        "another file name, so picking this one would pick the saved one")
+# The grey note beside the two switches while model mode is on: which menus it
+# holds (each offers its one value) and why, and which stay as picked
+_MODEL_HELD_NOTE = (
+    "Per-category k, Spread band, Tier floors, Skip if closing within, Sell and Min. days to "
+    "maturity are held while model-based trading is on, at the values it needs: the model's "
+    "forecast of the chance a pair pays replaces k and those settings. k is kept but not "
+    "used. Size cap, Rebalance, Min. price movement, Rebalance until, Wait after a trade and "
+    "both Exclude menus stay as you pick them. Pick No to change the held ones.")
 
 # The confirmation page's view of a per-category k table that a proposal turns
 # on, or puts in place of the saved one (_k_table_html): its heading, the line
@@ -916,6 +1047,82 @@ _K_OFF_HELD = ("per-category k goes off, but these settings keep the values it h
 _K_ON_MOVE = ("{label} goes from {before} to {after} (per-category k holds it there), so "
               "with Rebalance yes, held pairs it was holding back can be trimmed at the "
               "next run")
+
+# The confirmation page's view of the model a proposal in model mode trades
+# with (_model_section_html): its heading, one row per fact (label, then the
+# words; {first} is the first tested month, {cal} the groups kept back to
+# calibrate it), and what it says instead of the scores when the models
+# folder's list no longer names the file
+_MODEL_SECTION_HEADING = "Model to trade with"
+_MODEL_FACT_KIND = "Kind"
+_MODEL_FACT_FILE = "File"
+_MODEL_FACT_TRAINED = "Trained at"
+_MODEL_FACT_DATA = "Data through"
+_MODEL_FACT_FINGERPRINT = "Fingerprint"
+_MODEL_FACT_FINGERPRINT_TEXT = "{prefix}… (the first 8 of its 64 hex digits)"
+_MODEL_FACT_MONTHS = "Tested months"
+_MODEL_FACT_MONTHS_TEXT = "{count}, from {first}, each by a model that learned only from before it"
+_MODEL_FACT_NO_MONTHS = "none"
+_MODEL_FACT_ACCURACY = "Accuracy ratio"
+_MODEL_FACT_ACCURACY_TEXT = "{value} (0 is a coin flip, 1 perfect)"
+_MODEL_FACT_BRIER = "Brier score"
+_MODEL_FACT_BRIER_TEXT = "{value} (0 is perfect)"
+_MODEL_FACT_NO_SCORE = "not measured"
+_MODEL_FACT_HOURS = "Test hours"
+_MODEL_FACT_TRAINING = "Learned from"
+_MODEL_FACT_TRAINING_TEXT = "{pairs} pairs on {events} events"
+_MODEL_FACT_CALIBRATED = "Calibrated"
+_MODEL_FACT_CALIBRATED_YES = "yes, on {cal} events kept back from its first fit"
+_MODEL_FACT_CALIBRATED_NO = "no"
+_MODEL_UNLISTED = ("The models folder's list of trained model files no longer names this "
+                   "file, so the data it learned from and how its kind scored cannot be "
+                   "shown.")
+# The line under the facts of a listed model: whose scores they are
+_MODEL_SCORES_ABOUT = ("Tested months, accuracy ratio, Brier score and test hours are its "
+                       "kind's scores from the month-by-month test: each month was scored "
+                       "by a model of this kind that learned only from the months before "
+                       "it, not by this file.")
+# When a model file was trained, as its Trained at row words it
+_MODEL_FACT_TRAINED_TIME = "%Y-%m-%d %H:%M UTC"
+# The red line, and each button's reason, when the proposal's model file may
+# not be saved, traded or dry-run ({words}: the model as the settings table
+# names it; {why}: the first check it fails, _model_refusal)
+_MODEL_UNUSABLE = ("The model {words} cannot be used: {why}. Pick another model, or No under "
+                   "Model based trading.")
+_MODEL_UNUSABLE_BUTTON = "The model cannot be used: {why}"
+# The red lines while the proposal is in model mode: what it switches off
+# ({held}: each toggle it holds fixed, "label: value", by the bar's label and
+# in the bar's order, the value in the settings table's words, so Per-category
+# k reads "off" where its menu says No; {k}: the proposal's k), and that one
+# trade can reach the whole size cap ({cap}: the cap in the settings table's
+# words)
+_MODEL_HOLDS_OFF = ("model-based trading switches these off, whatever was saved ({held}); "
+                    "k ({k}) is kept but not used: each pair is priced at the model's "
+                    "forecast of the chance it pays")
+_MODEL_FULL_CAP = ("in model mode one trade can reach your full size cap ({cap}), since "
+                   "a model's forecast has no ceiling the way a fixed k has (with a fixed "
+                   "k, Kelly never asks for more than 1 − k of the account), and with "
+                   "Rebalance yes, add-ons can top a held pair up to it")
+# The red line when the saved defaults' model and the proposal's differ
+# ({before} and {after}: each as the settings table names it)
+_MODEL_CHANGES = "the model changes from {before} to {after}"
+# The red line when a proposal turns model mode off but keeps values it held
+# fixed ({held}: each as the bar above shows it, "label: value", in the bar's
+# order)
+_MODEL_OFF_HELD = ("model-based trading goes off, but these settings keep the values it held "
+                   "fixed ({held}). They stay until you change them on the bar above")
+# The banner when the model a page showed is not the one its fingerprint
+# names when its button is pressed: the models folder's list was rewritten
+# in between ({digest}: the fingerprint's first 8 digits; {shown} and {now}:
+# the two file names)
+_MODEL_SHOWN_CHANGED = ("The models folder's list changed after this page was shown: the "
+                        "model fingerprint {digest} now names the file {now}, not {shown}, "
+                        "so nothing was saved or traded. Check the model below, then press "
+                        "a button again.")
+# The same banner when the page said nothing of the model file it showed, or
+# showed one for a proposal with model mode off
+_MODEL_SHOWN_MISSING = ("This page did not say which model file it showed, so nothing was "
+                        "saved or traded. Check the model below, then press a button again.")
 
 # The notes that follow the buttons
 _DRY_RUN_NOTE = ("Dry run runs the same search and sizing but sends no orders and leaves "
@@ -1083,17 +1290,27 @@ class _Controls:
         fingerprint (str): _fingerprint of the defaults the page was built on.
         nonce (str): The page's one-time nonce (32 hex digits).
         token (str): The token signing the page's purpose, fingerprint, nonce
-            and proposal fields.
+            and proposal fields, and the model file the page shows.
         slots (tuple[_Slot, ...]): The buttons in page order; the last is
             Confirm and trade.
         attention (_Notice | None): The warning about the last real-money
             run, or None.
+        model_file (str | None): The file name of the model the page shows
+            (the proposal's pin), which the form carries as a signed field
+            of its own (model_file) so a POST can tell whether its
+            fingerprint still names that file; None with model mode off.
+        model_refusal (str | None): Why the proposal's model may not be
+            saved, traded or dry-run (_model_refusal), as plain text; None
+            when it may, or with model mode off. With a reason, the three
+            buttons are placeholders.
     """
     fingerprint: str
     nonce: str
     token: str
     slots: tuple
     attention: _Notice | None
+    model_file: str | None = None
+    model_refusal: str | None = None
 
 
 @dataclass
@@ -1624,9 +1841,11 @@ def _model_list() -> tuple[ModelEntry, ...]:
     config.MODEL_MANIFEST_FILENAME), one entry per final model file: its
     kind, file name and fingerprint, when it was trained and how it scored.
     The server reads it afresh once per request and hands that one reading
-    to the proposal and to its own list check before a save or a run
-    (_model_refusal), so they see one list; config.check_model_pin, which
-    runs after that check, reads the list once more for itself. Training
+    to the proposal, to the page's Model menu (_model_menus) and to its own
+    list check before a save or a run (_model_refusal), so they see one
+    list; config.check_model_pin, which runs after that check (for the
+    menu, once for each file it would offer), reads the list once more for
+    itself each time. Training
     may add entries at any time, so a reading is never kept between
     requests.
 
@@ -2234,31 +2453,39 @@ def _fingerprint(current: LiveSettings | None,
 
 
 def _signed_text(purpose: str, fingerprint: str, nonce: str,
-                 params: dict[str, list[str]]) -> str:
+                 params: dict[str, list[str]], model_file: str | None = None) -> str:
     """
     Build the text a page's token signs.
 
-    The page's purpose (_CONFIRM_PURPOSE, the trading page's form, the one
-    form this server signs), the fingerprint of the defaults in force, the
-    page's nonce, each on its own line, then every
+    The page's purpose (_CONFIRM_PURPOSE, the trading page's form, or
+    _SCHEDULER_PURPOSE, the scheduler page's), the fingerprint of the
+    defaults in force, the page's nonce, each on its own line, then every
     proposal field as the request gave it, sorted by field name and
     URL-encoded; a field given more than once (a category or tag) keeps its
     values in the order given. The raw strings are signed, never values
     re-rendered from LiveSettings, so the POST must repeat exactly what the
-    page showed.
+    page showed. When the page shows a model (model mode on), a last line
+    holds its file name, URL-encoded as model_file=<name>: the model field
+    names the model by its fingerprint alone, so the file the page showed
+    is signed beside it.
 
     Args:
-        purpose (str): The page's purpose (_CONFIRM_PURPOSE).
+        purpose (str): The page's purpose (_CONFIRM_PURPOSE or _SCHEDULER_PURPOSE).
         fingerprint (str): _fingerprint of the defaults the page was built on.
         nonce (str): The page's one-time nonce.
         params (dict[str, list[str]]): The request's fields; any other than
             _FIELDS is not signed.
+        model_file (str | None): The file name of the model the page shows;
+            None (default) when it shows none, which adds no line.
 
     Returns:
         str: The text to sign.
     """
     pairs = [(name, value) for name in sorted(_FIELDS) for value in params.get(name, ())]
-    return "\n".join((purpose, fingerprint, nonce, urlencode(pairs)))
+    lines = [purpose, fingerprint, nonce, urlencode(pairs)]
+    if model_file is not None:
+        lines.append(urlencode([("model_file", model_file)]))
+    return "\n".join(lines)
 
 
 def _page(title: str, body: str, *, scripts: tuple[str, ...] = (), refresh: int | None = None,
@@ -2384,6 +2611,8 @@ def _form_html(target: str, params: dict[str, list[str]], controls: _Controls,
     """
     Build the trading page's form that posts: the hidden fields, then the buttons in their fixed order.
 
+    The hidden fields are the proposal's, then the fingerprint, nonce and
+    token, then, while the page shows a model, its file name (model_file).
     The buttons before the last come first; after a visible gap, the red line
     saying the last button places real orders, the acknowledgement box when
     the attention banner shows and that button applies, and the last button.
@@ -2409,6 +2638,11 @@ def _form_html(target: str, params: dict[str, list[str]], controls: _Controls,
     hidden += [f"<input type=\"hidden\" name=\"fingerprint\" value=\"{controls.fingerprint}\">",
                f"<input type=\"hidden\" name=\"nonce\" value=\"{controls.nonce}\">",
                f"<input type=\"hidden\" name=\"token\" value=\"{controls.token}\">"]
+    if controls.model_file is not None:
+        # The model file the page shows, signed beside the fingerprint the
+        # model field names it by
+        hidden.append(f"<input type=\"hidden\" name=\"model_file\" "
+                      f"value=\"{html.escape(controls.model_file)}\">")
     *first, last = controls.slots
     parts = [f"<form method=\"post\" action=\"{target}\">", "".join(hidden),
              "<p>" + " ".join(_slot_html(slot) for slot in first) + "</p>",
@@ -2919,9 +3153,11 @@ def _bar_select(label: str, name: str, values: list, shown: object, field: str,
     Each option's value is the field's value as a confirmation query spells
     it (_query_value), and its text is the setting's words in the table below
     (config.live_setting_text). The option whose spelling is the shown
-    value's is selected. A select is never rendered disabled (a browser
-    leaves a disabled select out of the form it sends); a choice that does
-    not apply is left out of its values instead.
+    value's is selected. This function never renders a select disabled (a
+    browser leaves a disabled select out of the form it sends); a choice
+    that does not apply is left out of its values instead. On the bar only
+    the Model menu, which _model_menus renders and which sends no field, is
+    ever disabled.
 
     Args:
         label (str): The dropdown's label, as the backtest page's bar words it.
@@ -3096,7 +3332,9 @@ def _category_k_menu(settings: LiveSettings, source: str, saved: KTable | None,
     Its words are written here rather than through config.live_setting_text,
     which words a table by its digest and cannot tell "Yes" from "Yes (new
     table)"; its markup is the one _bar_select writes for every other
-    dropdown.
+    dropdown. While the proposal is in model mode (a model holds per-category
+    k off, config.MODEL_FIXED_TOGGLES), the menu offers No alone and gives no
+    note: the note beside the model switches says why (_MODEL_HELD_NOTE).
 
     Args:
         settings (LiveSettings): The proposal the page shows.
@@ -3110,6 +3348,11 @@ def _category_k_menu(settings: LiveSettings, source: str, saved: KTable | None,
         str: The label and its select, then any note, every text escaped.
     """
     shown = settings.category_k
+    if settings.model is not None:
+        # Model mode holds per-category k off: No alone, as each held dropdown
+        # offers its one value
+        return _category_k_select([(_query_value("category_k", None), _CATEGORY_K_NO)],
+                                  _query_value("category_k", shown), [])
     # "Yes": the saved table; with none saved, the proposal's own, else the
     # backtest's latest
     yes = saved if saved is not None else (shown if shown is not None else latest.table)
@@ -3137,7 +3380,21 @@ def _category_k_menu(settings: LiveSettings, source: str, saved: KTable | None,
     elif yes is None:
         notes.append(_CATEGORY_K_NOT_OFFERED.format(choice=_CATEGORY_K_YES,
                                                     why=_CATEGORY_K_NO_TABLE))
-    chosen = _query_value("category_k", shown)
+    return _category_k_select(choices, _query_value("category_k", shown), notes)
+
+
+def _category_k_select(choices: list[tuple[str, str]], chosen: str, notes: list[str]) -> str:
+    """
+    Render the Per-category k menu's markup: its label, its select and its grey notes.
+
+    Args:
+        choices (list[tuple[str, str]]): Each option's value and words, in order.
+        chosen (str): The value of the option to select.
+        notes (list[str]): The grey notes to show after it, as plain text.
+
+    Returns:
+        str: The label and its select, then the notes, every text escaped.
+    """
     options = "".join(
         f"<option value=\"{html.escape(value)}\"{' selected' if value == chosen else ''}>"
         f"{html.escape(words)}</option>"
@@ -3147,18 +3404,269 @@ def _category_k_menu(settings: LiveSettings, source: str, saved: KTable | None,
             + "".join(f"<span class=\"note\">{html.escape(note)}</span>" for note in notes))
 
 
+def _model_offer_refusal(settings: LiveSettings, pin: ModelPin, source: str,
+                         current: LiveSettings | None,
+                         models: tuple[ModelEntry, ...]) -> str | None:
+    """
+    Say why the bar's Model menu may not offer a model file; None when a save of it is taken.
+
+    The menu offers a file other than the proposal's own only when Confirm
+    and save would take this proposal with it (the proposal's own is always
+    offered, as every dropdown's own value is). What Yes with this file
+    sends is not the proposal as it stands: the bar script sets the hidden
+    model field to the file's fingerprint and every toggle model mode holds
+    fixed to its fixed value before it sends the bar, so the save is this
+    proposal with the pin and those values (config.MODEL_FIXED_TOGGLES), its
+    k, size cap, four rebalance settings and exclusions as they are. In
+    order: the pin must be exactly an entry of the models folder's list as
+    this request read it, and its file must pass config.check_model_pin
+    (_model_refusal, the check a save or a run makes); the fingerprint the
+    option sends must come back as this very pin (_model_named, the
+    server's reading of the field); and that save must pass the very check
+    Confirm and save runs (config.stage_live_defaults), which writes nothing.
+
+    Args:
+        settings (LiveSettings): The proposal the page shows.
+        pin (ModelPin): The model file the option would pick.
+        source (str): The source note a save from the bar would keep ("" for
+            none: the bar never keeps the seed's).
+        current (LiveSettings | None): The saved values a left-out field
+            keeps (_kept_base), whose pin a fingerprint is first looked for
+            in; None when none are saved.
+        models (tuple[ModelEntry, ...]): The models folder's list as the
+            request handler read it (_model_list).
+
+    Returns:
+        str | None: The first failure, as plain text; None when every check passes.
+    """
+    refusal = _model_refusal(pin, models)
+    if refusal is not None:
+        return refusal
+    try:
+        if _model_named(pin.digest, current, models) != pin:
+            # The fingerprint is looked for in the saved pin first, so only
+            # the saved model under another file name can answer here
+            return _MODEL_SAME_AS_SAVED.format(prefix=pin.digest[:8])
+        # The proposal as the bar sends it once this file is picked. It keeps
+        # the name settings, since tests/test_strategy.py checks that every
+        # settings argument of the package is passed by that name
+        settings = dc_replace(settings, model=pin, **MODEL_FIXED_TOGGLES)
+        # Cross-module: save_live_defaults' own check, run alone (it builds and
+        # reads back the file a save would write, and writes nothing)
+        stage_live_defaults(settings, source=source)
+    except ValueError as exc:
+        # A LiveDefaultsError, LiveSettings' own refusal or _model_named's
+        # refusal of a fingerprint two files share is a ValueError
+        return _log_safe(str(exc) or type(exc).__name__)
+    return None
+
+
+def _model_trained_at(pin: ModelPin, models: tuple[ModelEntry, ...]) -> datetime:
+    """
+    Read when a model file was trained, in UTC: from its list entry, or from its file name.
+
+    Args:
+        pin (ModelPin): The model file's pin.
+        models (tuple[ModelEntry, ...]): The models folder's list as read for
+            this request.
+
+    Returns:
+        datetime: The entry's trained_at when the list holds exactly this
+            pin; else the moment its file name carries (ModelPin holds every
+            pin's file to config.MODEL_FILE_PATTERN, so it always has one).
+    """
+    for entry in models:
+        if (entry.kind, entry.file, entry.digest) == (pin.kind, pin.file, pin.digest):
+            return entry.trained_at
+    moment = MODEL_FILE_PATTERN.fullmatch(pin.file)["moment"]
+    return datetime.strptime(moment, _MODEL_FILE_TIME).replace(tzinfo=UTC)
+
+
+def _model_menus(settings: LiveSettings, source: str, saved: ModelPin | None,
+                 current: LiveSettings | None,
+                 models: tuple[ModelEntry, ...]) -> tuple[str, bool]:
+    """
+    Render the bar's two model mode dropdowns, Model based trading and Model, and their notes.
+
+    Model mode sizes, adds to and trims each time-series pair at a trained
+    model's forecast of the chance it pays, in place of k. "Model based
+    trading" offers No (value off) and Yes (value on); "Model" offers one
+    option per model file, its value the file's fingerprint (the query's
+    spelling of the model field, _query_value). Neither has a name, so
+    neither sends a field: the bar script copies the choice into the bar's
+    hidden model field (off at No, the Model menu's value at Yes).
+
+    The Model menu lists, kind by kind in config.MODEL_KINDS' order: that
+    kind's newest file in the models folder's list; then the saved live
+    defaults' model when it is of that kind and is not that file, marked
+    "(saved)" (the saved one is marked wherever it is listed); then the
+    proposal's own model when it is neither. Each fingerprint is listed
+    once. A file other than the proposal's own is offered only when a save
+    of Yes with it would be taken (_model_offer_refusal); a grey note says
+    why one is not offered. The proposal's own model is always listed and
+    selected, as every dropdown's own value is, even when its file fails a
+    check (the page then says so; the POST refuses it anyway). While the
+    proposal's model is off, the saved model is selected when it is offered,
+    else the first offered file, and the Model menu is rendered disabled
+    (greyed): a person picks Yes first, and the script then reads the
+    Model menu's choice. With no file offered and the proposal's model off,
+    Model based trading offers No alone, the Model menu holds one option,
+    "none" (value off), and, when the list names no file at all, a grey note
+    says how to train one. Each option reads "<kind's name> · trained <Mon
+    D>", the day the file was trained in UTC; when two files shown on the
+    menu or in a note would read alike, each adds its UTC time to the
+    minute, or to the second when the minute is not enough, or else its
+    fingerprint's first 8 hex digits.
+
+    Args:
+        settings (LiveSettings): The proposal the page shows.
+        source (str): The page's source note ("" for none).
+        saved (ModelPin | None): The saved live defaults' model; None when
+            none is saved or they hold none.
+        current (LiveSettings | None): The saved values a left-out field
+            keeps (_kept_base), which _model_named reads a fingerprint
+            against; None when none are saved.
+        models (tuple[ModelEntry, ...]): The models folder's list as the
+            request handler read it (_model_list), newest first.
+
+    Returns:
+        tuple[str, bool]: The two labels and their selects, then any notes,
+            every text escaped; and whether Model based trading offers Yes
+            (at least one file is listed), which the Per-category k menu's
+            held note says when it does.
+    """
+    shown = settings.model
+    # The source note a save from the bar keeps: never the seed's
+    kept = "" if source == LIVE_DEFAULTS_SEED_SOURCE else source
+    # Every file the menu considers, kind by kind: the kind's newest, then the
+    # saved model, then the proposal's own
+    candidates = []
+    for kind in MODEL_KINDS:
+        newest = next((entry for entry in models if entry.kind == kind), None)
+        if newest is not None:
+            candidates.append(ModelPin(kind=newest.kind, file=newest.file, digest=newest.digest))
+        candidates += [pin for pin in (saved, shown) if pin is not None and pin.kind == kind]
+    listed: list[ModelPin] = []
+    refused: list[tuple[ModelPin, str]] = []
+    for pin in candidates:
+        if any(pin.digest == other.digest for other in listed):
+            continue
+        if shown is not None and pin.digest == shown.digest and pin != shown:
+            # The proposal's own model holds this fingerprint, and it is listed
+            # at its own turn
+            continue
+        if pin == shown:
+            listed.append(pin)
+            continue
+        if any(pin == other for other, _ in refused):
+            continue
+        refusal = _model_offer_refusal(settings, pin, kept, current, models)
+        if refusal is None:
+            listed.append(pin)
+        else:
+            refused.append((pin, refusal))
+    # Each file's words: the day it was trained, with its time to the minute
+    # when two would read alike on the menu or in its notes, to the second
+    # when two still would, and its fingerprint's first digits when even
+    # that is not enough
+    trained = {pin: _model_trained_at(pin, models)
+               for pin in [*listed, *(pin for pin, _ in refused)]}
+
+    def at(pin: ModelPin, when_format: str) -> str:
+        """
+        Word a file by its kind and when it was trained, in UTC, in one of the three formats.
+
+        Args:
+            pin (ModelPin): The file's pin.
+            when_format (str): _MODEL_DAY, _MODEL_DAY_TIME or _MODEL_DAY_SECOND.
+
+        Returns:
+            str: "<kind's name> · trained <when>".
+        """
+        return _MODEL_OPTION.format(name=MODEL_NAMES[pin.kind],
+                                    when=when_format.format(when=trained[pin]))
+
+    def words(pin: ModelPin) -> str:
+        """
+        Word a file as the Model menu and its notes do.
+
+        Args:
+            pin (ModelPin): The file's pin.
+
+        Returns:
+            str: Its kind and training day, with as much of its UTC time as
+                tells it from every other file shown that reads alike (and
+                its fingerprint's first 8 hex digits when the second does
+                not), and the saved mark on the saved model.
+        """
+        for when_format in (_MODEL_DAY, _MODEL_DAY_TIME, _MODEL_DAY_SECOND):
+            text = at(pin, when_format)
+            if [at(other, when_format) for other in trained].count(text) == 1:
+                break
+        else:
+            text = _MODEL_OPTION_DIGEST.format(words=text, prefix=pin.digest[:8])
+        return text + (_MODEL_SAVED_MARK if pin == saved else "")
+
+    if shown is not None:
+        chosen = shown
+    elif saved is not None and saved in listed:
+        chosen = saved
+    else:
+        chosen = listed[0] if listed else None
+    on_choices = _MODEL_ON_CHOICES if listed else _MODEL_ON_CHOICES[:1]
+    on_value = "off" if shown is None else "on"
+    model_choices = ([(pin.digest, words(pin)) for pin in listed] if listed
+                     else [(_query_value("model", None), _MODEL_NONE)])
+    model_value = model_choices[0][0] if chosen is None else chosen.digest
+
+    def select(label: str, select_id: str, choices, value: str, disabled: bool) -> str:
+        """
+        Render one of the two dropdowns: its label and a select with no name.
+
+        Args:
+            label (str): The dropdown's label.
+            select_id (str): The select's id, by which the bar script reads it.
+            choices: Each option's value and words, in order.
+            value (str): The value of the option to select.
+            disabled (bool): Whether to render the select disabled (greyed).
+
+        Returns:
+            str: The label and its select, every text escaped.
+        """
+        options = "".join(
+            f"<option value=\"{html.escape(option)}\"{' selected' if option == value else ''}>"
+            f"{html.escape(text)}</option>"
+            for option, text in choices)
+        return (f"<label>{html.escape(label)}: <select id=\"{select_id}\""
+                f"{' disabled' if disabled else ''} autocomplete=\"off\">{options}</select>"
+                "</label>")
+
+    notes = [_MODEL_NOT_OFFERED.format(choice=words(pin), why=why) for pin, why in refused]
+    if not models and shown is None:
+        notes.append(_MODEL_NO_FILES)
+    return (select(_BAR_MODEL_ON_LABEL, "tb-modelon", on_choices, on_value, False)
+            + select(_BAR_MODEL_LABEL, "tb-model", model_choices, model_value, shown is None)
+            + "".join(f"<span class=\"note\">{html.escape(note)}</span>" for note in notes),
+            bool(listed))
+
+
 def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
-              saved_table: KTable | None, latest: _TableFile) -> str:
+              saved_table: KTable | None, latest: _TableFile, saved_model: ModelPin | None,
+              current: LiveSettings | None, models: tuple[ModelEntry, ...]) -> str:
     """
     Build the trading page's dropdown bar: a GET form back to /confirm showing the proposal.
 
-    The fourteen controls, in the backtest page's filter bar's order and
-    words: Per-category k, Spread band, Tier floors, k, Size cap, Skip if
-    closing within, Rebalance, Min. price movement, Rebalance until, Wait
-    after a trade, Sell, Min. days to maturity, then the Exclude categories
-    and Exclude tags menus. Per-category k offers No, Yes and Yes (new table)
-    (_category_k_menu). With it off, each other dropdown offers config's
-    grid (DEFAULTS_SERVER_SPREAD_BANDS, INTERVAL_DISCOUNT_SWEEP,
+    Sixteen controls: first model mode's two dropdowns, Model based trading
+    and Model (_model_menus), then the backtest page's filter bar's fourteen
+    controls, in that bar's order and words: Per-category k, Spread band,
+    Tier floors, k, Size cap, Skip if closing within, Rebalance, Min. price
+    movement, Rebalance until, Wait after a trade, Sell, Min. days to
+    maturity, then the Exclude categories and Exclude tags menus. The two
+    model labels are the words the backtest page's bar is to use for its
+    own model menus, which it does not have yet.
+    Per-category k offers No, Yes and Yes (new table) (_category_k_menu).
+    With per-category k and model mode off, each other dropdown offers
+    config's grid (DEFAULTS_SERVER_SPREAD_BANDS, INTERVAL_DISCOUNT_SWEEP,
     DEFAULTS_SERVER_SIZE_CAPS, BUY_MIN_DAYS_TO_CLOSE_CHOICES,
     MIN_PRICE_MOVES, REBALANCE_MATURITY_DAYS, REBALANCE_WAIT_DAYS_CHOICES,
     TAKE_PROFIT_LEVELS, TAKE_PROFIT_MIN_DAYS) plus the proposal's own value
@@ -3168,13 +3676,14 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     until only "maturity"; with Sell off, Min. days to maturity offers only
     "any". "Skip if closing within" (the bot buys no pair, and adds to none,
     whose markets stop trading within that many days) depends on no other
-    setting, so it always offers every choice of
-    BUY_MIN_DAYS_TO_CLOSE_CHOICES, its 0 as "off". "Wait after a trade" has
-    no off and is saved with Rebalance no as well (it then changes nothing),
-    so it too always offers every choice. Every grid a per-category k
-    table holds a value from holds that fixed value
-    (config.CATEGORY_K_FIXED_TOGGLES), so the bar script can set each to it
-    when Yes is picked.
+    dropdown, so with per-category k and model mode off it offers every
+    choice of BUY_MIN_DAYS_TO_CLOSE_CHOICES, its 0 as "off" (either one
+    holds it at off, below). "Wait after a trade" has no off and is saved
+    with Rebalance no as well (it then changes nothing), so with
+    per-category k off it too offers every choice. Every grid a per-category k
+    table or model mode holds a value from holds that fixed value
+    (config.CATEGORY_K_FIXED_TOGGLES, config.MODEL_FIXED_TOGGLES), so the
+    bar script can set each to it when Yes is picked on either menu.
 
     With per-category k on (the proposal has a table), the page draws what
     the table holds: each dropdown it holds fixed (Spread band, Tier floors,
@@ -3183,23 +3692,35 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     trade the proposal's own value alone (k is kept but unused; the cap
     still caps each trade, and the wait still holds back each rebalance),
     and both menus list no name, each saying nothing is excluded; a grey
-    note beside the Per-category k menu says why (_CATEGORY_K_HELD_NOTE).
-    Rebalance and Rebalance until stay free. Picking No asks for the page
-    again, which offers every choice once more, the held dropdowns at their
-    fixed values until they are changed.
+    note beside the Per-category k menu says why (_CATEGORY_K_HELD_NOTE),
+    and, while Model based trading offers Yes, that picking it turns
+    per-category k off (_CATEGORY_K_HELD_MODEL).
+    Rebalance and Rebalance until stay free. With model mode on (the
+    proposal has a model), the page draws what model mode holds the same
+    way: Per-category k offers No alone, Spread band, Tier floors, Skip if
+    closing within, Sell and Min. days to maturity their fixed values
+    alone, and k the proposal's own alone (kept but unused); Size cap,
+    Rebalance, Min. price movement, Rebalance until and Wait after a trade
+    offer their usual choices, and both menus list every name with the
+    proposal's ticks, as with model mode off; a grey note beside the two
+    model dropdowns says why (_MODEL_HELD_NOTE). The two never hold at
+    once (LiveSettings refuses a table beside a model). Picking No on
+    either asks for the page again, which offers every choice once more,
+    the held dropdowns at their fixed values until they are changed.
 
     The spread band dropdown has no name: two hidden fields, spread_min and
     spread_max, carry it (the bar script copies a choice into them). A third
     hidden field, model, carries the proposal's model mode as the query
-    spells it (off, or the pinned model file's fingerprint), which no
-    dropdown shows, so a choice made on the bar keeps it. With
-    per-category k off, each menu lists the names the proposal excludes,
-    ticked, then the names file's others (_listed), and a grey note says
-    when that file could not be used. A hidden source field keeps the page's
-    source note, but never the seed's, which may label only the seed values.
-    So the form, sent as a browser sends a GET form, names every field, and
-    asks for exactly the proposal the bar shows when it is sent (the page's
-    own, with the choices made on the bar since).
+    spells it (off, or the pinned model file's fingerprint); the two model
+    dropdowns have no name either, and the bar script sets the model field
+    from them. With per-category k off, each menu lists the names the
+    proposal excludes, ticked, then the names file's others (_listed), and
+    a grey note says when that file could not be used. A hidden source
+    field keeps the page's source note, but never the seed's, which may
+    label only the seed values. So the form, sent as a browser sends a GET
+    form, names every field, and asks for exactly the proposal the bar
+    shows when it is sent (the page's own, with the choices made on the bar
+    since).
 
     It is a form of its own, outside the form that posts: it only asks for
     the page again, never saves or runs anything, and has no button named
@@ -3214,6 +3735,14 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
             per-category k table; None when none is saved or they hold none.
         latest (_TableFile): Keyword-only. The backtest's latest table file,
             as read for this page (_backtest_table).
+        saved_model (ModelPin | None): Keyword-only. The saved live
+            defaults' model; None when none is saved or they hold none.
+        current (LiveSettings | None): Keyword-only. The saved values a
+            left-out field keeps (_kept_base), which the Model menu's check
+            of a file reads its fingerprint against; None when none are saved.
+        models (tuple[ModelEntry, ...]): Keyword-only. The models folder's
+            list as the request handler read it (_model_list), which the
+            Model menu offers.
 
     Returns:
         str: The bar's HTML, every name escaped.
@@ -3221,22 +3750,37 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     band = settings.spread_band
     until = settings.rebalance_min_days_to_maturity
     # With per-category k on, each dropdown a table holds fixed offers its
-    # fixed value alone, and k, Size cap and Wait after a trade their own alone
-    held = settings.category_k is not None
-    fixed = CATEGORY_K_FIXED_TOGGLES
+    # fixed value alone, and k, Size cap and Wait after a trade their own
+    # alone; with model mode on, each dropdown model mode holds fixed offers
+    # its fixed value alone, and k its own alone
+    table_on = settings.category_k is not None
+    model_on = settings.model is not None
+    # Held by either: tier floors, the band, "Skip if closing within", Sell
+    # and its minimum of days, at the same values in both
+    held = table_on or model_on
+    fixed = MODEL_FIXED_TOGGLES if model_on else CATEGORY_K_FIXED_TOGGLES
     bands = (fixed["spread_band"],) if held else DEFAULTS_SERVER_SPREAD_BANDS
+    model_menus, offers_model = _model_menus(settings, source, saved_model, current, models)
     parts = ["<form id=\"tb-form\" method=\"get\" action=\"/confirm\" autocomplete=\"off\">",
-             _category_k_menu(settings, source, saved_table, latest)]
-    if held:
-        parts.append(f"<span class=\"note\">{html.escape(_CATEGORY_K_HELD_NOTE)}</span>")
+             model_menus]
+    if model_on:
+        parts.append(f"<span class=\"note\">{html.escape(_MODEL_HELD_NOTE)}</span>")
+    parts.append(_category_k_menu(settings, source, saved_table, latest))
+    if table_on:
+        # The held note ends by saying Yes under Model based trading turns
+        # per-category k off, only while that Yes is offered
+        note = (f"{_CATEGORY_K_HELD_NOTE} {_CATEGORY_K_HELD_MODEL}" if offers_model
+                else _CATEGORY_K_HELD_NOTE)
+        parts.append(f"<span class=\"note\">{html.escape(note)}</span>")
     parts += [_bar_select(_BAR_BAND_LABEL, "", _bar_choices(bands, band), band, "spread_band",
                           select_id="tb-band"),
               f"<input type=\"hidden\" name=\"spread_min\" "
               f"value=\"{_query_value('spread_min', band[0])}\">"
               f"<input type=\"hidden\" name=\"spread_max\" "
               f"value=\"{_query_value('spread_max', band[1])}\">"
-              # The proposal's model mode, which no dropdown shows: off, or the
-              # pinned file's fingerprint, so a choice made on the bar keeps it
+              # The proposal's model mode: off, or the pinned file's
+              # fingerprint. The bar script sets it from the two model
+              # dropdowns, which send no field of their own
               f"<input type=\"hidden\" name=\"model\" "
               f"value=\"{_query_value('model', settings.model)}\">"]
     # Each dropdown's values, as LiveSettings holds them; "maturity" (0 days)
@@ -3249,7 +3793,8 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
                         settings.tier_floors, "tier_floors"),
         "k": (_bar_choices(() if held else INTERVAL_DISCOUNT_SWEEP, settings.interval_discount),
               settings.interval_discount, "interval_discount"),
-        "size_cap": (_bar_choices(() if held else DEFAULTS_SERVER_SIZE_CAPS, settings.size_cap),
+        "size_cap": (_bar_choices(() if table_on else DEFAULTS_SERVER_SIZE_CAPS,
+                                  settings.size_cap),
                      settings.size_cap, "size_cap"),
         # Every choice always applies: the rule reads no other setting
         "buy_min_days_to_close": (
@@ -3259,7 +3804,8 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
             skip_days, "buy_min_days_to_close"),
         "rebalance": (_bar_choices((False, True), settings.rebalance, ordered=False),
                       settings.rebalance, "rebalance"),
-        "min_price_move": (_bar_choices((fixed["min_price_move"],) if held
+        "min_price_move": (_bar_choices((CATEGORY_K_FIXED_TOGGLES["min_price_move"],)
+                                        if table_on
                                         else (None, *MIN_PRICE_MOVES) if settings.rebalance
                                         else (None,), settings.min_price_move),
                            settings.min_price_move, "min_price_move"),
@@ -3271,7 +3817,7 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
         # turned on, so every choice always applies; with per-category k on, the
         # proposal's own alone, which still applies
         "rebalance_wait_days": (
-            _bar_choices(() if held else REBALANCE_WAIT_DAYS_CHOICES,
+            _bar_choices(() if table_on else REBALANCE_WAIT_DAYS_CHOICES,
                          settings.rebalance_wait_days),
             settings.rebalance_wait_days, "rebalance_wait_days"),
         "sell_at": (_bar_choices((fixed["sell_at"],) if held else (None, *TAKE_PROFIT_LEVELS),
@@ -3291,7 +3837,7 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     listed = {"exclude_category": _listed(settings.exclude_categories, names.categories),
               "exclude_tag": _listed(settings.exclude_tags, names.tags)}
     for name, label in _BAR_MENU_LABELS:
-        if held:
+        if table_on:
             # A table excludes nothing: no box to tick
             parts.append(_bar_menu(label, name, (), None, empty=_CATEGORY_K_NOTHING_EXCLUDED))
         else:
@@ -3299,7 +3845,7 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     if source and source != LIVE_DEFAULTS_SEED_SOURCE:
         parts.append(f"<input type=\"hidden\" name=\"source\" value=\"{html.escape(source)}\">")
     # The names file matters only while the menus list its names
-    if names.note is not None and not held:
+    if names.note is not None and not table_on:
         parts.append(f"<span class=\"note\">{html.escape(names.note)}</span>")
     parts.append("</form>")
     return "\n".join(parts)
@@ -3400,7 +3946,11 @@ def _category_k_warnings(replaced: LiveSettings | None, settings: LiveSettings) 
         names every one still at its fixed value as the bar above shows it,
         in the bar's order: the bar's label, then the value in the words its
         dropdowns use (config.live_setting_text), so each is easy to find
-        there.
+        there. When the proposal turns model mode on instead, the line
+        leaves out the toggles model mode holds (config.MODEL_FIXED_TOGGLES:
+        the bar holds them, and _model_warnings' line names them), so it
+        names only Min. price movement and the two Exclude menus, and is
+        not shown when none of those is still at the table's value.
       - turning it on with Rebalance yes over settings with a minimum price
         move: the table holds Min. price movement at "any", so the minimum
         that held trims back is gone, and held pairs it was holding back can
@@ -3430,11 +3980,14 @@ def _category_k_warnings(replaced: LiveSettings | None, settings: LiveSettings) 
                   ("exclude_categories", menus["exclude_category"]),
                   ("exclude_tags", menus["exclude_tag"])]
         # Each toggle the table held fixed that the proposal still holds
-        # there. Cross-module: config's words for each value, which the bar's
+        # there, but, when the proposal turns model mode on, those model mode
+        # holds itself (the bar holds them and _model_warnings names them).
+        # Cross-module: config's words for each value, which the bar's
         # dropdowns show too
+        model_holds = MODEL_FIXED_TOGGLES if settings.model is not None else {}
         held = [f"{label}: {live_setting_text(name, getattr(settings, name))}"
                 for name, label in labels
-                if name in CATEGORY_K_FIXED_TOGGLES
+                if name in CATEGORY_K_FIXED_TOGGLES and name not in model_holds
                 and getattr(settings, name) == CATEGORY_K_FIXED_TOGGLES[name]]
         if held:
             lines.append(_K_OFF_HELD.format(held="; ".join(held)))
@@ -3448,11 +4001,157 @@ def _category_k_warnings(replaced: LiveSettings | None, settings: LiveSettings) 
     return lines
 
 
+def _model_section_html(pin: ModelPin, models: tuple[ModelEntry, ...]) -> str:
+    """
+    Show the model a proposal in model mode trades with: what it is and how it scored.
+
+    In model mode every time-series pair is sized, added to and trimmed at
+    this model's forecast of the chance the pair pays, so the confirmation
+    page shows it before it is saved or run: its kind's name, its file, when
+    it was trained (UTC), the last day of data it learned from and the first
+    8 digits of its fingerprint, then, from its entry in the models folder's
+    list (exactly this kind, file and fingerprint), how its kind scored when
+    tested month by month (how many months and from when, its accuracy
+    ratio and Brier score with what each number means, the hours they
+    count) and what the file learned from (pairs, events, and whether part
+    was kept back to calibrate it), with a line under the table saying the
+    scores are its kind's: each tested month was scored by a model of this
+    kind that learned only from the months before it. A pin the list no
+    longer names gets its kind, file and fingerprint and a line saying the
+    rest cannot be shown.
+
+    Args:
+        pin (ModelPin): The proposal's model.
+        models (tuple[ModelEntry, ...]): The models folder's list as read for
+            this request (_model_list).
+
+    Returns:
+        str: A heading, a table of facts and the line under it (whose
+            scores they are, or for an unlisted file why the rest is not
+            shown), every text escaped.
+    """
+    entry = next((entry for entry in models
+                  if (entry.kind, entry.file, entry.digest) == (pin.kind, pin.file, pin.digest)),
+                 None)
+    rows = [(_MODEL_FACT_KIND, MODEL_NAMES[pin.kind]), (_MODEL_FACT_FILE, pin.file)]
+    if entry is not None:
+        rows += [(_MODEL_FACT_TRAINED, entry.trained_at.strftime(_MODEL_FACT_TRAINED_TIME)),
+                 (_MODEL_FACT_DATA, entry.data_through.isoformat())]
+    rows.append((_MODEL_FACT_FINGERPRINT, _MODEL_FACT_FINGERPRINT_TEXT.format(
+        prefix=pin.digest[:8])))
+    if entry is not None:
+
+        def score(value: float | None, text: str) -> str:
+            """
+            Word one of the model's two scores, or say it was not measured.
+
+            Args:
+                value (float | None): The score; None when not measured.
+                text (str): The words around a measured score ({value}).
+
+            Returns:
+                str: The words.
+            """
+            return _MODEL_FACT_NO_SCORE if value is None else text.format(value=f"{value:.3f}")
+
+        months = (_MODEL_FACT_NO_MONTHS if entry.first_month is None
+                  else _MODEL_FACT_MONTHS_TEXT.format(
+                      count=entry.tested_months, first=f"{entry.first_month:%B %Y}"))
+        calibrated = (_MODEL_FACT_CALIBRATED_YES.format(cal=f"{entry.calibration_events:,}")
+                      if entry.calibrated else _MODEL_FACT_CALIBRATED_NO)
+        rows += [(_MODEL_FACT_MONTHS, months),
+                 (_MODEL_FACT_ACCURACY, score(entry.accuracy_ratio, _MODEL_FACT_ACCURACY_TEXT)),
+                 (_MODEL_FACT_BRIER, score(entry.brier_score, _MODEL_FACT_BRIER_TEXT)),
+                 (_MODEL_FACT_HOURS, f"{entry.test_hours:,}"),
+                 (_MODEL_FACT_TRAINING, _MODEL_FACT_TRAINING_TEXT.format(
+                     pairs=f"{entry.training_pairs:,}", events=f"{entry.training_events:,}")),
+                 (_MODEL_FACT_CALIBRATED, calibrated)]
+    table = "".join(f"<tr><th>{html.escape(label)}</th><td>{html.escape(text)}</td></tr>"
+                    for label, text in rows)
+    parts = [f"<h2>{html.escape(_MODEL_SECTION_HEADING)}</h2>",
+             f"<table id=\"model-facts\">{table}</table>"]
+    parts.append(f"<p class=\"note\">"
+                 f"{html.escape(_MODEL_UNLISTED if entry is None else _MODEL_SCORES_ABOUT)}</p>")
+    return "\n".join(parts)
+
+
+def _model_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> list[str]:
+    """
+    Say what model mode switches off, what it lets one trade reach, and what turning it off or changing the model leaves.
+
+    Up to three lines at once (the first three kinds below need model mode
+    on, the last needs it off), each shown in red on the confirmation page beside
+    config.rebalance_change_warnings (whose own model lines say what turning
+    model mode on or off, or changing the model, can sell with Rebalance
+    yes; none of these repeats them):
+      - with the proposal in model mode: each toggle model mode holds fixed
+        (config.MODEL_FIXED_TOGGLES), by the bar's label and in the bar's
+        order, each value in the settings table's words (config.
+        live_setting_text: Per-category k reads "off" where its menu says
+        No), whatever was saved, and that k is kept but not used;
+      - with the proposal in model mode: one trade can reach the whole size
+        cap, since a model's forecast has no ceiling (with a fixed k, Kelly
+        never asks for more than 1 − k of the account), and with Rebalance
+        yes add-ons can top a held pair up to it;
+      - when the settings a save replaces hold a model and the proposal
+        another: the change of model, each as the settings table names it;
+      - when the settings a save replaces hold a model and the proposal
+        turns model mode off without a per-category k table: each toggle
+        model mode held fixed that the proposal still holds at that value
+        (Spread band, Tier floors, Skip if closing within and Sell; not
+        Per-category k, whose off is everyone's usual value, nor Min. days
+        to maturity, which follows Sell), so they are not saved for a
+        fixed-k run without anything pointing at them. With a table on, the
+        table holds those toggles itself.
+
+    Args:
+        replaced (LiveSettings | None): What a save replaces: the defaults in
+            force, or for a file an older version saved its values in their
+            new form; None when neither exists.
+        settings (LiveSettings): The proposal.
+
+    Returns:
+        list[str]: The lines, without the "Warning: " the page puts first or
+            a closing period; empty when none applies.
+    """
+    # The bar's label for each toggle model mode holds fixed, in the bar's
+    # order: Per-category k, the band, then the dropdowns
+    labels = [("category_k", _BAR_CATEGORY_K_LABEL), ("spread_band", _BAR_BAND_LABEL),
+              *_BAR_SELECT_LABELS]
+    lines = []
+    if settings.model is not None:
+        # Cross-module: the settings table's words for each value, which the
+        # bar's dropdowns show too, but for Per-category k's No ("off" there)
+        held = [f"{label}: {live_setting_text(name, MODEL_FIXED_TOGGLES[name])}"
+                for name, label in labels if name in MODEL_FIXED_TOGGLES]
+        lines.append(_MODEL_HOLDS_OFF.format(
+            held="; ".join(held),
+            k=live_setting_text("interval_discount", settings.interval_discount)))
+        lines.append(_MODEL_FULL_CAP.format(cap=live_setting_text("size_cap",
+                                                                  settings.size_cap)))
+    if replaced is None or replaced.model is None:
+        return lines
+    if settings.model is not None and settings.model != replaced.model:
+        lines.append(_MODEL_CHANGES.format(before=live_setting_text("model", replaced.model),
+                                           after=live_setting_text("model", settings.model)))
+    if settings.model is None and settings.category_k is None:
+        # Each toggle model mode held fixed that the proposal still holds
+        # there, but Per-category k and Min. days to maturity
+        held = [f"{label}: {live_setting_text(name, getattr(settings, name))}"
+                for name, label in labels
+                if name in MODEL_FIXED_TOGGLES and name not in ("category_k", "sell_min_days")
+                and getattr(settings, name) == MODEL_FIXED_TOGGLES[name]]
+        if held:
+            lines.append(_MODEL_OFF_HELD.format(held="; ".join(held)))
+    return lines
+
+
 def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: str,
                   params: dict[str, list[str]], controls: _Controls,
                   banner: str | None, outdated: LiveDefaultsOutdated | None = None,
                   names: _FilterNames | None = None,
-                  table_file: _TableFile | None = None) -> str:
+                  table_file: _TableFile | None = None, *,
+                  models: tuple[ModelEntry, ...]) -> str:
     """
     Build the trading page: the dropdown bar, then the defaults in force beside the proposed ones.
 
@@ -3462,17 +4161,26 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     defaults in force, or for a file an older version saved its values in
     their new form), or, with none saved, the proposal's own or else the
     backtest's latest, and its "Yes (new table)" any other table the
-    proposal or the backtest's latest names (_category_k_menu). Under
+    proposal or the backtest's latest names (_category_k_menu); its Model
+    menu lists each kind's newest file in the models folder's list, the
+    saved model marked "(saved)" and the proposal's own (_model_menus). Under
     it: every changed row is highlighted, the new value in bold with a
     "changed" tag. In red: any live_rule_warnings sentence;
     rebalance_change_warnings' against the settings a save replaces (with
     rebalancing on, a lower size cap or a higher k, cell by cell where
     either side has a per-category k table, sells more of the held pairs
     at the next run, and a shorter wait after a trade sells them sooner);
-    and _category_k_warnings' against the same settings
+    _category_k_warnings' against the same settings
     (per-category k turned off while the proposal keeps values its table
     held fixed, naming them, or turned on with Rebalance yes over a minimum
-    price move, which the table lifts). The settings a save replaces are
+    price move, which the table lifts); and _model_warnings' against the
+    same settings (in model mode, what it switches off and that one trade
+    can reach the whole size cap; a change of model; model mode turned off
+    while the proposal keeps values it held fixed, naming them). With model
+    mode on, the model to trade with is shown under those lines, with its
+    scores (_model_section_html), and when its file may not be saved,
+    traded or dry-run (controls.model_refusal) a red line near the top says
+    why and the three buttons are placeholders. The settings a save replaces are
     the defaults in force or, for a file an older version saved, that
     file's values in their new form (outdated.proposal); with neither,
     none. When the proposal turns per-category k on, or puts another table
@@ -3509,6 +4217,12 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
             request handler read it for the request (the one _proposal
             turned a digest back into a table from); None (default) reads it
             (_backtest_table).
+        models (tuple[ModelEntry, ...]): Keyword-only. The models folder's
+            list of trained model files, which the bar's Model menu offers
+            and the model section reads its facts from, as the request
+            handler read it for the request (the one _proposal turned a
+            fingerprint back into a pin from, and controls' check of the
+            model used), so the page never reads it a second time.
 
     Returns:
         str: The HTML page.
@@ -3522,15 +4236,24 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
         title = "Save the live trading defaults again?"
     else:
         title = "Save the first live trading defaults?"
-    # The saved table the bar's "Yes" names: a field a link leaves out keeps
-    # the saved value (_kept_base), the table included
+    # The saved table the bar's "Yes" names and the saved model its Model
+    # menu marks: a field a link leaves out keeps the saved value
+    # (_kept_base), the table and the model included
     base = _kept_base(current, outdated)
     # The dropdown bar: a choice shows this page again proposing it
     parts = [_bar_html(settings, source, names if names is not None else _filter_names(),
                        saved_table=None if base is None else base.category_k,
-                       latest=table_file if table_file is not None else _backtest_table())]
+                       latest=table_file if table_file is not None else _backtest_table(),
+                       saved_model=None if base is None else base.model, current=base,
+                       models=models)]
     if banner is not None:
         parts.append(f"<p class=\"banner\">{html.escape(banner)}</p>")
+    if controls.model_refusal is not None:
+        # The proposal's model may not be saved, traded or dry-run: the three
+        # buttons below are placeholders saying so
+        parts.append("<p class=\"warn\">" + html.escape(_MODEL_UNUSABLE.format(
+            words=live_setting_text("model", settings.model), why=controls.model_refusal))
+            + "</p>")
     if controls.attention is not None:
         parts.append(f"<p class=\"banner\">{controls.attention.html}</p>\n"
                      f"<p class=\"note\">{html.escape(_ATTENTION_CLEARS_NOTE)}</p>")
@@ -3574,6 +4297,13 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     # turned on over a minimum price move, which the table lifts
     for warning in _category_k_warnings(replaced, settings):
         parts.append(f"<p class=\"warn\">Warning: {html.escape(warning)}.</p>")
+    # What model mode switches off and lets one trade reach, a change of
+    # model, and model mode turned off with the values it held still held
+    for warning in _model_warnings(replaced, settings):
+        parts.append(f"<p class=\"warn\">Warning: {html.escape(warning)}.</p>")
+    # The model the proposal trades with, shown before it is saved or run
+    if settings.model is not None:
+        parts.append(_model_section_html(settings.model, models))
     # A table the proposal turns on, or puts in place of the saved one, shown
     # whole before it is saved or run
     old_table = None if replaced is None else replaced.category_k
@@ -5311,9 +6041,9 @@ class _App:
         return self._refuse(404, "Not found", "This server has no such page.")
 
     def _token(self, purpose: str, fingerprint: str, nonce: str,
-               params: dict[str, list[str]]) -> str:
+               params: dict[str, list[str]], model_file: str | None = None) -> str:
         """
-        Sign a page's purpose, the fingerprint it was built on, its nonce and its proposal fields.
+        Sign a page's purpose, the fingerprint it was built on, its nonce, its proposal fields and the model file it shows.
 
         Args:
             purpose (str): The page's purpose; _CONFIRM_PURPOSE, the trading
@@ -5321,11 +6051,13 @@ class _App:
             fingerprint (str): _fingerprint of the defaults the page was built on.
             nonce (str): The page's one-time nonce.
             params (dict[str, list[str]]): The proposal's fields.
+            model_file (str | None): The file name of the model the page
+                shows; None (default) when it shows none.
 
         Returns:
             str: The HMAC-SHA-256 of _signed_text, as 64 hex digits.
         """
-        return hmac.new(self._key, _signed_text(purpose, fingerprint, nonce, params)
+        return hmac.new(self._key, _signed_text(purpose, fingerprint, nonce, params, model_file)
                         .encode("utf-8"), hashlib.sha256).hexdigest()
 
     def _refuse(self, status: int, title: str, text: str) -> _Response:
@@ -5578,20 +6310,30 @@ class _App:
                        f"The last real-money run ({newest.where_html}){html.escape(tail)}")
 
     def _controls(self, *, fingerprint: str, params: dict[str, list[str]],
-                  current: LiveSettings | None) -> _Controls:
+                  current: LiveSettings | None, settings: LiveSettings,
+                  models: tuple[ModelEntry, ...]) -> _Controls:
         """
         Build the trading page's form: a fresh nonce, its token and its buttons in their fixed order.
 
         Every render issues a fresh nonce. The buttons are Dry run (a
         placeholder when a run is blocked, or when no defaults are saved,
-        since main.py runs nothing then), Confirm and save (always a real
-        button: with nothing changed it writes nothing and says so) and
-        Confirm and trade (a placeholder when a real-money run is blocked).
+        since main.py runs nothing then), Confirm and save (a real button:
+        with nothing changed it writes nothing and says so) and Confirm and
+        trade (a placeholder when a real-money run is blocked). With model
+        mode on, the proposal's model file is checked as a POST checks it
+        (_model_refusal): when it may not be used, all three are
+        placeholders giving that reason (the POST would refuse each), and
+        the token signs the model's file name beside the proposal fields, so
+        a POST can tell whether the fingerprint still names the file the
+        page showed.
 
         Args:
             fingerprint (str): _fingerprint of the defaults the page is built on.
             params (dict[str, list[str]]): The proposal fields the form carries.
             current (LiveSettings | None): The live defaults in force.
+            settings (LiveSettings): The proposal the page shows.
+            models (tuple[ModelEntry, ...]): The models folder's list as read
+                for this request (_model_list).
 
         Returns:
             _Controls: The page's form.
@@ -5599,26 +6341,39 @@ class _App:
         nonce = secrets.token_hex(16)
         dry_block = self._run_blocker(dry_run=True)
         trade_block = self._run_blocker(dry_run=False)
-        if dry_block is not None:
+        model_file = None if settings.model is None else settings.model.file
+        model_refusal = (None if settings.model is None
+                         else _model_refusal(settings.model, models))
+        # Each button's reason when the model may not be used: the POST
+        # refuses every action then
+        unusable = (None if model_refusal is None
+                    else html.escape(_MODEL_UNUSABLE_BUTTON.format(why=model_refusal)))
+        if unusable is not None:
+            dry_reason = unusable
+        elif dry_block is not None:
             dry_reason = dry_block.html
         elif current is None:
             dry_reason = html.escape(_SAVE_FIRST)
         else:
             dry_reason = None
+        if unusable is not None:
+            trade_reason = unusable
+        else:
+            trade_reason = None if trade_block is None else trade_block.html
         slots = (_Slot("Dry run (no orders; defaults unchanged)", "confirm-dry-run",
                        "dry_run", dry_reason),
                  # With nothing changed it writes nothing and shows the defaults in force
-                 _Slot("Confirm and save", "confirm", "save", None),
-                 _Slot("Confirm and trade", "confirm-trade", "trade",
-                       None if trade_block is None else trade_block.html))
+                 _Slot("Confirm and save", "confirm", "save", unusable),
+                 _Slot("Confirm and trade", "confirm-trade", "trade", trade_reason))
         return _Controls(fingerprint, nonce,
-                         self._token(_CONFIRM_PURPOSE, fingerprint, nonce, params),
-                         slots, self._attention())
+                         self._token(_CONFIRM_PURPOSE, fingerprint, nonce, params, model_file),
+                         slots, self._attention(), model_file=model_file,
+                         model_refusal=model_refusal)
 
     def _render_confirm(self, current: LiveSettings | None, *, settings: LiveSettings,
                         source: str, params: dict[str, list[str]], banner: str | None,
                         outdated: LiveDefaultsOutdated | None,
-                        table_file: _TableFile) -> str:
+                        table_file: _TableFile, models: tuple[ModelEntry, ...]) -> str:
         """
         Build the trading page for a proposal, against the defaults in force.
 
@@ -5634,14 +6389,19 @@ class _App:
             table_file (_TableFile): The backtest's latest per-category k
                 table file, as read for this request (_backtest_table), which
                 the bar's Per-category k menu offers.
+            models (tuple[ModelEntry, ...]): The models folder's list of
+                trained model files, as read for this request (_model_list),
+                which the bar's Model menu offers, the check of the
+                proposal's model reads and the model section shows.
 
         Returns:
             str: The HTML page.
         """
         controls = self._controls(fingerprint=_fingerprint(current, outdated),
-                                  params=params, current=current)
+                                  params=params, current=current, settings=settings,
+                                  models=models)
         return _confirm_html(current, settings, source, params, controls, banner, outdated,
-                             table_file=table_file)
+                             table_file=table_file, models=models)
 
     def _home_page(self, status: int, current: LiveSettings | None,
                    outdated: LiveDefaultsOutdated | None, *, banner: str | None,
@@ -5703,7 +6463,8 @@ class _App:
             return self._uncarried_file(outdated, differ, current=current)
         return _Response(status, self._render_confirm(current, settings=settings, source=source,
                                                       params=params, banner=banner,
-                                                      outdated=outdated, table_file=table_file))
+                                                      outdated=outdated, table_file=table_file,
+                                                      models=models))
 
     def _get_confirm(self, query: str) -> _Response:
         """
@@ -5776,7 +6537,8 @@ class _App:
             return self._refuse(400, "These settings cannot be saved", str(exc))
         return _Response(200, self._render_confirm(current, settings=settings, source=source,
                                                    params=params, banner=None,
-                                                   outdated=outdated, table_file=latest))
+                                                   outdated=outdated, table_file=latest,
+                                                   models=models))
 
     def _get_saved(self, query: str) -> _Response:
         """
@@ -5888,6 +6650,15 @@ class _App:
         """
         Build the scheduler page: its state, the Start scheduler button and the table of runs.
 
+        Right under the scheduler's state, whether or not one is running: a
+        red line when the live defaults in force hold a model whose file may
+        not be used (_model_refusal: not exactly an entry of the models
+        folder's list, read once for the page, or refused by
+        config.check_model_pin). Every run the scheduler starts while a
+        model is saved stops before trading, for now whatever the model,
+        since every live run refuses model mode. It does not block Start
+        scheduler.
+
         Args:
             current (LiveSettings | None): The live defaults in force.
             banner (str | None): A notice to show above everything else.
@@ -5924,8 +6695,15 @@ class _App:
         parts = ([f"<p class=\"banner\">{html.escape(banner)}</p>"] if banner else [])
         if outdated is not None:
             parts.append(_outdated_notice_html(outdated))
-        parts += [self._scheduler_status_html(alive), "\n".join(form), "<h2>Runs</h2>",
-                  _scheduled_table(alive=alive)]
+        parts.append(self._scheduler_status_html(alive))
+        if current is not None and current.model is not None:
+            # The saved model is checked as a save or a run checks it, from
+            # one reading of the models folder's list for this page
+            refusal = _model_refusal(current.model, _model_list())
+            if refusal is not None:
+                parts.append("<p class=\"banner\">" + html.escape(_SCHEDULER_MODEL_UNUSABLE.format(
+                    words=live_setting_text("model", current.model), why=refusal)) + "</p>")
+        parts += ["\n".join(form), "<h2>Runs</h2>", _scheduled_table(alive=alive)]
         return _page("Scheduler", "\n".join(parts),
                      scripts=(_CONFIRM_JS,) if blocker is None else (),
                      refresh=DEFAULTS_SERVER_SCHEDULER_REFRESH_SECONDS if alive else None)
@@ -5969,7 +6747,7 @@ class _App:
                                      actions=_SCHEDULER_ACTIONS)
         if isinstance(signed, _Response):
             return signed
-        posted_fingerprint, nonce, _, acked = signed
+        posted_fingerprint, nonce, _, acked, _ = signed
         if form:
             return self._refuse(400, "Refused", f"The form holds fields it should not: "
                                 f"{sorted(form)!r}.")
@@ -6054,17 +6832,18 @@ class _App:
 
     def _signed_fields(self, form: dict[str, list[str]], *, purpose: str = _CONFIRM_PURPOSE,
                        actions: tuple[str, ...] = _CONFIRM_ACTIONS,
-                       ) -> tuple[str, str, str, bool] | _Response:
+                       ) -> tuple[str, str, str, bool, str | None] | _Response:
         """
         Take a form's signed fields and action out of it, check them, and check its token.
 
-        Pops fingerprint, nonce, token, action and ack_attention, so what is
-        left is the proposal. Each of the first three must be given once, as
-        64, 32 and 64 hex digits (else 403); the action once, as one of
-        _CONFIRM_ACTIONS (else 400); ack_attention at most once, as "1" (else
-        400). Then the token must sign the page's purpose (the trading page's
-        unless another is given), this fingerprint, nonce and proposal for this
-        server (else 403).
+        Pops fingerprint, nonce, token, action, ack_attention and model_file,
+        so what is left is the proposal. Each of the first three must be given
+        once, as 64, 32 and 64 hex digits (else 403); the action once, as one
+        of _CONFIRM_ACTIONS (else 400); ack_attention at most once, as "1"
+        (else 400); model_file at most once (else 400). Then the token must
+        sign the page's purpose (the trading page's unless another is given),
+        this fingerprint, nonce and proposal, and the model file when one is
+        given, for this server (else 403).
 
         Args:
             form (dict[str, list[str]]): The form's fields; changed in place.
@@ -6072,12 +6851,14 @@ class _App:
             actions (tuple[str, ...]): Keyword-only. The actions the form may name.
 
         Returns:
-            tuple[str, str, str, bool] | _Response: (fingerprint, nonce,
-                action, whether the attention box was ticked), or the refusal.
+            tuple[str, str, str, bool, str | None] | _Response: (fingerprint,
+                nonce, action, whether the attention box was ticked, the
+                model file the page showed or None), or the refusal.
         """
         fingerprints, nonces, tokens = (form.pop("fingerprint", []), form.pop("nonce", []),
                                         form.pop("token", []))
         chosen, acks = form.pop("action", []), form.pop("ack_attention", [])
+        model_files = form.pop("model_file", [])
         if not (len(fingerprints) == 1 and len(nonces) == 1 and len(tokens) == 1
                 and _HEX64.fullmatch(fingerprints[0]) and _HEX32.fullmatch(nonces[0])
                 and _HEX64.fullmatch(tokens[0])):
@@ -6088,14 +6869,18 @@ class _App:
                                 f"{', '.join(actions)}; it named {chosen!r}.")
         if acks not in ([], ["1"]):
             return self._refuse(400, "Refused", "The acknowledgement box's value cannot be read.")
+        if len(model_files) > 1:
+            return self._refuse(400, "Refused", "The form names the model file "
+                                f"{len(model_files)} times.")
         fingerprint, nonce, token = fingerprints[0], nonces[0], tokens[0]
-        expected = self._token(purpose, fingerprint, nonce, form)
+        model_file = model_files[0] if model_files else None
+        expected = self._token(purpose, fingerprint, nonce, form, model_file)
         if not hmac.compare_digest(token.encode("ascii"), expected.encode("ascii")):
             return self._refuse(
                 403, "Refused", "This page was issued by another server session or for "
                 "another page, or its settings were changed after it was shown — open it "
                 "again from the dashboard (or --seed).")
-        return fingerprint, nonce, chosen[0], bool(acks)
+        return fingerprint, nonce, chosen[0], bool(acks), model_file
 
     def _used(self, nonce: str) -> _Response | None:
         """
@@ -6143,8 +6928,13 @@ class _App:
         trading page shows the saved values as they are (_home_page), with
         the stale banner and one naming the table or the model; otherwise it
         is refused (400), as a table file replaced by a new backtest since
-        the page was built is. Then, when the proposal turns model mode on,
-        for every action: the pin must be exactly an entry of the models
+        the page was built is. Then the model file the page showed (its
+        form's model_file, signed with the page) must be the file the
+        proposal's model fingerprint names now: when the models folder's
+        list was rewritten in between to give that fingerprint another file,
+        the page is shown again (409) with the model as it reads now,
+        nothing saved or run and the nonce not used. Then, when the proposal
+        turns model mode on, for every action: the pin must be exactly an entry of the models
         folder's list and its file must pass config.check_model_pin
         (_model_refusal), else 409, with nothing saved or run and the nonce
         not used, so the same page works again once the file is put right.
@@ -6179,7 +6969,7 @@ class _App:
         signed = self._signed_fields(form)
         if isinstance(signed, _Response):
             return signed
-        posted_fingerprint, nonce, action, acked = signed
+        posted_fingerprint, nonce, action, acked, shown_file = signed
         used = self._used(nonce)
         if used is not None:
             return used
@@ -6231,7 +7021,26 @@ class _App:
                             "showing it again against the defaults in force")
             return _Response(409, self._render_confirm(current, settings=settings, source=source,
                                                        params=form, banner=_STALE_BANNER,
-                                                       outdated=outdated, table_file=latest))
+                                                       outdated=outdated, table_file=latest,
+                                                       models=models))
+        now_file = None if settings.model is None else settings.model.file
+        if shown_file != now_file:
+            # The page named its model by fingerprint and showed (and signed)
+            # one file; the list read now gives that fingerprint another file
+            # (the list was rewritten in between), so what would be saved or
+            # run is not what the page showed. The page is shown again with
+            # the model as it reads now; the nonce stays unused
+            banner = (_MODEL_SHOWN_CHANGED.format(digest=settings.model.digest[:8],
+                                                  shown=shown_file, now=now_file)
+                      if shown_file is not None and now_file is not None
+                      else _MODEL_SHOWN_MISSING)
+            logging.warning("Refused a POST whose model file is not the one its page showed "
+                            "(%s, now %s); showing it again", _log_safe(str(shown_file)),
+                            _log_safe(str(now_file)))
+            return _Response(409, self._render_confirm(current, settings=settings, source=source,
+                                                       params=form, banner=banner,
+                                                       outdated=outdated, table_file=latest,
+                                                       models=models))
         if settings.model is not None:
             # A model is saved, traded or dry-run only while its file is
             # exactly an entry of the list read for this request and passes
@@ -6262,7 +7071,8 @@ class _App:
                                 "attention and its box was not ticked")
                 return _Response(409, self._render_confirm(
                     current, settings=settings, source=source, params=form,
-                    banner=_ACK_BANNER, outdated=outdated, table_file=latest))
+                    banner=_ACK_BANNER, outdated=outdated, table_file=latest,
+                    models=models))
         # Every check has passed: from here this page's button counts as used
         use = _NonceUse(None, "the request did not finish")
         self._used_nonces[nonce] = use

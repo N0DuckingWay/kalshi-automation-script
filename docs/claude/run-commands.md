@@ -659,8 +659,8 @@ python3 -m kalshi_betting.scheduler
 # in the project folder), and Run, the latest run's page,
 # shown once a run starts. The Trading tab opens
 # on the live defaults in force (an outdated file's values in their new form; with none
-# saved, the seed values); its dropdowns, the backtest bar's fourteen settings, propose other
-# values (Per-category k: No, Yes for the saved table, or with none saved the backtest's
+# saved, the seed values); its dropdowns, model mode's two and the backtest bar's fourteen settings,
+# propose other values (Per-category k: No, Yes for the saved table, or with none saved the backtest's
 # latest k_table.json, and Yes (new table) for a newer backtest's), and the Backtest tab's
 # filter bar and the Trading tab follow each other. The
 # launcher takes only --seed, --no-browser and -h/--help, spelled in full (anything else

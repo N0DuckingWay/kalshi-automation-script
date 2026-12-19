@@ -5557,10 +5557,12 @@ def read_model_manifest() -> tuple[ModelEntry, ...]:
     manifest says what was trained, for showing; check_model_pin checks a
     model file against its own bytes before trusting it. Its callers are
     check_model_pin, model_lab's --show-pins and the defaults server, which
-    reads it once itself for each request to its trading page, to turn a
-    model file's fingerprint in a proposal back into that file's pin and to
-    check that a pin is exactly one of its entries (check_model_pin, which
-    the server calls before a save or a run, reads it once more).
+    reads it once itself for each request to its trading page (a POST that
+    shows that page again included), to turn a model file's fingerprint in
+    a proposal back into that file's pin, to list the files its Model menu
+    offers and to check that a pin is exactly one of its entries, and once
+    for each load of its Scheduler tab while the saved defaults hold a
+    model; each check_model_pin call the server makes reads it once more.
 
     Returns:
         tuple[ModelEntry, ...]: The entries, the most recently trained first
@@ -5601,8 +5603,10 @@ def check_model_pin(pin) -> str | None:
     may not load, or may forecast differently. The checks run in that order
     and the first that fails is named. Standard library only. Its callers
     are model_lab's --show-pins and the defaults server, which refuses to
-    save, trade or dry-run settings with a model whose file fails it;
-    nothing loads a model file yet.
+    save, trade or dry-run settings with a model whose file fails it, and
+    also calls it for each file its Model menu would offer, for the
+    proposal's own model on each trading page in model mode, and for the
+    saved model on each Scheduler tab load; nothing loads a model file yet.
 
     Args:
         pin: The pin to check (anything but a ModelPin fails).
