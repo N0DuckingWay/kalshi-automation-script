@@ -29,11 +29,11 @@ Purpose:
         new form; with none saved, the seed values,
         config.LIVE_DEFAULTS_SEED); with fields in its address (from a link,
         --seed, or its own dropdown bar) it proposes those. At its top, a
-        bar of sixteen controls shows the proposal: model mode's two
+        bar of sixteen controls, the backtest page's filter bar's in that
+        bar's order and words, shows the proposal: first model mode's two
         dropdowns, Model based trading and Model (whether to trade at a
         trained model's forecast of the chance a pair pays, in place of k,
-        and which model file), then the backtest page's filter bar's
-        fourteen controls, in that bar's order and words;
+        and which model file), then the other fourteen;
         choosing another value shows the page again proposing it, and
         nothing is written on the way. Under the bar it shows the live
         defaults in force beside the proposed ones with every change
@@ -959,9 +959,8 @@ _CATEGORY_K_HELD_MODEL = "Yes under Model based trading turns per-category k off
 # What each Exclude menu says in place of its boxes while per-category k is on
 _CATEGORY_K_NOTHING_EXCLUDED = "Nothing is excluded while per-category k is on."
 
-# The bar's two model mode dropdowns, first on the bar, in the words the
-# backtest page's filter bar is to use for its own model menus (it has none
-# yet): "Model based trading" (No or Yes: size, add to and trim
+# The bar's two model mode dropdowns, first on the bar as on the backtest
+# page's filter bar, in that bar's words: "Model based trading" (No or Yes: size, add to and trim
 # each pair at a trained model's forecast of the chance it pays, in place of
 # k) and "Model" (which trained model file to trade with)
 _BAR_MODEL_ON_LABEL = "Model based trading"
@@ -3655,14 +3654,12 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     """
     Build the trading page's dropdown bar: a GET form back to /confirm showing the proposal.
 
-    Sixteen controls: first model mode's two dropdowns, Model based trading
-    and Model (_model_menus), then the backtest page's filter bar's fourteen
-    controls, in that bar's order and words: Per-category k, Spread band,
-    Tier floors, k, Size cap, Skip if closing within, Rebalance, Min. price
-    movement, Rebalance until, Wait after a trade, Sell, Min. days to
-    maturity, then the Exclude categories and Exclude tags menus. The two
-    model labels are the words the backtest page's bar is to use for its
-    own model menus, which it does not have yet.
+    Sixteen controls, the backtest page's filter bar's in that bar's order
+    and words: first model mode's two dropdowns, Model based trading and
+    Model (_model_menus), then Per-category k, Spread band, Tier floors, k,
+    Size cap, Skip if closing within, Rebalance, Min. price movement,
+    Rebalance until, Wait after a trade, Sell, Min. days to maturity, then
+    the Exclude categories and Exclude tags menus.
     Per-category k offers No, Yes and Yes (new table) (_category_k_menu).
     With per-category k and model mode off, each other dropdown offers
     config's grid (DEFAULTS_SERVER_SPREAD_BANDS, INTERVAL_DISCOUNT_SWEEP,

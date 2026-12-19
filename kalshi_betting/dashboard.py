@@ -9519,7 +9519,11 @@ _SYNC_BLOCKED_TEXT = {
 # 1; k and Min. days to maturity as the query spells them, which are the
 # table's words too; a per-category k table as "Yes" ("sync_catk_yes"), and
 # one an earlier backtest built, which this page cannot show, worded by
-# "sync_catk_earlier". At Per-category k "Yes" the bar's size cap shows the
+# "sync_catk_earlier"; a model file whose kind this page has no replay of,
+# or which it does not know, by "sync_model_unshown" ({field} "Model",
+# {value} the kind's name, "sync_model_names", or for a file it does not
+# know "sync_model_digest" with its fingerprint's first 8 digits). At
+# Per-category k "Yes" the bar's size cap shows the
 # cap its four runs used, so a Trading-tab cap other than theirs, which
 # live runs at Yes still cap each trade at and a save keeps, is named by
 # "sync_catk_cap" ({runs}: the runs' cap, in the same words as {value}); so,
@@ -9551,6 +9555,7 @@ _SYNC_APPLY_TEXT = {
                     "k": "k", "cap": "Size cap", "rebalance": "Rebalance",
                     "move": "Min. price movement", "until": "Rebalance until",
                     "wait": "Wait after a trade", "sell": "Sell", "days": "Min. days to maturity",
+                    "model": "Model",
                     "category": _MENU_CAT_LABEL, "tag": _MENU_TAG_LABEL},
     "sync_band_value": "{low}-{high}",
     "sync_band_none": live_setting_text("spread_band", (0.0, 1.0)),
@@ -9564,6 +9569,9 @@ _SYNC_APPLY_TEXT = {
     "sync_sell_value": "{n}% of potential profit",
     "sync_on": _REBALANCE_OPTION_YES,
     "sync_catk_yes": _CATK_OPTION_YES,
+    "sync_model_unshown": "{field} {value} (this page shows no replay of that model)",
+    "sync_model_digest": "the file whose fingerprint starts {prefix}",
+    "sync_model_names": dict(_config.MODEL_NAMES),
     "sync_off": "off",
     "sync_any": "any",
 }
@@ -17105,12 +17113,14 @@ def _model_text(source: _GridSource) -> dict:
                        "From menu gives figures over the months it traded."),
         "model_held": ("(Min. price movement and Wait after a trade held at your saved "
                        "values in model mode)"),
-        "model_saved_note": ("Model mode is saved from the Trading tab. While Model based "
-                             "trading is Yes, this bar sends the Trading tab only the size "
-                             "cap, Rebalance, Rebalance until and the exclusions."),
-        "model_proposal": ("{field} {value} (a proposal from the Trading tab is shown here "
-                           "only in its size cap, rebalancing and exclusions while Model "
-                           "based trading is Yes)"),
+        "model_saved_note": ("While Model based trading is Yes, this bar proposes model mode "
+                             "on the Trading tab with the model shown (the Trading tab's own "
+                             "file of that kind, else this backtest's), your size cap, "
+                             "Rebalance, Rebalance until and exclusions; k, Min. price "
+                             "movement and Wait after a trade stay as the Trading tab has "
+                             "them."),
+        "model_proposal": ("{field} {value} (live runs use the Trading tab's; this page's "
+                           "model figures hold the value saved when the backtest ran)"),
         "model_close": _CLOSE_LABEL,
         "model_notes": {
             "khat": unused.format(what="k̂ (the k the settled pairs point to)"),
@@ -17710,8 +17720,10 @@ def _filter_payload(
         "catk_why": catk_why,
         "catk_band": catk_band,
         # The models' replays, only when the visitor packed them: each
-        # model's chunk per cap of the bar and rebalancing choice
-        **({} if models is None else {"grid_model": models}),
+        # model's chunk per cap of the bar and rebalancing choice, and the
+        # model files the bar proposes and recognises (_model_files)
+        **({} if models is None else {"grid_model": models,
+                                      **_model_files(source.models)}),
         # Whether the bar's Model based trading menu offers "Yes", the first
         # reason it does not (a key of the text's "model_why"), the values
         # it holds the Min. price movement, Wait after a trade and Spread band
@@ -18045,6 +18057,44 @@ def _menu_html(menu_id: str, all_label: str, rows: list[str], *, button: str,
         f'<label><input type="checkbox" id="{menu_id}-all" disabled '
         f'autocomplete="off"> {html.escape(all_label)}</label>'
         f'{boxes}</div></details>')
+
+
+def _model_files(results) -> dict:
+    """
+    The model files the filter bar proposes and recognises, by fingerprint.
+
+    At Model based trading "Yes" the bar proposes on the Trading tab the
+    file of the kind its Model select shows: the Trading tab's own model
+    when that file is of the kind, else the file of that kind the replays
+    on this page come from, the training run's final model
+    (ModelResults.final_models). To tell a Trading tab file's kind, the bar
+    looks its fingerprint up among those files and every file the models
+    folder's list names when the page is built (config.read_model_manifest,
+    which never raises: a missing or damaged list names none).
+
+    Args:
+        results: The backtest's ModelResults (final_models: (kind, file,
+            digest, trained_at, data_through) per trained kind), or None.
+
+    Returns:
+        dict: "model_digest" (kind -> the fingerprint of its final model
+            file, 64 hex digits) and "model_known" (fingerprint -> kind, the
+            final files' and the list's; a fingerprint two files of
+            different kinds share is left out, since its kind cannot be
+            told).
+    """
+    finals = tuple(getattr(results, "final_models", ()) or ())
+    digest = {entry[0]: entry[2] for entry in finals}
+    known: dict = {}
+    clash: set = set()
+    pairs = [(entry[2], entry[0]) for entry in finals]
+    pairs += [(entry.digest, entry.kind) for entry in _config.read_model_manifest()]
+    for fingerprint, kind in pairs:
+        if known.get(fingerprint, kind) != kind:
+            clash.add(fingerprint)
+        known[fingerprint] = kind
+    return {"model_digest": digest,
+            "model_known": {f: k for f, k in sorted(known.items()) if f not in clash}}
 
 
 def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
@@ -19022,14 +19072,16 @@ _FILTER_JS = r"""
   // The trading page's single-valued fields in its query's order, each with
   // the setting a reader picks it by. Per-category k (category_k, setting
   // "catk") goes first: "off", or a per-category k table's digest (at Yes,
-  // that of the table this page's runs read, D.catk_digest). "Skip if
+  // that of the table this page's runs read, D.catk_digest). Then the model
+  // (model, setting "modelon"): "off" at Model based trading No, or at Yes
+  // the fingerprint of the model file to trade (modelDigest). "Skip if
   // closing within"
   // (buy_min_days_to_close, setting "close") goes as the bar shows it only
   // from a page that shows its other choices (barValues), and only once the
   // reader picked it or a proposal could not be drawn (syncPairs,
   // applyFailed); otherwise it goes as the Trading tab has it, or is left
   // out when the bar knows no proposal that names it
-  var SYNC_FIELDS = [['category_k', 'catk'], ['tier_floors', 'tier'],
+  var SYNC_FIELDS = [['category_k', 'catk'], ['model', 'modelon'], ['tier_floors', 'tier'],
                      ['spread_min', 'band'], ['spread_max', 'band'],
                      ['k', 'k'], ['size_cap', 'cap'], ['rebalance', 'rebalance'],
                      ['min_price_move', 'move'], ['rebalance_min_days_to_maturity', 'until'],
@@ -19332,8 +19384,9 @@ _FILTER_JS = r"""
     }).join('&');
   }
   // The bar's own settings for the scenario on screen (SHOWN), by the
-  // trading page's field names: the Tier floors choice, the band's two ends,
-  // k and the size cap; from a page that simulated rebalancing, the
+  // trading page's field names: model mode off (the scenarios at Model based
+  // trading No each size at one k), the Tier floors choice, the band's two
+  // ends, k and the size cap; from a page that simulated rebalancing, the
   // Rebalance choice and, beside it always, the minimum price movement shown
   // (its dollars, or off for any, on a page with no minimums and whenever
   // Rebalance is no — a shut select can still name one); from a page that
@@ -19353,7 +19406,7 @@ _FILTER_JS = r"""
   // then go as the Trading tab has them, never as the shut selects read.
   // Each number as the base block holds it.
   function barValues(band, k, cap) {
-    var out = {category_k: 'off', tier_floors: offAt(SHOWN[5]) ? 'off' : 'on',
+    var out = {category_k: 'off', model: 'off', tier_floors: offAt(SHOWN[5]) ? 'off' : 'on',
                spread_min: band[0], spread_max: band[1], k: k, size_cap: cap};
     var xi = closeAt(SHOWN[11], SHOWN[13], SHOWN[14]);
     if (closeShown()) {
@@ -19423,13 +19476,20 @@ _FILTER_JS = r"""
   // trading, one this backtest never saw included. The server refuses, with
   // its reason, any other value the live settings reject. Each number is
   // written by String(), whose shortest form reads back as the same number.
-  // At Model based trading "Yes" (SHOWN[14]) only the size cap, Rebalance and
-  // its "Rebalance until" days (MODEL_SYNCED) go as the bar shows them, by
-  // the same rule, with the categories and tags: every other field goes as
-  // the Trading tab has it, or is left out with no proposal known, never as
-  // the bar's held selects read (model mode's held values would reach a save
-  // that sizes at one k), and no field names the model: model mode is saved
-  // from the Trading tab.
+  // At Model based trading "Yes" (SHOWN[14]) the model goes as the file
+  // modelDigest picks for the kind the Model select shows (the query cannot
+  // be drawn without one), and every value model mode holds
+  // (config.MODEL_FIXED_TOGGLES, as the trading page spells them) as model
+  // mode holds it: per-category k off, no tier floors, the spread band 0 to
+  // 1, and "Skip if closing within", the sell level and its minimum of days
+  // off. Only the size cap, Rebalance and its "Rebalance until" days
+  // (MODEL_SYNCED) go as the bar shows them, by the same rule, with the
+  // categories and tags. k, the minimum price movement and the wait after a
+  // trade go as the Trading tab has them, never as the bar's held selects
+  // read (the replays held the minimum and the wait at the saved values, and
+  // model mode reads no k); before the Trading tab's proposal is known, k
+  // goes as the bar shows it, since the trading page needs one, and the
+  // minimum and the wait are left out, so the server keeps the saved ones.
   var MODEL_SYNCED = ['size_cap', 'rebalance', 'rebalance_min_days_to_maturity'];
   function syncPairs() {
     if (!D || !D.sync || !SHOWN) { return null; }
@@ -19451,6 +19511,20 @@ _FILTER_JS = r"""
         out[name] = theirs[0];
       }
     });
+    if (held) {
+      var digest = modelDigest(modelKind());
+      if (digest === null) { return null; }
+      var heldBand = D.bands[D.model_band].value;
+      out.category_k = 'off';
+      out.model = digest;
+      out.tier_floors = 'off';
+      out.spread_min = heldBand[0];
+      out.spread_max = heldBand[1];
+      out.buy_min_days_to_close = 'off';
+      out.sell_at = 'off';
+      out.sell_min_days = 'off';
+      if (out.k === undefined) { out.k = k; }
+    }
     if (out.rebalance === 'off') {
       if (out.min_price_move !== undefined) { out.min_price_move = 'off'; }
       if (out.rebalance_min_days_to_maturity !== undefined) {
@@ -19511,7 +19585,8 @@ _FILTER_JS = r"""
   }
   // The query's [field, value] pairs at Per-category k "Yes", whatever the
   // reader picked: category_k as the digest of the table this page's runs
-  // read (D.catk_digest); every value those runs held, as they held it —
+  // read (D.catk_digest); model mode off (the server refuses a table beside
+  // a model); every value those runs held, as they held it —
   // no tier floors, spread band 0 to 1, "Skip if closing within" off,
   // no minimum price movement, no sell level and no minimum of days, and no
   // category or tag excluded; the Rebalance choice and its "Rebalance until"
@@ -19525,7 +19600,7 @@ _FILTER_JS = r"""
   function catkPairs() {
     var band = D.bands[D.catk_band].value, theirs = TRADING || {};
     var ui = untilAt(SHOWN[6], SHOWN[10]);
-    var out = {category_k: D.catk_digest, tier_floors: 'off', spread_min: band[0],
+    var out = {category_k: D.catk_digest, model: 'off', tier_floors: 'off', spread_min: band[0],
                spread_max: band[1], buy_min_days_to_close: 'off', min_price_move: 'off',
                sell_at: 'off', sell_min_days: 'off',
                rebalance: rebalanceOn(SHOWN[6]) ? 'on' : 'off',
@@ -19541,6 +19616,25 @@ _FILTER_JS = r"""
       q.push(['source', D.sync.source]);
     }
     return q;
+  }
+  // The fingerprint of the model file to propose for a kind (one of
+  // config.MODEL_KINDS): the Trading tab's own model when its file is of
+  // that kind (modelKindOf), so re-proposing never swaps the saved file for
+  // another of its kind, else the file of that kind this page's replays come
+  // from (D.model_digest: the training run's final model of each kind);
+  // null when the page names no file of that kind
+  function modelDigest(kind) {
+    var theirs = TRADING && TRADING.model ? TRADING.model[0] : null;
+    if (theirs !== null && theirs !== 'off' && modelKindOf(theirs) === kind) { return theirs; }
+    var own = D.model_digest ? D.model_digest[kind] : undefined;
+    return typeof own === 'string' ? own : null;
+  }
+  // The kind of a model file by its fingerprint, as the models folder's list
+  // and the training run read when this page was built name it
+  // (D.model_known), or null for a file this page does not know
+  function modelKindOf(digest) {
+    var kind = D.model_known ? D.model_known[digest] : undefined;
+    return typeof kind === 'string' ? kind : null;
   }
   // The categories and the tags the bar tells the Trading tab for a set of ticks, as
   // indexes in the bar's order. Every category ticked in the Exclude
@@ -21945,13 +22039,17 @@ _FILTER_JS = r"""
   // values they used and only k, Rebalance and "Rebalance until" are read
   // from the proposal; a table the bar cannot show is named, and at Yes a
   // size cap other than the runs' (T.sync_catk_cap) and, with Rebalance on,
-  // a wait after a trade other than theirs (T.sync_catk_wait). At Model based
-  // trading "Yes" (no query names it, so it and the Model choice stay as
-  // they are) the selects the replays held keep the values they used, and
-  // only the size cap, Rebalance, "Rebalance until" and the categories and
-  // tags are read from the proposal; each held setting the proposal names
-  // another value for is named (T.model_proposal), and so is a per-category
-  // k table, which shows Per-category k No there
+  // a wait after a trade other than theirs (T.sync_catk_wait). The model
+  // (model) comes next: off is Model based trading No, and a model file this
+  // page replays the kind of is Yes with the Model select at that kind; any
+  // other file is named (T.sync_model_unshown) and the bar shows No. At Yes
+  // the selects the replays held keep the values they used, and only the
+  // size cap, Rebalance, "Rebalance until" and the categories and tags are
+  // read from the proposal; each held setting the proposal names another
+  // value for is named (T.model_proposal: the minimum price movement or the
+  // wait after a trade live runs use, against the saved values the replays
+  // held), and so is a per-category k table, which shows Per-category k No
+  // there
   function wanted(q) {
     var T = D.text, F = T.sync_fields, missing = [];
     function one(name) { var v = q[name]; return v && v.length ? v[0] : null; }
@@ -22031,6 +22129,25 @@ _FILTER_JS = r"""
       w.catk = catk !== 'off' && catk === D.catk_digest && catkAt('yes') ? 'yes' : 'off';
       if (catk !== 'off' && w.catk !== 'yes') {
         miss(catkAt('yes') ? T.sync_catk_earlier : T.sync_no_view, 'catk', T.sync_catk_yes);
+      }
+    }
+    // Model mode: off is No; a model file's fingerprint is Yes with the
+    // Model select at its kind (modelKindOf), on a page that offers Yes and
+    // replays that kind; any other file is named and the bar shows No. Left
+    // out, the two selects keep their choices
+    var mq = one('model');
+    if (mq !== null) {
+      var mkind = mq === 'off' ? null : modelKindOf(mq);
+      if (mq === 'off') { w.mon = 'no'; }
+      else if (mkind !== null && modelAt('yes') && (D.model_kinds || []).indexOf(mkind) >= 0) {
+        w.mon = 'yes';
+        w.mk = mkind;
+      } else {
+        w.mon = 'no';
+        missing.push(fill(T.sync_model_unshown, {
+          field: F.model,
+          value: mkind !== null ? T.sync_model_names[mkind]
+            : fill(T.sync_model_digest, {prefix: mq.slice(0, 8)})}));
       }
     }
     if (modelAt(w.mon)) { return modelWanted(); }

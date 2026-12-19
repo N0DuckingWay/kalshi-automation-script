@@ -119,7 +119,7 @@ from kalshi_betting.treasury import (
 from . import dashboard_chunks_golden, dashboard_golden
 from . import model_results_fixture as _mfx
 from . import test_backtester as _tb
-from .conftest import make_k_table, save_config_live_defaults
+from .conftest import make_k_table, make_model_pin, save_config_live_defaults
 
 _XSS_TITLE = "<script>alert(1)</script>Will BTC exceed $80k by December 2026 or later?"
 
@@ -8855,8 +8855,8 @@ class TestTradingSync:
         assert query.get("exclude_category", []) == list(excluded)
         assert query.get("exclude_tag", []) == list(excluded_tags)
         assert "category" not in query and "tag" not in query
-        assert query["category_k"] == "off"
-        known = {"category_k", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
+        assert query["category_k"] == "off" and query["model"] == "off"
+        known = {"category_k", "model", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
                  "source", "exclude_category", "exclude_tag", "rebalance",
                  "min_price_move", "rebalance_min_days_to_maturity", "rebalance_wait_days",
                  "sell_at", "sell_min_days", "buy_min_days_to_close"}
@@ -16037,7 +16037,7 @@ class TestCategoryKScript:
             query = TestTradingSync._query(told[0])
             # The table, every value the runs held, the Rebalance choices
             # shown, and k, the cap and the wait as the Trading tab has them
-            assert query == {"category_k": table.digest, **held,
+            assert query == {"category_k": table.digest, "model": "off", **held,
                              "k": repr(data["ks"][0]["value"]),
                              "size_cap": repr(data["caps"][0]["value"]),
                              "rebalance": rebalance,
@@ -19994,8 +19994,9 @@ class TestParkedChunks:
     "Per-category k" (with "k" and "k̂ − k" reworded) and for its "Rebalance"
     entry saying held pairs are checked every day, and every case's for the
     bar's "Model based trading" and "Model" menus with their glossary terms
-    and base-block keys, each previous one in the fixture's "amended"
-    notes), and
+    and base-block keys, and once for the bar proposing model mode on the
+    Trading tab (its sync texts and the form budget the model file's name
+    takes), each previous one in the fixture's "amended" notes), and
     the parking folder is gone however the build ends but a kill (or a
     Ctrl-C during that folder's own deletion). A files folder that cannot
     take the parking folder stops the build with the mkdir's own error."""
@@ -26348,22 +26349,40 @@ class TestMixedSelection:
     def test_the_confirm_form_adds_what_config_says(self):
         # config.DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES is what a real
         # confirmation page's form adds to the address's fields when it is
-        # posted: its fingerprint, nonce and token, its longest action and the
-        # attention box, each joined by "&". The address's own fields come back
-        # as they were sent
+        # posted, at its longest: its fingerprint, nonce and token, in model
+        # mode the model's file name (model_file, whose longest is the
+        # longest kind's), its longest action and the attention box, each
+        # joined by "&". The address's own fields come back as they were sent
         from . import test_defaults_server as _tds
-        query = ("tier_floors=off&spread_min=0&spread_max=0.5&k=0.8&size_cap=0.1"
-                 "&exclude_category=Sports&exclude_tag=Health%20%C2%B7%20Flu")
-        response = _tds._get(_tds._app(), f"/confirm?{query}")
-        assert response.status == 200, response.body[:500]
-        sent = [tuple(pair) for pair in parse_qsl(query, strict_parsing=True)]
-        form = _tds._click(response.body, "confirm")
-        assert [pair for pair in form if pair[0] in dict(sent)] == sent
-        extra = [pair for pair in form if pair[0] not in dict(sent) and pair[0] != "action"]
-        assert [name for name, _ in extra] == ["fingerprint", "nonce", "token"]
-        # Each action a confirmation page's buttons send, with the box ticked
-        longest = max(len(_browser_form(extra + [("ack_attention", "1"), ("action", action)]))
-                      + 1 for action in defaults_server._CONFIRM_ACTIONS)
+        longest_kind = max(config.MODEL_KINDS, key=len)
+        pin = _tds._write_model(kind=longest_kind)
+        # Model mode's query, its fields in the trading page's own order
+        values = {"category_k": "off", "model": pin.digest, "tier_floors": "off",
+                  "spread_min": "0", "spread_max": "1", "k": "0.8", "size_cap": "0.1",
+                  "buy_min_days_to_close": "off", "sell_at": "off", "sell_min_days": "off"}
+        fixed = "&".join(f"{name}={values[name]}" for name in defaults_server._FIELDS
+                         if name in values)
+        for query, own in (
+                ("tier_floors=off&spread_min=0&spread_max=0.5&k=0.8&size_cap=0.1"
+                 "&exclude_category=Sports&exclude_tag=Health%20%C2%B7%20Flu",
+                 ["fingerprint", "nonce", "token"]),
+                (f"{fixed}&exclude_category=Sports&exclude_tag=Health%20%C2%B7%20Flu",
+                 ["fingerprint", "nonce", "token", "model_file"])):
+            response = _tds._get(_tds._app(), f"/confirm?{query}")
+            assert response.status == 200, response.body[:500]
+            sent = [tuple(pair) for pair in parse_qsl(query, strict_parsing=True)]
+            form = _tds._click(response.body, "confirm")
+            assert [pair for pair in form if pair[0] in dict(sent)] == sent
+            extra = [pair for pair in form if pair[0] not in dict(sent) and pair[0] != "action"]
+            assert [name for name, _ in extra] == own
+            # Each action a confirmation page's buttons send, with the box ticked
+            longest = max(len(_browser_form(extra + [("ack_attention", "1"),
+                                                     ("action", action)]))
+                          + 1 for action in defaults_server._CONFIRM_ACTIONS)
+        # The model-mode form, with the longest kind's file name, is the longest
+        assert dict(extra)["model_file"] == pin.file
+        assert len(pin.file) == max(len(f"{kind}-20261218T113949Z-1a2b3c4d.joblib")
+                                    for kind in config.MODEL_KINDS)
         assert longest == config.DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES
 
     def test_a_proposal_at_the_page_s_limit_can_still_be_saved(self):
@@ -26374,40 +26393,51 @@ class TestMixedSelection:
         # encodeURIComponent) fits its own budget and the request line, the
         # trading page shows it, and the form it posts back, with its
         # longest action and the attention box, fits the server's request
-        # and saves every name
+        # and saves every name. Once at a fixed k, and once in model mode
+        # with the longest kind's model file, whose form also carries the
+        # file's name (model_file)
         from . import test_defaults_server as _tds
         max_query = config.TRADING_QUERY_MAX_BYTES
         max_form = dashboard._sync_max_form_bytes()
-        base = [("tier_floors", "off"), ("spread_min", "0"), ("spread_max", "0.5"),
-                ("k", "0.8"), ("size_cap", "0.1")]
+        pin = _tds._write_model(kind=max(config.MODEL_KINDS, key=len))
+        fixed_k = [("tier_floors", "off"), ("spread_min", "0"), ("spread_max", "0.5"),
+                   ("k", "0.8"), ("size_cap", "0.1")]
+        model = [("category_k", "off"), ("model", pin.digest), ("tier_floors", "off"),
+                 ("spread_min", "0"), ("spread_max", "1"), ("k", "0.8"), ("size_cap", "0.1"),
+                 ("buy_min_days_to_close", "off"), ("sell_at", "off"),
+                 ("sell_min_days", "off")]
+        for base, saved_model in ((fixed_k, None), (model, pin)):
 
-        def pairs_of(names):
-            return base + [("exclude_tag", name) for name in names]
+            def pairs_of(names, base=base):
+                return base + [("exclude_tag", name) for name in names]
 
-        names = [f"T{i:03d} (a!b'c~d) {'x' * 60}" for i in range(400)]
-        while len(_browser_form(pairs_of(names))) > max_form:
-            names.pop()
-        names[-1] += "y" * (max_form - len(_browser_form(pairs_of(names))))
-        pairs = pairs_of(names)
-        assert len(_browser_form(pairs)) == max_form
-        query = "&".join(f"{name}={_uri_component(value)}" for name, value in pairs)
-        # The form, not the query, is what binds these names (each ' of the
-        # query counted as the three bytes the browser sends)
-        assert len(query) + 2 * query.count("'") < max_query
-        assert len(names) <= config.DEFAULTS_SERVER_MAX_FILTER_NAMES
-        target = f"/confirm?{query}"
-        assert len(f"GET {target} HTTP/1.1\r\n") <= config.DEFAULTS_SERVER_REQUEST_LINE_MAX_BYTES
-        assert len(target) <= config.DEFAULTS_SERVER_MAX_REQUEST_BYTES
-        app = _tds._app()
-        response = _tds._get(app, target)
-        assert response.status == 200, response.body[:500]
-        form = _tds._click(response.body, "confirm")
-        longest = [pair for pair in form if pair[0] != "action"] + [
-            ("ack_attention", "1"), ("action", "dry_run")]
-        assert len("/confirm") + len(_browser_form(longest)) \
-            <= config.DEFAULTS_SERVER_MAX_REQUEST_BYTES
-        assert _tds._post(app, form).status == 303
-        assert config.read_saved_live_defaults().exclude_tags == tuple(names)
+            names = [f"T{i:03d} (a!b'c~d) {'x' * 60}" for i in range(400)]
+            while len(_browser_form(pairs_of(names))) > max_form:
+                names.pop()
+            names[-1] += "y" * (max_form - len(_browser_form(pairs_of(names))))
+            pairs = pairs_of(names)
+            assert len(_browser_form(pairs)) == max_form
+            query = "&".join(f"{name}={_uri_component(value)}" for name, value in pairs)
+            # The form, not the query, is what binds these names (each ' of the
+            # query counted as the three bytes the browser sends)
+            assert len(query) + 2 * query.count("'") < max_query
+            assert len(names) <= config.DEFAULTS_SERVER_MAX_FILTER_NAMES
+            target = f"/confirm?{query}"
+            assert len(f"GET {target} HTTP/1.1\r\n") \
+                <= config.DEFAULTS_SERVER_REQUEST_LINE_MAX_BYTES
+            assert len(target) <= config.DEFAULTS_SERVER_MAX_REQUEST_BYTES
+            app = _tds._app()
+            response = _tds._get(app, target)
+            assert response.status == 200, response.body[:500]
+            form = _tds._click(response.body, "confirm")
+            assert (("model_file", pin.file) in form) is (saved_model is not None)
+            longest = [pair for pair in form if pair[0] != "action"] + [
+                ("ack_attention", "1"), ("action", "dry_run")]
+            assert len("/confirm") + len(_browser_form(longest)) \
+                <= config.DEFAULTS_SERVER_MAX_REQUEST_BYTES
+            assert _tds._post(app, form).status == 303
+            saved = config.read_saved_live_defaults()
+            assert saved.exclude_tags == tuple(names) and saved.model == saved_model
 
     def test_a_posted_form_too_long_is_not_told(self, monkeypatch, tmp_path):
         # The script counts a proposal's fields as a browser posts them back
@@ -29708,10 +29738,15 @@ class TestModelBarMenu:
                    for kind in _MD_KINDS for cell in data["grid_model"][kind])
         assert len(ids) == len(set(ids)) == len(_MD_KINDS) * len(_MD_CAPS) * len(_CK_KEYS)
         assert {f"{data['sidecar_dir']}/chunk-{cid}.js" for cid in ids} <= set(page.files)
-        # The keys follow per-category k's, before the Sell view's
+        # The keys follow per-category k's, before the Sell view's: the
+        # replays, then the model files the bar proposes and recognises
         keys = list(data)
         at = keys.index("model_offer")
-        assert keys[at - 1] == "grid_model" and keys[at - 2] == "catk_band"
+        assert keys[at - 4:at] == ["catk_band", "grid_model", "model_digest", "model_known"]
+        # Each kind's final file, and every final file's kind
+        finals = _mfx.model_results().final_models
+        assert data["model_digest"] == {entry[0]: entry[2] for entry in finals}
+        assert data["model_known"] == {entry[2]: entry[0] for entry in finals}
         assert keys[at:at + 7] == ["model_offer", "model_why", "model_move", "model_wait",
                                    "model_band", "model_kinds", "model_first"]
         assert keys[at + 7] == "sell_blocks"
@@ -29980,43 +30015,72 @@ class TestModelScript:
         assert (no["flt-catk"]["value"], no["flt-catk"]["disabled"]) == ("off", False)
         assert not no["flt-band"]["disabled"]
 
-    def test_yes_tells_only_the_cap_and_rebalancing_and_holds_a_proposal(
+    @staticmethod
+    def _final_pin(kind: str) -> config.ModelPin:
+        """The pin of the test models' final file of a kind (the replays' own)."""
+        entry = next(e for e in _mfx.model_results().final_models
+                     if e[0] == kind)
+        return config.ModelPin(kind=entry[0], file=entry[1], digest=entry[2])
+
+    def test_yes_proposes_model_mode_and_a_model_proposal_draws_it(
             self, monkeypatch, tmp_path):
         page = _cl_page(monkeypatch, tmp_path, _md_offering())
         data = TestFilterPage._data(page)
+        logit, xgboost = self._final_pin("logit"), self._final_pin("xgboost")
+        # The page proposes each kind's final file and knows every final file
+        assert data["model_digest"]["logit"] == logit.digest
+        assert data["model_known"][xgboost.digest] == "xgboost"
         # The Trading tab at No, with band 0.3-0.6, the tier floors on, 5%
         # and Rebalance off
         first = _proposed(tier_floors=True, spread_band=(0.3, 0.6),
                           interval_discount=data["ks"][0]["value"],
                           size_cap=data["caps"][0]["value"], rebalance=False,
                           buy_min_days_to_close=None, sell_at=None)
-        # Then a proposal at Yes: 100%, rebalancing until 7 days, Climate
-        # excluded, a minimum price movement this page's menu lacks (the
-        # replays held none), the band and tier floors as before
+        # Then a proposal in model mode with the logit file: 100%,
+        # rebalancing until 7 days, Climate excluded and a minimum price
+        # movement this page's menu lacks (the replays held none)
         assert 0.5 not in [m["value"] for m in data.get("moves") or []]
-        second = dataclasses.replace(first, size_cap=data["caps"][2]["value"], rebalance=True,
+        second = dataclasses.replace(first, **config.MODEL_FIXED_TOGGLES, model=logit,
+                                     size_cap=data["caps"][2]["value"], rebalance=True,
                                      rebalance_min_days_to_maturity=7, min_price_move=0.5,
                                      exclude_categories=("Climate",))
+        # Then the same with the XGBoost file, and with a file this page
+        # does not know
+        third = dataclasses.replace(second, model=xgboost)
+        fourth = dataclasses.replace(second, model=make_model_pin("logit", "0f0f0f0f"))
         snaps = _run_script(tmp_path, page, [
             ["wait"], *_apply(defaults_server._settings_query(first)), ["snap", "applied"],
             ["set", "flt-modelon", "yes"], ["fire", "flt-modelon"], ["wait"], ["settle"],
             ["snap", "yes"],
             *_apply(defaults_server._settings_query(second)), ["wait"], ["settle"],
-            ["snap", "second"]], strict=True, framed=True)
+            ["snap", "second"],
+            *_apply(defaults_server._settings_query(third)), ["wait"], ["settle"],
+            ["snap", "third"],
+            *_apply(defaults_server._settings_query(fourth)), ["wait"], ["settle"],
+            ["snap", "fourth"]], strict=True, framed=True)
         assert _told(snaps["applied"]) == []
         told = _told(snaps["yes"])
         assert len(told) == 1
         query = TestTradingSync._query(told[0])
-        # The cap and rebalancing as the bar shows them; the held settings
-        # as the Trading tab has them, never the replays' values
+        # Model mode with the logit replays' own file, every value model mode
+        # holds at its value, the cap and rebalancing as the bar shows them,
+        # and k as the Trading tab has it
+        assert query["model"] == logit.digest
+        assert (query["category_k"], query["tier_floors"], query["buy_min_days_to_close"],
+                query["sell_at"], query["sell_min_days"]) == ("off",) * 5
+        assert (float(query["spread_min"]), float(query["spread_max"])) == (0.0, 1.0)
         assert query["size_cap"] == repr(data["caps"][0]["value"])
         assert query["rebalance"] == "off"
-        assert (query["spread_min"], query["spread_max"], query["tier_floors"]) == (
-            "0.3", "0.6", "on")
-        # The proposal at Yes: still Yes, its cap, rebalancing and
+        assert query["k"] == repr(data["ks"][0]["value"])
+        # The server takes it as model mode with that file
+        from . import test_defaults_server as _tds
+        _tds._write_manifest(_tds._model_entry(logit))
+        settings, _ = defaults_server._proposal(defaults_server._params(told[0]), None)
+        assert settings.model == logit
+        # The model-mode proposal: Yes at logit, its cap, rebalancing and
         # exclusion shown, the held selects on the replays' values
         sel = snaps["second"]["selects"]
-        assert sel["flt-modelon"]["value"] == "yes"
+        assert (sel["flt-modelon"]["value"], sel["flt-model"]["value"]) == ("yes", "logit")
         assert sel["flt-cap"]["value"] == "2"
         assert sel["flt-rebalance"]["value"] == "yes"
         assert sel["flt-until"]["value"] == TestCategoryKScript._until(data, 7)
@@ -30025,10 +30089,58 @@ class TestModelScript:
         climate = data["categories"].index("Climate")
         assert climate in snaps["second"]["menus"]["flt-cat"]["ticked"]
         assert self._src(data, "logit", 2, "7") in snaps["second"]["files"]
-        # The band and the tier floors it differs on are named
+        # Only the minimum it differs on from the replays is named
         note = _note(snaps["second"])
-        band = data["text"]["model_proposal"].split(" (")[0]
-        assert "Spread band" in note and "Tier floors" in note, note
         assert data["text"]["sync_fields"]["move"] in note, note
-        assert band == "{field} {value}"
-        assert "Size cap" not in note and "Rebalance" not in note
+        assert "Spread band" not in note and "Tier floors" not in note, note
+        assert "Size cap" not in note and data["text"]["sync_fields"]["model"] + " " not in note
+        # The XGBoost file moves the Model select to its kind
+        sel = snaps["third"]["selects"]
+        assert (sel["flt-modelon"]["value"], sel["flt-model"]["value"]) == ("yes", "xgboost")
+        # A file this page does not know: No, and named by its fingerprint
+        assert snaps["fourth"]["selects"]["flt-modelon"]["value"] == "no"
+        assert "Model the file whose fingerprint starts 0f0f0f0f (this page shows no " \
+               "replay of that model)" in _note(snaps["fourth"]), _note(snaps["fourth"])
+        # Nothing was told back for any proposal
+        assert _told(snaps["second"]) == _told(snaps["third"]) == _told(snaps["fourth"]) == []
+
+    def test_yes_keeps_the_trading_tab_s_own_file_of_the_kind(self, monkeypatch, tmp_path):
+        # A Trading tab model of the kind shown that is not the replays' own
+        # file (one the models folder's list names, trained later) stays the
+        # proposal's model when the reader then picks the cap; picking another
+        # kind proposes that kind's replays' own file
+        from . import test_defaults_server as _tds
+        later = make_model_pin("logit", "abcdef01")
+        config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        (config.MODELS_DIR / config.MODEL_MANIFEST_FILENAME).write_text(json.dumps({
+            "format": config.MODEL_MANIFEST_FORMAT,
+            "models": [_tds._model_entry(later)]}), encoding="utf-8")
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        data = TestFilterPage._data(page)
+        assert data["model_known"][later.digest] == "logit"
+        proposal = _proposed(**config.MODEL_FIXED_TOGGLES, model=later,
+                             size_cap=data["caps"][0]["value"], rebalance=False)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["wait"], ["settle"],
+            ["set", "flt-cap", "1"], ["fire", "flt-cap"], ["wait"], ["settle"], ["snap", "cap"],
+            ["set", "flt-model", "xgboost"], ["fire", "flt-model"], ["wait"], ["settle"],
+            ["snap", "kind"]], strict=True, framed=True)
+        # (each snapshot holds what was told since the one before)
+        [cap] = _told(snaps["cap"])
+        [kind] = _told(snaps["kind"])
+        assert TestTradingSync._query(cap)["model"] == later.digest
+        assert TestTradingSync._query(cap)["size_cap"] == repr(data["caps"][1]["value"])
+        assert TestTradingSync._query(kind)["model"] == self._final_pin("xgboost").digest
+
+    def test_no_after_yes_proposes_model_mode_off(self, monkeypatch, tmp_path):
+        # Yes proposes the logit replays' own file (the Model select opens on
+        # logit here), and picking No after it proposes model mode off
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["set", "flt-modelon", "yes"], ["fire", "flt-modelon"], ["wait"],
+            ["settle"], ["snap", "yes"], ["set", "flt-modelon", "no"], ["fire", "flt-modelon"],
+            ["wait"], ["settle"], ["snap", "no"]], strict=True, framed=True)
+        [yes] = _told(snaps["yes"])
+        assert TestTradingSync._query(yes)["model"] == self._final_pin("logit").digest
+        [no] = _told(snaps["no"])
+        assert TestTradingSync._query(no)["model"] == "off"

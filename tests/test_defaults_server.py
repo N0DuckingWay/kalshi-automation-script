@@ -11,8 +11,8 @@ Purpose:
     highlighted, warnings, escaping, its three scripts and their
     Content-Security-Policy hashes, who may frame it, the buttons in their
     fixed order with placeholders for those that do not apply, and its
-    dropdown bar: its sixteen controls, model mode's two dropdowns and then
-    the backtest page's fourteen in that page's order and words, their
+    dropdown bar: its sixteen controls, the backtest page's in that page's
+    order and words (model mode's two dropdowns first), their
     choices, the names file its menus read, its Per-category k menu (which
     tables it offers, and the page it draws while a table is on), its
     Model menu (which model files it offers, and the page it draws in model
@@ -2526,8 +2526,8 @@ _NO_MODEL_NOTE = ("Model based trading: Yes is not offered: the models folder's 
 
 
 class TestTradingBar:
-    """The trading page's dropdown bar: model mode's two dropdowns, then the backtest page's
-    fourteen controls, its choices, the names its menus list, and a form of its own that
+    """The trading page's dropdown bar: the backtest page's sixteen controls (model mode's two
+    dropdowns first), its choices, the names its menus list, and a form of its own that
     only asks for the page again."""
 
     @staticmethod
@@ -2577,36 +2577,25 @@ class TestTradingBar:
         [option] = [o for o in page.bar_select(key)["options"] if o["selected"]]
         return option["value"], option["text"]
 
-    def test_sixteen_controls_model_mode_first_then_the_backtest_bar_s_fourteen(self):
+    def test_sixteen_controls_the_backtest_bar_s_own_in_its_order(self):
         from kalshi_betting import dashboard
 
         page = self._page()
         labels = [label.strip().removesuffix(":") for label in page.bar_labels]
         # The backtest page's bar, read from its own source: its dropdowns'
-        # labels in order, then its two menus' labels
+        # labels in order, then its two menus' labels. Both bars have the
+        # same sixteen controls in the same order and words, model mode's two
+        # first
         source = inspect.getsource(dashboard._filter_bar_html)
         expected = re.findall(r"<label>([^<:]+): <select id=\"flt-", source)
         expected += [dashboard._MENU_CAT_LABEL, dashboard._MENU_TAG_LABEL]
-        # Model mode's two controls come first on this bar, in the words the
-        # backtest bar is to use for its own model menus (it has none yet);
-        # wherever the backtest bar has them, they come first there too. The
-        # bars are compared with them set aside
-        model_labels = ["Model based trading", "Model"]
-        assert labels[:2] == model_labels == [defaults_server._BAR_MODEL_ON_LABEL,
-                                              defaults_server._BAR_MODEL_LABEL]
-        for bar in (labels, expected):
-            present = [label for label in bar if label in model_labels]
-            assert present == [label for label in model_labels if label in present], bar
-            assert bar[:len(present)] == present, bar
-        assert len(labels) == 16
-        labels = [label for label in labels if label not in model_labels]
-        expected = [label for label in expected if label not in model_labels]
-        assert len(expected) == 14
+        assert labels[:2] == [defaults_server._BAR_MODEL_ON_LABEL,
+                              defaults_server._BAR_MODEL_LABEL]
         assert labels == expected == [
-            "Per-category k", "Spread band", "Tier floors", "k", "Size cap",
-            "Skip if closing within", "Rebalance", "Min. price movement", "Rebalance until",
-            "Wait after a trade",
-            "Sell", "Min. days to maturity", "Exclude categories", "Exclude tags"]
+            "Model based trading", "Model", "Per-category k", "Spread band", "Tier floors", "k",
+            "Size cap", "Skip if closing within", "Rebalance", "Min. price movement",
+            "Rebalance until", "Wait after a trade", "Sell", "Min. days to maturity",
+            "Exclude categories", "Exclude tags"]
         # The dropdowns in that order: the two model dropdowns and the band by
         # their ids (they send no field), the rest by the field they send
         assert [c.get("name") or c.get("id") for c in page.bar_controls

@@ -493,8 +493,8 @@ _KEY_SUFFIX = " (models)"
 
 _LINK_STYLE = "font-size:13px; font-family:sans-serif;"
 # scroll-margin-top keeps a jump to #terms below the page's sticky filter bar
-# (dashboard.py's #flt-bar, position:sticky; top:0): the bar's fourteen
-# controls (twelve selects and two check-box menus) wrap onto rows of about
+# (dashboard.py's #flt-bar, position:sticky; top:0): the bar's sixteen
+# controls (fourteen selects and two check-box menus) wrap onto rows of about
 # 35px, with a summary paragraph under them. On a test page in a browser,
 # with the red note empty, the bar stands about 175px tall in a window
 # 1280px wide and about 210px at 1024px, and 220px clears both; at 800px it

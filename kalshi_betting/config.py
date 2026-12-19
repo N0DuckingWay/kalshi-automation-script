@@ -1036,12 +1036,14 @@ TRADING_QUERY_MAX_BYTES = min(
     DEFAULTS_SERVER_MAX_REQUEST_BYTES - len("/confirm?"),
     DEFAULTS_SERVER_REQUEST_LINE_MAX_BYTES - len("GET /confirm? HTTP/1.1\r\n"))
 
-# Bytes the confirmation form adds when posted back: the fingerprint, nonce,
-# token, longest action and attention box fields. The backtest page's filter
-# bar budgets with it (dashboard._sync_max_form_bytes), so a proposal it
-# passes the Trading tab still fits DEFAULTS_SERVER_MAX_REQUEST_BYTES when the
+# Bytes the confirmation form adds when posted back, at its longest: the
+# fingerprint, nonce and token fields, in model mode the model's file name
+# (model_file, 59 bytes with its "&" for the longest kind's name), and the
+# longest action and attention box fields. The backtest page's filter bar
+# budgets with it (dashboard._sync_max_form_bytes), so a proposal it passes
+# the Trading tab still fits DEFAULTS_SERVER_MAX_REQUEST_BYTES when the
 # trading page posts it back; a test checks the sum against a real form.
-DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES = 218
+DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES = 277
 
 # Bytes the backtest page's filter bar leaves unused under the defaults
 # server's request limit (DEFAULTS_SERVER_MAX_REQUEST_BYTES) when it budgets
