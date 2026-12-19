@@ -1,0 +1,1766 @@
+"""
+File: test_model_live.py
+Author: Zachary Hoffman
+Last edited by: Claude
+
+Purpose:
+    Tests for model_live.py, the live side of model mode: loading the
+    pinned model file and building the row a trained model scores a live
+    time-series pair on (YES on contract A, the earlier stated deadline;
+    NO on contract B, the later one).
+
+    Loading: a good file loads, with its columns, one-hot map and
+    versions; a model that reads only a few columns loads too; and each
+    refusal is one plain sentence: whatever config.check_model_pin says (a
+    missing file, a link), a link or a changed byte put in the file's place
+    between that check and the read, a file that cannot be unpickled, a
+    file that is not a model file's dict, another format, kind, pair
+    database format or set of library versions, a model with no forecast,
+    a model that reads another number of columns or other column names,
+    and every way the column list and one-hot map can be wrong. Each kind
+    model_lab trains, calibrated or not, loads and forecasts at its own
+    width and is refused at another.
+
+    The row: build_row's whole row equals, value for value, the row the
+    pair database's own writer (pair_db.write_pair_data) stores for the
+    same candles at the same hour, for every hour of two ladders and a
+    pair on two events (one of whose quotes passes the 168-hour age limit),
+    with the model's inputs those values in its own order, and a model
+    that reads only a few columns still gets the whole row; each reason it
+    gives no row (no list of series, a series the list lacks, an unread
+    deadline, two deadlines on one day, A not the earlier, a failed
+    candle read); a category or tag the model never saw reads 0.
+
+    The reads and the hour: scoring_hour is the start of the current UTC
+    hour less one hour, and refuses a moment with no time zone; each
+    market is read once per CandleReads, even when asked twice or listed
+    twice in read_all, and a failed read is remembered and not sent
+    again; candles that ended after the hour are dropped; the window
+    starts 30 days, 168 hours and 1 hour before the hour.
+
+    Scoring: score_pairs gives a pair the model's forecast only when every
+    test passes, and leaves every other pair's model_p None with one reason:
+    a pair whose tops held is scored (its average YES price 3 cents above
+    the top ask changes nothing), a move of exactly 2 cents passes and one
+    of 3 cents in any ask (A's YES bid moving 3 cents included) is refused,
+    A with no YES bid passes while its live book matches and is refused
+    when its mid spread is 5 cents away, a 168-hour-old quote passes and a
+    169-hour-old one is refused, a missing ask in the row or in the tops is
+    refused, no list of series scores nothing and reads nothing, a pair
+    refused before its candles is never read, a failed read, a forecast
+    that is not a finite number (NaN or an infinity, which forecast gives
+    as NaN, never 0 or 1) and an error on one pair leave only that pair
+    unscored, each market is read once, add-ons are scored alike. A 2-cent
+    test without its float room fails the exact-2-cent test. A model that
+    reads none of the asks and none of the quote ages still has every test
+    run. HeldScorer refuses a lone leg, sides held the other way round or
+    both on one side, a market missing from the run's list, a failed read
+    (sent once), a stale quote and a forecast that is not a number, never
+    raises, gives the row's four asks in ModelScore's order and the same
+    chance as score_pairs from the same reads.
+
+    The pins: model_lab's forecast and the live forecast are one function,
+    pair_db's labels and the live labels are one function, the one-hot
+    kinds and legs model_live writes out are pair_db's, and the module
+    imports only config, historical, pair_features and scanner of the
+    package, loading no model library, no backtest, no model training, no
+    pair database writer, no dashboard and no order code when imported.
+
+Dependencies:
+    Imports kalshi_betting.config, model_live, model_lab, pair_db,
+    pair_features, scanner (CandidatePair and HeldPair, the pairs scored)
+    and historical (its recent candle read is replaced by a
+    stub in every test that reads candles), tests/pair_data_fixture.py
+    (the test database's contracts and candles) and tests/test_pair_db.py
+    (its helpers that run the pair database's writer on them).
+    scikit-learn and joblib must be installed (they are, through the
+    package's dependencies).
+
+Notes:
+    Every model here is a tiny scikit-learn model fitted on made-up rows
+    and written into the test's own models folder (conftest points
+    config.MODELS_DIR at tmp_path), with a manifest entry written the way
+    model_lab writes one; no test loads a real model or calls Kalshi.
+"""
+import ast
+import dataclasses
+import hashlib
+import inspect
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+from datetime import UTC, date, datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import joblib
+import numpy as np
+import pytest
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
+
+from kalshi_betting import (
+    config,
+    historical,
+    model_lab,
+    model_live,
+    pair_db,
+    pair_features,
+    scanner,
+)
+
+from . import pair_data_fixture as fx
+from .test_pair_db import _fixture_candles_for, _fixture_pairs, _leg_of, _write
+from .test_pair_features import _fixture_candles
+
+# The repository root, so a separate Python process imports this checkout's package
+_ROOT = Path(__file__).resolve().parents[1]
+_HOUR = 3_600
+# When every made-up model file says it was trained
+_TRAINED = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+# Kalshi's list of series for the test database's contracts, every series listed
+# (pair 2's contract B's series, which the test database's list lacks, included)
+_ALL_SERIES = {c.series: (c.category or "", c.tags) for c in fx.CONTRACTS}
+
+
+# ── Made-up model files ───────────────────────────────────────────────────────
+
+def _fitted(width: int, *, seed: int = 0) -> Pipeline:
+    """
+    Fit a tiny model of the kind model_lab trains on made-up rows.
+
+    Args:
+        width (int): How many columns it reads.
+        seed (int): The random rows' seed.
+
+    Returns:
+        Pipeline: A median fill and a logistic regression, fitted.
+    """
+    rng = np.random.default_rng(seed)
+    rows = rng.normal(size=(200, width)).astype(np.float32)
+    paid = (rows[:, 0] + 0.3 * rng.normal(size=200) > 0).astype(np.int64)
+    return Pipeline([("fill", SimpleImputer(strategy="median", keep_empty_features=True)),
+                     ("model", LogisticRegression())]).fit(rows, paid)
+
+
+def _payload(columns, onehot, *, model=None, **changes) -> dict:
+    """
+    A final model file's contents, as model_lab._final_models writes them.
+
+    Args:
+        columns: The columns the model reads, in order (anything else is
+            stored as it is, for the refusals).
+        onehot: Its one-hot map, name -> (kind, leg, label) (anything but a
+            dict is stored as it is).
+        model: The fitted model; one fitted on len(columns) columns (at
+            least 1) by default.
+        **changes: Keys to set after it is made.
+
+    Returns:
+        dict: The contents.
+    """
+    listed = isinstance(columns, (list, tuple))
+    payload = {"format": config.MODEL_FILE_FORMAT, "kind": "logit",
+               "model": _fitted(max(len(columns) if listed else 1, 1)) if model is None
+               else model,
+               "columns": list(columns) if listed else columns,
+               "onehot": dict(onehot) if isinstance(onehot, dict) else onehot,
+               "pair_data_format": config.PAIR_DATA_FORMAT,
+               "trained_at": _TRAINED.strftime(config.MODEL_MOMENT_FORMAT),
+               "data_through": "2026-11-30", "versions": config.installed_model_libraries(),
+               "key": "0" * 64, "training_pairs": 50, "training_events": 10,
+               "calibration_events": 0, "calibrated": False, "history": []}
+    payload.update(changes)
+    return payload
+
+
+def _pin_file(data: bytes, *, kind: str = "logit") -> config.ModelPin:
+    """
+    Put bytes in the models folder as a final model file and list it in the manifest.
+
+    Args:
+        data (bytes): The file's bytes.
+        kind (str): The kind the pin and the manifest entry name.
+
+    Returns:
+        config.ModelPin: The file's pin.
+    """
+    folder = config.MODELS_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(data).hexdigest()
+    name = f"{kind}-{_TRAINED:%Y%m%dT%H%M%SZ}-{digest[:8]}.joblib"
+    (folder / name).write_bytes(data)
+    entry = config.ModelEntry(
+        kind=kind, file=name, digest=digest, trained_at=_TRAINED,
+        data_through=date(2026, 11, 30),
+        versions=tuple(config.installed_model_libraries().items()), tested_months=3,
+        first_month=date(2026, 9, 1), accuracy_ratio=0.3, brier_score=0.2, test_hours=500,
+        training_pairs=50, training_events=10, calibration_events=0, calibrated=False)
+    manifest = folder / config.MODEL_MANIFEST_FILENAME
+    listed = (json.loads(manifest.read_text())["models"] if manifest.exists() else [])
+    listed.append(config.model_entry_to_json(entry))
+    manifest.write_text(json.dumps({"format": config.MODEL_MANIFEST_FORMAT,
+                                    "models": listed}))
+    return config.ModelPin(kind=kind, file=name, digest=digest)
+
+
+def _pin_payload(payload, *, kind: str = "logit") -> config.ModelPin:
+    """
+    Pickle contents with joblib, as model_lab does, into a pinned model file.
+
+    Args:
+        payload: What the file holds.
+        kind (str): The kind the pin names.
+
+    Returns:
+        config.ModelPin: The file's pin.
+    """
+    import io
+    buffer = io.BytesIO()
+    joblib.dump(payload, buffer)
+    return _pin_file(buffer.getvalue(), kind=kind)
+
+
+# model_lab's tests' tiny settings for each kind, so every kind fits in a moment
+_TINY_PARAMS = {
+    "logit": {"C": 1.0, "max_iter": 300},
+    "random_forest": {"n_estimators": 8, "max_depth": 4, "min_samples_leaf": 5, "n_jobs": 1},
+    "xgboost": {"n_estimators": 8, "max_depth": 3, "learning_rate": 0.3, "n_jobs": 1,
+                "tree_method": "hist"},
+    "neural_network": {"hidden_layer_sizes": [8], "alpha": 1e-3, "max_iter": 30},
+}
+
+
+# The one-hot map of every test below that needs one: a column for a
+# category and a tag on each contract, and one for a category no contract has
+_ONEHOT = {"a_cat_crypto": ("category", "a", "Crypto"),
+           "a_tag_btc": ("tag", "a", "BTC"),
+           "b_cat_crypto": ("category", "b", "Crypto"),
+           "b_tag_eth": ("tag", "b", "ETH"),
+           "a_cat_weather": ("category", "a", "Weather")}
+_FULL_COLUMNS = pair_features.model_input_columns(_ONEHOT)
+
+
+# ── Loading ──────────────────────────────────────────────────────────────────
+
+class TestLoad:
+    """
+    load_pinned_model loads a good file and refuses every file that does not
+    fit, in one sentence.
+    """
+
+    def test_a_good_file_loads(self):
+        payload = _payload(_FULL_COLUMNS, _ONEHOT)
+        pin = _pin_payload(payload)
+        model = model_live.load_pinned_model(pin)
+        assert model.pin == pin
+        assert model.columns == tuple(_FULL_COLUMNS)
+        assert model.onehot == _ONEHOT
+        assert model.built_with == config.installed_model_libraries()
+        assert model.trained_at == "2026-12-01T12:00:00Z"
+        assert model.data_through == "2026-11-30"
+        rows = np.random.default_rng(1).normal(size=(5, len(_FULL_COLUMNS))).astype(np.float32)
+        # The loaded model forecasts as the one it was pickled from
+        assert np.array_equal(model_live.forecast(model.estimator, rows),
+                              payload["model"].predict_proba(rows)[:, 1])
+
+    def test_a_model_that_reads_a_few_columns_loads(self):
+        columns = ("a_mid_chg_1d", "mid_spread_chg_1w", "gap_days", "b_tag_eth")
+        onehot = {"b_tag_eth": _ONEHOT["b_tag_eth"]}
+        model = model_live.load_pinned_model(_pin_payload(_payload(columns, onehot)))
+        assert model.columns == columns
+        assert model.onehot == onehot
+
+    def test_the_pin_check_s_sentence_is_the_refusal(self):
+        pin = _pin_payload(_payload(_FULL_COLUMNS, _ONEHOT))
+        (config.MODELS_DIR / pin.file).unlink()
+        with pytest.raises(model_live.ModelLoadError) as caught:
+            model_live.load_pinned_model(pin)
+        assert str(caught.value) == config.check_model_pin(pin)
+        assert "is not in the models folder" in str(caught.value)
+
+    def test_a_link_is_refused(self, tmp_path):
+        pin = _pin_payload(_payload(_FULL_COLUMNS, _ONEHOT))
+        path = config.MODELS_DIR / pin.file
+        kept = tmp_path / "kept.joblib"
+        kept.write_bytes(path.read_bytes())
+        path.unlink()
+        path.symlink_to(kept)
+        with pytest.raises(model_live.ModelLoadError, match="is a link, not a file"):
+            model_live.load_pinned_model(pin)
+
+    def test_any_sentence_of_the_pin_check_is_passed_on(self, monkeypatch):
+        pin = _pin_payload(_payload(_FULL_COLUMNS, _ONEHOT))
+        words = f"the model file {pin.file} is not inside the models folder (x)"
+        monkeypatch.setattr(config, "check_model_pin", lambda _pin: words)
+        with pytest.raises(model_live.ModelLoadError) as caught:
+            model_live.load_pinned_model(pin)
+        assert str(caught.value) == words
+
+    def test_bytes_changed_after_the_check_are_refused(self, monkeypatch):
+        pin = _pin_payload(_payload(_FULL_COLUMNS, _ONEHOT))
+        path = config.MODELS_DIR / pin.file
+        checker = config.check_model_pin
+
+        def check_then_change(checked):
+            """Pass the real check, then change the file's last byte."""
+            answer = checker(checked)
+            data = bytearray(path.read_bytes())
+            data[-1] ^= 0xFF
+            path.write_bytes(bytes(data))
+            return answer
+
+        monkeypatch.setattr(config, "check_model_pin", check_then_change)
+        with pytest.raises(model_live.ModelLoadError, match="changed while it was read"):
+            model_live.load_pinned_model(pin)
+
+    def test_a_link_put_in_place_after_the_check_is_refused(self, monkeypatch, tmp_path):
+        pin = _pin_payload(_payload(_FULL_COLUMNS, _ONEHOT))
+        path = config.MODELS_DIR / pin.file
+        kept = tmp_path / "kept.joblib"
+        kept.write_bytes(path.read_bytes())
+        checker = config.check_model_pin
+
+        def check_then_link(checked):
+            """Pass the real check, then put a link to the same bytes in the file's place."""
+            answer = checker(checked)
+            path.unlink()
+            path.symlink_to(kept)
+            return answer
+
+        monkeypatch.setattr(config, "check_model_pin", check_then_link)
+        with pytest.raises(model_live.ModelLoadError, match="cannot be read"):
+            model_live.load_pinned_model(pin)
+
+    def test_a_file_that_cannot_be_unpickled_is_refused(self):
+        pin = _pin_file(b"this is not a pickle")
+        with pytest.raises(model_live.ModelLoadError,
+                           match=r"cannot be unpickled \(\w+\)$"):
+            model_live.load_pinned_model(pin)
+
+    @pytest.mark.parametrize(("payload", "words"), [
+        (["not", "a", "dict"], "does not hold a model file's contents"),
+        (_payload(_FULL_COLUMNS, _ONEHOT, format="model-file-v0"), "is of format"),
+        (_payload(_FULL_COLUMNS, _ONEHOT, kind="xgboost"), "holds a 'xgboost' model"),
+        (_payload(_FULL_COLUMNS, _ONEHOT, pair_data_format="pair-data-v0"),
+         "learned from a pair database of format"),
+        (_payload(_FULL_COLUMNS, _ONEHOT, versions={"python": "2.7"}),
+         "records other library versions"),
+        (_payload(_FULL_COLUMNS, _ONEHOT, model="not a model"),
+         "holds no model that gives forecasts"),
+        (_payload(_FULL_COLUMNS, _ONEHOT, model=_fitted(len(_FULL_COLUMNS) + 1)),
+         f"reads {len(_FULL_COLUMNS) + 1} columns, but the file lists {len(_FULL_COLUMNS)}"),
+        (_payload([*_FULL_COLUMNS, "a_ticker"], _ONEHOT), "a live row cannot hold: a_ticker"),
+        (_payload([*_FULL_COLUMNS, "pair_paid"], _ONEHOT),
+         "a live row cannot hold: pair_paid"),
+        (_payload([], {}), "as a non-empty list of names"),
+        (_payload("gap_days", {}), "as a non-empty list of names"),
+        (_payload(["gap_days", 3], {}), "as a non-empty list of names"),
+        (_payload(["gap_days", "gap_days"], {}), "lists a column twice"),
+        (_payload(["gap_days"], _ONEHOT), "does not read: a_cat_crypto, a_cat_weather"),
+        (_payload(["gap_days", "Bad Name"], {"Bad Name": ("tag", "a", "X")}),
+         "names a one-hot column the pair database could not have"),
+        (_payload(["gap_days", "a_tag_x"], {"a_tag_x": ("tag", "c", "X")}),
+         "describes its one-hot column a_tag_x"),
+        (_payload(["gap_days", "a_tag_x"], {"a_tag_x": ("label", "a", "X")}),
+         "describes its one-hot column a_tag_x"),
+        (_payload(["gap_days", "a_tag_x"], {"a_tag_x": ("tag", "a", "")}),
+         "describes its one-hot column a_tag_x"),
+        (_payload(["gap_days", "a_tag_x"], {"a_tag_x": ("tag", "a")}),
+         "describes its one-hot column a_tag_x"),
+        (_payload(["gap_days"], [("a_tag_x", "tag", "a", "X")]),
+         "holds no map of its one-hot columns"),
+    ], ids=["not-a-dict", "format", "kind", "pair-data-format", "versions", "no-forecast",
+            "width", "ticker", "outcome", "no-columns", "columns-text", "column-not-text",
+            "repeated", "unread-one-hot", "one-hot-name", "one-hot-leg", "one-hot-kind",
+            "one-hot-label", "one-hot-short", "one-hot-not-a-map"])
+    def test_contents_that_do_not_fit_are_refused(self, payload, words):
+        pin = _pin_payload(payload)
+        with pytest.raises(model_live.ModelLoadError, match="^the model") as caught:
+            model_live.load_pinned_model(pin)
+        assert words in str(caught.value)
+
+    def test_a_model_fitted_on_other_column_names_is_refused(self):
+        columns = ("gap_days", "ladder", "a_mid_chg_1d")
+        model = LogisticRegression().fit(np.eye(3, dtype=np.float32), [0, 1, 1])
+        model.feature_names_in_ = np.array(["ladder", "gap_days", "a_mid_chg_1d"], dtype=object)
+        with pytest.raises(model_live.ModelLoadError, match="fitted on other column names"):
+            model_live.load_pinned_model(_pin_payload(_payload(columns, {}, model=model)))
+
+    @pytest.mark.parametrize("calibrated", [False, True], ids=["plain", "calibrated"])
+    @pytest.mark.parametrize("kind", config.MODEL_KINDS)
+    # The tiny neural network stops before it settles, as model_lab's tests' does
+    @pytest.mark.filterwarnings("ignore:Stochastic Optimizer")
+    def test_each_kind_model_lab_trains_loads_at_its_width_only(self, kind, calibrated):
+        # Each kind as model_lab builds it (model_lab._estimator, and its
+        # calibration of the frozen fit), with model_lab's tests' tiny settings
+        from sklearn.calibration import CalibratedClassifierCV
+        from sklearn.frozen import FrozenEstimator
+        from sklearn.model_selection import PredefinedSplit
+        columns = ("gap_days", "ladder", "a_mid_chg_1d", "b_volume_1w", "mid_spread")
+        constants = SimpleNamespace(params=_TINY_PARAMS, seed=1)
+        rng = np.random.default_rng(3)
+        for width in (len(columns), len(columns) + 2):
+            rows = rng.normal(size=(300, width)).astype(np.float32)
+            rows[rng.random(rows.shape) < 0.1] = np.nan
+            paid = (np.nan_to_num(rows[:, 0]) > 0).astype(np.int64)
+            model = model_lab._estimator(kind, constants).fit(rows[100:], paid[100:])
+            if calibrated:
+                model = CalibratedClassifierCV(
+                    FrozenEstimator(model), method="sigmoid",
+                    cv=PredefinedSplit(np.zeros(100, dtype=np.int64))).fit(rows[:100],
+                                                                            paid[:100])
+            # The width check runs on every kind: each says how many columns it reads
+            assert model.n_features_in_ == width
+            pin = _pin_payload(_payload(columns, {}, model=model, kind=kind), kind=kind)
+            if width != len(columns):
+                with pytest.raises(model_live.ModelLoadError,
+                                   match=f"reads {width} columns, but the file lists 5"):
+                    model_live.load_pinned_model(pin)
+                continue
+            loaded = model_live.load_pinned_model(pin)
+            got = model_live.forecast(loaded.estimator, rows[:20])
+            assert np.isfinite(got).all() and ((got >= 0) & (got <= 1)).all()
+            assert np.array_equal(got, model_live.forecast(model, rows[:20]))
+
+    def test_a_model_fitted_on_the_same_names_in_order_loads(self):
+        columns = ("gap_days", "ladder", "a_mid_chg_1d")
+        model = LogisticRegression().fit(np.eye(3, dtype=np.float32), [0, 1, 1])
+        model.feature_names_in_ = np.array(columns, dtype=object)
+        loaded = model_live.load_pinned_model(_pin_payload(_payload(columns, {}, model=model)))
+        assert loaded.columns == columns
+
+
+# ── The scoring hour and the candle reads ────────────────────────────────────
+
+class TestScoringHour:
+    """scoring_hour is the start of the current UTC hour less one hour."""
+
+    @pytest.mark.parametrize(("now", "hour"), [
+        (datetime(2026, 12, 18, 14, 30, 5, tzinfo=UTC), datetime(2026, 12, 18, 13, tzinfo=UTC)),
+        (datetime(2026, 12, 18, 14, 0, 0, tzinfo=UTC), datetime(2026, 12, 18, 13, tzinfo=UTC)),
+        (datetime(2026, 12, 18, 14, 59, 59, 999_999, tzinfo=UTC),
+         datetime(2026, 12, 18, 13, tzinfo=UTC)),
+        # 06:30 Pacific in December is 14:30 UTC
+        (datetime(2026, 12, 18, 6, 30, tzinfo=timezone(timedelta(hours=-8))),
+         datetime(2026, 12, 18, 13, tzinfo=UTC)),
+        (datetime(2026, 1, 1, 0, 10, tzinfo=UTC), datetime(2025, 12, 31, 23, tzinfo=UTC)),
+    ])
+    def test_the_hour(self, now, hour):
+        assert model_live.scoring_hour(now) == int(hour.timestamp())
+
+    @pytest.mark.parametrize("now", [datetime(2026, 12, 18, 14, 30), 1_766_000_000,
+                                     "2026-12-18T14:30:00Z", None])
+    def test_a_moment_with_no_time_zone_is_refused(self, now):
+        with pytest.raises(ValueError, match="time zone"):
+            model_live.scoring_hour(now)
+
+
+def _market(ticker: str, event_ticker: str, *, title: str = "", subtitle: str = "",
+            event_title: str = "", fee: float = 1.0) -> SimpleNamespace:
+    """
+    A live market as the run's market list gives it, with only what build_row reads.
+
+    Args:
+        ticker (str): Its ticker.
+        event_ticker (str): Its event's ticker.
+        title (str): Its title.
+        subtitle (str): Its outcome label.
+        event_title (str): Its event's title.
+        fee (float): The fee multiplier main attaches to it.
+
+    Returns:
+        SimpleNamespace: The market.
+    """
+    return SimpleNamespace(ticker=ticker, event_ticker=event_ticker, title=title,
+                           subtitle=subtitle, _event_title=event_title, _fee_multiplier=fee)
+
+
+def _market_of(contract: fx.Contract) -> SimpleNamespace:
+    """
+    A test-database contract as a live market.
+
+    Args:
+        contract (fx.Contract): The contract.
+
+    Returns:
+        SimpleNamespace: The market.
+    """
+    return _market(contract.ticker, contract.event_ticker, title=contract.title,
+                   subtitle=contract.subtitle, event_title=contract.event_title,
+                   fee=contract.fee_multiplier)
+
+
+def _stub_reads(monkeypatch, by_ticker: dict, calls: list | None = None) -> None:
+    """
+    Put a stub in place of historical.recent_candles.
+
+    Args:
+        monkeypatch: pytest's monkeypatch.
+        by_ticker (dict): Ticker -> its candles (every one it has), or None
+            for a read that fails.
+        calls (list | None): When given, (ticker, event ticker, start, end)
+            of every read is appended to it.
+    """
+    lock = threading.Lock()
+
+    def recent_candles(client, ticker, event_ticker, start_ts, end_ts):
+        """Give the market's candles in [start_ts, end_ts], or None when its read fails."""
+        if calls is not None:
+            with lock:
+                calls.append((ticker, event_ticker, start_ts, end_ts))
+        candles = by_ticker.get(ticker)
+        if candles is None:
+            return None
+        return [dict(c) for c in candles if start_ts <= c["ts"] <= end_ts]
+
+    monkeypatch.setattr(historical, "recent_candles", recent_candles)
+
+
+class TestCandleReads:
+    """Each market is read once per CandleReads, over the window a row at the hour reads."""
+
+    _HOUR_TS = 1_766_066_400  # 2025-12-18 14:00 UTC
+
+    def test_the_window_reaches_back_30_days_168_hours_and_1_hour(self, monkeypatch):
+        calls = []
+        _stub_reads(monkeypatch, {"KX-A": []}, calls)
+        reads = model_live.CandleReads("client", self._HOUR_TS)
+        assert reads.candles(_market("KX-A", "KX-EV")) == []
+        assert calls == [("KX-A", "KX-EV", self._HOUR_TS - (30 * 24 + 168 + 1) * _HOUR,
+                          self._HOUR_TS)]
+        assert model_live.candle_span_seconds() == (30 * 24 + 168 + 1) * _HOUR
+
+    def test_a_market_is_read_once_however_often_it_is_asked_for(self, monkeypatch):
+        calls = []
+        candles = [{"ts": self._HOUR_TS - _HOUR, "yes_ask_close": 0.4}]
+        _stub_reads(monkeypatch, {"KX-A": candles, "KX-B": candles}, calls)
+        reads = model_live.CandleReads(object(), self._HOUR_TS)
+        market_a, market_b = _market("KX-A", "KX-E1"), _market("KX-B", "KX-E2")
+        reads.read_all([market_a, market_b, market_a, _market("KX-A", "KX-E1")])
+        assert sorted(call[0] for call in calls) == ["KX-A", "KX-B"]
+        assert reads.candles(market_a) == candles
+        assert reads.candles(market_b) == candles
+        reads.read_all([market_b])
+        assert len(calls) == 2
+
+    def test_many_markets_are_each_read_once_on_several_threads(self, monkeypatch):
+        calls = []
+        tickers = [f"KX-{i}" for i in range(25)]
+        _stub_reads(monkeypatch, dict.fromkeys(tickers, []), calls)
+        reads = model_live.CandleReads(object(), self._HOUR_TS)
+        markets = [_market(t, "KX-E") for t in tickers]
+        reads.read_all(markets + markets)
+        assert sorted(call[0] for call in calls) == sorted(tickers)
+
+    def test_a_failed_read_is_remembered_and_not_sent_again(self, monkeypatch):
+        calls = []
+        _stub_reads(monkeypatch, {"KX-A": None}, calls)
+        reads = model_live.CandleReads(object(), self._HOUR_TS)
+        market = _market("KX-A", "KX-E")
+        assert reads.candles(market) is None
+        reads.read_all([market])
+        assert reads.candles(market) is None
+        assert len(calls) == 1
+
+    def test_a_read_that_raises_counts_as_failed(self, monkeypatch):
+        def broken(*_args):
+            """Raise as a read nothing expected might."""
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(historical, "recent_candles", broken)
+        reads = model_live.CandleReads(object(), self._HOUR_TS)
+        assert reads.candles(_market("KX-A", "KX-E")) is None
+
+    def test_candles_that_ended_after_the_hour_are_dropped(self, monkeypatch):
+        candles = [{"ts": self._HOUR_TS - _HOUR}, {"ts": self._HOUR_TS},
+                   {"ts": self._HOUR_TS + 1}, {"ts": self._HOUR_TS + _HOUR}]
+        monkeypatch.setattr(historical, "recent_candles", lambda *_args: [dict(c) for c in candles])
+        reads = model_live.CandleReads(object(), self._HOUR_TS)
+        assert reads.candles(_market("KX-A", "KX-E")) == candles[:2]
+
+    @pytest.mark.parametrize("hour", [1_766_066_401, 1_766_066_400.0, True, "1766066400"])
+    def test_an_hour_not_on_the_hour_is_refused(self, hour):
+        with pytest.raises(ValueError, match="on the hour"):
+            model_live.CandleReads(object(), hour)
+
+    def test_the_number_of_threads_must_be_at_least_1(self, monkeypatch):
+        monkeypatch.setattr(config, "MODEL_SCORE_READ_WORKERS", 0)
+        reads = model_live.CandleReads(object(), self._HOUR_TS)
+        with pytest.raises(ValueError, match="MODEL_SCORE_READ_WORKERS"):
+            reads.read_all([_market("KX-A", "KX-E")])
+
+    def test_the_read_threads_are_4(self):
+        assert config.MODEL_SCORE_READ_WORKERS == 4
+
+
+# ── The row ──────────────────────────────────────────────────────────────────
+
+@pytest.fixture(scope="module")
+def written_db(tmp_path_factory) -> Path:
+    """The test database's pairs, written by the pair database's own writer."""
+    path = tmp_path_factory.mktemp("written") / "built" / "pair_data.sqlite"
+    path.parent.mkdir(parents=True)
+    _write(path, _fixture_pairs(), _fixture_candles_for())
+    return path
+
+
+def _stored(path: Path, ticker_a: str) -> tuple[dict, list[dict]]:
+    """
+    Read one pair's one-hot map and every hourly row the database's writer stored.
+
+    Args:
+        path (Path): The database.
+        ticker_a (str): The pair's contract A.
+
+    Returns:
+        tuple[dict, list[dict]]: The database's one-hot map (name -> (kind,
+            leg, label)), and each row as column -> value (None for empty),
+            with "ts", every snapshot column, ladder, gap_days and every
+            one-hot column, oldest first.
+    """
+    conn = pair_db.open_read_only(path)
+    try:
+        onehot = {name: (kind, leg, label) for name, kind, leg, label in conn.execute(
+            "SELECT name, kind, leg, label FROM onehot_columns ORDER BY rowid")}
+        names = ["ts", *pair_features.SNAPSHOT_COLUMNS]
+        select = ", ".join([f's."{name}"' for name in names] + ['p."ladder"', 'p."gap_days"']
+                           + [f'o."{name}"' for name in onehot])
+        rows = conn.execute(
+            f"SELECT {select} FROM snapshots AS s JOIN pairs AS p ON p.pair_id = s.pair_id "
+            "JOIN pair_onehot AS o ON o.pair_id = s.pair_id WHERE p.ticker_a = ? "
+            "ORDER BY s.ts", (ticker_a,)).fetchall()
+    finally:
+        conn.close()
+    keys = [*names, "ladder", "gap_days", *onehot]
+    return onehot, [dict(zip(keys, row, strict=True)) for row in rows]
+
+
+def _same(got: float, stored) -> bool:
+    """
+    Whether a live row's value is the database's (empty reads as NaN).
+
+    Args:
+        got (float): The live value.
+        stored: The database's value, None for empty.
+
+    Returns:
+        bool: True when equal, or both missing.
+    """
+    if stored is None:
+        return math.isnan(got)
+    return got == stored
+
+
+def _loaded(columns, onehot, *, estimator=None) -> model_live.LoadedModel:
+    """
+    A LoadedModel made directly, for tests of the row alone.
+
+    Args:
+        columns: The columns the model reads.
+        onehot: Its one-hot map.
+        estimator: The fitted model; a made-up one by default.
+
+    Returns:
+        model_live.LoadedModel: The model.
+    """
+    pin = config.ModelPin(kind="logit", file=f"logit-20261201T120000Z-{'0' * 8}.joblib",
+                          digest="0" * 64)
+    return model_live.LoadedModel(
+        pin=pin, estimator=_fitted(len(columns)) if estimator is None else estimator,
+        columns=tuple(columns), onehot=dict(onehot), built_with={}, trained_at="",
+        data_through="")
+
+
+def _fixture_reads(monkeypatch) -> None:
+    """Stub the candle read with the test database's contracts' candles."""
+    candles_for = _fixture_candles_for()
+    _stub_reads(monkeypatch, {c.ticker: candles_for(c.ticker) for c in fx.CONTRACTS})
+
+
+class TestTheRowIsTheDatabaseRow:
+    """
+    build_row's row equals the pair database writer's row for the same
+    candles at the same hour: every column, every hour, for two ladders and
+    a pair on two events.
+    """
+
+    @pytest.mark.parametrize("pair", [0, 2, 3], ids=["ladder-btc", "ladder-starship",
+                                                     "two-events-eth"])
+    def test_every_hour_and_every_column(self, written_db, monkeypatch, pair):
+        a, b = fx.PAIRS[pair]
+        onehot, stored = _stored(written_db, a.ticker)
+        assert stored, "the writer stored rows for the pair"
+        columns = pair_features.model_input_columns(onehot)
+        model = _loaded(columns, onehot)
+        _fixture_reads(monkeypatch)
+        for want in stored:
+            reads = model_live.CandleReads(object(), want["ts"])
+            row = model_live.build_row(_market_of(a), _market_of(b), reads,
+                                       series_categories=_ALL_SERIES, model=model)
+            assert isinstance(row, model_live.ModelRow), row
+            assert row.hour_ts == want["ts"]
+            assert list(row.values) == list(columns)
+            for name in columns:
+                assert _same(row.values[name], want[name]), (a.ticker, want["ts"], name)
+            # The model's inputs are those values, in its order, as float32
+            expected = np.array([[np.nan if want[name] is None else want[name]
+                                  for name in columns]], dtype=np.float32)
+            assert row.inputs.dtype == np.float32 and row.inputs.shape == (1, len(columns))
+            assert np.array_equal(row.inputs, expected, equal_nan=True)
+            assert row.row_quotes == (row.values["a_yes_ask"], row.values["a_no_ask"],
+                                      row.values["b_yes_ask"], row.values["b_no_ask"])
+
+    def test_the_rows_cover_a_quote_past_the_age_limit(self, written_db):
+        # The pair on two events: B's quote is past 168 hours in its last row
+        _onehot, stored = _stored(written_db, fx.PAIRS[3][0].ticker)
+        assert stored[-1]["b_yes_ask"] is None and stored[-1]["b_quote_age_h"] == 169
+        assert stored[0]["b_yes_ask"] is not None
+
+    def test_a_model_of_a_few_columns_gets_the_whole_row(self, written_db, monkeypatch):
+        a, b = fx.PAIRS[0]
+        onehot, stored = _stored(written_db, a.ticker)
+        subset = ("a_mid_chg_1d", "mid_spread_chg_1h", "gap_days", "a_tag_btc")
+        model = _loaded(subset, {"a_tag_btc": onehot["a_tag_btc"]})
+        _fixture_reads(monkeypatch)
+        want = stored[-1]
+        row = model_live.build_row(_market_of(a), _market_of(b),
+                                   model_live.CandleReads(object(), want["ts"]),
+                                   series_categories=_ALL_SERIES, model=model)
+        # Every hourly column and both pair facts, whatever the model reads
+        for name in (*pair_features.SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS,
+                     "a_tag_btc"):
+            assert _same(row.values[name], want[name]), name
+        assert row.row_quotes == (want["a_yes_ask"], want["a_no_ask"], want["b_yes_ask"],
+                                  want["b_no_ask"])
+        assert np.array_equal(row.inputs, np.array([[want[name] for name in subset]],
+                                                   dtype=np.float32))
+
+    def test_a_loaded_model_of_a_few_columns_reads_its_subset(self, written_db, monkeypatch):
+        a, b = fx.PAIRS[2]
+        onehot, stored = _stored(written_db, a.ticker)
+        subset = ("gap_days", "b_mid_chg_1h", "a_volume_1d", "ladder")
+        pin = _pin_payload(_payload(subset, {}))
+        model = model_live.load_pinned_model(pin)
+        _fixture_reads(monkeypatch)
+        want = stored[3]
+        row = model_live.build_row(_market_of(a), _market_of(b),
+                                   model_live.CandleReads(object(), want["ts"]),
+                                   series_categories=_ALL_SERIES, model=model)
+        expected = np.array([[want[name] for name in subset]], dtype=np.float32)
+        assert np.array_equal(row.inputs, expected)
+        assert np.array_equal(model_live.forecast(model.estimator, row.inputs),
+                              model.estimator.predict_proba(expected)[:, 1])
+        assert set(pair_features.SNAPSHOT_COLUMNS) <= set(row.values)
+
+    def test_a_category_or_tag_the_model_never_saw_reads_zero(self, monkeypatch):
+        a, b = fx.PAIRS[0]
+        _fixture_reads(monkeypatch)
+        model = _loaded(_FULL_COLUMNS, _ONEHOT)
+        hour = fx.snapshot_rows(a, b)[-1]["ts"]
+        row = model_live.build_row(_market_of(a), _market_of(b),
+                                   model_live.CandleReads(object(), hour),
+                                   series_categories=_ALL_SERIES, model=model)
+        # Both contracts are Crypto with the tag BTC
+        assert {name: row.values[name] for name in _ONEHOT} == {
+            "a_cat_crypto": 1.0, "a_tag_btc": 1.0, "b_cat_crypto": 1.0, "b_tag_eth": 0.0,
+            "a_cat_weather": 0.0}
+
+
+class TestNoRow:
+    """
+    build_row gives a reason, not a row, for each pair the database would not
+    hold as it is, or whose category cannot be looked up.
+    """
+
+    def _row(self, monkeypatch, market_a, market_b, *, series=_ALL_SERIES, reads=None):
+        """Build the BTC ladder's last row from these markets."""
+        _fixture_reads(monkeypatch)
+        a, b = fx.PAIRS[0]
+        hour = fx.snapshot_rows(a, b)[-1]["ts"]
+        return model_live.build_row(
+            market_a, market_b, model_live.CandleReads(object(), hour) if reads is None
+            else reads, series_categories=series, model=_loaded(_FULL_COLUMNS, _ONEHOT))
+
+    def test_no_list_of_series(self, monkeypatch):
+        a, b = fx.PAIRS[0]
+        assert self._row(monkeypatch, _market_of(a), _market_of(b),
+                         series=None) == model_live.NO_LISTING
+
+    @pytest.mark.parametrize("leg", [0, 1])
+    def test_a_series_the_list_lacks(self, monkeypatch, leg):
+        pair = fx.PAIRS[1]
+        series = {k: v for k, v in _ALL_SERIES.items() if k != pair[leg].series}
+        assert self._row(monkeypatch, _market_of(pair[0]), _market_of(pair[1]),
+                         series=series) == model_live.UNLISTED_SERIES
+
+    def test_a_listed_series_with_no_category_still_builds(self, monkeypatch):
+        a, b = fx.PAIRS[0]
+        series = {**_ALL_SERIES, a.series: ("", ())}
+        row = self._row(monkeypatch, _market_of(a), _market_of(b), series=series)
+        # Both rungs are of one series, so neither is filed under Crypto now
+        assert isinstance(row, model_live.ModelRow)
+        assert row.values["a_cat_crypto"] == row.values["b_cat_crypto"] == 0.0
+
+    def test_a_list_that_is_not_a_mapping_is_a_mistake(self, monkeypatch):
+        a, b = fx.PAIRS[0]
+        with pytest.raises(ValueError, match="series_categories"):
+            self._row(monkeypatch, _market_of(a), _market_of(b), series=[("KX", "Crypto")])
+
+    def test_an_unread_deadline(self, monkeypatch):
+        a, b = fx.PAIRS[0]
+        unread = _market(a.ticker, a.event_ticker, title="Will Bitcoin reach $120,000?",
+                         subtitle="Soon", event_title=a.event_title)
+        assert self._row(monkeypatch, unread, _market_of(b)) == model_live.DEADLINE_UNREAD
+
+    def test_two_deadlines_on_one_day(self, monkeypatch):
+        a, b = fx.PAIRS[0]
+        twin = _market(b.ticker, b.event_ticker, title=a.title, subtitle=a.subtitle,
+                       event_title=a.event_title)
+        assert self._row(monkeypatch, _market_of(a), twin) == model_live.SAME_DAY_DEADLINES
+
+    def test_a_that_is_not_the_earlier(self, monkeypatch):
+        a, b = fx.PAIRS[0]
+        assert self._row(monkeypatch, _market_of(b), _market_of(a)) == model_live.A_NOT_EARLIER
+
+    @pytest.mark.parametrize("failed", [0, 1])
+    def test_a_failed_candle_read(self, monkeypatch, failed):
+        a, b = fx.PAIRS[0]
+        candles_for = _fixture_candles_for()
+        calls = []
+        by_ticker = {c.ticker: candles_for(c.ticker) for c in (a, b)}
+        by_ticker[(a, b)[failed].ticker] = None
+        _stub_reads(monkeypatch, by_ticker, calls)
+        hour = fx.snapshot_rows(a, b)[-1]["ts"]
+        reads = model_live.CandleReads(object(), hour)
+        model = _loaded(_FULL_COLUMNS, _ONEHOT)
+        assert model_live.build_row(_market_of(a), _market_of(b), reads,
+                                    series_categories=_ALL_SERIES,
+                                    model=model) == model_live.CANDLES_UNREAD
+        # A failed read of A sends no read of B
+        assert [call[0] for call in calls] == [a.ticker, b.ticker][:failed + 1]
+
+    def test_the_finder_s_reader_reads_the_test_database_s_deadlines(self):
+        for contract in fx.CONTRACTS:
+            assert model_live._stated_deadline(_market_of(contract)) == contract.stated_deadline
+
+
+# ── The one-definition pins and the imports ──────────────────────────────────
+
+def _calls(function) -> set[str]:
+    """
+    Name every call in a function's source, as "module.name" or "name".
+
+    Args:
+        function: The function.
+
+    Returns:
+        set[str]: The names called.
+    """
+    tree = ast.parse(inspect.getsource(function).strip() if not inspect.ismodule(function)
+                     else inspect.getsource(function))
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            target = node.func
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                found.add(f"{target.value.id}.{target.attr}")
+            elif isinstance(target, ast.Name):
+                found.add(target.id)
+    return found
+
+
+class TestOneDefinition:
+    """
+    The forecast rule and the labels rule each have one definition, which
+    training and live share.
+    """
+
+    def test_model_lab_reads_forecasts_through_the_live_rule(self):
+        assert "model_live.forecast" in _calls(model_lab._forecast)
+        # Nothing else in model_lab asks a model for its forecasts itself
+        source = inspect.getsource(model_lab)
+        assert "predict_proba(" not in source.replace("model_live.forecast", "")
+
+    def test_live_asks_a_model_for_its_forecasts_only_in_forecast(self):
+        tree = ast.parse(inspect.getsource(model_live))
+        callers = []
+        for function in ast.walk(tree):
+            if isinstance(function, ast.FunctionDef):
+                for node in ast.walk(function):
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "predict_proba"):
+                        callers.append(function.name)
+        assert callers == ["forecast"]
+
+    def test_the_forecast_rule(self):
+        class Fixed:
+            """A model whose forecasts are given."""
+
+            def predict_proba(self, inputs):
+                """Give each row's two chances."""
+                return np.array([[1.2, -0.2], [0.3, 0.7], [-1.0, 2.0]])[:len(inputs)]
+
+        got = model_live.forecast(Fixed(), np.zeros((3, 2), dtype=np.float32))
+        assert got.dtype == np.float64 and got.tolist() == [0.0, 0.7, 1.0]
+        assert model_live.forecast(Fixed(), np.zeros((0, 2), dtype=np.float32)).size == 0
+        assert np.array_equal(model_lab._forecast(Fixed(), np.zeros((3, 2), dtype=np.float32)),
+                              got)
+
+    def test_a_forecast_that_is_not_finite_is_nan_never_0_or_1(self):
+        class Unbounded:
+            """A model whose forecasts are not all finite numbers."""
+
+            def predict_proba(self, inputs):
+                """Give each row's two chances."""
+                return np.array([[0.0, math.inf], [0.0, -math.inf], [0.0, math.nan],
+                                 [0.6, 0.4]])
+
+        got = model_live.forecast(Unbounded(), np.zeros((4, 2), dtype=np.float32))
+        assert np.isnan(got[:3]).all() and got[3] == 0.4
+        assert np.array_equal(model_lab._forecast(Unbounded(), np.zeros((4, 2), np.float32)),
+                              got, equal_nan=True)
+
+    def test_the_one_hot_kinds_and_legs_are_the_database_s(self):
+        # model_live may not import pair_db, so it writes them out itself
+        assert model_live._ONEHOT_KINDS == pair_db.ONEHOT_KINDS
+        assert model_live._ONEHOT_LEGS == pair_db.ONEHOT_LEGS
+
+    def test_pair_db_files_contracts_through_the_shared_rule(self):
+        assert "pair_features.contract_labels" in _calls(pair_db._contract_labels)
+        assert "series_categories.get" not in _calls(pair_db)
+        assert "pair_features.contract_labels" in _calls(model_live.build_row)
+
+    def test_pair_db_keeps_its_own_error(self):
+        with pytest.raises(pair_db.PairDataError, match="must be"):
+            pair_db._contract_labels("KX", {"KX": "Crypto"})
+        assert pair_db._contract_labels("KX", {"KX": ("Crypto", ["A", "", "A", "B"])}) == (
+            "Crypto", ("A", "B"))
+
+
+class TestImports:
+    """
+    model_live imports only config, historical, pair_features and scanner of
+    the package, and no model library when imported.
+    """
+
+    def test_its_package_imports(self):
+        tree = ast.parse(inspect.getsource(model_live))
+        package = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level:
+                package |= {alias.name for alias in node.names} if not node.module else {
+                    node.module}
+            elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                    "kalshi_betting"):
+                package.add(node.module)
+            elif isinstance(node, ast.Import):
+                package |= {alias.name for alias in node.names
+                            if alias.name.startswith("kalshi_betting")}
+        assert package == {"config", "historical", "pair_features", "scanner"}
+
+    def test_model_libraries_are_imported_only_inside_functions(self):
+        tree = ast.parse(inspect.getsource(model_live))
+        top = [alias.name for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
+               for alias in node.names]
+        assert not {"joblib", "sklearn", "xgboost"} & set(top)
+
+    def test_importing_it_loads_nothing_it_must_not(self):
+        code = ("import sys, kalshi_betting.model_live\n"
+                "print(sorted(m for m in sys.modules if m.split('.')[0] in "
+                "('sklearn', 'xgboost', 'joblib', 'scipy') or m in ("
+                "'kalshi_betting.model_lab', 'kalshi_betting.pair_db', "
+                "'kalshi_betting.backtester', 'kalshi_betting.depth_model', "
+                "'kalshi_betting.dashboard', 'kalshi_betting.live_dashboard', "
+                "'kalshi_betting.model_page', 'kalshi_betting.pair_page', "
+                "'kalshi_betting.trader', 'kalshi_betting.main')))")
+        done = subprocess.run([sys.executable, "-c", code], cwd=_ROOT, capture_output=True,
+                              text=True, env={**os.environ, "PYTHONPATH": str(_ROOT)},
+                              check=True)
+        assert done.stdout.strip() == "[]", done.stdout
+
+
+# ── Scoring pairs to buy, and held pairs ─────────────────────────────────────
+
+# The scoring hour of the tests below (2025-03-05 12:00 UTC), and a run
+# moment 1 hour 30 minutes later, whose scoring hour it is
+_SCORE_HOUR = int(datetime(2025, 3, 5, 12, tzinfo=UTC).timestamp())
+_NOW = datetime.fromtimestamp(_SCORE_HOUR + 5_400, tz=UTC)
+# The BTC ladder's two rungs (Mar 14 and Mar 28): A, then B
+_A, _B = fx.PAIRS[0]
+
+
+def _candle(ts: int, yes_ask, yes_bid, *, no_ask="from the bid") -> dict:
+    """
+    One hourly candle as historical.recent_candles gives it.
+
+    Args:
+        ts (int): When its hour ended, in Unix seconds.
+        yes_ask: Its YES ask, in dollars (None for none).
+        yes_bid: Its YES bid, in dollars (None for none).
+        no_ask: Its NO ask; by default 1 minus the YES bid, or 0.99 with no
+            bid, as the candle fetch stores it.
+
+    Returns:
+        dict: The candle.
+    """
+    if no_ask == "from the bid":
+        no_ask = 0.99 if yes_bid is None else round(1.0 - yes_bid, 2)
+    return {"ts": ts, "yes_ask_close": yes_ask, "yes_bid_close": yes_bid,
+            "no_ask_close": no_ask, "volume": 10, "open_interest": 100}
+
+
+# The two rungs' quotes at the scoring hour: A's YES ask 0.58 and bid 0.56
+# (NO ask 0.44), B's YES ask 0.70 and bid 0.68 (NO ask 0.32)
+_ROW_QUOTES = (0.58, 0.44, 0.70, 0.32)
+
+
+def _quotes_now(monkeypatch, *, a=None, b=None, calls=None, extra=None) -> None:
+    """
+    Stub the candle read with one candle per rung at the scoring hour.
+
+    Args:
+        monkeypatch: pytest's monkeypatch.
+        a (list | None): A's candles; one at the hour (ask 0.58, bid 0.56) by default.
+        b (list | None): B's candles; one at the hour (ask 0.70, bid 0.68) by default.
+        calls (list | None): Where each read's (ticker, event, start, end) goes.
+        extra (dict | None): More tickers' candles.
+    """
+    by_ticker = {_A.ticker: [_candle(_SCORE_HOUR, 0.58, 0.56)] if a is None else a,
+                 _B.ticker: [_candle(_SCORE_HOUR, 0.70, 0.68)] if b is None else b,
+                 **(extra or {})}
+    _stub_reads(monkeypatch, by_ticker, calls)
+
+
+def _candidate(market_a=None, market_b=None, *, top_asks=_ROW_QUOTES, **changes):
+    """
+    A priced time-series pair as enrichment leaves it.
+
+    Args:
+        market_a: Its YES market (the Mar 14 rung by default).
+        market_b: Its NO market (the Mar 28 rung by default).
+        top_asks: The tops of its books (the row's quotes by default).
+        **changes: Other fields to set.
+
+    Returns:
+        scanner.CandidatePair: The pair.
+    """
+    fields = {"market_a": _market_of(_A) if market_a is None else market_a,
+              "market_b": _market_of(_B) if market_b is None else market_b,
+              "pA": 0.58, "pB": 0.70, "nA": 0.44, "nB": 0.32, "tradeable": True,
+              "canonical_title": "btc", "pair_type": "time_series", "max_contracts": 10,
+              "mid_spread": 0.12, "top_asks": top_asks}
+    fields.update(changes)
+    return scanner.CandidatePair(**fields)
+
+
+def _model(columns=_FULL_COLUMNS, onehot=None, *, estimator=None) -> model_live.LoadedModel:
+    """
+    A model for the scoring tests (every column and _ONEHOT by default).
+
+    Args:
+        columns: The columns it reads.
+        onehot: Its one-hot map; _ONEHOT when columns is every column, else none.
+        estimator: The fitted model; a made-up one by default.
+
+    Returns:
+        model_live.LoadedModel: The model.
+    """
+    if onehot is None:
+        onehot = _ONEHOT if tuple(columns) == tuple(_FULL_COLUMNS) else {}
+    return _loaded(columns, onehot, estimator=estimator)
+
+
+def _score(pairs, model=None, *, series=_ALL_SERIES, reads=None):
+    """
+    Run score_pairs at _NOW.
+
+    Args:
+        pairs: The pairs.
+        model: The model (_model() by default).
+        series: Kalshi's list of series.
+        reads: Shared candle reads, if any.
+
+    Returns:
+        tuple[list, model_live.ScoreReport]: What score_pairs returns.
+    """
+    return model_live.score_pairs(object(), list(pairs), _model() if model is None else model,
+                                  now=_NOW, series_categories=series, reads=reads)
+
+
+def _one_reason(report: model_live.ScoreReport) -> str:
+    """
+    The one pair's reason it was not scored.
+
+    Args:
+        report (model_live.ScoreReport): A report on one pair, not scored.
+
+    Returns:
+        str: The reason.
+    """
+    assert not report.scored
+    [(_a, _b, reason)] = report.not_scored
+    return reason
+
+
+class _NotANumber:
+    """A fitted model whose forecast is not a finite number."""
+
+    def __init__(self, value: float = math.nan) -> None:
+        """
+        Make the model.
+
+        Args:
+            value (float): What it gives as every row's chance: NaN, or an infinity.
+        """
+        self.value = value
+
+    def predict_proba(self, inputs):
+        """Give the value as each row's chance of paying."""
+        return np.full((len(inputs), 2), self.value)
+
+
+# NaN and both infinities: forecast gives NaN for each, never 0 or 1
+_NOT_FINITE = pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf],
+                                      ids=["nan", "inf", "minus-inf"])
+
+
+class TestScorePairs:
+    """
+    score_pairs gives a pair the model's chance only when every test passes,
+    the 2-cent test comparing the row's four asks with the tops of the books
+    enrichment read; every other pair keeps model_p None, with one reason.
+    """
+
+    def test_a_pair_whose_tops_held_is_scored_at_the_model_s_forecast(self, monkeypatch):
+        _quotes_now(monkeypatch)
+        model = _model()
+        pair = _candidate()
+        [got], report = _score([pair], model)
+        row = model_live.build_row(pair.market_a, pair.market_b,
+                                   model_live.CandleReads(object(), _SCORE_HOUR),
+                                   series_categories=_ALL_SERIES, model=model)
+        expected = float(model_live.forecast(model.estimator, row.inputs)[0])
+        assert got.model_p == expected and 0.0 <= expected <= 1.0
+        assert got == dataclasses.replace(pair, model_p=expected)
+        assert row.row_quotes == _ROW_QUOTES
+        assert report.hour_ts == _SCORE_HOUR and report.not_scored == ()
+        [scored] = report.scored
+        assert (scored.ticker_a, scored.ticker_b, scored.p) == (_A.ticker, _B.ticker, expected)
+        assert scored.row_mid_spread == pytest.approx(
+            config.time_series_mid_spread(*_ROW_QUOTES))
+        assert scored.live_mid_spread == 0.12
+        assert (scored.a_quote_age_h, scored.b_quote_age_h) == (0.0, 0.0)
+        assert scored.largest_drift == 0.0 and scored.add_on is False
+
+    def test_an_average_yes_price_3c_above_the_top_ask_still_passes(self, monkeypatch):
+        # pA and nB are the average fills over the book, never what the test reads
+        _quotes_now(monkeypatch)
+        [got], report = _score([_candidate(pA=0.61, nB=0.35, nA=0.40)])
+        assert got.model_p is not None and len(report.scored) == 1
+
+    def test_a_move_of_exactly_two_cents_passes(self, monkeypatch):
+        # A's YES bid fell 2 cents since the row: its NO ask is 0.46 now, not
+        # 0.44 (a difference float arithmetic makes a hair over 0.02)
+        assert abs(0.46 - 0.44) > config.MODEL_MAX_QUOTE_DRIFT
+        _quotes_now(monkeypatch)
+        live = (0.58, 0.46, 0.70, 0.32)
+        [got], report = _score([_candidate(top_asks=live)])
+        assert got.model_p is not None, report.not_scored
+        assert report.scored[0].largest_drift == pytest.approx(0.02)
+
+    @pytest.mark.parametrize("index", range(4))
+    def test_a_move_of_three_cents_in_any_ask_is_refused(self, monkeypatch, index):
+        _quotes_now(monkeypatch)
+        live = list(_ROW_QUOTES)
+        live[index] = round(live[index] + 0.03, 2)
+        [got], report = _score([_candidate(top_asks=tuple(live))])
+        assert got.model_p is None
+        assert _one_reason(report) == model_live.QUOTES_MOVED
+
+    def test_the_earlier_market_s_bid_moving_3c_is_refused(self, monkeypatch):
+        # A's YES bid rose from 0.56 to 0.59, so its NO ask is 3c lower
+        _quotes_now(monkeypatch)
+        [got], report = _score([_candidate(top_asks=(0.58, 0.41, 0.70, 0.32))])
+        assert got.model_p is None and _one_reason(report) == model_live.QUOTES_MOVED
+
+    @pytest.mark.parametrize(("live", "scored"), [
+        # A's book has no YES bid: a NO ask of 1.0 live, 0.99 in the candle
+        ((0.05, 1.0, 0.70, 0.32), True),
+        # ... but its mid spread is 5 cents away now
+        ((0.05, 1.0, 0.75, 0.27), False),
+    ], ids=["held", "mid-5c-away"])
+    def test_a_with_no_yes_bid(self, monkeypatch, live, scored):
+        _quotes_now(monkeypatch, a=[_candle(_SCORE_HOUR, 0.05, None)])
+        assert config.time_series_mid_spread(*live) - config.time_series_mid_spread(
+            0.05, 1.0, 0.70, 0.32) == pytest.approx(0.0 if scored else 0.05)
+        [got], report = _score([_candidate(top_asks=live)])
+        assert (got.model_p is not None) is scored
+        if not scored:
+            assert _one_reason(report) == model_live.QUOTES_MOVED
+
+    @pytest.mark.parametrize(("hours", "scored"), [(168, True), (169, False)])
+    def test_a_quote_older_than_168_hours_is_refused(self, monkeypatch, hours, scored):
+        _quotes_now(monkeypatch, b=[_candle(_SCORE_HOUR - hours * _HOUR, 0.70, 0.68)])
+        [got], report = _score([_candidate()])
+        assert (got.model_p is not None) is scored
+        if scored:
+            assert report.scored[0].b_quote_age_h == 168.0
+        else:
+            assert _one_reason(report) == model_live.NO_CURRENT_QUOTE
+
+    @pytest.mark.parametrize(("leg", "field", "reason"), [
+        ("a", "yes_ask_close", model_live.NO_CURRENT_QUOTE),
+        ("a", "no_ask_close", model_live.QUOTES_MOVED),
+        ("b", "yes_ask_close", model_live.NO_CURRENT_QUOTE),
+        ("b", "no_ask_close", model_live.QUOTES_MOVED),
+    ])
+    def test_a_missing_ask_in_the_row_is_refused(self, monkeypatch, leg, field, reason):
+        a, b = _candle(_SCORE_HOUR, 0.58, 0.56), _candle(_SCORE_HOUR, 0.70, 0.68)
+        (a if leg == "a" else b)[field] = None
+        _quotes_now(monkeypatch, a=[a], b=[b])
+        [got], report = _score([_candidate()])
+        assert got.model_p is None and _one_reason(report) == reason
+
+    @pytest.mark.parametrize("index", range(4))
+    @pytest.mark.parametrize("bad", [math.nan, math.inf, None])
+    def test_a_missing_top_of_the_book_is_refused(self, monkeypatch, index, bad):
+        _quotes_now(monkeypatch)
+        live = list(_ROW_QUOTES)
+        live[index] = bad
+        [got], report = _score([_candidate(top_asks=tuple(live))])
+        assert got.model_p is None and _one_reason(report) == model_live.QUOTES_MOVED
+
+    def test_a_pair_whose_books_were_not_read_is_not_read_either(self, monkeypatch):
+        calls = []
+        _quotes_now(monkeypatch, calls=calls)
+        [got], report = _score([_candidate(top_asks=None)])
+        assert got.model_p is None and _one_reason(report) == model_live.NO_TOP_ASKS
+        assert calls == []
+
+    def test_no_list_of_series_scores_nothing_and_reads_nothing(self, monkeypatch):
+        calls = []
+        _quotes_now(monkeypatch, calls=calls)
+        pairs = [_candidate(), _candidate(held=object())]
+        got, report = _score(pairs, series=None)
+        assert [pair.model_p for pair in got] == [None, None]
+        assert [reason for _a, _b, reason in report.not_scored] == [model_live.NO_LISTING] * 2
+        assert report.reason_counts() == {model_live.NO_LISTING: 2}
+        assert calls == []
+
+    @pytest.mark.parametrize(("pair", "reason"), [
+        (lambda: _candidate(pair_type="same_title"), model_live.NOT_TIME_SERIES),
+        (lambda: _candidate(_market_of(_B), _market_of(_A)), model_live.A_NOT_EARLIER),
+        (lambda: _candidate(market_b=_market(_B.ticker, _B.event_ticker, title=_A.title,
+                                             subtitle=_A.subtitle,
+                                             event_title=_A.event_title)),
+         model_live.SAME_DAY_DEADLINES),
+        (lambda: _candidate(market_a=_market(_A.ticker, _A.event_ticker, title="Soon?",
+                                             subtitle="Soon", event_title=_A.event_title)),
+         model_live.DEADLINE_UNREAD),
+    ], ids=["not-time-series", "a-not-earlier", "same-day", "unread-deadline"])
+    def test_a_pair_refused_before_its_candles_is_not_read(self, monkeypatch, pair, reason):
+        calls = []
+        _quotes_now(monkeypatch, calls=calls)
+        [got], report = _score([pair()])
+        assert got.model_p is None and _one_reason(report) == reason
+        assert calls == []
+
+    def test_a_series_the_list_lacks_is_not_scored(self, monkeypatch):
+        calls = []
+        _quotes_now(monkeypatch, calls=calls)
+        series = {k: v for k, v in _ALL_SERIES.items() if k != _A.series}
+        [got], report = _score([_candidate()], series=series)
+        assert got.model_p is None and _one_reason(report) == model_live.UNLISTED_SERIES
+        assert calls == []
+
+    def test_a_failed_candle_read_is_not_scored(self, monkeypatch):
+        _stub_reads(monkeypatch, {_A.ticker: [_candle(_SCORE_HOUR, 0.58, 0.56)], _B.ticker: None})
+        [got], report = _score([_candidate()])
+        assert got.model_p is None and _one_reason(report) == model_live.CANDLES_UNREAD
+
+    @_NOT_FINITE
+    def test_a_forecast_that_is_not_a_number_is_not_used(self, monkeypatch, value):
+        _quotes_now(monkeypatch)
+        [got], report = _score([_candidate()], _model(estimator=_NotANumber(value)))
+        assert got.model_p is None and _one_reason(report) == model_live.NO_FORECAST
+
+    def test_an_error_on_one_pair_leaves_the_others_scored(self, monkeypatch):
+        # The ETH pair's earlier series is listed with no (category, tags), so
+        # filing it raises; the BTC pairs around it are still scored
+        eth_a, eth_b = fx.PAIRS[3]
+        _quotes_now(monkeypatch, extra={
+            eth_a.ticker: [_candle(_SCORE_HOUR, 0.20, 0.18)],
+            eth_b.ticker: [_candle(_SCORE_HOUR, 0.30, 0.28)]})
+        series = {**_ALL_SERIES, eth_a.series: "Crypto"}
+        pairs = [_candidate(), _candidate(_market_of(eth_a), _market_of(eth_b),
+                                          top_asks=(0.20, 0.82, 0.30, 0.72)), _candidate()]
+        got, report = _score(pairs, series=series)
+        assert [pair.model_p is not None for pair in got] == [True, False, True]
+        assert report.not_scored == ((eth_a.ticker, eth_b.ticker, model_live.SCORING_FAILED),)
+
+    def test_every_pair_keeps_its_place_and_no_old_chance_survives(self, monkeypatch):
+        _quotes_now(monkeypatch)
+        pairs = [_candidate(top_asks=None, model_p=0.9), _candidate(),
+                 _candidate(pair_type="same_title", model_p=0.8)]
+        got, _report = _score(pairs)
+        assert [pair.top_asks for pair in got] == [None, _ROW_QUOTES, _ROW_QUOTES]
+        assert [pair.pair_type for pair in got] == ["time_series"] * 2 + ["same_title"]
+        assert got[0].model_p is None and got[2].model_p is None
+        assert got[1].model_p is not None
+
+    def test_an_add_on_is_scored_the_same_way(self, monkeypatch):
+        _quotes_now(monkeypatch)
+        held = scanner.HeldPair(sides=((_A.ticker, "yes"), (_B.ticker, "no")), count=5.0,
+                                cost_dollars=4.5, value_dollars=4.6, fees_dollars=0.1)
+        got, report = _score([_candidate(), _candidate(held=held)])
+        assert got[0].model_p == got[1].model_p is not None
+        assert got[1].held is held
+        assert [scored.add_on for scored in report.scored] == [False, True]
+
+    def test_each_market_is_read_once_for_every_pair_it_is_on(self, monkeypatch):
+        calls = []
+        _quotes_now(monkeypatch, calls=calls)
+        got, _report = _score([_candidate(), _candidate(), _candidate(top_asks=None)])
+        assert sorted(call[0] for call in calls) == sorted([_A.ticker, _B.ticker])
+        assert [call[2:] for call in calls] == [
+            (_SCORE_HOUR - model_live.candle_span_seconds(), _SCORE_HOUR)] * 2
+
+    def test_reads_for_another_hour_are_a_mistake(self):
+        with pytest.raises(ValueError, match="not the scoring hour"):
+            _score([_candidate()], reads=model_live.CandleReads(object(),
+                                                               _SCORE_HOUR - _HOUR))
+
+    def test_a_moment_with_no_time_zone_is_a_mistake(self):
+        with pytest.raises(ValueError, match="time zone"):
+            model_live.score_pairs(object(), [], _model(), now=datetime(2025, 3, 5, 13, 30),
+                                   series_categories=_ALL_SERIES)
+
+
+class TestTheTwoCentTestKeepsItsRoom:
+    """
+    A 2-cent test without its float room (a move "> 0.02" refused, or one
+    not strictly below 0.02) fails the exact-2-cent test above: that test
+    pins the room.
+    """
+
+    @pytest.mark.parametrize("mutant", ["at-most-0.02", "below-0.02"])
+    def test_the_exact_two_cent_pass_fails_without_the_room(self, monkeypatch, mutant):
+        real = config.quote_drift
+
+        def held(row, live):
+            """The 2-cent test with its room taken away."""
+            drift = real(row, live)
+            if drift is None:
+                return False
+            if mutant == "at-most-0.02":
+                return drift <= config.MODEL_MAX_QUOTE_DRIFT
+            return drift < config.MODEL_MAX_QUOTE_DRIFT
+
+        monkeypatch.setattr(config, "quotes_held", held)
+        with pytest.raises(AssertionError):
+            TestScorePairs().test_a_move_of_exactly_two_cents_passes(monkeypatch)
+
+
+class TestAModelOfFewColumnsRunsEveryTest:
+    """
+    A model whose columns hold none of the four asks and none of the quote
+    ages still has every test run on the whole row: a quote older than 168
+    hours and a 3-cent move are refused, and a fresh quote is scored as the
+    pair database's row would be.
+    """
+
+    _COLUMNS = ("a_mid_chg_1d", "mid_spread_chg_1w", "gap_days")
+
+    def test_the_columns_hold_no_ask_and_no_age(self):
+        assert not {"a_yes_ask", "a_no_ask", "b_yes_ask", "b_no_ask", "a_quote_age_h",
+                    "b_quote_age_h"} & set(self._COLUMNS)
+
+    def test_a_quote_older_than_168_hours_is_refused(self, monkeypatch):
+        _quotes_now(monkeypatch, b=[_candle(_SCORE_HOUR - 169 * _HOUR, 0.70, 0.68)])
+        [got], report = _score([_candidate()], _model(self._COLUMNS))
+        assert got.model_p is None and _one_reason(report) == model_live.NO_CURRENT_QUOTE
+
+    def test_a_three_cent_move_is_refused(self, monkeypatch):
+        _quotes_now(monkeypatch)
+        [got], report = _score([_candidate(top_asks=(0.58, 0.41, 0.70, 0.32))],
+                               _model(self._COLUMNS))
+        assert got.model_p is None and _one_reason(report) == model_live.QUOTES_MOVED
+
+    def test_a_fresh_quote_is_scored_as_the_database_row(self, written_db, monkeypatch):
+        _onehot, stored = _stored(written_db, _A.ticker)
+        want = [row for row in stored if all(
+            row[name] is not None for name in ("a_yes_ask", "a_no_ask", "b_yes_ask",
+                                               "b_no_ask"))][-1]
+        model = model_live.load_pinned_model(_pin_payload(_payload(self._COLUMNS, {})))
+        _fixture_reads(monkeypatch)
+        quotes = (want["a_yes_ask"], want["a_no_ask"], want["b_yes_ask"], want["b_no_ask"])
+        [got], report = model_live.score_pairs(
+            object(), [_candidate(top_asks=quotes)], model,
+            now=datetime.fromtimestamp(want["ts"] + _HOUR + 60, tz=UTC),
+            series_categories=_ALL_SERIES)
+        stored_inputs = np.array([[np.nan if want[name] is None else want[name]
+                                   for name in self._COLUMNS]], dtype=np.float32)
+        assert got.model_p == float(model_live.forecast(model.estimator, stored_inputs)[0])
+        assert report.scored[0].largest_drift == 0.0
+
+
+def _held(yes: str = _A.ticker, no: str = _B.ticker) -> scanner.HeldPair:
+    """
+    A held exact pair: YES on one market, NO on the other.
+
+    Args:
+        yes (str): The market held YES.
+        no (str): The market held NO.
+
+    Returns:
+        scanner.HeldPair: The pair, its sides sorted by ticker.
+    """
+    return scanner.HeldPair(sides=tuple(sorted(((yes, "yes"), (no, "no")))), count=5.0,
+                            cost_dollars=4.5, value_dollars=4.6, fees_dollars=0.1)
+
+
+_MARKETS = {_A.ticker: _market_of(_A), _B.ticker: _market_of(_B)}
+
+
+def _scorer(model=None, *, series=_ALL_SERIES, markets=None, reads=None):
+    """
+    A HeldScorer at the tests' scoring hour.
+
+    Args:
+        model: The model (_model() by default).
+        series: Kalshi's list of series.
+        markets: The run's markets by ticker (both rungs by default).
+        reads: Shared candle reads, if any.
+
+    Returns:
+        model_live.HeldScorer: The scorer.
+    """
+    return model_live.HeldScorer(object(), _model() if model is None else model,
+                                 hour=_SCORE_HOUR, series_categories=series,
+                                 markets_by_ticker=_MARKETS if markets is None else markets,
+                                 reads=reads)
+
+
+class TestHeldScorer:
+    """
+    HeldScorer scores one held pair (the market held YES as A) from the same
+    reads and row as score_pairs, or says why it cannot.
+    """
+
+    def test_a_held_pair_is_scored_with_the_row_s_four_asks(self, monkeypatch):
+        _quotes_now(monkeypatch)
+        score = _scorer()(_held())
+        assert isinstance(score, config.ModelScore)
+        # A's YES ask, A's NO ask, B's YES ask, B's NO ask, as seller._trim_one reads them
+        assert score.row_quotes == _ROW_QUOTES
+        assert 0.0 <= score.p <= 1.0
+
+    def test_it_gives_the_same_chance_as_score_pairs_from_one_read_per_market(
+            self, monkeypatch):
+        calls = []
+        _quotes_now(monkeypatch, calls=calls)
+        model = _model()
+        reads = model_live.CandleReads(object(), _SCORE_HOUR)
+        [got], _report = _score([_candidate()], model, reads=reads)
+        scorer = _scorer(model, reads=reads)
+        assert scorer(_held()).p == got.model_p
+        assert scorer(_held()).p == got.model_p
+        assert sorted(call[0] for call in calls) == sorted([_A.ticker, _B.ticker])
+
+    def test_a_lone_leg_is_never_scored(self, monkeypatch):
+        calls = []
+        _quotes_now(monkeypatch, calls=calls)
+        lone = scanner.HeldPair(sides=((_B.ticker, "no"),), count=5.0, cost_dollars=3.0,
+                                value_dollars=3.1, fees_dollars=0.1)
+        assert _scorer()(lone) == model_live.LONE_LEG
+        assert calls == []
+
+    def test_sides_held_the_other_way_round_are_refused(self, monkeypatch):
+        # YES on the later market, NO on the earlier: A is not the earlier
+        _quotes_now(monkeypatch)
+        assert _scorer()(_held(yes=_B.ticker, no=_A.ticker)) == model_live.A_NOT_EARLIER
+
+    def test_two_markets_held_on_one_side_are_refused(self, monkeypatch):
+        _quotes_now(monkeypatch)
+        both_yes = scanner.HeldPair(sides=((_A.ticker, "yes"), (_B.ticker, "yes")),
+                                    count=5.0, cost_dollars=4.5, value_dollars=4.6,
+                                    fees_dollars=0.1)
+        assert _scorer()(both_yes) == model_live.NOT_YES_AND_NO
+
+    def test_a_market_missing_from_the_run_s_list_is_refused(self, monkeypatch):
+        _quotes_now(monkeypatch)
+        assert _scorer(markets={_A.ticker: _market_of(_A)})(_held()) == \
+            model_live.MARKET_NOT_LISTED
+
+    def test_no_list_of_series_scores_nothing(self, monkeypatch):
+        _quotes_now(monkeypatch)
+        assert _scorer(series=None)(_held()) == model_live.NO_LISTING
+
+    def test_a_failed_read_is_refused_and_not_sent_again(self, monkeypatch):
+        calls = []
+        _stub_reads(monkeypatch, {_A.ticker: None, _B.ticker: []}, calls)
+        scorer = _scorer()
+        assert scorer(_held()) == model_live.CANDLES_UNREAD
+        assert scorer(_held()) == model_live.CANDLES_UNREAD
+        assert [call[0] for call in calls] == [_A.ticker]
+
+    def test_a_quote_older_than_168_hours_is_refused(self, monkeypatch):
+        _quotes_now(monkeypatch, a=[_candle(_SCORE_HOUR - 169 * _HOUR, 0.58, 0.56)])
+        assert _scorer()(_held()) == model_live.NO_CURRENT_QUOTE
+
+    @_NOT_FINITE
+    def test_a_forecast_that_is_not_a_number_is_refused(self, monkeypatch, value):
+        _quotes_now(monkeypatch)
+        assert _scorer(_model(estimator=_NotANumber(value)))(_held()) == model_live.NO_FORECAST
+
+    def test_an_error_is_a_reason_never_a_crash(self, monkeypatch):
+        _quotes_now(monkeypatch)
+        # A listing whose entry for the pair's series is not (category, tags)
+        broken = {**_ALL_SERIES, _A.series: "Crypto"}
+        assert _scorer(series=broken)(_held()) == model_live.SCORING_FAILED
+        assert _scorer()(SimpleNamespace(sides=None)) == model_live.SCORING_FAILED
+
+    def test_reads_for_another_hour_are_a_mistake(self):
+        with pytest.raises(ValueError, match="not the scoring hour"):
+            _scorer(reads=model_live.CandleReads(object(), _SCORE_HOUR + _HOUR))
+
+
+# ── Parity: the live paths give the database's row ─────────────────────────────
+
+# The quiet pair's row hour: 2025-06-10 12:00 UTC
+_QUIET_HOUR = int(datetime(2025, 6, 10, 12, tzinfo=UTC).timestamp())
+_DAY = 24 * _HOUR
+
+
+def _quiet_pair(old_candle_days: int) -> tuple[fx.Contract, fx.Contract]:
+    """
+    A pair on two events whose contract B trades rarely, for the parity tests.
+
+    Contract A (deadline Jun 20, 2025) has a candle every hour for the two
+    days up to _QUIET_HOUR. Contract B (deadline Jun 28, 2025) is quiet: one
+    candle old_candle_days days before _QUIET_HOUR and, when that is at most
+    30 days, one more 3 hours before it, so its quote at the hour is fresh;
+    with an older candle it has that candle alone.
+
+    Args:
+        old_candle_days (int): How many days before the hour B's old candle ended.
+
+    Returns:
+        tuple[fx.Contract, fx.Contract]: Contract A, then contract B.
+    """
+    start = _QUIET_HOUR - 48 * _HOUR
+    a_candles = tuple(fx.Candle(start + i * _HOUR, 0.30 + 0.001 * i, 0.27 + 0.001 * i,
+                                10 + i, 500 + i) for i in range(49))
+    b_candles = (fx.Candle(_QUIET_HOUR - old_candle_days * _DAY, 0.42, 0.37, 12, 300),)
+    if old_candle_days <= 30:
+        b_candles += (fx.Candle(_QUIET_HOUR - 3 * _HOUR, 0.46, 0.43, 5, 310),)
+    opened = _QUIET_HOUR - 60 * _DAY
+    a = fx.Contract(
+        "KXFEDCUTA-25JUN20", "KXFEDCUTA-25JUN20", "KXFEDCUTA", "Fed cut by Jun 20, 2025?",
+        "Will the Fed cut rates by Jun 20, 2025?", "By Jun 20, 2025", "Economics", ("Fed",),
+        date(2025, 6, 20), opened, int(datetime(2025, 6, 20, 22, tzinfo=UTC).timestamp()),
+        int(datetime(2025, 6, 21, 14, tzinfo=UTC).timestamp()), "no", 1.0, a_candles)
+    b = fx.Contract(
+        "KXFEDCUTB-25JUN28", "KXFEDCUTB-25JUN28", "KXFEDCUTB", "Fed cut by Jun 28, 2025?",
+        "Will the Fed cut rates by Jun 28, 2025?", "By Jun 28, 2025", "Economics", ("Fed",),
+        date(2025, 6, 28), opened, int(datetime(2025, 6, 28, 22, tzinfo=UTC).timestamp()),
+        int(datetime(2025, 6, 29, 14, tzinfo=UTC).timestamp()), "no", 1.0, b_candles)
+    return a, b
+
+
+def _write_pair(path: Path, a: fx.Contract, b: fx.Contract) -> dict:
+    """
+    Write one pair with the pair database's own writer, and give its contracts' candles.
+
+    Args:
+        path (Path): Where the database goes.
+        a (fx.Contract): Contract A.
+        b (fx.Contract): Contract B.
+
+    Returns:
+        dict: Ticker -> its candles as the candle reads give them.
+    """
+    candles = {c.ticker: _fixture_candles(c) for c in (a, b)}
+    key = scanner.time_series_group_key(f"{a.event_title} | {a.title}", a.subtitle)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write(path, [pair_db.PotentialPair(_leg_of(a), _leg_of(b), key)], candles.get,
+           series={c.series: (c.category, c.tags) for c in (a, b)})
+    return candles
+
+
+def _row_at(stored: list[dict], hour_ts: int) -> dict:
+    """
+    The database's row for one hour.
+
+    Args:
+        stored (list[dict]): The pair's rows (_stored).
+        hour_ts (int): The hour.
+
+    Returns:
+        dict: The row.
+    """
+    [row] = [row for row in stored if row["ts"] == hour_ts]
+    return row
+
+
+def _stored_inputs(row: dict, columns) -> np.ndarray:
+    """
+    A database row's values for these columns, as the model reads them.
+
+    Args:
+        row (dict): The database's row.
+        columns: The model's columns, in its order.
+
+    Returns:
+        np.ndarray: One row of float32, NaN for an empty value.
+    """
+    return np.array([[np.nan if row[name] is None else row[name] for name in columns]],
+                    dtype=np.float32)
+
+
+class TestLivePathsGiveTheDatabaseRow:
+    """
+    Parity between live scoring and the pair database: for a ladder, a pair
+    on two events and a pair one of whose markets trades rarely, a run
+    started in the middle of an hour scores each pair (score_pairs) and each
+    held pair (HeldScorer, on the same reads) at the model's forecast of the
+    database writer's own row for the last whole hour before the run, in
+    the model's column order, reading each market once. A quiet market's
+    whole row is the database's while its old candle is within the 37 days
+    the run reads; one whose every candle is older differs only in its
+    quote age and its volumes (the database counts from a candle the run
+    does not read), and is never scored, having no quote.
+    """
+
+    @staticmethod
+    def _cases(tmp_path, which: str) -> tuple[Path, fx.Contract, fx.Contract, dict, int]:
+        """
+        One parity case: its database, its two contracts, their candles and the row's hour.
+
+        Args:
+            tmp_path (Path): The test's folder.
+            which (str): "ladder", "two-events" or "quiet".
+
+        Returns:
+            tuple: The database, contract A, contract B, the candles by
+                ticker and the hour of the latest row whose four asks are all
+                there.
+        """
+        if which == "quiet":
+            a, b = _quiet_pair(20)
+        else:
+            a, b = fx.PAIRS[0 if which == "ladder" else 3]
+        path = tmp_path / which / "pair_data.sqlite"
+        candles = _write_pair(path, a, b)
+        _onehot, stored = _stored(path, a.ticker)
+        hour = [row for row in stored if all(row[name] is not None for name in (
+            "a_yes_ask", "a_no_ask", "b_yes_ask", "b_no_ask"))][-1]["ts"]
+        return path, a, b, candles, hour
+
+    @pytest.mark.parametrize("which", ["ladder", "two-events", "quiet"])
+    def test_a_run_started_mid_hour_scores_new_and_held_pairs_at_the_database_row(
+            self, tmp_path, monkeypatch, which):
+        path, a, b, candles, hour = self._cases(tmp_path, which)
+        onehot, stored = _stored(path, a.ticker)
+        want = _row_at(stored, hour)
+        columns = pair_features.model_input_columns(onehot)
+        model = model_live.load_pinned_model(_pin_payload(_payload(columns, onehot)))
+        calls = []
+        _stub_reads(monkeypatch, candles, calls)
+        # Every input row handed to the model, through the one forecast rule
+        handed = []
+        real_forecast = model_live.forecast
+
+        def spy(estimator, inputs):
+            """Record the rows the model is handed, then forecast as the real rule does."""
+            handed.append(np.array(inputs, copy=True))
+            return real_forecast(estimator, inputs)
+
+        monkeypatch.setattr(model_live, "forecast", spy)
+        series = {c.series: (c.category or "", c.tags) for c in (a, b)}
+        # 37 minutes into the hour after the row's: the last whole hour is the row's
+        now = datetime.fromtimestamp(hour + _HOUR + 37 * 60, tz=UTC)
+        assert model_live.scoring_hour(now) == hour
+        reads = model_live.CandleReads(object(), model_live.scoring_hour(now))
+        quotes = (want["a_yes_ask"], want["a_no_ask"], want["b_yes_ask"], want["b_no_ask"])
+        [got], report = model_live.score_pairs(
+            object(), [_candidate(_market_of(a), _market_of(b), top_asks=quotes)], model,
+            now=now, series_categories=series, reads=reads)
+        # The model was handed the database's whole row, in its column order
+        stored_inputs = _stored_inputs(want, columns)
+        [inputs] = handed
+        assert inputs.shape == (1, len(columns)) and inputs.dtype == np.float32
+        assert np.array_equal(inputs, stored_inputs, equal_nan=True)
+        expected = float(real_forecast(model.estimator, stored_inputs)[0])
+        assert got.model_p == expected and report.not_scored == ()
+        assert report.hour_ts == hour and report.scored[0].largest_drift == 0.0
+        # The same pair held: the same chance, at the row's four asks, from the same reads
+        scorer = model_live.HeldScorer(
+            object(), model, hour=hour, series_categories=series,
+            markets_by_ticker={a.ticker: _market_of(a), b.ticker: _market_of(b)}, reads=reads)
+        score = scorer(_held(yes=a.ticker, no=b.ticker))
+        assert score == config.ModelScore(p=expected, row_quotes=quotes)
+        assert len(handed) == 2 and np.array_equal(handed[1], stored_inputs, equal_nan=True)
+        assert sorted(call[0] for call in calls) == sorted([a.ticker, b.ticker])
+
+    def test_a_quiet_market_s_whole_row_is_the_database_row(self, tmp_path, monkeypatch):
+        # B's only candle older than three hours ended 20 days before the
+        # hour: inside the 30-day volume window, too old to carry its quote
+        a, b = _quiet_pair(20)
+        path = tmp_path / "quiet" / "pair_data.sqlite"
+        candles = _write_pair(path, a, b)
+        onehot, stored = _stored(path, a.ticker)
+        _stub_reads(monkeypatch, candles)
+        columns = pair_features.model_input_columns(onehot)
+        model = _loaded(columns, onehot)
+        hours = [row["ts"] for row in stored]
+        assert _QUIET_HOUR in hours and hours[0] == _QUIET_HOUR - 48 * _HOUR
+        for hour_ts in hours:
+            want = _row_at(stored, hour_ts)
+            row = model_live.build_row(_market_of(a), _market_of(b),
+                                       model_live.CandleReads(object(), hour_ts),
+                                       series_categories={c.series: (c.category, c.tags)
+                                                          for c in (a, b)}, model=model)
+            assert list(row.values) == list(columns)
+            for name in columns:
+                assert _same(row.values[name], want[name]), (hour_ts, name)
+            assert np.array_equal(row.inputs, _stored_inputs(want, columns), equal_nan=True)
+        # The old candle counts in B's month of volume, and its quote is stale
+        last = _row_at(stored, _QUIET_HOUR)
+        assert last["b_volume_1m"] == 12 + 5 and last["b_mid_chg_1m"] is None
+
+    def test_a_market_quiet_past_the_read_window_differs_only_in_unscored_columns(
+            self, tmp_path, monkeypatch):
+        # B's one candle ended 40 days before the hour (10 days before the
+        # 30-day window's start, past the 37 days a run reads): the database
+        # still counts its quote's age and its volumes (0), the live row has
+        # no candle to count from (empty). Neither has a quote, so the pair
+        # is never scored either way
+        a, b = _quiet_pair(40)
+        path = tmp_path / "stale" / "pair_data.sqlite"
+        candles = _write_pair(path, a, b)
+        onehot, stored = _stored(path, a.ticker)
+        _stub_reads(monkeypatch, candles)
+        columns = pair_features.model_input_columns(onehot)
+        series = {c.series: (c.category, c.tags) for c in (a, b)}
+        want = _row_at(stored, _QUIET_HOUR)
+        row = model_live.build_row(_market_of(a), _market_of(b),
+                                   model_live.CandleReads(object(), _QUIET_HOUR),
+                                   series_categories=series, model=_loaded(columns, onehot))
+        differ = [name for name in columns if not _same(row.values[name], want[name])]
+        volumes = [f"b_volume_{suffix}" for suffix, _seconds in config.PAIR_FEATURE_WINDOWS]
+        assert differ == ["b_quote_age_h", *volumes]
+        assert want["b_quote_age_h"] == 40 * 24 and math.isnan(row.values["b_quote_age_h"])
+        assert all(want[name] == 0 and math.isnan(row.values[name]) for name in volumes)
+        assert want["b_yes_ask"] is None and math.isnan(row.values["b_yes_ask"])
+        model = model_live.load_pinned_model(_pin_payload(_payload(columns, onehot)))
+        [got], report = model_live.score_pairs(
+            object(), [_candidate(_market_of(a), _market_of(b))], model,
+            now=datetime.fromtimestamp(_QUIET_HOUR + _HOUR, tz=UTC),
+            series_categories=series)
+        assert got.model_p is None and _one_reason(report) == model_live.NO_CURRENT_QUOTE

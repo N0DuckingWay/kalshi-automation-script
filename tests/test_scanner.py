@@ -5978,9 +5978,9 @@ class TestEnrichmentWritesTheMidSpread:
     fills nor the pair's own scan-time quotes; a missing YES bid counts as a
     bid of 0; a same-title pair, and a pair refused before it is priced or
     with no later YES ask, carry none. It also keeps those four asks, in the
-    same order, as the pair's top_asks (read by nothing yet: kept for model
-    mode's 2-cent test of a purchase, config.quotes_held), and nothing
-    else about the pair changes."""
+    same order, as the pair's top_asks (what model mode's 2-cent test of a
+    purchase or add-on reads: model_live.score_pairs hands them to
+    config.quotes_held), and nothing else about the pair changes."""
 
     @staticmethod
     def _pair():

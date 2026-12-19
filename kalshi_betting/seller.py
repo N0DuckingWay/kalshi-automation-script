@@ -48,8 +48,9 @@ Purpose:
     config.MODEL_MAX_QUOTE_DRIFT of those the model scored it at
     (config.quotes_held); an unscored pair is not trimmed, and no lone leg
     is (the model scores a pair from both markets' quotes, so it cannot
-    score one). Every live run refuses model mode for now, so main.py hands
-    plan_trims no scorer.
+    score one). main.py hands plan_trims a scorer (model_live.HeldScorer)
+    only in model mode, which only a production dry run takes for now (a
+    real-money run refuses it).
 
     And it decides which held pairs a run may add to (plan_add_ons): an
     add-on is the other half of a rebalance, so it waits as a trim does,
@@ -1739,8 +1740,9 @@ def plan_trims(client: Any, held_positions: dict, held_labels: dict, markets_by_
             config.ModelScore (the model's chance the pair pays and the four
             asks it scored the pair at) or a str naming why there is none
             (_trim_one). None in model mode trims nothing, with one WARNING;
-            with model mode off it must be None. main.py hands None, since
-            every live run refuses model mode for now.
+            with model mode off it must be None. main.py hands a
+            model_live.HeldScorer in model mode (a production dry run only,
+            for now) and None otherwise.
         skip (frozenset): Held tickers picked for a take-profit sale this run; a pair
             or lone leg with one is not looked at.
         fills (Any): Keyword-only. The account's fills as the run already read

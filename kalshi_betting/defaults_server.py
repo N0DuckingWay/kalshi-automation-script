@@ -5103,8 +5103,8 @@ class _App:
         says why, says whether live runs use the file, and links to the seed
         values, where one Confirm and save replaces the file. Live defaults
         in force that turn model mode on (LiveSettings.model) are one such
-        file, since no link carries a model, and every live run refuses them
-        (main.py exits 2), so the page says that instead.
+        file, since no link carries a model, and every real-money run refuses
+        them (main.py exits 2), so the page says that instead.
 
         Args:
             outdated (LiveDefaultsOutdated | None): The refusal of a file an
@@ -5123,9 +5123,10 @@ class _App:
         path = html.escape(str(config.LIVE_DEFAULTS_FILE.absolute()))
         seed = html.escape("/confirm?" + _seed_query())
         if outdated is None and current is not None and current.model is not None:
-            # Every live run refuses model mode, so these defaults trade nothing
-            state = ("The live defaults in force turn model-based trading on, which every live "
-                     "run refuses for now (each exits with code 2 before reading any market), "
+            # Every real-money run refuses model mode, so these defaults trade nothing
+            state = ("The live defaults in force turn model-based trading on, which every "
+                     "real-money run refuses for now (each exits with code 2 before reading any "
+                     "market), "
                      "and they hold something this trading page cannot carry as it is: "
                      f"{html.escape(why)}.")
         elif outdated is None:
@@ -5536,8 +5537,10 @@ class _App:
 
         In order: a server built without a process starter starts nothing; a
         scheduler already running (this server's own, or any holding the
-        machine's scheduler lock) blocks a second; and with no live defaults
-        saved every run it made would refuse to start.
+        machine's scheduler lock) blocks a second; with no live defaults
+        saved every run it made would refuse to start; and with saved
+        defaults in model mode every run it made would exit 2, since a
+        real-money run refuses model mode for now.
 
         Args:
             current (LiveSettings | None): The live defaults in force.
@@ -5551,6 +5554,10 @@ class _App:
             text = "A scheduler is already running"
         elif current is None:
             text = "Save the live defaults first, in the Trading tab"
+        elif current.model is not None:
+            text = ("The saved live defaults turn model-based trading on, which every "
+                    "scheduled run refuses for now (each exits with code 2): save new live "
+                    "defaults with model-based trading off first, in the Trading tab")
         else:
             return None
         return _Notice(text, html.escape(text))

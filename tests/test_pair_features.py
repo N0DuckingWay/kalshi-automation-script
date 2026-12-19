@@ -31,8 +31,9 @@ Purpose:
     however large the volumes before it; the moment a stated deadline ends,
     across daylight-saving changes; the order of two stated deadlines
     against scanner.same_event_ladder on every ladder fixture of
-    tests/test_scanner.py; the pair facts, the one-hot values and what a
-    pair paid; what snapshot_columns returns and refuses; the buyable quote
+    tests/test_scanner.py; the pair facts, the one-hot values, the labels a
+    contract is filed under (contract_labels) and what a pair paid; what
+    snapshot_columns returns and refuses; the buyable quote
     range (config.PAIR_FEATURE_QUOTE_RANGE) against the prices the
     backtest's entry step writes out, the floor the candle fetch writes out
     and the fetch's NO-ask cap (config.CANDLE_NO_ASK_CEILING); and the
@@ -1232,6 +1233,29 @@ class TestOnehotRow:
     def test_an_unknown_kind_or_leg_is_refused(self, column):
         with pytest.raises(ValueError):
             pair_features.onehot_row([column], {"a": (None, ()), "b": (None, ())})
+
+
+class TestContractLabels:
+    """
+    contract_labels files a contract under its series' category and tags,
+    the one rule the pair database's writer and live model scoring share.
+    """
+
+    def test_a_listed_series(self):
+        listing = {"KXBTC": ("Crypto", ["BTC", "", "BTC", "Digital assets"])}
+        # "" is no tag, and a repeated tag is kept once, in Kalshi's order
+        assert pair_features.contract_labels("KXBTC", listing) == (
+            "Crypto", ("BTC", "Digital assets"))
+
+    def test_an_unlisted_series_and_an_empty_category(self):
+        assert pair_features.contract_labels("KXNONE", {}) == (None, ())
+        assert pair_features.contract_labels("KXBTC", {"KXBTC": ("", ())}) == (None, ())
+
+    @pytest.mark.parametrize("entry", ["Crypto", ("Crypto",), ("Crypto", "BTC"),
+                                       (None, ()), ("Crypto", ("BTC", 3))])
+    def test_an_entry_that_is_not_category_and_tags_is_refused(self, entry):
+        with pytest.raises(ValueError, match=r"series_categories\['KXBTC'\] must be"):
+            pair_features.contract_labels("KXBTC", {"KXBTC": entry})
 
 
 class TestPairPaid:
