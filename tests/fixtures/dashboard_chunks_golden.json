@@ -12,7 +12,7 @@
   },
   "cases": {
     "size_cap_sweep": {
-      "page": "4f6fcb1f9afcfc40f8e42f8af41e5e76f29addfaad1bf3a88d2c0150c701e197",
+      "page": "7fbb820663ce3fead7b9b040cda832d21b37c27db993d96927eafa6ddcb73a61",
       "entries": [
         ".lock",
         "build",
@@ -23,14 +23,14 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3"
       }
     },
     "tier_floors_off": {
-      "page": "3a370c0591f4e57dfaaa9c343c5c0ea6297993e7f9cc03022a6523dafbed624f",
+      "page": "18256bc31841a101150bc9114c1b6a5d373e1db57b29dc15ae2f8632486813b0",
       "entries": [
         ".lock",
         "build",
@@ -43,16 +43,16 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-5.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-6.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e"
       }
     },
     "tier_floors_off_every_cap": {
-      "page": "59c4c97205c4cbe90705d3fe5667c9f83a27a8a144a6bc5409572ad02ece1d69",
+      "page": "dcf5a565d6729eba4500869a297f7ecaaa49de5af3af0295777b4a2cb59d6b26",
       "entries": [
         ".lock",
         "build",
@@ -67,18 +67,18 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-6.js": "7a544fb10edbf9b7651ce3da06de2ccc9f810bef3ef494de26be1cee6f01b657",
-        "build/chunk-7.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
-        "build/chunk-8.js": "83adf1439cb02242395ef786cf1da9abb45b897e81a6b3b73df8263c5d6aea36"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-5.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-6.js": "f827b8cbfdb34a26cb1ea8e3f713a55dffa73008fe1bd72803ad1ffb232d84c6",
+        "build/chunk-7.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e",
+        "build/chunk-8.js": "635254bfb2c3fbb54aea59357db33c4eafa0850c2f5168311d27f0abe9771949"
       }
     },
     "rebalance": {
-      "page": "ec8e849e6fa5fe0b1daf80a7dc465643103dca66f5f089eb611cc6f78bcf098f",
+      "page": "42cad8d3d0accdd8587371246bb66bd8bac7a3bcd066dfdae9da9e600fc58bfe",
       "entries": [
         ".lock",
         "build",
@@ -96,21 +96,21 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
-        "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
-        "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
-        "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
-        "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-10.js": "16760259642ad4c7c355b5015cf59d3f0f9a129cd0da87bb696e4b96c479074d",
+        "build/chunk-11.js": "770e30f7982a122a7957bcd705690cef36e8f700e4052d2b3a59172b727fd9a5",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-5.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-6.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e",
+        "build/chunk-7.js": "f33fd8a46ffa3ced8f263f43b4ac0e2b52d730ae28154de2c9f8074251f03e5c",
+        "build/chunk-8.js": "a1dc007d168e685c1bdcf73b4f9b429bc1260ce1d717f4b7707874ecc984e043",
+        "build/chunk-9.js": "dabc50a9cd730d72ea285150b35fa626cdaadf404e468043c91db9c10026afdc"
       }
     },
     "price_movement": {
-      "page": "930670591b255ebcfcb2fff46ecc765c4c5b6f443a6577b1a671eb1733cb30c8",
+      "page": "c8ec11678e72896a92d01dc53d1184a32e2fd670e265ca1da98ba2f80899918d",
       "entries": [
         ".lock",
         "build",
@@ -130,23 +130,23 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
-        "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
-        "build/chunk-12.js": "203600f9bc8b45b59a232e34b3f53849d3f21c6c3ea748649364e0d85ee50d24",
-        "build/chunk-13.js": "6beb4d89ea4b852562c60577e2203b1fe226d7de5bf36d08b5c26d37fd7ae235",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
-        "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
-        "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
-        "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-10.js": "16760259642ad4c7c355b5015cf59d3f0f9a129cd0da87bb696e4b96c479074d",
+        "build/chunk-11.js": "770e30f7982a122a7957bcd705690cef36e8f700e4052d2b3a59172b727fd9a5",
+        "build/chunk-12.js": "a142f89f47c2af4832f10c345c6de3c79480844b67f9488a0f41205424e2a181",
+        "build/chunk-13.js": "f664b25257056257f50e0047e773d16266a50722d873f3d55d90d62459eac943",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-5.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-6.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e",
+        "build/chunk-7.js": "f33fd8a46ffa3ced8f263f43b4ac0e2b52d730ae28154de2c9f8074251f03e5c",
+        "build/chunk-8.js": "a1dc007d168e685c1bdcf73b4f9b429bc1260ce1d717f4b7707874ecc984e043",
+        "build/chunk-9.js": "dabc50a9cd730d72ea285150b35fa626cdaadf404e468043c91db9c10026afdc"
       }
     },
     "rebalance_until": {
-      "page": "81053ca6dcaf44e254a9fb0d0679f533481a9ce452175008e47fa3ff970d8601",
+      "page": "a8ec2e1c0e29de2894714ee2cb8577edd9d5f9a00c4dfa1d4021e420fa6347d8",
       "entries": [
         ".lock",
         "build",
@@ -168,25 +168,25 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
-        "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
-        "build/chunk-12.js": "203600f9bc8b45b59a232e34b3f53849d3f21c6c3ea748649364e0d85ee50d24",
-        "build/chunk-13.js": "6beb4d89ea4b852562c60577e2203b1fe226d7de5bf36d08b5c26d37fd7ae235",
-        "build/chunk-14.js": "b535b4af36127994ab6ab3fc16793f220694365ad03fafea329a36995960d8a3",
-        "build/chunk-15.js": "ac86a78b1475cf577e499a3eaf11d88ba01beeb3770250439a44a9ff9ff7f154",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
-        "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
-        "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
-        "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-10.js": "16760259642ad4c7c355b5015cf59d3f0f9a129cd0da87bb696e4b96c479074d",
+        "build/chunk-11.js": "770e30f7982a122a7957bcd705690cef36e8f700e4052d2b3a59172b727fd9a5",
+        "build/chunk-12.js": "a142f89f47c2af4832f10c345c6de3c79480844b67f9488a0f41205424e2a181",
+        "build/chunk-13.js": "f664b25257056257f50e0047e773d16266a50722d873f3d55d90d62459eac943",
+        "build/chunk-14.js": "e3af33561376888032902660cc92cbfa50e5b761a9a60a5fa6b37d7a2e556323",
+        "build/chunk-15.js": "d35d453ae846ad6568648e0df72fa3564f8eae5d1edb3daf41e502d045942b5d",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-5.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-6.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e",
+        "build/chunk-7.js": "f33fd8a46ffa3ced8f263f43b4ac0e2b52d730ae28154de2c9f8074251f03e5c",
+        "build/chunk-8.js": "a1dc007d168e685c1bdcf73b4f9b429bc1260ce1d717f4b7707874ecc984e043",
+        "build/chunk-9.js": "dabc50a9cd730d72ea285150b35fa626cdaadf404e468043c91db9c10026afdc"
       }
     },
     "sell": {
-      "page": "e6790b42947868a1b3f11dc7e97458058f0e8070264a502a8054cc5e33e410bc",
+      "page": "d62edd75b1782f08c150922d1a17b9d75f1061d587b6083489d181e7fb2b0ac8",
       "entries": [
         ".lock",
         "build",
@@ -203,11 +203,11 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
         "build/chunk-10.js": "ce493b5679205b9677c1bc7a02a0f48b0c1e9d200e0c243bc02c12f3a922471a",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
         "build/chunk-5.js": "84f9d6bbc26edc12bba787b5d4231ce61db47cf518a5f6d1c84f4f35b9eb1caf",
         "build/chunk-6.js": "6a0be96c69b0b76a7566ff558aefa74a3961dc93ca527a017d51814fe8134084",
         "build/chunk-7.js": "df4ae9d9e4b6593da2fe8b331cf434e7d2502ab1fefefac55c058723c12e1aa4",
@@ -216,7 +216,7 @@
       }
     },
     "sell_and_every_view": {
-      "page": "a03c5b2177b23a9b193d1b8c255561ee996db4da7bf20ce07677b3374788c6f3",
+      "page": "1cdd0fdad1d67d4db70ea5802b816626dae760035d374ab910ecaf24abec2cf8",
       "entries": [
         ".lock",
         "build",
@@ -245,32 +245,32 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
-        "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
-        "build/chunk-12.js": "203600f9bc8b45b59a232e34b3f53849d3f21c6c3ea748649364e0d85ee50d24",
-        "build/chunk-13.js": "6beb4d89ea4b852562c60577e2203b1fe226d7de5bf36d08b5c26d37fd7ae235",
-        "build/chunk-14.js": "b535b4af36127994ab6ab3fc16793f220694365ad03fafea329a36995960d8a3",
-        "build/chunk-15.js": "ac86a78b1475cf577e499a3eaf11d88ba01beeb3770250439a44a9ff9ff7f154",
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-10.js": "16760259642ad4c7c355b5015cf59d3f0f9a129cd0da87bb696e4b96c479074d",
+        "build/chunk-11.js": "770e30f7982a122a7957bcd705690cef36e8f700e4052d2b3a59172b727fd9a5",
+        "build/chunk-12.js": "a142f89f47c2af4832f10c345c6de3c79480844b67f9488a0f41205424e2a181",
+        "build/chunk-13.js": "f664b25257056257f50e0047e773d16266a50722d873f3d55d90d62459eac943",
+        "build/chunk-14.js": "e3af33561376888032902660cc92cbfa50e5b761a9a60a5fa6b37d7a2e556323",
+        "build/chunk-15.js": "d35d453ae846ad6568648e0df72fa3564f8eae5d1edb3daf41e502d045942b5d",
         "build/chunk-16.js": "84f9d6bbc26edc12bba787b5d4231ce61db47cf518a5f6d1c84f4f35b9eb1caf",
         "build/chunk-17.js": "6a0be96c69b0b76a7566ff558aefa74a3961dc93ca527a017d51814fe8134084",
         "build/chunk-18.js": "df4ae9d9e4b6593da2fe8b331cf434e7d2502ab1fefefac55c058723c12e1aa4",
         "build/chunk-19.js": "06b2a1862be3ca6ce1b8f3efd484521fd69e55aff616e73ccc02489448ee3a89",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
         "build/chunk-20.js": "a764c9fd1199e29b84001a36e20db01d0f7629afa7f67afc9ecfab47f0cd4212",
         "build/chunk-21.js": "ce493b5679205b9677c1bc7a02a0f48b0c1e9d200e0c243bc02c12f3a922471a",
         "build/chunk-22.js": "2d192747a68918b1a92b91b38a120dad74ceec4192bcd4ca060b9778c075aeef",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
-        "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
-        "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
-        "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-5.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-6.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e",
+        "build/chunk-7.js": "f33fd8a46ffa3ced8f263f43b4ac0e2b52d730ae28154de2c9f8074251f03e5c",
+        "build/chunk-8.js": "a1dc007d168e685c1bdcf73b4f9b429bc1260ce1d717f4b7707874ecc984e043",
+        "build/chunk-9.js": "dabc50a9cd730d72ea285150b35fa626cdaadf404e468043c91db9c10026afdc"
       }
     },
     "rebalance_cell_raises": {
-      "page": "d260aa74a059d19896aba9699b8eff76200fc1c58810dadeaec570f06c936351",
+      "page": "0f7c087c5043f8cde4dbda8e74ef9525c5f3c625515eac3cd9e2e635d292044c",
       "entries": [
         ".lock",
         "build",
@@ -283,16 +283,16 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-5.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-6.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e"
       }
     },
     "price_movement_cell_raises": {
-      "page": "3afb3e7842093aad647088cb7b99bdb321d9a668b12cfc5b504554b3e00eba5d",
+      "page": "8cdffe85957d324ddc911751de6c79abd46d4ef496e1e5765c0e7f7dd3ff88ca",
       "entries": [
         ".lock",
         "build",
@@ -310,21 +310,21 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
-        "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
-        "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
-        "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
-        "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-10.js": "16760259642ad4c7c355b5015cf59d3f0f9a129cd0da87bb696e4b96c479074d",
+        "build/chunk-11.js": "770e30f7982a122a7957bcd705690cef36e8f700e4052d2b3a59172b727fd9a5",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-5.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-6.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e",
+        "build/chunk-7.js": "f33fd8a46ffa3ced8f263f43b4ac0e2b52d730ae28154de2c9f8074251f03e5c",
+        "build/chunk-8.js": "a1dc007d168e685c1bdcf73b4f9b429bc1260ce1d717f4b7707874ecc984e043",
+        "build/chunk-9.js": "dabc50a9cd730d72ea285150b35fa626cdaadf404e468043c91db9c10026afdc"
       }
     },
     "rebalance_until_cell_raises": {
-      "page": "77978f8a46368f195a78a85c9b1a3346639e45dbf5b1a6e22a0fa67c756947de",
+      "page": "4cfb987d19accd79a900d7a9862e54969065d50d2f1088a710a0825fae475221",
       "entries": [
         ".lock",
         "build",
@@ -344,23 +344,23 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
-        "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
-        "build/chunk-12.js": "203600f9bc8b45b59a232e34b3f53849d3f21c6c3ea748649364e0d85ee50d24",
-        "build/chunk-13.js": "6beb4d89ea4b852562c60577e2203b1fe226d7de5bf36d08b5c26d37fd7ae235",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
-        "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
-        "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
-        "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-10.js": "16760259642ad4c7c355b5015cf59d3f0f9a129cd0da87bb696e4b96c479074d",
+        "build/chunk-11.js": "770e30f7982a122a7957bcd705690cef36e8f700e4052d2b3a59172b727fd9a5",
+        "build/chunk-12.js": "a142f89f47c2af4832f10c345c6de3c79480844b67f9488a0f41205424e2a181",
+        "build/chunk-13.js": "f664b25257056257f50e0047e773d16266a50722d873f3d55d90d62459eac943",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-5.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-6.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e",
+        "build/chunk-7.js": "f33fd8a46ffa3ced8f263f43b4ac0e2b52d730ae28154de2c9f8074251f03e5c",
+        "build/chunk-8.js": "a1dc007d168e685c1bdcf73b4f9b429bc1260ce1d717f4b7707874ecc984e043",
+        "build/chunk-9.js": "dabc50a9cd730d72ea285150b35fa626cdaadf404e468043c91db9c10026afdc"
       }
     },
     "tier_floors_off_fallback": {
-      "page": "c063f9523e3d2a3cb0c3a0d276b1a4556972f0a83d88fc68c04ba3d3e86c0303",
+      "page": "a8bdd3e3562a9641235579f306540d5a12ff366a1d404bbc921ddd69a45cf1e8",
       "entries": [
         ".lock",
         "build",
@@ -373,16 +373,16 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-5.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-6.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e"
       }
     },
     "size_cap_fallback": {
-      "page": "838101ade99c1357d2bb14347746fa34bd1f0c4c8b8f1b6b1113fa652764cb95",
+      "page": "2cd197658c276acc35b562d8d4813f3873553ff87c3133d6a9752b09bb0f208d",
       "entries": [
         ".lock",
         "build",
@@ -391,12 +391,12 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-2.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85"
+        "build/chunk-1.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-2.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3"
       }
     },
     "off_cell_fails_without_fallback": {
-      "page": "ae07a2851be0b6a8edb371a98887ced9161b0c4ad2a7d441a2b781320347df0b",
+      "page": "10889c9c07a65f6ebbe0f032b2f4d440ce39a0941e9f2a39b6d9d0bac4cf7a38",
       "entries": [
         ".lock",
         "build",
@@ -407,10 +407,10 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-2.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
-        "build/chunk-3.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
-        "build/chunk-4.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805"
+        "build/chunk-1.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-2.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3",
+        "build/chunk-3.js": "88f204c4b39b0f2217cf1c2099c00948019439cee73e297f89004d318aece4e5",
+        "build/chunk-4.js": "ac540f8effa4a447ff02d7582d6d53c675e2d90e1b3fa0cd2188c7b22a642e0e"
       }
     },
     "chunk_cannot_be_built": {
@@ -424,12 +424,12 @@
       "files": {}
     },
     "folder_cannot_be_made": {
-      "page": "7299fcc8ae5d4e10b4cd0c5a29039e7a759f0f2aabfdcb6ddefe35029f89135c",
+      "page": "8dda61f327568c1a98c238285312d49dee40d3a706ab372ea1a21912908497f8",
       "entries": null,
       "files": {}
     },
     "sell_build_fails": {
-      "page": "e181cea849bdd49af49579d0f83b4d9d9b25c6d0810d62095c798c0036cec80e",
+      "page": "eb8c4024bb5143acde49461c15dd84abae9cdb9794e300a3c5c17344ea98cd10",
       "entries": [
         ".lock",
         "build",
@@ -440,14 +440,14 @@
       ],
       "files": {
         ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
-        "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
-        "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
-        "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85"
+        "build/chunk-1.js": "1c7b584f19e13e099b8ac8d4f424e6a837c87e5926cf90ea149ae9734bcde428",
+        "build/chunk-2.js": "b825391eab14b98316affd410288acf92a5cdd1bb2db4df18941482bad4b32c3",
+        "build/chunk-3.js": "82a636405e50b0517e6f0a564a222cd989f088ca67f3729e0223182eb078dbc4",
+        "build/chunk-4.js": "c22baf515436331b1fecc23d81133fdbae750bc508eabcfee0ab46ca148fe4c3"
       }
     },
     "sell_view_only": {
-      "page": "990c49c8b7323988bef7e07118863769049c2afbb9534e3c9b735f6ec877b826",
+      "page": "5f588d063c919a781ca2de6cbb8bdc778e25146ecd3bac40cbbd6c8547d73652",
       "entries": [
         ".lock",
         "build",
@@ -469,7 +469,7 @@
       }
     },
     "one_chunk": {
-      "page": "21d5efefab267c4837dbb9bfd336f6e7b7a7f6a3d0b1983f044ea9f35b996794",
+      "page": "956fd4a3d217693d1d734f3ccebe1b6beb06b90d1da26fba8cc4304201f18f4b",
       "entries": null,
       "files": {}
     }
@@ -923,6 +923,203 @@
         "sell_build_fails": "b8487d6cfd307ce6c462d62c2dd7f54ad21e49d48e7e11c82e58b3314b65d7d6",
         "sell_view_only": "d89aa36f005ce7428561576d287aa9ac7b76b7d8c9df8191786ccb81cdfed7cf",
         "one_chunk": "cecad887d9de766822341fa87223166aaa9f92652be9a803f1455680aa4c15db"
+      }
+    },
+    {
+      "cases": [
+        "folder_cannot_be_made",
+        "off_cell_fails_without_fallback",
+        "one_chunk",
+        "price_movement",
+        "price_movement_cell_raises",
+        "rebalance",
+        "rebalance_cell_raises",
+        "rebalance_until",
+        "rebalance_until_cell_raises",
+        "sell",
+        "sell_and_every_view",
+        "sell_build_fails",
+        "sell_view_only",
+        "size_cap_fallback",
+        "size_cap_sweep",
+        "tier_floors_off",
+        "tier_floors_off_every_cap",
+        "tier_floors_off_fallback"
+      ],
+      "why": "Every scenario's chunk but the page's own now carries its trade rows' heads itself (\"heads\"), as the Sell select's chunks already did, where all of them used to share one table in the page's base block (\"rows\"), which now holds the page's own chunk's heads alone. So the chunk files that hold scenarios moved, and each page's base block with them; the page script's only change is the comment beside the function that joins a row. Each case was built by the tree before and the tree after, and compared once every best and worst row was joined back into its HTML: every chunk, every other key of the base block, the rest of each page and each folder's entries are equal. Sell chunk files did not move. Amended by hand: each moved digest replaced by the one the same module computes for the tree after; source_sha, source_tree and rendering_env are unchanged.",
+      "previous_page": {
+        "folder_cannot_be_made": "7299fcc8ae5d4e10b4cd0c5a29039e7a759f0f2aabfdcb6ddefe35029f89135c",
+        "off_cell_fails_without_fallback": "ae07a2851be0b6a8edb371a98887ced9161b0c4ad2a7d441a2b781320347df0b",
+        "one_chunk": "21d5efefab267c4837dbb9bfd336f6e7b7a7f6a3d0b1983f044ea9f35b996794",
+        "price_movement": "930670591b255ebcfcb2fff46ecc765c4c5b6f443a6577b1a671eb1733cb30c8",
+        "price_movement_cell_raises": "3afb3e7842093aad647088cb7b99bdb321d9a668b12cfc5b504554b3e00eba5d",
+        "rebalance": "ec8e849e6fa5fe0b1daf80a7dc465643103dca66f5f089eb611cc6f78bcf098f",
+        "rebalance_cell_raises": "d260aa74a059d19896aba9699b8eff76200fc1c58810dadeaec570f06c936351",
+        "rebalance_until": "81053ca6dcaf44e254a9fb0d0679f533481a9ce452175008e47fa3ff970d8601",
+        "rebalance_until_cell_raises": "77978f8a46368f195a78a85c9b1a3346639e45dbf5b1a6e22a0fa67c756947de",
+        "sell": "e6790b42947868a1b3f11dc7e97458058f0e8070264a502a8054cc5e33e410bc",
+        "sell_and_every_view": "a03c5b2177b23a9b193d1b8c255561ee996db4da7bf20ce07677b3374788c6f3",
+        "sell_build_fails": "e181cea849bdd49af49579d0f83b4d9d9b25c6d0810d62095c798c0036cec80e",
+        "sell_view_only": "990c49c8b7323988bef7e07118863769049c2afbb9534e3c9b735f6ec877b826",
+        "size_cap_fallback": "838101ade99c1357d2bb14347746fa34bd1f0c4c8b8f1b6b1113fa652764cb95",
+        "size_cap_sweep": "4f6fcb1f9afcfc40f8e42f8af41e5e76f29addfaad1bf3a88d2c0150c701e197",
+        "tier_floors_off": "3a370c0591f4e57dfaaa9c343c5c0ea6297993e7f9cc03022a6523dafbed624f",
+        "tier_floors_off_every_cap": "59c4c97205c4cbe90705d3fe5667c9f83a27a8a144a6bc5409572ad02ece1d69",
+        "tier_floors_off_fallback": "c063f9523e3d2a3cb0c3a0d276b1a4556972f0a83d88fc68c04ba3d3e86c0303"
+      },
+      "previous_files": {
+        "off_cell_fails_without_fallback": {
+          "build/chunk-1.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-2.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-3.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-4.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805"
+        },
+        "price_movement": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
+          "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
+          "build/chunk-12.js": "203600f9bc8b45b59a232e34b3f53849d3f21c6c3ea748649364e0d85ee50d24",
+          "build/chunk-13.js": "6beb4d89ea4b852562c60577e2203b1fe226d7de5bf36d08b5c26d37fd7ae235",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
+          "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
+          "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
+          "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        },
+        "price_movement_cell_raises": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
+          "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
+          "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
+          "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
+          "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        },
+        "rebalance": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
+          "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
+          "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
+          "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
+          "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        },
+        "rebalance_cell_raises": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805"
+        },
+        "rebalance_until": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
+          "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
+          "build/chunk-12.js": "203600f9bc8b45b59a232e34b3f53849d3f21c6c3ea748649364e0d85ee50d24",
+          "build/chunk-13.js": "6beb4d89ea4b852562c60577e2203b1fe226d7de5bf36d08b5c26d37fd7ae235",
+          "build/chunk-14.js": "b535b4af36127994ab6ab3fc16793f220694365ad03fafea329a36995960d8a3",
+          "build/chunk-15.js": "ac86a78b1475cf577e499a3eaf11d88ba01beeb3770250439a44a9ff9ff7f154",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
+          "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
+          "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
+          "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        },
+        "rebalance_until_cell_raises": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
+          "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
+          "build/chunk-12.js": "203600f9bc8b45b59a232e34b3f53849d3f21c6c3ea748649364e0d85ee50d24",
+          "build/chunk-13.js": "6beb4d89ea4b852562c60577e2203b1fe226d7de5bf36d08b5c26d37fd7ae235",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
+          "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
+          "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
+          "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        },
+        "sell": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85"
+        },
+        "sell_and_every_view": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-10.js": "fc247ccb8ac48e67a59c0b0497d690e026608abb746577b58d605d9d01b02f77",
+          "build/chunk-11.js": "68fe1e75d2e826f0f9f7000f787241188d985e4cb8266758a6627f84df887d0a",
+          "build/chunk-12.js": "203600f9bc8b45b59a232e34b3f53849d3f21c6c3ea748649364e0d85ee50d24",
+          "build/chunk-13.js": "6beb4d89ea4b852562c60577e2203b1fe226d7de5bf36d08b5c26d37fd7ae235",
+          "build/chunk-14.js": "b535b4af36127994ab6ab3fc16793f220694365ad03fafea329a36995960d8a3",
+          "build/chunk-15.js": "ac86a78b1475cf577e499a3eaf11d88ba01beeb3770250439a44a9ff9ff7f154",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
+          "build/chunk-7.js": "e7186570f24a3d4c1d923f362d6651a285dac3799f554a29473c6bf529f17612",
+          "build/chunk-8.js": "dd02e8dad0351bd6e6a060a70bbcbf7f7e9b7238b4b11963e64f19264f315abd",
+          "build/chunk-9.js": "323b9c622d1d2db9cb2938c27342896d78dc41dd3aa311d475479ed02ea6abdf"
+        },
+        "sell_build_fails": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85"
+        },
+        "size_cap_fallback": {
+          "build/chunk-1.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-2.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85"
+        },
+        "size_cap_sweep": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85"
+        },
+        "tier_floors_off": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805"
+        },
+        "tier_floors_off_every_cap": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-6.js": "7a544fb10edbf9b7651ce3da06de2ccc9f810bef3ef494de26be1cee6f01b657",
+          "build/chunk-7.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805",
+          "build/chunk-8.js": "83adf1439cb02242395ef786cf1da9abb45b897e81a6b3b73df8263c5d6aea36"
+        },
+        "tier_floors_off_fallback": {
+          "build/chunk-1.js": "0016f90f736acc47229589310031d02c7b2975c98e2c40b1cdcc73c9d3ebb41a",
+          "build/chunk-2.js": "1ace51494c6d1f39a8791f6a131a0621c8e1abd69bef5b9a982c874ec30df866",
+          "build/chunk-3.js": "51e33d63d00b216e8df08c3cd1e3c5bc7221168a8a2b11a6388dcd86d0977ddf",
+          "build/chunk-4.js": "725d57f42d14982ff19f44e98ccb0614b7527d4e34d92dbc056398e000163a85",
+          "build/chunk-5.js": "721685c166b3cf28c8f66de15323c12525aa92510c0be85c05c8eeaf4508c2a8",
+          "build/chunk-6.js": "ff36b3c8a6cb585859e1216e2ad9b4f6a499f2be9b9e06be3c0a6454fc4a0805"
+        }
       }
     }
   ]
