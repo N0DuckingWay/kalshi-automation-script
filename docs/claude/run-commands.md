@@ -451,17 +451,20 @@ python3 -m kalshi_betting.backtest --no-category-k-sweep
 # disabled; backtest only — a live run sells only at its own saved sell_at level (--sell-at for one run), not at the dashboard's grid
 python3 -m kalshi_betting.backtest --no-sell-sweep
 
-# Backtest building the dashboard's Sell select in 4 worker processes (default: one less than
-# this machine's CPU count, at most config.DASHBOARD_SELL_MAX_WORKERS = 8; 1 runs it in the main
-# process). Each worker holds one spread band's entries, so memory grows with the count
-python3 -m kalshi_betting.backtest --sell-workers 4
+# Backtest simulating the dashboard's Rebalance, "Skip if closing within" and Sell menus in 4
+# worker processes. By default the count is the smallest of the CPU count less 2
+# (config.WORKER_SPARE_CORES), 8 (config.WORKER_MAX) and how many 1 GB workers fit in the memory
+# left after 4 GB for the system and 3.5 GB for the main process; the log names the count and what
+# limited it. 1 runs everything in the main process. The page is the same, byte for byte, at any
+# count. Also with --dashboard-only. --sell-workers is its old name (give one or the other)
+python3 -m kalshi_betting.backtest --workers 4
 
 # Rebuild backtest_dashboard.html without running the backtest again: every full run saves what
 # it hands the dashboard to backtest_sweep.pkl.gz in the repo root (gitignored) right after the
 # sweep, and this loads it, reads the T-bill yields again and builds the page with the same
 # arguments — no fetch, no Kalshi request. The page's lazy cells (size caps, Sell, Rebalance)
 # are still simulated while it is built, so it takes as long as the run's own
-# dashboard step. --sell-workers applies. The flags that shape a run (--start-date, --balance,
+# dashboard step. --workers applies. The flags that shape a run (--start-date, --balance,
 # --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep, the scheduled-close, stale-quote, volume-cap and "Skip if closing
 # within" flags, --no-pair-data, --pair-data-only and --no-models) are refused with it (exit 2).
