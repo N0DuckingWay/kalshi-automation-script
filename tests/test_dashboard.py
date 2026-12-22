@@ -19812,7 +19812,7 @@ class TestScenarioChunksAreFiles:
 
     def test_a_sell_build_that_fails_leaves_only_the_page_s_chunk_files(
             self, monkeypatch, tmp_path):
-        def fail(tasks, slots):
+        def fail(tasks, slots, **_kwargs):
             # A task that wrote a file and then the pool failed
             (tasks[0].out_dir / "chunk-9.js").write_text("x", encoding="utf-8")
             (tasks[0].out_dir / "left-over.js").write_text("x", encoding="utf-8")
@@ -19963,7 +19963,7 @@ class TestScenarioChunksAreFiles:
             self, monkeypatch, tmp_path):
         # The files a failed Sell build left cannot be deleted: a WARNING, and
         # the bar is still built (only the Sell select is lost)
-        def fail(tasks, slots):
+        def fail(tasks, slots, **_kwargs):
             (tasks[0].out_dir / "left-over.js").write_text("x", encoding="utf-8")
             raise RuntimeError("the pool could not start")
 
@@ -21502,7 +21502,7 @@ class TestCloseFailures:
         assert _cl_check_runs(data, chunks, sweep.close_sweep) == 3 * (12 + 6)
 
     def test_a_failed_sell_build_keeps_every_choice_s_files(self, monkeypatch, tmp_path):
-        def fail(tasks, slots):
+        def fail(tasks, slots, **_kwargs):
             raise RuntimeError("the pool could not start")
         monkeypatch.setattr(dashboard, "_run_sell_tasks", fail)
         sweep = _kc_sweep_sell(_kc_sweep_close(_kc_sweep_tiers()))

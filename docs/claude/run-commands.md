@@ -459,12 +459,18 @@ python3 -m kalshi_betting.backtest --no-sell-sweep
 # count. Also with --dashboard-only. --sell-workers is its old name (give one or the other)
 python3 -m kalshi_betting.backtest --workers 4
 
+# A page build that stopped partway (a crash, Ctrl-C, a restart): --dashboard-only goes on from the
+# cells it had finished, kept in backtest_dashboard_files/.kept-<run>-<code>/ (resume.py), when the
+# saved run and every module of the package are unchanged. --no-resume simulates them all again
+python3 -m kalshi_betting.backtest --dashboard-only
+python3 -m kalshi_betting.backtest --dashboard-only --no-resume
+
 # Rebuild backtest_dashboard.html without running the backtest again: every full run saves what
 # it hands the dashboard to backtest_sweep.pkl.gz in the repo root (gitignored) right after the
 # sweep, and this loads it, reads the T-bill yields again and builds the page with the same
 # arguments — no fetch, no Kalshi request. The page's lazy cells (size caps, Sell, Rebalance)
 # are still simulated while it is built, so it takes as long as the run's own
-# dashboard step. --workers applies. The flags that shape a run (--start-date, --balance,
+# dashboard step, less what a build of that run that stopped had finished. --workers applies. The flags that shape a run (--start-date, --balance,
 # --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep, the scheduled-close, stale-quote, volume-cap and "Skip if closing
 # within" flags, --no-pair-data, --pair-data-only and --no-models) are refused with it (exit 2).

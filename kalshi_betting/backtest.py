@@ -544,8 +544,9 @@ from .pair_db import (
 )
 from .pair_page import build_pair_page
 from .parallel import code_hashes, worker_count
+from .resume import KeptWork, open_kept
 from .step_log import log_free_disk, log_step
-from .treasury import load_risk_free_rates
+from .treasury import RiskFreeRates, load_risk_free_rates
 
 # Bytes in a MiB (mebibyte), for the pair database's size in the rebuild's
 # log line, in the unit the writer's own line and the peak memory use
@@ -1482,7 +1483,8 @@ def _dashboard_inputs(sweep: BacktestSweep, start_date: date, start: StartingBal
 
 
 def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, workers: int,
-                     remove_stale_k_table: bool = False) -> Path:
+                     remove_stale_k_table: bool = False,
+                     kept: KeptWork | None = None) -> Path:
     """
     Write the dashboard from a run's inputs: the one call a full run and a rebuild share.
 
@@ -1500,6 +1502,8 @@ def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, workers: int,
             per-category k table file is removed when this sweep holds no
             four runs to write in its place: True for a full run, False for
             a --dashboard-only rebuild. False (default) never removes it.
+        kept (KeptWork | None): Keyword-only. Where finished cells are kept in
+            case the build stops (_kept_work). None (default) keeps none.
 
     Returns:
         Path: The page written.
@@ -1516,7 +1520,7 @@ def _build_dashboard(inputs: Mapping[str, Any], *, risk_free, workers: int,
                               risk_free=risk_free, workers=workers,
                               balance_source=inputs["balance_source"],
                               period_end=inputs["period_end"],
-                              remove_stale_k_table=remove_stale_k_table)
+                              remove_stale_k_table=remove_stale_k_table, kept=kept)
 
 
 def _build_data_page(inputs: Mapping[str, Any], *, workers: int) -> None:
@@ -1629,7 +1633,7 @@ def _build_models_page(inputs: Mapping[str, Any], *, risk_free) -> None:
 
 def _build_pages(inputs: Mapping[str, Any], *, risk_free, workers: int,
                  data_page: bool, pairs_page: bool, models_page: bool,
-                 remove_stale_k_table: bool = False) -> None:
+                 remove_stale_k_table: bool = False, kept: KeptWork | None = None) -> None:
     """
     Write the backtest page and then, unless told not to, the Data, Pairs and Models pages: what a full run and a rebuild both end on.
 
@@ -1654,12 +1658,13 @@ def _build_pages(inputs: Mapping[str, Any], *, risk_free, workers: int,
             when this sweep holds no four runs to write in its place: main()
             passes True for a full run, _rebuild_dashboard False. False
             (default) never removes it.
+        kept (KeptWork | None): Keyword-only. As for _build_dashboard.
     """
     # The page and the files beside it; only a full run may remove an
     # earlier run's per-category k table file
     with log_step("building the results page, all steps"):
         _build_dashboard(inputs, risk_free=risk_free, workers=workers,
-                         remove_stale_k_table=remove_stale_k_table)
+                         remove_stale_k_table=remove_stale_k_table, kept=kept)
     if data_page:
         # After the backtest page, so a Data page that fails costs nothing above
         with log_step("building the Data page"):
@@ -1677,7 +1682,7 @@ def _build_pages(inputs: Mapping[str, Any], *, risk_free, workers: int,
 
 
 def _save_dashboard_inputs(path: Path, inputs: Mapping[str, Any],
-                           parts: Mapping[str, str] | None) -> None:
+                           parts: Mapping[str, str] | None) -> bool:
     """
     Save a run's dashboard inputs for --dashboard-only, never stopping the run.
 
@@ -1696,6 +1701,9 @@ def _save_dashboard_inputs(path: Path, inputs: Mapping[str, Any],
         parts (Mapping[str, str] | None): The simulator's per-module digests
             when the run started; None when they could not be computed, which
             saves nothing.
+
+    Returns:
+        bool: Whether the file at the path is now this run's.
     """
     tmp = path.with_name(path.name + ".tmp")
     logging.info("Saving this run's dashboard inputs to %s, for --dashboard-only", path)
@@ -1727,11 +1735,12 @@ def _save_dashboard_inputs(path: Path, inputs: Mapping[str, Any],
             "Could not save this run's dashboard inputs (%s): the page is still built, but "
             "--dashboard-only cannot rebuild it from this run, and any earlier run's saved "
             "file was removed since it no longer matches the page", api_error_summary(e))
-        return
+        return False
     logging.info(
         "Saved this run's dashboard inputs (%.1f MB in %.1f s): python3 -m "
         "kalshi_betting.backtest --dashboard-only rebuilds the page from them",
         path.stat().st_size / 1e6, time.perf_counter() - started)
+    return True
 
 
 def _read_header_line(handle) -> dict[str, Any]:
@@ -1950,6 +1959,44 @@ def _workers(requested: int | None) -> int:
     return count
 
 
+def _kept_work(*, wanted: bool, workers: int) -> tuple[KeptWork | None, RiskFreeRates]:
+    """
+    Open the folder that keeps this run's finished cells, and read the T-bill rates.
+
+    A page takes many hours to simulate. Each cell a worker process finishes
+    is kept, so when the build stops (a crash, a Ctrl-C, a restart)
+    --dashboard-only goes on from there. The rates come from the same folder
+    when an earlier build kept some: every result subtracts them.
+
+    Args:
+        wanted (bool): Keyword-only. False with --no-resume.
+        workers (int): Keyword-only. The worker processes; with 1 the main
+            process simulates every cell itself and keeps none.
+
+    Returns:
+        tuple[KeptWork | None, RiskFreeRates]: The folder, or None when
+            nothing is kept, and the rates.
+    """
+    # The run's saved file names the folder: --dashboard-only reads the same one
+    kept = (open_kept(PROJECT_ROOT, PROJECT_ROOT / BACKTEST_SWEEP_FILENAME)
+            if wanted and workers > 1 else None)
+    if kept is None:
+        # Never raises (falls back to the saved copy, then "unavailable"), but an
+        # unresponsive single-address host can cost about 4 minutes first
+        return None, load_risk_free_rates()
+    try:
+        rates = kept.rates(load_risk_free_rates)
+    except OSError:
+        logging.warning("Finished work cannot be kept for this page, so it could not be "
+                        "continued if it stopped", exc_info=True)
+        kept.close()
+        return None, load_risk_free_rates()
+    logging.info("Finished cells are kept in %s until the page is written. If this build "
+                 "stops, python3 -m kalshi_betting.backtest --dashboard-only goes on from "
+                 "there", kept.folder)
+    return kept, rates
+
+
 def _log_how_to_open() -> None:
     """Close a run, or a rebuild, by saying how to view the page and trade what it shows."""
     logging.info("Open the HTML file in a browser to view the interactive charts.")
@@ -1970,7 +2017,9 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     Rebuild the dashboard from the inputs the last full run saved (--dashboard-only).
 
     Fetches nothing and makes no Kalshi request: it loads the saved file,
-    reads the T-bill yields again (treasury.load_risk_free_rates) and calls
+    takes up what an earlier build of that run finished before it stopped,
+    unless --no-resume, with that build's T-bill yields (_kept_work; else
+    they are read again, treasury.load_risk_free_rates) and calls
     generate_dashboard as the run did, with this command's --workers,
     then rebuilds the Data page from the saved sweep and listing unless
     --no-eda, the Pairs page from the pair database as it is unless
@@ -2069,8 +2118,9 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
         category_k_sweep=not args.no_category_k_sweep, wait_sweep=not args.no_wait_sweep)
     if dropped:
         logging.info("Dashboard rebuilt without: %s", "; ".join(dropped))
-    # The T-bill yields, read again: never raises (see the full run's read)
-    risk_free = load_risk_free_rates()
+    # What an earlier build of this run finished before it stopped, and the
+    # T-bill yields: that build's, else read again
+    kept, risk_free = _kept_work(wanted=not args.no_resume, workers=workers)
     # The backtest page, then the Data page (unless --no-eda), the Pairs page
     # (unless --no-pair-page) and the Models page (unless --no-model-page), as
     # a full run ends. A rebuild rewrites the per-category k table file from
@@ -2079,7 +2129,7 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
     _build_pages({**inputs, "sweep": sweep}, risk_free=risk_free,
                  workers=workers, data_page=not args.no_eda,
                  pairs_page=not args.no_pair_page, models_page=not args.no_model_page,
-                 remove_stale_k_table=False)
+                 remove_stale_k_table=False, kept=kept)
     _log_how_to_open()
 
 
@@ -2347,6 +2397,12 @@ def _build_parser() -> argparse.ArgumentParser:
     workers.add_argument("--sell-workers", dest="workers", type=int, default=None,
                          metavar="N", help="The old name of --workers; give one or the other")
     parser.add_argument(
+        "--no-resume", action="store_true",
+        help="Simulate every cell of the dashboard's menus again, and keep none of them for "
+             "later. By default each finished cell is kept until the page is written, so when "
+             "a build stops, --dashboard-only goes on from there. Not used with --workers 1",
+    )
+    parser.add_argument(
         "--no-eda", action="store_true",
         help="Skip the Data page (eda_dashboard.html, the live dashboard's Data tab). By "
              "default it is rebuilt after the backtest page, also with --dashboard-only: the "
@@ -2420,7 +2476,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dashboard-only", action="store_true",
         help="Rebuild the dashboard from the inputs the last full run saved "
              f"({BACKTEST_SWEEP_FILENAME} in the repo root) instead of running the "
-             "backtest: no fetch and no Kalshi request. --workers, --no-eda, "
+             "backtest: no fetch and no Kalshi request. A build of that run that stopped "
+             "is taken up where it was (--no-resume starts again). --workers, --no-eda, "
              "--no-pair-page and --no-model-page apply, "
              "and each --no-*-sweep flag but --no-band-sweep drops its family from the "
              "saved run for a quicker page; the flags that shape a run are refused",
@@ -2913,7 +2970,8 @@ def main() -> None:
     inputs = _dashboard_inputs(result, start_date, start, series_categories,
                                datetime.now(UTC).date())
     with log_step("saving the run for a later rebuild"):
-        _save_dashboard_inputs(PROJECT_ROOT / BACKTEST_SWEEP_FILENAME, inputs, simulator_parts)
+        saved = _save_dashboard_inputs(PROJECT_ROOT / BACKTEST_SWEEP_FILENAME, inputs,
+                                       simulator_parts)
 
     # Everything below reports the PRIMARY point, so the summary block and the
     # dashboard's other six sections read exactly as they did before the sweep
@@ -2984,10 +3042,11 @@ def main() -> None:
     # Kalshi's own series category and tags for the Returns Decomposition
     # breakdown.
 
-    # The T-bill yields every Sharpe and Sortino on the page subtracts; never
-    # raises (falls back to the saved copy, then "unavailable"), but an
-    # unresponsive single-address host can cost about 4 minutes first
-    risk_free = load_risk_free_rates()
+    # Where each finished cell is kept in case the build stops, and the T-bill
+    # yields every Sharpe and Sortino on the page subtracts
+    # Only a run that was saved keeps anything: its file names the folder, and
+    # whatever file is there otherwise belongs to another run
+    kept, risk_free = _kept_work(wanted=not args.no_resume and saved, workers=workers)
     # The one call a rebuild from the saved inputs makes too: the backtest
     # page, then the Data page with this run's sweep and listing (--no-eda
     # skips it), then the Pairs page, which reads the database rebuilt above
@@ -2998,7 +3057,7 @@ def main() -> None:
     # whose table it writes in its place
     _build_pages(inputs, risk_free=risk_free, workers=workers,
                  data_page=not args.no_eda, pairs_page=not args.no_pair_page,
-                 models_page=not args.no_model_page, remove_stale_k_table=True)
+                 models_page=not args.no_model_page, remove_stale_k_table=True, kept=kept)
     _log_how_to_open()
 
 
