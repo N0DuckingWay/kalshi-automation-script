@@ -171,6 +171,7 @@ from kalshi_betting import (
     backtester,
     config,
     historical,
+    keep_awake,
     main,
     market_details,
     reporter,
@@ -694,7 +695,7 @@ class _NoKeepAwakeProcess:
 @pytest.fixture(autouse=True)
 def _no_keep_awake_process(monkeypatch):
     """
-    Replace main's Popen so no test starts caffeinate.
+    Replace main's and keep_awake's Popen so no test starts caffeinate.
 
     main.py imports Popen by name and starts nothing else, so this binding
     covers every process main.main() could start; a test of the keep-awake
@@ -706,6 +707,8 @@ def _no_keep_awake_process(monkeypatch):
         monkeypatch (pytest.MonkeyPatch): Restores the real Popen afterwards.
     """
     monkeypatch.setattr(main, "Popen", _NoKeepAwakeProcess)
+    # The backtest's own start of caffeinate (keep_awake.keep_mac_awake)
+    monkeypatch.setattr(keep_awake, "Popen", _NoKeepAwakeProcess)
 
 
 def make_k_table(k: float = 0.8, *, categories: tuple[str, ...] = ("Politics",),

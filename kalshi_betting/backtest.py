@@ -94,7 +94,10 @@ Dependencies:
     database through pair_db.open_read_only) from pair_page.py,
     build_model_page (the Models page, built last; this is the one module of
     the package that imports model_page, which reads the models' results the
-    sweep holds and never the models' files) from model_page.py, and
+    sweep holds and never the models' files) from model_page.py,
+    keep_mac_awake (started before anything is fetched) from keep_awake.py,
+    log_step and log_free_disk (each step's time, peak memory and free disk
+    space in the log) from step_log.py, and
     api_error_summary (the one-line reason a failed balance read, a failed
     save or load of the saved sweep file, or a failed rebuild of the pair
     database is reported with) from _http.py.
@@ -529,6 +532,7 @@ from .historical import (
     load_series_categories,
     load_series_fee_multipliers,
 )
+from .keep_awake import keep_mac_awake
 from .model_page import build_model_page
 from .pair_db import (
     PairDataError,
@@ -538,6 +542,7 @@ from .pair_db import (
     write_pair_data,
 )
 from .pair_page import build_pair_page
+from .step_log import log_free_disk, log_step
 from .treasury import load_risk_free_rates
 
 # Bytes in a MiB (mebibyte), for the pair database's size in the rebuild's
@@ -1650,19 +1655,23 @@ def _build_pages(inputs: Mapping[str, Any], *, risk_free, sell_workers: int,
     """
     # The page and the files beside it; only a full run may remove an
     # earlier run's per-category k table file
-    _build_dashboard(inputs, risk_free=risk_free, sell_workers=sell_workers,
-                     remove_stale_k_table=remove_stale_k_table)
+    with log_step("building the results page, all steps"):
+        _build_dashboard(inputs, risk_free=risk_free, sell_workers=sell_workers,
+                         remove_stale_k_table=remove_stale_k_table)
     if data_page:
         # After the backtest page, so a Data page that fails costs nothing above
-        _build_data_page(inputs, sell_workers=sell_workers)
+        with log_step("building the Data page"):
+            _build_data_page(inputs, sell_workers=sell_workers)
     if pairs_page:
         # After the Data page (which can take minutes on a first build), reading
         # the database the run rebuilt before its sweep, or the one already there
-        _build_pairs_page(k_reference=inputs["interval_discount"])
+        with log_step("building the Pairs page"):
+            _build_pairs_page(k_reference=inputs["interval_discount"])
     if models_page:
         # Last, after the Pairs page: it reads the model results the sweep
         # already holds, so what the pages before it did costs it nothing
-        _build_models_page(inputs, risk_free=risk_free)
+        with log_step("building the Models page"):
+            _build_models_page(inputs, risk_free=risk_free)
 
 
 def _save_dashboard_inputs(path: Path, inputs: Mapping[str, Any],
@@ -2025,6 +2034,9 @@ def _rebuild_dashboard(parser: argparse.ArgumentParser, args: argparse.Namespace
             "anyway.\n"))
 
     _configure_logging()
+    # A rebuild simulates most of what a full run does, so it takes hours too
+    keep_mac_awake()
+    log_free_disk()
     logging.info("Dashboard rebuild from %s: saved %s by a run that started %s (%.1f MB)",
                  path, header.get("saved_at"), header.get("start_date"),
                  path.stat().st_size / 1e6)
@@ -2569,6 +2581,9 @@ def main() -> None:
         parser.error(f"Invalid --start-date: {args.start_date!r}. Use YYYY-MM-DD format.")
 
     _configure_logging()
+    # Before anything is fetched: a run can take days, and sleep pauses it
+    keep_mac_awake()
+    log_free_disk()
     if args.pair_data_only:
         # Rebuild the pair database and stop: nothing below runs (exit 1,
         # with a message, when it was not rebuilt)
@@ -2813,11 +2828,12 @@ def main() -> None:
         logging.info("Pair database: not rebuilt this run (--no-pair-data); %s is left as "
                      "it was", config.PAIR_DATA_FILE)
         database = _DATABASE_LEFT
-    elif _refresh_pair_data(hist_client, live_client, series_categories=series_categories,
-                            use_cache=use_cache) is None:
-        database = _DATABASE_KEPT
     else:
-        database = _DATABASE_REBUILT
+        with log_step("rebuilding the pair database"):
+            refreshed = _refresh_pair_data(hist_client, live_client,
+                                           series_categories=series_categories,
+                                           use_cache=use_cache)
+        database = _DATABASE_KEPT if refreshed is None else _DATABASE_REBUILT
     # The models, trained on that database in a separate process (so their
     # memory is freed before the sweep) for the Models page's results: a
     # training run, or the one-line reason there is none. A failure is one
@@ -2828,64 +2844,67 @@ def main() -> None:
         logging.info("Models: not trained this run (--no-models)")
         model_run = None
     else:
-        model_run = _train_models(database=database)
-    result = run_backtest_sweep(
-        hist_client=hist_client,
-        live_client=live_client,
-        start_date=start_date,
-        initial_balance=start.dollars,
-        use_cache=use_cache,
-        max_horizon_days=args.max_horizon_days,
-        interval_discount=args.interval_discount,
-        sweep=not args.no_sweep,
-        same_event_ladders=args.same_event_ladders,
-        # Whether a market's close is read as a live run read it (None: config)
-        scheduled_close=args.scheduled_close,
-        # How recently each market's quote must have moved (None: config; False: off)
-        stale_quote_max_age=stale_quote_max_age,
-        # The share of the next day's volume a buy or sale may take (None: config; False: off)
-        max_volume_share=max_volume_share,
-        # "Skip if closing within": the fewest days from a checkpoint to both
-        # markets' close for a purchase (None: config; False: off)
-        buy_min_days_to_close=buy_min_days_to_close,
-        spread_band=spread_band,
-        band_sweep=band_sweep,
-        # The dashboard's "Tier floors: off" view: the band sweep's
-        # tier-bound bands simulated again with the tiers off (needs the grid)
-        tier_off_sweep=band_sweep,
-        cap_sweep=cap_sweep,
-        # The dashboard's Sell select, simulated lazily when the page is built
-        # (no simulation during the run)
-        sell_sweep=sell_sweep,
-        # ... and its Rebalance select, lazy the same way
-        rebalance_sweep=rebalance_sweep,
-        # ... with the Min. price movement select's minimums, part of that family
-        move_sweep=move_sweep,
-        # ... and its "Rebalance until" choices (simulated only when read)
-        maturity_sweep=maturity_sweep,
-        # ... and its other waits after a trade (simulated only when read)
-        wait_sweep=wait_sweep,
-        # The other "Skip if closing within" choices (simulated only when read)
-        close_sweep=close_sweep,
-        # Per-category k's table, four runs and forecast scores (simulated now)
-        category_k_sweep=category_k_sweep,
-        # ... each candidate of its tables filed by the listing read above
-        series_categories=series_categories,
-        # Every trade's order book is built from this table (None: top of book)
-        depth_model=depth_model,
-        # Each series' fee multiplier (carried only)
-        fee_multipliers=fee_multipliers,
-        # The training run (or why there is none; None with --no-models): the
-        # Models page's replays of each trained model and the saved settings
-        model_run=model_run,
-    )  # returns BacktestSweep — primary point, one point per swept k and the calibration, plus the band-sweep payload (scenarios, calibrations_by_band) and the tier-floors-off family (tier_off_scenarios, tier_off_calibrations_by_band) unless --no-band-sweep, the lazy size-cap sweeps (cap_sweep, and tier_off_cap_sweep with the band sweep) unless --no-cap-sweep, the lazy sell and Rebalance families (sell_sweep, rebalance_sweep) unless --no-sell-sweep / --no-rebalance-sweep, the lazy other "Skip if closing within" choices (close_sweep) unless --no-close-sweep, and per-category k's results (category_k) unless --no-category-k-sweep or no table could be built, and the Models page's results (models) unless --no-models
+        with log_step("training the models"):
+            model_run = _train_models(database=database)
+    with log_step("fetching the data and simulating the backtest"):
+        result = run_backtest_sweep(
+            hist_client=hist_client,
+            live_client=live_client,
+            start_date=start_date,
+            initial_balance=start.dollars,
+            use_cache=use_cache,
+            max_horizon_days=args.max_horizon_days,
+            interval_discount=args.interval_discount,
+            sweep=not args.no_sweep,
+            same_event_ladders=args.same_event_ladders,
+            # Whether a market's close is read as a live run read it (None: config)
+            scheduled_close=args.scheduled_close,
+            # How recently each market's quote must have moved (None: config; False: off)
+            stale_quote_max_age=stale_quote_max_age,
+            # The share of the next day's volume a buy or sale may take (None: config; False: off)
+            max_volume_share=max_volume_share,
+            # "Skip if closing within": the fewest days from a checkpoint to both
+            # markets' close for a purchase (None: config; False: off)
+            buy_min_days_to_close=buy_min_days_to_close,
+            spread_band=spread_band,
+            band_sweep=band_sweep,
+            # The dashboard's "Tier floors: off" view: the band sweep's
+            # tier-bound bands simulated again with the tiers off (needs the grid)
+            tier_off_sweep=band_sweep,
+            cap_sweep=cap_sweep,
+            # The dashboard's Sell select, simulated lazily when the page is built
+            # (no simulation during the run)
+            sell_sweep=sell_sweep,
+            # ... and its Rebalance select, lazy the same way
+            rebalance_sweep=rebalance_sweep,
+            # ... with the Min. price movement select's minimums, part of that family
+            move_sweep=move_sweep,
+            # ... and its "Rebalance until" choices (simulated only when read)
+            maturity_sweep=maturity_sweep,
+            # ... and its other waits after a trade (simulated only when read)
+            wait_sweep=wait_sweep,
+            # The other "Skip if closing within" choices (simulated only when read)
+            close_sweep=close_sweep,
+            # Per-category k's table, four runs and forecast scores (simulated now)
+            category_k_sweep=category_k_sweep,
+            # ... each candidate of its tables filed by the listing read above
+            series_categories=series_categories,
+            # Every trade's order book is built from this table (None: top of book)
+            depth_model=depth_model,
+            # Each series' fee multiplier (carried only)
+            fee_multipliers=fee_multipliers,
+            # The training run (or why there is none; None with --no-models): the
+            # Models page's replays of each trained model and the saved settings
+            model_run=model_run,
+        )  # returns BacktestSweep — primary point, one point per swept k and the calibration, plus the band-sweep payload (scenarios, calibrations_by_band) and the tier-floors-off family (tier_off_scenarios, tier_off_calibrations_by_band) unless --no-band-sweep, the lazy size-cap sweeps (cap_sweep, and tier_off_cap_sweep with the band sweep) unless --no-cap-sweep, the lazy sell and Rebalance families (sell_sweep, rebalance_sweep) unless --no-sell-sweep / --no-rebalance-sweep, the lazy other "Skip if closing within" choices (close_sweep) unless --no-close-sweep, and per-category k's results (category_k) unless --no-category-k-sweep or no table could be built, and the Models page's results (models) unless --no-models
     # What the dashboard is handed, saved before the page is built, so
     # --dashboard-only can rebuild the page (or finish a build that stopped)
     # without running the backtest again. period_end is the window's last day,
     # read now so the page and any later rebuild name the same day
     inputs = _dashboard_inputs(result, start_date, start, series_categories,
                                datetime.now(UTC).date())
-    _save_dashboard_inputs(PROJECT_ROOT / BACKTEST_SWEEP_FILENAME, inputs, simulator_parts)
+    with log_step("saving the run for a later rebuild"):
+        _save_dashboard_inputs(PROJECT_ROOT / BACKTEST_SWEEP_FILENAME, inputs, simulator_parts)
 
     # Everything below reports the PRIMARY point, so the summary block and the
     # dashboard's other six sections read exactly as they did before the sweep

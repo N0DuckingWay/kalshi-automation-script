@@ -438,6 +438,8 @@ Purpose:
     Exclude menus list the same ones.
 
 Dependencies:
+    Imports log_step (each step's time, peak memory and free disk space in
+    the log) from step_log.py.
     Imports PAGE_BACKTEST, terms_link_html and terms_section_html from
     glossary.py (the Terms link and section), BacktestSweep, BacktestTrade, CorpusProvenance (historical.py's,
     re-exported by backtester.py), IntervalCalibration, OutcomeLabelCoverage
@@ -933,6 +935,7 @@ from .config import (
 from .glossary import PAGE_BACKTEST, terms_link_html, terms_section_html
 from .historical import series_labels as _series_labels
 from .scanner import leg_sides
+from .step_log import log_step
 from .treasury import SOURCE_CACHE, RiskFreeRates, day_numbers
 
 # ─── Metric computation ───────────────────────────────────────────────────────
@@ -11921,12 +11924,14 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
             "Skip if closing within"
             choice that could not be read to the end.
     """
-    error = _walk_cells(source, visitors, axis_end)
+    with log_step("the size caps with the tier floors on"):
+        error = _walk_cells(source, visitors, axis_end)
     if error is not None:
         return error, source
     off_takers = [visit for visit in visitors if hasattr(visit, "off")]
     if source.tier_binds is not None and off_takers:
-        error = _walk_off_cells(source, off_takers, axis_end)
+        with log_step("the size caps with the tier floors off"):
+            error = _walk_off_cells(source, off_takers, axis_end)
         if error is not None:
             if source.off_fallback is None:
                 return error, source
@@ -11958,7 +11963,8 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     # The grid without the "Rebalance until" choices (or the waits): no reader, no counts
     no_choices = {"maturity_days": (), "maturity_cell": None, "maturity_stats": {}, **no_waits}
     if source.rebalance_cell is not None and rebalance_takers:
-        error = _walk_rebalance_cells(source, rebalance_takers, axis_end, records)
+        with log_step("Rebalance"):
+            error = _walk_rebalance_cells(source, rebalance_takers, axis_end, records)
         if error is not None:
             # Costs the Rebalance view alone; the minimum price movements and
             # the "Rebalance until" choices are part of that view and go with it
@@ -11978,7 +11984,8 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     # none to read)
     moved = source.move_cell is None
     if source.rebalance_cell is not None and source.move_cell is not None and move_takers:
-        error = _walk_move_cells(source, move_takers, axis_end, records)
+        with log_step("Min. price movement"):
+            error = _walk_move_cells(source, move_takers, axis_end, records)
         if error is not None:
             # Costs the Min. price movement view, and the "Rebalance until"
             # choices that start from its runs: Rebalance keeps what it built
@@ -12004,7 +12011,8 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     chosen = False
     if (source.rebalance_cell is not None and source.maturity_cell is not None and moved
             and maturity_takers):
-        error = _walk_maturity_cells(source, maturity_takers, axis_end, records)
+        with log_step('"Rebalance until"'):
+            error = _walk_maturity_cells(source, maturity_takers, axis_end, records)
         if error is None:
             # Read to the end, unless every taker failed and the rest was left unread
             chosen = not all(getattr(visit, "failed", False) for visit in maturity_takers)
@@ -12029,7 +12037,8 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
     waited = False
     if (source.rebalance_cell is not None and source.wait_cell is not None and moved
             and (chosen or not had_choices) and wait_takers):
-        error = _walk_wait_cells(source, wait_takers, axis_end, records)
+        with log_step("Wait after a trade"):
+            error = _walk_wait_cells(source, wait_takers, axis_end, records)
         if error is None:
             # Read to the end, unless every taker failed and the rest was left unread
             waited = not all(getattr(visit, "failed", False) for visit in wait_takers)
@@ -12056,7 +12065,8 @@ def _walk_once(source: _GridSource, visitors: list, axis_end: pd.Timestamp | Non
                         if hasattr(visit, "close") and not getattr(visit, "failed", False)]
         read = False
         if close_takers:
-            error = _walk_close_cells(source, close_takers, axis_end, days)
+            with log_step(_close_choice_text(days)):
+                error = _walk_close_cells(source, close_takers, axis_end, days)
             if error is None:
                 # Read to the end, unless every taker failed and the rest was left unread
                 read = not all(getattr(visit, "failed", False) for visit in close_takers)
@@ -22919,10 +22929,12 @@ def generate_dashboard(
                 # bar shows with Rebalance no, in worker processes;
                 # a failure costs the Sell select alone
                 try:
-                    sell_grid = _build_sell_grid(
-                        source, chunker, start_date=start_date,
-                        initial_balance=initial_balance, series_categories=series_categories,
-                        risk_free=risk_free, folder=build_folder, workers=sell_workers)
+                    with log_step("Sell and Min. days to maturity"):
+                        sell_grid = _build_sell_grid(
+                            source, chunker, start_date=start_date,
+                            initial_balance=initial_balance,
+                            series_categories=series_categories,
+                            risk_free=risk_free, folder=build_folder, workers=sell_workers)
                 except Exception:
                     logging.warning("The Sell select could not be built; it stays disabled",
                                     exc_info=True)
