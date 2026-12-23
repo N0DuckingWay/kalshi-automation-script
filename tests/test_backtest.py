@@ -439,6 +439,43 @@ def _option_help(monkeypatch, capsys, option: str, next_option: str) -> str:
     return listed.split(f" {option} ", 1)[1].split(f" {next_option} ", 1)[0]
 
 
+class TestRankByArgument:
+    """--rank-by names what every simulation ranks each day's pairs by."""
+
+    def test_default(self, cli, monkeypatch):
+        _run(monkeypatch)
+        assert cli["sweep_kwargs"]["rank_by"] == config.RANK_BY_DEFAULT
+
+    @pytest.mark.parametrize("choice", ["expected", "win-profit"])
+    def test_the_choice_is_passed_on(self, cli, monkeypatch, choice):
+        assert choice in config.RANK_BY_CHOICES
+        _run(monkeypatch, "--rank-by", choice)
+        assert cli["sweep_kwargs"]["rank_by"] == choice
+
+    @pytest.mark.parametrize("argv, named", [
+        ((), config.RANK_BY_DEFAULT), (("--rank-by", "expected"), "expected"),
+        (("--rank-by", "win-profit"), "win-profit")])
+    def test_the_config_line_names_it(self, cli, monkeypatch, caplog, argv, named):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, *argv)
+        (line,) = [r.getMessage() for r in caplog.records
+                   if r.getMessage().startswith("Backtest config:")]
+        assert f" | rank by={named} | fills=" in line
+
+    @pytest.mark.parametrize("argv", [(), ("--rank-by", "win-profit"), ("--no-models",)])
+    def test_every_run_compares_the_two_on_the_saved_settings(self, cli, monkeypatch, argv):
+        # Whatever this run ranks by, and with no trained model too
+        _run(monkeypatch, *argv)
+        assert cli["sweep_kwargs"]["compare_rankings"] is True
+        assert cli["sweep_kwargs"]["measure_k_by_days"] is True
+
+    @pytest.mark.parametrize("bad", ["widest", "Expected", ""])
+    def test_any_other_word_is_refused(self, cli, monkeypatch, bad):
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--rank-by", bad)
+        assert exc.value.code == 2 and "sweep_kwargs" not in cli
+
+
 class TestIntervalDiscountArgument:
     """--interval-discount is optional, range-checked, and passed through."""
 
@@ -3775,6 +3812,7 @@ class TestDashboardOnly:
                                         "before the other closing choices",
                                         "before daily rebalancing", "before per-category k",
                                         "before exact payout times", "before the saved model",
+                                        "before the pair ranking",
                                         "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
@@ -3835,6 +3873,12 @@ class TestDashboardOnly:
             # its quotes held weekly checkpoints alone and nothing held the
             # wait after a trade
             _rewrite_header(path, format="backtest-sweep-v9")
+        elif damage == "before the pair ranking":
+            # The format a run saved before the sweep, its points and its
+            # lazy families named what they ranked pairs by, so its families
+            # would simulate under this code's default beside results made
+            # under the old ranking
+            _rewrite_header(path, format="backtest-sweep-v13")
         else:
             _rewrite_header(path, fingerprint_parts=None)
         with pytest.raises(SystemExit) as exc:
@@ -3847,7 +3891,8 @@ class TestDashboardOnly:
                       "before until choices", "before the same-title removal",
                       "before skip if closing within", "before the other closing choices",
                       "before daily rebalancing", "before per-category k",
-                      "before exact payout times", "before the saved model"):
+                      "before exact payout times", "before the saved model",
+                      "before the pair ranking"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
@@ -3856,10 +3901,11 @@ class TestDashboardOnly:
                    "before daily rebalancing": "v9",
                    "before per-category k": "v10",
                    "before exact payout times": "v11",
-                   "before the saved model": "v12"}[damage]
+                   "before the saved model": "v12",
+                   "before the pair ranking": "v13"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v13"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v14"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])
@@ -3925,7 +3971,7 @@ class TestDashboardOnly:
         ["--spread-max", "0.9"], ["--no-band-sweep"],
         ["--buy-min-days-to-close", "3"], ["--buy-min-days-to-close", "0"],
         ["--no-buy-min-days-to-close"], ["--no-pair-data"], ["--pair-data-only"],
-        ["--no-models"],
+        ["--no-models"], ["--rank-by", "expected"], ["--rank-by", "win-profit"],
     ])
     def test_a_flag_that_shapes_a_run_is_refused(self, rebuild, monkeypatch, capsys, argv):
         with pytest.raises(SystemExit) as exc:

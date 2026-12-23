@@ -29,11 +29,14 @@ Purpose:
         new form; with none saved, the seed values,
         config.LIVE_DEFAULTS_SEED); with fields in its address (from a link,
         --seed, or its own dropdown bar) it proposes those. At its top, a
-        bar of sixteen controls, the backtest page's filter bar's in that
-        bar's order and words, shows the proposal: first model mode's two
-        dropdowns, Model based trading and Model (whether to trade at a
-        trained model's forecast of the chance a pair pays, in place of k,
-        and which model file), then the other fourteen;
+        bar of eighteen controls, the backtest page's filter bar's in that
+        bar's order and words, Pair choice (which that bar has not, since
+        a backtest always weighs every pair) and K by days (which it has not
+        either, since a backtest measures its own values), shows the
+        proposal: first
+        model mode's two dropdowns, Model based trading and Model (whether
+        to trade at a trained model's forecast of the chance a pair pays, in
+        place of k, and which model file), then the other sixteen;
         choosing another value shows the page again proposing it, and
         nothing is written on the way. Under the bar it shows the live
         defaults in force beside the proposed ones with every change
@@ -44,7 +47,8 @@ Purpose:
         whole size cap; turning it off keeps the values it held fixed), and,
         when the proposal turns per-category k on or changes its table, that
         table whole: a k for each Kalshi category in each band of mid
-        spread; with model mode on, the model to trade with, and how it
+        spread; with K by days on, its values beside the set k; with model
+        mode on, the model to trade with, and how it
         scored when tested month by month. It offers three buttons, always in this order: Dry run
         (runs the live bot with the proposed settings but sends no orders,
         and saves nothing), Confirm and save (writes the proposal, or, when
@@ -94,7 +98,7 @@ Purpose:
     or press its buttons.
 
     Each run is its own `python -m kalshi_betting.main --mode prod` process,
-    started with all fifteen toggles as explicit flags (config.live_settings_argv)
+    started with all seventeen toggles as explicit flags (config.live_settings_argv)
     so it trades exactly what its page showed, in a new session (so Ctrl-C on
     this server, or closing its terminal, never reaches it), from
     config.PROJECT_ROOT, writing everything it prints to its own folder under
@@ -253,7 +257,7 @@ Notes:
     would be taken); picking Yes makes the bar script set every toggle model
     mode holds fixed to its fixed value, and the page for it offers each of
     those toggles that value alone and k its own, while the size cap, the
-    four rebalance settings and both exclusions stay free. The dropdown
+    pair choice, the four rebalance settings and both exclusions stay free. The dropdown
     bar's Per-category k menu
     offers No, Yes (the saved table, or with none saved the proposal's own
     or else the backtest's latest) and Yes (new table)
@@ -263,7 +267,18 @@ Notes:
     picking a table makes the bar script set every toggle the table
     holds fixed to its fixed value and untick every excluded name, and the
     page for it offers each of those toggles that value alone, and k, the
-    size cap and the wait after a trade their own. A link may name several
+    size cap and the wait after a trade their own. K by days (its k_by_days
+    field: a k for each group of days between a pair's two deadlines) is
+    named the same way, as off or by its values' digest, which the server
+    turns back into the saved values or the backtest's latest
+    (config.read_k_by_days_file, read afresh for each request); its menu
+    offers No, Yes and Yes (new values), each set of values only when a save
+    of it would be taken, which needs Pair choice at "Highest expected
+    return" and the settings the values were measured with. While it is on,
+    the page offers those settings, Pair choice and k their own value alone,
+    and neither per-category k nor a model, so a held setting is changed only
+    after No is picked. A link that leaves the field out keeps the saved
+    choice, and may then move none of what it needs. A link may name several
     categories and several tags to exclude (an exclude_category or
     exclude_tag field given more than once, at most
     config.DEFAULTS_SERVER_MAX_FILTER_NAMES of each, no name twice; a second
@@ -354,6 +369,7 @@ from .config import (
     BACKTEST_FILTER_NAMES_MAX_BYTES,
     BUY_MIN_DAYS_TO_CLOSE_CHOICES,
     CATEGORY_K_FIXED_TOGGLES,
+    DEADLINE_GAP_GROUPS,
     DEFAULTS_SERVER_CHECKOUT_MAX_BYTES,
     DEFAULTS_SERVER_CHECKOUT_TIMEOUT_SECONDS,
     DEFAULTS_SERVER_CONFIRM_ARM_MS,
@@ -377,6 +393,8 @@ from .config import (
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
     INTERVAL_DISCOUNT_SWEEP,
+    K_BY_DAYS_FILENAME,
+    K_BY_DAYS_LABEL,
     K_TABLE_DIGEST_HEX_DIGITS,
     K_TABLE_FILENAME,
     LIVE_DASHBOARD_ORIGINS,
@@ -389,6 +407,9 @@ from .config import (
     MODEL_FIXED_TOGGLES,
     MODEL_KINDS,
     MODEL_NAMES,
+    PAIR_CHOICE_EXPECTED,
+    PAIR_CHOICE_LABELS,
+    PAIR_CHOICES,
     REBALANCE_MATURITY_DAYS,
     REBALANCE_WAIT_DAYS_CHOICES,
     SALE_KIND_KELLY_TRIM,
@@ -399,7 +420,9 @@ from .config import (
     TAG_SCOPE_SEPARATOR,
     TAKE_PROFIT_LEVELS,
     TAKE_PROFIT_MIN_DAYS,
+    KByDays,
     KCell,
+    KDaysGroup,
     KTable,
     LiveDefaultsError,
     LiveDefaultsOutdated,
@@ -410,6 +433,7 @@ from .config import (
     count_text,
     describe_live_settings,
     filter_name_refusal,
+    gap_group_label,
     k_band_label,
     live_defaults_source,
     live_rule_warnings,
@@ -417,6 +441,7 @@ from .config import (
     live_settings_argv,
     live_settings_changes,
     live_toggle_values,
+    read_k_by_days_file,
     read_k_table_file,
     read_saved_live_defaults,
     rebalance_change_warnings,
@@ -428,14 +453,16 @@ from .config import (
 # the POST body; the signed text is built from exactly these, as raw strings.
 # category_k (per-category k) comes first, as its menu does in the dropdown
 # bar: "off", or the digest of the per-category k table to use
-# (config.KTable.digest), which _proposal turns back into that table. model
+# (config.KTable.digest), which _proposal turns back into that table;
+# k_by_days (K by days) is "off" or its values' digest (config.KByDays.digest)
+# the same way. model
 # (model mode) follows it, since both choose what prices a pair: "off", or the
 # fingerprint of the model file to trade with (config.ModelPin.digest, the
 # file's SHA-256), which _proposal turns back into that file's pin
 _FIELDS = ("category_k", "model", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
            "rebalance", "min_price_move", "rebalance_min_days_to_maturity",
            "rebalance_wait_days", "sell_at", "sell_min_days", "buy_min_days_to_close",
-           "exclude_category", "exclude_tag", "source")
+           "pair_choice", "k_by_days", "exclude_category", "exclude_tag", "source")
 # The fields a link built by an older version could carry, in the order the
 # changes came: add_to_held_pairs, trim_to_kelly and trim_min_rise, which
 # rebalance and min_price_move replaced; category (a category to trade), which
@@ -449,13 +476,13 @@ _RETIRED_FIELDS = ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise", "categ
 _REQUIRED = ("tier_floors", "spread_min", "spread_max", "k", "size_cap")
 # The fields a request may give more than once: one per excluded category or tag named
 _REPEATABLE = ("exclude_category", "exclude_tag")
-# The largest number of fields a query or form may hold: the fifteen of its
-# seventeen fields given once (the two name lists, exclude_category and
+# The largest number of fields a query or form may hold: the seventeen of its
+# nineteen fields given once (the two name lists, exclude_category and
 # exclude_tag, are counted below), the fingerprint, nonce, token, action,
 # acknowledgement and the model file name a page in model mode signs
 # (model_file), with one to spare, plus the most categories and tags a link
 # may name; more is refused unread
-_MAX_FIELDS = 22 + 2 * DEFAULTS_SERVER_MAX_FILTER_NAMES
+_MAX_FIELDS = 24 + 2 * DEFAULTS_SERVER_MAX_FILTER_NAMES
 # A plain decimal number in ASCII digits: no underscores, spaces, digits of
 # other scripts, "nan" or "inf"
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", re.ASCII)
@@ -465,8 +492,9 @@ _WHOLE_NUMBER = re.compile(r"\d{1,6}", re.ASCII)
 # model file's fingerprint (config.ModelPin.digest), as the model field spells
 # it, is one too
 _HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
-# A per-category k table's digest as the category_k field spells it: exactly
-# as many lower-case hex digits as config.KTable.digest gives
+# A per-category k table's digest as the category_k field spells it, or that
+# of the K by days values as the k_by_days field does: exactly as many
+# lower-case hex digits as config.KTable.digest and config.KByDays.digest give
 _TABLE_DIGEST = re.compile(rf"[0-9a-f]{{{K_TABLE_DIGEST_HEX_DIGITS}}}", re.ASCII)
 # A page's one-time nonce: 32 lower-case hex digits
 _HEX32 = re.compile(r"[0-9a-f]{32}", re.ASCII)
@@ -625,16 +653,19 @@ def _query_value(name: str, value: object) -> str:
     closing within" days as off, a minimum of days, "Skip if closing within"
     days and the wait after a trade as their digits, per-category k as off or
     its table's digest (config.KTable.digest, which _proposal turns back into
-    the table), model mode as off or the pinned file's fingerprint
+    the table), K by days the same way (config.KByDays.digest), model mode as off or the pinned file's fingerprint
     (config.ModelPin.digest, its 64 hex digits, which _proposal turns back
-    into the pin), and every other number as its repr (the exact float).
+    into the pin), the pair choice as its own word (one of
+    config.PAIR_CHOICES), and every other number as its repr (the exact
+    float).
 
     Args:
         name (str): A proposal field's name (one of _FIELDS, but for
             exclude_category, exclude_tag and source).
         value (object): Its value, as LiveSettings holds it (spread_min and
             spread_max are the band's two ends, k is interval_discount,
-            category_k is a KTable or None, model a ModelPin or None).
+            category_k is a KTable or None, k_by_days a KByDays or None,
+            model a ModelPin or None).
 
     Returns:
         str: The field's value in the query.
@@ -645,9 +676,9 @@ def _query_value(name: str, value: object) -> str:
         return str(value or 0)
     if value is None:
         return "off"
-    if name in ("category_k", "model"):
+    if name in ("category_k", "k_by_days", "model"):
         return value.digest
-    if name in ("sell_min_days", "buy_min_days_to_close", "rebalance_wait_days"):
+    if name in ("sell_min_days", "buy_min_days_to_close", "rebalance_wait_days", "pair_choice"):
         return str(value)
     return repr(value)
 
@@ -682,13 +713,14 @@ _HELD_FIELDS = {
 }
 
 # The dropdowns model mode holds fixed (config.MODEL_FIXED_TOGGLES: per-category
-# k off, tier floors off, the spread band 0-1, no "Skip if closing within", no
+# k and K by days off, tier floors off, the spread band 0-1, no "Skip if
+# closing within", no
 # sell level and so no minimum of days for it), by the name the bar gives each
 # (the Spread band by its id), with the fixed value as the query spells it. The
 # bar script sets each to this value whenever Model based trading reads Yes, so
 # the bar never asks for a model with any other value, which the server would
-# refuse. k, the size cap, the four rebalance dropdowns and both Exclude menus
-# are not here: model mode leaves them as picked
+# refuse. k, the size cap, the pair choice, the four rebalance dropdowns and
+# both Exclude menus are not here: model mode leaves them as picked
 _MODEL_HELD_FIELDS = {
     "tb-band": _band_value(MODEL_FIXED_TOGGLES["spread_band"]),
     **{name: _query_value(name, value) for name, value in MODEL_FIXED_TOGGLES.items()
@@ -703,9 +735,9 @@ _MODEL_HELD_FIELDS = {
 # no field of its own): at Yes it copies the Model menu's choice (tb-model, the
 # chosen file's fingerprint; it too sends no field) into the hidden model field
 # the server reads, and sets each dropdown model mode holds fixed to its fixed
-# value (_MODEL_HELD_FIELDS, written into the script as JSON; Per-category k to
-# No among them), leaving k, the size cap, the four rebalance dropdowns and
-# every Exclude tick as they are; at No it sets the model field to off. Then,
+# value (_MODEL_HELD_FIELDS, written into the script as JSON; Per-category k and
+# K by days to No among them), leaving k, the size cap, the pair choice, the four rebalance
+# dropdowns and every Exclude tick as they are; at No it sets the model field to off. Then,
 # while its Per-category k menu reads anything but No (a table's
 # digest), it sets each dropdown a table holds fixed to its fixed value
 # (_HELD_FIELDS, written into the script as JSON) and unticks every box of
@@ -869,6 +901,12 @@ _TABLE_GONE_BANNER = ("The per-category k table asked for ({detail}) is no longe
                       "The page below proposes the saved live defaults as they are instead "
                       "(the seed values when none are saved).")
 
+# The same banner for K by days values that are gone (_DaysGone)
+_DAYS_GONE_BANNER = (f"The {K_BY_DAYS_LABEL} values asked for ({{detail}}) are no longer saved, "
+                     "nor the backtest's latest: another save or a new backtest replaced them. "
+                     "The page below proposes the saved live defaults as they are instead "
+                     "(the seed values when none are saved).")
+
 # The banner shown in place of a proposal whose model file is not in the
 # models folder's list: {detail} is _ModelGone.detail (the field and the first
 # 8 digits of its fingerprint). The page under it proposes what the trading
@@ -908,6 +946,7 @@ _BAR_CATEGORY_K_LABEL = "Per-category k"
 _BAR_BAND_LABEL = "Spread band"
 _BAR_SELECT_LABELS = (("tier_floors", "Tier floors"), ("k", "k"), ("size_cap", "Size cap"),
                       ("buy_min_days_to_close", "Skip if closing within"),
+                      ("pair_choice", "Pair choice"),
                       ("rebalance", "Rebalance"), ("min_price_move", "Min. price movement"),
                       ("rebalance_min_days_to_maturity", "Rebalance until"),
                       ("rebalance_wait_days", "Wait after a trade"),
@@ -948,17 +987,45 @@ _CATEGORY_K_SAVE_REFUSED = "the live defaults could not be saved with it ({refus
 # holds and why (each held one offers its one value), and that it excludes
 # nothing
 _CATEGORY_K_HELD_NOTE = (
-    "Spread band, Tier floors, Skip if closing within, Min. price movement, Sell and "
-    "Min. days to maturity are held while per-category k is on, at the values its table "
+    "Spread band, Tier floors, Skip if closing within, K by days, Min. price movement, Sell "
+    "and Min. days to maturity are held while per-category k is on, at the values its table "
     "needs, and nothing is excluded. k is kept but not used: each pair gets its own k from "
     "the table. Size cap still caps each trade, and Wait after a trade still applies, each at "
-    "the value picked before. Rebalance and Rebalance until stay free. "
+    "the value picked before. Pair choice, Rebalance and Rebalance until stay free. "
     "Pick No to change the others.")
 # The sentence that note ends with when Model based trading offers Yes: picking
 # it turns per-category k off (the bar script sets Per-category k to No)
 _CATEGORY_K_HELD_MODEL = "Yes under Model based trading turns per-category k off."
 # What each Exclude menu says in place of its boxes while per-category k is on
 _CATEGORY_K_NOTHING_EXCLUDED = "Nothing is excluded while per-category k is on."
+
+# The K by days menu's three choices, as the Per-category k menu's: off; on,
+# with the saved values (with none saved, the backtest's latest); and on, with
+# the backtest's latest where they differ from the saved ones
+_K_BY_DAYS_NO = "No"
+_K_BY_DAYS_YES = "Yes"
+_K_BY_DAYS_NEW = "Yes (new values)"
+# The grey note beside the K by days menu when a choice is not offered
+# ({choice}), and why ({why}): one of the five reasons below
+_K_BY_DAYS_NOT_OFFERED = K_BY_DAYS_LABEL + ": {choice} is not offered: {why}."
+_K_BY_DAYS_NO_VALUES = (f"no measured values yet (a full backtest writes {K_BY_DAYS_FILENAME} "
+                        "beside its page when it can measure them)")
+_K_BY_DAYS_FILE_REFUSED = "the backtest's file of them cannot be used ({refusal})"
+_K_BY_DAYS_PAIR_CHOICE = ("it needs Pair choice at "
+                          f"“{PAIR_CHOICE_LABELS[PAIR_CHOICE_EXPECTED]}”")
+_K_BY_DAYS_OTHER_RULES = ("its values were measured under other settings ({rules}): put those "
+                          "back, or run a full backtest for new values")
+_K_BY_DAYS_SAVE_REFUSED = "the live defaults could not be saved with it ({refusal})"
+# The grey note beside the K by days menu while it is on: which menus it holds
+# and why (each held one offers its one value), and how to change one
+_K_BY_DAYS_HELD_NOTE = (
+    "Spread band, Tier floors, Skip if closing within, Pair choice and both Exclude menus are "
+    f"held while {K_BY_DAYS_LABEL} is on, at the values it was measured with, and Per-category "
+    "k and Model based trading stay off. k is kept but not used: each pair gets the k of the "
+    "days between its deadlines. Every other menu stays free. To change a held one, pick No "
+    "first; new values for it need a full backtest.")
+# What each Exclude menu says while K by days holds it
+_K_BY_DAYS_EXCLUDED_NOTE = f"Held while {K_BY_DAYS_LABEL} is on."
 
 # The bar's two model mode dropdowns, first on the bar as on the backtest
 # page's filter bar, in that bar's words: "Model based trading" (No or Yes: size, add to and trim
@@ -1002,11 +1069,11 @@ _MODEL_SAME_AS_SAVED = ("the saved model has the same contents (fingerprint {pre
 # The grey note beside the two switches while model mode is on: which menus it
 # holds (each offers its one value) and why, and which stay as picked
 _MODEL_HELD_NOTE = (
-    "Per-category k, Spread band, Tier floors, Skip if closing within, Sell and Min. days to "
-    "maturity are held while model-based trading is on, at the values it needs: the model's "
+    "Per-category k, Spread band, Tier floors, Skip if closing within, K by days, Sell and "
+    "Min. days to maturity are held while model-based trading is on, at the values it needs: the model's "
     "forecast of the chance a pair pays replaces k and those settings. k is kept but not "
-    "used. Size cap, Rebalance, Min. price movement, Rebalance until, Wait after a trade and "
-    "both Exclude menus stay as you pick them. Pick No to change the held ones.")
+    "used. Size cap, Pair choice, Rebalance, Min. price movement, Rebalance until, Wait after "
+    "a trade and both Exclude menus stay as you pick them. Pick No to change the held ones.")
 
 # The confirmation page's view of a per-category k table that a proposal turns
 # on, or puts in place of the saved one (_k_table_html): its heading, the line
@@ -1046,6 +1113,26 @@ _K_OFF_HELD = ("per-category k goes off, but these settings keep the values it h
 _K_ON_MOVE = ("{label} goes from {before} to {after} (per-category k holds it there), so "
               "with Rebalance yes, held pairs it was holding back can be trimmed at the "
               "next run")
+
+# The confirmation page's view of the K by days values a proposal trades with
+# (_days_html): its heading, the line before the table ({digest} is the
+# values', {old} the saved ones'), what the values are, the column headings,
+# the rows' names and where a k comes from, then the line under the table
+_DAYS_HEADING = K_BY_DAYS_LABEL
+_DAYS_ON = f"These settings turn {K_BY_DAYS_LABEL} on with values {{digest}}."
+_DAYS_REPLACES = (f"These settings replace the saved {K_BY_DAYS_LABEL} values {{old}} with "
+                  "values {digest}.")
+_DAYS_KEPT = f"These settings keep the saved {K_BY_DAYS_LABEL} values {{digest}}."
+_DAYS_ABOUT = ("Each time-series pair is sized, added to and trimmed at the k of the days "
+               "between its two deadlines, in place of your set k. A lower k buys more; at 1 "
+               "nothing is bought. A pair whose days cannot be read, or are over "
+               f"{DEADLINE_GAP_GROUPS[-1][1]}, is not bought, added to or trimmed.")
+_DAYS_COLUMNS = ("Days between deadlines", "k", "Settled pairs", "Events", "k comes from")
+_DAYS_ALL = "All pairs together"
+_DAYS_SET_K = f"Your set k (not used while {K_BY_DAYS_LABEL} is on)"
+_DAYS_SOURCES = {"own": "these pairs", "all": "all pairs"}
+_DAYS_FACTS = ("A group with fewer than {needed} settled pairs, or none that lost, uses the k of "
+               "all pairs. Built from: {built_from}. Values {digest}.")
 
 # The confirmation page's view of the model a proposal in model mode trades
 # with (_model_section_html): its heading, one row per fact (label, then the
@@ -1436,20 +1523,21 @@ class _FilterNames:
 @dataclass(frozen=True)
 class _TableFile:
     """
-    What the backtest's per-category k table file holds, for the trading page.
+    What one of the backtest's two table files holds, for the trading page.
 
-    The file is config.K_TABLE_FILE (k_table.json beside the backtest page),
-    which the backtest writes with the table its page shows; the trading page
-    offers that table on its Per-category k menu.
+    The files are config.K_TABLE_FILE (k_table.json beside the backtest page,
+    the per-category k table) and config.K_BY_DAYS_FILE (k_by_days.json, the
+    K by days values), which the backtest writes with what its page shows;
+    the trading page offers each on its own menu.
 
     Attributes:
-        table (KTable | None): The table the file holds; None when there is
-            no file or it cannot be used.
+        table (KTable | KByDays | None): The table the file holds; None when
+            there is no file or it cannot be used.
         refusal (str | None): Why the file cannot be used (config's message,
             which names the file), as plain text; None when the table was
             read or there is no file at all.
     """
-    table: KTable | None
+    table: KTable | KByDays | None
     refusal: str | None
 
 
@@ -1468,23 +1556,36 @@ class _TableGone(ValueError):
     live defaults as they are instead, saying why (_TABLE_GONE_BANNER).
 
     Attributes:
+        field (str): The request field that named it.
         detail (str): The field and its value ("category_k <digest>"), then,
             when the table file could not be used, why, after "; ".
     """
+    field = "category_k"
 
     def __init__(self, digest: str, refusal: str | None) -> None:
         """
         Word the refusal for a digest and, when there is one, the table file's refusal.
 
         Args:
-            digest (str): The category_k value no table has.
+            digest (str): The field's value, which no table has.
             refusal (str | None): Why the backtest's table file could not be
                 used (_TableFile.refusal, already plain text); None when it
                 was read or there is none.
         """
-        self.detail = f"category_k {digest}" + ("" if refusal is None else f"; {refusal}")
+        self.detail = f"{self.field} {digest}" + ("" if refusal is None else f"; {refusal}")
         super().__init__(f"this table is no longer the backtest's latest; reload the page "
                          f"({self.detail})")
+
+
+class _DaysGone(_TableGone):
+    """
+    _proposal's refusal of a k_by_days digest that names no K by days values it can find.
+
+    As _TableGone, for the K by days values: neither the saved live defaults
+    nor the backtest's file (config.K_BY_DAYS_FILE) holds values with that
+    digest any more. The page that stands in says so (_DAYS_GONE_BANNER).
+    """
+    field = "k_by_days"
 
 
 class _ModelGone(ValueError):
@@ -1748,10 +1849,11 @@ def _kept_base(current: LiveSettings | None,
     file's values in their new form (LiveDefaultsOutdated.proposal), so a link
     that names only some fields keeps the rest as the file had them; None when
     neither can be read, so the left-out fields take the seed's. Its
-    per-category k table and its model pin are also the saved ones a link's
-    category_k digest and model fingerprint are first looked for in
-    (_table_named, _model_named), so the saved values can always be proposed
-    as they are.
+    per-category k table, its K by days values and its model pin are also the
+    saved ones a link's category_k and k_by_days digests and its model
+    fingerprint are first looked for in
+    (_table_named, _days_named, _model_named), so the saved values can always
+    be proposed as they are.
 
     Args:
         current (LiveSettings | None): The live defaults in force, or None.
@@ -1830,6 +1932,83 @@ def _table_named(text: str, current: LiveSettings | None,
     if latest.table is not None and latest.table.digest == text:
         return latest.table
     raise _TableGone(text, latest.refusal)
+
+
+def _backtest_days() -> _TableFile:
+    """
+    Read the backtest's latest K by days values: this server's one read of their file; never raises.
+
+    The file (config.K_BY_DAYS_FILE, k_by_days.json beside the backtest page)
+    is read afresh on every call, as _backtest_table reads the per-category k
+    table's. A full backtest that could not measure the values removes it.
+
+    Returns:
+        _TableFile: The values, or none with the file's refusal (or with none
+            when there is no file).
+    """
+    try:
+        # Cross-module: config's one reader of the file, as strict as the
+        # per-category k table's
+        values = read_k_by_days_file()
+    except ValueError as exc:
+        return _TableFile(None, _log_safe(str(exc)))
+    return _TableFile(values, None)
+
+
+def _days_named(text: str, current: LiveSettings | None,
+                days_file: _TableFile | None) -> KByDays | None:
+    """
+    Turn a request's k_by_days field back into the K by days values it names.
+
+    As _table_named reads category_k: "off" is K by days off; any other value
+    must be the digest (config.KByDays.digest) of the saved values or of the
+    backtest's latest.
+
+    Args:
+        text (str): The field's value.
+        current (LiveSettings | None): The saved values (_kept_base); None
+            when none are saved.
+        days_file (_TableFile | None): The backtest's latest values' file as
+            the request handler read it (_backtest_days); None reads it now.
+
+    Returns:
+        KByDays | None: The values, or None for "off".
+
+    Raises:
+        ValueError: If the value is neither "off" nor a digest.
+        _DaysGone: If no values the server can find have that digest.
+    """
+    if text == "off":
+        return None
+    if not _TABLE_DIGEST.fullmatch(text):
+        raise ValueError(f"k_by_days must be off or the digest of {K_BY_DAYS_LABEL} values, "
+                         f"got {text!r}")
+    saved = None if current is None else current.k_by_days
+    if saved is not None and saved.digest == text:
+        return saved
+    latest = days_file if days_file is not None else _backtest_days()
+    if latest.table is not None and latest.table.digest == text:
+        return latest.table
+    raise _DaysGone(text, latest.refusal)
+
+
+def _gone_words(exc: "_TableGone | _ModelGone") -> tuple[str, str]:
+    """
+    Name what a proposal asked for that is gone, and the banner that says so.
+
+    Args:
+        exc (_TableGone | _ModelGone): _proposal's refusal.
+
+    Returns:
+        tuple[str, str]: Its name for the log, and the banner's text, filled in.
+    """
+    if isinstance(exc, _DaysGone):
+        what, banner = f"{K_BY_DAYS_LABEL} values", _DAYS_GONE_BANNER
+    elif isinstance(exc, _TableGone):
+        what, banner = "per-category k table", _TABLE_GONE_BANNER
+    else:
+        what, banner = "model file", _MODEL_GONE_BANNER
+    return what, banner.format(detail=exc.detail)
 
 
 def _model_list() -> tuple[ModelEntry, ...]:
@@ -1968,6 +2147,7 @@ def _model_refusal(pin: ModelPin, models: tuple[ModelEntry, ...]) -> str | None:
 
 def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
               table_file: _TableFile | None = None,
+              days_file: _TableFile | None = None,
               models: tuple[ModelEntry, ...] | None = None) -> tuple[LiveSettings, str]:
     """
     Turn a confirmation request's fields into the proposed live defaults.
@@ -1978,8 +2158,9 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     rebalance_min_days_to_maturity (0, 1 or 7 days; 0 is "maturity", always
     rebalance), rebalance_wait_days ("Wait after a trade": 1, 2, 3 or 7
     days; it has no off), sell_at ("off" or a share in (0, 1]),
-    sell_min_days ("off" or whole days) and buy_min_days_to_close ("Skip if
-    closing within": "off" or 0 for off, else 3, 7 or 14 days). One left
+    sell_min_days ("off" or whole days), buy_min_days_to_close ("Skip if
+    closing within": "off" or 0 for off, else 3, 7 or 14 days) and
+    pair_choice ("widest" or "expected"). One left
     out keeps the saved value (for a file an older version saved, its value
     in the new form; a saved file that leaves buy_min_days_to_close or
     rebalance_wait_days out reads it as 7 days), or
@@ -2046,8 +2227,22 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     that way, a link that moves any toggle model mode holds fixed (naming a
     per-category k table among them) is refused with a message of its own
     (pick No under Model based trading on the Trading tab first), before
-    LiveSettings' own check, as for a kept table. A link that names both a
-    table and a model is refused, since the two cannot both be on. Whether
+    LiveSettings' own check, as for a kept table.
+
+    k_by_days (K by days: a k for each group of days between a pair's two
+    deadlines) is "off" or the digest of its values (_days_named): the saved
+    ones, otherwise the backtest's latest, from their file (days_file); a
+    digest neither holds is refused (_DaysGone), again only once every other
+    rule has passed. LiveSettings refuses values without the pair choice
+    "expected", or under other settings than they were measured with. Left
+    out, the proposal keeps the saved choice, or the seed's (off) when none
+    is saved or the link carries the seed's note; a link that would then
+    break what the kept values need is refused with a message of its own, as
+    for a kept table.
+
+    A link that names two of a
+    table, K by days values and a model is refused, since only one of them
+    can give a pair its k. Whether
     the model's file may be used is not checked here: _App._post_confirm
     checks it before any save or run (_model_refusal).
 
@@ -2061,6 +2256,8 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
             per-category k table file, as the request handler read it for
             this request (_backtest_table); None (default) reads it when a
             digest needs it.
+        days_file (_TableFile | None): Keyword-only. The backtest's latest K
+            by days values' file, likewise (_backtest_days).
         models (tuple[ModelEntry, ...] | None): Keyword-only. The models
             folder's list of trained model files, as the request handler
             read it for this request (_model_list); None (default) reads it
@@ -2077,12 +2274,16 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
             shape; a link without category_k that moves a toggle the saved
             table holds fixed (naming a model included); a link without
             model that moves a toggle the saved model holds fixed; a link
-            naming both a table and a model; a model fingerprint that two
+            without k_by_days that breaks what the saved values need; a link
+            naming two of a table, K by days values and a model; a model
+            fingerprint that two
             entries of the list share; anything LiveSettings refuses; or the
             seed's note on other values.
         _TableGone: If category_k is a digest no table the server can find
             has (a ValueError, raised only when no other rule refuses the
             proposal).
+        _DaysGone: If k_by_days is a digest no values the server can find
+            have (a _TableGone, raised only when nothing else is refused).
         _ModelGone: If model is a fingerprint no model file the server can
             find has (a ValueError, raised only when no other rule refuses
             the proposal, a gone table's included).
@@ -2187,6 +2388,10 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
             else _whole_number(value["buy_min_days_to_close"], "buy_min_days_to_close"))
     else:
         buy_min_days_to_close = _kept("buy_min_days_to_close", current, source)
+    # "Pair choice": one of config.PAIR_CHOICES (LiveSettings refuses any
+    # other). It has no off, so a link that leaves it out keeps the saved one
+    pair_choice = (value["pair_choice"] if "pair_choice" in value
+                   else _kept("pair_choice", current, source))
     exclude_categories = _name_list(params, "exclude_category")
     exclude_tags = _name_list(params, "exclude_tag")
     # re.ASCII: the pattern's digits are 0-9 only, never a digit of another
@@ -2198,7 +2403,7 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     # applies them
     if live_defaults_source(source) != source:
         raise ValueError(f"source must have no spaces around it, got {source!r}")
-    # Every toggle but per-category k, as LiveSettings takes them
+    # Every toggle but the three that give a pair its k, as LiveSettings takes them
     toggles = {
         "tier_floors": value["tier_floors"] == "on",
         "spread_band": (_number(value["spread_min"], "spread_min"),
@@ -2214,6 +2419,7 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
         "sell_at": sell_at,
         "sell_min_days": sell_min_days,
         "buy_min_days_to_close": buy_min_days_to_close,
+        "pair_choice": pair_choice,
     }
     # Model mode: "off", or a model file's fingerprint, turned back into the
     # saved pin or the pin of the list's entry with it. A fingerprint neither
@@ -2242,8 +2448,8 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
             moved = [f"{name} {getattr(held, name)!r}"
                      for name, fixed in MODEL_FIXED_TOGGLES.items()
                      if name != "category_k" and getattr(held, name) != fixed]
-            if _TABLE_DIGEST.fullmatch(value.get("category_k", "off")):
-                moved.append(f"category_k {value['category_k']}")
+            moved += [f"{name} {value[name]}" for name in ("category_k", "k_by_days")
+                      if _TABLE_DIGEST.fullmatch(value.get(name, "off"))]
             if moved:
                 raise ValueError("model-based trading is on: pick No under Model based trading "
                                  "on the Trading tab first, or reopen this page from the "
@@ -2274,23 +2480,62 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
             # (found or not) moves the kept table too
             if value.get("model", "off") != "off":
                 moved.append(f"model {value['model'][:8]}")
+            # And so does one naming K by days values
+            if value.get("k_by_days", "off") != "off":
+                moved.append(f"k_by_days {value['k_by_days']}")
             if moved:
                 raise ValueError("per-category k is on: pick No on the Trading tab first, or "
                                  "reopen this page from the Trading tab (this link sets "
                                  f"{', '.join(moved)})")
-    # A link naming both a table and a model asks for two ways of pricing a
-    # pair at once, which LiveSettings refuses too; refused here first, in
-    # words that name the two fields and say what to do (and before a table
-    # or a model that cannot be found is reported)
-    if value.get("category_k", "off") != "off" and value.get("model", "off") != "off":
-        raise ValueError("per-category k and model-based trading cannot both be on: pick No "
-                         "under one of them on the Trading tab (this link sets category_k "
-                         f"{value['category_k']} and model {value['model'][:8]})")
+    # A digest no K by days values have, held back in the same way
+    days_gone = None
+    if "k_by_days" in value:
+        try:
+            # "off", or the values' digest: the saved ones, or the backtest's latest
+            k_by_days = _days_named(value["k_by_days"], current, days_file)
+        except _DaysGone as exc:
+            # The other rules are checked with K by days off, so a proposal
+            # that breaks one is refused for it, not for the values
+            k_by_days, days_gone = None, exc
+    else:
+        # Left out: the saved choice (or the seed's off) is kept
+        k_by_days = _kept("k_by_days", current, source)
+        if k_by_days is not None:
+            # A link that does not name the option may not break what the kept
+            # values need: the settings they were measured with, the pair
+            # choice "expected", and no other source of a pair's k
+            held = LiveSettings(**toggles)
+            # Cross-module: each rule the settings do not share, in config's words
+            moved = k_by_days.rules.broken_by(held)
+            if held.pair_choice != PAIR_CHOICE_EXPECTED:
+                moved.append(f"pair_choice {held.pair_choice}")
+            moved += [f"{name} {value[name][:16]}" for name in ("category_k", "model")
+                      if value.get(name, "off") != "off"]
+            if moved:
+                raise ValueError(f"{K_BY_DAYS_LABEL} is on: pick No under {K_BY_DAYS_LABEL} on "
+                                 "the Trading tab first, or reopen this page from the Trading "
+                                 "tab (this link does not keep what it needs: "
+                                 f"{'; '.join(moved)})")
+    # A link naming two of a table, K by days values and a model asks for two
+    # ways of pricing a pair at once, which LiveSettings refuses too; refused
+    # here first, in words that name the fields and say what to do (and before
+    # one that cannot be found is reported)
+    asked = [(words, f"{name} {value[name][:16]}" if name != "model"
+              else f"model {value['model'][:8]}")
+             for name, words in (("category_k", "per-category k"), ("k_by_days", K_BY_DAYS_LABEL),
+                                 ("model", "model-based trading"))
+             if value.get(name, "off") != "off"]
+    if len(asked) > 1:
+        raise ValueError(f"{' and '.join(words for words, _ in asked)} cannot "
+                         f"{'both' if len(asked) == 2 else 'all'} be on: pick No "
+                         f"under {'one' if len(asked) == 2 else 'two'} of them on the Trading "
+                         f"tab (this link sets {' and '.join(field for _, field in asked)})")
     # LiveSettings checks every value (the band, k, the cap on its grid, the
     # names and a tied tag's two halves, a minimum without its switch, the
-    # values a per-category k table or a model holds fixed) and names the
-    # field it refuses
-    settings = LiveSettings(**toggles, category_k=category_k, model=model)
+    # values a per-category k table or a model holds fixed, the settings K by
+    # days was measured with) and names the field it refuses
+    settings = LiveSettings(**toggles, category_k=category_k, model=model,
+                            k_by_days=k_by_days)
     # The seed's note names the seed values, so it may label nothing else
     if source == LIVE_DEFAULTS_SEED_SOURCE and settings != LIVE_DEFAULTS_SEED:
         raise ValueError("the seed values' note may label only the seed values "
@@ -2301,6 +2546,8 @@ def _proposal(params: dict[str, list[str]], current: LiveSettings | None, *,
     # refusal would be the one raised
     if gone is not None:
         raise gone
+    if days_gone is not None:
+        raise days_gone
     if model_gone is not None:
         raise model_gone
     return settings, source
@@ -2320,11 +2567,12 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
     back as the same number), switches as on or off, an unset minimum price
     movement, sell level, minimum of days or "Skip if closing within" days as
     off, an unset days-to-maturity limit ("maturity") as 0, the wait after a
-    trade as its days, and each excluded
+    trade as its days, the pair choice as its own word, K by days as off or
+    its values' digest (config.KByDays.digest), and each excluded
     category and each excluded tag as a field of its own, in the values'
     order. Every field is named, so the page proposes these settings whatever
-    is saved, as long as the table and the model file it names are still
-    ones _proposal can find.
+    is saved, as long as the table, the K by days values and the model file
+    it names are still ones _proposal can find.
 
     Args:
         values (LiveSettings): The settings to propose.
@@ -2349,6 +2597,8 @@ def _settings_query(values: LiveSettings, *, source: str = "") -> str:
         ("sell_at", values.sell_at),
         ("sell_min_days", values.sell_min_days),
         ("buy_min_days_to_close", values.buy_min_days_to_close),
+        ("pair_choice", values.pair_choice),
+        ("k_by_days", values.k_by_days),
     )]
     pairs += [("exclude_category", name) for name in values.exclude_categories or ()]
     pairs += [("exclude_tag", name) for name in values.exclude_tags or ()]
@@ -2452,10 +2702,11 @@ def _fingerprint(current: LiveSettings | None,
 
     Returns:
         str: The SHA-256 hex digest of "none", of the outdated file's
-            refusal, or of the origin and the fifteen toggles as JSON, each
+            refusal, or of the origin and the seventeen toggles as JSON, each
             toggle as the saved file writes it (config.live_toggle_values: a
-            per-category k table, or a model pin, as its JSON object), so a
-            change to the table or the pin alone changes the fingerprint.
+            per-category k table, K by days values, or a model pin, as its
+            JSON object), so a
+            change to one of those alone changes the fingerprint.
     """
     if outdated is not None:
         proposal = outdated.proposal
@@ -3263,6 +3514,30 @@ def _bar_menu(label: str, name: str, listed: tuple[str, ...],
             "</span>")
 
 
+def _held_menu(label: str, name: str, excluded: tuple[str, ...] | None) -> str:
+    """
+    Render one Exclude menu while K by days holds it: the names excluded, with no boxes.
+
+    Each name still goes with the bar, in a hidden field, so the page a
+    choice asks for excludes the same ones.
+
+    Args:
+        label (str): The menu's label (_bar_menu).
+        name (str): The query field each name is sent as.
+        excluded (tuple[str, ...] | None): The names the proposal excludes.
+
+    Returns:
+        str: The menu, every name escaped.
+    """
+    listed = "".join(f"<label>{html.escape(entry)}</label>" for entry in excluded or ())
+    hidden = "".join(f"<input type=\"hidden\" name=\"{name}\" value=\"{html.escape(entry)}\">"
+                     for entry in excluded or ())
+    summary = "none" if not excluded else f"{len(excluded)} excluded"
+    return (f"<span class=\"menu\">{html.escape(label)}: <details><summary>{summary}</summary>"
+            f"<div class=\"names\">{listed}<span class=\"note\">"
+            f"{html.escape(_K_BY_DAYS_EXCLUDED_NOTE)}</span></div></details>{hidden}</span>")
+
+
 def _listed(excluded: tuple[str, ...] | None, names: tuple[str, ...]) -> tuple[str, ...]:
     """
     List a menu's names: every one the proposal excludes, in its order, then the file's others.
@@ -3299,8 +3574,8 @@ def _yes_refusal(settings: LiveSettings, table: KTable, source: str) -> str | No
     saves is not the proposal as it stands: the bar script sets every toggle
     a table holds fixed to its fixed value and unticks every excluded name
     before it sends the bar, so the save is this proposal with the table and
-    those values (config.CATEGORY_K_FIXED_TOGGLES), its k, size cap, Rebalance,
-    Rebalance until and wait after a trade as they are. That save goes through
+    those values (config.CATEGORY_K_FIXED_TOGGLES), its k, size cap, pair
+    choice, Rebalance, Rebalance until and wait after a trade as they are. That save goes through
     the very check Confirm and save runs (config.stage_live_defaults), which
     writes nothing.
 
@@ -3355,6 +3630,7 @@ def _category_k_menu(settings: LiveSettings, source: str, saved: KTable | None,
     dropdown. While the proposal is in model mode (a model holds per-category
     k off, config.MODEL_FIXED_TOGGLES), the menu offers No alone and gives no
     note: the note beside the model switches says why (_MODEL_HELD_NOTE).
+    With K by days on it offers No alone too (_K_BY_DAYS_HELD_NOTE).
 
     Args:
         settings (LiveSettings): The proposal the page shows.
@@ -3368,11 +3644,13 @@ def _category_k_menu(settings: LiveSettings, source: str, saved: KTable | None,
         str: The label and its select, then any note, every text escaped.
     """
     shown = settings.category_k
-    if settings.model is not None:
-        # Model mode holds per-category k off: No alone, as each held dropdown
-        # offers its one value
-        return _category_k_select([(_query_value("category_k", None), _CATEGORY_K_NO)],
-                                  _query_value("category_k", shown), [])
+    if settings.model is not None or settings.k_by_days is not None:
+        # Model mode holds per-category k off, and K by days gives a pair its k
+        # in the table's place: No alone, as each held dropdown offers its one
+        # value
+        return _yes_no_select(_BAR_CATEGORY_K_LABEL, "category_k",
+                              [(_query_value("category_k", None), _CATEGORY_K_NO)],
+                              _query_value("category_k", shown), [])
     # "Yes": the saved table; with none saved, the proposal's own, else the
     # backtest's latest
     yes = saved if saved is not None else (shown if shown is not None else latest.table)
@@ -3400,14 +3678,112 @@ def _category_k_menu(settings: LiveSettings, source: str, saved: KTable | None,
     elif yes is None:
         notes.append(_CATEGORY_K_NOT_OFFERED.format(choice=_CATEGORY_K_YES,
                                                     why=_CATEGORY_K_NO_TABLE))
-    return _category_k_select(choices, _query_value("category_k", shown), notes)
+    return _yes_no_select(_BAR_CATEGORY_K_LABEL, "category_k", choices,
+                          _query_value("category_k", shown), notes)
 
 
-def _category_k_select(choices: list[tuple[str, str]], chosen: str, notes: list[str]) -> str:
+def _days_refusal(settings: LiveSettings, values: KByDays, source: str) -> str | None:
     """
-    Render the Per-category k menu's markup: its label, its select and its grey notes.
+    Say why a save of K by days on with these values would be refused; None when it would not.
+
+    The bar's K by days menu offers values other than the proposal's own only
+    when Confirm and save would take them. Unlike a per-category k table, the
+    values set no other menu: they need Pair choice at "Highest expected
+    return" and the settings they were measured with (config.KDaysRules), so
+    a proposal without them is told which.
 
     Args:
+        settings (LiveSettings): The proposal the page shows.
+        values (KByDays): The values the choice would turn on.
+        source (str): The source note a save from the bar would keep.
+
+    Returns:
+        str | None: Why the save would be refused, as plain text; None when
+            it would be taken.
+    """
+    if settings.pair_choice != PAIR_CHOICE_EXPECTED:
+        return _K_BY_DAYS_PAIR_CHOICE
+    # Cross-module: each setting that is not the one they were measured with
+    broken = values.rules.broken_by(settings)
+    if broken:
+        return _K_BY_DAYS_OTHER_RULES.format(rules="; ".join(broken))
+    try:
+        # It keeps the name settings, since tests/test_strategy.py checks that
+        # every settings argument of the package is passed by that name
+        settings = dc_replace(settings, k_by_days=values)
+        # Cross-module: save_live_defaults' own check, run alone (it writes nothing)
+        stage_live_defaults(settings, source=source)
+    except ValueError as exc:
+        return _K_BY_DAYS_SAVE_REFUSED.format(
+            refusal=_log_safe(str(exc) or type(exc).__name__))
+    return None
+
+
+def _k_by_days_menu(settings: LiveSettings, source: str, saved: KByDays | None,
+                    latest: _TableFile) -> str:
+    """
+    Render the bar's K by days menu (No, Yes, Yes (new values)) and why a choice is missing.
+
+    As _category_k_menu: "Yes" is the saved values, or, with none saved, the
+    proposal's own or else the backtest's latest; "Yes (new values)" any
+    others the proposal or the backtest's latest names, so a new backtest
+    never changes the live defaults until its values are picked and saved.
+    Values other than the proposal's own are offered only when a save of them
+    would be taken (_days_refusal), and a grey note says why not. With
+    per-category k or a model on it offers No alone and gives no note: the
+    note beside that choice says it holds this menu.
+
+    Args:
+        settings (LiveSettings): The proposal the page shows.
+        source (str): The page's source note ("" for none).
+        saved (KByDays | None): The saved live defaults' values; None when
+            none are saved or they hold none.
+        latest (_TableFile): The backtest's latest values' file, as read for
+            this page (_backtest_days).
+
+    Returns:
+        str: The label and its select, then any note, every text escaped.
+    """
+    shown = settings.k_by_days
+    choices = [(_query_value("k_by_days", None), _K_BY_DAYS_NO)]
+    if settings.model is not None or settings.category_k is not None:
+        return _yes_no_select(K_BY_DAYS_LABEL, "k_by_days", choices,
+                              _query_value("k_by_days", shown), [])
+    yes = saved if saved is not None else (shown if shown is not None else latest.table)
+    offered = [] if yes is None else [(yes, _K_BY_DAYS_YES)]
+    # Every other set of values the proposal or the backtest's latest names, once
+    for values in (shown, latest.table):
+        if values is not None and all(values.digest != other.digest for other, _ in offered):
+            offered.append((values, _K_BY_DAYS_NEW))
+    # The source note a save from the bar keeps: never the seed's
+    kept = "" if source == LIVE_DEFAULTS_SEED_SOURCE else source
+    notes = []
+    for values, words in offered:
+        own = shown is not None and values.digest == shown.digest
+        refusal = None if own else _days_refusal(settings, values, kept)
+        if refusal is None:
+            choices.append((_query_value("k_by_days", values), words))
+        else:
+            notes.append(_K_BY_DAYS_NOT_OFFERED.format(choice=words, why=refusal))
+    if latest.refusal is not None:
+        notes.append(_K_BY_DAYS_NOT_OFFERED.format(
+            choice=_K_BY_DAYS_YES if yes is None else _K_BY_DAYS_NEW,
+            why=_K_BY_DAYS_FILE_REFUSED.format(refusal=latest.refusal)))
+    elif yes is None:
+        notes.append(_K_BY_DAYS_NOT_OFFERED.format(choice=_K_BY_DAYS_YES,
+                                                   why=_K_BY_DAYS_NO_VALUES))
+    return _yes_no_select(K_BY_DAYS_LABEL, "k_by_days", choices,
+                          _query_value("k_by_days", shown), notes)
+
+
+def _yes_no_select(label: str, name: str, choices: list[tuple[str, str]], chosen: str,
+                   notes: list[str]) -> str:
+    """
+    Render the Per-category k or K by days menu's markup: its label, its select and its grey notes.
+
+    Args:
+        label (str): The menu's label.
+        name (str): The query field it sends.
         choices (list[tuple[str, str]]): Each option's value and words, in order.
         chosen (str): The value of the option to select.
         notes (list[str]): The grey notes to show after it, as plain text.
@@ -3419,7 +3795,7 @@ def _category_k_select(choices: list[tuple[str, str]], chosen: str, notes: list[
         f"<option value=\"{html.escape(value)}\"{' selected' if value == chosen else ''}>"
         f"{html.escape(words)}</option>"
         for value, words in choices)
-    return (f"<label>{html.escape(_BAR_CATEGORY_K_LABEL)}: <select name=\"category_k\" "
+    return (f"<label>{html.escape(label)}: <select name=\"{name}\" "
             f"autocomplete=\"off\">{options}</select></label>"
             + "".join(f"<span class=\"note\">{html.escape(note)}</span>" for note in notes))
 
@@ -3437,7 +3813,7 @@ def _model_offer_refusal(settings: LiveSettings, pin: ModelPin, source: str,
     model field to the file's fingerprint and every toggle model mode holds
     fixed to its fixed value before it sends the bar, so the save is this
     proposal with the pin and those values (config.MODEL_FIXED_TOGGLES), its
-    k, size cap, four rebalance settings and exclusions as they are. In
+    k, size cap, pair choice, four rebalance settings and exclusions as they are. In
     order: the pin must be exactly an entry of the models folder's list as
     this request read it, and its file must pass config.check_model_pin
     (_model_refusal, the check a save or a run makes); the fingerprint the
@@ -3532,7 +3908,9 @@ def _model_menus(settings: LiveSettings, source: str, saved: ModelPin | None,
     Model menu's choice. With no file offered and the proposal's model off,
     Model based trading offers No alone, the Model menu holds one option,
     "none" (value off), and, when the list names no file at all, a grey note
-    says how to train one. Each option reads "<kind's name> · trained <Mon
+    says how to train one. With K by days on, Model based trading offers No
+    alone too: it holds some menus at values model mode does not take
+    (_K_BY_DAYS_HELD_NOTE). Each option reads "<kind's name> · trained <Mon
     D>", the day the file was trained in UTC; when two files shown on the
     menu or in a note would read alike, each adds its UTC time to the
     minute, or to the second when the minute is not enough, or else its
@@ -3633,7 +4011,8 @@ def _model_menus(settings: LiveSettings, source: str, saved: ModelPin | None,
         chosen = saved
     else:
         chosen = listed[0] if listed else None
-    on_choices = _MODEL_ON_CHOICES if listed else _MODEL_ON_CHOICES[:1]
+    on_choices = (_MODEL_ON_CHOICES if listed and settings.k_by_days is None
+                  else _MODEL_ON_CHOICES[:1])
     on_value = "off" if shown is None else "on"
     model_choices = ([(pin.digest, words(pin)) for pin in listed] if listed
                      else [(_query_value("model", None), _MODEL_NONE)])
@@ -3672,18 +4051,21 @@ def _model_menus(settings: LiveSettings, source: str, saved: ModelPin | None,
 
 def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
               saved_table: KTable | None, latest: _TableFile, saved_model: ModelPin | None,
+              saved_days: KByDays | None, latest_days: _TableFile,
               current: LiveSettings | None, models: tuple[ModelEntry, ...]) -> str:
     """
     Build the trading page's dropdown bar: a GET form back to /confirm showing the proposal.
 
-    Sixteen controls, the backtest page's filter bar's in that bar's order
-    and words: first model mode's two dropdowns, Model based trading and
+    Eighteen controls, the backtest page's filter bar's in that bar's order
+    and words, and Pair choice and K by days, which that bar has not: first
+    model mode's two dropdowns, Model based trading and
     Model (_model_menus), then Per-category k, Spread band, Tier floors, k,
-    Size cap, Skip if closing within, Rebalance, Min. price movement,
+    Size cap, Skip if closing within, Pair choice, K by days
+    (_k_by_days_menu), Rebalance, Min. price movement,
     Rebalance until, Wait after a trade, Sell, Min. days to maturity, then
     the Exclude categories and Exclude tags menus.
     Per-category k offers No, Yes and Yes (new table) (_category_k_menu).
-    With per-category k and model mode off, each other dropdown offers
+    With per-category k, K by days and model mode off, each other dropdown offers
     config's grid (DEFAULTS_SERVER_SPREAD_BANDS, INTERVAL_DISCOUNT_SWEEP,
     DEFAULTS_SERVER_SIZE_CAPS, BUY_MIN_DAYS_TO_CLOSE_CHOICES,
     MIN_PRICE_MOVES, REBALANCE_MATURITY_DAYS, REBALANCE_WAIT_DAYS_CHOICES,
@@ -3696,9 +4078,12 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     whose markets stop trading within that many days) depends on no other
     dropdown, so with per-category k and model mode off it offers every
     choice of BUY_MIN_DAYS_TO_CLOSE_CHOICES, its 0 as "off" (either one
-    holds it at off, below). "Wait after a trade" has no off and is saved
-    with Rebalance no as well (it then changes nothing), so with
-    per-category k off it too offers every choice. Every grid a per-category k
+    holds it at off, below). "Pair choice" (which of a question's pairs the
+    bot prices, and the order it buys in) depends on no other dropdown and
+    neither holds it, so it offers both its choices unless K by days is on.
+    "Wait after a
+    trade" has no off and is saved with Rebalance no as well (it then changes
+    nothing), so with per-category k off it too offers every choice. Every grid a per-category k
     table or model mode holds a value from holds that fixed value
     (config.CATEGORY_K_FIXED_TOGGLES, config.MODEL_FIXED_TOGGLES), so the
     bar script can set each to it when Yes is picked on either menu.
@@ -3713,7 +4098,7 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     note beside the Per-category k menu says why (_CATEGORY_K_HELD_NOTE),
     and, while Model based trading offers Yes, that picking it turns
     per-category k off (_CATEGORY_K_HELD_MODEL).
-    Rebalance and Rebalance until stay free. With model mode on (the
+    Pair choice, Rebalance and Rebalance until stay free. With model mode on (the
     proposal has a model), the page draws what model mode holds the same
     way: Per-category k offers No alone, Spread band, Tier floors, Skip if
     closing within, Sell and Min. days to maturity their fixed values
@@ -3721,10 +4106,16 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     Rebalance, Min. price movement, Rebalance until and Wait after a trade
     offer their usual choices, and both menus list every name with the
     proposal's ticks, as with model mode off; a grey note beside the two
-    model dropdowns says why (_MODEL_HELD_NOTE). The two never hold at
-    once (LiveSettings refuses a table beside a model). Picking No on
-    either asks for the page again, which offers every choice once more,
-    the held dropdowns at their fixed values until they are changed.
+    model dropdowns says why (_MODEL_HELD_NOTE). With K by days on, what its
+    values were measured with is held at the proposal's own: Spread band,
+    Tier floors, Skip if closing within and Pair choice offer that value
+    alone, as k does (kept but unused), both menus list the excluded names
+    with no boxes (_held_menu), and Per-category k and Model based trading
+    offer No alone; a grey note beside the K by days menu says why
+    (_K_BY_DAYS_HELD_NOTE). No two of the three hold at
+    once (LiveSettings refuses them together). Picking No on
+    one asks for the page again, which offers every choice once more,
+    the held dropdowns at their values until they are changed.
 
     The spread band dropdown has no name: two hidden fields, spread_min and
     spread_max, carry it (the bar script copies a choice into them). A third
@@ -3755,6 +4146,10 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
             as read for this page (_backtest_table).
         saved_model (ModelPin | None): Keyword-only. The saved live
             defaults' model; None when none is saved or they hold none.
+        saved_days (KByDays | None): Keyword-only. The saved live defaults'
+            K by days values; None when none are saved or they hold none.
+        latest_days (_TableFile): Keyword-only. The backtest's latest values'
+            file, as read for this page (_backtest_days).
         current (LiveSettings | None): Keyword-only. The saved values a
             left-out field keeps (_kept_base), which the Model menu's check
             of a file reads its fingerprint against; None when none are saved.
@@ -3776,8 +4171,13 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     # Held by either: tier floors, the band, "Skip if closing within", Sell
     # and its minimum of days, at the same values in both
     held = table_on or model_on
+    # K by days holds what its values were measured with, and the pair choice,
+    # at the proposal's own values: each such dropdown is given no grid, so
+    # _bar_choices offers the value shown alone
+    days_on = settings.k_by_days is not None
     fixed = MODEL_FIXED_TOGGLES if model_on else CATEGORY_K_FIXED_TOGGLES
-    bands = (fixed["spread_band"],) if held else DEFAULTS_SERVER_SPREAD_BANDS
+    bands = ((fixed["spread_band"],) if held else () if days_on
+             else DEFAULTS_SERVER_SPREAD_BANDS)
     model_menus, offers_model = _model_menus(settings, source, saved_model, current, models)
     parts = ["<form id=\"tb-form\" method=\"get\" action=\"/confirm\" autocomplete=\"off\">",
              model_menus]
@@ -3806,20 +4206,25 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     # that does not apply is not offered
     skip_days = settings.buy_min_days_to_close
     values = {
-        "tier_floors": (_bar_choices((fixed["tier_floors"],) if held else (True, False),
-                                     settings.tier_floors, ordered=False),
+        "tier_floors": (_bar_choices((fixed["tier_floors"],) if held else () if days_on
+                                     else (True, False), settings.tier_floors, ordered=False),
                         settings.tier_floors, "tier_floors"),
-        "k": (_bar_choices(() if held else INTERVAL_DISCOUNT_SWEEP, settings.interval_discount),
+        "k": (_bar_choices(() if held or days_on else INTERVAL_DISCOUNT_SWEEP,
+                           settings.interval_discount),
               settings.interval_discount, "interval_discount"),
         "size_cap": (_bar_choices(() if table_on else DEFAULTS_SERVER_SIZE_CAPS,
                                   settings.size_cap),
                      settings.size_cap, "size_cap"),
-        # Every choice always applies: the rule reads no other setting
+        # Every choice applies unless one is held: the rule reads no other setting
         "buy_min_days_to_close": (
-            _bar_choices((fixed["buy_min_days_to_close"],) if held
+            _bar_choices((fixed["buy_min_days_to_close"],) if held else () if days_on
                          else tuple(days or None for days in BUY_MIN_DAYS_TO_CLOSE_CHOICES),
                          skip_days),
             skip_days, "buy_min_days_to_close"),
+        # Both choices apply unless K by days, which needs one of them, is on
+        "pair_choice": (_bar_choices(() if days_on else PAIR_CHOICES, settings.pair_choice,
+                                     ordered=False),
+                        settings.pair_choice, "pair_choice"),
         "rebalance": (_bar_choices((False, True), settings.rebalance, ordered=False),
                       settings.rebalance, "rebalance"),
         "min_price_move": (_bar_choices((CATEGORY_K_FIXED_TOGGLES["min_price_move"],)
@@ -3850,6 +4255,11 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
     for name, label in _BAR_SELECT_LABELS:
         choices, shown, field = values[name]
         parts.append(_bar_select(label, name, choices, shown, field))
+        if name == "pair_choice":
+            # K by days, right after the pair choice it needs
+            parts.append(_k_by_days_menu(settings, source, saved_days, latest_days))
+            if days_on:
+                parts.append(f"<span class=\"note\">{html.escape(_K_BY_DAYS_HELD_NOTE)}</span>")
     excluded = {"exclude_category": settings.exclude_categories,
                 "exclude_tag": settings.exclude_tags}
     listed = {"exclude_category": _listed(settings.exclude_categories, names.categories),
@@ -3858,12 +4268,14 @@ def _bar_html(settings: LiveSettings, source: str, names: _FilterNames, *,
         if table_on:
             # A table excludes nothing: no box to tick
             parts.append(_bar_menu(label, name, (), None, empty=_CATEGORY_K_NOTHING_EXCLUDED))
+        elif days_on:
+            parts.append(_held_menu(label, name, excluded[name]))
         else:
             parts.append(_bar_menu(label, name, listed[name], excluded[name]))
     if source and source != LIVE_DEFAULTS_SEED_SOURCE:
         parts.append(f"<input type=\"hidden\" name=\"source\" value=\"{html.escape(source)}\">")
     # The names file matters only while the menus list its names
-    if names.note is not None and not table_on:
+    if names.note is not None and not table_on and not days_on:
         parts.append(f"<span class=\"note\">{html.escape(names.note)}</span>")
     parts.append("</form>")
     return "\n".join(parts)
@@ -3948,6 +4360,64 @@ def _k_table_html(table: KTable, saved: KTable | None) -> str:
         f"<p>{intro} {html.escape(_K_TABLE_ABOUT)}</p>",
         f"<table id=\"k-table\">{head}{rows}{band_row}</table>",
         f"<p class=\"note\">{html.escape(legend)}</p>",
+        f"<p class=\"note\">{html.escape(facts)}</p>"])
+
+
+def _days_html(values: KByDays, saved: KByDays | None, set_k: float) -> str:
+    """
+    Show the K by days values a proposal trades with, beside the set k they replace.
+
+    Shown whenever the proposal has K by days on, changed or not, since the
+    settings table names the values only in short: each group of days with
+    its k, how many settled pairs and events it was measured on and where its
+    k comes from, then the k of all pairs together and the set k, which is
+    kept but not used.
+
+    Args:
+        values (KByDays): The proposal's values.
+        saved (KByDays | None): The values the saved settings hold; None when
+            they hold none.
+        set_k (float): The proposal's own k (interval_discount).
+
+    Returns:
+        str: A heading, the lines before and after, and the table, every
+            text escaped.
+    """
+    if saved is None:
+        intro = _DAYS_ON.format(digest=values.digest)
+    elif saved == values:
+        intro = _DAYS_KEPT.format(digest=values.digest)
+    else:
+        intro = _DAYS_REPLACES.format(old=saved.digest, digest=values.digest)
+
+    def row(name: str, group: KDaysGroup) -> tuple[str, ...]:
+        """
+        One row of figures.
+
+        Args:
+            name (str): The row's name.
+            group (KDaysGroup): Its figures.
+
+        Returns:
+            tuple[str, ...]: Its cells, as plain text.
+        """
+        return (name, f"{group.k:.3f}", f"{group.pairs:,}", f"{group.events:,}",
+                _DAYS_SOURCES[group.source])
+
+    # Cross-module: config's one label for each group, as the logs name it
+    rows = [row(gap_group_label(days).removesuffix(" days"), group)
+            for days, group in zip(DEADLINE_GAP_GROUPS, values.groups, strict=True)]
+    rows += [(*row(_DAYS_ALL, values.overall)[:-1], _DAYS_SOURCES["all"]),
+             (_DAYS_SET_K, live_setting_text("interval_discount", set_k), "", "", "")]
+    head = "".join(f"<th>{html.escape(name)}</th>" for name in _DAYS_COLUMNS)
+    body = "".join("<tr>" + "".join(f"<td>{html.escape(cell)}</td>" for cell in cells) + "</tr>"
+                   for cells in rows)
+    facts = _DAYS_FACTS.format(needed=f"{values.min_pairs:,}", built_from=values.built_from,
+                               digest=values.digest)
+    return "\n".join([
+        f"<h2>{html.escape(_DAYS_HEADING)}</h2>",
+        f"<p>{html.escape(intro)} {html.escape(_DAYS_ABOUT)}</p>",
+        f"<table id=\"k-by-days\"><tr>{head}</tr>{body}</table>",
         f"<p class=\"note\">{html.escape(facts)}</p>"])
 
 
@@ -4117,8 +4587,8 @@ def _model_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> li
         turns model mode off without a per-category k table: each toggle
         model mode held fixed that the proposal still holds at that value
         (Spread band, Tier floors, Skip if closing within and Sell; not
-        Per-category k, whose off is everyone's usual value, nor Min. days
-        to maturity, which follows Sell), so they are not saved for a
+        Per-category k or K by days, whose off is everyone's usual value, nor
+        Min. days to maturity, which follows Sell), so they are not saved for a
         fixed-k run without anything pointing at them. With a table on, the
         table holds those toggles itself.
 
@@ -4132,10 +4602,10 @@ def _model_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> li
         list[str]: The lines, without the "Warning: " the page puts first or
             a closing period; empty when none applies.
     """
-    # The bar's label for each toggle model mode holds fixed, in the bar's
-    # order: Per-category k, the band, then the dropdowns
-    labels = [("category_k", _BAR_CATEGORY_K_LABEL), ("spread_band", _BAR_BAND_LABEL),
-              *_BAR_SELECT_LABELS]
+    # The bar's label for each toggle model mode holds fixed: Per-category k,
+    # K by days, the band, then the dropdowns in the bar's order
+    labels = [("category_k", _BAR_CATEGORY_K_LABEL), ("k_by_days", K_BY_DAYS_LABEL),
+              ("spread_band", _BAR_BAND_LABEL), *_BAR_SELECT_LABELS]
     lines = []
     if settings.model is not None:
         # Cross-module: the settings table's words for each value, which the
@@ -4154,10 +4624,11 @@ def _model_warnings(replaced: LiveSettings | None, settings: LiveSettings) -> li
                                            after=live_setting_text("model", settings.model)))
     if settings.model is None and settings.category_k is None:
         # Each toggle model mode held fixed that the proposal still holds
-        # there, but Per-category k and Min. days to maturity
+        # there, but Per-category k, K by days and Min. days to maturity
         held = [f"{label}: {live_setting_text(name, getattr(settings, name))}"
                 for name, label in labels
-                if name in MODEL_FIXED_TOGGLES and name not in ("category_k", "sell_min_days")
+                if name in MODEL_FIXED_TOGGLES
+                and name not in ("category_k", "k_by_days", "sell_min_days")
                 and getattr(settings, name) == MODEL_FIXED_TOGGLES[name]]
         if held:
             lines.append(_MODEL_OFF_HELD.format(held="; ".join(held)))
@@ -4169,6 +4640,7 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
                   banner: str | None, outdated: LiveDefaultsOutdated | None = None,
                   names: _FilterNames | None = None,
                   table_file: _TableFile | None = None, *,
+                  days_file: _TableFile | None = None,
                   models: tuple[ModelEntry, ...]) -> str:
     """
     Build the trading page: the dropdown bar, then the defaults in force beside the proposed ones.
@@ -4204,7 +4676,8 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     none. When the proposal turns per-category k on, or puts another table
     in place of the saved one, the table is shown whole under those lines
     (_k_table_html), with what it was built from and its digest, since the
-    settings table names it only in short. With a file an older version
+    settings table names it only in short. With K by days on, its values are
+    shown there beside the set k (_days_html). With a file an older version
     saved at the path (outdated), nothing counts as in force, so every row
     is compared with nothing, and a red notice above the table says so
     (_outdated_confirm_html). With nothing changed, a sentence says the
@@ -4235,6 +4708,9 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
             request handler read it for the request (the one _proposal
             turned a digest back into a table from); None (default) reads it
             (_backtest_table).
+        days_file (_TableFile | None): Keyword-only. The backtest's latest K
+            by days values' file, likewise, for the bar's K by days menu;
+            None (default) reads it (_backtest_days).
         models (tuple[ModelEntry, ...]): Keyword-only. The models folder's
             list of trained model files, which the bar's Model menu offers
             and the model section reads its facts from, as the request
@@ -4262,8 +4738,10 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     parts = [_bar_html(settings, source, names if names is not None else _filter_names(),
                        saved_table=None if base is None else base.category_k,
                        latest=table_file if table_file is not None else _backtest_table(),
-                       saved_model=None if base is None else base.model, current=base,
-                       models=models)]
+                       saved_model=None if base is None else base.model,
+                       saved_days=None if base is None else base.k_by_days,
+                       latest_days=days_file if days_file is not None else _backtest_days(),
+                       current=base, models=models)]
     if banner is not None:
         parts.append(f"<p class=\"banner\">{html.escape(banner)}</p>")
     if controls.model_refusal is not None:
@@ -4327,6 +4805,11 @@ def _confirm_html(current: LiveSettings | None, settings: LiveSettings, source: 
     old_table = None if replaced is None else replaced.category_k
     if settings.category_k is not None and settings.category_k != old_table:
         parts.append(_k_table_html(settings.category_k, old_table))
+    # K by days' values beside the set k, whenever the proposal has it on
+    if settings.k_by_days is not None:
+        parts.append(_days_html(settings.k_by_days,
+                                None if replaced is None else replaced.k_by_days,
+                                settings.interval_discount))
     if not changes:
         parts.append("<p>These are already the live defaults: Confirm and save writes "
                      "nothing, and Dry run and Confirm and trade run them as they are.</p>")
@@ -6383,7 +6866,8 @@ class _App:
     def _render_confirm(self, current: LiveSettings | None, *, settings: LiveSettings,
                         source: str, params: dict[str, list[str]], banner: str | None,
                         outdated: LiveDefaultsOutdated | None,
-                        table_file: _TableFile, models: tuple[ModelEntry, ...]) -> str:
+                        table_file: _TableFile, days_file: _TableFile,
+                        models: tuple[ModelEntry, ...]) -> str:
         """
         Build the trading page for a proposal, against the defaults in force.
 
@@ -6399,6 +6883,8 @@ class _App:
             table_file (_TableFile): The backtest's latest per-category k
                 table file, as read for this request (_backtest_table), which
                 the bar's Per-category k menu offers.
+            days_file (_TableFile): The backtest's latest K by days values'
+                file, likewise (_backtest_days), for the K by days menu.
             models (tuple[ModelEntry, ...]): The models folder's list of
                 trained model files, as read for this request (_model_list),
                 which the bar's Model menu offers, the check of the
@@ -6411,11 +6897,12 @@ class _App:
                                   params=params, current=current, settings=settings,
                                   models=models)
         return _confirm_html(current, settings, source, params, controls, banner, outdated,
-                             table_file=table_file, models=models)
+                             table_file=table_file, days_file=days_file, models=models)
 
     def _home_page(self, status: int, current: LiveSettings | None,
                    outdated: LiveDefaultsOutdated | None, *, banner: str | None,
-                   table_file: _TableFile, models: tuple[ModelEntry, ...]) -> _Response:
+                   table_file: _TableFile, days_file: _TableFile,
+                   models: tuple[ModelEntry, ...]) -> _Response:
         """
         Show the trading page as it opens with no address fields: the saved values as they are.
 
@@ -6445,6 +6932,8 @@ class _App:
                 everything else, or None.
             table_file (_TableFile): Keyword-only. The backtest's latest
                 per-category k table file, as read for this request.
+            days_file (_TableFile): Keyword-only. The backtest's latest K by
+                days values' file, likewise.
             models (tuple[ModelEntry, ...]): Keyword-only. The models
                 folder's list of trained model files, as read for this
                 request (_model_list).
@@ -6459,7 +6948,8 @@ class _App:
         base = _kept_base(current, outdated)
         try:
             params = _params(_home_query(current, outdated))
-            settings, source = _proposal(params, base, table_file=table_file, models=models)
+            settings, source = _proposal(params, base, table_file=table_file,
+                                         days_file=days_file, models=models)
         except ValueError as exc:
             if base is not None:
                 # The saved values themselves hold something a link cannot carry
@@ -6474,7 +6964,7 @@ class _App:
         return _Response(status, self._render_confirm(current, settings=settings, source=source,
                                                       params=params, banner=banner,
                                                       outdated=outdated, table_file=table_file,
-                                                      models=models))
+                                                      days_file=days_file, models=models))
 
     def _get_confirm(self, query: str) -> _Response:
         """
@@ -6486,13 +6976,14 @@ class _App:
         the seed values. A query whose only fault is a per-category k table
         no longer saved nor the backtest's latest (_TableGone: another save,
         or a new backtest, replaced it since the page that sent the query was
-        shown), or a model file neither saved nor in the models folder's list
-        (_ModelGone), gets that same page, with a banner naming the table
-        (_TABLE_GONE_BANNER) or the model (_MODEL_GONE_BANNER), rather than a
-        refusal: the dashboard's Trading tab asks again with the query the
-        trading page last told it, so a refusal there would show on every
-        visit until the browser reloads the dashboard, while this page tells
-        the tab its own query. The server reads the backtest's table file
+        shown), K by days values gone the same way (_DaysGone), or a model
+        file neither saved nor in the models folder's list (_ModelGone),
+        gets that same page, with a banner naming the table
+        (_TABLE_GONE_BANNER), the values (_DAYS_GONE_BANNER) or the model
+        (_MODEL_GONE_BANNER), rather than a refusal: the dashboard's Trading
+        tab asks again with the query the trading page last told it, so a
+        refusal there would show on every visit until the browser reloads
+        the dashboard, while this page tells the tab its own query. The server reads the backtest's two table files
         and the models folder's list once each for the request, so the
         proposal and the page see one of each.
 
@@ -6519,6 +7010,8 @@ class _App:
         # The backtest's latest per-category k table, read once for this
         # request, so the proposal's digest and the bar's menu see one file
         latest = _backtest_table()
+        # Its latest K by days values, read once for this request too
+        latest_days = _backtest_days()
         # The models folder's list, read once for this request too
         models = _model_list()
         if not query:
@@ -6526,29 +7019,28 @@ class _App:
             # values in their new form, or the seed's with none saved), so
             # every button acts on them
             return self._home_page(200, current, outdated, banner=None, table_file=latest,
-                                   models=models)
+                                   days_file=latest_days, models=models)
         try:
             params = _params(query)
             # A left-out field keeps the saved value, an outdated file's included
             settings, source = _proposal(params, _kept_base(current, outdated),
-                                         table_file=latest, models=models)
+                                         table_file=latest, days_file=latest_days, models=models)
         except (_TableGone, _ModelGone) as exc:
-            # The table or model file the query names was replaced since its
-            # page was shown: the saved values' page, saying so, which tells
-            # the dashboard's Trading tab a query it can ask for again
-            what = "per-category k table" if isinstance(exc, _TableGone) else "model file"
-            banner = _TABLE_GONE_BANNER if isinstance(exc, _TableGone) else _MODEL_GONE_BANNER
+            # The table, K by days values or model file the query names was
+            # replaced since its page was shown: the saved values' page, saying
+            # so, which tells the dashboard's Trading tab a query it can ask for
+            # again
+            what, banner = _gone_words(exc)
             logging.warning("Showing the saved live defaults in place of a proposal whose %s "
                             "is gone: %s", what, _log_safe(str(exc)))
-            return self._home_page(409, current, outdated,
-                                   banner=banner.format(detail=exc.detail),
-                                   table_file=latest, models=models)
+            return self._home_page(409, current, outdated, banner=banner,
+                                   table_file=latest, days_file=latest_days, models=models)
         except ValueError as exc:
             return self._refuse(400, "These settings cannot be saved", str(exc))
         return _Response(200, self._render_confirm(current, settings=settings, source=source,
                                                    params=params, banner=None,
                                                    outdated=outdated, table_file=latest,
-                                                   models=models))
+                                                   days_file=latest_days, models=models))
 
     def _get_saved(self, query: str) -> _Response:
         """
@@ -6936,9 +7428,10 @@ class _App:
         so a save replaces it); the proposal must be valid (a field it leaves
         out keeps the saved value, _kept_base); the defaults in force must
         still be the ones the page was built on (else the page is shown again
-        against them). Two refusals wait for that last check: a per-category
-        k table the page names by its digest that neither the saved defaults
-        nor the backtest's table file holds any more (_TableGone), and a model
+        against them). Three refusals wait for that last check: a per-category
+        k table, or K by days values, the page names by its digest that
+        neither the saved defaults nor the backtest's file holds any more
+        (_TableGone, _DaysGone), and a model
         file the page names by its fingerprint that neither the saved
         defaults nor the models folder's list holds (_ModelGone), each raised
         only when no other rule refuses the proposal. When the defaults
@@ -6959,7 +7452,7 @@ class _App:
         not used, so the same page works again once the file is put right.
         A proposal with model mode off is never checked, so turning model
         mode off works even when the saved pin's file is gone. The server
-        reads the backtest's table file and the models folder's list once
+        reads the backtest's two table files and the models folder's list once
         each for the request, so the proposal, its own list check and any
         page shown again see one of each (config.check_model_pin reads the
         list once more for itself). Then, for "trade" and "dry_run": refused
@@ -7007,16 +7500,19 @@ class _App:
         # The backtest's latest per-category k table, read once for this
         # request, so the proposal's digest and any page shown again see one file
         latest = _backtest_table()
+        # Its latest K by days values, read once for this request too
+        latest_days = _backtest_days()
         # The models folder's list, read once for this request too, so the
         # proposal's fingerprint and the model check below see one list
         models = _model_list()
         try:
             # A left-out field keeps the saved value, an outdated file's included
-            settings, source = _proposal(form, base, table_file=latest, models=models)
+            settings, source = _proposal(form, base, table_file=latest, days_file=latest_days,
+                                         models=models)
         except (_TableGone, _ModelGone) as exc:
-            # The page named a per-category k table no longer saved nor the
-            # backtest's latest, or a model file neither saved nor listed,
-            # and broke no other rule
+            # The page named a per-category k table or K by days values no
+            # longer saved nor the backtest's latest, or a model file neither
+            # saved nor listed, and broke no other rule
             if not stale:
                 return self._refuse(400, "These settings cannot be saved", str(exc))
             # Another save replaced the defaults (and the table or model) the
@@ -7024,15 +7520,12 @@ class _App:
             # trading page shows the defaults in force as they are, saying
             # why, never the page's other values with per-category k or model
             # mode switched under them
-            what = "per-category k table" if isinstance(exc, _TableGone) else "model file"
-            banner = _TABLE_GONE_BANNER if isinstance(exc, _TableGone) else _MODEL_GONE_BANNER
+            what, banner = _gone_words(exc)
             logging.warning("Refused a POST from a page built on other live defaults whose "
                             "%s is gone; showing the defaults in force: %s", what,
                             _log_safe(str(exc)))
-            return self._home_page(
-                409, current, outdated,
-                banner=f"{_STALE_BANNER} {banner.format(detail=exc.detail)}",
-                table_file=latest, models=models)
+            return self._home_page(409, current, outdated, banner=f"{_STALE_BANNER} {banner}",
+                                   table_file=latest, days_file=latest_days, models=models)
         except ValueError as exc:
             return self._refuse(400, "These settings cannot be saved", str(exc))
         if stale:
@@ -7041,7 +7534,7 @@ class _App:
             return _Response(409, self._render_confirm(current, settings=settings, source=source,
                                                        params=form, banner=_STALE_BANNER,
                                                        outdated=outdated, table_file=latest,
-                                                       models=models))
+                                                       days_file=latest_days, models=models))
         now_file = None if settings.model is None else settings.model.file
         if shown_file != now_file:
             # The page named its model by fingerprint and showed (and signed)
@@ -7059,7 +7552,7 @@ class _App:
             return _Response(409, self._render_confirm(current, settings=settings, source=source,
                                                        params=form, banner=banner,
                                                        outdated=outdated, table_file=latest,
-                                                       models=models))
+                                                       days_file=latest_days, models=models))
         if settings.model is not None:
             # A model is saved, traded or dry-run only while its file is
             # exactly an entry of the list read for this request and passes
@@ -7091,7 +7584,7 @@ class _App:
                 return _Response(409, self._render_confirm(
                     current, settings=settings, source=source, params=form,
                     banner=_ACK_BANNER, outdated=outdated, table_file=latest,
-                    models=models))
+                    days_file=latest_days, models=models))
         # Every check has passed: from here this page's button counts as used
         use = _NonceUse(None, "the request did not finish")
         self._used_nonces[nonce] = use
@@ -7171,7 +7664,7 @@ class _App:
         The one place the server starts a process. It makes the run's folder
         under config.LIVE_RUNS_DIR, writes run.json (what the run is) before
         anything starts, locks output.log and starts
-        `python -m kalshi_betting.main --mode prod` with all fifteen toggles as
+        `python -m kalshi_betting.main --mode prod` with all seventeen toggles as
         flags (config.live_settings_argv), --result-file in the folder and,
         for a dry run, --dry-run, from config.PROJECT_ROOT, its output going
         to output.log. The process inherits the lock through its output, so
@@ -7201,7 +7694,7 @@ class _App:
         started = datetime.now(UTC)
         folder = config.LIVE_RUNS_DIR / f"{started.strftime(_FOLDER_TIME)}-{run_id}"
         folder.mkdir(parents=True)
-        # All fifteen toggles as flags, so the run trades exactly these settings
+        # All seventeen toggles as flags, so the run trades exactly these settings
         argv = [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
                 *live_settings_argv(settings), "--result-file", str(folder / _RESULT_NAME)]
         if dry_run:

@@ -78,8 +78,9 @@ python3 -m kalshi_betting.main --mode prod --dry-run --result-file /tmp/run_resu
 
 # Production dry run replaying the live rule as it stood before the 2026-09-27
 # decision, for this run only (for time-series pairs, the only kind the bot trades).
-# It gives all fifteen toggles, because a toggle no flag gives keeps its saved value (--no-rebalance,
-# --rebalance-wait-days 7, --no-sell, --no-buy-min-days-to-close, --no-category-k and --no-model too, so a saved "yes", a
+# It gives all seventeen toggles, because a toggle no flag gives keeps its saved value (--no-rebalance,
+# --rebalance-wait-days 7, --no-sell, --no-buy-min-days-to-close, --pair-choice widest, --no-k-by-days, --no-category-k
+# and --no-model too, so a saved "yes", a
 # saved sell level, a saved "Skip if closing within", a saved per-category k table or a saved model does not leak into a
 # replay of a rule that never rebalanced, sold, skipped a market for closing soon or sized at more than one k (and a saved
 # model would make the run exit 2); --no-rebalance clears the saved minimum
@@ -87,7 +88,7 @@ python3 -m kalshi_betting.main --mode prod --dry-run --result-file /tmp/run_resu
 # would exit 2); each flag that
 # departs from the saved live defaults is marked "(default: X)" on the "Live
 # settings:" line
-python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --rebalance-wait-days 7 --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag --no-category-k --no-model
+python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --rebalance-wait-days 7 --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag --pair-choice widest --no-k-by-days --no-category-k --no-model
 
 # Production dry run that rebalances (no orders, nothing saved): before buying, sell part of each
 # exact held time-series pair, and of each lone leg whose earlier market paid out $0 (the later
@@ -204,6 +205,23 @@ python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics
 # tags menu (the page's Live rule line names these boxes)
 python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics --exclude-tag "Sports · Hockey"
 
+# Pair choice for this run only (known-gotchas/pair-choice-and-k-by-days.md): "expected" prices every
+# tradeable pair of each question and buys in order of expected return on the money at risk, per
+# 30 days, as the backtest ranks; "widest" prices only each question's widest pair and buys in
+# order of what a win earns. A saved K by days needs "expected", so "widest" beside one exits 2
+python3 -m kalshi_betting.main --mode prod --dry-run --pair-choice expected
+
+# K by days for this run only (--k-by-days JSON): each time-series pair is sized, added to and
+# trimmed at the k measured for pairs whose two deadlines are as many days apart (0-7, 8-15 or
+# 16-30), and the run's k is kept but unused. Give the values' JSON text in one argument, as
+# config.k_by_days_text writes it and k_by_days.json holds it, at most 32,768 bytes, quoted for
+# the shell. It needs --pair-choice expected and the tier floors, spread band, "Skip if closing
+# within" and exclusions the values were measured with, saved or given, and no table or model;
+# otherwise the run exits 2 before any request, naming what differs. --no-k-by-days turns it off
+# for this run whatever is saved
+python3 -m kalshi_betting.main --mode prod --dry-run --pair-choice expected --k-by-days '<the values JSON>'
+python3 -m kalshi_betting.main --mode prod --dry-run --no-k-by-days
+
 # Per-category k for this run only (--category-k JSON; DR-81, known-gotchas/per-category-k.md):
 # each time-series pair is sized, added to and trimmed at the k a table gives its Kalshi
 # category in the band of its mid spread, and the run's k (--interval-discount) is kept but
@@ -212,7 +230,7 @@ python3 -m kalshi_betting.main --mode prod --dry-run --exclude-category Politics
 # from its own candidates (BacktestSweep.category_k; see --no-category-k-sweep below), shows it
 # on the backtest page and, when it ran the option's four runs, writes it beside the page as
 # k_table.json (config.K_TABLE_FILENAME) in this same compact text, but no command reads that
-# file: a live run takes a table only from this flag or the saved defaults. A table needs the eight
+# file: a live run takes a table only from this flag or the saved defaults. A table needs the nine
 # toggles config.CATEGORY_K_FIXED_TOGGLES holds fixed (tier floors off, spread band 0-1, no
 # category or tag excluded, no minimum price movement, no sell level or minimum of days,
 # "Skip if closing within" off), saved or given, or the run exits 2 naming each one that
@@ -232,7 +250,7 @@ python3 -m kalshi_betting.main --mode prod --dry-run --no-category-k
 # Model mode for this run only: each time-series pair would be sized, added to and trimmed at
 # a trained model's chance of paying, in place of k. Give the model pin's JSON text in one
 # argument, {"kind": ..., "file": ..., "digest": ...} (config.model_pin_from_json reads it; text
-# that is not such a pin exits 2). It sets the six toggles config.MODEL_FIXED_TOGGLES holds fixed
+# that is not such a pin exits 2). It sets the seven toggles config.MODEL_FIXED_TOGGLES holds fixed
 # (tier floors off, spread band 0-1, no sell level or minimum of days, "Skip if closing within"
 # off, per-category k off) before the other flags, and a flag that gives one of those another
 # value exits 2 naming it. Without --dry-run a production run in model mode trades real
@@ -289,6 +307,13 @@ python3 -m kalshi_betting.backtest --max-horizon-days 14
 # Backtest at a specific time-series interval discount k, above 0 and at most 1 (this backtest run only; live
 # sizing reads the saved live defaults' k, or main.py's own --interval-discount for one live run)
 python3 -m kalshi_betting.backtest --interval-discount 0.60
+
+# What a Monday's pairs are bought in order of: "expected" (the default: expected return on the
+# money at risk, per 30 days) or "win-profit" (what a win earns, per 30 days: the order every
+# backtest before 2026-12-23 used). Whichever it is, a full run also replays the saved live
+# settings under both, side by side on the page, and measures K by days
+# (known-gotchas/pair-choice-and-k-by-days.md), writing its values to k_by_days.json
+python3 -m kalshi_betting.backtest --rank-by win-profit
 
 # Backtest without the k-grid re-simulation (dashboard's k selector offers one point; the empirical-k calibration report still runs;
 # with the band sweep on — the default — each band is simulated at the primary k only, so the scenario explorer's heatmap has a single k column)
@@ -471,7 +496,7 @@ python3 -m kalshi_betting.backtest --dashboard-only --no-resume
 # arguments — no fetch, no Kalshi request. The page's lazy cells (size caps, Sell, Rebalance)
 # are still simulated while it is built, so it takes as long as the run's own
 # dashboard step, less what a build of that run that stopped had finished. --workers applies. The flags that shape a run (--start-date, --balance,
-# --no-cache, --max-horizon-days, --interval-discount, --no-sweep, the ladder flags, --spread-min,
+# --no-cache, --max-horizon-days, --interval-discount, --no-sweep, --rank-by, the ladder flags, --spread-min,
 # --spread-max, --no-band-sweep, the scheduled-close, stale-quote, volume-cap and "Skip if closing
 # within" flags, --no-pair-data, --pair-data-only and --no-models) are refused with it (exit 2).
 # It never trains the models: the Models page is drawn from the model results the saved run
@@ -673,7 +698,7 @@ python3 -m kalshi_betting.scheduler
 # in the project folder), and Run, the latest run's page,
 # shown once a run starts. The Trading tab opens
 # on the live defaults in force (an outdated file's values in their new form; with none
-# saved, the seed values); its dropdowns, the backtest bar's sixteen settings,
+# saved, the seed values); its dropdowns, Pair choice, K by days and the backtest bar's sixteen settings,
 # propose other values (Per-category k: No, Yes for the saved table, or with none saved the backtest's
 # latest k_table.json, and Yes (new table) for a newer backtest's), and the Backtest tab's
 # filter bar and the Trading tab follow each other. The
@@ -694,7 +719,7 @@ python3 -m kalshi_betting.scheduler
 # saved file, or one an older version saved (every file saved before the same-title cap was
 # removed), every live run exits 2. Confirm and trade (it saves first when the settings
 # change anything; with nothing changed it trades the saved defaults) and Dry run (no
-# orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all fifteen
+# orders, nothing saved) start `python -m kalshi_betting.main --mode prod` with all seventeen
 # toggles as flags, in its own session; each run's folder is under live_runs/, and its page,
 # /runs/<id>, opens in the Run tab. Confirm and save with nothing changed writes nothing
 # (/saved?unchanged=1), and /trade answers with a redirect to /confirm. Run it again

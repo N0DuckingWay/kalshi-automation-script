@@ -1949,7 +1949,7 @@ def _k_table_trim_settings(*, cap: float = 1.0, run_k: float = 0.5,
     """
     The run's settings with per-category k on (_trim_k_table) and rebalancing on.
 
-    The eight toggles per-category k holds fixed (config.CATEGORY_K_FIXED_TOGGLES)
+    The nine toggles per-category k holds fixed (config.CATEGORY_K_FIXED_TOGGLES)
     are at their fixed values, so there is no minimum price move. The run's
     own k beside the table is run_k, which a trim never reads while the table
     is on: at 0.5 none of the table cases would sell anything.
@@ -2325,8 +2325,8 @@ class TestTrimParityWithTheBacktest:
         # The k the rule gives the position's category in the band of its mid spread
         mid_spread = config.time_series_mid_spread(*_quotes_of(case))
         assert config.category_k_band(mid_spread) == 1
-        k = config.pair_interval_discount(settings, category, mid_spread)
-        assert config.pair_k_text(settings, category, mid_spread) == (
+        k = config.pair_interval_discount(settings, category, mid_spread, gap_days=None)
+        assert config.pair_k_text(settings, category, mid_spread, gap_days=None) == (
             f"k {k:.2f} ({category!r} in band 0.2-0.4: {source})")
         # The backtest files the trade as its simulation files a record: by
         # market A's event ticker in the same listing (_record_category)
@@ -2350,7 +2350,7 @@ class TestTrimParityWithTheBacktest:
         # the live count is the cell's, filed by market A. Filed by market B,
         # the table's trim reads market B's category's k
         assert case.backtest(value_cents, k=settings.interval_discount, cap=1.0)[0].sell != sells
-        k_b = config.pair_interval_discount(settings, category_b, mid_spread)
+        k_b = config.pair_interval_discount(settings, category_b, mid_spread, gap_days=None)
         by_b = case.backtest(value_cents, settings=settings, category=category_b)[0].sell
         assert by_b == case.backtest(value_cents, k=k_b, cap=1.0)[0].sell != sells
         # A trade with no category reads no k from the table: nothing is sold
@@ -2392,7 +2392,7 @@ class TestTrimsWithPerCategoryK:
         off_plans, off_line = check_line(_trim_settings(k=0.9, cap=0.10), None)
         # The win chance is 1 - 0.9 x 0.045, on both
         win = config.held_pair_kelly_prob("time_series", *quotes, settings=settings,
-                                          category="Politics", model_p=None)
+                                          category="Politics", model_p=None, gap_days=None)
         assert win == pytest.approx(0.9595)
         pays = f"pays {win:.1%}, "
         assert off_line.count(pays) == 1
@@ -2500,7 +2500,7 @@ def _model_trim_settings(*, cap: float = 1.0, run_k: float = 0.5,
     """
     The run's settings in model mode (make_model_pin's XGBoost pin) with rebalancing on.
 
-    The six toggles model mode holds fixed (config.MODEL_FIXED_TOGGLES) are
+    The seven toggles model mode holds fixed (config.MODEL_FIXED_TOGGLES) are
     at their fixed values. The run's own k beside the model is run_k, which a
     trim never reads in model mode.
 
@@ -2573,11 +2573,12 @@ class TestTrimsInModelMode:
         # The chance the trim reads is the model's, held within (0.1%, 99.9%)
         clipped = min(0.999, max(0.001, p))
         win = config.held_pair_kelly_prob("time_series", *quotes, settings=settings,
-                                          category=None, model_p=p)
+                                          category=None, model_p=p, gap_days=None)
         assert win == pytest.approx(clipped, abs=1e-12)
         # The k that prices it, and the backtest's trim at that one k
         k = config.model_interval_discount(p, mid_spread)
-        assert config.pair_interval_discount(settings, None, mid_spread, model_p=p) == k
+        assert config.pair_interval_discount(settings, None, mid_spread, model_p=p,
+                                             gap_days=None) == k
         assert config.held_pair_win_prob("time_series", *quotes, k) == pytest.approx(
             clipped, abs=1e-12)
         decision, sale = case.backtest(5_000, k=k, cap=1.0)
@@ -2596,7 +2597,7 @@ class TestTrimsInModelMode:
         # The check line names the model, its chance and the k that gives it
         (line,) = [r.getMessage() for r in caplog.records
                    if r.getMessage().startswith("Kelly trim check: ")]
-        named = config.pair_k_text(settings, None, mid_spread, model_p=p)
+        named = config.pair_k_text(settings, None, mid_spread, model_p=p, gap_days=None)
         assert named == (f"model XGBoost 1a2b3c4d: p {clipped:.3f} (k {k:.2f} at mid spread "
                          "0.320)")
         assert f"pays {clipped:.1%} at {named}, " in line
@@ -2977,6 +2978,52 @@ def _lone_trims(world: _World, monkeypatch, *, cap: float = 0.10, k: float = 0.7
                                                    until=until),
                        cash_cents=74_900 - positions_cents,
                        positions_value_cents=positions_cents, **kwargs)
+
+
+class TestTrimDays:
+    """A trim reads the pair's k with the days between its two deadlines, counted
+    as when the pair was bought; while no k depends on them, days that cannot be
+    read change no trim."""
+
+    @staticmethod
+    def _recorded(monkeypatch) -> list:
+        """The days each trim hands the pair's chance, as they are handed."""
+        days, real = [], seller.held_pair_kelly_prob
+
+        def recording(*args, **kwargs):
+            """The real chance, recording the days it was read with."""
+            days.append(kwargs["gap_days"])
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(seller, "held_pair_kelly_prob", recording)
+        return days
+
+    def test_a_held_pair_counts_its_closes(self, monkeypatch):
+        case, days = _TrimCase(), self._recorded(monkeypatch)
+        [plan] = case.live(monkeypatch, 10_000, cap=0.10)
+        assert days == [(_B_CLOSE - _A_CLOSE).days]
+        assert plan.count == case.backtest(10_000, cap=0.10)[0].sell
+
+    def test_a_lone_leg_counts_them_only_when_its_partner_closed_at_its_deadline(
+            self, monkeypatch):
+        # Two events: the partner's wording says January 20, and it closed then
+        case, days = _LoneTrimCase(), self._recorded(monkeypatch)
+        [plan] = case.live(monkeypatch, 10_000, cap=0.10)
+        assert days == [(_B_CLOSE - _A_CLOSE).days]
+        # It closed a week early instead: the days are not known, and the trim
+        # is the same one
+        case = _LoneTrimCase()
+        case.world.lookup[_A].close_time = _A_CLOSE - timedelta(days=7)
+        [early] = case.live(monkeypatch, 10_000, cap=0.10)
+        assert days[1:] == [None]
+        assert (early.count, early.proceeds_dollars) == (plan.count, plan.proceeds_dollars)
+
+    def test_a_lone_leg_of_one_event_counts_its_stated_days(self, monkeypatch):
+        # The partner is the January 18 rung of the later market's own event
+        # (January 25), whenever it closed
+        world, days = _lone_trim(_lone_partner()), self._recorded(monkeypatch)
+        [plan] = _lone_trims(world, monkeypatch)
+        assert days == [7] and plan.count > 0
 
 
 class TestTrimWaitAtAnyFrequency:
@@ -5824,9 +5871,10 @@ class TestIsolation:
         assert [ast.unparse(arg) for arg in reads[1].args] == [
             "pair_type", "yes_ask_a", "no_ask_a", "yes_ask_b", "no_ask_b", "k"]
         # The k rule is handed the model's score as it came in (None, or in
-        # model mode the pair's score), and the chance reads that k alone
+        # model mode the pair's score) and the days between the pair's
+        # deadlines, and the chance reads that k alone
         assert [(kw.arg, ast.unparse(kw.value)) for kw in reads[0].keywords] == [
-            ("model_p", "model_p")]
+            ("model_p", "model_p"), ("gap_days", "gap_days")]
         assert not reads[1].keywords
         trim_one = _calls("_trim_one")
         assert {"kelly_trim_count", "kelly_trim_bids", "held_pair_kelly_prob",
@@ -6003,12 +6051,13 @@ class TestIsolation:
         # ... and, in model mode, the model's chance once its score passed
         # (None with model mode off)
         assert [(kw.arg, ast.unparse(kw.value)) for kw in forecast.keywords] == [
-            ("settings", "settings"), ("category", "category"), ("model_p", "model_p")]
+            ("settings", "settings"), ("category", "category"), ("model_p", "model_p"),
+            ("gap_days", "gap_days")]
         # The k the line names is read at the mid spread of the same four quotes,
-        # with the same model chance
+        # with the same model chance and the same days
         (named,) = _calls_of("_trim_one", "pair_k_text")
         assert [(kw.arg, ast.unparse(kw.value)) for kw in named.keywords] == [
-            ("model_p", "model_p")]
+            ("model_p", "model_p"), ("gap_days", "gap_days")]
         assert [ast.unparse(arg) for arg in named.args] == [
             "settings", "category",
             "time_series_mid_spread(1.0 - no_bid_a, 1.0 - yes_bid_a, 1.0 - no_bid_b, "
@@ -6025,7 +6074,9 @@ class TestIsolation:
         # the pair that day in a Models-tab replay (None in every other run)
         assert [(kw.arg, ast.unparse(kw.value)) for kw in theirs.keywords] == [
             ("settings", "settings"), ("category", "first.kalshi_category"),
-            ("model_p", "model_p")]
+            ("model_p", "model_p"),
+            ("gap_days", "first.lone_gap_days if lone and settings.k_by_days is not None "
+                         "else first.deadline_gap_days")]
         # The rule's own arguments, in its order
         (decided,) = _calls_of("_trim_one", "kelly_trim_count")
         assert [ast.unparse(arg) for arg in decided.args] == [

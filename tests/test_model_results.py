@@ -54,11 +54,12 @@ from . import model_results_fixture as fx
 # The two field lists, in order: whatever reads the results reads them by
 # these names
 VIEW_FIELDS = ("start", "end", "row_set", "rows", "events", "set_aside_pairs",
-               "saved_trades_set_aside", "columns", "metrics", "replays", "trades_excluded")
+               "saved_trades_set_aside", "columns", "metrics", "replays", "trades_excluded",
+               "not_measured")
 RESULTS_FIELDS = ("saved_name", "saved_model_kind", "saved_read_on", "kept_settings", "views",
                   "entry_check", "calibration", "importance", "history", "settle_dropped",
                   "first_month", "data_through", "trained_at", "final_models", "not_trained",
-                  "cap_replays", "held_rebalance")
+                  "cap_replays", "held_rebalance", "rank_by")
 SEPTEMBER, OCTOBER, NOVEMBER, DECEMBER = fx.MONTHS
 
 
@@ -167,13 +168,13 @@ class TestTheFieldLists:
 
     def test_model_results_fields(self):
         assert tuple(field.name for field in fields(ModelResults)) == RESULTS_FIELDS
-        # Only the last two have a default, None: the Backtest tab's model
+        # Only the last three have a default, None: the Backtest tab's model
         # replays and what they held, which a run with no replays leaves
-        # unset
+        # unset, and what the replays ranked each day's pairs by
         defaults = {field.name: field.default for field in fields(ModelResults)
                     if field.default is not MISSING}
         assert all(field.default_factory is MISSING for field in fields(ModelResults))
-        assert defaults == {"cap_replays": None, "held_rebalance": None}
+        assert defaults == {"cap_replays": None, "held_rebalance": None, "rank_by": None}
 
     def test_both_are_mutable_dataclasses(self):
         # Mutable, like CategoryKResults, so a backtest can fill them in parts

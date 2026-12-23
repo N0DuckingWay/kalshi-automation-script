@@ -124,7 +124,7 @@ class TestTerms:
         assert config.CATEGORY_K_FIXED_TOGGLES == {
             "tier_floors": False, "spread_band": (0.0, 1.0), "exclude_categories": None,
             "exclude_tags": None, "min_price_move": None, "sell_at": None,
-            "sell_min_days": None, "buy_min_days_to_close": None}
+            "sell_min_days": None, "buy_min_days_to_close": None, "k_by_days": None}
         for words in ("spread band 0-1", "tier floors off", "nothing excluded", "no selling",
                       "any price movement", "Skip if closing within off",
                       "but Rebalance and Rebalance until",
