@@ -25,10 +25,13 @@ Dependencies:
 Notes:
     It must never get in a live run's way, so every request goes through one
     gate (_gate). The gate lets only GET requests through, waits between
-    them, and stops the pull once a live run holds the live-run lock or the
-    time is up. An alarm ends a request that hangs at the time limit, and if
-    neither works, a last-resort timer ends the process half a minute later.
-    Everything runs in the main thread, the only one an alarm can interrupt.
+    them, and stops the pull before its next request once a live run holds
+    the live-run lock or the time is up. A request already waiting for its
+    reply is not cut short by a live run: the connection library below the
+    gate can even send it once more, which can take about 20 seconds. An
+    alarm ends a request that hangs at the time limit, and if neither works,
+    a last-resort timer ends the process half a minute later. Everything runs
+    in the main thread, the only one an alarm can interrupt.
 
     A pull that is stopped at any point leaves whole files only: each file is
     written under a temporary name and put in place once complete.
@@ -123,9 +126,11 @@ def _gate(client: Any, deadline: float) -> None:
     Send every request of this client through the pull's checks.
 
     Replaces the client's own transport (its rest_client's request), which
-    every call of the client ends in, retries included. Before each request
-    it waits config.DATA_PULL_REQUEST_PAUSE_SECONDS since the last one ended,
-    then checks that the pull may go on.
+    every call of the client ends in, the retries of _http.py included. Before
+    each request it waits config.DATA_PULL_REQUEST_PAUSE_SECONDS since the
+    last one ended, then checks that the pull may go on. It does not see the
+    one time the connection library sends a request again by itself after no
+    reply came (config.KALSHI_GET_RESENDS).
 
     Args:
         client (Any): A client from historical.build_prod_live_client.

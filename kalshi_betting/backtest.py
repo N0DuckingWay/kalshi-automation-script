@@ -2166,16 +2166,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-cache", action="store_true",
-        help="Re-fetch all data from the API instead of reading the disk cache (the "
-             "pair database's rebuild included: its settled markets are put together "
-             "again in full and their candles fetched again)",
+        help="Put the list of settled markets together again and fetch every candle again "
+             "instead of reading them from the disk cache (the pair database's rebuild "
+             "included). Finished days of settled markets already on disk are still used",
     )
     parser.add_argument(
         "--latest-data", action="store_true",
         help="Bring the settled markets up to the minute, for the backtest and the pair "
              "database. Without it, a second run on one UTC day uses the market list the "
              "first run put together. If the update fails, the log says so and the list on "
-             "hand is used. Cannot be used with --no-cache, which downloads everything again",
+             "hand is used. The updated list replaces the saved one, which can stop another "
+             "backtest that is still reading it. Cannot be used with --no-cache, which puts "
+             "the whole list together again anyway",
     )
     parser.add_argument(
         "--max-horizon-days", type=int, default=None, metavar="DAYS",
@@ -2604,8 +2606,8 @@ def main() -> None:
     if args.accept_changed_simulator:
         parser.error("--accept-changed-simulator applies only with --dashboard-only")
     if args.latest_data and args.no_cache:
-        parser.error("--latest-data cannot be used with --no-cache, which downloads "
-                     "everything again")
+        parser.error("--latest-data cannot be used with --no-cache, which puts the whole "
+                     "list of settled markets together again anyway")
     # Every return is measured against the starting balance, so it must be a
     # real amount above 0 (float() also reads "nan" and "inf")
     if args.balance is not None and not (math.isfinite(args.balance) and args.balance > 0):

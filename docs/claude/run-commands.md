@@ -304,8 +304,10 @@ python3 -m kalshi_betting.backtest --no-cache
 # Backtest with every market settled up to this minute. A second backtest on one UTC day
 # otherwise uses the market list the first one put together, with no download. This brings that
 # list (and the pair database's) up to date first, downloading only what settled since; if that
-# fails, the log says so and the list on hand is used. Not with --no-cache or --dashboard-only
-# (exit 2)
+# fails, the log says so and the list on hand is used. The new list replaces the saved one, which
+# can stop another backtest that is still reading it, so use it when no other one is running in
+# this folder. Not with --no-cache, which puts the whole list together again anyway, or
+# --dashboard-only (exit 2)
 python3 -m kalshi_betting.backtest --latest-data
 
 # Backtest, only enter trades whose later-closing leg is within 14 days of the simulated entry date
@@ -687,8 +689,9 @@ python3 -m kalshi_betting.scheduler
 # trades from scheduled_runs/; one scheduler per machine, a second exits 1)
 
 # The hourly data pull: saves the markets settled since the last pull, so a later backtest has
-# less to download. Reads only, places no trades, takes at most 10 minutes, and stops at once when
-# a live run starts. The scheduler starts one after each live run that ends with exit code 0 when
+# less to download (a backtest run from the same folder: each checkout has its own backtest_cache/).
+# Reads only, places no trades, takes at most 10 minutes, and stops before its next request when a
+# live run starts. The scheduler starts one after each live run that ends with exit code 0 when
 # config.HOURLY_DATA_PULL_ENABLED is on; it is off, and while it is off the command does nothing
 # without --ignore-setting. Its log is kalshi_data_pull.log. Exit codes: 0 when done or when it had
 # a normal reason to stop (the log names it), 1 for an error. How to turn it on: "The scheduler can

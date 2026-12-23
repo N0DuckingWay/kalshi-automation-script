@@ -2999,7 +2999,10 @@ BACKTEST_MIN_FREE_DISK_GB = 50
 # backtest has less to download; it places no trades. The scheduler reads this
 # when it starts, so a change counts from its next start, and each pull reads
 # it too and does nothing when it is off. `python3 -m kalshi_betting.data_pull
-# --ignore-setting` runs one pull by hand whatever this says.
+# --ignore-setting` runs one pull by hand whatever this says. Change it only
+# while no backtest is running or waiting to be continued: building its results
+# page checks that no file of this package changed, this one included, and
+# otherwise goes on more slowly, or starts over.
 HOURLY_DATA_PULL_ENABLED = False
 
 # The longest one pull may run, in seconds. One that is not done by then stops;
@@ -3018,9 +3021,10 @@ DATA_PULL_OVERLAP_SECONDS = 60 * 60
 # Kalshi's own rounding of settlement times.
 DATA_PULL_SEARCH_MARGIN_SECONDS = 5 * 60
 
-# How long after a UTC day ends before a pull saves it for good, in seconds,
-# since a saved day is never downloaded again: long enough for Kalshi to list
-# every market that settled in it.
+# How long after a UTC day ends before a pull saves it for good, in seconds.
+# Meant to be long enough for Kalshi to list every market that settled in it: a
+# saved day is never downloaded again, so a market listed later than this is
+# missing from every later backtest.
 DATA_PULL_DAY_SETTLE_SECONDS = 6 * 60 * 60
 
 # The smallest share of an earlier download's markets that a pull's new

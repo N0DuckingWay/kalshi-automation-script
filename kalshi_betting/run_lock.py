@@ -32,8 +32,8 @@ Dependencies:
     scheduler lock while it runs; and defaults_server.py checks the live-run
     lock with held() before it offers a real-money run, naming the run in the
     way with holder(), and the scheduler lock with scheduler_held() before it
-    offers to start a scheduler. data_pull.py takes its own lock, and stops as
-    soon as held() says a live run is going.
+    offers to start a scheduler. data_pull.py takes its own lock, and asks
+    held() before each request, to stop when a live run is going.
 
 Notes:
     The lock is an flock on config.LIVE_RUN_LOCK_FILE, read at call time so

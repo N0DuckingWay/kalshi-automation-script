@@ -41,8 +41,11 @@ Dependencies:
     INCLUDE_MVE_MARKETS, PROD_URL, PRICE_EPSILON) from config.py. Exports
     build_historical_client() and build_prod_live_client(), both called by
     backtest.py (NOT backtester.py, which never builds its own clients;
-    build_prod_live_client() also by depth_model.py and by live_dashboard.py,
-    whose Live trading tab reads the account with it); and
+    build_prod_live_client() also by depth_model.py, market_details.py and
+    data_pull.py, and by live_dashboard.py, whose Live trading tab reads the
+    account with it); save_finished_day(), save_open_day(),
+    remove_finished_open_days() and remove_old_temporary_files(), called by
+    data_pull.py, the hourly data pull; and
     fetch_all_settled_markets(), fetch_candlesticks(), and infer_category(),
     all called by backtester.py (infer_category() by main.py and
     live_portfolio.py too). load_series_categories() is called by
@@ -120,12 +123,13 @@ Notes:
     section for the routing rule. The live frontier (current, partial) day is
     never saved as a finished day; it streams through a sink that keeps only the
     caller's prefilter-passing records as each batch arrives and spools them
-    to an anonymous temporary file (_fetch_live_phase, _FrontierSpool). The
-    hourly data pull keeps what has settled of it so far in a file of its own
-    (backtest_cache/open_day/, save_open_day), which a backtest tops up
-    instead of downloading the day from midnight (_fill_open_day), so
+    to an anonymous temporary file (_fetch_live_phase, _FrontierSpool), so
     neither the partial day nor its prefilter-passing subset — which on the
-    day after a Monday can be most of the day — is ever resident. The two
+    day after a Monday can be most of the day — is ever resident. The hourly
+    data pull keeps what has settled of that day so far in a file of its own
+    (backtest_cache/open_day/, save_open_day). A backtest copies the older
+    part of that file through the same sink and downloads only the rest,
+    instead of the whole day from midnight (_fill_open_day). The two
     sequential fallbacks apply the same prefilter per record but still hold
     their whole filtered result. Those three
     fetch-time filters are the only places the prefilter runs before the
@@ -153,8 +157,10 @@ Notes:
     under and the first second of its partial "frontier" day (meta
     assembled_at, archive_cutoff_ts, live_frontier_ts; informational, never
     part of the identity check). A cache whose frontier day is today (UTC)
-    is served as it is, with zero network calls, and announced (DR-13). One
-    from an earlier day is EXTENDED (_extend_assembled_cache): one
+    is served as it is, with zero network calls, and announced (DR-13),
+    unless the caller asks for the latest markets (`latest`, the backtest's
+    --latest-data). That one, and one from an earlier day, is EXTENDED
+    (_extend_assembled_cache): one
     /historical/cutoff read, then the live endpoint's settled days from its
     frontier day onward (day slices on disk are reused) are spliced in after
     its archive part and before its older live days, in the order a fresh
@@ -4415,10 +4421,13 @@ def _extend_kept(
     """
     Emit-sink body: append the records of one batch that pass `keep` to `dest`.
 
-    Bound with functools.partial into the `emit` callback of the frontier
-    window's _fetch_live_window call (see _fetch_live_phase), so the caller's
-    predicate — the backtester's eligibility prefilter — runs on each batch as
-    its pages arrive instead of once over the whole accumulated partial day.
+    Everything collected for the frontier day passes through here: each batch
+    of a whole-day download (_fill_open_day binds it into the `emit` callback
+    of _fetch_live_window with functools.partial), each batch of a top-up
+    (_fetch_since_cut) and each record kept from the open-day file
+    (_read_open_day). So the caller's predicate — the backtester's
+    eligibility prefilter — runs on each batch as it arrives instead of once
+    over the whole accumulated partial day.
     A rejected record is never appended to `dest`; it is resident only while
     its batch (at most SETTLED_FETCH_CHUNK_RECORDS plus one API page) is in
     flight. The frontier used to be accumulated unfiltered and filtered only
