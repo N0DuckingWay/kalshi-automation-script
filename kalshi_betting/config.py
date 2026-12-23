@@ -3094,6 +3094,19 @@ SETTLED_FETCH_CHUNK_RECORDS = 50_000
 # still being written changes all the time, so a day is far more than enough.
 CACHE_TEMP_FILE_MAX_AGE_SECONDS = 24 * 60 * 60
 
+# How far back each top-up of today's settled markets reaches, in seconds: both
+# the hourly data pull's (data_pull.py) and a backtest's download them again
+# from one hour before the time the saved file runs to (historical.py's
+# open-day file). Kalshi can list a market some minutes after the time it
+# settled at, and one listed later than this is missing from today's file; the
+# download of the finished day brings it in.
+DATA_PULL_OVERLAP_SECONDS = 60 * 60
+
+# How much further back than that the request itself starts, in seconds. What
+# settled before the overlap is dropped again, so this only has to be more than
+# Kalshi's own rounding of settlement times.
+DATA_PULL_SEARCH_MARGIN_SECONDS = 5 * 60
+
 # Number of worker threads used by the backtester's per-ticker candlestick
 # fetch (backtester._fetch_candles_parallel). Currently 8. Each fetch is an
 # independent read-only GET routed through api_call_with_retry, so a 429
