@@ -42,7 +42,8 @@ Purpose:
     per-category k table file the defaults server reads
     (config.K_TABLE_FILE, k_table.json) at each test's own tmp_path, so no
     test reads the table a real backtest wrote into the checkout, or leaves
-    one for the next test; and one points the
+    one for the next test; one does the same for its K by days values
+    (config.K_BY_DAYS_FILE, k_by_days.json); and one points the
     live-run lock (config.LIVE_RUN_LOCK_FILE) at each test's own tmp_path and
     shortens its waits, so no test takes or waits on the machine's real lock
     in the home folder, and points the defaults server's run folders
@@ -121,6 +122,8 @@ Dependencies:
     _V2_UNCHECKED_BASELINES), config (the toggle
     constants, the order-write rate and burst, LIVE_DEFAULTS_FILE,
     K_TABLE_FILE and K_TABLE_FILENAME (the backtest's table file),
+    K_BY_DAYS_FILE and K_BY_DAYS_FILENAME (its K by days values), KByDays,
+    KDaysGroup and KDaysRules (the values make_k_by_days builds),
     live_settings and save_live_defaults, KCell and KTable (the per-category
     k table make_k_table builds), ModelPin (the pin make_model_pin builds),
     the live-run lock's
@@ -139,18 +142,15 @@ Dependencies:
     SHIPPED_CACHE_DIR / SHIPPED_CANDLES_DIR.
 
 Notes:
-    Before DR-51 four tests in test_historical.py (TestFetchAllSettledMarkets'
-    min_settled_ts and cutoff-warning tests) reached the real
-    historical._load_or_build_event_titles through fetch_all_settled_markets
-    without redirecting its cache path — measured by wrapping the function on
-    the pre-DR-51 tree — so a suite run inside a checkout that held a real
-    accumulator parsed it whole on each of them (374 MB on 2026-09-24), even
-    though each asked for no ticker at all. DR-51's empty-request early return
-    already stops that read; this guard makes it impossible for any test,
-    because that function now also MIGRATES a legacy file and then deletes it,
-    which a test must never do to real data. Tests that seed the accumulator
-    still use test_historical.py's isolated_cache fixture, which patches the
-    same two names to the same tmp_path and returns the v2 path.
+    A test that runs historical.fetch_all_settled_markets reaches the real
+    historical._load_or_build_event_titles, and a checkout's real accumulator
+    can be large (374 MB on 2026-09-24). DR-51's empty-request early return
+    stops the read for a request with no ticker; _isolate_event_title_accumulator
+    makes it impossible for any test, because that function also MIGRATES a legacy
+    file and then deletes it, which a test must never do to real data. Tests
+    that seed the accumulator use test_historical.py's isolated_cache
+    fixture, which patches the same two names to the same tmp_path and
+    returns the v2 path.
 
     A test that needs a /series listing seeds historical._SERIES_CATEGORIES_CACHE
     (its tmp_path) itself, or hands the listing in. A test of a per-event
@@ -426,16 +426,17 @@ def _isolate_event_title_accumulator(tmp_path, monkeypatch):
 
 def apply_pre_toggle_defaults(mp) -> None:
     """
-    Pin every binding of the fifteen live toggles to fixed values.
+    Pin every binding of the seventeen live toggles to fixed values.
 
     Tier floors on, no spread band, k 0.75, a 20% per-trade cap, no category
     or tag filter, no rebalancing (no adding to held pairs, no trimming), a
     7-day wait after a trade, no selling, no "Skip if closing within", no
-    per-category k and no model mode. A file saved from these values holds
-    the six required toggles, "rebalance_wait_days": 7 and
-    "buy_min_days_to_close": null, since the writer leaves the other seven
-    optional ones out while they are off and always writes those two (a
-    file that leaves either out reads it as 7 days). Patches
+    per-category k, no K by days, no model mode and the "Widest gap" pair
+    choice. A file saved from these values holds the six required toggles,
+    "rebalance_wait_days": 7 and "buy_min_days_to_close": null, since the
+    writer leaves the other nine optional ones out while they are at their
+    defaults and always writes those two (a file that leaves either out
+    reads it as 7 days). Patches
     config's constants, read at call time, AND the by-value copies backtester
     (k, the per-trade cap and the wait) and backtest (k) bind at import, or a
     test would price with one value and size with another; no other module
@@ -461,6 +462,8 @@ def apply_pre_toggle_defaults(mp) -> None:
     mp.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", None)
     mp.setattr(config, "CATEGORY_K", None)
     mp.setattr(config, "MODEL", None)
+    mp.setattr(config, "PAIR_CHOICE", config.PAIR_CHOICE_WIDEST)
+    mp.setattr(config, "K_BY_DAYS", None)
     mp.setattr(backtester, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 0.75)
     mp.setattr(backtester, "BUDGET_FRACTION", 0.20)
     mp.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", 7)
@@ -607,6 +610,22 @@ def _isolate_k_table_file(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_k_by_days_file(tmp_path, monkeypatch):
+    """
+    Point the backtest's K by days file at this test's tmp_path.
+
+    config.read_k_by_days_file looks at config.K_BY_DAYS_FILE when it is
+    called, so no test reads the k_by_days.json a real backtest wrote into
+    the checkout, and a test that writes one never leaves it for the next.
+
+    Args:
+        tmp_path (Path): pytest's per-test temporary directory.
+        monkeypatch (pytest.MonkeyPatch): Restores the real path afterwards.
+    """
+    monkeypatch.setattr(config, "K_BY_DAYS_FILE", tmp_path / config.K_BY_DAYS_FILENAME)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_live_runs(tmp_path, monkeypatch):
     """
     Point the live-run lock and the defaults server's run folders at this test's tmp_path.
@@ -744,6 +763,42 @@ def make_k_table(k: float = 0.8, *, categories: tuple[str, ...] = ("Politics",),
         cells=tuple((name, (cell(40),) * config.CATEGORY_K_BAND_COUNT) for name in categories),
         bands=(cell(100),) * config.CATEGORY_K_BAND_COUNT, overall=cell(500), min_count=12.0,
         built_from=built_from)
+
+
+def make_k_by_days(ks: tuple[float | None, ...] = (0.45, 0.9, None), *, overall: float = 0.6,
+                   built_from: str = "test values", **rules) -> config.KByDays:
+    """
+    Build a valid K by days table, for tests.
+
+    A group with its own k measured it on 200 pairs from 90 events; one given
+    None holds 10 pairs, too few, and uses the k of all pairs.
+
+    Args:
+        ks (tuple[float | None, ...]): One k per config.DEADLINE_GAP_GROUPS,
+            above 0 and at most 1; None for a group with too few pairs.
+        overall (float): Keyword-only. The k of all pairs together.
+        built_from (str): Keyword-only. The line saying what it was measured on.
+        **rules: Any config.KDaysRules field to change; the defaults are the
+            values apply_pre_toggle_defaults pins (tier floors on, any gap,
+            nothing excluded, "Skip if closing within" off).
+
+    Returns:
+        config.KByDays: The table.
+    """
+    groups = tuple(config.KDaysGroup(pairs=10, events=4, measured=0.3, k=overall, source="all")
+                   if k is None else
+                   config.KDaysGroup(pairs=200, events=90, measured=k, k=k, source="own")
+                   for k in ks)
+    pairs = sum(group.pairs for group in groups)
+    return config.KByDays(
+        groups=groups,
+        overall=config.KDaysGroup(pairs=pairs, events=pairs // 3, measured=overall, k=overall,
+                                  source="own"),
+        min_pairs=50, built_from=built_from,
+        rules=config.KDaysRules(**{
+            "tier_floors": True, "spread_band": (0.0, 1.0), "buy_min_days_to_close": None,
+            "exclude_categories": None, "exclude_tags": None, "same_event_ladders": True,
+            **rules}))
 
 
 def make_model_pin(kind: str = "xgboost", prefix: str = "1a2b3c4d") -> config.ModelPin:

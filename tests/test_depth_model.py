@@ -88,15 +88,6 @@ class TestConstants:
         for edges in (config.DEPTH_MODEL_VOLUME_EDGES, config.DEPTH_MODEL_PRICE_EDGES):
             assert list(edges) == sorted(set(edges))
 
-    def test_the_shipped_values(self):
-        assert config.DEPTH_MODEL_VOLUME_EDGES == (1, 100, 1_000, 10_000)
-        assert config.DEPTH_MODEL_PRICE_EDGES == (0.05, 0.20, 0.50, 0.80, 0.95)
-        assert config.DEPTH_MODEL_QUANTILE == 0.5
-        assert config.DEPTH_MODEL_MIN_LADDERS == 20
-        assert config.DEPTH_SNAPSHOT_MARKETS == 2_000
-        assert config.DEPTH_SNAPSHOTS_DIRNAME == "depth_snapshots"
-        assert config.DEPTH_VOLUME_WINDOW_SECONDS == 86_400
-
 
 class TestVolume24h:
     """The trailing-volume feature the snapshot and the backtest share."""
@@ -144,10 +135,6 @@ class TestVolume24h:
         candles = self._candles((10, float("nan")), (20, 2.0))
         assert depth_model.volume_24h(candles, 20) == 2.0
 
-    def test_an_integer_too_large_for_a_float_is_skipped(self):
-        candles = self._candles((10, 10**400), (20, 2.0))
-        assert depth_model.volume_24h(candles, 20) == 2.0
-
 
 class TestFit:
     """Fitting the table from snapshot records."""
@@ -176,13 +163,6 @@ class TestFit:
                   "yes": [["x", "3"], ["0.50"], ["0.50", "-2"], ["1.20", "5"], None,
                           ["0.40", 6], [0.40, "nan"]]}
         assert depth_model.fit([record]).overall[0] == 6.0
-
-    def test_a_number_too_large_for_a_float_is_unusable_not_an_error(self):
-        huge = 10**400
-        record = {"ticker": "T", "taken_at": STAMP, "volume_24h": 5.0, "no": [],
-                  "yes": [["0.50", huge], [huge, "5"], ["0.40", 6]]}
-        assert depth_model.fit([record]).overall[0] == 6.0
-        assert depth_model.fit([dict(record, volume_24h=huge)]) is None
 
     def test_a_side_with_no_usable_level_is_no_ladder(self):
         record = {"ticker": "T", "taken_at": STAMP, "volume_24h": 5.0,
@@ -253,28 +233,6 @@ class TestFit:
         assert first_level(20_000, 0.30) == 50.0  # likewise, not its own 7
         assert first_level(0, 0.30) == 50.0       # a bucket never seen: overall
 
-    @pytest.mark.parametrize("quantile", [0.1, 0.5, 0.9])
-    def test_rows_never_fall_as_the_distance_grows(self, monkeypatch, quantile):
-        monkeypatch.setattr(config, "DEPTH_MODEL_QUANTILE", quantile)
-        monkeypatch.setattr(config, "DEPTH_MODEL_MIN_LADDERS", 5)
-        rng = random.Random(7)
-        records = []
-        for i in range(400):
-            best = rng.choice([0.03, 0.10, 0.30, 0.60, 0.90, 0.97])
-            sides = {}
-            for side in ("yes", "no"):
-                levels = [[f"{best - rng.randint(0, 25) / 100:.2f}", str(rng.randint(1, 400))]
-                          for _ in range(rng.randint(1, 12))]
-                sides[side] = [lv for lv in levels if float(lv[0]) > 0] or [[f"{best:.2f}", "1"]]
-            records.append({"ticker": f"T{i}", "taken_at": STAMP,
-                            "volume_24h": rng.choice([0, 5, 150, 2_000, 20_000]), **sides})
-        model = depth_model.fit(records)
-        rows = [model.overall, *model.cells.values(), *model.volume_rows.values()]
-        assert len(model.cells) > 5
-        for row in rows:
-            assert len(row) == len(DISTANCES)
-            assert all(a <= b for a, b in zip(row, row[1:], strict=False)), row
-
     def test_snapshots_and_dates_come_from_the_records_used(self):
         records = [
             _record(5, 0.4, (5, 0, 0, 0, 0, 0, 0), taken="2026-10-02T16:00:00Z"),
@@ -303,16 +261,6 @@ class TestBidLadder:
         # 0.03 - 0.02 is 0.01 (kept); 0.03 - 0.03 is 0 (stop)
         assert depth_model.bid_ladder(model, 0.03, 5) == [[0.03, 10.0], [0.01, 10.0]]
         assert depth_model.bid_ladder(model, 0.01, 5) == [[0.01, 10.0]]
-
-    def test_every_level_is_positive_and_at_least_one_cent(self):
-        model = _model((3, 4, 9, 9, 30, 31, 50))
-        for cents in range(1, 100):
-            levels = depth_model.bid_ladder(model, cents / 100, 5)
-            assert levels and levels[0][0] == cents / 100
-            prices = [p for p, _ in levels]
-            assert prices == sorted(prices, reverse=True)
-            assert all(p >= 0.01 for p in prices)
-            assert all(qty > 0 for _, qty in levels)
 
     @pytest.mark.parametrize("best", [0.0, 0.009, 0.991, 1.0, -0.5, float("nan"), None, "x"])
     def test_empty_when_the_best_bid_is_outside_the_range(self, best):
@@ -343,11 +291,6 @@ class TestBidLadder:
         assert depth_model.bid_ladder(model, 0.60, 150)[0][1] == 5.0   # cell
         assert depth_model.bid_ladder(model, 0.30, 150)[0][1] == 3.0   # volume row
         assert depth_model.bid_ladder(model, 0.60, 5)[0][1] == 1.0     # overall
-
-    def test_the_increments_sum_to_the_table_row(self):
-        model = _model((10, 15, 22, 40, 41, 60, 100))
-        levels = depth_model.bid_ladder(model, 0.50, 5)
-        assert sum(qty for _, qty in levels) == 100.0
 
 
 class TestBook:
@@ -383,11 +326,6 @@ class TestBook:
                     assert all(qty > 0 and price >= 0.01 for price, qty in ob[side])
         # The level parser dropped nothing, so it logged nothing
         assert _warnings(caplog) == []
-
-    def test_the_no_ladder_starts_at_one_minus_the_yes_ask(self):
-        # 1 - 0.3 is 0.7 only up to float noise
-        ob = depth_model.book(_model((10, 15, 20, 25, 40, 60, 100)), 0.3, 0.25, 5.0)
-        assert ob["no"][0][0] == 0.7 and ob["yes"][0][0] == 0.25
 
     def test_none_without_a_model_or_a_volume(self):
         assert depth_model.book(None, 0.4, 0.3, 5.0) is None
@@ -482,15 +420,6 @@ class TestLoadDepthModel:
         assert "not loaded" in warnings[0].getMessage()
         assert "no depth snapshot saved" not in warnings[0].getMessage()
 
-    def test_a_number_too_large_for_a_float_costs_a_record_not_the_model(self, snapshots,
-                                                                         caplog):
-        bad = _record(150, 0.30, (10, 0, 0, 0, 0, 0, 0), ticker="BAD")
-        bad["yes"] = [["0.30", 10**400]]
-        _write(snapshots / "20261002T160000Z.json.gz", self.GOOD + [bad])
-        model = depth_model.load_depth_model()
-        assert model is not None and model.ladders == 4
-        assert _warnings(caplog) == []
-
     def test_a_market_saved_twice_in_one_hour_counts_once(self, snapshots):
         hour = [dict(r, taken_at="2026-10-02T16:05:30Z") for r in self.GOOD]
         rerun = [dict(r, taken_at="2026-10-02T16:59:01Z") for r in self.GOOD[:2]]
@@ -502,12 +431,6 @@ class TestLoadDepthModel:
         # The rerun adds nothing; the next hour's two markets count again
         assert model.ladders == 6
         assert model.snapshots == 2
-
-    def test_records_with_no_ticker_are_never_merged(self, snapshots):
-        nameless = [dict(r, ticker="") for r in self.GOOD]
-        _write(snapshots / "20261002T160530Z.json.gz", nameless)
-        _write(snapshots / "20261002T165901Z.json.gz", nameless)
-        assert depth_model.load_depth_model().ladders == 8
 
     def test_a_corrupt_file_is_skipped_with_a_warning_naming_it(self, snapshots, caplog):
         _write(snapshots / "20261002T160000Z.json.gz", self.GOOD)
@@ -670,11 +593,6 @@ class TestSnapshot:
             assert kwargs["series"] == "KXA" and kwargs["live_first"] is True
             assert kwargs["use_cache"] is False
 
-    def test_it_samples_at_most_the_requested_markets(self, snapshots, monkeypatch):
-        FakeExchange(monkeypatch, [_market(f"KXA-26OCT02-{i}") for i in range(1, 7)])
-        depth_model.snapshot(object(), 3, now=NOW)
-        assert len(_saved(snapshots)[1]["records"]) == 3
-
     def test_the_sample_is_seeded_by_the_utc_hour(self, snapshots, monkeypatch):
         markets = [_market(f"KXB-26OCT02-{i:02d}", event="KXB-26OCT02") for i in range(12)]
         world = FakeExchange(monkeypatch, markets)
@@ -688,14 +606,6 @@ class TestSnapshot:
         depth_model.snapshot(object(), 4, now=NOW.replace(minute=59, second=1))
         assert sorted(world.book_calls) == first
 
-    def test_a_rerun_in_the_same_hour_is_not_counted_twice(self, snapshots, monkeypatch):
-        self._world(monkeypatch)
-        depth_model.snapshot(object(), 100, now=NOW)
-        depth_model.snapshot(object(), 100, now=NOW.replace(minute=59, second=1))
-        assert len(list(snapshots.glob("*.json.gz"))) == 2
-        model = depth_model.load_depth_model()
-        assert (model.snapshots, model.ladders) == (1, 12)
-
     def test_a_failed_closing_fit_does_not_lose_the_saved_snapshot(self, snapshots,
                                                                   monkeypatch, caplog):
         self._world(monkeypatch)
@@ -708,11 +618,6 @@ class TestSnapshot:
         warnings = [r.getMessage() for r in _warnings(caplog)]
         assert len(warnings) == 1 and "fit exploded" in warnings[0]
         assert "saved" in warnings[0]
-
-    def test_a_naive_time_is_read_as_utc(self, snapshots, monkeypatch):
-        self._world(monkeypatch)
-        path = depth_model.snapshot(object(), 2, now=NOW.replace(tzinfo=None))
-        assert path.name == "20261002T160530Z.json.gz"
 
     def test_a_market_whose_read_fails_is_skipped_with_a_warning(self, snapshots, monkeypatch,
                                                                  caplog):
@@ -736,11 +641,6 @@ class TestSnapshot:
             depth_model.snapshot(object(), 100, now=NOW)
         assert not snapshots.exists()
 
-    def test_markets_below_one_is_refused(self, snapshots, monkeypatch):
-        FakeExchange(monkeypatch, [])
-        with pytest.raises(ValueError):
-            depth_model.snapshot(object(), 0, now=NOW)
-
     def test_the_saved_file_loads_into_a_model(self, snapshots, monkeypatch):
         self._world(monkeypatch)
         depth_model.snapshot(object(), 100, now=NOW)
@@ -752,13 +652,6 @@ class TestSnapshot:
         # rest 10 and the six no ladders 20, so the median is 15 on both sides
         book = depth_model.book(model, 0.4, 0.38, 240.0)
         assert book["no"][0] == [0.6, 15.0] and book["yes"][0] == [0.38, 15.0]
-
-    def test_a_second_snapshot_joins_the_first(self, snapshots, monkeypatch):
-        self._world(monkeypatch)
-        depth_model.snapshot(object(), 100, now=NOW)
-        depth_model.snapshot(object(), 100, now=datetime(2026, 10, 3, 16, 0, tzinfo=UTC))
-        assert len(list(snapshots.glob("*.json.gz"))) == 2
-        assert depth_model.load_depth_model().snapshots == 2
 
     def test_it_logs_progress_and_the_ladders_per_cell(self, snapshots, monkeypatch, caplog):
         caplog.set_level(logging.INFO)

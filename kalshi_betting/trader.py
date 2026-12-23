@@ -117,8 +117,9 @@ Dependencies:
     LiveSettings, live_settings, leg_cash_cents, which rounds a leg's cost up
     to the cent, and count_text, which writes a contract count exactly in an
     alert or a marker); scanner.py (each leg's side and price, pair_held,
-    which says which held pair, if any, a pair adds to, the price-grid math,
-    validate_pair_price); _http.py (signed requests, retried position reads
+    which says which held pair, if any, a pair adds to, pair_full_name, which
+    names a dropped pair by its title and its two contracts, the price-grid
+    math, validate_pair_price); _http.py (signed requests, retried position reads
     and readers for error replies); auth.py (read_shard_balances);
     reporter.py (TradeResult); strategy.py (TradeSpec); and ApiException from
     the kalshi_python_sync SDK. scanner's ceil_to_tick, v2_limit_price and
@@ -265,6 +266,7 @@ from .scanner import (
     floor_to_tick,
     leg_prices,
     leg_sides,
+    pair_full_name,
     pair_held,
     tick_size_for_price,
     v2_bottom_of_grid_price,
@@ -2704,8 +2706,8 @@ def pre_execution_check(client: Any, portfolio: list, *,
                 ok = future.result()
             except Exception as exc:
                 logging.warning(
-                    "Pre-execution check raised for '%s' — dropping: %s",
-                    spec.pair.canonical_title, api_error_summary(exc),
+                    "Pre-execution check raised for %s — dropping: %s",
+                    pair_full_name(spec.pair), api_error_summary(exc),
                 )
                 continue
             if ok:
@@ -3313,8 +3315,8 @@ def ensure_shard_collateral(
     kept, dropped = _partition_by_funding(portfolio, unfunded)
     for spec in dropped:
         logging.warning(
-            "Dropping '%s' — leg shard(s) %s include an under-funded shard %s",
-            spec.pair.canonical_title, sorted(_spec_shards(spec)), sorted(unfunded),
+            "Dropping %s — leg shard(s) %s include an under-funded shard %s",
+            pair_full_name(spec.pair), sorted(_spec_shards(spec)), sorted(unfunded),
         )
     logging.warning(
         "Collateral funding incomplete: %d of %d selected trade(s) dropped.",

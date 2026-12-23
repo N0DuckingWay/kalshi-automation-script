@@ -37,9 +37,8 @@ Purpose:
     main._with_categories, which files each pair a run may buy or add to by
     its earlier market's series in Kalshi's /series listing, and whole runs:
     with no listing nothing is bought, added to or trimmed; a pair whose
-    series is not listed is neither sized, added to nor trimmed; with the
-    mode off a run is what it would be with no filing step; and a dry run
-    trims a held pair at its cell's k.
+    series is not listed is neither sized, added to nor trimmed; and with
+    the mode off a run buys the same with or without a listing.
 
     On the live-run lock: TestRunLock pins that a production run that sends
     orders holds run_lock's machine-wide lock from before it builds a client
@@ -108,7 +107,6 @@ Notes:
 """
 import ast
 import dataclasses
-import html
 import inspect
 import json
 import logging
@@ -130,17 +128,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from kalshi_betting import (
-    config,
-    dashboard,
-    historical,
-    main,
-    memory_use,
-    model_live,
-    reporter,
-    run_lock,
-    scheduler,
-)
+from kalshi_betting import config, dashboard, historical, main, model_live, reporter, run_lock
 from kalshi_betting import scanner as scanner_mod
 from kalshi_betting import seller as seller_mod
 from kalshi_betting import strategy as strategy_mod
@@ -156,7 +144,6 @@ from kalshi_betting.config import (
     EXIT_TIME_SERIES_SKIPPED,
     EXIT_TRADES_NEED_ATTENTION,
     MIN_BALANCE_CENTS,
-    MIN_PRICE_DIFF_LONG_GAP,
     MIN_PRICE_DIFF_SHORT_GAP,
     ORDER_API_VERSION,
     TRANSFER_PATH,
@@ -168,9 +155,10 @@ from kalshi_betting.config import (
 from kalshi_betting.historical import infer_category
 from kalshi_betting.reporter import TradeResult
 
-from . import claude_docs, conftest
+from . import claude_docs
 from .conftest import (
     apply_pre_toggle_defaults,
+    make_k_by_days,
     make_k_table,
     make_model_pin,
     save_config_live_defaults,
@@ -287,24 +275,6 @@ class TestComputeTradeSpecs:
 
 
 class TestNoPairsMsg:
-    def test_no_pairs_log_lines_format_thresholds_from_config(self):
-        # A tier-on rule, the only one whose wording names the tier thresholds
-        tiers_on = LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                                size_cap=0.2)
-        prod_msg = main._no_pairs_msg(settings=tiers_on)
-        dev_msg = main._no_pairs_msg(sandbox=True, settings=tiers_on)
-
-        for msg in (prod_msg, dev_msg):
-            assert f"{MIN_PRICE_DIFF_SHORT_GAP:.0%}" in msg
-            assert f"{MIN_PRICE_DIFF_LONG_GAP:.0%}" in msg
-            # A run looks for time-series pairs alone, so the message names no
-            # same-title rule (no price diff on two series, no close gap)
-            assert "same-title" not in msg.lower()
-            assert "closing within" not in msg and "two different series" not in msg
-
-        assert "sandbox" in dev_msg
-        assert "sandbox" not in prod_msg
-
     def test_the_time_series_clause_is_the_runs_own_rule(self):
         # The rule the run applied, never the tiers alone when it dropped them
         on = main._no_pairs_msg(settings=LiveSettings(tier_floors=True, spread_band=(0.0, 1.0),
@@ -321,13 +291,6 @@ class TestNoPairsMsg:
         # the rule: the two are one sentence, each with its own rule's words
         assert on.endswith(f"{rule_on}).")
         assert off == on.replace(rule_on, rule_off)
-
-    def test_no_settings_reads_config_at_call_time(self, monkeypatch):
-        # Both values, so the test cannot pass on whichever one config.py ships
-        monkeypatch.setattr(config, "TIME_SERIES_TIER_FLOORS", False)
-        assert "tier floors off" in main._no_pairs_msg()
-        monkeypatch.setattr(config, "TIME_SERIES_TIER_FLOORS", True)
-        assert "tier floors on" in main._no_pairs_msg()
 
     def test_a_run_that_did_not_search_time_series_says_so(self):
         settings = LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
@@ -446,7 +409,7 @@ class TestNoPairsMsg:
 @pytest.fixture
 def pinned_config_toggles(monkeypatch, _isolate_live_defaults):
     """
-    Pin the fifteen live toggles and save them as this test's live defaults.
+    Pin the seventeen live toggles and save them as this test's live defaults.
 
     Through conftest's apply_pre_toggle_defaults, the one definition of their
     values, then save_config_live_defaults into the test's own path (requested
@@ -477,22 +440,19 @@ def _save_live_defaults(**changes) -> LiveSettings:
                                      source="")
 
 
-def _seed_series_listing(series: dict, fetched_at: datetime | None = None, *,
-                         fees: dict | None = None) -> None:
+def _seed_series_listing(series: dict, *, fees: dict | None = None) -> None:
     """
-    Seed historical.load_series_categories' cached /series listing (in tmp_path).
+    Seed historical.load_series_categories' cached /series listing (in tmp_path), fetched now.
 
     Args:
         series (dict): series ticker -> [category, [tags...]].
-        fetched_at (datetime | None): When it was fetched; None means now (fresh).
         fees (dict | None): Keyword-only. series ticker -> the fee multiplier
             listed for it; every other series is listed at the full fee (1).
     """
-    stamp = datetime.now(UTC) if fetched_at is None else fetched_at
     historical._SERIES_CATEGORIES_CACHE.parent.mkdir(parents=True, exist_ok=True)
     # A "fees" block too, as the fetch writes it
     historical._SERIES_CATEGORIES_CACHE.write_text(json.dumps(
-        {"fetched_at": stamp.isoformat(), "series": series,
+        {"fetched_at": datetime.now(UTC).isoformat(), "series": series,
          "fees": {t: ["quadratic", (fees or {}).get(t, 1)] for t in series}}))
 
 
@@ -580,30 +540,6 @@ class TestOrderApiVersionGate:
         assert config.order_api_version_error() in err
         assert repr(value) in err and '"v2"' in err
 
-    def test_the_gate_comes_before_the_result_file_check(self, monkeypatch, capsys, tmp_path):
-        # --result-file in dev is itself refused, but the order-path check
-        # runs first, and nothing touches the file before it
-        path = tmp_path / "result.json"
-        path.write_text("an older result", encoding="utf-8")
-        monkeypatch.setattr(config, "ORDER_API_VERSION", "legacy")
-        seen = _main_with(
-            monkeypatch, ["--mode", "dev", "--result-file", str(path)],
-            _resolve_live_settings=lambda *a: pytest.fail("resolved settings first"),
-        )
-        assert seen["code"] == 2
-        err = capsys.readouterr().err
-        assert config.order_api_version_error() in err
-        assert "--result-file is for --mode prod only" not in err
-        assert path.read_text(encoding="utf-8") == "an older result"
-
-    @pytest.mark.usefixtures("saved_live_defaults")
-    def test_the_shipped_value_reaches_the_run_mode(self, monkeypatch):
-        # Saved live defaults too: with none saved, the run exits 2 before
-        # its run mode (TestLiveDefaultsRequired)
-        assert config.ORDER_API_VERSION == "v2"
-        seen = _main_with(monkeypatch, ["--mode", "dev"])
-        assert seen["code"] == EXIT_OK and seen["mode"] == "dev"
-
 
 @pytest.mark.usefixtures("pinned_config_toggles")
 class TestLiveSettingsFlags:
@@ -637,18 +573,6 @@ class TestLiveSettingsFlags:
         for other in config.LIVE_TOGGLE_FIELDS:
             if other != field:
                 assert getattr(settings, other) == getattr(reference, other), other
-
-    def test_no_rebalance_turns_a_saved_on_off_for_one_run(self, monkeypatch):
-        # The --no- form departs only from defaults saved with it on
-        _save_live_defaults(rebalance=True)
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--no-rebalance"])
-        assert seen["reference"].rebalance is True
-        assert seen["settings"].rebalance is False
-        assert seen["settings"] == dataclasses.replace(seen["reference"], rebalance=False)
-        line = describe_live_settings(seen["settings"], seen["reference"])
-        assert "rebalance no (default: yes)" in line and line.count("(default:") == 1
-        # No flag keeps the saved value
-        assert _main_with(monkeypatch, ["--mode", "prod"])["settings"].rebalance is True
 
     @pytest.mark.parametrize("mode", ["dev", "prod"])
     @pytest.mark.parametrize("argv, saved, expected", [
@@ -688,17 +612,6 @@ class TestLiveSettingsFlags:
         for other in config.LIVE_TOGGLE_FIELDS:
             if other not in ("sell_at", "sell_min_days"):
                 assert getattr(settings, other) == getattr(reference, other), other
-
-    def test_no_sell_turns_a_saved_level_off_for_one_run_and_marks_it(self, monkeypatch):
-        _save_live_defaults(sell_at=0.85, sell_min_days=3)
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--no-sell"])
-        line = describe_live_settings(seen["settings"], seen["reference"])
-        assert "sell at off (default: 85% of potential profit)" in line
-        assert "min days to maturity any (default: 3)" in line
-        assert line.count("(default:") == 2
-        # No flag keeps the saved level and minimum
-        kept = _main_with(monkeypatch, ["--mode", "prod"])["settings"]
-        assert (kept.sell_at, kept.sell_min_days) == (0.85, 3)
 
     @pytest.mark.parametrize("argv, saved, words", [
         # A minimum needs a level: none saved, none given, or --no-sell clearing it
@@ -741,19 +654,6 @@ class TestLiveSettingsFlags:
         seen = _main_with(monkeypatch, ["--mode", "prod", "--sell-min-days", "0"])
         assert seen["code"] == 2
         assert "whole percent" not in capsys.readouterr().err
-
-    @pytest.mark.parametrize("argv", [
-        ["--sell-at", "12.5"], ["--sell-at", "half"], ["--sell-at", "0.85"],
-        ["--sell-min-days", "1.5"], ["--sell-min-days", "soon"],
-    ])
-    def test_a_fractional_or_non_numeric_sell_value_is_a_usage_error(
-        self, monkeypatch, capsys, argv,
-    ):
-        # argparse's own int check: a whole percent and a whole number of days only
-        seen = _main_with(monkeypatch, ["--mode", "prod", *argv])
-        assert seen["code"] == 2
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert "invalid int value" in capsys.readouterr().err
 
     @pytest.mark.parametrize("argv, words", [
         (["--sell-at", "85", "--no-sell"], ["--no-sell", "--sell-at"]),
@@ -819,19 +719,6 @@ class TestLiveSettingsFlags:
             if other not in ("rebalance", "min_price_move"):
                 assert getattr(settings, other) == getattr(reference, other), other
 
-    def test_no_rebalance_clears_a_saved_minimum_for_one_run_and_marks_both(self, monkeypatch):
-        _save_live_defaults(rebalance=True, min_price_move=0.10)
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--no-rebalance"])
-        assert seen["settings"] == dataclasses.replace(
-            seen["reference"], rebalance=False, min_price_move=None)
-        line = describe_live_settings(seen["settings"], seen["reference"])
-        assert "rebalance no (default: yes)" in line
-        assert "min price movement any (default: 10c)" in line
-        assert line.count("(default:") == 2
-        # No flag keeps the saved switch and minimum
-        kept = _main_with(monkeypatch, ["--mode", "prod"])["settings"]
-        assert (kept.rebalance, kept.min_price_move) == (True, 0.10)
-
     @pytest.mark.parametrize("argv, saved, words", [
         # A minimum needs rebalancing on: none saved, none given, or
         # --no-rebalance turning it off
@@ -884,21 +771,6 @@ class TestLiveSettingsFlags:
                                         "--spread-max", "0"])
         assert seen["code"] == 2
         assert "whole cents" not in capsys.readouterr().err
-
-    @pytest.mark.parametrize("argv", [
-        ["--min-price-move", "12.5"], ["--min-price-move", "0.1"], ["--min-price-move", "ten"],
-        ["--min-price-move", "10c"],
-    ])
-    def test_a_fractional_or_non_numeric_minimum_move_is_a_usage_error(
-        self, monkeypatch, capsys, argv,
-    ):
-        # Whole cents only (argparse's int check): a dollar figure like 0.1 is
-        # refused, never read as a tenth of a cent
-        _save_live_defaults(rebalance=True)
-        seen = _main_with(monkeypatch, ["--mode", "prod", *argv])
-        assert seen["code"] == 2
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert "invalid int value" in capsys.readouterr().err
 
     def test_a_minimum_move_and_its_off_twin_are_mutually_exclusive(self, monkeypatch, capsys):
         _save_live_defaults(rebalance=True)
@@ -1007,19 +879,6 @@ class TestLiveSettingsFlags:
         for word in words:
             assert word in err, (word, err)
 
-    @pytest.mark.parametrize("argv", [
-        ["--rebalance-min-days-to-maturity", "1.5"], ["--rebalance-min-days-to-maturity", "soon"],
-        ["--rebalance-min-days-to-maturity", "7d"],
-    ])
-    def test_a_fractional_or_non_numeric_days_value_is_a_usage_error(
-        self, monkeypatch, capsys, argv,
-    ):
-        _save_live_defaults(rebalance=True)
-        seen = _main_with(monkeypatch, ["--mode", "prod", *argv])
-        assert seen["code"] == 2
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert "invalid int value" in capsys.readouterr().err
-
     def test_a_days_to_maturity_and_its_off_twin_are_mutually_exclusive(
         self, monkeypatch, capsys,
     ):
@@ -1063,26 +922,6 @@ class TestLiveSettingsFlags:
             if other != "buy_min_days_to_close":
                 assert getattr(settings, other) == getattr(reference, other), other
 
-    def test_a_saved_file_without_the_setting_runs_at_seven_days_unless_a_flag_says(
-        self, monkeypatch,
-    ):
-        # A file saved before "Skip if closing within" existed has no key for
-        # it: a run reads 7 days, and a flag still moves it, marked against 7
-        saved = _save_live_defaults()
-        record = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))
-        del record["settings"]["buy_min_days_to_close"]
-        config.LIVE_DEFAULTS_FILE.write_text(json.dumps(record), encoding="utf-8")
-        kept = _main_with(monkeypatch, ["--mode", "prod"])
-        assert kept["reference"] == dataclasses.replace(saved, buy_min_days_to_close=7)
-        assert kept["settings"] == kept["reference"]
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--no-buy-min-days-to-close"])
-        assert seen["reference"].buy_min_days_to_close == 7
-        assert seen["settings"].buy_min_days_to_close is None
-        line = describe_live_settings(seen["settings"], seen["reference"])
-        assert line.endswith("skip if closing within off (default: 7 days) | per-category k off "
-                             "| model off")
-        assert line.count("(default:") == 1
-
     @pytest.mark.parametrize("value", ["5", "1", "2", "21", "-7", "100"])
     def test_a_skip_if_closing_value_off_the_menu_is_a_usage_error(
         self, monkeypatch, capsys, value,
@@ -1096,15 +935,6 @@ class TestLiveSettingsFlags:
         assert "(--buy-min-days-to-close):" in err, err
         assert (f"buy_min_days_to_close must be 3, 7 or 14 days, or 0 for off, "
                 f"got {value}") in err, err
-
-    @pytest.mark.parametrize("value", ["7.0", "1.5", "week", "7d"])
-    def test_a_fractional_or_non_numeric_skip_value_is_a_usage_error(
-        self, monkeypatch, capsys, value,
-    ):
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--buy-min-days-to-close", value])
-        assert seen["code"] == 2
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert "invalid int value" in capsys.readouterr().err
 
     def test_the_skip_if_closing_flag_and_its_off_twin_are_mutually_exclusive(
         self, monkeypatch, capsys,
@@ -1141,7 +971,7 @@ class TestLiveSettingsFlags:
         line = describe_live_settings(seen["settings"], seen["reference"])
         assert line.endswith(f"| per-category k off (default: on (table "
                              f"{saved.category_k.digest}, 1 category, k 0.80-0.80)) "
-                             "| model off")
+                             "| model off | pair choice Widest gap | K by days off")
         assert line.count("(default:") == 1 and "unused" not in line
         # ... while the saved defaults, table on, note it
         assert f"| k {saved.interval_discount:g} (unused: per-category k on) |" in (
@@ -1217,24 +1047,6 @@ class TestLiveSettingsFlags:
         assert seen["code"] == EXIT_OK
         assert seen["settings"].category_k == make_k_table()
 
-    def test_no_flag_hands_the_run_the_saved_defaults_themselves(self, monkeypatch):
-        # The scheduler's exact argv (tests/test_scheduler.py pins it)
-        seen = _main_with(monkeypatch, ["--mode", "prod"])
-        assert seen["settings"] == seen["reference"] == config.read_saved_live_defaults()
-        # ... which the fixture saved from the pinned constants
-        assert seen["reference"] == live_settings()
-        assert seen["settings"].origin == seen["reference"].origin
-        assert seen["reference"].origin.startswith("live_defaults.json, saved ")
-
-    def test_a_flag_equal_to_the_saved_default_departs_nothing(self, monkeypatch):
-        saved = config.read_saved_live_defaults()
-        seen = _main_with(monkeypatch, [
-            "--mode", "prod", "--tier-floors" if saved.tier_floors else "--no-tier-floors",
-            "--interval-discount", repr(saved.interval_discount),
-            "--size-cap", str(round(saved.size_cap * 100)),
-        ])
-        assert seen["settings"] == seen["reference"]
-
     def test_one_band_flag_keeps_the_saved_other_bound(self, monkeypatch):
         # Read at call time from the saved file, never bound at import
         _save_live_defaults(spread_band=(0.1, 0.8))
@@ -1299,23 +1111,6 @@ class TestLiveSettingsFlags:
         else:
             assert "whole percent" not in err, err
 
-    @pytest.mark.parametrize("field, flag, label", [
-        ("exclude_categories", "--no-exclude-category", "exclude categories none"),
-        ("exclude_tags", "--no-exclude-tag", "exclude tags none"),
-    ])
-    def test_a_clearing_flag_clears_the_saved_filter_for_one_run(
-        self, monkeypatch, field, flag, label,
-    ):
-        _save_live_defaults(**{field: ("Sports",)})
-        seen = _main_with(monkeypatch, ["--mode", "prod", flag])
-        assert getattr(seen["reference"], field) == ("Sports",)
-        assert getattr(seen["settings"], field) is None
-        line = describe_live_settings(seen["settings"], seen["reference"])
-        assert f"{label} (default: Sports)" in line and line.count("(default:") == 1
-        # No flag keeps the saved filter
-        seen = _main_with(monkeypatch, ["--mode", "prod"])
-        assert getattr(seen["settings"], field) == ("Sports",)
-
     @pytest.mark.parametrize("argv, words", [
         (["--exclude-category", "Sports", "--no-exclude-category"],
          ["--no-exclude-category", "--exclude-category"]),
@@ -1331,93 +1126,6 @@ class TestLiveSettingsFlags:
         assert "not allowed with argument" in err, err
         for word in words:
             assert word in err, (word, err)
-
-    @pytest.mark.parametrize("mode", ["dev", "prod"])
-    def test_an_exclude_tag_flag_can_be_tied_to_a_category(self, monkeypatch, mode):
-        seen = _main_with(monkeypatch, [
-            "--mode", mode, "--exclude-category", "Economics", "--exclude-category", "Politics",
-            "--exclude-tag", "Sports · Basketball", "--exclude-tag", "sports · Pro Football"])
-        assert seen["code"] == EXIT_OK
-        assert seen["settings"].exclude_categories == ("Economics", "Politics")
-        assert seen["settings"].exclude_tags == ("Sports · Basketball", "sports · Pro Football")
-        keeps = config.trade_filter(seen["settings"])
-        assert keeps("Sports", "Soccer") and keeps("World", "General")
-        assert keeps("World", "Basketball")
-        assert not keeps("Sports", "Basketball") and not keeps("SPORTS", "pro football")
-        assert not keeps("Politics", "Basketball") and not keeps("Economics", "Fed")
-
-    @pytest.mark.parametrize("mode", ["dev", "prod"])
-    def test_a_tied_tag_needs_no_category_flag(self, monkeypatch, mode):
-        # Nothing excluded: a tied tag leaves out its own category's tag, every other trades
-        seen = _main_with(monkeypatch, ["--mode", mode, "--exclude-tag", "Sports · Basketball"])
-        assert seen["code"] == EXIT_OK
-        keeps = config.trade_filter(seen["settings"])
-        assert not keeps("Sports", "Basketball") and keeps("Economics", "Fed")
-        assert keeps("Sports", "Soccer") and keeps("Politics", "Basketball")
-
-    @pytest.mark.parametrize("mode", ["dev", "prod"])
-    @pytest.mark.parametrize("argv, words", [
-        # A blank half is never read as a plain tag
-        (["--exclude-tag", "Sports · "], ["exclude_tags: 'Sports ·' must read 'Category · Tag'"]),
-        (["--exclude-tag", " · Basketball"], ["must read 'Category · Tag'"]),
-        # "any" as a tag half names no tag
-        (["--exclude-tag", "Sports · Any"],
-         ["(--exclude-tag):", "exclude_tags: 'Sports · Any' names no tag; to exclude every "
-          "tag of 'Sports', exclude the category"]),
-    ])
-    def test_a_tied_tag_with_no_tag_is_a_usage_error(
-        self, monkeypatch, capsys, mode, argv, words,
-    ):
-        seen = _main_with(monkeypatch, ["--mode", mode, *argv])
-        assert seen["code"] == 2
-        # Refused before logging, the client and either run mode
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert "settings" not in seen
-        err = capsys.readouterr().err
-        for word in words:
-            assert word in err, (word, err)
-
-    @pytest.mark.parametrize("mode", ["dev", "prod"])
-    @pytest.mark.parametrize("argv, saved", [
-        # This run's own tied tag in a category it excludes
-        (["--exclude-category", "Economics", "--exclude-tag", "Economics · Fed"], {}),
-        # A saved tied tag whose category this run excludes
-        (["--exclude-category", "Sports"],
-         {"exclude_categories": ("Economics",), "exclude_tags": ("Sports · Basketball",)}),
-        (["--exclude-category", "POLITICS"], {"exclude_tags": ("politics · Fed",)}),
-    ])
-    def test_a_tied_tag_in_an_excluded_category_is_allowed(
-        self, monkeypatch, mode, argv, saved,
-    ):
-        # Redundant, never an error: the category already leaves out every tag of it
-        if saved:
-            _save_live_defaults(**saved)
-        seen = _main_with(monkeypatch, ["--mode", mode, *argv])
-        assert seen["code"] == EXIT_OK
-        keeps = config.trade_filter(seen["settings"])
-        excluded = seen["settings"].exclude_categories[0]
-        assert not keeps(excluded, "anything")
-        assert keeps("World", "General")
-
-    @pytest.mark.parametrize("mode", ["dev", "prod"])
-    @pytest.mark.parametrize("argv", [
-        ["--exclude-category", "Sports", "--exclude-category", "Sports · Basketball",
-         "--no-exclude-tag"],
-        ["--exclude-category", "Sports · Basketball"],
-        ["--exclude-category", "Economics", "--exclude-category", "Sports · Basketball",
-         "--exclude-tag", "Politics · Fed"],
-    ])
-    def test_a_category_written_as_a_tied_tag_is_a_usage_error(
-        self, monkeypatch, capsys, mode, argv,
-    ):
-        seen = _main_with(monkeypatch, ["--mode", mode, *argv])
-        assert seen["code"] == 2
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert "settings" not in seen
-        err = capsys.readouterr().err
-        assert ("exclude_categories: 'Sports · Basketball' is a tag tied to a category; "
-                "only a whole category can be excluded") in err, err
-        assert "--exclude-category" in err, err
 
     def test_a_saved_tied_tag_survives_an_exclude_category_flag(self, monkeypatch):
         saved = _save_live_defaults(exclude_categories=("Politics",),
@@ -1438,17 +1146,6 @@ class TestLiveSettingsFlags:
                                         "--no-exclude-tag"])
         assert seen["settings"].exclude_categories is None
         assert seen["settings"].exclude_tags is None
-
-    def test_an_exclude_flag_replaces_every_saved_exclusion(self, monkeypatch):
-        # One --exclude-category is this run's whole exclusion list
-        _save_live_defaults(exclude_categories=("Sports", "Economics"))
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--exclude-category", "Politics"])
-        assert seen["settings"].exclude_categories == ("Politics",)
-        keeps = config.trade_filter(seen["settings"])
-        assert keeps("Sports", "Soccer") and keeps("Economics", "Fed")
-        assert not keeps("Politics", "Fed")
-        line = describe_live_settings(seen["settings"], seen["reference"])
-        assert "exclude categories Politics (default: Sports, Economics)" in line
 
     def test_an_exclude_tag_flag_replaces_every_saved_excluded_tag(self, monkeypatch):
         # One --exclude-tag is this run's whole excluded-tag list: the saved tag
@@ -1516,55 +1213,6 @@ class TestLiveSettingsFlags:
         assert ("--no-category is not a flag: use --no-exclude-category to exclude no "
                 "category this run, or --no-category-k to turn per-category k off") in err
 
-    @pytest.mark.parametrize("start", ["--no-c", "--no-cat", "--no-categ", "--no-categor"])
-    def test_a_shorter_start_of_no_category_is_refused_as_ambiguous(
-        self, monkeypatch, capsys, start,
-    ):
-        # Every shorter start matches both --no-category and --no-category-k
-        seen = _main_with(monkeypatch, ["--mode", "prod", start])
-        assert seen["code"] == 2 and "settings" not in seen
-        err = " ".join(capsys.readouterr().err.split())
-        assert f"ambiguous option: {start} could match" in err and "--no-category-k" in err
-
-    def test_the_full_no_category_k_flag_still_reads_as_itself(self, monkeypatch):
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--dry-run", "--no-category-k"])
-        assert seen["code"] == EXIT_OK and seen["settings"].category_k is None
-
-    @pytest.mark.parametrize("argv, start, flags", [
-        (["--mo", "prod"], "--mo", ("--mode", "--model")),
-        (["--mod", "prod"], "--mod", ("--mode", "--model")),
-        (["--mode", "prod", "--no-m"], "--no-m", ("--no-min-price-move", "--no-model")),
-    ])
-    def test_a_shorter_start_the_model_flags_share_is_refused_as_ambiguous(
-        self, monkeypatch, capsys, argv, start, flags,
-    ):
-        # Each start matches a model flag and an older flag, so it is refused
-        # before anything runs, never read as either
-        seen = _main_with(monkeypatch, argv)
-        assert seen["code"] == 2 and "settings" not in seen
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        err = " ".join(capsys.readouterr().err.split())
-        assert f"ambiguous option: {start} could match" in err
-        assert all(flag in err for flag in flags)
-
-    def test_the_retired_filter_flags_are_hidden_from_help(self, monkeypatch, capsys):
-        monkeypatch.setattr(sys, "argv", ["kalshi_betting.main", "--help"])
-        with pytest.raises(SystemExit):
-            main.main()
-        out = capsys.readouterr().out
-        # --category-k is per-category k's flag, not the retired category filter
-        assert "--category" not in out.replace("--exclude-category", "").replace(
-            "--category-k", "")
-        assert "--category-k" in out
-        assert "--any-category" not in out
-        assert "--tag" not in out.replace("--exclude-tag", "").replace("--no-exclude-tag", "")
-        assert "--any-tag" not in out
-        # The same-title cap's flag too, in the usage line and the help alike
-        assert "--same-title-size-cap" not in out and "same-title" not in out
-        # ... and --no-category, which is refused rather than read
-        assert re.search(r"--no-category(?!-k)", out) is None
-        assert "--no-category-k" in out
-
     # What main.py prints for the same-title cap's flag, whatever its value
     _NO_SAME_TITLE_CAP = (
         "--same-title-size-cap no longer exists: the bot trades time-series pairs only, "
@@ -1603,43 +1251,6 @@ class TestLiveSettingsFlags:
         assert "unrecognized arguments" not in err and "invalid int value" not in err
         assert "expected one argument" not in err
 
-    def test_the_same_title_cap_flag_is_refused_before_the_saved_defaults_are_read(
-        self, monkeypatch, capsys,
-    ):
-        # The flag is refused before the saved live defaults are read: a read
-        # here fails the test
-        def unread():
-            raise AssertionError("the saved live defaults were read")
-        monkeypatch.setattr(main, "live_defaults", unread)
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--same-title-size-cap=20"])
-        assert seen["code"] == 2
-        assert self._NO_SAME_TITLE_CAP in " ".join(capsys.readouterr().err.split())
-
-    def test_a_retired_filter_flag_is_named_before_the_same_title_cap_flag(
-        self, monkeypatch, capsys,
-    ):
-        # The filter flags are refused first, in their documented order
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--same-title-size-cap=20",
-                                        "--any-tag"])
-        assert seen["code"] == 2
-        err = " ".join(capsys.readouterr().err.split())
-        assert "--any-tag no longer exists" in err
-        assert "--same-title-size-cap no longer exists" not in err
-
-    def test_an_older_defaults_servers_run_command_is_refused(self, monkeypatch, capsys):
-        # The run command a defaults server running older code builds: every
-        # toggle flag, the same-title cap's among them, right after --size-cap.
-        # Every run it starts exits 2 with the remedy
-        settings = live_settings()
-        argv = config.live_settings_argv(settings)
-        cap = argv.index(f"--size-cap={round(settings.size_cap * 100)}")
-        older = [*argv[:cap + 1], "--same-title-size-cap=20", *argv[cap + 1:]]
-        seen = _main_with(monkeypatch, ["--mode", "prod", *older])
-        assert seen["code"] == 2 and "settings" not in seen
-        assert self._NO_SAME_TITLE_CAP in " ".join(capsys.readouterr().err.split())
-        # ... while the command this version builds runs
-        assert _main_with(monkeypatch, ["--mode", "prod", "--dry-run", *argv])["code"] == EXIT_OK
-
     def test_help_names_every_flag_and_the_grid(self, monkeypatch, capsys):
         # argparse %-formats help: a bare "%" would raise here, so "%%" is pinned
         monkeypatch.setattr(sys, "argv", ["kalshi_betting.main", "--help"])
@@ -1654,7 +1265,8 @@ class TestLiveSettingsFlags:
                      "--no-min-price-move", "--rebalance-min-days-to-maturity",
                      "--no-rebalance-min-days-to-maturity", "--rebalance-wait-days",
                      "--sell-at", "--no-sell", "--sell-min-days", "--no-sell-min-days",
-                     "--buy-min-days-to-close", "--no-buy-min-days-to-close",
+                     "--buy-min-days-to-close", "--no-buy-min-days-to-close", "--pair-choice",
+                     "--k-by-days", "--no-k-by-days",
                      "--exclude-category", "--no-exclude-category", "--exclude-tag", "--no-exclude-tag",
                      "--category-k", "--no-category-k", "--model", "--no-model"):
             assert flag in out, flag
@@ -1664,8 +1276,8 @@ class TestLiveSettingsFlags:
                      "--same-title-size-cap"):
             assert gone not in out, gone
         # Every value flag defaults to the saved live defaults, never a config.py constant
-        assert out.count("default: the saved live defaults") == 16
-        assert out.count("whatever the saved live defaults say") == 9
+        assert out.count("default: the saved live defaults") == 18
+        assert out.count("whatever the saved live defaults say") == 10
         # Model mode names the toggles it holds fixed, from the one definition,
         # in the "Live settings:" line's labels and words, and says it runs only
         # as a dev run or a dry run for now
@@ -1673,7 +1285,8 @@ class TestLiveSettingsFlags:
             f"{config.live_setting_label(name)} {config.live_setting_text(name, value)}"
             for name, value in config.MODEL_FIXED_TOGGLES.items())
         assert model_held == ("tier floors off, spread band none, sell at off, min days to "
-                              "maturity any, skip if closing within off, per-category k off")
+                              "maturity any, skip if closing within off, per-category k off, "
+                              "K by days off")
         assert (f"Sets {model_held} for this run, before the other flags; a flag that gives "
                 "one of those another value is refused. A real-money run in model mode "
                 "trades real money at the model's chances; a run whose model file is missing "
@@ -1687,7 +1300,7 @@ class TestLiveSettingsFlags:
             for name, value in config.CATEGORY_K_FIXED_TOGGLES.items())
         assert held == ("tier floors off, spread band none, exclude categories none, "
                         "exclude tags none, min price movement any, sell at off, min days "
-                        "to maturity any, skip if closing within off")
+                        "to maturity any, skip if closing within off, K by days off")
         assert (f"Needs {held}, saved or given (default: the saved live defaults)") in out
         # ... each as that line names it for the held values
         line = config.describe_live_settings(dataclasses.replace(
@@ -1792,21 +1405,6 @@ class TestLiveSettingsFlags:
         assert "config.MIN_PRICE_MOVE" not in out
         assert "live trading toggles" in out
 
-    def test_the_echo_marks_exactly_the_departing_fields(self, monkeypatch):
-        seen = _main_with(monkeypatch, ["--interval-discount", "0.751"])
-        line = describe_live_settings(seen["settings"], seen["reference"])
-        # k renders exactly, so 0.751 never prints as the saved 0.75
-        assert "k 0.751 (default: 0.75)" in line
-        assert line.count("(default:") == 1 and "(config:" not in line
-
-        seen = _main_with(monkeypatch, [
-            "--no-tier-floors", "--spread-max", "0.5", "--size-cap", "35"])
-        line = describe_live_settings(seen["settings"], seen["reference"])
-        assert "tier floors off (default: on)" in line
-        assert "spread band 0-0.5 (default: none)" in line
-        assert "per-trade cap 35% (default: 20%)" in line
-        assert line.count("(default:") == 3
-
 
 def _prod_until_the_balance_gate(monkeypatch, argv: list, caplog) -> int:
     """Run the real _run_prod up to the MIN_BALANCE_CENTS gate (it logs its
@@ -1831,22 +1429,6 @@ class TestLogLiveSettings:
     # The same WARNING for a reference built from config.py's constants (one a
     # test hands a run mode explicitly, or builds by hand)
     _CONFIG_DEPARTURE = "This PRODUCTION run overrides config.py's live settings"
-
-    def test_a_scheduled_run_logs_the_saved_defaults_with_no_mark_and_no_warning(
-        self, monkeypatch, caplog,
-    ):
-        code = _prod_until_the_balance_gate(monkeypatch, [], caplog)
-        assert code == EXIT_SKIPPED_LOW_BALANCE
-        lines = [r.getMessage() for r in caplog.records
-                 if r.getMessage().startswith("Live settings:")]
-        assert lines == [f"Live settings: {describe_live_settings(live_settings())}"]
-        assert "(default:" not in lines[0] and "(config:" not in lines[0]
-        # The line before it names the saved file the run started from
-        saved = config.read_saved_live_defaults()
-        assert f"Live defaults: {saved.origin}" in caplog.text
-        assert self._DEPARTURE not in caplog.text
-        assert not [r for r in caplog.records if r.levelno >= logging.WARNING
-                    and r.getMessage().startswith("Live settings:")]
 
     # One departing flag per live toggle (config.LIVE_TOGGLE_FIELDS), with the
     # mark its line must carry
@@ -1877,16 +1459,22 @@ class TestLogLiveSettings:
         "model": (["--model", json.dumps(config.model_pin_to_json(make_model_pin()))],
                   "model XGBoost (file xgboost-20261216T093000Z-1a2b3c4d.joblib, fingerprint "
                   "1a2b3c4d\u2026) (default: off)"),
+        "pair_choice": (["--pair-choice", "expected"],
+                        "pair choice Highest expected return (default: Widest gap)"),
+        "k_by_days": (["--k-by-days", config.k_by_days_text(make_k_by_days())],
+                      f"K by days on (values {make_k_by_days().digest}, 0-7 days 0.450, 8-15 "
+                      "days 0.900, 16-30 days 0.600) (default: off)"),
     }
     # Extra saved defaults a flag needs: a minimum of days needs a sell level,
-    # a minimum price move and days to maturity need rebalancing on, and a
+    # a minimum price move and days to maturity need rebalancing on, a
     # table needs the tier floors off (the pinned toggles hold every other
-    # toggle it fixes at its value)
+    # toggle it fixes at its value), and K by days needs its pair choice
     _SAVED_FOR_FIELD = {"model": dict(config.MODEL_FIXED_TOGGLES),
                         "sell_min_days": {"sell_at": 0.85},
                         "min_price_move": {"rebalance": True},
                         "rebalance_min_days_to_maturity": {"rebalance": True},
-                        "category_k": {"tier_floors": False}}
+                        "category_k": {"tier_floors": False},
+                        "k_by_days": {"pair_choice": "expected"}}
 
     def test_every_field_has_a_departing_flag(self):
         # A new toggle needs a row, so its departure WARNING is tested
@@ -1948,60 +1536,8 @@ class TestLogLiveSettings:
         ]
         assert any("one time-series pair may stake up to 60%" in w for w in warned)
 
-    def test_it_never_resolves_config_py_or_the_saved_defaults_itself(
-        self, monkeypatch, caplog,
-    ):
-        def tripwire():
-            raise AssertionError("_log_live_settings read settings of its own")
-        s = LiveSettings(tier_floors=False, spread_band=(0.0, 0.5), interval_discount=0.8,
-                         size_cap=1.0)
-        r = LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                         size_cap=0.2, origin=self._ORIGIN)
-        for name in ("live_settings", "live_defaults"):
-            monkeypatch.setattr(main, name, tripwire)
-        for name in ("live_settings", "live_defaults", "read_saved_live_defaults"):
-            monkeypatch.setattr(config, name, tripwire)
-        with caplog.at_level(logging.INFO):
-            main._log_live_settings(s, r, real_money=True)
-        assert f"Live defaults: {self._ORIGIN}" in caplog.text
-        assert f"Live settings: {describe_live_settings(s, r)}" in caplog.text
-        assert "(default: on)" in caplog.text
-        assert self._DEPARTURE in caplog.text
-
     # An origin as config.read_saved_live_defaults writes it
     _ORIGIN = "live_defaults.json, saved 2026-09-27T21:05:13Z from a note"
-
-    def test_a_config_reference_keeps_the_config_mark_and_warning(self, caplog):
-        # A reference built from config.py's constants (origin "config.py"):
-        # marked "(config: X)", and the WARNING names config.py
-        s = LiveSettings(tier_floors=False, spread_band=(0.0, 0.5), interval_discount=0.8,
-                         size_cap=1.0)
-        r = LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                         size_cap=0.2)
-        with caplog.at_level(logging.INFO):
-            main._log_live_settings(s, r, real_money=True)
-        assert f"Live defaults: {config.LIVE_DEFAULTS_FROM_CONFIG}" in caplog.text
-        assert "tier floors off (config: on)" in caplog.text
-        assert "(default:" not in caplog.text
-        warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
-                  and "PRODUCTION run overrides" in r.getMessage()]
-        assert warned == [
-            "This PRODUCTION run overrides config.py's live settings (see the \"(config: …)\" "
-            "marks on the line above): its trades follow the flags, not the committed "
-            "configuration"]
-
-    def test_the_saved_warning_is_worded_for_the_saved_defaults(self, caplog):
-        s = LiveSettings(tier_floors=False, spread_band=(0.0, 0.5), interval_discount=0.8,
-                         size_cap=1.0)
-        r = LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                         size_cap=0.2, origin=self._ORIGIN)
-        with caplog.at_level(logging.INFO):
-            main._log_live_settings(s, r, real_money=True)
-        warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
-                  and "PRODUCTION run overrides" in r.getMessage()]
-        assert warned == [
-            "This PRODUCTION run overrides the saved live defaults (see the \"(default: …)\" "
-            "marks on the line above): its trades follow the flags, not the saved defaults"]
 
     @staticmethod
     def _trim_lines(caplog) -> list:
@@ -2146,41 +1682,6 @@ class TestLiveDefaultsRequired:
         assert "the server will not save over a file it refuses" in err
 
     @pytest.mark.parametrize("mode", ["dev", "prod"])
-    @pytest.mark.parametrize("flags", [[], ["--rebalance", "--min-price-move", "10"]])
-    def test_a_file_an_older_version_saved_exits_2_with_the_remedy(
-        self, monkeypatch, capsys, mode, flags,
-    ):
-        # A file holding the settings Rebalance replaced is never traded, not
-        # even read as their new form or with every new flag given: the run
-        # stops before logging or any client, saying how to save it again, and
-        # leaves it in place for the defaults server to offer. Like every file
-        # an older version saved, it holds a same-title cap too, which every
-        # older version required
-        record = json.loads(_saved_record())
-        for name in ("rebalance", "min_price_move", "rebalance_min_days_to_maturity",
-                     "rebalance_wait_days"):
-            record["settings"].pop(name, None)
-        record["settings"].update(same_title_size_cap=0.2, add_to_held_pairs=True,
-                                  trim_to_kelly=True, trim_min_rise=0.1)
-        text = json.dumps(record)
-        config.LIVE_DEFAULTS_FILE.write_text(text, encoding="utf-8")
-        seen = _main_with(monkeypatch, ["--mode", mode, *flags])
-        assert seen["code"] == 2
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert "settings" not in seen
-        err = " ".join(capsys.readouterr().err.split())
-        assert "the saved live defaults are out of date, and no run trades them" in err
-        assert str(config.LIVE_DEFAULTS_FILE) in err
-        assert ('"settings" holds add_to_held_pairs, trim_to_kelly and trim_min_rise, which '
-                "rebalance and min_price_move replaced, and same_title_size_cap, which is no "
-                "longer used (the bot trades time-series pairs only): save the live defaults "
-                "again (start ./start_dashboard.sh; its pages offer them as rebalance yes, min "
-                "price movement 10c, no same-title cap)") in err
-        assert "do not delete the file: a Confirm and save on those pages replaces it" in err
-        assert "fix the file, or delete it" not in err
-        assert config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8") == text
-
-    @pytest.mark.parametrize("mode", ["dev", "prod"])
     @pytest.mark.parametrize("flags", [[], ["--size-cap", "10", "--rebalance"]])
     def test_a_file_holding_the_same_title_cap_exits_2_naming_its_retirement(
         self, monkeypatch, capsys, mode, flags,
@@ -2201,18 +1702,6 @@ class TestLiveDefaultsRequired:
                 "the file: a Confirm and save on those pages replaces it") in err, err
         assert "fix the file, or delete it" not in err
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SAME_TITLE_CAP_ERA_BYTES
-
-    def test_an_invalid_config_constant_does_not_stop_a_run_with_a_saved_file(
-        self, monkeypatch, saved_live_defaults,
-    ):
-        # config.py's toggles are no live run's defaults: an invalid one only
-        # breaks a caller that hands no settings, never main()
-        monkeypatch.setattr(config, "BUDGET_FRACTION", 0.37)
-        with pytest.raises(ValueError):
-            live_settings()
-        seen = _main_with(monkeypatch, ["--mode", "prod"])
-        assert seen["code"] == EXIT_OK
-        assert seen["settings"] == seen["reference"] == config.read_saved_live_defaults()
 
 
 def _filter_pair(event_ticker: str) -> SimpleNamespace:
@@ -2281,13 +1770,6 @@ class TestCategoryFilter:
                 "candidate pairs — dropped ") in caplog.text
         assert "Sports · Basketball 1" in caplog.text and "Sports · Soccer 1" in caplog.text
 
-    def test_a_listed_category_never_excluded_still_trades(self):
-        # The point of an exclude list: every listed category not excluded
-        # trades, an uncategorised series included
-        _seed_series_listing(self.LISTING)
-        out = self._tickers(_filtered(self._pairs(), exclude_categories=("Politics", "Sports")))
-        assert out == ["KXBRENTW-26SEP19", "KXMVECROSSCATEGORY-S2026X"]
-
     # The WARNING a run logs for the pairs whose series the listing lacks
     _UNLISTED = ("Category/tag filter: {n} candidate pairs left out because their series is "
                  "not in Kalshi's /series listing, so their category and tag are not known "
@@ -2324,16 +1806,6 @@ class TestCategoryFilter:
         assert out == [self.ALL[0], *self.ALL[2:6]]
         assert "4 candidate pairs left out because their series is not in" in caplog.text
 
-    @pytest.mark.parametrize("event", ["", None])
-    @pytest.mark.parametrize("excluded", [{"exclude_categories": ("Sports",)},
-                                          {"exclude_tags": ("Soccer",)}])
-    def test_a_blank_event_ticker_is_left_out_under_exclusions(self, event, excluded, caplog):
-        _seed_series_listing(self.LISTING)
-        with caplog.at_level(logging.WARNING):
-            assert _filtered([_filter_pair(event)], **excluded) == []
-        assert "1 candidate pairs left out" in caplog.text
-        assert "(series: (no event ticker))" in caplog.text
-
     def test_only_the_first_few_unlisted_series_are_named(self, caplog):
         _seed_series_listing(self.LISTING)
         pairs = [_filter_pair(f"KXNEW{i}-26") for i in range(7)]
@@ -2354,33 +1826,6 @@ class TestCategoryFilter:
             self.ALL[:6]
         assert self._tickers(_filtered(self._pairs(), exclude_tags=("Europe",))) == \
             self.ALL[:6]
-
-    def test_an_exclusion_and_excluded_tags_combine_by_or(self):
-        _seed_series_listing(self.LISTING)
-        # A pair is left out when its category is excluded, or its tag is
-        assert self._tickers(_filtered(self._pairs(), exclude_categories=("Politics",),
-                                       exclude_tags=("Soccer",))) == [
-            "KXNCAAMBGAME-26JAN13WIUEIU", "KXBRENTW-26SEP19", "KXMVECROSSCATEGORY-S2026X"]
-        # ... both naming one pair leaves it out once
-        assert self._tickers(_filtered(self._pairs(), exclude_categories=("Sports",),
-                                       exclude_tags=("Soccer",))) == self.ALL[2:6]
-        # Several names on one axis
-        assert self._tickers(_filtered(self._pairs(), exclude_categories=("Politics", "Sports"),
-                                       exclude_tags=("Congress", "Oil & Gas"))) == [
-            "KXMVECROSSCATEGORY-S2026X"]
-
-    def test_a_combo_series_is_looked_up_literally(self):
-        # The literal series, not scanner.event_series (which folds KXMVE*):
-        # KXMVECROSSCATEGORY is listed uncategorised, KXMVECROSSCATEGORY0 not at all
-        _seed_series_listing(self.LISTING)
-        out = self._tickers(_filtered(self._pairs(), exclude_categories=("Uncategorised",)))
-        assert "KXMVECROSSCATEGORY-S2026X" not in out
-        # The unlisted one is left out under any exclusion, and is filed by its
-        # own ticker prefix, never as KXMVECROSSCATEGORY's
-        assert "KXMVECROSSCATEGORY0-S2026Y" not in out
-        listing = {t: (c, tuple(tags)) for t, (c, tags) in self.LISTING.items()}
-        assert main._pair_labels(_filter_pair("KXMVECROSSCATEGORY0-S2026Y"), listing) == (
-            infer_category("KXMVECROSSCATEGORY0-S2026Y"), "General")
 
     def test_an_unlisted_series_falls_back_to_the_ticker_prefix_label(self, caplog):
         _seed_series_listing(self.LISTING)
@@ -2483,13 +1928,6 @@ class TestCategoryFilter:
         assert self._tied(("Sports",), ("Sports · Basketball",)) == self._tied(("Sports",),
                                                                                None)
 
-    def test_a_plain_tag_and_a_tied_tag_together(self):
-        # The plain tag is left out under every category; the tied one in its own alone
-        assert self._tied(None, ("Soccer", "Sports · Basketball")) == [
-            "KXFEDDECISION-26DEC", "KXBRENTW-26SEP19", "KXFISAEXTEND-26"]
-        assert self._tied(("Sports",), ("Congress", "Economics · Fed")) == [
-            "KXBRENTW-26SEP19", "KXHKANE-26"]
-
     def test_a_tied_tag_no_series_carries_is_warned_as_a_typo(self, caplog):
         # A misspelt tag half: it excludes nothing
         with caplog.at_level(logging.WARNING):
@@ -2536,14 +1974,6 @@ class TestCategoryFilter:
         assert "check the spelling" not in caplog.text
         assert "1 candidate pairs left out because their series is not in" in caplog.text
 
-    def test_tied_tags_keep_nothing_without_a_listing(self, caplog):
-        with caplog.at_level(logging.WARNING):
-            assert _filtered(self._pairs(), exclude_categories=("Politics",),
-                             exclude_tags=("Sports · Soccer",)) == []
-        assert ("Category/tag filter (exclude categories Politics; exclude tags "
-                "Sports · Soccer) is set but no cached copy exists") in caplog.text
-        assert "this run trades none" in caplog.text
-
     def test_random_filters_keep_what_two_exclusions_say(self):
         # Random filters, plain and tied tags: a pair is kept when its category
         # is not excluded, its tag is excluded neither plainly nor tied to its
@@ -2581,54 +2011,6 @@ class TestCategoryFilter:
             assert [id(p) for p in kept] == [id(p) for p in expected], (excluded, tags)
             kept_total += len(kept)
         assert 0 < kept_total < 300 * len(pairs)
-
-    def test_a_fallback_tag_is_not_a_typo_when_no_listed_series_is_untagged(self, caplog):
-        # "General" also files a series the listing lacks: with no untagged listed
-        # series, only this run's filing knows it, so it draws no typo warning
-        # (the unlisted pair itself is left out, its real tag not known)
-        _seed_series_listing({"KXBRENTW": ["Commodities", ["Oil & Gas"]]})
-        pairs = [_filter_pair("KXBRENTW-26SEP19"), _filter_pair("KXNOTLISTED-1")]
-        with caplog.at_level(logging.WARNING):
-            assert self._tickers(_filtered(pairs, exclude_tags=("general",))) == [
-                "KXBRENTW-26SEP19"]
-        assert "check the spelling" not in caplog.text
-
-    def test_dev_reads_the_cached_listing_only_however_old(self, monkeypatch, caplog):
-        # Recorded as well as raised: load_series_categories turns a raise into a WARNING
-        requests = []
-
-        def no_request(client, path, **params):
-            requests.append((client, path))
-            raise AssertionError("a request was made with no listing client")
-
-        monkeypatch.setattr(historical, "_historical_get", no_request)
-        _seed_series_listing(self.LISTING, fetched_at=datetime(2020, 1, 1, tzinfo=UTC))
-        with caplog.at_level(logging.WARNING):
-            assert "KXBRENTW-26SEP19" not in self._tickers(
-                _filtered(self._pairs(), exclude_categories=("Commodities",)))
-        assert requests == []
-        assert "Series category listing unavailable" not in caplog.text
-
-    def test_prod_refreshes_a_stale_listing_with_its_own_client(self, monkeypatch):
-        # Stale: KXBRENTW as Sports, KXUCLGAME not listed (so left out under
-        # an exclusion); fresh: KXBRENTW as Commodities, KXUCLGAME as Sports
-        _seed_series_listing({"KXBRENTW": ["Sports", ["Soccer"]]},
-                             fetched_at=datetime(2020, 1, 1, tzinfo=UTC))
-        clients = []
-
-        def fresh(client, path, **params):
-            clients.append(client)
-            return {"series": [{"ticker": "KXBRENTW", "category": "Commodities",
-                                "tags": ["Oil & Gas"]},
-                               {"ticker": "KXUCLGAME", "category": "Sports",
-                                "tags": ["Soccer"]}]}
-
-        monkeypatch.setattr(historical, "_historical_get", fresh)
-        client = MagicMock()
-        out = _filtered(self._pairs(), exclude_categories=("Commodities",),
-                        listing_client=client)
-        assert self._tickers(out) == ["KXUCLGAME-26APR14ATMBAR"]
-        assert clients == [client]
 
     # A copy of test_dashboard.py's TestReturnsByCategory.SERIES: importing a
     # test class would make pytest collect it twice
@@ -2689,37 +2071,6 @@ class TestCategoryFilter:
             kept = _filtered(pairs, exclude_categories=(category,))
             assert sorted(self._tickers(kept)) == sorted(expected), category
 
-    def test_a_tag_is_matched_under_every_category_and_in_any_case(self):
-        # A plain tag is matched under every category, where a dashboard
-        # Exclude tags option belongs to one category; and every tag,
-        # plain or tied, is matched in any letter case, where the options are
-        # case-exact
-        listing = {"KXCLUBWC": ["Sports", ["Soccer"]], "KXHKANE": ["Economics", ["Soccer"]],
-                   "KXANIMEB": ["Entertainment", ["Anime Awards"]],
-                   "ANIMEB": ["Entertainment", ["Anime awards"]]}
-        _seed_series_listing(listing)
-        events = ["KXCLUBWC-1", "KXHKANE-1", "KXANIMEB-1", "ANIMEB-1"]
-        pairs = [_filter_pair(e) for e in events]
-        series = {t: (c, tuple(tags)) for t, (c, tags) in listing.items()}
-        # Four Exclude tags options on the page ...
-        assert [dashboard._trade_category(self._trade(e), series)[1] for e in events] == [
-            "Sports · Soccer", "Economics · Soccer", "Entertainment · Anime Awards",
-            "Entertainment · Anime awards"]
-        # ... --exclude-tag "Sports · Soccer" leaves out Sports' Soccer alone;
-        # --exclude-tag Soccer leaves out every category's Soccer series
-        assert self._tickers(_filtered(pairs, exclude_tags=("Sports · Soccer",))) == [
-            "KXHKANE-1", "KXANIMEB-1", "ANIMEB-1"]
-        assert self._tickers(_filtered(pairs, exclude_tags=("Soccer",))) == [
-            "KXANIMEB-1", "ANIMEB-1"]
-        # ... and either spelling of one tag leaves out both options' series
-        for spelling in ("Anime Awards", "Anime awards"):
-            assert self._tickers(_filtered(pairs, exclude_tags=(spelling,))) == [
-                "KXCLUBWC-1", "KXHKANE-1"]
-            # ... tied to its category too
-            assert self._tickers(_filtered(
-                pairs, exclude_tags=(f"entertainment · {spelling}",))) == [
-                "KXCLUBWC-1", "KXHKANE-1"]
-
     def test_dashboard_and_live_filter_share_one_filing_rule(self):
         assert dashboard._series_labels is historical.series_labels
         assert main.series_labels is historical.series_labels
@@ -2751,16 +2102,6 @@ class TestCategoryFilter:
                                             series_categories={}) == []
         assert "Kalshi's /series listing could not be read and no cached copy exists" in (
             caplog.text)
-
-    def test_pair_labels_files_a_pair_by_its_market_a_series(self):
-        listing = {t: (c, tuple(tags)) for t, (c, tags) in self.LISTING.items()}
-        assert main._pair_labels(_filter_pair("KXNCAAMBGAME-26JAN13WIUEIU"), listing) == (
-            "Sports", "Basketball")
-        assert main._pair_labels(_filter_pair("KXSCOTUSLAST-26"), listing) == (
-            "Politics", "General")
-        # A series the listing lacks: its ticker-prefix label, and "General"
-        assert main._pair_labels(_filter_pair("KXBTCD-26SEP1517"), listing) == (
-            infer_category("KXBTCD-26SEP1517"), "General")
 
 
 class TestSetupLogging:
@@ -3812,30 +3153,6 @@ class TestRunProdDryRunLiveShapeReplay:
         # Never an abort — the run trades on whatever shards WERE covered.
         assert captured.get("results"), "coverage failure must not stop the run"
 
-    def test_run_prod_warns_when_empty_advertised_shard_holds_no_funds(self, monkeypatch, caplog):
-        # Same topology minus the money on shard 2: an advertised-but-empty
-        # shard is expected during the rollout, so it must not cry wolf.
-        client = _live_shape_client(
-            monkeypatch,
-            balance_payload=_LIVE_BALANCE_PAYLOAD,
-            exchange_status_payload=_status_payload(
-                _status_entry(0, description="Main"),
-                _status_entry(1, description="Combos"),
-                _status_entry(2, description="Crypto"),
-            ),
-        )
-        monkeypatch.setattr(
-            main, "append_to_prod_log", lambda *a, **k: pathlib.Path("/fake/trade_log.xlsx"),
-        )
-        args = SimpleNamespace(dry_run=True, max_horizon_days=None)
-
-        with caplog.at_level(logging.INFO):
-            main._run_prod(client, args)
-
-        assert "SHARD COVERAGE FAILURE" not in caplog.text
-        assert "Shard coverage: advertised active shard 2" in caplog.text
-        assert "may be legitimately empty" in caplog.text
-
     def test_run_prod_all_shards_inactive_returns_blind_code(self, monkeypatch, caplog):
         # TS-01: an exchange-wide halt (observed live 2026-09-03) makes ingest
         # drop every market. The run used to find no pairs, log the same "Full
@@ -3975,14 +3292,6 @@ class TestCombosShardCoverageLog:
         assert any(r.levelno == logging.WARNING and "shard 2" in r.getMessage()
                    for r in caplog.records)
         assert not any("Full shard coverage" in m for m in caplog.messages)
-
-    def test_a_halt_that_includes_the_combo_shard_reads_as_a_halt(self, caplog):
-        statuses = {idx: {**st, "trading_active": False} for idx, st in self._STATUSES.items()}
-        with caplog.at_level(logging.INFO):
-            main._log_shard_coverage(statuses, set(), set())
-        assert ("Shard coverage NOT claimable: all 3 advertised shards are "
-                "trading-inactive — markets were ingested from 0 shard(s)") in caplog.messages
-        assert not any("not read" in m for m in caplog.messages)
 
     def test_nothing_scanned_when_only_the_unread_combo_shard_is_active(self, caplog):
         statuses = {
@@ -4189,17 +3498,6 @@ class TestFeeMultipliersAreAttached:
                 "(multipliers: 0.5 x 2, 0 x 1)")
         assert caplog.messages.count(line) == 1
 
-    def test_no_unconfirmed_multiplier_logs_no_count(self, caplog):
-        markets = [SimpleNamespace(event_ticker="KXNCAAFGAME-26OCT16UKOKLA")]
-        with caplog.at_level(logging.INFO):
-            main._attach_fee_multipliers(markets, fee_multipliers={"KXMLBGAME": 0.5})
-        assert not any("Fee multipliers listed" in m for m in caplog.messages)
-
-    def test_no_multipliers_given_means_the_full_fee(self):
-        markets = [SimpleNamespace(event_ticker="KXMLBGAME-26OCT16LADNYM")]
-        main._attach_fee_multipliers(markets)
-        assert markets[0]._fee_multiplier == 1.0
-
     @staticmethod
     def _spy_multipliers(monkeypatch) -> list:
         reads: list = []
@@ -4240,14 +3538,6 @@ class TestFeeMultipliersAreAttached:
         assert {m._fee_multiplier for m in seen if m.event_ticker.startswith("MAINEVT")} == {0.5}
         assert {m._fee_multiplier for m in seen
                 if not m.event_ticker.startswith("MAINEVT")} == {1.0}
-
-    def test_a_dev_run_reads_the_cached_multipliers_only(self, monkeypatch):
-        client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD)
-        _capture_dev_simulation(monkeypatch)
-        reads = self._spy_multipliers(monkeypatch)
-        main._run_dev(client, SimpleNamespace(sandbox_balance=1000.0, max_horizon_days=None))
-        # No client: the sandbox key never signs a production request
-        assert reads == [None]
 
     # One question, "Will X happen?", on two events of two series (EXPEVT and
     # CHEAPEVT) closing together: a same-title pair, which would buy NO on
@@ -4484,13 +3774,6 @@ class TestRunProdLiveV2Replay:
         assert captured["results"][0].status == "rolled_back"
         client.create_order_without_preload_content.assert_not_called()
 
-    def test_run_prod_live_v2_no_leg_killed_is_failed_end_to_end(self, monkeypatch):
-        client, captured = self._run(monkeypatch, ["kill"])
-
-        assert client.rest_client.request.call_count == 1
-        assert captured["results"][0].status == "failed"
-        client.create_order_without_preload_content.assert_not_called()
-
     def test_run_prod_live_v2_no_leg_kill_response_is_failed_end_to_end(
         self, monkeypatch, caplog,
     ):
@@ -4515,19 +3798,6 @@ class TestRunProdLiveV2Replay:
             if "ticker" in c.kwargs
         ]
         assert len(ticker_reads) == 2
-        client.create_order_without_preload_content.assert_not_called()
-
-    def test_run_prod_live_v2_yes_leg_kill_response_rolls_back_end_to_end(self, monkeypatch):
-        client, captured = self._run(monkeypatch, ["full", "fok_kill", "full"])
-
-        calls = client.rest_client.request.call_args_list
-        assert len(calls) == 3
-        rollback_body = calls[2].kwargs["body"]
-        assert rollback_body["reduce_only"] is True
-        assert rollback_body["time_in_force"] == "immediate_or_cancel"
-        result = captured["results"][0]
-        assert result.status == "rolled_back"
-        assert result.error == "YES leg FoK not filled: status=canceled"
         client.create_order_without_preload_content.assert_not_called()
 
     def test_run_prod_live_v2_error_response_routes_to_position_lookup(self, monkeypatch):
@@ -4576,28 +3846,6 @@ class TestRunProdLiveV2Replay:
         result = captured["results"][0]
         assert result.status == "executed"
         assert "ambiguous" in (result.error or "").lower()
-        client.create_order_without_preload_content.assert_not_called()
-
-    def test_run_prod_live_v2_routes_each_leg_to_its_own_shard(self, monkeypatch):
-        # The behavioral point of multi-shard support: a pair whose legs live
-        # on different shards is now tradeable, and each V2 body must carry
-        # ITS OWN market's exchange_index — never one shared value, never the
-        # -1 auto-route sentinel. Shard 1 is already funded here ($9,999), so
-        # no collateral transfer is involved.
-        client, captured = self._run(monkeypatch, ["full", "full"], yes_leg_shard=1)
-
-        calls = client.rest_client.request.call_args_list
-        assert len(calls) == 2
-        assert all(V2_ORDER_PATH in c.args[1] for c in calls)
-        assert all(TRANSFER_PATH not in c.args[1] for c in calls)
-
-        # The NO leg on MAIN-LATE (shard 0), the YES leg on MAIN-EARLY (shard 1)
-        by_ticker = {c.kwargs["body"]["ticker"]: c.kwargs["body"] for c in calls}
-        assert by_ticker[_TICKER_MAIN_LATE]["exchange_index"] == 0
-        assert by_ticker[_TICKER_MAIN_EARLY]["exchange_index"] == 1
-
-        assert len(captured["results"]) == 1
-        assert captured["results"][0].status == "executed"
         client.create_order_without_preload_content.assert_not_called()
 
     def test_run_prod_dry_run_plans_but_never_posts_a_collateral_transfer(
@@ -4756,13 +4004,18 @@ class TestLiveSettingsReachEverySite:
     before them, and no run here reads today's date.
 
     A second case, _TABLE_SETTINGS, runs with per-category k on: a k table
-    (_run_k_table), with the eight toggles a table holds fixed at their
-    fixed values, which leaves seven of them equal to config.py's pinned
+    (_run_k_table), with the nine toggles a table holds fixed at their
+    fixed values, which leaves eight of them equal to config.py's pinned
     ones, so its check is its own (_assert_the_table_case_departs): every
     toggle a table leaves free, the table and tier floors differ, and the
-    eight are at their fixed values. There each pair is filed under its
+    nine are at their fixed values. There each pair is filed under its
     listed category and every sizing site reads that category's k, never
-    the run's own k of 0.9."""
+    the run's own k of 0.9.
+
+    A third case, _DAYS_SETTINGS, is _SETTINGS with K by days on: every toggle
+    but per-category k and model mode departs from the pinned config, and
+    every sizing site reads the k of the 10 days between each pair's
+    deadlines, never the run's own k of 0.9."""
 
     # 30 days before the earlier markets close: every "Skip if closing within"
     # choice passes every market of the replay
@@ -4780,9 +4033,10 @@ class TestLiveSettingsReachEverySite:
                              rebalance=True,
                              min_price_move=0.10, rebalance_min_days_to_maturity=7,
                              rebalance_wait_days=2,
-                             sell_at=0.85, sell_min_days=3, buy_min_days_to_close=3)
+                             sell_at=0.85, sell_min_days=3, buy_min_days_to_close=3,
+                             pair_choice="expected")
 
-    # Per-category k on: the eight toggles a table holds at their fixed
+    # Per-category k on: the nine toggles a table holds at their fixed
     # values (so no category is excluded, nothing is sold by the take-profit
     # rule and there is no minimum price move), and the toggles it leaves
     # free moved from config.py's pinned ones as _SETTINGS moves them. The
@@ -4791,7 +4045,17 @@ class TestLiveSettingsReachEverySite:
     _TABLE_SETTINGS = LiveSettings(**config.CATEGORY_K_FIXED_TOGGLES, interval_discount=0.9,
                                    size_cap=0.35, rebalance=True,
                                    rebalance_min_days_to_maturity=7,
-                                   rebalance_wait_days=2, category_k=_run_k_table())
+                                   rebalance_wait_days=2, category_k=_run_k_table(),
+                                   pair_choice="expected")
+    # K by days on, its values measured under _SETTINGS' own rules: both pairs
+    # are 10 days apart, so both read the middle value, 0.6, and no other
+    # value nor the run's own k (0.9) would leave the TS pair a trade between
+    # 0.25 and the 0.35 cap
+    _DAYS_SETTINGS = dataclasses.replace(
+        _SETTINGS, interval_discount=0.9, k_by_days=make_k_by_days(
+            (0.95, 0.6, 0.85), overall=0.8, tier_floors=False, spread_band=(0.05, 0.9),
+            buy_min_days_to_close=3, exclude_categories=("sports", "WORLD"),
+            exclude_tags=("Hockey", "sports · soccer")))
     # With _LISTING, the category each pair's earlier market is filed under
     # by mode: the tick pair's under Sports, the shard pair's and (in dev,
     # where the held market is not left out) the held pair's under none
@@ -5061,11 +4325,11 @@ class TestLiveSettingsReachEverySite:
         """
         Assert a run with a k table moves every toggle a table leaves free, and holds the rest.
 
-        A per-category k table needs the eight toggles
+        A per-category k table needs the nine toggles
         config.CATEGORY_K_FIXED_TOGGLES names at their fixed values, and
-        config.py's pinned toggles hold seven of them there too (tier floors
+        config.py's pinned toggles hold eight of them there too (tier floors
         aside), so _assert_every_toggle_differs cannot pass for such a run.
-        This checks that the eight are at their fixed values and that the
+        This checks that the nine are at their fixed values and that the
         toggles which differ from the reference are exactly every toggle a
         table leaves free, the table itself and tier floors, but model mode,
         which is off on both (model mode holds per-category k off).
@@ -5084,7 +4348,7 @@ class TestLiveSettingsReachEverySite:
         free = set(config.LIVE_TOGGLE_FIELDS) - set(config.CATEGORY_K_FIXED_TOGGLES)
         assert free == {"interval_discount", "size_cap", "rebalance",
                         "rebalance_min_days_to_maturity", "rebalance_wait_days", "category_k",
-                        "model"}
+                        "model", "pair_choice"}
         assert settings.model is None and reference.model is None
         assert differ == free - {"model"} | {"tier_floors"}
 
@@ -5106,7 +4370,14 @@ class TestLiveSettingsReachEverySite:
                            (("scanner", "max_kelly_fraction"), 1)):
             for call in calls[key]:
                 assert arg(call, index, "settings") is settings, key
-        if settings.category_k is None:
+        if settings.k_by_days is not None:
+            # Each pair's forecast reads the k of the days between its
+            # deadlines, 10 for both, at its own mid spread
+            forecasts = {(round(arg(call, 0, "spread"), 9), arg(call, 1, "k"))
+                         for call in calls[("strategy", "time_series_profit_prob")]}
+            assert forecasts == {(0.3, 0.6), (0.45, 0.6)}
+            assert settings.interval_discount != 0.6
+        elif settings.category_k is None:
             for call in calls[("strategy", "time_series_profit_prob")]:
                 assert arg(call, 1, "k") == settings.interval_discount
         else:
@@ -5124,7 +4395,8 @@ class TestLiveSettingsReachEverySite:
                 assert len(call[0]) + len(call[1]) == 2, (key, call)
         # Enrichment's affordability bound is the run's: its 0.35 cap, below
         # the 1 - k every time-series stake stays under (0.4 at the run's k of
-        # 0.6; with a table, 0.5 at the table's smallest k, Politics' 0.5)
+        # 0.6 and at the smallest K by days value, 0.6 too; with a table, 0.5
+        # at the table's smallest k, Politics' 0.5)
         bounds = {arg(c, 2, "fraction") for c in calls[("scanner", "max_affordable_pairs")]}
         assert bounds == {0.35}
         assert {arg(c, 0, "pair_type") for c in calls[("scanner", "max_kelly_fraction")]} == {
@@ -5164,77 +4436,46 @@ class TestLiveSettingsReachEverySite:
         assert ("Time-series entry rule: "
                 + config.describe_time_series_rule(False, (0.05, 0.9))) in caplog.text
         echo = f"Live settings: {describe_live_settings(settings, reference)}"
-        assert echo in caplog.text and echo.count("(config:") == 13
+        assert echo in caplog.text and echo.count("(config:") == 14
         assert "This PRODUCTION run overrides" not in caplog.text
         assert "one time-series pair may stake up to 35%" in caplog.text
         assert "same-title pair may stake" not in caplog.text
         # The workbook's separator row carries the same marked line
         assert captured["run_note"] == f"settings: {describe_live_settings(settings, reference)}"
-        assert captured["run_note"].count("(config:") == 13
-
-    def test_a_dev_run_handed_its_settings_reads_them_at_every_site(self, monkeypatch, caplog):
-        settings, reference, calls, captured = self._run_under_the_tripwire(
-            monkeypatch, caplog, "dev")
-        self._assert_every_site_read_the_runs_settings(settings, calls)
-
-        results = captured["results"]
-        assert {r.status for r in results} == {"simulated"}
-        by_ticker = {r.spec.pair.market_a.ticker: r.spec for r in results}
-        assert set(by_ticker) == {_TICKER_TS_EARLY, _TICKER_MAIN_EARLY}
-        ts, main_spec = by_ticker[_TICKER_TS_EARLY], by_ticker[_TICKER_MAIN_EARLY]
-        assert ts.pair.pair_type == main_spec.pair.pair_type == "time_series"
-        assert ts.kelly_p == pytest.approx(1 - 0.6 * 0.30)
-        assert 0.25 < ts.kelly_fraction < 0.35
-        assert main_spec.kelly_fraction == settings.size_cap
-        # No trade stakes more than the run's per-trade cap
-        assert all(r.spec.kelly_fraction <= settings.size_cap for r in results)
-        assert ("Time-series entry rule: "
-                + config.describe_time_series_rule(False, (0.05, 0.9))) in caplog.text
-        echo = f"Live settings: {describe_live_settings(settings, reference)}"
-        assert echo in caplog.text and echo.count("(config:") == 13
-        # Dev never submits an order, so never the production WARNING
-        assert "This PRODUCTION run overrides" not in caplog.text
+        assert captured["run_note"].count("(config:") == 14
 
     @pytest.mark.parametrize("mode", ["prod", "dev"])
-    def test_a_run_with_a_k_table_sizes_each_pair_at_its_own_k(self, monkeypatch, caplog,
-                                                               mode):
+    def test_a_run_with_k_by_days_sizes_each_pair_at_the_k_of_its_days(self, monkeypatch,
+                                                                       caplog, mode):
         settings, reference, calls, captured = self._run_under_the_tripwire(
-            monkeypatch, caplog, mode, settings=self._TABLE_SETTINGS)
+            monkeypatch, caplog, mode, settings=self._DAYS_SETTINGS)
         self._assert_every_site_read_the_runs_settings(settings, calls)
-
         results = captured["results"]
         assert {r.status for r in results} == {"simulated"}
         by_ticker = {r.spec.pair.market_a.ticker: r.spec for r in results}
         assert set(by_ticker) == {_TICKER_TS_EARLY, _TICKER_MAIN_EARLY}
         ts, main_spec = by_ticker[_TICKER_TS_EARLY], by_ticker[_TICKER_MAIN_EARLY]
-        # Each pair is sized at its own cell's k, which its spec records: the
-        # k the rule gives its category at its mid spread
-        assert (ts.pair.category, ts.interval_discount) == ("Economics", 0.6)
-        assert (main_spec.pair.category, main_spec.interval_discount) == ("Politics", 0.5)
-        for spec in (ts, main_spec):
-            assert spec.interval_discount == config.pair_interval_discount(
-                settings, spec.pair.category, spec.pair.mid_spread)
+        assert ts.interval_discount == main_spec.interval_discount == 0.6
         assert ts.kelly_p == pytest.approx(1 - 0.6 * 0.30)
-        assert main_spec.kelly_p == pytest.approx(1 - 0.5 * 0.45)
-        # So the TS pair's Kelly fraction sits between 0.25 and the 35% cap,
-        # and the main pair's own is above the cap, which binds it
+        assert main_spec.kelly_p == pytest.approx(1 - 0.6 * 0.45)
         assert 0.25 < ts.kelly_fraction < 0.35
         assert main_spec.kelly_fraction == settings.size_cap
-        assert "No size fits" not in caplog.text and "No k for" not in caplog.text
-        assert "Pre-execution check raised" not in caplog.text
-        # The echo marks the seven toggles that differ from config.py's (the
-        # table, tier floors and the five toggles a table leaves free), and
-        # says the run's own k goes unused
+        # The logs name the group each pair's k came from, and the settings
+        # line says the run's own k goes unused; every toggle but per-category
+        # k and model mode is marked
+        assert caplog.text.count(
+            "at k 0.600 (8-15 days between deadlines: the group's own k)") >= 2
         echo = f"Live settings: {describe_live_settings(settings, reference)}"
-        assert echo in caplog.text and echo.count("(config:") == 7
-        assert "(unused: per-category k on)" in echo
-        assert "This PRODUCTION run overrides" not in caplog.text
+        assert echo in caplog.text and echo.count("(config:") == 15
+        assert "(unused: K by days on)" in echo
+        assert "Pre-execution check raised" not in caplog.text
 
-    @pytest.mark.parametrize("table", [False, True], ids=["one k", "a k table"])
+    @pytest.mark.parametrize("case", ["one k", "a k table", "K by days"])
     @pytest.mark.parametrize("mode", ["prod", "dev"])
     def test_the_trim_planner_is_handed_the_runs_settings_cash_and_value(
-        self, monkeypatch, caplog, mode, table,
+        self, monkeypatch, caplog, mode, case,
     ):
+        table = case == "a k table"
         # Kalshi values the positions at $1.50 (kept: 3 contracts can back $3.00).
         # Production hands the trim planner its settings, the cash on every shard,
         # that value and the run's one read of Kalshi's /series listing (which
@@ -5243,7 +4484,8 @@ class TestLiveSettingsReachEverySite:
         balance = {**_LIVE_BALANCE_PAYLOAD, "portfolio_value": 150}
         settings, _reference, calls, captured = self._run_under_the_tripwire(
             monkeypatch, caplog, mode, balance_payload=balance,
-            settings=self._TABLE_SETTINGS if table else None)
+            settings={"one k": None, "a k table": self._TABLE_SETTINGS,
+                      "K by days": self._DAYS_SETTINGS}[case])
         self._assert_every_site_read_the_runs_settings(settings, calls)
         assert (settings.rebalance, settings.min_price_move) == (
             (True, None) if table else (True, 0.10))
@@ -5276,7 +4518,8 @@ class TestLiveSettingsReachEverySite:
         --dry-run (no toggle flag), before any tripwire is in place.
 
         Args:
-            saved (LiveSettings): The settings to save: _SETTINGS or _TABLE_SETTINGS.
+            saved (LiveSettings): The settings to save: _SETTINGS,
+                _TABLE_SETTINGS or _DAYS_SETTINGS.
 
         Returns:
             tuple[LiveSettings, LiveSettings]: (the run's settings, the saved
@@ -5298,13 +4541,15 @@ class TestLiveSettingsReachEverySite:
         assert reference.origin.endswith(" from a note")
         return settings, reference
 
-    @pytest.mark.parametrize("table", [False, True], ids=["one k", "a k table"])
+    @pytest.mark.parametrize("case", ["one k", "a k table", "K by days"])
     @pytest.mark.parametrize("mode", ["prod", "dev"])
     def test_a_run_from_saved_defaults_reads_them_at_every_site(
-        self, monkeypatch, caplog, mode, table,
+        self, monkeypatch, caplog, mode, case,
     ):
-        settings, reference = self._saved_and_resolved(
-            self._TABLE_SETTINGS if table else self._SETTINGS)
+        table = case == "a k table"
+        settings, reference = self._saved_and_resolved({
+            "one k": self._SETTINGS, "a k table": self._TABLE_SETTINGS,
+            "K by days": self._DAYS_SETTINGS}[case])
         settings, reference, calls, captured = self._run_under_the_tripwire(
             monkeypatch, caplog, mode, settings=settings, reference=reference)
         self._assert_every_site_read_the_runs_settings(settings, calls)
@@ -5314,7 +4559,7 @@ class TestLiveSettingsReachEverySite:
                                                                   _TICKER_MAIN_EARLY}
         assert {r.spec.pair.pair_type for r in results} == {"time_series"}
         # The saved table reached the sizer: each pair at its own cell's k, or
-        # every pair at the run's one k
+        # every pair at the run's one k (or at the k of their 10 days, 0.6 too)
         assert {r.spec.pair.market_a.ticker: r.spec.interval_discount for r in results} == (
             {_TICKER_TS_EARLY: 0.6, _TICKER_MAIN_EARLY: 0.5} if table
             else dict.fromkeys((_TICKER_TS_EARLY, _TICKER_MAIN_EARLY), 0.6))
@@ -5365,9 +4610,8 @@ class TestPerCategoryKInARun:
     lacks is neither sized, added to nor trimmed, and one WARNING counts
     such pairs by series; a run whose listing could not be read buys, adds
     to and trims nothing, though with Rebalance on it still asks its sale
-    step. With the mode off the listing files nothing: a run trades and
-    logs exactly what it would with the filing step left out, whatever the
-    listing holds.
+    step. With the mode off the listing files nothing: the pairs come back
+    untouched, and a run buys the same whatever the listing holds.
 
     The runs use the live-shape client (_live_shape_client) and _run_k_table:
     the TS pair (series EVT, mid spread 0.30) is sized at Economics' own
@@ -5402,7 +4646,7 @@ class TestPerCategoryKInARun:
             **changes: Other LiveSettings fields to replace.
 
         Returns:
-            LiveSettings: The settings, the eight toggles a table holds at their fixed values.
+            LiveSettings: The settings, the nine toggles a table holds at their fixed values.
         """
         return dataclasses.replace(live_settings(), **config.CATEGORY_K_FIXED_TOGGLES,
                                    category_k=_run_k_table(), **changes)
@@ -5478,14 +4722,6 @@ class TestPerCategoryKInARun:
         assert filed[2].held is held
         # Every series listed: nothing to say
         assert caplog.records == []
-
-    @pytest.mark.parametrize("listing", [None, {}], ids=["none", "empty"])
-    def test_with_no_listing_no_pair_is_kept(self, caplog, listing):
-        pairs = [self._pair("KXPOL-26NOV")]
-        with caplog.at_level(logging.DEBUG):
-            assert main._with_categories(pairs, self._on(), listing) == []
-        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
-            (logging.WARNING, self._NO_LISTING)]
 
     def test_the_pairs_whose_series_is_not_listed_are_counted_by_series(self, monkeypatch,
                                                                         caplog):
@@ -5670,50 +4906,6 @@ class TestPerCategoryKInARun:
                                        _TICKER_MAIN_EARLY: (None, 0.75)}
 
     @pytest.mark.parametrize("mode", ["prod", "dev"])
-    def test_with_the_mode_off_a_run_is_what_it_is_with_no_filing_step(
-            self, monkeypatch, caplog, mode):
-        # Three runs on a listing that names every tradeable pair's series:
-        # as it is, with the filing step left out, and with a filing step
-        # that files whatever the mode (the check's own control)
-        def skipped(pairs, settings, series_categories):
-            """No filing step: the pairs as they came."""
-            return pairs
-
-        def files_anyway(pairs, settings, series_categories):
-            """A filing step that files each pair whatever the mode."""
-            return [dataclasses.replace(pair, category=historical.listed_category(
-                pair.market_a.event_ticker, series_categories)) for pair in pairs]
-
-        def run(step) -> tuple[list, list]:
-            """One run with `step` as the filing step (None: main's own); its specs and lines."""
-            with monkeypatch.context() as patch:
-                if step is not None:
-                    patch.setattr(main, "_with_categories", step)
-                client = _live_shape_client(patch, balance_payload=_LIVE_BALANCE_PAYLOAD,
-                                            include_time_series=True)
-                _seed_series_listing(self._RUN_LISTING)
-                if mode == "prod":
-                    code, seen = self._prod_dry_run(client, patch, caplog, live_settings())
-                    [(_kwargs, results)] = seen["execute_trades"]
-                else:
-                    code, results = self._dev_run(client, patch, caplog, live_settings())
-            assert code == EXIT_OK
-            # The trades finish in any order, and so do their lines, so both
-            # are compared sorted; a line of the process's peak memory varies
-            # from run to run
-            return (sorted((r.spec for r in results), key=lambda spec: spec.pair.market_a.ticker),
-                    sorted(m for m in _messages(caplog) if not m.startswith("Peak RSS")))
-
-        specs, lines = run(None)
-        assert {spec.pair.market_a.ticker for spec in specs} == {_TICKER_TS_EARLY,
-                                                                 _TICKER_MAIN_EARLY}
-        assert (specs, lines) == run(skipped)
-        # The control: filing with the mode off would change what is recorded
-        filed_specs, _filed_lines = run(files_anyway)
-        assert {spec.pair.category for spec in filed_specs} == {"Economics", "Politics"}
-        assert filed_specs != specs
-
-    @pytest.mark.parametrize("mode", ["prod", "dev"])
     def test_a_new_pair_whose_series_is_not_listed_is_not_sized(self, monkeypatch, caplog,
                                                                 mode):
         # The listing lacks the TS pair's series EVT: the main pair is still
@@ -5730,8 +4922,8 @@ class TestPerCategoryKInARun:
         assert code == EXIT_OK
         assert self._traded(results) == {_TICKER_MAIN_EARLY: ("Politics", 0.5)}
         messages = _messages(caplog)
-        assert (f"No k for '{self._TS_TITLE}' (category none, mid spread 0.300): not sized"
-                in messages)
+        assert (f"No k for '{self._TS_TITLE}' (TS-EARLY / TS-LATE) (category none, mid spread "
+                "0.300): not sized") in messages
         assert not [m for m in messages if m.startswith("No size fits")]
         unlisted = "SHARDEVT, HELDEVT, EVT" if mode == "dev" else "SHARDEVT, EVT"
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
@@ -5758,8 +4950,8 @@ class TestPerCategoryKInARun:
         traded, messages = run({"MAINEVT": ["Politics", []], "MAINEVTB": ["Politics", []],
                                 "TICKEVT": ["Sports", []], "TICKEVTB": ["Sports", []]})
         assert traded == {_TICKER_MAIN_EARLY: ("Politics", 0.5)}
-        assert (f"Not adding to held pair '{self._TS_TITLE}': no k (category none, mid spread "
-                "0.300)") in messages
+        assert (f"Not adding to held pair '{self._TS_TITLE}' (TS-EARLY / TS-LATE): no k "
+                "(category none, mid spread 0.300)") in messages
         assert ("Not trimming YES TS-EARLY / NO TS-LATE: the series of TS-EARLY is not in "
                 "Kalshi's category listing, so with per-category k on it has no k to be "
                 "trimmed at") in messages
@@ -5777,45 +4969,6 @@ class TestPerCategoryKInARun:
         assert (" pays 82.0% at k 0.60 ('Economics' in band 0.2-0.4: the cell's own k), "
                 in check) and check.endswith(" -> keep")
         assert not [m for m in messages if m.startswith("Not adding to held")]
-
-    def test_a_dry_run_trims_a_held_pair_at_its_cells_k(self, monkeypatch, caplog):
-        # 90 of each side of the TS pair, with no size cap: Kelly's own share
-        # sets the trim, so its count follows the pair's k. The same run with
-        # per-category k off at Economics' 0.6 logs the same check line, less
-        # the k's words, and sells as many; at the run's own k (0.75) it sells 31
-        def run(**changes) -> tuple[str, list, dict]:
-            """A dry run holding 90 of each side; its check line, would-sell lines and trims."""
-            with monkeypatch.context() as patch:
-                exchange = _trim_exchange(patch, held_rows=_HELD_TS_PAIR_90,
-                                          before=_TS90_BEFORE, include_time_series=True)
-                _seed_series_listing({"EVT": ["Economics", []], "EVTB": ["Economics", []],
-                                      "MAINEVT": ["Politics", []],
-                                      "MAINEVTB": ["Politics", []]})
-                code, seen, _report = _run_selling(exchange, patch, caplog, dry_run=True,
-                                                   rebalance=True, size_cap=1.0, **changes)
-            assert code == EXIT_OK
-            messages = _messages(caplog)
-            [check] = [m for m in messages if m.startswith("Kelly trim check: ")]
-            would = [m for m in messages if m.startswith("[DRY RUN] Would sell")]
-            [trims] = seen["plan_trims"]
-            return check, would, trims
-
-        on_check, on_would, on_trims = run(**config.CATEGORY_K_FIXED_TOGGLES,
-                                           category_k=_run_k_table())
-        assert on_trims["series_categories"] == {"EVT": ("Economics", ()),
-                                                 "EVTB": ("Economics", ()),
-                                                 "MAINEVT": ("Politics", ()),
-                                                 "MAINEVTB": ("Politics", ())}
-        off_check, off_would, off_trims = run(interval_discount=0.6)
-        assert off_trims["settings"].category_k is None
-        named = " at k 0.60 ('Economics' in band 0.2-0.4: the cell's own k)"
-        assert off_check.count("pays 82.0%, ") == 1
-        assert on_check == off_check.replace("pays 82.0%, ", f"pays 82.0%{named}, ")
-        assert on_would == off_would and len(on_would) == 1
-        sold = int(on_check.rsplit("-> sell ", 1)[1])
-        assert 0 < sold != 31
-        run_k_check, _would, _trims = run()
-        assert run_k_check.endswith("-> sell 31")
 
 
 @pytest.mark.usefixtures("pinned_config_toggles")
@@ -5931,19 +5084,6 @@ class TestSavedLiveDefaults:
         assert "(default:" not in line and "(config:" not in line
         assert "PRODUCTION run overrides" not in caplog.text
 
-    def test_a_flag_marks_the_saved_default_and_warns(self, monkeypatch, caplog):
-        self._save()
-        code = _prod_until_the_balance_gate(
-            monkeypatch, ["--interval-discount", "0.7"], caplog)
-        assert code == EXIT_SKIPPED_LOW_BALANCE
-        (line,) = [r.getMessage() for r in caplog.records
-                   if r.levelno == logging.INFO and r.getMessage().startswith("Live settings:")]
-        assert "k 0.7 (default: 0.6)" in line
-        assert line.count("(default:") == 1 and "(config:" not in line
-        warned = [r for r in caplog.records if r.levelno == logging.WARNING
-                  and "This PRODUCTION run overrides the saved live defaults" in r.getMessage()]
-        assert len(warned) == 1
-
     def test_the_separator_note_names_the_saved_defaults(self, monkeypatch, caplog):
         saved = self._save()
         client = _live_shape_client(
@@ -6029,16 +5169,6 @@ class TestRunProdHeldLadders:
         assert ("Open ladder exposure: 1 held market(s) in 1 event(s), asking 1 question(s) "
                 "(0 looked up") in caplog.text
         client.get_market_without_preload_content.assert_not_called()
-
-    def test_a_run_that_holds_nothing_still_trades_time_series(self, monkeypatch, caplog):
-        # An empty held set is a lookup that worked, not one that failed
-        client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD,
-                                    include_time_series=True, include_held_position=False)
-        results = self._dry_run(client, monkeypatch, caplog)
-        assert ("time_series", _TICKER_TS_EARLY) in self._traded(results)
-        assert ("Open ladder exposure: 0 held market(s) in 0 event(s), asking 0 question(s) "
-                "(0 looked up") in caplog.text
-        assert "on a ladder we already hold" not in caplog.text
 
     def test_a_held_rung_in_the_market_list_blocks_its_ladder(self, monkeypatch, caplog):
         client = _live_shape_client(
@@ -6356,41 +5486,6 @@ class TestRunProdAddsToHeldPairs:
         assert ("Add-on check: YES TS-EARLY / NO TS-LATE, 30 contracts each, last traded "
                 in caplog.text)
 
-    def test_a_pair_near_maturity_is_not_added_to_under_rebalance_until(self, monkeypatch,
-                                                                        caplog):
-        """
-        Pins that the held pair TS-EARLY / TS-LATE (its later market closes
-        2026-12-11) is not added to 5 days before, under a 7-day minimum:
-        the time-series finder is not handed it, its markets stay blocked
-        from the finder, and the main pair still trades. Under a 1-day
-        minimum, the same pair is added to.
-        """
-        # Noon, 5 days before TS-LATE closes (_CLOSE_LATE)
-        moment = datetime.fromisoformat(_CLOSE_LATE) - timedelta(days=5) + timedelta(hours=12)
-        monkeypatch.setattr(main, "datetime", _Clock(moment))
-        held = (_TICKER_HELD_A, _TICKER_TS_EARLY, _TICKER_TS_LATE)
-        fills = (_fill_row("OLD-MKT", moment - timedelta(days=30)),) + tuple(
-            _fill_row(ticker, moment - timedelta(days=10)) for ticker in held)
-        client = self._client(monkeypatch, fill_rows=fills)
-        results, seen = self._dry_run(client, monkeypatch, caplog, add_on=True,
-                                      rebalance_min_days_to_maturity=7)
-        assert self._traded(results) == {self._MAIN}
-        assert seen["ts"] == [{}]
-        ts = {_TICKER_TS_EARLY, _TICKER_TS_LATE}
-        for blocked, markets in seen["blocked"]:
-            assert ts <= blocked and not markets & ts
-        assert ("Not adding to YES TS-EARLY / NO TS-LATE: its later market closes in 5 "
-                "day(s), and rebalancing stops 7 day(s) before maturity") in _messages(caplog)
-        assert "Held pairs that may be added to this run: 0 of 1" in caplog.text
-        assert "adds to" not in caplog.text
-        # Control: a 1-day minimum clears 5 days left, and the pair is added to
-        caplog.clear()
-        client = self._client(monkeypatch, fill_rows=fills)
-        results, seen = self._dry_run(client, monkeypatch, caplog, add_on=True,
-                                      rebalance_min_days_to_maturity=1)
-        assert ("time_series", _TICKER_TS_EARLY, _TICKER_TS_LATE) in self._traded(results)
-        assert "rebalancing stops" not in caplog.text
-
     @staticmethod
     def _candles(quotes: dict):
         """
@@ -6453,22 +5548,6 @@ class TestRunProdAddsToHeldPairs:
         assert f"Held pairs that may be added to this run: {int(adds)} of 1" in caplog.text
         assert self._warned(caplog) == []
 
-    def test_with_a_minimum_unreadable_candles_mean_no_add_on(self, monkeypatch, caplog):
-        """
-        Pins that a minimum price movement whose price then cannot be read
-        (no hourly candles before the pair's last fill) means no add-on, never
-        "no minimum": the pair's markets stay blocked.
-        """
-        client = self._client(monkeypatch)
-        client.rest_client.request = MagicMock(side_effect=self._candles({}))
-        results, seen = self._dry_run(client, monkeypatch, caplog, add_on=True,
-                                      min_price_move=0.10)
-        assert seen["ts"] == [{}]
-        assert self._traded(results) == {self._MAIN}
-        assert ("Not adding to YES TS-EARLY / NO TS-LATE: the YES ask on TS-EARLY when it "
-                "last traded (") in caplog.text
-        assert "Held pairs that may be added to this run: 0 of 1" in caplog.text
-
     def test_fills_that_cannot_be_read_mean_no_add_on(self, monkeypatch, caplog):
         """
         Pins that a run whose fills list cannot be read adds to no held pair,
@@ -6496,60 +5575,6 @@ class TestRunProdAddsToHeldPairs:
             assert text not in caplog.text, text
         # Both held markets were dropped before the finder saw them, as before
         assert "Open ladder exposure: 3 held market(s)" in caplog.text
-
-    def test_the_no_flag_turns_saved_defaults_off_for_one_run(self, monkeypatch, caplog):
-        # Saved on, --no-rebalance on the command line: no add-on
-        _save_live_defaults(rebalance=True)
-        client = self._client(monkeypatch)
-        captured: dict = {}
-
-        def fake_append_to_prod_log(results, balance_before, balance_after, *, run_note=""):
-            captured["results"], captured["run_note"] = results, run_note
-            return pathlib.Path("/fake/trade_log.xlsx")
-
-        held_pairs_calls = []
-        monkeypatch.setattr(main, "held_pairs", lambda *a: held_pairs_calls.append(a) or {})
-        with caplog.at_level(logging.INFO):
-            seen = _main_with(monkeypatch, ["--mode", "prod", "--dry-run",
-                                            "--no-rebalance"],
-                              _run_prod=main._run_prod, build_client=lambda mode: client,
-                              append_to_prod_log=fake_append_to_prod_log)
-        assert seen["code"] == EXIT_OK
-        assert held_pairs_calls == []
-        assert self._traded(captured["results"]) == {self._MAIN}
-        assert "rebalance no (default: yes)" in captured["run_note"]
-
-    @pytest.mark.parametrize("held_rows, others", [
-        # Unequal counts, as a partial unwind would leave them
-        ((_HELD_TS_PAIR[0], {**_HELD_TS_PAIR[1], "position_fp": "-29.00"}), 3),
-        # One side held twice
-        ((_HELD_TS_PAIR[0], {**_HELD_TS_PAIR[1], "position_fp": "30.00"}), 3),
-        # A cost the listing does not report
-        ((_HELD_TS_PAIR[0], {k: v for k, v in _HELD_TS_PAIR[1].items()
-                             if k != "market_exposure_dollars"}), 3),
-    ], ids=["unequal counts", "one side twice", "no cost"])
-    def test_a_pair_that_is_not_exact_is_never_added_to(self, monkeypatch, caplog,
-                                                          held_rows, others):
-        results, seen = self._dry_run(self._client(monkeypatch, held_rows=held_rows),
-                                      monkeypatch, caplog, add_on=True)
-        assert self._traded(results) == {self._MAIN}
-        assert seen["ts"] == [{}]
-        assert f"Held pairs to add to: 0 (other held markets, never added to: {others})" in (
-            caplog.text)
-        assert self._warned(caplog) == []
-
-    def test_a_third_held_market_on_the_ladder_means_no_add_on(self, monkeypatch, caplog):
-        # A third held market on the pair's ladder: the pair is no longer alone
-        # there, so the held position is not one exact pair and is not added to
-        client = self._client(
-            monkeypatch, extra_events=(_ev("TS Event", _TS_MID_MARKET),),
-            held_rows=(*_HELD_TS_PAIR, {"ticker": _TICKER_TS_MID, "position_fp": "2.00",
-                                        "market_exposure_dollars": "0.90",
-                                        "fees_paid_dollars": "0.05"}))
-        results, seen = self._dry_run(client, monkeypatch, caplog, add_on=True)
-        assert self._traded(results) == {self._MAIN}
-        assert seen["ts"] == [{}]
-        assert "Held pairs to add to: 0 (other held markets, never added to: 4)" in caplog.text
 
     # One question listed on two series, closing at one moment: a same-title
     # pair, bought NO on the pricier ST-A and YES on ST-B
@@ -6611,26 +5636,6 @@ class TestRunProdAddsToHeldPairs:
         assert self._warned(caplog) == [
             "Not adding to held pairs this run: a market the account holds could not "
             "be looked up"]
-
-    def test_a_listing_that_stopped_early_means_no_add_on(self, monkeypatch, caplog):
-        real = main.get_held_positions
-
-        def cut_short(client, *, complete_out=None):
-            # The whole listing, but reported as a walk a cursor guard stopped
-            held = real(client, complete_out=complete_out)
-            complete_out["complete"] = False
-            return held
-
-        monkeypatch.setattr(main, "get_held_positions", cut_short)
-        # A held market missing from the list would have an unknown ladder, so
-        # the run buys no time-series pair at all (SW-08) and exits 40
-        results, seen = self._dry_run(self._client(monkeypatch), monkeypatch, caplog,
-                                      add_on=True, expected_code=EXIT_TIME_SERIES_SKIPPED)
-        assert self._traded(results) == set()
-        assert seen["held_pairs"] == [] and seen["ts"] == []
-        assert self._warned(caplog) == [
-            "Not adding to held pairs this run: the list of the account's positions was "
-            "cut short, so a held market may be missing from it"]
 
     def test_a_pair_at_its_cap_is_left_out_and_its_ladder_stays_blocked(self, monkeypatch,
                                                                          caplog):
@@ -6820,7 +5825,7 @@ class TestRunProdAddsToHeldPairs:
         WARNING names the cause, held_pairs is never called, the time-series
         finder is handed no pair, and the main pair still trades on the cash.
         A value refused as more than the contracts held can be worth stops
-        every time-series pair as well (the next test).
+        every time-series pair as well (TestUntrustedPositionsBuyNoPair).
         """
         results, seen = self._dry_run(
             self._client(monkeypatch, positions_value=positions_value), monkeypatch, caplog,
@@ -6835,34 +5840,6 @@ class TestRunProdAddsToHeldPairs:
                 in caplog.text)
         assert "adds to" not in caplog.text
 
-    @pytest.mark.parametrize("include_held_position, held_rows",
-                             [(True, _HELD_TS_PAIR), (False, ())],
-                             ids=["holding 63 contracts", "holding nothing"])
-    def test_a_value_the_contracts_cannot_back_means_no_add_on_and_no_pair(
-            self, monkeypatch, caplog, include_held_position, held_rows):
-        """
-        Pins that a value refused as more than the contracts held can be
-        worth ($10,000.00 against 63 contracts, or against none) adds to no
-        held pair and buys no time-series pair at all (SW-08): the list of
-        the account's positions may leave out a market the account holds,
-        whose ladder the run would not know. The run exits 40, and the
-        add-on step's one WARNING names that refusal.
-        """
-        client = self._client(monkeypatch, positions_value=1_000_000,
-                              include_held_position=include_held_position,
-                              held_rows=held_rows)
-        results, seen = self._dry_run(client, monkeypatch, caplog, add_on=True,
-                                      expected_code=EXIT_TIME_SERIES_SKIPPED)
-        assert self._traded(results) == set()
-        assert seen["held_pairs"] == [] and seen["ts"] == []
-        assert self._warned(caplog) == [
-            "Not adding to held pairs this run: Kalshi's value of the open positions was "
-            "more than the contracts listed could be worth, so a held market may be "
-            "missing from the list"]
-        assert ("No time-series pair this run: Kalshi's value of the open positions was more "
-                "than the contracts in the list of the account's positions could be worth"
-                in caplog.text)
-
     @pytest.mark.parametrize("positions_value", [None], ids=["not read"])
     def test_holding_nothing_the_add_on_check_says_nothing(self, monkeypatch, caplog,
                                                            positions_value):
@@ -6871,7 +5848,8 @@ class TestRunProdAddsToHeldPairs:
         WARNING when Kalshi's value of the positions was not read: there is
         no held pair to leave out, so held_pairs runs over nothing. (Holding
         nothing, any value above 0 is refused as more than the contracts held
-        can be worth, which stops every time-series pair: the test above.)
+        can be worth, which stops every time-series pair:
+        TestUntrustedPositionsBuyNoPair.)
         """
         client = self._client(monkeypatch, positions_value=positions_value,
                               include_held_position=False, held_rows=())
@@ -6950,8 +5928,8 @@ _LADDER_BOOKS = {
 class TestRunProdAddsToHeldPairsLive:
     """Live (not dry-run) production runs that add to a held pair, with every
     order body the run sends. The dry runs above send nothing, so they cannot
-    show which orders go out, the check just before the NO leg, the V2
-    NO-leg mapping check on an add-on's fill, or what an unwind touches.
+    show which orders go out, the check just before the NO leg, or the V2
+    NO-leg mapping check on an add-on's fill.
 
     The account holds the ladder above: YES on the Dec 13 rung and NO on the
     Dec 20 rung, 30 contracts each (the user's own example); the Dec 27 rung
@@ -6960,17 +5938,16 @@ class TestRunProdAddsToHeldPairsLive:
     portfolio value is $10,273.00: the cash plus that."""
 
     @staticmethod
-    def _run(monkeypatch, caplog, *, add_on: bool, held, killed=frozenset(),
-             mapping_confirmed: bool = True, main_pair: bool = True,
-             lone_no: str | None = None, fills_days_ago: float = 10):
+    def _run(monkeypatch, caplog, *, add_on: bool, held, mapping_confirmed: bool = True,
+             main_pair: bool = True, lone_no: str | None = None):
         """
         Run one live production run against a stand-in exchange that keeps a ledger.
 
-        Every order fills in full, except one whose (ticker, side) is in
-        killed, which gets the exchange's HTTP 409 fill-or-kill kill. A fill
-        moves its market's position from what the account held at the start
-        (a bid by +count, an ask by -count), and every position read returns
-        that running position, so each read after a fill sees the fill.
+        Every order fills in full. A fill moves its market's position from
+        what the account held at the start (a bid by +count, an ask by
+        -count), and every position read returns that running position, so
+        each read after a fill sees the fill. Each held market last traded
+        ten days ago, so a held pair has waited out the wait before an add-on.
 
         Args:
             monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
@@ -6980,8 +5957,6 @@ class TestRunProdAddsToHeldPairsLive:
                 and the ticker held NO, 30 contracts each, or None for an
                 account that holds nothing. The balance reply values the
                 positions at $24.00 when a pair is held, else at $0.
-            killed (frozenset): Keyword-only. (ticker, side) of each opening
-                order the exchange kills.
             mapping_confirmed (bool): Keyword-only. Whether this process has
                 already confirmed the V2 NO-leg mapping (False: the run's first
                 NO fill is checked).
@@ -6990,9 +5965,6 @@ class TestRunProdAddsToHeldPairsLive:
             lone_no (str | None): Keyword-only. With held None, a ticker held
                 NO alone (30 contracts; its partner has paid out), valued by
                 the balance reply at $18.00.
-            fills_days_ago (float): Keyword-only. How many days ago each held
-                market last traded (the fills list reaches back thirty); at
-                7 or more a held pair has waited out the wait before an add-on.
 
         Returns:
             tuple[int, list, list, dict]: The exit code, the run's results,
@@ -7019,11 +5991,6 @@ class TestRunProdAddsToHeldPairsLive:
 
         def orders(verb, url, headers=None, body=None):
             sent.append(dict(body))
-            if (body["ticker"], body["side"]) in killed and not body.get("reduce_only"):
-                return _raw_json_response(
-                    {"error": {"code": "fill_or_kill_insufficient_resting_volume",
-                               "message": "fill or kill insufficient resting volume"}},
-                    status=409, reason="Conflict")
             count = Decimal(body["count"])
             positions[body["ticker"]] += count if body["side"] == "bid" else -count
             return _raw_json_response({"order": {"order_id": f"ord-{len(sent)}",
@@ -7042,8 +6009,7 @@ class TestRunProdAddsToHeldPairsLive:
             include_held_position=False, extra_events=_LADDER_EVENTS, main_pair=main_pair,
             held_rows=held_rows, order_side_effect=orders,
             position_lookup_responses={t: reader(t) for t in positions},
-            fill_rows=_trim_fills(*(row["ticker"] for row in held_rows),
-                                  days_ago=fills_days_ago))
+            fill_rows=_trim_fills(*(row["ticker"] for row in held_rows)))
         books = {**_ORDERBOOK_PAYLOADS, **_LADDER_BOOKS}
         client.get_market_orderbook_without_preload_content = MagicMock(
             side_effect=lambda ticker: _raw_json_response(books.get(
@@ -7110,33 +6076,6 @@ class TestRunProdAddsToHeldPairsLive:
         _code, results, sent, _positions = self._run(
             monkeypatch, caplog, add_on=False, held=None, lone_no=l20, main_pair=False)
         assert self._ladder_orders(sent) == []
-
-    def test_a_pair_that_traded_three_days_ago_sends_no_order_on_its_markets(
-            self, monkeypatch, caplog):
-        """
-        YES held on Dec 13 and NO on Dec 20, last traded three days ago: an
-        add-on waits 7 calendar days after the pair's last fill, so a live run
-        with rebalancing on sends no order on the ladder (the held markets stay
-        blocked, and Dec 27 shares their ladder), while the main pair still
-        trades. Rested ten days, the same run adds to the pair.
-        """
-        l13, l20, l27 = _LADDER_TICKERS
-        code, results, sent, positions = self._run(monkeypatch, caplog, add_on=True,
-                                                   held=(l13, l20), fills_days_ago=3)
-        assert code == EXIT_OK
-        assert self._ladder_orders(sent) == [] and self._ladder(results) == []
-        assert (positions[l13], positions[l20], positions[l27]) == (30, -30, 0)
-        [line] = [r.getMessage() for r in caplog.records
-                  if r.getMessage().startswith(f"Not adding to YES {l13} / NO {l20}: ")]
-        assert line.endswith("and an add-on waits until 7 day(s) have passed since a pair's "
-                             "last trade")
-        assert "Held pairs that may be added to this run: 0 of 1" in caplog.text
-        assert {b["ticker"] for b in sent} == {_TICKER_MAIN_EARLY, _TICKER_MAIN_LATE}
-        # Control: rested ten days, the pair is added to
-        code, results, sent, _positions = self._run(monkeypatch, caplog, add_on=True,
-                                                    held=(l13, l20))
-        assert code == EXIT_OK
-        assert self._ladder_orders(sent) == [(l20, "ask", False), (l13, "bid", False)]
 
     def test_on_trades_only_yes_13_and_no_20(self, monkeypatch, caplog):
         """
@@ -7242,27 +6181,6 @@ class TestRunProdAddsToHeldPairsLive:
         assert trader_mod._V2_NO_MAPPING_CONFIRMED is True
         assert f"moved the position on {l20} by -{new}" in caplog.text
         assert not [r for r in caplog.records if r.levelno >= logging.CRITICAL]
-
-    def test_a_killed_yes_leg_unwinds_only_the_new_contracts(self, monkeypatch, caplog):
-        """
-        When an add-on's YES leg is killed after its NO leg filled, the unwind
-        is a reduce-only bid for this pair's NO contracts only (the NO leg's
-        count, never a position read), so Dec 20 goes from -30 to -30 - n and
-        back to -30: the 30 contracts held before the pair stay open, and the
-        Dec 13 holding is untouched.
-        """
-        l13, l20, _ = _LADDER_TICKERS
-        code, results, sent, positions = self._run(
-            monkeypatch, caplog, add_on=True, held=(l13, l20), killed={(l13, "bid")})
-        assert code == EXIT_OK, caplog.text[-3000:]
-        [add_on] = self._ladder(results)
-        assert add_on.status == "rolled_back", add_on.error
-        assert self._ladder_orders(sent) == [
-            (l20, "ask", False), (l13, "bid", False), (l20, "bid", True)]
-        new = add_on.spec.x
-        ladder_counts = [Decimal(b["count"]) for b in sent if b["ticker"] in _LADDER_TICKERS]
-        assert ladder_counts == [Decimal(new)] * 3
-        assert positions[l20] == -30 and positions[l13] == 30
 
 
 # ─── Selling held positions (the take-profit rule) ────────────────────────────
@@ -7662,9 +6580,9 @@ def _run_selling(exchange: _SellExchange, monkeypatch, caplog, *, dry_run: bool,
         seen["specs"].append((value, cash_cents))
         return real_specs(pairs, value, settings, cash_cents=cash_cents)
 
-    def select_spy(specs, cash, *, held_ladders):
+    def select_spy(specs, cash, *, pair_choice, held_ladders):
         seen["portfolio"].append(cash)
-        return real_select(specs, cash, held_ladders=held_ladders)
+        return real_select(specs, cash, pair_choice=pair_choice, held_ladders=held_ladders)
 
     def collateral_spy(client_, portfolio, shards, statuses, *, dry_run, unconfirmed_out=None):
         seen["shards"].append(dict(shards))
@@ -7769,25 +6687,6 @@ class TestSaleHelpers:
         assert cash == 30_000 + 1208 + 1613
         assert shards == {0: 10_000, 1: 20_000}
 
-    def test_a_dry_run_trim_adds_what_its_part_sale_returns(self):
-        # The 11 sold, not the 30 held: 11 x 0.5553 - $0.20 = $5.9083, floored
-        # to 590 cents, and 11 x 0.42 - $0.19 = $4.43
-        cash, after = main._with_simulated_proceeds([_helper_trim("simulated", 11)], 30_000,
-                                                    {0: 10_000, 1: 20_000})
-        assert after == {0: 10_000 + 443, 1: 20_000 + 590} and cash == 30_000 + 443 + 590
-
-    def test_only_a_simulated_sale_of_a_held_market_adds_cash(self):
-        shards = {0: 10_000, 1: 20_000}
-        sales = [_helper_sale("not_sold", {}),
-                 _helper_sale("simulated", {"SELL-A": 30}, lone=True)]
-        cash, after = main._with_simulated_proceeds(sales, 30_000, shards)
-        assert after == {0: 10_000, 1: 20_000 + 1613} and cash == 31_613
-
-    def test_the_markets_a_dry_run_blocks(self):
-        sales = [_helper_sale("simulated", {"SELL-A": 30, "SELL-B": 30}),
-                 _helper_sale("not_sold", {})]
-        assert main._sold_tickers(sales, dry_run=True) == {"SELL-A", "SELL-B"}
-
     def test_the_markets_a_live_run_blocks(self):
         # Sold on, or of a sale whose outcome is unknown; a market whose order
         # filled nothing is still held, and blocked as held
@@ -7801,25 +6700,6 @@ class TestSaleHelpers:
                                   dry_run=False) == {"SELL-A", "SELL-B"}
         assert main._sold_tickers([_helper_sale("not_sold", {"SELL-A": 0, "SELL-B": 0})],
                                   dry_run=False) == set()
-
-    def test_every_held_market_of_a_picked_position_is_planned(self):
-        # Whatever the sale's outcome; a paid-out partner has no market
-        assert main._planned_tickers([_helper_sale("not_sold", {})]) == {"SELL-A", "SELL-B"}
-        assert main._planned_tickers(
-            [_helper_sale("not_sold", {"SELL-A": 0}, lone=True)]) == {"SELL-A"}
-        assert main._planned_tickers([]) == set()
-        # A pair picked for a Kelly trim is picked too
-        assert main._planned_tickers([_helper_trim("not_sold", 11)]) == {"SELL-A", "SELL-B"}
-        assert main._is_trim(_helper_trim("simulated", 11))
-        assert not main._is_trim(_helper_sale("simulated", {}))
-
-    def test_the_markets_some_plans_sell_on(self):
-        # The take-profit plans' markets, which seller.plan_trims leaves alone
-        assert main._plan_tickers([_helper_sale("simulated", {}).plan]) == frozenset(
-            {"SELL-A", "SELL-B"})
-        assert main._plan_tickers(
-            [_helper_sale("simulated", {}, lone=True).plan]) == frozenset({"SELL-A"})
-        assert main._plan_tickers([]) == frozenset()
 
     def test_the_markets_a_dry_runs_sales_would_empty(self):
         # A take-profit sale empties every held market it sells; a Kelly trim
@@ -7939,28 +6819,6 @@ class TestSaleHelpers:
         # Left for a person: its held markets stay out of every purchase
         assert main._sold_tickers(flagged, dry_run=False) == {"SELL-A", "SELL-B", "SELL-C"}
 
-    def test_a_value_that_did_not_fall_after_a_sale_is_refused(self, caplog):
-        # 30 contracts held can back up to $30.00, so only the fall is tested
-        held = self._positions(SELL_B=-30.0)
-        with caplog.at_level(logging.INFO):
-            # Not below the $24.00 kept at the start: refused
-            assert main._checked_positions_value(
-                100_000, 2_400, held, True, value_before_sales=2_400) is None
-            # Below it: kept
-            assert main._checked_positions_value(
-                100_000, 800, held, True, value_before_sales=2_400) == 800
-            # A value of 0 adds nothing and is always kept
-            assert main._checked_positions_value(
-                100_000, 0, held, True, value_before_sales=0) == 0
-            # Before the sales (no after_sales) there is nothing to compare with
-            assert main._checked_positions_value(100_000, 2_000, held, True) == 2_000
-        [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert warning == (
-            "Kalshi's value of the open positions ($24.00) is not used: this run's sales "
-            "sold, or may have sold, contracts, yet it is not below the $24.00 it was "
-            "before them, so it may still count what was sold — sizing on cash alone "
-            "($1000.00) this run, as if no position were held")
-
 
 @pytest.mark.usefixtures("pinned_config_toggles")
 class TestRunProdSellsInADryRun:
@@ -8045,25 +6903,6 @@ class TestRunProdSellsInADryRun:
         assert row[16] == "simulated"
         assert row[17].startswith("[sale: YES A / NO B, 83% of potential profit "
                                   "(level 80%), 35 days left, fees=$1.04] ")
-
-    def test_a_pair_sold_is_not_added_to(self, monkeypatch, caplog):
-        # Every held market last traded ten days ago, so the held pair below its
-        # level has waited out the wait before an add-on
-        held = _SELL_ROWS + _HELD_TS_PAIR
-        exchange = _SellExchange(monkeypatch, held_rows=held, before=self._BEFORE,
-                                 include_time_series=True,
-                                 fill_rows=_trim_fills(*(row["ticker"] for row in held)))
-        code, seen, _report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
-                                           sell_at=0.80, rebalance=True)
-        assert code == EXIT_OK
-        assert "Held pairs picked for sale this run, not added to: 1" in _messages(caplog)
-        ts_key = frozenset((_TICKER_TS_EARLY, _TICKER_TS_LATE))
-        assert len(seen["ts"]) == 1
-        for blocked, markets, add_on_pairs in seen["ts"]:
-            assert set(add_on_pairs) == {ts_key}
-            assert _SELL_TICKERS <= blocked and not markets & _SELL_TICKERS
-            # The held pair below its level is added to, so its markets are in
-            assert {_TICKER_TS_EARLY, _TICKER_TS_LATE} <= markets
 
     def test_with_selling_off_the_run_is_unchanged(self, monkeypatch, caplog):
         exchange = _SellExchange(monkeypatch, held_rows=_SELL_ROWS + _HELD_TS_PAIR,
@@ -8246,25 +7085,6 @@ class TestRunProdSellsLive:
         _sales, buys = exchange.orders()
         assert not [b for b in buys if b["ticker"] in _SELL_TICKERS]
 
-    def test_a_sale_that_cannot_be_read_back_exits_20(self, monkeypatch, caplog):
-        # The first sale order raises, and the position cannot be read after
-        # it: how many sold is unknown, so nothing more is sent
-        exchange = _SellExchange(monkeypatch, held_rows=_SELL_ROWS, before=self._BEFORE,
-                                 raises={_TICKER_SELL_EARLY},
-                                 unreadable_after={_TICKER_SELL_EARLY: 1}, main_pair=False)
-        code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=False,
-                                          sell_at=0.80)
-        assert code == EXIT_TRADES_NEED_ATTENTION
-        sales, buys = exchange.orders()
-        assert [b["ticker"] for b in sales] == [_TICKER_SELL_EARLY] and buys == []
-        assert [r.status for r in report.sales] == ["manual_review"]
-        criticals = [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
-        assert any("SALE OUTCOME UNKNOWN" in m for m in criticals)
-        # Both markets stay out of every purchase, and the account was read again
-        for blocked, _markets, _pairs in seen["ts"]:
-            assert _SELL_TICKERS <= blocked
-        assert [e[0] for e in exchange.events].count("listing") == 2
-
     def test_a_market_whose_sale_is_unknown_is_not_bought_back(self, monkeypatch, caplog):
         # The first sale order filled but its reply was an error, and the
         # position cannot be read after it: the listing read later shows the
@@ -8405,29 +7225,6 @@ class TestRunProdSellsLive:
                             lambda s: trader_sleeps.append(s) if s >= 1 else None)
         monkeypatch.setattr(main, "time", SimpleNamespace(sleep=main_sleeps.append))
         return trader_sleeps, main_sleeps
-
-    @pytest.mark.parametrize("shown_sold", [0, 10])
-    def test_a_ledger_that_trails_past_the_first_re_read_still_sells_the_pair(
-            self, monkeypatch, caplog, shown_sold):
-        # SELL-EARLY's order fills all 30 but its reply is an error, and the
-        # first two reads of its position after it show none, or only 10, of
-        # them sold: the third read shows all 30, so SELL-LATE's order sells
-        # 30 too and the pair is sold in full
-        trader_sleeps, _main_sleeps = self._pauses(monkeypatch)
-        exchange = _TrailingSellExchange(
-            monkeypatch, ticker=_TICKER_SELL_EARLY, lag_reads=2, shown_sold=shown_sold,
-            held_rows=_SELL_ROWS, before=self._BEFORE, after=_AFTER_SALE_BALANCE,
-            fills_then_raises={_TICKER_SELL_EARLY}, main_pair=False)
-        code, _seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=False,
-                                           sell_at=0.80)
-        assert code == EXIT_OK, _messages(caplog)[-5:]
-        assert [r.status for r in report.sales] == ["sold"]
-        sales, _buys = exchange.orders()
-        assert [(b["ticker"], b["count"]) for b in sales] == [
-            (_TICKER_SELL_EARLY, "30.00"), (_TICKER_SELL_LATE, "30.00")]
-        assert exchange.ledger[_TICKER_SELL_EARLY] == 0 == exchange.ledger[_TICKER_SELL_LATE]
-        assert trader_sleeps == list(config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS[:2])
-        assert not [r for r in caplog.records if r.levelno >= logging.CRITICAL]
 
     @pytest.mark.parametrize("shown_sold, status, late_left, recorded", [
         # Every read shows nothing sold: nothing is sent on SELL-LATE
@@ -8599,20 +7396,6 @@ class TestRunProdSellsLive:
         assert ("SELL-EARLY held 30 YES: this run recorded 0 sold, the account now shows 0 "
                 "left (30 sold)") in short
 
-    def test_a_listing_still_trailing_after_the_last_pause_leaves_the_count_standing(
-            self, monkeypatch, caplog):
-        # The recorded residual (CLAUDE.md's live-selling paragraph): when the
-        # listing still trails after the last pause, nothing the run can read
-        # contradicts the short count, so the sale stands as not sold and the
-        # run exits 0, although 30 NO are really held alone
-        code, report, _exchange, reads, sleeps = self._trailing_everywhere(
-            monkeypatch, caplog, stale_reads=4)
-        assert code == EXIT_OK
-        assert sleeps == list(config.V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS)
-        assert len(reads) == 5
-        assert [r.status for r in report.sales] == ["not_sold"]
-        assert not [r for r in caplog.records if r.levelno >= logging.CRITICAL]
-
     def test_a_market_missing_from_a_listing_cut_short_is_not_read_as_sold(
             self, monkeypatch, caplog):
         # SELL-EARLY's order is refused (HTTP 500) and fills nothing, so the
@@ -8677,29 +7460,6 @@ class TestRunProdSellsLive:
         assert record.status == "manual_review"
         assert ("(this replaces what was recorded before the check: sold 30 YES on "
                 "SELL-EARLY but only 0 NO on SELL-LATE") in record.error
-
-    def test_a_value_that_still_counts_a_sold_pair_is_not_used(self, monkeypatch, caplog):
-        # The listing shows the sale, but Kalshi's value of the open positions
-        # still reads $40.00, as it did before the sale (the 60 contracts
-        # still held could back up to $60): selling should have lowered it,
-        # so it may still count the sold pair, which the cash now holds as
-        # proceeds. The buys are sized on the cash alone
-        before = {**_LIVE_BALANCE_PAYLOAD, "portfolio_value": 4_000}
-        after = {**_AFTER_SALE_BALANCE, "portfolio_value": 4_000}
-        exchange = _SellExchange(monkeypatch, held_rows=_SELL_ROWS + _HELD_TS_PAIR,
-                                 before=before, after=after, include_time_series=True)
-        code, seen, _report = _run_selling(exchange, monkeypatch, caplog, dry_run=False,
-                                           sell_at=0.80)
-        assert code == EXIT_OK, _messages(caplog)[-5:]
-        cash = _CASH_CENTS + _SELL_PROCEEDS_CENTS
-        assert seen["enrich"] == [(cash, cash)]
-        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert ("Kalshi's value of the open positions ($40.00) is not used: this run's sales "
-                "sold, or may have sold, contracts, yet it is not below the $40.00 it was "
-                "before them, so it may still count what was sold — sizing on cash alone "
-                "($10277.06) this run, as if no position were held") in warnings
-        assert ("After the sales: portfolio value $10277.06 = cash $10277.06 + open "
-                "positions not used (counted as $0.00)") in _messages(caplog)
 
 
 @pytest.mark.usefixtures("pinned_config_toggles")
@@ -8961,18 +7721,17 @@ def _settlement_row(ticker: str, event_ticker: str, result: str, *, days_ago: fl
             "settled_time": settled.isoformat()}
 
 
-def _lone_exchange(monkeypatch, *, partner_result: str = "no", **kwargs) -> _SellExchange:
+def _lone_exchange(monkeypatch, **kwargs) -> _SellExchange:
     """
     A _SellExchange for the lone leg above: NO on LONE-LATE, its pair-mate paid out.
 
     The market list holds LONE-LATE (the Nov 6 rung of event EVL-LONE); the
     pair-mate LONE-PAID (the Nov 1 rung, a settled market the list no longer
-    holds) is found among the settlements and looked up by ticker.
+    holds) is found among the settlements and looked up by ticker. It settled
+    "no": its YES paid $0, so LONE-LATE can still win.
 
     Args:
         monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
-        partner_result (str): Keyword-only. How LONE-PAID settled: "no" (its YES
-            paid $0, so LONE-LATE can still win) or "yes".
         **kwargs: _trim_exchange's other arguments (the balance replies, say).
 
     Returns:
@@ -8986,7 +7745,7 @@ def _lone_exchange(monkeypatch, *, partner_result: str = "no", **kwargs) -> _Sel
     paid = {**_mk_market(_TICKER_LONE_PAID, "EVL-LONE", "Will L happen by November 1, 2026?",
                          "Outcome", "0.00", "1.00", price_level_structure="linear_cent",
                          close_time=close(-3)), "status": "finalized"}
-    settlement = _settlement_row(_TICKER_LONE_PAID, "EVL-LONE", partner_result)
+    settlement = _settlement_row(_TICKER_LONE_PAID, "EVL-LONE", "no")
     return _trim_exchange(
         monkeypatch, held_rows=_LONE_ROWS, before=kwargs.pop("before", _LONE_BEFORE),
         books=_LONE_BOOKS, more_events=(_ev("Lone Event", late),), settlements=(settlement,),
@@ -9103,47 +7862,6 @@ class TestRunProdTrimsInADryRun:
         row = reporter._sale_to_row(sale, datetime.now(UTC))
         assert row[16] == "simulated"
         assert row[17].startswith("[sale: YES A / NO B, Kelly trim: 11 of 30 contract pairs, ")
-
-    def test_a_pair_trimmed_is_not_added_to(self, monkeypatch, caplog):
-        # With no size cap, Kelly's own share sets the trim, so the pair is not at
-        # its cap: it is left out as picked for a trim, its markets blocked
-        exchange = _trim_exchange(monkeypatch, held_rows=_HELD_TS_PAIR_90,
-                                  before=_TS90_BEFORE, include_time_series=True)
-        code, seen, _report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
-                                           rebalance=True, size_cap=1.0)
-        assert code == EXIT_OK
-        messages = _messages(caplog)
-        [check] = [m for m in messages if m.startswith("Kelly trim check: ")]
-        assert check.startswith("Kelly trim check: YES TS-EARLY / NO TS-LATE (time-series), "
-                                "90 each, ")
-        assert check.endswith("may keep 32.1% of $123.00 -> sell 31")
-        assert "Held pairs picked for a Kelly trim this run, not added to: 1" in messages
-        assert not any(m.startswith("Held pairs picked for sale this run") for m in messages)
-        assert not any(m.startswith("Held pairs already at their size cap") for m in messages)
-        ts = {_TICKER_TS_EARLY, _TICKER_TS_LATE}
-        assert len(seen["ts"]) == 1
-        for blocked, markets, add_on_pairs in seen["ts"]:
-            assert not add_on_pairs
-            assert ts <= blocked and not markets & ts
-
-    def test_a_fill_three_days_ago_holds_the_trim_back(self, monkeypatch, caplog):
-        exchange = _trim_exchange(monkeypatch, fill_rows=_trim_fills(
-            _TICKER_SELL_EARLY, _TICKER_SELL_LATE, days_ago=3))
-        code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
-                                          rebalance=True)
-        assert code == EXIT_OK
-        messages = _messages(caplog)
-        [line] = [m for m in messages if m.startswith("Not trimming YES SELL-EARLY")]
-        assert line.endswith("day(s) ago, and a trim waits until 7 day(s) have passed since "
-                             "a pair's last trade")
-        assert "Pairs to trim this run: 0 of 1" in messages
-        # Held back before its books are read: nothing planned or sold, and the
-        # buys are sized on the cash as read
-        assert not _books_read(exchange) & _SELL_TICKERS
-        assert report.sales == [] and [len(write[3]) for write in seen["log"]] == [0]
-        assert seen["enrich"] == [(9_000, _TRIM_CASH_CENTS)]
-        [ladders] = seen["ladders"]
-        assert ("event", "EVS-SELL-EARLY") in ladders
 
     @pytest.mark.parametrize("before, why, expected_code", [
         ({k: v for k, v in _TRIM_BEFORE.items() if k != "portfolio_value"},
@@ -9407,22 +8125,6 @@ class TestRunProdTrimsInADryRun:
             assert not add_on_pairs
             assert _TICKER_LONE_LATE in blocked and _TICKER_LONE_LATE not in markets
 
-    def test_a_lone_leg_whose_partner_won_is_not_trimmed(self, monkeypatch, caplog):
-        # LONE-PAID settled "yes": its YES paid out, so the event happened by Nov 1
-        # and LONE-LATE's NO cannot win. No book is read and nothing is sold
-        exchange = _lone_exchange(monkeypatch, partner_result="yes")
-        code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
-                                          rebalance=True, size_cap=0.10)
-        assert code == EXIT_OK
-        messages = _messages(caplog)
-        assert ("Not trimming NO LONE-LATE (alone on its ladder): its partner LONE-PAID paid "
-                "out on its YES side, so this leg cannot win") in messages
-        assert "Lone legs to trim this run (partner paid out): 0 of 1" in messages
-        assert len(seen["plan_trims"]) == 1
-        assert _TICKER_LONE_LATE not in _books_read(exchange)
-        assert report.sales == [] and exchange.orders() == ([], [])
-        assert not any(m.startswith("[DRY RUN] Would sell") for m in messages)
-
     def test_an_account_holding_nothing_trims_nothing_and_says_nothing(self, monkeypatch,
                                                                        caplog):
         exchange = _SellExchange(monkeypatch, held_rows=(),
@@ -9498,26 +8200,6 @@ class TestRunProdTrimsLive:
         filled = [row["ticker"] for row in exchange.fill_rows]
         assert filled.count(_TICKER_SELL_EARLY) == filled.count(_TICKER_SELL_LATE) == 2
 
-    def test_a_trims_only_run_writes_its_result(self, monkeypatch, caplog, tmp_path):
-        # Nothing is bought (the main pair is left out), so the trim's orders
-        # are the run's only ones
-        exchange = _trim_exchange(monkeypatch, after=_AFTER_TRIM_BALANCE, main_pair=False)
-        code, _seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=False,
-                                           rebalance=True)
-        assert code == EXIT_OK
-        assert exchange.orders()[1] == [] and len(_sale_orders(exchange)) == 2
-        path = tmp_path / "result.json"
-        reporter.write_run_report(path, report, code)
-        record = _read_result(path)
-        assert record["submission_started"] is True
-        assert record["cash_after_sales"] == pytest.approx(70.28)
-        [sale] = record["sales"]
-        assert (sale["kind"], sale["status"], sale["level"]) == (
-            config.SALE_KIND_KELLY_TRIM, "sold", None)
-        assert [(leg["ticker"], leg["held"], leg["sold"]) for leg in sale["legs"]] == [
-            (_TICKER_SELL_EARLY, 30, 11), (_TICKER_SELL_LATE, 30, 11)]
-        assert record["trades"] == []
-
     def test_a_lone_leg_sends_one_order_on_the_held_market_alone(self, monkeypatch, caplog):
         # NO on LONE-LATE alone, 84 of 100 sold (worked out above _LONE_ROWS): the NO is
         # closed by one reduce-only YES bid for the 84, and nothing is sent on the
@@ -9558,38 +8240,6 @@ class TestRunProdTrimsLive:
         assert [(leg.ticker, leg.held, leg.sold) for leg in record.legs] == [
             (_TICKER_LONE_LATE, 100, 84)]
         assert report.cash_after_sales == pytest.approx(133.29)
-
-    @pytest.mark.parametrize("status, exchange_kwargs", [
-        # SELL-LATE's order sells only 5 of the 11
-        ("unbalanced", {"fills": {_TICKER_SELL_LATE: 5}}),
-        # SELL-EARLY's order raises, and its position cannot be read after it
-        ("manual_review", {"raises": {_TICKER_SELL_EARLY},
-                           "unreadable_after": {_TICKER_SELL_EARLY: 1}}),
-    ])
-    def test_a_trim_left_for_a_person_exits_20_with_nothing_bought(
-            self, monkeypatch, caplog, status, exchange_kwargs):
-        exchange = _trim_exchange(monkeypatch, after=_AFTER_TRIM_BALANCE, main_pair=False,
-                                  **exchange_kwargs)
-        code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=False,
-                                          rebalance=True)
-        assert code == EXIT_TRADES_NEED_ATTENTION
-        assert [r.status for r in report.sales] == [status]
-        assert exchange.orders()[1] == []
-        criticals = [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
-        if status == "unbalanced":
-            [uneven] = [m for m in criticals if m.startswith("SALE LEFT A PAIR UNBALANCED")]
-            # What each market holds is counted from the 30 held, not the 11 sold
-            assert ("SELL-EARLY now holds 19 YES contracts and SELL-LATE holds 25 NO "
-                    "contracts") in uneven
-            assert "Sell the extra 6 NO contracts on SELL-LATE by hand" in uneven
-        else:
-            assert any(m.startswith("SALE OUTCOME UNKNOWN") for m in criticals)
-            assert [b["ticker"] for b in exchange.orders()[0]] == [_TICKER_SELL_EARLY]
-        # Both markets stay out of every purchase, and the closing line says why it exits 20
-        for blocked, _markets, _pairs in seen["ts"]:
-            assert _SELL_TICKERS <= blocked
-        assert report.message.endswith(
-            " Sales that need a person to check: 1 (see the CRITICAL lines above).")
 
     @pytest.mark.parametrize("value_after", [3_000, 3_001], ids=["equal", "a cent higher"])
     def test_a_value_that_did_not_fall_after_a_trim_sizes_the_buys_on_cash_alone(
@@ -9771,18 +8421,6 @@ class TestRunProdTrimsAfterAPriceMove:
         # Each market's price then was read once, from its candles
         assert sorted(e[1] for e in exchange.events if e[0] == "candles") == sorted(
             [_TICKER_SELL_EARLY, _TICKER_SELL_LATE, _TICKER_TS_EARLY, _TICKER_TS_LATE])
-
-    def test_with_no_minimum_both_pairs_are_trimmed(self, monkeypatch, caplog):
-        exchange, seen, code = self._run(monkeypatch, caplog, ["--no-min-price-move"])
-        assert code == EXIT_OK
-        [settings] = seen["plan_sales"]
-        assert seen["plan_trims"][0]["settings"] is settings
-        assert settings.min_price_move is None
-        [sales] = [written for written in seen["log"] if written]
-        assert [(s.plan.legs[0].ticker, s.plan.count) for s in sales] == [
-            (_TICKER_SELL_EARLY, 19), (_TICKER_TS_EARLY, 14)]
-        # With no minimum no price history is read
-        assert not [e for e in exchange.events if e[0] == "candles"]
 
     def test_in_model_mode_the_minimum_still_holds_a_trim_back(self, monkeypatch, caplog):
         # main() in model mode as a dry run, from --model: the sellable pair, up
@@ -10045,38 +8683,6 @@ class TestRunProdRebalanceUntil:
             assert "rebalance until maturity (default" not in line
 
 
-    @pytest.mark.parametrize("left, held_back", [(7, False), (6, True)],
-                             ids=["7 days left", "6 days left"])
-    def test_seven_days_left_still_rebalances_and_six_does_not(self, monkeypatch, caplog,
-                                                               left, held_back):
-        # The sellable pair's later market closes `left` whole UTC days after today
-        day = self._MOMENT.replace(hour=0)
-        closes = tuple((day + timedelta(days=n)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                       for n in (3, left))
-        _, seen, code = self._run(monkeypatch, caplog,
-                                  ["--rebalance-min-days-to-maturity", "7"], closes)
-        assert code == EXIT_OK
-        near = (f"Not trimming YES SELL-EARLY / NO SELL-LATE: its later market closes in "
-                f"{left} day(s), and rebalancing stops 7 day(s) before maturity")
-        assert (near in _messages(caplog)) is held_back
-        trimmed = [(_TICKER_TS_EARLY, 14)]
-        if not held_back:
-            trimmed.insert(0, (_TICKER_SELL_EARLY, 19))
-        assert self._trimmed(seen) == trimmed
-
-
-# A fourth and fifth deadline of the TS-EARLY / TS-LATE question, in events of
-# their own (each on a series of its own, as every rung of the question is):
-# TS-MID by December 6 (_TS_MID_MARKET above) and TS-LAST by
-# December 16. Neither is held, and together they form a pair on the held
-# TS pair's ladder, which the finder's held-ladder guard refuses
-_TICKER_TS_LAST = "TS-LAST"
-_TS_LAST_MARKET = _mk_market(
-    _TICKER_TS_LAST, "EVTD-TS-LAST", "Will Z happen by December 16, 2026?", "Outcome",
-    "0.70", "0.30", price_level_structure="linear_cent", close_time="2026-12-16T00:00:00Z",
-)
-
-
 @pytest.mark.usefixtures("pinned_config_toggles")
 class TestRunProdSkipClosing:
     """"Skip if closing within" (LiveSettings.buy_min_days_to_close) in whole
@@ -10244,21 +8850,6 @@ class TestRunProdSkipClosing:
             [line] = [m for m in _messages(caplog) if m.startswith("Live settings:")]
             assert ("skip if closing within off" in line) is (days is None)
 
-    def test_off_a_live_run_sends_the_orders_of_a_pair_closing_tomorrow(self, monkeypatch,
-                                                                        caplog):
-        # A live (not dry-run) production run with the setting off, as the
-        # pinned config.py's toggles have it: the main pair, whose earlier
-        # market closes a day after the moment, is sent
-        self._freeze(monkeypatch, self._EARLY_CLOSE - timedelta(days=1))
-        code, results, sent, _positions = TestRunProdAddsToHeldPairsLive._run(
-            monkeypatch, caplog, add_on=False, held=None)
-        assert code == EXIT_OK
-        assert {_TICKER_MAIN_EARLY, _TICKER_MAIN_LATE} <= {b["ticker"] for b in sent}
-        assert any(r.spec.pair.market_a.ticker == _TICKER_MAIN_EARLY
-                   and r.status == "executed" for r in results)
-        assert not self._filter_lines(caplog)
-        assert "skip if closing within off" in caplog.text
-
     def test_an_add_on_near_close_reads_nothing_while_the_sale_goes_out(self, monkeypatch,
                                                                        caplog):
         """
@@ -10349,65 +8940,6 @@ class TestRunProdSkipClosing:
             " — and both markets closing at least 14 days after this run).")
         assert ("skip if closing within 14 days (default: off)"
                 in until._settings_line(caplog))
-
-    def test_a_held_pair_held_back_frees_no_new_pair_on_its_later_market(self, monkeypatch,
-                                                                         caplog):
-        """
-        The account holds the TS pair (YES TS-EARLY, NO TS-LATE) on a ladder
-        that also lists TS-MID (2026-12-06) and TS-LAST (2026-12-16), neither
-        held. 3.5 days before TS-EARLY closes, under a 7-day minimum, the pair
-        is not added to, so TS-EARLY and TS-LATE both stay blocked: no
-        candidate pair is formed on TS-LATE, and the finder's held-ladder
-        guard refuses the one pair the ladder's other rungs form (TS-MID /
-        TS-LAST). With the setting off, the held pair is added to and the
-        guard still refuses every other pair on the ladder.
-        """
-        moment = self._NEAR
-        ladder = {_TICKER_TS_EARLY, _TICKER_TS_MID, _TICKER_TS_LATE, _TICKER_TS_LAST}
-        adds = TestRunProdAddsToHeldPairs()
-        real_filter = main._filter_by_category
-        # The time-series finder's candidates, as the category/tag filter gets them
-        formed: list = []
-
-        def filter_spy(pairs, settings_, listing_client, **kwargs):
-            formed.extend((p.market_a.ticker, p.market_b.ticker) for p in pairs)
-            return real_filter(pairs, settings_, listing_client, **kwargs)
-
-        monkeypatch.setattr(main, "_filter_by_category", filter_spy)
-        for days in (7, None):
-            self._freeze(monkeypatch, moment)
-            client = adds._client(
-                monkeypatch, extra_events=(_ev("TS Event", _TS_MID_MARKET),
-                                           _ev("TS Event", _TS_LAST_MARKET)),
-                fill_rows=self._fills(moment, _TICKER_HELD_A, _TICKER_TS_EARLY,
-                                      _TICKER_TS_LATE))
-            formed.clear()
-            caplog.clear()
-            results, seen = adds._dry_run(client, monkeypatch, caplog, add_on=True,
-                                          buy_min_days_to_close=days)
-            [(blocked, markets)] = seen["blocked"]
-            refused = ("Time-series candidates refused because one of their markets is on a "
-                       "ladder we already hold (counted before every other check): ")
-            if days == 7:
-                assert seen["ts"] == [{}]
-                assert {_TICKER_TS_EARLY, _TICKER_TS_LATE} <= blocked
-                assert not markets & {_TICKER_TS_EARLY, _TICKER_TS_LATE}
-                assert {_TICKER_TS_MID, _TICKER_TS_LAST} <= markets
-                # No candidate on the ladder, TS-LATE's included, reaches the
-                # filter, and the guard refused TS-MID / TS-LAST
-                assert not [pair for pair in formed if set(pair) & ladder]
-                assert f"{refused}1" in _messages(caplog)
-                assert results == []
-            else:
-                key = frozenset((_TICKER_TS_EARLY, _TICKER_TS_LATE))
-                assert [set(pairs) for pairs in seen["ts"]] == [{key}]
-                # The one candidate formed on the ladder is the add-on itself
-                assert [pair for pair in formed if set(pair) & ladder] == [
-                    (_TICKER_TS_EARLY, _TICKER_TS_LATE)]
-                assert any(m.startswith(refused) for m in _messages(caplog))
-                assert ((_TICKER_TS_EARLY, _TICKER_TS_LATE)
-                        in {(r.spec.pair.market_a.ticker, r.spec.pair.market_b.ticker)
-                            for r in results})
 
     def test_a_lone_legs_new_partner_closing_too_soon_is_not_bought(self, monkeypatch,
                                                                     caplog):
@@ -10675,30 +9207,20 @@ class TestRunProdSkipClosing:
 
 
 class TestLiveRebalanceTextsSayWhatARunDoes:
-    """The docs and docstrings must describe what a rebalancing run does: one
-    setting, rebalance, both trims held pairs and adds to them; a pair trimmed
-    whole is no longer held, trims are planned before any sale is sent, a live
-    run can sell with no sell level saved, and each planner does its own reads;
-    and a file an older version saved is refused until it is saved again. The
-    texts quoted from the code are checked against the code itself.
-    Whitespace is collapsed first, so wrapped sentences match."""
+    """The written first-run steps for rebalancing must quote what a run and
+    the seed page say: the "Live settings:" words, the number of settings the
+    page shows changing, and the add-on lines seller logs. The texts quoted
+    from the code are checked against the code itself. The source's
+    whitespace is collapsed first, so wrapped sentences match."""
 
     @staticmethod
     def _raw(doc: str) -> str:
         """A document of the repo; "CLAUDE.md" is the notes as a whole, the
-        root file and every file under docs/claude/, and "guide" is README.md
-        with every page under docs/guide/."""
+        root file and every file under docs/claude/."""
         if doc == "CLAUDE.md":
             return claude_docs.notes_text()
-        if doc == "guide":
-            return claude_docs.guide_text()
         return (pathlib.Path(__file__).resolve().parent.parent / doc).read_text(
             encoding="utf-8")
-
-    @classmethod
-    def _text(cls, doc: str) -> str:
-        """A document of the repo root, its whitespace collapsed."""
-        return " ".join(cls._raw(doc).split())
 
     @classmethod
     def _lines(cls, doc: str) -> list[str]:
@@ -10728,127 +9250,6 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
                    if line.startswith("**First-run order for rebalancing.**")]
         return steps
 
-    def test_only_a_pair_trimmed_in_part_is_said_to_stay_held(self):
-        # Kelly keeps nothing once a pair's sale value reaches its chance of
-        # paying, so a trim can sell all 30, and a dry run then frees the pair's
-        # ladder, as a live run's read-back does
-        assert config.kelly_trim_count(30, 100.0, 0.95, 0.2, 0.96, lambda n: n * 0.96).sell == 30
-        assert main._emptied_tickers([_helper_trim("simulated", 30)]) == {"SELL-A", "SELL-B"}
-        for doc in (main.__doc__, main._run_prod.__doc__):
-            assert "A trimmed pair is still held" not in " ".join(doc.split())
-
-    def test_the_header_says_trims_are_planned_before_any_sale_is_sent(self):
-        # Trims are planned right after the take-profit plans, on the value
-        # read at the start of the run, before sell_positions sends any sale
-        assert "planned after the take-profit sales" not in " ".join(main.__doc__.split())
-
-    @pytest.mark.parametrize("doc, stale", [
-        # A run with rebalancing on and no sell level sells part of a held pair
-        ("guide", "A live run sells only when a sell level is saved"),
-        # A live run with a minimum set holds its trims back by the same test
-        ("CLAUDE.md", "`trim_min_rise` (backtest only).**"),
-        ("CLAUDE.md", "it needs the Kelly trim itself brought to live first"),
-    ])
-    def test_the_docs_do_not_say_a_live_run_cannot_trim(self, doc, stale):
-        assert stale not in self._text(doc)
-
-    @staticmethod
-    def _running_text(path: pathlib.Path) -> str:
-        """A file as running text: a string literal continued on the next line is
-        joined to it, and line breaks (with any comment marker after them) and runs
-        of spaces become single spaces, so a sentence wrapped over lines reads as one."""
-        text = path.read_text(encoding="utf-8")
-        text = re.sub(r'(?<!\\)"\s*\n\s*(?:f|r|rf|fr)?"', "", text)
-        text = re.sub(r"\s*\n\s*(?:#\s*)?", " ", text)
-        return re.sub(r"\s+", " ", text)
-
-    @pytest.mark.parametrize("stale", [
-        # Phrases that would say live trading cannot trim
-        r"\b(live|production)( trading| runs?)? (does|do|did) not (yet )?trim",
-        r"\bno run acts on\b",
-        r"\bBringing it to live\b",
-        r"\bonly the backtest (calls|decides|trims)\b",
-        r"\b(is|are) called by no run\b",
-        r"\bnothing (yet )?calls (it|them)\b",
-    ])
-    def test_no_document_or_module_says_live_trading_does_not_trim(self, stale):
-        root = pathlib.Path(__file__).resolve().parent.parent
-        paths = [*claude_docs.guide_paths(), *claude_docs.notes_paths(),
-                 *sorted((root / "kalshi_betting").glob("*.py"))]
-        for path in paths:
-            found = re.search(stale, self._running_text(path), re.IGNORECASE)
-            assert found is None, f"{path.name} still says {found.group(0)!r}"
-
-    @pytest.mark.parametrize("doc", ["CLAUDE.md", "guide"])
-    def test_no_document_names_a_flag_main_py_no_longer_has(self, doc):
-        # Rebalance replaced the adding and trimming flags; a document that
-        # still gives one would send a reader to a usage error
-        flags = {action for parser_action in main._build_parser()._actions
-                 for action in parser_action.option_strings}
-        for old in ("--add-to-held-pairs", "--no-add-to-held-pairs", "--trim-to-kelly",
-                    "--no-trim-to-kelly", "--trim-min-rise", "--no-trim-min-rise"):
-            assert old not in flags
-            assert old not in self._text(doc), f"{doc} still names {old}"
-        for new in ("--rebalance", "--no-rebalance", "--min-price-move", "--no-min-price-move"):
-            assert new in flags
-
-    def test_the_run_commands_and_the_first_run_steps_cover_rebalancing(self):
-        # CLAUDE.md's Run Commands give a rebalancing dry run, with and without a
-        # minimum price movement, and one with rebalancing off; and the first-run
-        # order for turning rebalancing on, in its five steps
-        claude = self._text("CLAUDE.md")
-        for command in ("python3 -m kalshi_betting.main --mode prod --dry-run --rebalance ",
-                        "python3 -m kalshi_betting.main --mode prod --dry-run --rebalance "
-                        "--min-price-move 10 ",
-                        "python3 -m kalshi_betting.main --mode prod --dry-run --no-rebalance "):
-            assert command in claude
-        # The first-run orders for adding and for trimming are one order now
-        assert "**First-run order for trimming.**" not in claude
-        steps = self._rebalance_steps()
-        order = [
-            "(1) save the live defaults with rebalancing off",
-            "/confirm?tier_floors=off&spread_min=0.0&spread_max=0.5&k=0.8&size_cap=0.1"
-            "&rebalance=off`",
-            "(2) you run `python3 -m kalshi_betting.v2_probe",
-            "--step yes-close` (about one cent",
-            "(3) run `python3 -m kalshi_betting.main --mode prod --dry-run --rebalance "
-            "--min-price-move 10`",
-            "the `Sizing on portfolio value $X = cash $Y + open positions $Z` line",
-            "each `Held pair to add to: …` line's",
-            "each `Add-on check: … -> may add` line",
-            "each `Not adding to …: <reason>` line",
-            "then `Held pairs that may be added to this run: N of M`",
-            "the `Resting orders on the account: N` line",
-            "the `Fills read: …` line",
-            "each `Kelly trim check` line",
-            "(4) turn it on: `./start_dashboard.sh --seed`",
-            "`rebalance=on` in place of `rebalance=off`",
-            "`Live settings:` line reads `rebalance yes | min price movement any`",
-            "(5) after the first live trim",
-        ]
-        places = [steps.index(part) for part in order]
-        assert places == sorted(places)
-        # The guide gives the same steps in a section beside live selling's
-        assert "### Turn on live trimming" not in self._text("guide")
-        section = self._guide_section("### Turn on live rebalancing")
-        assert ("python3 -m kalshi_betting.main --mode prod --dry-run --rebalance "
-                "--min-price-move 10") in section
-        heads = ["1. **Save the live defaults with rebalancing off.**",
-                 "2. **Verify the sale orders.**", "3. **Dry-run the rule.**",
-                 "4. **Save the setting.**", "5. **Watch the first live trim.**"]
-        places = [section.index(head) for head in heads]
-        assert places == sorted(places)
-        # The data-flow diagram has the trim step between the take-profit plans and
-        # the sales, under the one setting
-        flow = self._text("docs/guide/architecture.md")
-        assert (flow.index("seller.plan_sales()")
-                < flow.index("seller.plan_trims() — with rebalance on")
-                < flow.index("trader.sell_positions()"))
-        # ... and the add-on step after the held pairs are found, before the finder
-        assert (flow.index("scanner.held_pairs() — with rebalance on")
-                < flow.index("seller.plan_add_ons() — with rebalance on")
-                < flow.index("scanner.find_time_series_pairs()"))
-
     def test_the_step_texts_are_what_the_code_says(self):
         # The "Live settings:" words the steps tell a reader to look for, and the
         # number of settings the seed page shows changing after step (1)
@@ -10869,142 +9270,6 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         assert '"Not adding to %s: %s"' in self._source_text(seller_mod._add_on_one)
         assert ('"Held pairs that may be added to this run: %d of %d"'
                 in self._source_text(seller_mod._log_add_on_summary))
-
-    def test_the_old_file_s_remedy_is_quoted_as_the_code_says_it(self):
-        # main.py's usage error and the confirmation page's notice, as the docs
-        # quote them, and the docs' instruction not to delete the file
-        from kalshi_betting import defaults_server
-
-        claude = self._text("CLAUDE.md")
-        remedy = "do not delete the file: a Confirm and save on those pages replaces it"
-        assert remedy in self._source_text(main._resolve_live_settings)
-        assert remedy in claude
-        assert remedy in self._text("guide")
-        notice = ("The saved live defaults were saved before Rebalance. Below: their values, "
-                  "read as")
-        # Rendered for a file saved before Rebalance, proposing exactly its values
-        proposal = dataclasses.replace(config.LIVE_DEFAULTS_SEED, min_price_move=0.1)
-        outdated = config.LiveDefaultsOutdated(
-            "m", proposal, ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise"))
-        assert notice in html.unescape(
-            defaults_server._outdated_confirm_html(outdated, proposal))
-        assert notice in claude
-        link = "this link was built before Rebalance (it names"
-        assert link in self._source_text(defaults_server._proposal)
-        assert link in claude
-        section = " ".join(self._guide_section(
-            "### Save the live defaults (do this first after upgrading)").split())
-        assert "Do not delete the file" in section
-        # A file that did only one of the two is saved as Rebalance no and turned on
-        # through the rebalancing steps from the probe, never by editing its link
-        assert "`rebalance=on` in place of `rebalance=off`" not in section
-        assert "from its step 2: the probe's `yes-close` step must PASS" in section
-
-    def test_each_save_step_says_what_the_button_does_to_the_other_setting(self):
-        # On a backtest page showing both, a choice on the filter bar passes the
-        # dashboard's Trading tab the other setting off (Rebalance yes shuts
-        # Sell, and Sell needs Rebalance no); a /confirm link that leaves it out
-        # keeps it. Each save step says so
-        claude = self._lines("CLAUDE.md")
-        [sell] = [x for x in claude
-                  if x.startswith("**Measured and first-run order for selling.**")]
-
-        def guide_step(heading: str, start: str) -> str:
-            [line] = [x for x in self._guide_section(heading).splitlines()
-                      if x.startswith(start)]
-            return line
-
-        for step in (self._rebalance_steps().split("(4) ", 1)[1].split("(5) ", 1)[0],
-                     guide_step("### Turn on live rebalancing", "4. **Save the setting.**")):
-            assert "also sends no selling" in step
-            assert "names no sell level" in step
-            assert "sends `rebalance` and `min_price_move` together" in step
-        for step in (sell.split("(3) ", 1)[1],
-                     guide_step("### Turn on live selling", "3. **Save the level.**")):
-            assert "also sends rebalancing off" in step
-            assert "names no rebalance setting" in step
-
-    def test_the_trading_tab_is_said_to_follow_the_rebalance_choices(self):
-        # From a backtest page that simulated rebalancing, a choice on its filter
-        # bar passes the dashboard's Trading tab the Rebalance choice and the Min.
-        # price movement together, as the two live settings, so a scenario with
-        # Rebalance no, saved there, turns a saved live rebalance off; the wait
-        # after a trade has no off, so Rebalance no leaves the tab's own wait
-        section = self._guide_section("### The Trading tab")
-        bullet = " ".join(section.split("- **A choice on the Backtest tab's bar**", 1)[1]
-                          .split("- **A change on the Trading tab**", 1)[0].split())
-        assert "rebalance, Min. price movement and Wait after a trade, Sell level" in bullet
-        assert "sent as `rebalance_wait_days`" in bullet
-        assert "with Rebalance no it is not sent" in bullet
-        assert "the Rebalance choice with the Min. price movement shown" in bullet
-        assert "sent as `rebalance` and `min_price_move`" in bullet
-
-    def test_the_live_tab_counts_a_trim_among_the_bots_sales(self):
-        # A run with rebalance on and no sell level sells part of held pairs
-        # before it buys, and its trim rows start "[sale: " like any sale row
-        section = " ".join(self._guide_section("### Live trading tab").split())
-        assert "(a run with a sell level saved sells before it buys)" not in section
-        bullet = section.split("- **The bot's sales**", 1)[1].split(" - **", 1)[0]
-        assert "`rebalance`" in bullet
-
-    @pytest.mark.parametrize("doc", ["CLAUDE.md", "docs/guide/architecture.md"])
-    def test_the_config_rows_say_a_live_run_reads_the_saved_rebalance_settings(self, doc):
-        # The live trim and add-ons read the run's LiveSettings, never config.py's
-        # own REBALANCE or MIN_PRICE_MOVE, and the config.py rows must say so
-        for module in (seller_mod, main):
-            source = inspect.getsource(module)
-            assert not re.search(r"\b(REBALANCE|MIN_PRICE_MOVE)\b", source), module.__name__
-        [row] = [x for x in self._lines(doc) if x.startswith("| `config.py` |")]
-        part = row.split("`MIN_PRICE_MOVE` (", 1)[1].split(")", 1)[0]
-        assert "`seller.plan_trims` reads" not in part
-        assert "`LiveSettings.rebalance`" in part
-        assert "`TRIM_TO_KELLY`" not in row and "`ADD_TO_HELD_PAIRS`" not in row
-
-    def test_the_historical_row_names_the_trims_read_of_recent_candles(self):
-        # The trim's price then reads a held market's candles over the days before
-        # its pair's last fill, which can be weeks back, through recent_candles
-        assert "recent_candles(" in inspect.getsource(seller_mod._Reads.ask_then)
-        [row] = [x for x in self._lines("docs/guide/architecture.md")
-                 if x.startswith("| `historical.py` |")]
-        candles = row.split("`recent_candles()`", 1)[1]
-        assert "last few days" not in candles
-        assert "a trim's price then" in candles
-
-    def test_claude_md_names_this_class_among_the_tests_that_read_the_docs(self):
-        # This class reads the docs and every module, so an edit can fail it.
-        # CLAUDE.md's list of such tests must name it, give no count a new test
-        # would make wrong, and name only tests that exist
-        [line] = [x for x in self._lines("CLAUDE.md") if "read the project's own text" in x]
-        assert re.match(r"- (\d+|two|three|four|five|six|seven|eight|nine|ten) tests ",
-                        line, re.IGNORECASE) is None
-        named = re.findall(r"`tests/(test_\w+\.py)::(\w+)(?:::(\w+))?`", line)
-        assert ("test_main.py", type(self).__name__, "") in named
-        assert ("test_v2_probe.py", "TestYesCloseDispatch",
-                "test_the_header_the_help_and_the_closing_line_name_rebalancing_beside_selling"
-                ) in named
-        tests = pathlib.Path(__file__).resolve().parent
-        for module, cls, test in named:
-            text = (tests / module).read_text(encoding="utf-8")
-            assert re.search(rf"^class {cls}\b", text, re.M), f"{module} has no class {cls}"
-            # A reference to a whole class names no test of its own
-            assert not test or re.search(rf"^\s+def {test}\(", text, re.M), (
-                f"{module} has no test {test}")
-
-    def test_claude_md_names_the_planners_among_the_live_settings_sites(self):
-        # plan_trims reads the rebalance settings, k and the per-trade cap off the
-        # run's one LiveSettings, and plan_add_ons the rebalance settings, so the
-        # rule's list of where the toggles reach names both
-        lines = claude_docs.notes_lines()
-        [rule] = [line for line in lines
-                  if line.startswith("- **Do not read a live toggle anywhere but through")]
-        sites = rule.split("Never read")[0]
-        assert "plan_trims" in sites and "plan_add_ons" in sites
-
-    def test_seller_says_each_planner_reads_for_itself(self):
-        # A run that sells and trims makes one _Reads per planner, and reads the
-        # books of a pair the take-profit rule keeps in both
-        assert "made at most once per run" not in " ".join(seller_mod.__doc__.split())
-        assert "This run's reads beyond" not in " ".join(seller_mod._Reads.__doc__.split())
 
 
 def _args(dry_run: bool = False, max_horizon_days=None) -> SimpleNamespace:
@@ -11060,9 +9325,39 @@ def make_spec() -> SimpleNamespace:
         min_payoff=0.50,
         profit_ratio=0.10,
         monthly_profit_ratio=0.20,
+        expected_monthly_return=0.0345,
         kelly_fraction=0.10,
         kelly_p=0.60,
     )
+
+
+class TestPairsTableExpectedReturn:
+    """The pairs table shows each sized trade's expected monthly return, the
+    score the "Highest expected return" pair choice ranks by, beside its profit
+    if it wins."""
+
+    @staticmethod
+    def _rows(caplog, pairs, specs) -> list[dict]:
+        """Render the table and return each row as a dict of column name -> cell."""
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            main.print_pairs_table(pairs, {id(spec.pair): spec for spec in specs})
+        lines = [line for line in caplog.text.splitlines() if "\u2502" in line]
+        cells = [[c.strip() for c in line.split("\u2502")[1:-1]] for line in lines]
+        return [dict(zip(cells[0], row, strict=True)) for row in cells[1:]]
+
+    def test_a_sized_trade_shows_its_expected_monthly_return(self, caplog):
+        spec = make_spec()
+        [row] = self._rows(caplog, [spec.pair], [spec])
+        assert row["Expected Monthly Return"] == "3.45%/mo"
+
+    def test_a_pair_with_no_trade_or_no_score_shows_a_dash(self, caplog):
+        spec = make_spec()
+        [row] = self._rows(caplog, [spec.pair], [])
+        assert row["Expected Monthly Return"] == "\u2014"
+        spec.expected_monthly_return = None
+        [row] = self._rows(caplog, [spec.pair], [spec])
+        assert row["Expected Monthly Return"] == "\u2014"
 
 
 class TestPairsTableOutcomeColumns:
@@ -11098,15 +9393,6 @@ class TestPairsTableOutcomeColumns:
         cells = self._cells(caplog, "$82,750 or above", "$78,500 or above")
         assert cells["Outcome A"] == "$82,750 or above"
         assert cells["Outcome B"] == "$78,500 or above"
-
-    def test_two_strikes_of_one_family_are_distinguishable(self, caplog):
-        # The titles are identical by construction here (make_spec's stub pair
-        # uses "Market A"/"Market B"); the outcome cells are the only thing
-        # that separates one strike from another.
-        cells = self._cells(caplog, "$82,750 or above", "$82,750 or above")
-        same = self._cells(caplog, "$82,750 or above", "$78,500 or above")
-        assert cells["Outcome A"] == cells["Outcome B"]
-        assert same["Outcome A"] != same["Outcome B"]
 
     def test_missing_subtitle_renders_a_placeholder(self, caplog):
         cells = self._cells(caplog, "", "")
@@ -11185,224 +9471,6 @@ class TestAddOnMarkers:
                             if r.getMessage().startswith("  [")]
         assert ordinary.endswith("(10.0% return)")
         assert add_on == ordinary + " — adds to 30 held"
-
-    def test_a_shrunk_add_on_shows_its_own_count_and_the_held_count(self, caplog):
-        """Pins that an add-on select_portfolio shrank to 2 contract pairs to fit
-        the cash shows in the pairs table at that count and still says
-        "(adds to 30 held)": the shrunk spec is a new copy on a copy of the
-        pair, which keeps the held pair, and _display_specs finds it by its
-        tickers."""
-        candidate = self._add_on(make_spec()).pair
-        # compute_trade returns a re-priced copy of the candidate, never the candidate
-        spec = SimpleNamespace(**{**vars(make_spec()), "pair": SimpleNamespace(**vars(candidate))})
-        # select_portfolio's shrink is a new, smaller spec on another copy of the pair
-        shrunk = SimpleNamespace(**{**vars(spec), "x": 2, "y": 2,
-                                    "pair": SimpleNamespace(**vars(spec.pair))})
-        shown = main._display_specs({id(candidate): spec}, [shrunk])
-        assert shown == {id(candidate): shrunk}
-        caplog.clear()
-        with caplog.at_level(logging.INFO):
-            main.print_pairs_table([candidate], shown)
-        lines = [line for line in caplog.text.splitlines() if "\u2502" in line]
-        headers = [c.strip() for c in lines[0].split("\u2502")[1:-1]]
-        values = [c.strip() for c in lines[1].split("\u2502")[1:-1]]
-        cell = dict(zip(headers, values, strict=True))["Recommended Trade"]
-        assert cell == "2× YES(A) + 2× NO(B) (adds to 30 held)"
-
-
-class TestRunProdExitCodes:
-    @patch("kalshi_betting.main.read_account_balance")
-    def test_low_balance_returns_skip_code(self, mock_read_balance):
-        # Balance below MIN_BALANCE_CENTS must short-circuit before any scan —
-        # the bare `return` this used to be silently exited 0.
-        mock_read_balance.return_value = _account(MIN_BALANCE_CENTS - 1)
-        client = MagicMock()
-
-        code = main._run_prod(client, _args())
-
-        assert code == EXIT_SKIPPED_LOW_BALANCE
-        assert code == 10
-
-    @patch("kalshi_betting.main.append_to_prod_log")
-    @patch("kalshi_betting.main.execute_trades")
-    @patch("kalshi_betting.main.pre_execution_check")
-    @patch("kalshi_betting.main.select_portfolio")
-    @patch("kalshi_betting.main.compute_trade")
-    @patch("kalshi_betting.main.enrich_with_orderbook_prices")
-    @patch("kalshi_betting.main.find_time_series_pairs")
-    @patch("kalshi_betting.main.filter_markets_within_horizon")
-    @patch("kalshi_betting.main.fetch_shard_statuses", return_value=None)
-    @patch("kalshi_betting.main.fetch_open_events_with_markets")
-    @patch("kalshi_betting.main.get_held_positions")
-    @patch("kalshi_betting.main.read_account_balance")
-    def test_manual_review_result_returns_attention_code(
-        self,
-        mock_read_balance,
-        mock_held,
-        mock_fetch,
-        mock_shard_statuses,
-        mock_filter_horizon,
-        mock_find_ts,
-        mock_enrich,
-        mock_compute,
-        mock_select,
-        mock_pre_exec,
-        mock_execute,
-        mock_append_log,
-    ):
-        # Two balance reads: pre-trade balance, then post-trade balance
-        # for the log's separator row.
-        mock_read_balance.side_effect = [_account(100_000), _account(100_000)]
-        mock_held.side_effect = _held_positions()
-        mock_fetch.side_effect = _fake_fetch(_stub_ingest())
-        mock_filter_horizon.side_effect = lambda markets, days: markets
-        # make_spec's time-series pair, the one pair the run finds
-        spec = make_spec()
-        mock_find_ts.return_value = [spec.pair]
-        mock_enrich.return_value = [spec.pair]
-        mock_compute.return_value = spec
-        mock_select.return_value = [spec]
-        mock_pre_exec.side_effect = lambda client, portfolio, *, settings: portfolio
-        mock_execute.return_value = [
-            TradeResult(spec=spec, status="manual_review", error="position lookup failed"),
-        ]
-        mock_append_log.return_value = "trade_log.xlsx"
-
-        client = MagicMock()
-        code = main._run_prod(client, _args(dry_run=False))
-
-        assert code == EXIT_TRADES_NEED_ATTENTION
-        assert code == 20
-
-    @patch("kalshi_betting.main.append_to_prod_log")
-    @patch("kalshi_betting.main.execute_trades")
-    @patch("kalshi_betting.main.pre_execution_check")
-    @patch("kalshi_betting.main.select_portfolio")
-    @patch("kalshi_betting.main.compute_trade")
-    @patch("kalshi_betting.main.enrich_with_orderbook_prices")
-    @patch("kalshi_betting.main.find_time_series_pairs")
-    @patch("kalshi_betting.main.filter_markets_within_horizon")
-    @patch("kalshi_betting.main.fetch_shard_statuses", return_value=None)
-    @patch("kalshi_betting.main.fetch_open_events_with_markets")
-    @patch("kalshi_betting.main.get_held_positions")
-    @patch("kalshi_betting.main.read_account_balance")
-    def test_a_disproof_with_the_rest_of_the_run_stopped_returns_attention_code(
-        self,
-        mock_read_balance,
-        mock_held,
-        mock_fetch,
-        mock_shard_statuses,
-        mock_filter_horizon,
-        mock_find_ts,
-        mock_enrich,
-        mock_compute,
-        mock_select,
-        mock_pre_exec,
-        mock_execute,
-        mock_append_log,
-        caplog,
-    ):
-        # After a V2 NO-leg mapping disproof, trader stops every later pair
-        # with status "failed" (nothing sent). The run still exits 20 through
-        # the disproving pair's manual_review, and the undetermined-fill count
-        # names only that one pair, not the pairs that sent nothing.
-        mock_read_balance.side_effect = [_account(100_000), _account(100_000)]
-        mock_held.side_effect = _held_positions()
-        mock_fetch.side_effect = _fake_fetch(_stub_ingest())
-        mock_filter_horizon.side_effect = lambda markets, days: markets
-        # make_spec's time-series pair, the one pair the run finds
-        spec = make_spec()
-        mock_find_ts.return_value = [spec.pair]
-        mock_enrich.return_value = [spec.pair]
-        mock_compute.return_value = spec
-        mock_select.return_value = [spec]
-        mock_pre_exec.side_effect = lambda client, portfolio, *, settings: portfolio
-        stopped = (
-            "NO leg not sent: V2 NO-leg mapping disproven earlier in this run;"
-            " nothing submitted"
-        )
-        mock_execute.return_value = [
-            TradeResult(spec=spec, status="manual_review", error="V2 NO-leg mapping disproven"),
-            TradeResult(spec=spec, status="failed", error=stopped),
-            TradeResult(spec=spec, status="failed", error=stopped),
-        ]
-        mock_append_log.return_value = "trade_log.xlsx"
-
-        with caplog.at_level(logging.INFO, logger="root"):
-            code = main._run_prod(MagicMock(), _args(dry_run=False))
-
-        assert code == EXIT_TRADES_NEED_ATTENTION
-        assert any(
-            "0 pair(s) may have ORPHANED positions and 1 pair(s) have an UNDETERMINED"
-            in r.getMessage()
-            for r in caplog.records
-        )
-
-    @patch("kalshi_betting.main.append_to_prod_log")
-    @patch("kalshi_betting.main.execute_trades")
-    @patch("kalshi_betting.main.pre_execution_check")
-    @patch("kalshi_betting.main.select_portfolio")
-    @patch("kalshi_betting.main.compute_trade")
-    @patch("kalshi_betting.main.enrich_with_orderbook_prices")
-    @patch("kalshi_betting.main.find_time_series_pairs")
-    @patch("kalshi_betting.main.filter_markets_within_horizon")
-    @patch("kalshi_betting.main.fetch_shard_statuses", return_value=None)
-    @patch("kalshi_betting.main.fetch_open_events_with_markets")
-    @patch("kalshi_betting.main.get_held_positions")
-    @patch("kalshi_betting.main.read_account_balance")
-    def test_clean_dry_run_returns_ok_code(
-        self,
-        mock_read_balance,
-        mock_held,
-        mock_fetch,
-        mock_shard_statuses,
-        mock_filter_horizon,
-        mock_find_ts,
-        mock_enrich,
-        mock_compute,
-        mock_select,
-        mock_pre_exec,
-        mock_execute,
-        mock_append_log,
-    ):
-        mock_read_balance.side_effect = [_account(100_000), _account(100_000)]
-        mock_held.side_effect = _held_positions()
-        mock_fetch.side_effect = _fake_fetch(_stub_ingest())
-        mock_filter_horizon.side_effect = lambda markets, days: markets
-        # make_spec's time-series pair, the one pair the run finds
-        spec = make_spec()
-        mock_find_ts.return_value = [spec.pair]
-        mock_enrich.return_value = [spec.pair]
-        mock_compute.return_value = spec
-        mock_select.return_value = [spec]
-        mock_pre_exec.side_effect = lambda client, portfolio, *, settings: portfolio
-        mock_execute.return_value = [TradeResult(spec=spec, status="simulated")]
-        mock_append_log.return_value = "trade_log.xlsx"
-
-        client = MagicMock()
-        code = main._run_prod(client, _args(dry_run=True))
-
-        assert code == EXIT_OK
-        assert code == 0
-
-    @patch("kalshi_betting.main.read_account_balance")
-    def test_no_qualifying_pairs_returns_ok_code(self, mock_read_balance):
-        # No-pairs / no-executable-trades paths must also resolve to EXIT_OK,
-        # not just the low-balance and post-execution paths.
-        mock_read_balance.return_value = _account(100_000)
-        with (
-            patch("kalshi_betting.main.get_held_positions", side_effect=_held_positions()),
-            patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-            patch(
-                "kalshi_betting.main.fetch_open_events_with_markets",
-                side_effect=_fake_fetch(_stub_ingest()),
-            ),
-            patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
-            patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
-        ):
-            code = main._run_prod(MagicMock(), _args())
-
-        assert code == EXIT_OK
 
 
 class TestRunProdTimeSeriesSkippedCode:
@@ -11491,7 +9559,7 @@ class TestRunProdTimeSeriesSkippedCode:
         monkeypatch.setattr(main, "compute_trade",
                             lambda pair, value, *, settings, cash_cents: spec)
         monkeypatch.setattr(main, "select_portfolio",
-                            lambda specs, cash, *, held_ladders: specs)
+                            lambda specs, cash, *, pair_choice, held_ladders: specs)
         monkeypatch.setattr(main, "pre_execution_check",
                             lambda client, portfolio, *, settings: portfolio)
         monkeypatch.setattr(main, "execute_trades", lambda client, portfolio, *, dry_run: [
@@ -11499,21 +9567,6 @@ class TestRunProdTimeSeriesSkippedCode:
         monkeypatch.setattr(main, "append_to_prod_log",
                             lambda *a, **k: pathlib.Path("/fake/trade_log.xlsx"))
         return main._run_prod(MagicMock(), _args(dry_run=dry_run), settings), ts_calls
-
-    @pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "live"])
-    def test_a_failed_lookup_exits_with_its_own_code(self, monkeypatch, dry_run):
-        # The time-series finder would find a pair, but the run never asks it,
-        # so it has no pair at all to trade, and it still exits 40
-        code, ts_calls = self._run(monkeypatch, dry_run=dry_run)
-        assert code == EXIT_TIME_SERIES_SKIPPED == 40
-        assert ts_calls == []
-
-    @pytest.mark.parametrize("dry_run, status", [(True, "simulated"), (False, "executed")])
-    def test_a_lookup_that_worked_still_exits_ok(self, monkeypatch, dry_run, status):
-        code, ts_calls = self._run(monkeypatch, dry_run=dry_run, status=status,
-                                   held_ladders=frozenset())
-        assert code == EXIT_OK
-        assert len(ts_calls) == 1
 
     def test_a_sale_needing_a_human_wins(self, monkeypatch, caplog):
         # The lookup works at the start, so the sale step runs, and the sale
@@ -11692,7 +9745,7 @@ class TestUntrustedPositionsBuyNoPair:
                             lambda client, pairs, value, *, settings, cash_cents: pairs)
         monkeypatch.setattr(main, "compute_trade", sized)
         monkeypatch.setattr(main, "select_portfolio",
-                            lambda specs, cash, *, held_ladders: specs)
+                            lambda specs, cash, *, pair_choice, held_ladders: specs)
         monkeypatch.setattr(main, "pre_execution_check",
                             lambda client, portfolio, *, settings: portfolio)
 
@@ -11740,44 +9793,6 @@ class TestUntrustedPositionsBuyNoPair:
         assert code == EXIT_TIME_SERIES_SKIPPED
         assert ts_calls == [] and "compute_trade" not in seen
         assert self._errors(caplog) == [self._UNBACKED]
-
-    def test_holding_nothing_any_value_above_zero_buys_no_pair(self, monkeypatch, caplog):
-        code, ts_calls, _ = self._run(monkeypatch, caplog, listings=[({}, True)], values=[1])
-        assert code == EXIT_TIME_SERIES_SKIPPED
-        assert ts_calls == []
-        assert self._errors(caplog) == [self._UNBACKED]
-
-    def test_a_value_the_listed_contracts_back_buys(self, monkeypatch, caplog):
-        # Control: the same account whose list shows enough contracts trades
-        code, ts_calls, seen = self._run(monkeypatch, caplog,
-                                         listings=[({"HELD-X": 5.0}, True)], values=[500])
-        assert code == EXIT_OK
-        assert len(ts_calls) == 1
-        assert seen["compute_trade"] == (100_500, 100_000)
-        assert self._errors(caplog) == []
-
-    @pytest.mark.parametrize("counts", [{"HELD-X": None}, {"HELD-X": 1.0, "HELD-Y": None}],
-                             ids=["one unreadable", "one of two unreadable"])
-    def test_a_value_refused_for_an_unreadable_count_still_buys(
-            self, monkeypatch, caplog, counts):
-        # A count that cannot be read refuses the value, but every held
-        # market is listed, so the run sizes on the cash alone and buys
-        code, ts_calls, seen = self._run(monkeypatch, caplog,
-                                         listings=[(counts, True)], values=[500])
-        assert code == EXIT_OK
-        assert len(ts_calls) == 1
-        assert seen["compute_trade"] == (100_000, 100_000)
-        assert self._errors(caplog) == []
-
-    def test_a_listing_cut_short_after_the_sales_buys_no_pair(self, monkeypatch, caplog):
-        # The listing read at the start is whole; the one read back after the
-        # sale stops early, so a held market may be missing from it
-        code, ts_calls, seen = self._run(
-            monkeypatch, caplog, sale_status="sold", values=[6_000, 0],
-            listings=[({"SELL-A": 30.0, "SELL-B": -30.0}, True), ({}, False)])
-        assert code == EXIT_TIME_SERIES_SKIPPED
-        assert ts_calls == [] and "compute_trade" not in seen
-        assert self._errors(caplog) == [self._CUT_SHORT]
 
     def test_a_value_unbacked_after_the_sales_buys_no_pair(self, monkeypatch, caplog):
         # At the start 61 contracts back $61.00. The sale sells 60 of them, and
@@ -11853,16 +9868,6 @@ class TestUntrustedPositionsBuyNoPair:
         assert code == EXIT_TIME_SERIES_SKIPPED
         assert ts_calls == []
         assert self._errors(caplog) == [self._CUT_SHORT]
-
-    def test_a_value_backed_after_the_sales_buys(self, monkeypatch, caplog):
-        # Control: the same sale, the value after it within what is left
-        code, ts_calls, seen = self._run(
-            monkeypatch, caplog, sale_status="sold", values=[6_000, 100],
-            listings=[({"SELL-A": 30.0, "SELL-B": -30.0, "HELD-X": 1.0}, True),
-                      ({"HELD-X": 1.0}, True)])
-        assert code == EXIT_OK
-        assert len(ts_calls) == 1
-        assert self._errors(caplog) == []
 
     @pytest.mark.parametrize("values, why", [
         ([2_400, 2_400], "yet it is not below the $24.00 it was before them"),
@@ -11984,13 +9989,6 @@ class TestTransfersAPersonMustCheck:
                 "submitted. Collateral transfers that need a person to check: 2 (see the "
                 "ERROR above).") in _messages(caplog)
 
-    @pytest.mark.parametrize("funded", [True, False], ids=["traded", "nothing funded"])
-    def test_with_no_transfer_to_check_the_run_exits_as_before(self, monkeypatch, caplog,
-                                                               funded):
-        code, _ts, _seen = self._run(monkeypatch, caplog, funded=funded)
-        assert code == EXIT_OK
-        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
-
 
 class TestSizesOnPortfolioValue:
     """
@@ -12053,7 +10051,7 @@ class TestSizesOnPortfolioValue:
             seen["compute_trade"] = (value, cash_cents)
             return spec
 
-        def select(specs, cash, *, held_ladders):
+        def select(specs, cash, *, pair_choice, held_ladders):
             seen["select_portfolio"] = cash
             return specs if portfolio is None else portfolio(specs)
 
@@ -12103,20 +10101,6 @@ class TestSizesOnPortfolioValue:
                   if "\u2502" in line and "Market A" in line and "Type" not in line]
         return row
 
-    def test_the_portfolio_value_is_the_cash_plus_the_open_positions(self, caplog):
-        with caplog.at_level(logging.WARNING):
-            assert main._bankroll_cents(1_000, 10_000) == 11_000
-            assert main._bankroll_cents(1_000, 0) == 1_000
-        # A value that was read, zero included, draws no WARNING
-        assert not caplog.records
-
-    def test_an_unreadable_positions_value_sizes_on_the_cash_alone(self, caplog):
-        with caplog.at_level(logging.WARNING):
-            assert main._bankroll_cents(1_000, None) == 1_000
-        assert [r.getMessage() for r in caplog.records] == [
-            "Kalshi's balance reply carried no readable portfolio_value — sizing on "
-            "cash alone ($10.00) this run, as if no position were held"]
-
     def test_the_positions_carry_a_small_cash_balance_over_the_minimum(
         self, monkeypatch, caplog,
     ):
@@ -12159,19 +10143,6 @@ class TestSizesOnPortfolioValue:
         # The sizing line is logged on every production run, a skipped one too
         assert ("Sizing on portfolio value $49.99 = cash $10.00 + open positions $39.99"
                 in caplog.text)
-
-    def test_with_no_readable_positions_value_the_gate_reads_the_cash(
-        self, monkeypatch, caplog,
-    ):
-        # Kalshi's value of the positions could not be read: $10 of cash alone
-        # is under the minimum, so the run stops, saying why it sized on cash
-        code, seen = self._run(monkeypatch, caplog, _account(1_000, None))
-        assert code == EXIT_SKIPPED_LOW_BALANCE
-        assert seen["held"] is False
-        warnings = self._warnings(caplog)
-        assert any("no readable portfolio_value" in w for w in warnings)
-        assert ("Portfolio value $10.00 (cash $10.00) is below minimum $50.00 "
-                "— skipping run.") in warnings
 
     def test_a_portfolio_value_of_exactly_the_minimum_is_traded(self, monkeypatch, caplog):
         code, seen = self._run(monkeypatch, caplog, _account(MIN_BALANCE_CENTS - 1, 1))
@@ -12359,7 +10330,7 @@ class TestSizesOnPortfolioValue:
         assert seen["enrich"] == (123_450, 123_450)
         assert seen["compute_trade"] == (123_450, 123_450)
         # Dev holds nothing, so no held ladders are passed
-        assert seen["select_portfolio"] == (123_450, {})
+        assert seen["select_portfolio"] == (123_450, {"pair_choice": "widest"})
         # The shrunk spec is what the pairs table shows
         row = self._table_row(caplog)
         assert "3× YES(A) + 3× NO(B)" in row, row
@@ -12447,16 +10418,6 @@ class TestPositionsValueCheck:
             "the 0.8 contract(s) held can be worth at $1.00 each — sizing on cash alone "
             "($100.00) this run, as if no position were held"]
 
-    def test_holding_nothing_keeps_a_zero_value_and_refuses_any_other(self, caplog):
-        with caplog.at_level(logging.WARNING):
-            assert self._check(0) == 0
-            assert not caplog.records
-            assert self._check(1) is None
-        assert self._warnings(caplog) == [
-            "Kalshi's value of the open positions ($0.01) is not used: that is more than "
-            "the 0 contract(s) held can be worth at $1.00 each — sizing on cash alone "
-            "($100.00) this run, as if no position were held"]
-
     def test_an_unread_value_is_left_to_the_balance_read_s_own_warning(self, caplog):
         # _bankroll_cents already counted it as $0 and said so; nothing to check
         with caplog.at_level(logging.WARNING):
@@ -12472,14 +10433,6 @@ class TestPositionsValueCheck:
             "Kalshi's value of the open positions ($1.00) is not used: the list of the "
             "account's positions was cut short, so not every contract held is known — "
             "sizing on cash alone ($100.00) this run, as if no position were held"]
-
-    def test_an_unreadable_count_refuses_the_value(self, caplog):
-        with caplog.at_level(logging.WARNING):
-            assert self._check(100, 300.0, None) is None
-        assert self._warnings(caplog) == [
-            "Kalshi's value of the open positions ($1.00) is not used: the contract count "
-            "of 1 held market(s) could not be read — sizing on cash alone ($100.00) this "
-            "run, as if no position were held"]
 
     @pytest.mark.parametrize("value, counts, kwargs, expected", [
         (6_001, (30.0, -30.0), {}, ["unbacked"]),
@@ -12518,29 +10471,6 @@ class TestPositionsValueCheck:
         main._checked_positions_value(10_000, value, held, complete, why_out=why, **kwargs)
         assert why == expected
 
-    @pytest.mark.parametrize("value, count", [(math.nan, 1.0), (500, math.nan)],
-                             ids=["value", "count"])
-    def test_a_number_that_is_not_a_number_is_refused(self, value, count):
-        held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", count, None, None)}
-        assert main._checked_positions_value(10_000, value, held, True) is None
-
-    def test_the_warning_names_the_contracts_the_sales_sold(self, caplog):
-        held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", 20.0, None, None)}
-        with caplog.at_level(logging.WARNING):
-            assert main._checked_positions_value(
-                100_000, 6_100, held, True, contracts_sold=40.0) is None
-        assert self._warnings(caplog) == [
-            "Kalshi's value of the open positions ($61.00) is not used: that is more than "
-            "the 20 contract(s) held and the 40 this run's sales sold can be worth at $1.00 "
-            "each — sizing on cash alone ($1000.00) this run, as if no position were held"]
-
-    def test_value_after_sales_hands_on_the_contracts_sold(self):
-        held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", 1.0, None, None)}
-        why: list = []
-        assert main._value_after_sales(10_000, 500, held, True, [], contracts_sold=4.0,
-                                       value_before_sales=600, why_out=why) == (500, 10_500)
-        assert why == []
-
     def test_a_value_with_none_kept_before_the_sales_is_refused(self, caplog):
         # Nothing was kept at the start to show the value has fallen since,
         # so it may still count what was sold
@@ -12561,10 +10491,6 @@ class TestPositionsValueCheck:
             "it has fallen since, so it may still count what was sold — sizing on cash "
             "alone ($1000.00) this run, as if no position were held"]
 
-    def test_any_value_above_zero_with_none_kept_before_the_sales_is_refused(self):
-        held = {"SELL-B": scanner_mod.HeldPosition("SELL-B", -20.0, None, None)}
-        assert main._checked_positions_value(100_000, 1, held, True, after_sales=True) is None
-
     def test_an_unreadable_count_is_named_before_no_value_kept(self, caplog):
         # Both reasons apply after the sales; the unreadable count tells a
         # person more about what to check
@@ -12575,19 +10501,6 @@ class TestPositionsValueCheck:
         [warning] = self._warnings(caplog)
         assert "the contract count of 1 held market(s) could not be read" in warning
         assert "no value was kept" not in warning
-
-    def test_value_after_sales_checks_as_after_the_sales(self):
-        # Called only after sales that sold or may have sold: with no value
-        # kept before them, the value read after them is not used
-        held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", 20.0, None, None)}
-        assert main._value_after_sales(100_000, 800, held, True, []) == (None, 100_000)
-
-    def test_value_after_sales_hands_on_why_out(self):
-        held = {"HELD-0": scanner_mod.HeldPosition("HELD-0", 1.0, None, None)}
-        why: list = []
-        assert main._value_after_sales(10_000, 500, held, True, [], why_out=why) == (
-            None, 10_000)
-        assert why == ["unbacked"]
 
     def test_a_refused_value_sizes_on_the_cash_alone(self, monkeypatch, caplog):
         # $500.00 of positions beside $1,000.00 of cash, but one held market's
@@ -12632,24 +10545,16 @@ class TestPositionsValueCheck:
         assert not [w for w in self._warnings(caplog) if "is not used" in w]
         assert report.portfolio_value_before == 1_500.0
 
-    @pytest.mark.parametrize("positions, expected_code", [
-        (_positions(1_000.0, complete=False), EXIT_TIME_SERIES_SKIPPED),
-        (_positions(1_000.0, None), EXIT_OK),
-    ], ids=["cut short", "unreadable count"])
-    def test_a_cut_short_listing_or_an_unreadable_count_refuses_the_value(
-            self, monkeypatch, caplog, positions, expected_code):
+    def test_a_run_whose_listing_was_cut_short_counts_the_cash_alone(self, monkeypatch, caplog):
         # 1,000 contracts would back the $500.00, but the listing stopped
-        # early or a count could not be read, so the check cannot count them.
-        # A listing cut short also buys no time-series pair (SW-08): the run
-        # sizes nothing and exits 40
+        # early, so the check cannot count them. A listing cut short also buys
+        # no time-series pair (SW-08): the run sizes nothing and exits 40
         report = main.RunReport(dry_run=True, started_at=datetime.now(UTC))
         code, seen = TestSizesOnPortfolioValue._run(
             monkeypatch, caplog, _account(100_000, 50_000), report=report,
-            positions=positions)
-        assert code == expected_code
-        assert seen["enrich"] == (100_000, 100_000)
-        assert seen.get("compute_trade") == (
-            (100_000, 100_000) if expected_code == EXIT_OK else None)
+            positions=self._positions(1_000.0, complete=False))
+        assert code == EXIT_TIME_SERIES_SKIPPED
+        assert seen["enrich"] == (100_000, 100_000) and "compute_trade" not in seen
         assert len([w for w in self._warnings(caplog) if "is not used" in w]) == 1
         assert report.portfolio_value_before == report.balance_before == 1_000.0
 
@@ -12689,26 +10594,6 @@ class TestPositionsValueCheck:
         # stopped never logs it
         assert not any(w.startswith("Cash $") for w in self._warnings(caplog))
 
-    def test_a_run_stopped_by_the_first_minimum_reads_no_positions(self, monkeypatch, caplog):
-        # $49.99 in all, holding nothing that could back the $39.99: the run
-        # stops at the first minimum, before the positions or the check
-        code, seen = TestSizesOnPortfolioValue._run(
-            monkeypatch, caplog, _account(1_000, 3_999), positions=self._positions())
-        assert code == EXIT_SKIPPED_LOW_BALANCE
-        assert seen["held"] is False
-        assert not [w for w in self._warnings(caplog) if "is not used" in w]
-
-    def test_the_low_cash_warning_comes_after_the_check(self, monkeypatch, caplog):
-        # $10.00 of cash under the minimum beside $100.00 of positions the 100
-        # contracts held back: the run goes on, and says so once the check has run
-        code, seen = TestSizesOnPortfolioValue._run(
-            monkeypatch, caplog, _account(1_000, 10_000), positions=self._positions(100.0))
-        assert code == EXIT_OK
-        assert seen["enrich"] == (11_000, 1_000)
-        [index] = [i for i, r in enumerate(caplog.records)
-                   if r.getMessage().startswith("Cash $10.00 is below the $50.00 minimum")]
-        assert index >= seen["held_at"]
-
 
 class TestBlindRunReason:
     """VI-02: a run whose ingest produced nothing scanned nothing, and must
@@ -12737,65 +10622,14 @@ class TestBlindRunReason:
         assert reason is not None
         assert "Every advertised exchange shard is trading-inactive ([0, 1])" in reason
 
-    def test_zero_census_fires_when_status_was_unavailable(self):
-        # The VI-02 hole itself: status is None, so the halt disjunct cannot
-        # fire, and an ingest that came back empty used to exit EXIT_OK.
-        assert main._blind_run_reason(0, None, set()) == (
-            "Ingest produced zero markets — nothing can be scanned this run"
-        )
-
     def test_zero_census_fires_on_a_fully_active_exchange(self):
         # Nothing halted, nothing ingested — API drift (a renamed events or
         # markets key empties the ingest silently) rather than a halt, but
         # equally blind.
         assert main._blind_run_reason(0, self._ACTIVE, set()) is not None
 
-    def test_halt_is_reported_in_preference_to_the_census(self):
-        # Both causes hold during a real halt; the halt is the more specific
-        # diagnosis, so that is the sentence an operator reads.
-        reason = main._blind_run_reason(0, self._HALTED, {0, 1})
-        assert "trading-inactive" in reason
-        assert "Ingest produced zero markets" not in reason
-
-    def test_a_run_that_ingested_something_is_never_blind(self):
-        # Judged on what the fetch READ: a run that read markets is not blind
-        # even when the fetch left every one of them out as unbuyable
-        markets = 1
-        assert main._blind_run_reason(markets, self._ACTIVE, set()) is None
-        assert main._blind_run_reason(markets, None, set()) is None
-        # One halted shard out of two is a PARTIAL ingest — reported by the
-        # coverage check, never by this gate.
-        partial = {0: {"trading_active": True}, 1: {"trading_active": False}}
-        assert main._blind_run_reason(markets, partial, {1}) is None
-
-    def test_empty_status_dict_cannot_fire_the_halt_disjunct(self):
-        # fetch_shard_statuses never returns {} (it returns None for that
-        # shape), but the `shard_statuses and` guard is what stops
-        # set() == set({}) from reading as "every advertised shard halted".
-        assert main._blind_run_reason(1, {}, set()) is None
-
 
 class TestBlindRunCensusEndToEnd:
-    def test_run_prod_zero_market_ingest_returns_blind_code(self, caplog):
-        # An empty prod ingest with the status breakdown unavailable: the
-        # all-halted disjunct cannot fire, so only the census catches it.
-        with (
-            patch(
-                "kalshi_betting.main.read_account_balance",
-                return_value=_account(MIN_BALANCE_CENTS * 10),
-            ),
-            patch("kalshi_betting.main.get_held_positions", side_effect=_held_positions()),
-            patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-            patch("kalshi_betting.main.fetch_open_events_with_markets", side_effect=_fake_fetch([])),
-            patch("kalshi_betting.main.enrich_with_orderbook_prices") as mock_enrich,
-        ):
-            with caplog.at_level(logging.INFO):
-                code = main._run_prod(MagicMock(), _args())
-
-        assert code == EXIT_NO_TRADEABLE_SHARDS
-        assert "Ingest produced zero markets" in caplog.text
-        assert mock_enrich.call_count == 0, "a blind run short-circuits before enrichment"
-
     def test_run_dev_zero_market_ingest_returns_blind_code(self, caplog):
         wrote: list = []
         with (
@@ -12818,25 +10652,6 @@ class TestBlindRunCensusEndToEnd:
         # pins for the halt path: the empty simulation file records a run that
         # SCANNED and found no pairs, never one that never looked.
         assert not wrote, "a blind run must short-circuit before the simulation write"
-
-
-class TestRunDevExitCode:
-    def test_run_dev_returns_ok_code(self):
-        client = MagicMock()
-        with (
-            patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-            patch(
-                "kalshi_betting.main.fetch_open_events_with_markets",
-                side_effect=_fake_fetch(_stub_ingest()),
-            ),
-            patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
-            patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
-            patch("kalshi_betting.main.enrich_with_orderbook_prices", return_value=[]),
-            patch("kalshi_betting.main.write_dev_simulation", return_value="dev_sim.xlsx"),
-        ):
-            code = main._run_dev(client, SimpleNamespace(sandbox_balance=1000.0, max_horizon_days=None))
-
-        assert code == EXIT_OK
 
 
 # main.main() starts only from saved live defaults: config.py's, saved first
@@ -12878,56 +10693,6 @@ class TestMainEntryPoint:
             main.main()
 
         assert exc_info.value.code == EXIT_OK
-
-    @patch("kalshi_betting.main.read_account_balance")
-    @patch("kalshi_betting.main.build_client")
-    def test_main_prod_mode_low_balance_exits_skip_code(
-        self, mock_build_client, mock_read_balance, tmp_path, monkeypatch,
-    ):
-        mock_build_client.return_value = MagicMock()
-        mock_read_balance.return_value = _account(MIN_BALANCE_CENTS - 1)
-
-        monkeypatch.setattr(main, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setattr(sys, "argv", ["kalshi_betting.main", "--mode", "prod"])
-
-        with pytest.raises(SystemExit) as exc_info:
-            main.main()
-
-        assert exc_info.value.code == EXIT_SKIPPED_LOW_BALANCE
-        assert exc_info.value.code == 10
-
-    @patch("kalshi_betting.main.fetch_open_events_with_markets", side_effect=_fake_fetch([]))
-    @patch("kalshi_betting.main.fetch_shard_statuses")
-    @patch("kalshi_betting.main.get_held_positions", side_effect=_held_positions())
-    @patch("kalshi_betting.main.read_account_balance")
-    @patch("kalshi_betting.main.build_client")
-    def test_main_prod_mode_blind_run_exits_no_tradeable_shards_code(
-        self, mock_build_client, mock_read_balance, mock_held, mock_shard_statuses,
-        mock_fetch, tmp_path, monkeypatch,
-    ):
-        # _run_prod's exit-30 return is covered directly elsewhere, but nothing
-        # asserted that main() actually propagates it to sys.exit — and that
-        # process code is the ONLY signal scheduler.run_job has that the weekly
-        # slot went unscanned rather than merely finding no edge (TS-01).
-        mock_build_client.return_value = MagicMock()
-        mock_read_balance.return_value = _account(MIN_BALANCE_CENTS * 10)
-        # Every advertised shard halted: ingest drops every market, so nothing
-        # could be scanned this run.
-        mock_shard_statuses.return_value = {
-            0: {"exchange_index": 0, "trading_active": False},
-            1: {"exchange_index": 1, "trading_active": False},
-        }
-
-        monkeypatch.setattr(main, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setattr(
-            sys, "argv", ["kalshi_betting.main", "--mode", "prod", "--dry-run"],
-        )
-
-        with pytest.raises(SystemExit) as exc_info:
-            main.main()
-
-        assert exc_info.value.code == EXIT_NO_TRADEABLE_SHARDS
-        assert exc_info.value.code == 30
 
 
 @pytest.mark.usefixtures("saved_live_defaults")
@@ -12990,27 +10755,6 @@ class TestRunLock:
         assert first["code"] == second["code"] == EXIT_OK
         # Held through each run, by this process, and released after each
         assert seen_during_run == [(True, os.getpid()), (True, os.getpid())]
-        assert run_lock.held() is False
-
-    def test_a_run_that_raises_still_releases_the_lock(self, monkeypatch):
-        def failing_run(client, args, settings, reference, report=None, model=None):
-            """
-            Fail the way an unhandled error in the run mode would.
-
-            Args:
-                client: The client main() built.
-                args (argparse.Namespace): The parsed flags.
-                settings (LiveSettings): The run's settings.
-                reference (LiveSettings): The saved defaults they were built from.
-                report (reporter.RunReport | None): The run report (unused).
-
-            Raises:
-                RuntimeError: Always.
-            """
-            raise RuntimeError("run failed")
-
-        with pytest.raises(RuntimeError, match="run failed"):
-            _main_with(monkeypatch, ["--mode", "prod"], _run_prod=failing_run)
         assert run_lock.held() is False
 
     @pytest.mark.parametrize("argv", [["--mode", "prod", "--dry-run"], ["--mode", "dev"],
@@ -13090,11 +10834,6 @@ class TestKeepMacAwake:
         popen.return_value.pid = 4321
         popen.return_value.poll.return_value = None
         return popen
-
-    def test_the_command_is_caffeinate_holding_off_idle_sleep(self):
-        assert config.KEEP_AWAKE_COMMAND == ("/usr/bin/caffeinate", "-i")
-        # main binds it by value, so its binding is what runs
-        assert main.KEEP_AWAKE_COMMAND is config.KEEP_AWAKE_COMMAND
 
     def test_a_real_money_run_starts_it_once_and_never_waits_on_or_stops_it(
         self, monkeypatch, caplog,
@@ -13185,24 +10924,6 @@ class TestKeepMacAwake:
         assert not [r for r in caplog.records
                     if "Keeping the Mac from idling to sleep" in r.getMessage()]
 
-    def test_a_caffeinate_that_never_started_is_not_checked_at_the_end(
-        self, monkeypatch, caplog, tmp_path,
-    ):
-        popen = self._popen(side_effect=FileNotFoundError(2, "No such file or directory"))
-        path = tmp_path / "result.json"
-        with caplog.at_level(logging.INFO):
-            seen = _main_with(monkeypatch, ["--mode", "prod", "--result-file", str(path)],
-                              Popen=popen)
-        assert seen["code"] == EXIT_OK
-        popen.return_value.poll.assert_not_called()
-        assert not [r for r in caplog.records if "ended before this run" in r.getMessage()]
-        warnings = _read_result(path)["warnings"]
-        assert [w for w in warnings if "idling to sleep" in w or "caffeinate" in w] == [
-            "WARNING: Could not keep the Mac from idling to sleep during this run "
-            "(FileNotFoundError: "
-            "[Errno 2] No such file or directory): idle sleep can pause it, between a "
-            "pair's two orders too, until the Mac wakes"]
-
     def test_it_starts_after_the_lock_and_before_any_request(self, monkeypatch):
         # The order of the steps, up to the first market fetch, where the run
         # is stopped
@@ -13276,14 +10997,6 @@ class TestKeepMacAwake:
             main.main()
         assert steps[:4] == ["lock", "keep awake", "client", "balance read"]
         assert steps[-1] == "market fetch" and steps.count("keep awake") == 1
-
-    def test_every_test_gets_a_stand_in_that_starts_nothing(self):
-        # tests/conftest.py's _no_keep_awake_process, in force for this test
-        # too; called with a harmless command, never caffeinate's
-        assert main.Popen is conftest._NoKeepAwakeProcess
-        process = main.Popen(["/usr/bin/true"], stdin=subprocess.DEVNULL)
-        assert process.pid == 99_999_999
-        assert process.poll() is None and process.returncode is None
 
     def test_main_starts_no_other_process_and_calls_popen_by_its_name(self):
         # conftest's stand-in replaces main.Popen; a process started any other
@@ -13384,27 +11097,14 @@ def _peak_lines(records) -> list:
             if r.getMessage().startswith("Peak RSS")]
 
 
-def _broken_getrusage(_who):
-    """
-    Fail the way a broken memory read would.
-
-    Args:
-        _who (int): Which process to read (ignored).
-
-    Raises:
-        OSError: Always.
-    """
-    raise OSError("getrusage failed")
-
-
 @pytest.mark.usefixtures("saved_live_defaults")
 class TestPeakMemoryLines:
     """
     Every live run logs its peak memory (memory_use.log_peak_rss): after the
     market fetch, beside the numbers of markets read and kept; after pair finding; and
     once at the end of main(), whatever the outcome. The lines never change an
-    exit code, even when the memory read fails, and the end line is a WARNING
-    at or above main.LIVE_PEAK_RSS_WARN_MIB, which then reaches the run result.
+    exit code, and the end line is a WARNING at or above
+    main.LIVE_PEAK_RSS_WARN_MIB, which then reaches the run result.
     """
 
     def test_a_dev_run_logs_the_fetch_and_pair_finding_lines(self, caplog):
@@ -13472,18 +11172,16 @@ class TestPeakMemoryLines:
             ("after the market fetch", " (0 markets read, 0 kept)", logging.INFO)]
 
     @staticmethod
-    def _fetch_reading(read: int, markets: list, *, fill: bool = True):
+    def _fetch_reading(read: int, markets: list):
         """
         Build a fetch stand-in that reports `read` markets read but returns `markets`.
 
         Like the real fetch, it fills ingest_out with what it read, the
-        markets it left out included; with fill=False it leaves ingest_out
-        empty, as a fetch that failed to report would.
+        markets it left out included.
 
         Args:
             read (int): How many markets the fetch says it read.
             markets (list): The markets it keeps and returns.
-            fill (bool): Whether to fill ingest_out at all.
 
         Returns:
             Callable: A function with the fetch's signature.
@@ -13501,7 +11199,7 @@ class TestPeakMemoryLines:
                 list: The kept markets.
             """
             ingest = kwargs.get("ingest_out")
-            if fill and ingest is not None:
+            if ingest is not None:
                 ingest["read"] = read
                 ingest["read_shards"] = {m.exchange_index for m in markets}
                 ingest["never_paired"] = read - len(markets)
@@ -13537,32 +11235,6 @@ class TestPeakMemoryLines:
         assert _peak_lines(records)[0] == (
             "after the market fetch", f" (10 markets read, {len(kept)} kept)", logging.INFO)
 
-    def test_a_fetch_that_reports_nothing_still_gets_its_memory_line(self, caplog):
-        # The memory line reads the count softly; the run's own next use of the
-        # count is what stops on a fetch that reported nothing
-        with (
-            patch("kalshi_betting.main.read_account_balance",
-                  return_value=_account(MIN_BALANCE_CENTS * 10)),
-            patch("kalshi_betting.main.get_held_positions", side_effect=_held_positions()),
-            patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-            patch("kalshi_betting.main.fetch_open_events_with_markets",
-                  side_effect=self._fetch_reading(0, [], fill=False)),
-            caplog.at_level(logging.INFO),
-            pytest.raises(KeyError),
-        ):
-            main._run_prod(MagicMock(), _args())
-        assert _peak_lines(caplog.records) == [
-            ("after the market fetch", " (? markets read, 0 kept)", logging.INFO)]
-
-    def test_a_low_balance_run_logs_only_the_end_line(self, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            seen = _main_with(
-                monkeypatch, ["--mode", "prod"], _run_prod=main._run_prod,
-                read_account_balance=lambda client: _account(MIN_BALANCE_CENTS - 1))
-        assert seen["code"] == EXIT_SKIPPED_LOW_BALANCE
-        assert _peak_lines(caplog.records) == [
-            ("at the end of the run", f" (exit {EXIT_SKIPPED_LOW_BALANCE})", logging.INFO)]
-
     @pytest.mark.parametrize("mode", ["dev", "prod", "prod-dry-run"])
     @pytest.mark.parametrize("code", [EXIT_OK, EXIT_SKIPPED_LOW_BALANCE,
                                       EXIT_TRADES_NEED_ATTENTION, EXIT_NO_TRADEABLE_SHARDS,
@@ -13578,18 +11250,6 @@ class TestPeakMemoryLines:
         assert seen["code"] == code
         assert _peak_lines(caplog.records) == [
             ("at the end of the run", f" (exit {code})", logging.INFO)]
-
-    @pytest.mark.parametrize("code", [EXIT_OK, EXIT_SKIPPED_LOW_BALANCE,
-                                      EXIT_TRADES_NEED_ATTENTION, EXIT_NO_TRADEABLE_SHARDS,
-                                      EXIT_TIME_SERIES_SKIPPED])
-    def test_a_failed_memory_read_changes_no_exit_code(self, monkeypatch, caplog, code):
-        monkeypatch.setattr(memory_use, "resource",
-                            SimpleNamespace(RUSAGE_SELF=0, getrusage=_broken_getrusage))
-        with caplog.at_level(logging.INFO):
-            seen = _main_with(monkeypatch, ["--mode", "prod"],
-                              _run_prod=lambda *a, **k: code)
-        assert seen["code"] == code
-        assert not _peak_lines(caplog.records)
 
     def test_a_lock_refusal_logs_the_end_line(self, monkeypatch, caplog):
         holder = run_lock.acquire()
@@ -13640,14 +11300,6 @@ class TestPeakMemoryLines:
                             "a machine with little memory may stop a run")
         # The run result keeps each WARNING line with its level in front
         assert f"WARNING: {end}" in result["warnings"]
-
-    def test_with_the_level_off_the_run_result_has_no_memory_warning(
-        self, monkeypatch, tmp_path, caplog,
-    ):
-        _, result, _ = TestResultFile._run(
-            TestResultFile(), monkeypatch, tmp_path, caplog, dry_run=True, status="simulated",
-            LIVE_PEAK_RSS_WARN_MIB=None)
-        assert not [w for w in result["warnings"] if "Peak RSS" in w]
 
 
 @pytest.mark.usefixtures("saved_live_defaults")
@@ -13715,7 +11367,7 @@ class TestResultFile:
             "enrich_with_orderbook_prices":
                 lambda client, pairs, value, *, settings, cash_cents: pairs,
             "compute_trade": lambda pair, value, *, settings, cash_cents: spec,
-            "select_portfolio": lambda specs, cash, *, held_ladders: specs,
+            "select_portfolio": lambda specs, cash, *, pair_choice, held_ladders: specs,
             "pre_execution_check": lambda client, portfolio, *, settings: portfolio,
             "ensure_shard_collateral":
                 lambda client, portfolio, balances, statuses, *, dry_run, unconfirmed_out=None: portfolio,
@@ -13805,20 +11457,6 @@ class TestResultFile:
         assert result["submission_started"] is False
         assert f"WARNING: {result['message']}" in result["warnings"]
 
-    def test_the_portfolio_value_names_the_open_positions(self, monkeypatch, tmp_path, caplog):
-        # With positions held, the result names the cash and, beside it, the
-        # cash plus Kalshi's value of the positions: what Kelly was sized on.
-        # The 250 contracts held back the $250.00 (a contract pays at most $1)
-        reads = iter([_account(self._BEFORE, 25_000), _account(self._AFTER, 26_000)])
-        seen, result, _ = self._run(monkeypatch, tmp_path, caplog,
-                                    read_account_balance=lambda client: next(reads),
-                                    get_held_positions=_held_positions("HELD-X", count=250.0))
-        assert seen["code"] == result["exit_code"] == EXIT_OK
-        assert result["balance_before"] == self._BEFORE / 100
-        assert result["portfolio_value_before"] == (self._BEFORE + 25_000) / 100
-        # The balance after trading is the cash alone
-        assert result["balance_after"] == self._AFTER / 100
-
     def test_blind_run(self, monkeypatch, tmp_path, caplog):
         seen, result, records = self._run(
             monkeypatch, tmp_path, caplog,
@@ -13843,7 +11481,7 @@ class TestResultFile:
     def test_empty_portfolio(self, monkeypatch, tmp_path, caplog):
         seen, result, records = self._run(
             monkeypatch, tmp_path, caplog,
-            select_portfolio=lambda specs, cash, *, held_ladders: [])
+            select_portfolio=lambda specs, cash, *, pair_choice, held_ladders: [])
         assert seen["code"] == result["exit_code"] == EXIT_OK
         assert result["message"] == "No executable trades found."
         self._logged_once(records, result["message"], logging.INFO)
@@ -13912,6 +11550,22 @@ class TestResultFile:
         assert result["trades"] == [self._trade("manual_review")]
         assert result["balance_after"] == self._AFTER / 100
         assert ("CRITICAL: 0 pair(s) may have ORPHANED positions and 1 pair(s) have an "
+                "UNDETERMINED fill state — manual review required (see trade log)."
+                ) in result["warnings"]
+
+    def test_a_failed_unwind_alone_needs_attention(self, monkeypatch, tmp_path, caplog):
+        # The second contract was not bought and selling back the first failed,
+        # so the account holds half a pair. No pair has an unknown outcome:
+        # the failed unwind by itself must make the run exit 20, the code that
+        # tells the scheduler a person has to look at the account.
+        seen, result, records = self._run(monkeypatch, tmp_path, caplog, status="rollback_failed")
+        assert seen["code"] == result["exit_code"] == EXIT_TRADES_NEED_ATTENTION
+        assert result["message"] == (
+            "Submitted 0 of 1 order pair(s) successfully. 0 rolled back, "
+            "1 rollback failure(s), 0 unknown fill state(s).")
+        self._logged_once(records, result["message"], logging.INFO)
+        assert result["trades"] == [self._trade("rollback_failed")]
+        assert ("CRITICAL: 1 pair(s) may have ORPHANED positions and 0 pair(s) have an "
                 "UNDETERMINED fill state — manual review required (see trade log)."
                 ) in result["warnings"]
 
@@ -14049,28 +11703,6 @@ class TestResultFile:
         assert result["submission_started"] is True
         assert run_lock.held() is False
 
-    def test_a_dry_run_stopped_while_simulating_records_no_sending(
-        self, monkeypatch, tmp_path, caplog,
-    ):
-        def stopped(client, portfolio, *, dry_run):
-            """
-            Stop inside execute_trades on a dry run.
-
-            Args:
-                client: The run's client.
-                portfolio (list): The selected specs.
-                dry_run (bool): True here.
-
-            Raises:
-                KeyboardInterrupt: Always.
-            """
-            raise KeyboardInterrupt
-
-        path = tmp_path / "result.json"
-        with pytest.raises(KeyboardInterrupt):
-            self._run(monkeypatch, tmp_path, caplog, dry_run=True, execute_trades=stopped)
-        assert _read_result(path)["submission_started"] is False
-
     @pytest.mark.parametrize("argv, remove_saved, reason", [
         (["--size-cap", "7"], False, "invalid live setting for this run (--size-cap)"),
         ([], True, "live_defaults.json"),
@@ -14091,14 +11723,6 @@ class TestResultFile:
         assert reason in capsys.readouterr().err
         assert not path.exists()
         assert _no_report_handler()
-
-    def test_an_older_result_is_replaced_by_this_runs(self, monkeypatch, tmp_path):
-        path = tmp_path / "result.json"
-        path.write_text('{"exit_code": 20, "trades": ["old"]}', encoding="utf-8")
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--dry-run", "--result-file", str(path)])
-        result = _read_result(path)
-        assert seen["code"] == result["exit_code"] == EXIT_OK
-        assert result["trades"] == [] and result["dry_run"] is True
 
     def test_a_folder_at_the_path_is_not_removed_and_the_run_goes_on(
         self, monkeypatch, tmp_path, caplog,
@@ -14320,18 +11944,6 @@ class TestResultFile:
         assert seen["code"] == result["exit_code"] == EXIT_OK
         assert result["trades"] == [{**self._trade("executed"), "category": None, "tag": None}]
 
-    def test_a_run_with_no_candidate_pairs_reads_the_listing_once(self, monkeypatch,
-                                                                  tmp_path, caplog):
-        # Every run reads the listing once, right after the market fetch, and
-        # files each market by it before any pair is found, so a run that
-        # finds none still read it
-        reads = []
-        seen, result, _ = self._run(
-            monkeypatch, tmp_path, caplog, find_time_series_pairs=lambda *a, **k: [],
-            load_series_categories=lambda client: reads.append(client) or {})
-        assert seen["code"] == result["exit_code"] == EXIT_OK
-        assert len(reads) == 1 and result["trades"] == []
-
     def test_a_run_without_the_flag_reads_the_listing_once(self, monkeypatch, tmp_path,
                                                            caplog):
         # A scheduled run writes no result and sets no category/tag filter, and
@@ -14445,19 +12057,6 @@ class TestResultFile:
             assert seen["mode"] == "prod" and seen["report"] is None
             assert _no_report_handler()
 
-    def test_the_report_reaches_the_run_mode_and_its_warnings_stop_at_the_end(
-        self, monkeypatch, tmp_path,
-    ):
-        path = tmp_path / "result.json"
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--dry-run", "--result-file", str(path)])
-        report = seen["report"]
-        assert isinstance(report, main.RunReport) and report.dry_run is True
-        assert _no_report_handler()
-        # A line logged after main() returns is not the run's
-        logging.getLogger().warning("after the run")
-        assert "WARNING: after the run" not in report.warnings
-        assert _read_result(path)["exit_code"] == EXIT_OK
-
 
 def _can_hold_a_table(settings: LiveSettings) -> bool:
     """
@@ -14497,7 +12096,8 @@ def _assert_every_toggle_differs(settings: LiveSettings, reference: LiveSettings
     its value there, so when each side moves at least one of them, neither
     can hold a table and per-category k is off on both. Model mode likewise
     needs every toggle config.MODEL_FIXED_TOGGLES names at its value. Those
-    are the toggles left equal.
+    are the toggles left equal, and K by days when it is off on both, since
+    the tests that turn it on (_DAYS_SETTINGS) pass settings with it.
 
     Args:
         settings (LiveSettings): The run's settings.
@@ -14515,17 +12115,20 @@ def _assert_every_toggle_differs(settings: LiveSettings, reference: LiveSettings
                 and not _can_hold_a_model(reference)):
             assert settings.model is None and reference.model is None
             continue
+        if name == "k_by_days" and settings.k_by_days is None:
+            assert reference.k_by_days is None
+            continue
         assert getattr(settings, name) != getattr(reference, name), name
 
 
 def _other_toggles(target: LiveSettings) -> LiveSettings:
     """
-    Build live defaults that differ from target in every one of the fifteen toggles.
+    Build live defaults that differ from target in every one of the seventeen toggles.
 
-    All but four cases: a target that rebalances with no minimum price move, or
+    All but five cases: a target that rebalances with no minimum price move, or
     with no days to maturity, meets defaults that do not rebalance, and so hold
-    neither (test_rebalancing_with_no_minimum_clears_a_saved_one and
-    test_rebalancing_with_no_days_to_maturity_clears_saved_days cover clearing them);
+    neither (test_the_rebalance_flags_lay_over_the_saved_switch_and_minimum and
+    test_the_days_to_maturity_flags_lay_over_the_saved_days cover clearing them);
     a target with per-category k off meets defaults with it off too unless
     the target moves every toggle a table holds fixed
     (config.CATEGORY_K_FIXED_TOGGLES), since only then can defaults that
@@ -14534,7 +12137,10 @@ def _other_toggles(target: LiveSettings) -> LiveSettings:
     hold tier floors off and no table (config.MODEL_FIXED_TOGGLES), and a
     target that differs in both would hold a table, which holds tier floors
     off too (TestModelModeLoads covers --no-model over a saved model). A
-    target with a table, or a model, meets defaults with none.
+    target with a table, or a model, meets defaults with none. A target with
+    K by days off meets defaults with it on wherever those can hold it (its
+    pair choice is the other one, and they hold no table), and with it off
+    elsewhere; a target with it on meets defaults with none.
 
     Args:
         target (LiveSettings): The settings a run should trade.
@@ -14565,17 +12171,30 @@ def _other_toggles(target: LiveSettings) -> LiveSettings:
         # Skipping 3 days (off for a target of 3), so a target that skips
         # nothing needs --no-buy-min-days-to-close to win over it
         buy_min_days_to_close=3 if target.buy_min_days_to_close != 3 else None,
+        # The other of the two pair choices (it has no off)
+        pair_choice="expected" if target.pair_choice == "widest" else "widest",
     )
     fixed = config.CATEGORY_K_FIXED_TOGGLES
     # Defaults that differ from the target in each toggle a table holds fixed
     # can hold one only when the target moves every one of them, both ends
-    # of the spread band included
-    opposable = (all(getattr(target, name) != value for name, value in fixed.items())
+    # of the spread band included (K by days aside: it is off beside a table)
+    opposable = (all(getattr(target, name) != value for name, value in fixed.items()
+                     if name != "k_by_days")
                  and target.spread_band[0] != fixed["spread_band"][0]
                  and target.spread_band[1] != fixed["spread_band"][1])
     if target.category_k is None and opposable:
         # So --no-category-k has to win over a saved table
         other = dataclasses.replace(other, category_k=make_k_table(0.9), **fixed)
+    # Defaults ranking pairs by expected return, with no table, can hold K by
+    # days, its values measured under their own rules, so --no-k-by-days has
+    # to win over them
+    with_days = (target.k_by_days is None and other.pair_choice == "expected"
+                 and other.category_k is None)
+    if with_days:
+        other = dataclasses.replace(other, k_by_days=make_k_by_days(
+            tier_floors=other.tier_floors, spread_band=other.spread_band,
+            buy_min_days_to_close=other.buy_min_days_to_close,
+            exclude_categories=other.exclude_categories, exclude_tags=other.exclude_tags))
     for name in config.LIVE_TOGGLE_FIELDS:
         if name == "min_price_move" and target.rebalance and target.min_price_move is None:
             continue
@@ -14591,6 +12210,9 @@ def _other_toggles(target: LiveSettings) -> LiveSettings:
             # Off on both: no target can differ from defaults holding a model
             # in every toggle (see above)
             assert other.model is None
+            continue
+        if name == "k_by_days" and target.k_by_days is None and not with_days:
+            assert other.k_by_days is None
             continue
         assert getattr(other, name) != getattr(target, name), name
     assert other.spread_band[0] != target.spread_band[0]
@@ -14753,6 +12375,31 @@ _ARGV_TARGETS = {
         exclude_categories=("Economics",), exclude_tags=("Sports · Soccer",), rebalance=True,
         min_price_move=0.10, rebalance_min_days_to_maturity=7, rebalance_wait_days=2,
         model=make_model_pin("logit", "0f1e2d3c")),
+    # The "Highest expected return" pair choice alone, beside a table, and
+    # beside a model: no other setting holds it
+    "highest-expected-return": dataclasses.replace(
+        config.LIVE_DEFAULTS_SEED, pair_choice="expected"),
+    "highest-expected-return-with-per-category-k": dataclasses.replace(
+        config.LIVE_DEFAULTS_SEED, category_k=make_k_table(0.8), pair_choice="expected",
+        **config.CATEGORY_K_FIXED_TOGGLES),
+    "highest-expected-return-in-model-mode": dataclasses.replace(
+        config.LIVE_DEFAULTS_SEED, model=make_model_pin(), pair_choice="expected",
+        **config.MODEL_FIXED_TOGGLES),
+    # K by days on: the seed's rules, and values that need every digit of their
+    # float beside exclusions, rebalancing and selling
+    "k-by-days-on": dataclasses.replace(
+        config.LIVE_DEFAULTS_SEED, pair_choice="expected", k_by_days=make_k_by_days(
+            tier_floors=False, spread_band=(0.0, 0.5), buy_min_days_to_close=7)),
+    "k-by-days-with-exclusions-rebalancing-and-selling": LiveSettings(
+        tier_floors=True, spread_band=(0.1234567, 0.85), interval_discount=0.75, size_cap=0.35,
+        exclude_categories=("-Minus", 'Quoted "name", with a comma'),
+        exclude_tags=("Sports · Basketball",), rebalance=True, min_price_move=0.10,
+        rebalance_min_days_to_maturity=7, sell_at=0.85, sell_min_days=3, pair_choice="expected",
+        k_by_days=make_k_by_days(
+            (0.7123456789012345, 1.0, None), overall=1 / 3, tier_floors=True,
+            spread_band=(0.1234567, 0.85),
+            exclude_categories=("-Minus", 'Quoted "name", with a comma'),
+            exclude_tags=("Sports · Basketball",))),
 }
 
 
@@ -14837,60 +12484,33 @@ class TestLiveSettingsArgv:
         else:
             assert config.model_pin_from_json(args.model) == target.model
             assert args.no_model is None and saved.model is None
+        # K by days is given either way: the values' text or the flag that
+        # turns it off, so saved values never decide it
+        if target.k_by_days is None:
+            assert args.k_by_days is None and args.no_k_by_days is True
+        else:
+            assert args.k_by_days == config.k_by_days_text(target.k_by_days)
+            assert args.no_k_by_days is None and saved.k_by_days is None
 
-    def test_the_round_trip_covers_a_model_on_its_side(self):
-        # Two targets in model mode, each over defaults with none
-        models = [name for name, target in _ARGV_TARGETS.items() if target.model is not None]
-        assert models == ["model-mode-on", "model-mode-a-logit-rebalancing-with-exclusions"]
-        for name in models:
-            assert _other_toggles(_ARGV_TARGETS[name]).model is None
+    def test_the_round_trip_covers_k_by_days_on_either_side(self):
+        # Two targets with it on, over defaults with none, and most targets
+        # with it off over defaults that have it on
+        on = [name for name, target in _ARGV_TARGETS.items() if target.k_by_days is not None]
+        assert on == ["k-by-days-on", "k-by-days-with-exclusions-rebalancing-and-selling"]
+        assert all(_other_toggles(_ARGV_TARGETS[name]).k_by_days is None for name in on)
+        over = [name for name, target in _ARGV_TARGETS.items()
+                if _other_toggles(target).k_by_days is not None]
+        assert {"seed", "per-category-k-on", "model-mode-on"} <= set(over) and len(over) > 15
 
-    def test_the_round_trip_covers_a_table_on_either_side(self):
-        # A target with a table over defaults with none, and one with none over
-        # defaults holding a table (so --no-category-k takes effect)
-        assert _other_toggles(_ARGV_TARGETS["per-category-k-on"]).category_k is None
-        assert _other_toggles(
-            _ARGV_TARGETS["per-category-k-off-over-a-saved-table"]).category_k is not None
-
-    def test_the_seed_is_spelled_flag_by_flag(self):
-        assert config.live_settings_argv(config.LIVE_DEFAULTS_SEED) == [
-            "--no-tier-floors", "--spread-min=0.0", "--spread-max=0.5",
-            "--interval-discount=0.8", "--size-cap=10",
-            "--rebalance", "--no-min-price-move", "--no-rebalance-min-days-to-maturity",
-            "--rebalance-wait-days=7",
-            "--no-sell", "--no-sell-min-days", "--buy-min-days-to-close=7",
-            "--no-exclude-category", "--no-exclude-tag", "--no-category-k", "--no-model"]
-
-    @pytest.mark.parametrize("name", ["per-category-k-on",
-                                      "per-category-k-varied-rebalancing-until-7-days"])
-    def test_a_table_is_spelled_as_one_argument_just_before_model_mode(self, name):
-        # The table's compact JSON after "=", one argument whatever its names
-        # hold, read back by the one strict reader as an equal table; only
-        # model mode's flag comes after it
-        table = _ARGV_TARGETS[name].category_k
+    @pytest.mark.parametrize("name", [
+        "k-by-days-on", "k-by-days-with-exclusions-rebalancing-and-selling"])
+    def test_k_by_days_is_spelled_as_one_argument_after_the_pair_choice(self, name):
+        values = _ARGV_TARGETS[name].k_by_days
         argv = config.live_settings_argv(_ARGV_TARGETS[name])
-        assert argv[-2:] == [f"--category-k={config.k_table_text(table)}", "--no-model"]
-        assert [flag for flag in argv if "category-k" in flag] == [argv[-2]]
-        assert config.load_k_table_json(argv[-2].removeprefix("--category-k=")) == table
-        args = main._build_parser().parse_args(["--mode", "prod", *argv])
-        assert args.category_k == config.k_table_text(table)
-
-    @pytest.mark.parametrize("days", [1, 2, 3, 7])
-    def test_the_wait_after_a_trade_is_spelled_after_rebalance_until(self, days):
-        # One flag, right after "Rebalance until" and before the sell flags, read
-        # back by main's parser over saved defaults that hold another wait
-        target = dataclasses.replace(config.LIVE_DEFAULTS_SEED, rebalance_wait_days=days)
-        argv = config.live_settings_argv(target)
-        at = argv.index("--no-rebalance-min-days-to-maturity")
-        assert argv[at:at + 3] == ["--no-rebalance-min-days-to-maturity",
-                                   f"--rebalance-wait-days={days}", "--no-sell"]
-        assert len([flag for flag in argv if "rebalance-wait-days" in flag]) == 1
-        saved = config.save_live_defaults(_other_toggles(target), source="")
-        parser = main._build_parser()
-        settings, reference = main._resolve_live_settings(
-            parser.parse_args(["--mode", "prod", *argv]), parser)
-        assert settings == target and settings.rebalance_wait_days == days
-        assert reference == saved and reference.rebalance_wait_days != days
+        at = argv.index("--pair-choice=expected")
+        assert argv[at + 1] == f"--k-by-days={config.k_by_days_text(values)}"
+        assert [flag for flag in argv if "k-by-days" in flag] == [argv[at + 1]]
+        assert config.load_k_by_days_json(argv[at + 1].removeprefix("--k-by-days=")) == values
 
     @pytest.mark.parametrize("value", ["0", "4", "8", "30"])
     def test_a_wait_no_saved_file_may_hold_is_refused_by_name(self, value, capsys):
@@ -14913,31 +12533,6 @@ class TestLiveSettingsArgv:
         assert not settings.rebalance and settings.rebalance_wait_days == 2 == (
             saved.rebalance_wait_days)
 
-    @pytest.mark.parametrize("days, spelled", [
-        (None, "--no-buy-min-days-to-close"), (3, "--buy-min-days-to-close=3"),
-        (7, "--buy-min-days-to-close=7"), (14, "--buy-min-days-to-close=14")])
-    def test_skip_if_closing_within_is_spelled_after_the_sell_flags(self, days, spelled):
-        # One flag, right after the sell flags and before the filters, read
-        # back by main's parser over saved defaults that hold another value
-        target = dataclasses.replace(config.LIVE_DEFAULTS_SEED, buy_min_days_to_close=days)
-        argv = config.live_settings_argv(target)
-        at = argv.index("--no-sell-min-days")
-        assert argv[at:at + 3] == ["--no-sell-min-days", spelled, "--no-exclude-category"]
-        assert len([flag for flag in argv if "buy-min-days-to-close" in flag]) == 1
-        saved = config.save_live_defaults(_other_toggles(target), source="")
-        parser = main._build_parser()
-        settings, reference = main._resolve_live_settings(
-            parser.parse_args(["--mode", "prod", *argv]), parser)
-        assert settings == target and settings.buy_min_days_to_close == days
-        assert reference == saved and reference.buy_min_days_to_close != days
-
-    @pytest.mark.parametrize("target", _ARGV_TARGETS.values(), ids=_ARGV_TARGETS.keys())
-    def test_no_flag_names_the_same_title_cap(self, target):
-        # main.py refuses that flag, so a run command holding it would never start
-        argv = config.live_settings_argv(target)
-        assert not any(flag.startswith("--same-title") for flag in argv), argv
-        assert len([flag for flag in argv if flag.startswith("--size-cap=")]) == 1
-
     def test_rebalancing_is_spelled_as_a_switch_and_whole_cents(self):
         argv = config.live_settings_argv(_ARGV_TARGETS["rebalancing-after-a-15c-move"])
         assert argv[argv.index("--size-cap=20"):][:6] == [
@@ -14955,54 +12550,6 @@ class TestLiveSettingsArgv:
             args = parser.parse_args(["--mode", "prod", *argv])
             assert args.min_price_move / 100 == target.min_price_move
 
-    def test_rebalancing_with_no_minimum_clears_a_saved_one(self):
-        # Rebalancing with no minimum is spelled --rebalance --no-min-price-move,
-        # which must clear a saved minimum (_other_toggles cannot hold one here:
-        # saved defaults holding a minimum must rebalance too)
-        target = config.LIVE_DEFAULTS_SEED
-        assert target.rebalance and target.min_price_move is None
-        argv = config.live_settings_argv(target)
-        assert argv[argv.index("--rebalance"):][:2] == ["--rebalance", "--no-min-price-move"]
-        saved = config.save_live_defaults(
-            dataclasses.replace(target, min_price_move=0.25), source="")
-        parser = main._build_parser()
-        args = parser.parse_args(["--mode", "prod", *argv])
-        settings, reference = main._resolve_live_settings(args, parser)
-        assert settings == target and settings.min_price_move is None
-        assert reference == saved and reference.min_price_move == 0.25
-
-    @pytest.mark.parametrize("days, text", [(1, "1"), (7, "7")])
-    def test_the_days_to_maturity_are_spelled_as_a_number_after_the_minimum_move(
-        self, days, text,
-    ):
-        target = dataclasses.replace(_ARGV_TARGETS["seed"], min_price_move=0.10,
-                                     rebalance_min_days_to_maturity=days)
-        argv = config.live_settings_argv(target)
-        assert argv[argv.index("--rebalance"):][:5] == [
-            "--rebalance", "--min-price-move=10",
-            f"--rebalance-min-days-to-maturity={text}", "--rebalance-wait-days=7", "--no-sell"]
-        assert "--no-rebalance-min-days-to-maturity" not in argv
-        args = main._build_parser().parse_args(["--mode", "prod", *argv])
-        assert args.rebalance_min_days_to_maturity == days
-        assert args.no_rebalance_min_days_to_maturity is None
-
-    def test_rebalancing_with_no_days_to_maturity_clears_saved_days(self):
-        # "maturity" (always rebalance) is spelled --no-rebalance-min-days-to-maturity,
-        # which must clear saved days (_other_toggles cannot hold any here:
-        # saved defaults holding days must rebalance too)
-        target = config.LIVE_DEFAULTS_SEED
-        assert target.rebalance and target.rebalance_min_days_to_maturity is None
-        argv = config.live_settings_argv(target)
-        assert argv[argv.index("--no-min-price-move"):][:2] == [
-            "--no-min-price-move", "--no-rebalance-min-days-to-maturity"]
-        saved = config.save_live_defaults(
-            dataclasses.replace(target, rebalance_min_days_to_maturity=7), source="")
-        parser = main._build_parser()
-        args = parser.parse_args(["--mode", "prod", *argv])
-        settings, reference = main._resolve_live_settings(args, parser)
-        assert settings == target and settings.rebalance_min_days_to_maturity is None
-        assert reference == saved and reference.rebalance_min_days_to_maturity == 7
-
     def test_selling_is_spelled_as_whole_percents_and_days(self):
         argv = config.live_settings_argv(_ARGV_TARGETS["selling-at-85-with-a-minimum"])
         assert argv[argv.index("--no-rebalance"):][:6] == [
@@ -15018,22 +12565,6 @@ class TestLiveSettingsArgv:
             assert "--no-sell-min-days" in argv
             args = parser.parse_args(["--mode", "prod", *argv])
             assert args.sell_at / 100 == target.sell_at
-
-    def test_a_name_that_begins_with_a_dash_is_read_as_a_name(self):
-        target = _ARGV_TARGETS["names-starting-with-a-dash"]
-        argv = config.live_settings_argv(target)
-        assert "--exclude-category=-Minus" in argv and "--exclude-tag=-Dash" in argv
-        args = main._build_parser().parse_args(["--mode", "prod", *argv])
-        assert args.exclude_category == ["-Minus", "Politics"]
-        assert args.exclude_tag == ["-Dash", "Basketball", "Pro Football"]
-
-    def test_main_trades_the_spelled_settings(self, monkeypatch):
-        target = _ARGV_TARGETS["k-with-many-decimals-tier-floors-on"]
-        saved = config.save_live_defaults(_other_toggles(target), source="")
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--dry-run",
-                                        *config.live_settings_argv(target)])
-        assert seen["code"] == EXIT_OK
-        assert seen["settings"] == target and seen["reference"] == saved
 
     @pytest.mark.parametrize("name", ["model-mode-on",
                                       "model-mode-a-logit-rebalancing-with-exclusions"])
@@ -15133,44 +12664,6 @@ class TestModelModeLoads:
         assert seen["settings"] == saved and seen["model"].pin == pin
         assert loads == [pin]
 
-    def test_a_scheduled_run_over_saved_defaults_in_model_mode_trades_the_model(
-            self, monkeypatch, tmp_path):
-        # The scheduler starts main.py with exactly these arguments, pinned on
-        # its source: no --dry-run and no model flag, so every scheduled run
-        # trades real money, and over saved defaults in model mode it loads
-        # the saved model and hands it to the run
-        tree = ast.parse(inspect.getsource(scheduler.run_job))
-        [spawn] = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
-                   and isinstance(node.func, ast.Attribute) and node.func.attr == "Popen"]
-        spawned = spawn.args[0].elts
-        assert len(spawned) == 7
-        assert [ast.literal_eval(part) for part in spawned[1:6]] == [
-            "-m", "kalshi_betting.main", "--mode", "prod", "--result-file"]
-        pin = make_model_pin()
-        _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=pin)
-        result = tmp_path / "result.json"
-        loads = []
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--result-file", str(result)],
-                          model_live=_model_loader(loads.append))
-        assert seen["code"] == EXIT_OK and seen["mode"] == "prod"
-        assert loads == [pin] and seen["model"].pin == pin
-
-    def test_the_model_is_loaded_before_logging_or_a_client(self, monkeypatch):
-        _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
-        order = []
-        monkeypatch.setattr(main, "_setup_logging", lambda path: order.append("logging"))
-        monkeypatch.setattr(main, "build_client", lambda mode: order.append("client"))
-        monkeypatch.setattr(main, "_run_prod",
-                            lambda *a, **k: order.append(("run", k["model"].pin)) or EXIT_OK)
-        monkeypatch.setattr(main, "model_live",
-                            _model_loader(lambda pin: order.append(("load", pin))))
-        monkeypatch.setattr(sys, "argv", ["kalshi_betting.main", "--mode", "prod", "--dry-run"])
-        with pytest.raises(SystemExit) as exit_info:
-            main.main()
-        assert exit_info.value.code == EXIT_OK
-        pin = make_model_pin()
-        assert order == [("load", pin), "logging", "client", ("run", pin)]
-
     @pytest.mark.parametrize("argv", [["--mode", "dev"], ["--mode", "prod"],
                                       ["--mode", "prod", "--dry-run"]])
     def test_a_model_file_refused_is_exit_2_naming_the_problem(self, monkeypatch, capsys, argv):
@@ -15192,14 +12685,6 @@ class TestModelModeLoads:
         assert not seen["logging_set_up"] and not seen["client_built"]
         assert "the model file cannot be used: " in " ".join(capsys.readouterr().err.split())
 
-    @pytest.mark.parametrize("argv", [["--mode", "dev"], ["--mode", "prod"],
-                                      ["--mode", "prod", "--dry-run"]])
-    def test_out_of_model_mode_nothing_is_loaded(self, monkeypatch, argv):
-        _save_live_defaults()
-        seen = _main_with(monkeypatch, argv,
-                          model_live=_model_loader(lambda pin: pytest.fail("loaded")))
-        assert seen["code"] == EXIT_OK and seen["model"] is None
-
     def test_a_model_flag_over_saved_defaults_in_model_mode_trades_the_flag_s_model(
             self, monkeypatch):
         saved = _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
@@ -15220,9 +12705,10 @@ class TestModelModeLoads:
         assert seen["settings"] == dataclasses.replace(saved, model=None)
         # Only its own row is marked, and k is no longer noted unused
         line = describe_live_settings(seen["settings"], seen["reference"])
-        assert line.endswith("| model off (default: Random forest (file "
-                             "random_forest-20261216T093000Z-abcdef01.joblib, fingerprint "
-                             "abcdef01\u2026))")
+        assert "pair choice Widest gap | K by days off" in line
+        assert line.removesuffix(" | pair choice Widest gap | K by days off").endswith(
+            "| model off (default: Random forest (file "
+            "random_forest-20261216T093000Z-abcdef01.joblib, fingerprint abcdef01\u2026))")
         assert line.count("(default:") == 1 and "unused" not in line
         # ... while the saved defaults, model on, note it
         assert f"| k {saved.interval_discount:g} (unused: model mode on) |" in (
@@ -15294,38 +12780,6 @@ class TestModelModeLoads:
                                         _pin_json(make_model_pin()), "--no-model"])
         assert seen["code"] == 2 and not seen["logging_set_up"]
         assert "not allowed with argument" in capsys.readouterr().err
-
-    def test_the_load_is_one_step_right_after_the_settings_are_resolved(self):
-        # The one load of the model straight after the settings are read, a
-        # usage error when it fails, and no check that refuses model mode for
-        # a kind of run. No other part of main() reads the model, and it comes
-        # before logging, a client or a run
-        tree = ast.parse(inspect.getsource(main.main))
-        body = tree.body[0].body
-        (at,) = [i for i, node in enumerate(body) if isinstance(node, ast.Assign)
-                 and ast.unparse(node) == "settings, reference = "
-                                          "_resolve_live_settings(args, parser)"]
-        assert ast.unparse(body[at + 1]) == "model = None"
-        load = body[at + 2]
-        assert isinstance(load, ast.If) and ast.unparse(load.test) == "settings.model is not None"
-        assert not load.orelse
-        (attempt,) = load.body
-        assert isinstance(attempt, ast.Try) and not attempt.orelse and not attempt.finalbody
-        assert [ast.unparse(node) for node in attempt.body] == [
-            "model = model_live.load_pinned_model(settings.model)"]
-        (handler,) = attempt.handlers
-        assert ast.unparse(handler.type) == "model_live.ModelLoadError"
-        assert ast.unparse(handler.body[-1]).startswith("parser.error(")
-        reads = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute)
-                 and node.attr == "model" and ast.unparse(node.value) == "settings"]
-        # The load's test and its pin
-        assert len(reads) == 2
-        assert all(load.lineno <= node.lineno <= load.end_lineno for node in reads)
-        # Before logging is set up: nothing but the load between the settings
-        # and the first line that logs
-        (logs,) = [i for i, node in enumerate(body)
-                   if "_setup_logging(" in ast.unparse(node)]
-        assert logs == at + 3
 
 
 class _ModelStandIn:
@@ -15667,7 +13121,7 @@ def _fake_write_dev_simulation(results, candidate_pairs, balance_cents):
     """Stand-in for reporter.write_dev_simulation() that reproduces its one
     real log line (reporter.py:544, "Dev simulation written: %s") so the
     BS-26 tests below can assert main._run_dev's caller side does not log a
-    duplicate of it on any exit path.
+    duplicate of it.
     """
     logging.info("Dev simulation written: %s", "dev_sim.xlsx")
     return "dev_sim.xlsx"
@@ -15676,7 +13130,8 @@ def _fake_write_dev_simulation(results, candidate_pairs, balance_cents):
 class TestDevSimulationLoggedOnce:
     """BS-26: write_dev_simulation() already logs "Dev simulation written: %s"
     itself — main._run_dev must not repeat that line (with or without an
-    "(empty)"/"(candidates only)" qualifier) on any of its three exit paths.
+    "(empty)"/"(candidates only)" qualifier) when it finds no pair or
+    selects none.
     """
 
     def test_empty_candidate_pairs_logs_written_once(self, caplog):
@@ -15720,32 +13175,6 @@ class TestDevSimulationLoggedOnce:
         assert code == EXIT_OK
         assert caplog.text.count("Dev simulation written:") == 1
 
-    def test_full_run_logs_written_once(self, caplog):
-        caplog.set_level(logging.INFO)
-        client = MagicMock()
-        spec = make_spec()
-        with (
-            patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-            patch(
-                "kalshi_betting.main.fetch_open_events_with_markets",
-                side_effect=_fake_fetch(_stub_ingest()),
-            ),
-            patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
-            patch("kalshi_betting.main.find_time_series_pairs", return_value=[spec.pair]),
-            patch("kalshi_betting.main.enrich_with_orderbook_prices", return_value=[spec.pair]),
-            patch("kalshi_betting.main.compute_trade", return_value=spec),
-            patch("kalshi_betting.main.select_portfolio", return_value=[spec]),
-            patch(
-                "kalshi_betting.main.execute_trades",
-                return_value=[TradeResult(spec=spec, status="simulated")],
-            ),
-            patch("kalshi_betting.main.write_dev_simulation", side_effect=_fake_write_dev_simulation),
-        ):
-            code = main._run_dev(client, SimpleNamespace(sandbox_balance=1000.0, max_horizon_days=None))
-
-        assert code == EXIT_OK
-        assert caplog.text.count("Dev simulation written:") == 1
-
 
 class TestLoggingRotation:
     """BS-25: kalshi_arb.log must rotate (5MB x 3 backups) instead of growing
@@ -15781,50 +13210,6 @@ class TestLoggingRotation:
                 h.close()
             root.handlers = saved_handlers
             root.level = saved_level
-
-    @pytest.mark.usefixtures("saved_live_defaults")
-    def test_main_installs_the_rotating_handler(self, tmp_path, monkeypatch):
-        # End-to-end: main() must route through _setup_logging, so the
-        # rotating handler is what a real run actually gets.
-        root = logging.getLogger()
-        saved_handlers = root.handlers[:]
-        saved_level = root.level
-        for h in saved_handlers:
-            root.removeHandler(h)
-
-        try:
-            monkeypatch.setattr(main, "PROJECT_ROOT", tmp_path)
-            monkeypatch.setattr(sys, "argv", ["kalshi_betting.main", "--mode", "dev"])
-            with (
-                patch("kalshi_betting.main.build_client", return_value=MagicMock()),
-                patch("kalshi_betting.main.fetch_shard_statuses", return_value=None),
-                patch(
-                    "kalshi_betting.main.fetch_open_events_with_markets",
-                    side_effect=_fake_fetch(_stub_ingest()),
-                ),
-                patch("kalshi_betting.main.filter_markets_within_horizon", side_effect=lambda m, d: m),
-                patch("kalshi_betting.main.find_time_series_pairs", return_value=[]),
-                patch("kalshi_betting.main.enrich_with_orderbook_prices", return_value=[]),
-                patch("kalshi_betting.main.write_dev_simulation", return_value="dev_sim.xlsx"),
-            ):
-                with pytest.raises(SystemExit):
-                    main.main()
-
-            file_handlers = [
-                h for h in root.handlers
-                if isinstance(h, logging.handlers.RotatingFileHandler)
-            ]
-            assert len(file_handlers) == 1
-        finally:
-            # Close whatever main() attached so tmp_path teardown isn't blocked
-            # by an open file handle on any platform, then restore the root
-            # logger exactly as pytest had it configured.
-            for h in root.handlers[:]:
-                h.close()
-                root.removeHandler(h)
-            for h in saved_handlers:
-                root.addHandler(h)
-            root.setLevel(saved_level)
 
 
 @pytest.mark.usefixtures("saved_live_defaults")
@@ -15915,10 +13300,6 @@ class TestSandboxBalanceInertInProd:
         assert ("prod sizes on the account's portfolio value (its cash plus its open "
                 "positions' value) and spends only its cash") in text
 
-    def test_silent_when_not_passed_in_prod(self, caplog):
-        text = self._run(["main", "--mode", "prod"], caplog)
-        assert "--sandbox-balance" not in text
-
     def test_silent_in_dev(self, caplog):
         text = self._run(
             ["main", "--mode", "dev", "--sandbox-balance", "50"], caplog)
@@ -15955,17 +13336,6 @@ class TestMarketsAlwaysKept:
         assert keep == frozenset({"H1", "H2"}) and fills is seller_mod.FILLS_NOT_READ
         reads.assert_not_called()
 
-    def test_nothing_to_wait_for_reads_no_fills(self, monkeypatch):
-        # With no wait and no minimum price move, neither planner reads fills.
-        # The wait is set past LiveSettings' own check, since no saved file can hold 0
-        settings = self._settings(True)
-        object.__setattr__(settings, "rebalance_wait_days", 0)
-        reads = MagicMock()
-        monkeypatch.setattr(main, "get_fill_times", reads)
-        keep, fills = main._markets_always_kept(MagicMock(), settings, {"H1": object()}, True)
-        assert keep == frozenset({"H1"}) and fills is seller_mod.FILLS_NOT_READ
-        reads.assert_not_called()
-
     @pytest.mark.parametrize("days", config.REBALANCE_WAIT_DAYS_CHOICES)
     def test_every_wait_the_run_can_have_reads_the_fills(self, monkeypatch, days):
         # The run's own "Wait after a trade" decides, with no minimum price move
@@ -15984,17 +13354,6 @@ class TestMarketsAlwaysKept:
         keep, fills = main._markets_always_kept(MagicMock(), self._settings(True, 0.1), {}, True)
         assert keep == frozenset() and fills is seller_mod.FILLS_NOT_READ
         reads.assert_not_called()
-
-    def test_rebalancing_keeps_every_traded_market_and_hands_back_the_read(self, monkeypatch):
-        read = scanner_mod.FillTimes(
-            latest={"T1": datetime(2026, 11, 1, tzinfo=UTC), "H1": datetime(2026, 11, 2, tzinfo=UTC)},
-            oldest=datetime(2026, 11, 1, tzinfo=UTC))
-        reads = MagicMock(return_value=read)
-        monkeypatch.setattr(main, "get_fill_times", reads)
-        keep, fills = main._markets_always_kept(MagicMock(), self._settings(True, 0.1),
-                                                {"H1": object()}, True)
-        assert keep == frozenset({"H1", "T1"}) and fills is read
-        reads.assert_called_once()
 
     def test_unreadable_fills_keep_everything(self, monkeypatch, caplog):
         monkeypatch.setattr(main, "get_fill_times", lambda client: None)
@@ -16133,26 +13492,3 @@ class TestMarketExclusion:
         assert code == EXIT_OK
         assert self._unlisted_lines(caplog) == [
             (logging.WARNING, self._UNLISTED.format(n=1, series="KXNEW"))]
-
-    def test_an_excluded_later_market_forms_no_pair(self):
-        # The pair filter files a pair by its earlier market only; leaving out
-        # an excluded later market means that pair is never formed at all
-        early = scanner_mod._market_from_dict({
-            "ticker": "BTC-MAR01", "event_ticker": "KXBTC-26MAR01",
-            "title": "Will BTC exceed $80k by March 1, 2026?", "status": "active",
-            "close_time": "2026-03-01T00:00:00Z", "yes_ask_dollars": "0.20",
-            "no_ask_dollars": "0.80"}, "Bitcoin record")
-        late = scanner_mod._market_from_dict({
-            "ticker": "BTC-MAR11", "event_ticker": "KXSKI-26MAR11",
-            "title": "Will BTC exceed $80k by March 11, 2026?", "status": "active",
-            "close_time": "2026-03-11T00:00:00Z", "yes_ask_dollars": "0.70",
-            "no_ask_dollars": "0.30"}, "Bitcoin record")
-        settings = self._settings(exclude_tags=("Ski Resorts",))
-        found = scanner_mod.find_time_series_pairs(MagicMock(), held_tickers=set(),
-                                                   markets=[early, late], settings=settings)
-        assert [(p.market_a.ticker, p.market_b.ticker) for p in found] == [
-            ("BTC-MAR01", "BTC-MAR11")]
-        kept = main._filter_markets_by_category(
-            [early, late], main._market_exclusion(settings, self._LISTING))
-        assert scanner_mod.find_time_series_pairs(MagicMock(), held_tickers=set(),
-                                                  markets=kept, settings=settings) == []

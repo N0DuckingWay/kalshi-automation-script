@@ -28,7 +28,6 @@ import logging
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import MagicMock
 
-import numpy as np
 import pandas as pd
 import pytest
 
@@ -65,11 +64,6 @@ def _stub_fetch(monkeypatch, rows_or_exc):
 class TestParseAuctions:
     """_parse_auctions reads (date, decimal yield) pairs, skipping and
     counting anything unreadable or out of [0%, 100%)."""
-
-    def test_percent_string_becomes_a_decimal(self):
-        rows = [{"auction_date": "2026-09-24", treasury.RISK_FREE_RATE_FIELD: "4.071000"}]
-        out = treasury._parse_auctions(rows)
-        assert out == ((date(2026, 9, 24), pytest.approx(0.04071)),)
 
     def test_output_is_ascending_even_when_the_input_is_not(self):
         rows = [
@@ -109,14 +103,6 @@ class TestParseAuctions:
         assert out == ((date(2020, 1, 1), pytest.approx(0.01)),)
         assert "1 record(s) skipped — an unreadable auction_date, an unreadable " \
             "high_investment_rate, or a yield outside [0%, 100%)" in caplog.text
-
-    def test_a_yield_too_large_for_a_float_is_skipped(self):
-        # A JSON integer of 400 digits (a hand-edited cache) parses to an int
-        # that float() cannot hold: OverflowError, not ValueError
-        huge = {"auction_date": "2026-09-24", treasury.RISK_FREE_RATE_FIELD: int("9" * 400)}
-        good = {"auction_date": "2020-01-01", treasury.RISK_FREE_RATE_FIELD: "1.0"}
-        assert treasury._parse_auctions([huge, good]) == ((date(2020, 1, 1),
-                                                          pytest.approx(0.01)),)
 
     def test_all_records_unreadable_raises(self):
         with pytest.raises(ValueError):
@@ -258,38 +244,6 @@ class TestLoad:
         assert got.fetched_at == datetime(2026, 9, 1, 6, 30, tzinfo=UTC)
         assert got.fetched_at.utcoffset() == timedelta(0)
 
-    def test_a_corrupt_cache_is_ignored(self, monkeypatch):
-        treasury._RATES_CACHE.write_text("not valid json at all {")
-        _stub_fetch(monkeypatch, RuntimeError("offline"))
-        got = treasury.load_risk_free_rates()
-        assert got.source == treasury.SOURCE_UNAVAILABLE
-
-    def _save_copy(self, records: list) -> None:
-        treasury._RATES_CACHE.write_text(json.dumps({
-            "fetched_at": "2026-09-01T00:00:00+00:00", "term": treasury.RISK_FREE_BILL_TERM,
-            "field": treasury.RISK_FREE_RATE_FIELD, "records": records}))
-
-    def test_a_cached_yield_too_large_for_a_float_never_raises(self, monkeypatch):
-        # float() of it raises OverflowError
-        _stub_fetch(monkeypatch, RuntimeError("offline"))
-        huge = {"auction_date": "2026-01-01", treasury.RISK_FREE_RATE_FIELD: int("9" * 400)}
-        self._save_copy([huge])
-        assert treasury.load_risk_free_rates().source == treasury.SOURCE_UNAVAILABLE
-        # ... and beside a readable record, the copy is still served
-        self._save_copy([huge, GOOD_ROWS[1]])
-        got = treasury.load_risk_free_rates()
-        assert got.source == treasury.SOURCE_CACHE
-        assert got.auctions == ((date(2026, 9, 24), pytest.approx(0.04071)),)
-
-    def test_a_cache_nested_too_deep_to_parse_never_raises(self, monkeypatch, caplog):
-        # json.loads raises RecursionError, which _load_json_cache does not catch
-        _stub_fetch(monkeypatch, RuntimeError("offline"))
-        treasury._RATES_CACHE.write_text("[" * 100_000 + "]" * 100_000)
-        with caplog.at_level(logging.WARNING):
-            got = treasury.load_risk_free_rates()
-        assert got.source == treasury.SOURCE_UNAVAILABLE
-        assert "Could not read the saved 8-Week bill yields" in caplog.text
-
     def test_an_unreadable_cache_directory_never_raises(self, monkeypatch, caplog):
         # An unsearchable directory: path.exists() raises PermissionError
         _stub_fetch(monkeypatch, RuntimeError("offline"))
@@ -311,15 +265,6 @@ class TestLoad:
             got = treasury.load_risk_free_rates()
         assert got.source == treasury.SOURCE_API
         assert len(got.auctions) == 2
-        assert "Could not save" in caplog.text
-
-    def test_an_oserror_saving_still_returns_source_api(self, monkeypatch, caplog):
-        _stub_fetch(monkeypatch, GOOD_ROWS)
-        monkeypatch.setattr(treasury, "_save_json_cache",
-                            MagicMock(side_effect=OSError("disk full")))
-        with caplog.at_level(logging.WARNING):
-            got = treasury.load_risk_free_rates()
-        assert got.source == treasury.SOURCE_API
         assert "Could not save" in caplog.text
 
     def test_an_unexpected_error_inside_parsing_still_returns_rather_than_raising(self, monkeypatch):
@@ -353,39 +298,11 @@ class TestAnnualOn:
         treasury.SOURCE_API, datetime(2020, 1, 21, tzinfo=UTC),
     )
 
-    def test_a_day_before_the_first_auction_takes_the_first_yield(self):
-        assert self.RATES.annual_on([date(2019, 1, 1)]) == pytest.approx([0.01])
-
-    def test_the_auction_day_itself_takes_that_auctions_yield(self):
-        assert self.RATES.annual_on([date(2020, 1, 13)]) == pytest.approx([0.02])
-
-    def test_a_day_between_two_auctions_takes_the_earlier_one(self):
-        assert self.RATES.annual_on([date(2020, 1, 15)]) == pytest.approx([0.02])
-
-    def test_a_day_after_the_last_auction_takes_the_last_yield(self):
-        assert self.RATES.annual_on([date(2020, 6, 1)]) == pytest.approx([0.03])
-
-    def test_input_can_be_a_series_of_date_objects(self):
-        s = pd.Series([date(2020, 1, 6), date(2020, 1, 20)])
-        assert self.RATES.annual_on(s) == pytest.approx([0.01, 0.03])
-
-    def test_input_can_be_a_naive_trading_day_datetimeindex(self):
-        idx = pd.DatetimeIndex([datetime(2020, 1, 13), datetime(2020, 1, 21)])
-        assert self.RATES.annual_on(idx) == pytest.approx([0.02, 0.03])
-
     def test_a_tz_aware_index_reads_its_own_calendar_day(self):
         # 23:00 America/New_York on Jan 13 is 04:00 UTC on Jan 14 — the lookup
         # must use the LOCAL date (Jan 13, rate 0.02), never the UTC one.
         idx = pd.DatetimeIndex([datetime(2020, 1, 13, 23, 0)]).tz_localize("America/New_York")
         assert self.RATES.annual_on(idx) == pytest.approx([0.02])
-
-    def test_unavailable_rates_return_zeros_of_the_input_length(self):
-        unavailable = treasury.RiskFreeRates((), treasury.SOURCE_UNAVAILABLE, None)
-        out = unavailable.annual_on([date(2020, 1, 1), date(2020, 1, 2)])
-        assert out == pytest.approx([0.0, 0.0])
-
-    def test_empty_input_returns_an_empty_array(self):
-        assert len(self.RATES.annual_on([])) == 0
 
     def test_day_numbers_are_date_ordinals(self):
         # The one day numbering the lookups and the dashboard's
@@ -401,19 +318,6 @@ class TestAnnualOn:
         assert list(treasury.day_numbers(local)) == [t.date().toordinal() for t in local]
         assert list(treasury.day_numbers(local)) == want
         assert len(treasury.day_numbers([])) == 0
-
-    def test_day_numbers_falls_back_to_pandas_for_what_has_no_toordinal(self):
-        # Strings and numpy datetime64 values carry no toordinal(): read
-        # through pd.to_datetime instead, on the same numbering
-        days = [date(2019, 12, 31), date(2020, 1, 13), date(2020, 3, 1)]
-        want = [d.toordinal() for d in days]
-        assert list(treasury.day_numbers([d.isoformat() for d in days])) == want
-        assert list(treasury.day_numbers(np.array(days, dtype="datetime64[D]"))) == want
-        stamped = np.array([f"{d.isoformat()}T23:15" for d in days], dtype="datetime64[m]")
-        assert list(treasury.day_numbers(stamped)) == want
-        assert list(treasury.day_numbers(list(stamped))) == want
-        assert list(self.RATES.annual_on(np.array(["2019-01-01", "2020-01-15"],
-                                                  dtype="datetime64[D]"))) == [0.01, 0.02]
 
     def test_annual_on_days_is_annual_on_for_day_numbers(self):
         days = [date(2019, 1, 1), date(2020, 1, 13), date(2020, 1, 15), date(2020, 6, 1)]

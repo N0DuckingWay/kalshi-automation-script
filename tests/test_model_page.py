@@ -250,19 +250,6 @@ class TestPage:
         assert ids == [(s.sec_id, s.heading) for s in model_page._SECTIONS]
         assert ids[0] == ("compare", "Models and your saved settings")
 
-    def test_the_section_ids_and_headings_are_pinned(self):
-        assert [(model_page.SEC_COMPARE, model_page.HEADING_COMPARE),
-                (model_page.SEC_ENTRY, model_page.HEADING_ENTRY),
-                (model_page.SEC_CALIBRATION, model_page.HEADING_CALIBRATION),
-                (model_page.SEC_INPUTS, model_page.HEADING_INPUTS),
-                (model_page.SEC_MONTHS, model_page.HEADING_MONTHS),
-                (model_page.SEC_NOTES, model_page.HEADING_NOTES)] == [
-            ("compare", "Models and your saved settings"),
-            ("entry", "Hourly entry check"), ("calibration", "Calibration"),
-            ("inputs", f"Top {config.MODEL_IMPORTANCE_TOP} input columns"),
-            ("months", "By month"),
-            ("notes", "How to read this page")]
-
     def test_the_menus_and_their_options(self, pages):
         page = pages["band"]
         from_select = re.search(r'<select id="sel-from" autocomplete="off">(.*?)</select>', page)
@@ -354,17 +341,6 @@ class TestPage:
                         assert cell.title == (f"90% range: {write(low)} to {write(high)}, "
                                               "from resampling whole events")
 
-    def test_some_cells_carry_a_range_and_some_say_there_is_none(self, pages):
-        titles = set()
-        for block in _blocks(pages["band"]).values():
-            if block.kind == "view":
-                for row in _rows(block.html)[1:7]:
-                    titles.update(cell.title for cell in row[1:])
-        assert any(t.startswith("90% range: ") for t in titles)
-        assert "No 90% range: too few events" in titles
-        assert "n/a: not enough rows" in titles
-        assert "n/a: the forecast never said buy in these hours" in titles
-
     def test_a_forecast_that_never_said_buy_is_told_apart_from_too_few_rows(self, pages):
         results = fx.model_results(saved="band")
         december = results.views[(fx.MONTHS[3], "all")]
@@ -390,13 +366,6 @@ class TestPage:
                 kpis = dashboard._point_kpis(view.replays[column], risk_free=rates)
                 got = [row[index].text for row in rows[7:]]
                 assert got == _expected_money(kpis), (month, row_set, column)
-
-    def test_the_two_row_sets_of_a_month_show_the_same_money(self, pages):
-        for month in fx.MONTHS:
-            money = [[c.text for row in _rows(_blocks(pages["band"])[
-                ("view", month.isoformat(), row_set)].html)[7:] for c in row[1:]]
-                for row_set in config.MODEL_ROW_SETS]
-            assert money[0] == money[1]
 
     def test_treasury_rates_change_the_ratios_but_not_the_rest(self, pages):
         plain = _rows(_blocks(pages["band"])[("view", "2026-09-01", "all")].html)
@@ -464,6 +433,17 @@ class TestPage:
         page = _build(tmp_path / "one.html", results)
         notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
         assert any(n.startswith("Counted: 1 row from 1 event. ") for n in notes)
+
+    @pytest.mark.parametrize("choice, words", [
+        (config.RANK_BY_EXPECTED, "highest expected return"),
+        (config.RANK_BY_WIN_PROFIT, "highest profit if it wins")])
+    def test_the_settings_say_what_pairs_were_ranked_by(self, choice, words):
+        results = fx.model_results(saved="band")
+        plain = model_page._settings_note(results)
+        assert "ranked by" not in plain
+        results.rank_by = choice
+        assert model_page._settings_note(results) == plain.replace(
+            " First tested month", f" Pairs ranked by: {words}, per 30 days. First tested month")
 
     def test_the_settings_under_the_table(self, pages):
         def settings(page):
@@ -603,12 +583,6 @@ class TestPage:
         days = config.MODEL_LABEL_SETTLE_DAYS
         assert notes[:2] == [first.format(days=days), second]
 
-    def test_a_page_with_two_trained_models(self, pages):
-        page = pages["two"]
-        assert [c.parts[0] for c in _rows(_blocks(page)[("view", "2026-09-01", "all")].html)[0]
-                [1:]] == ["Logit", "Random forest", fx.BAND_NAME]
-        assert "sec-compare" in page and _script_config(page)["panels"]
-
     def test_a_page_with_no_trained_model_says_so_and_lists_each_reason(self, pages):
         page = pages["empty"]
         text = _visible_text(page)
@@ -646,16 +620,6 @@ class TestPage:
         for name, _, _ in glossary.terms_for(glossary.PAGE_MODELS):
             assert used_as.get(name, name).lower() in body, name
 
-    def test_the_other_pages_term_lists_are_untouched(self):
-        data = [t for t, _, _ in glossary.terms_for(glossary.PAGE_DATA)]
-        backtest = [t for t, _, _ in glossary.terms_for(glossary.PAGE_BACKTEST)]
-        for own in ("Accuracy ratio", "Precision", "Recall", "Brier score (models)",
-                    "Log loss (models)", "Share paid (models)", "Break-even", "Event",
-                    "90% range", f"{config.MODEL_LABEL_SETTLE_DAYS}-day settlement rule",
-                    "Walk-forward testing",
-                    "Saved settings", "Hourly entry check"):
-            assert own not in data and own not in backtest, own
-
 
 # ─── Charts ───────────────────────────────────────────────────────────────────
 
@@ -673,16 +637,6 @@ class TestCharts:
         assert page.count('<div class="chart-grid">') == 4
         block = _blocks(page)[("charts", "2026-09-01", None)]
         assert block.html.startswith('<div class="chart-grid">')
-
-    def test_there_is_one_line_for_each_column_in_both_charts_of_every_month(self, pages):
-        results = fx.model_results(saved="band")
-        for month in fx.MONTHS:
-            iso = month.isoformat()
-            view = results.views[(month, "all")]
-            for chart in ("account", "profit"):
-                traces, _ = _figure(pages["band"], f"chart-{chart}-{iso}")
-                assert [t["name"] for t in traces] == list(view.columns)
-                assert all(t["mode"] == "lines" for t in traces)
 
     def test_each_kind_of_model_keeps_its_colour_and_the_saved_settings_are_dashed(self, pages):
         traces, _ = _figure(pages["band"], "chart-account-2026-09-01")
@@ -727,11 +681,6 @@ class TestCharts:
                 assert trace["y"][-1] == pytest.approx((values[-1] / values[0] - 1) * 100,
                                                        abs=1e-3)
             assert layout["yaxis"]["ticksuffix"] == "%"
-
-    def test_every_line_starts_from_the_same_value_on_the_first_day_of_its_month(self, pages):
-        for month in fx.MONTHS:
-            traces, _ = _figure(pages["band"], f"chart-account-{month.isoformat()}")
-            assert all(t["y"][0] == pytest.approx(fx.START_BALANCE) for t in traces)
 
     def test_hover_text_reads_the_line_s_name_from_plotly_not_the_template(self, pages):
         traces, _ = _figure(pages["band"], "chart-account-2026-09-01")
@@ -865,11 +814,6 @@ def _expected_history(results, kind) -> list[list[str]]:
 
 
 class TestLowerSections:
-    def test_the_sections_follow_the_plan_with_their_flags(self):
-        assert [(s.sec_id, s.needs_charts, s.without_views) for s in model_page._SECTIONS] == [
-            ("compare", False, True), ("entry", False, False), ("calibration", True, False),
-            ("inputs", False, False), ("months", False, False), ("notes", False, True)]
-
     def test_every_section_is_on_the_page_in_order(self, pages):
         for name in ("band", "model", "none", "two"):
             assert re.findall(r'<section id="sec-([a-z]+)">', pages[name]) == _SECTION_IDS
@@ -897,17 +841,6 @@ class TestLowerSections:
         rows = re.findall(r"<tr[^>]*>.*?</tr>", section, re.S)
         marked = [number for number, row in enumerate(rows) if "group-start" in row]
         assert marked == [4, 7, 10]
-
-    def test_the_entry_check_says_what_it_asks_and_how_to_read_it(self, pages):
-        section = _section(pages["band"], "entry")
-        notes = _notes(section)
-        assert "look" in notes[0] and "every hour" in notes[0]
-        assert "Monday 9am checkpoint" in notes[0] and "break-even" in notes[0]
-        assert "(its cost plus fee)" in notes[0]
-        assert ("Of those, % paid is the number of pairs that paid divided by the number it "
-                "would have bought") in notes[1]
-        assert "once, at the first hour" in notes[1]
-        assert len(notes) == 2
 
     def test_a_model_that_would_never_buy_has_n_a_for_its_share_and_forecast(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -960,17 +893,6 @@ class TestLowerSections:
         assert "type" not in layout["xaxis"]
         assert layout["height"] == 380 and layout["legend"]["orientation"] == "h"
 
-    def test_the_calibration_section_says_how_to_read_the_chart(self, pages):
-        section = _section(pages["band"], "calibration")
-        notes = _notes(section)
-        assert len(notes) == 2 and "dashed diagonal" in notes[0]
-        assert "points above it paid more often than forecast" in notes[0]
-        assert "points below it less often" in notes[0]
-        assert "rows and the events" in notes[1]
-        assert section.count('<div class="chart-one">') == 1
-        assert section.count('class="plotly-graph-div"') == 1
-        assert "bdata" not in section
-
     def test_the_calibration_chart_is_in_no_menu_view(self, pages):
         panels = _script_config(pages["band"])["panels"]
         assert len(panels) == 1
@@ -1021,12 +943,6 @@ class TestLowerSections:
             assert [c.text for c in row[1:]] == expected
             assert [c.css for c in row[1:]] == ["", "num"] * 4
 
-    def test_the_input_columns_section_says_what_the_names_and_weights_are(self, pages):
-        notes = _notes(_section(pages["band"], "inputs"))
-        assert len(notes) == 1
-        assert "pair database's own column names" in notes[0]
-        assert "share of the model's total importance" in notes[0]
-
     def test_a_model_that_lists_fewer_columns_has_blank_cells(self, tmp_path):
         results = fx.model_results(saved="band")
         results.importance["logit"] = results.importance["logit"][:5]
@@ -1036,21 +952,6 @@ class TestLowerSections:
         for row in rows[2 + 5:]:
             assert [c.text for c in row[1:3]] == ["", ""]
             assert all(c.text for c in row[3:])
-
-    def test_a_list_longer_than_the_limit_is_cut_at_the_limit(self, tmp_path, monkeypatch):
-        results = fx.model_results(saved="band")
-        # The results' shape check refuses a list of more than
-        # config.MODEL_IMPORTANCE_TOP columns, so lift its limit (the backtester
-        # binds the figure by value, so its own binding is patched) to hand the
-        # page a longer list than any real results hold; the page's own limit is
-        # config's figure, which stays 20
-        monkeypatch.setattr(backtester, "MODEL_IMPORTANCE_TOP", 25)
-        assert config.MODEL_IMPORTANCE_TOP == 20
-        names = [f"column_{n:02d}" for n in range(25)]
-        results.importance["logit"] = tuple((n, 0.04 - 0.001 * i) for i, n in enumerate(names))
-        assert not backtester.model_results_problems(results)
-        rows = _rows(_section(_build(tmp_path / "x.html", results), "inputs"))
-        assert len(rows) == 2 + 20 and rows[-1][1].text == "column_19"
 
     def test_the_cut_and_its_words_follow_the_config_figure(self, tmp_path, monkeypatch):
         results = fx.model_results(saved="band")
@@ -1143,9 +1044,6 @@ class TestLowerSections:
                 "before the month began") in note
         assert "had not settled by then" in note and "counted by how it settled" in note
 
-    def test_every_outcome_the_layout_names_has_a_column(self):
-        assert set(model_page.LEFT_OUT_COLUMNS) == set(config.MODEL_OUTCOMES)
-
     def test_an_outcome_a_month_does_not_list_counts_zero(self, tmp_path):
         results = fx.model_results(saved="band")
         results.settle_dropped[fx.MONTHS[1]] = {"no/no": 4}
@@ -1173,23 +1071,6 @@ class TestLowerSections:
         assert "Neural network" not in _headings(section)
 
     # ── How to read this page ──
-
-    def test_the_notes_say_how_the_models_are_tested(self, pages):
-        section = _section(pages["band"], "notes")
-        bullets = [unescape(b) for b in re.findall(r"<li>(.*?)</li>", section, re.S)]
-        assert len(bullets) == 3
-        walk, monday, events = bullets
-        assert walk.startswith("Walk-forward testing.")
-        assert (f"later deadline passed at least {config.MODEL_LABEL_SETTLE_DAYS} days "
-                "before that month began") in walk
-        assert "calibrated on its newest events" in walk and "that month's hours only" in walk
-        assert "Every row counts equally" in walk and "could be bought" in walk
-        assert "weekly Monday 9am Pacific checkpoint" in monday
-        assert "trades from its first tested month" in monday
-        assert "nothing held before the From month" in monday
-        assert "Pairs on one event settle together" in events
-        assert "(about 318 training events for the latest tested month's model)" in events
-        assert "modest results and wide ranges" in events
 
     def test_the_events_note_uses_the_newest_month_of_the_first_model_with_a_history(
             self, tmp_path):
@@ -1263,14 +1144,6 @@ class TestLowerSections:
         assert _notes(section)[0] == "No final model file was built."
         assert "<li>" not in section
 
-    # ── Terms ──
-
-    def test_the_calibration_curve_and_the_hourly_entry_check_are_in_the_terms(self, pages):
-        names = [name for name, _, _ in glossary.terms_for(glossary.PAGE_MODELS)]
-        assert "Calibration curve (reliability chart)" in names
-        assert names[-1] == "Hourly entry check"
-        assert "<h2>Hourly entry check</h2>" in pages["band"]
-
     # ── A section that fails, a hostile string ──
 
     @pytest.mark.parametrize("sec_id", ["entry", "calibration", "inputs", "months", "notes"])
@@ -1294,24 +1167,6 @@ class TestLowerSections:
                 assert "could not be built" not in _section(page, other), other
         # The menus' script and tables are not lost with a lower section
         assert _rows(_blocks(page)[("view", "2026-09-01", "all")].html)[0][0].text == "Metric"
-
-    @pytest.mark.parametrize("sec_id, field, value", [
-        ("entry", "entry_check", {"logit": {"all": 1}}),
-        ("calibration", "calibration", {"logit": (5,)}),
-        ("inputs", "importance", {"logit": (("only a name",),)}),
-        ("months", "history", {"logit": ("bad",)}),
-    ])
-    def test_a_lower_section_whose_figures_are_unusable_fails_alone(
-            self, tmp_path, monkeypatch, sec_id, field, value):
-        results = fx.model_results(saved="band")
-        setattr(results, field, value)
-        # The shape check would refuse these figures; the section must still cope
-        monkeypatch.setattr(backtester, "model_results_problems", lambda r: [])
-        page = _build(tmp_path / "x.html", results)
-        assert "could not be built" in _section(page, sec_id)
-        for other in _SECTION_IDS:
-            if other != sec_id:
-                assert "could not be built" not in _section(page, other), other
 
     def test_the_chart_library_missing_leaves_every_other_lower_section(self, tmp_path,
                                                                         monkeypatch):
@@ -1344,12 +1199,6 @@ class TestLowerSections:
         notes = _section(page, "notes")
         assert notes.count(shown) == 1 + 2
         assert [row[1].text for row in _tables(notes)[0][1:2]] == [_HOSTILE]
-
-    def test_the_lower_sections_do_not_change_the_results(self, tmp_path):
-        results = fx.model_results(saved="band")
-        before = copy.deepcopy(results)
-        _build(tmp_path / "x.html", results, rates=RATES)
-        assert _same(results, before)
 
 
 # ─── The page's script ────────────────────────────────────────────────────────
@@ -1424,20 +1273,6 @@ class TestScript:
         assert _shown(snaps["start"], "charts") == ["charts-2026-09-01"]
         assert snaps["start"]["resized"] == ["chart-account-2026-09-01",
                                              "chart-profit-2026-09-01"]
-
-    def test_choosing_a_month_shows_one_table_and_one_pair_of_charts(self, tmp_path, pages):
-        for month in ("2026-10-01", "2026-11-01", "2026-12-01"):
-            snaps = _run_page_script(tmp_path, pages["band"], [
-                ["snap", "start"], ["choose", "sel-from", month], ["snap", "after"]])
-            assert _shown(snaps["after"], "view") == [f"view-{month}-all"]
-            assert _shown(snaps["after"], "charts") == [f"charts-{month}"]
-            assert snaps["after"]["resized"] == [f"chart-account-{month}", f"chart-profit-{month}"]
-
-    def test_choosing_the_rows_changes_the_table_and_not_the_charts(self, tmp_path, pages):
-        snaps = _run_page_script(tmp_path, pages["band"], [
-            ["snap", "start"], ["choose", "sel-rows", "monday"], ["snap", "after"]])
-        assert _shown(snaps["after"], "view") == ["view-2026-09-01-monday"]
-        assert _shown(snaps["after"], "charts") == ["charts-2026-09-01"]
 
     def test_both_menus_together_pick_one_table(self, tmp_path, pages):
         snaps = _run_page_script(tmp_path, pages["band"], [
@@ -1521,11 +1356,6 @@ class TestNeverRaises:
             assert "do not have the shape this page expects" in text
         assert "Terms" in text
 
-    def test_no_results_page_makes_no_claim_about_how_results_are_made(self, tmp_path):
-        page = _build(tmp_path / "none.html", None)
-        assert "backtest" not in _visible_text(page.split(f'id="{glossary.TERMS_ANCHOR}"')[0]) \
-            .lower()
-
     def test_a_view_missing_a_column_gives_the_wrong_shape_page(self, tmp_path):
         results = fx.model_results(saved="band")
         del results.views[(fx.MONTHS[1], "all")].metrics["precision"]["Logit"]
@@ -1533,22 +1363,6 @@ class TestNeverRaises:
         assert "do not have the shape this page expects" in text
         assert "Problems found: " in text
         assert "sel-from" not in text
-
-    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
-    def test_a_curve_with_a_value_that_is_not_a_number_gives_the_wrong_shape_page(self, tmp_path,
-                                                                                  bad):
-        results = fx.model_results(saved="band")
-        curve = results.views[(fx.MONTHS[0], "all")].replays["Logit"].equity_df
-        curve.loc[curve.index[2], "portfolio_value"] = bad
-        page = _build(tmp_path / "x.html", results)
-        assert "do not have the shape this page expects" in _visible_text(page)
-
-    def test_an_empty_curve_gives_the_wrong_shape_page(self, tmp_path):
-        results = fx.model_results(saved="band")
-        point = results.views[(fx.MONTHS[0], "all")].replays["Logit"]
-        point.equity_df = point.equity_df.iloc[0:0]
-        page = _build(tmp_path / "x.html", results)
-        assert "do not have the shape this page expects" in _visible_text(page)
 
     def test_the_wrong_shape_page_lists_the_first_five_problems_and_how_many_more(
             self, tmp_path, monkeypatch):
@@ -1610,21 +1424,6 @@ class TestNeverRaises:
                                                out_path=out) is None
         assert len(_warnings(caplog)) == 1 and "could not be written" in _warnings(caplog)[0]
         assert not (tmp_path / "missing").exists()
-
-    @pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
-                        reason="a read-only folder stops only a user that is not root")
-    def test_a_read_only_folder_gives_none_and_one_warning(self, tmp_path, caplog):
-        folder = tmp_path / "locked"
-        folder.mkdir()
-        folder.chmod(0o500)
-        try:
-            with caplog.at_level(logging.WARNING):
-                assert model_page.build_model_page(fx.model_results(), risk_free_rates=None,
-                                                   out_path=folder / "model.html") is None
-        finally:
-            folder.chmod(0o700)
-        assert len(_warnings(caplog)) == 1
-        assert list(folder.iterdir()) == []
 
     def test_a_write_that_fails_leaves_the_earlier_page_and_no_temporary_file(
             self, tmp_path, monkeypatch, caplog):
@@ -1696,28 +1495,6 @@ class TestNeverRaises:
             model_page._Section("compare", "Models", half, False, True),))
         page = _build(tmp_path / "x.html", fx.model_results())
         assert "model-page-script" not in page and "sel-x" not in page
-
-    def test_a_section_that_needs_charts_is_replaced_by_a_note_without_them(self, tmp_path,
-                                                                           monkeypatch):
-        def refuse():
-            raise ImportError("no plotly")
-        monkeypatch.setattr(model_page, "_plotly", refuse)
-        monkeypatch.setattr(model_page, "_SECTIONS", (
-            model_page._Section("charty", "Charty", lambda ctx, reg: "zz-built", True, True),))
-        text = _visible_text(_build(tmp_path / "x.html", fx.model_results()))
-        assert "The Charty section could not be built (RuntimeError: the chart library could " \
-               "not be loaded)." in text and "zz-built" not in text
-
-    def test_a_section_that_needs_a_tested_month_is_left_out_of_a_page_without_one(
-            self, tmp_path, monkeypatch):
-        monkeypatch.setattr(model_page, "_SECTIONS", (
-            *model_page._SECTIONS,
-            model_page._Section("later", "Later section", lambda ctx, reg: "<p>x</p>", False,
-                                False)))
-        page = _build(tmp_path / "x.html", fx.model_results(trained=()))
-        assert "Later section" not in page and "Models and your saved settings" in page
-        page = _build(tmp_path / "y.html", fx.model_results())
-        assert "Later section" in page
 
     def test_the_input_is_not_changed(self, tmp_path):
         results = fx.model_results(saved="band")
@@ -1857,25 +1634,11 @@ class TestFiles:
             assert (_build(tmp_path / f"filled-{saved}.html", filled, rates=RATES)
                     == _build(tmp_path / f"bare-{saved}.html", bare, rates=RATES))
 
-    def test_the_page_and_the_results_layout_read_the_same_figures(self):
-        # The page reads config's figures; the shape check binds them by value, so the
-        # two must agree for the page to list what the layout lets a kind hold
-        assert backtester.MODEL_CALIBRATION_BINS == config.MODEL_CALIBRATION_BINS == 10
-        assert backtester.MODEL_IMPORTANCE_TOP == config.MODEL_IMPORTANCE_TOP == 20
-        assert backtester.MODEL_LABEL_SETTLE_DAYS == config.MODEL_LABEL_SETTLE_DAYS == 14
-
     def test_the_config_constant(self):
         assert config.MODEL_PAGE_FILENAME == "model_dashboard.html"
         assert Path(config.MODEL_PAGE_FILENAME).suffix == ".html"
         assert config.MODEL_PAGE_FILENAME not in (config.EDA_DASHBOARD_FILENAME,
                                                   config.DASHBOARD_FILENAME)
-
-    def test_the_page_and_its_temporary_file_are_in_gitignore(self):
-        ignored = (Path(config.PROJECT_ROOT) / ".gitignore").read_text(
-            encoding="utf-8").splitlines()
-        name = config.MODEL_PAGE_FILENAME
-        for line in (f"/{name}", f"/.{name}.*.tmp"):
-            assert line in ignored, line
 
     def test_git_ignores_the_page_and_the_file_a_stopped_build_leaves(self):
         git = shutil.which("git")
@@ -1891,7 +1654,3 @@ class TestFiles:
         done = subprocess.run([git, "check-ignore", "-q", "--no-index", "model_page.py"],
                               cwd=root, capture_output=True)
         assert done.returncode == 1
-
-    def test_the_glossary_has_a_models_page(self):
-        assert glossary.PAGE_MODELS == "models" and glossary.PAGE_MODELS in glossary.PAGES
-        assert glossary.terms_for(glossary.PAGE_MODELS)

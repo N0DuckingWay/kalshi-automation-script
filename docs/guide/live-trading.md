@@ -323,7 +323,7 @@ the page's address: every save and every run still goes through that page's
 own buttons and every check its server makes.
 
 The page opens on the live defaults in force, exactly as saved, so it reads
-"0 of 15 settings change" and its three buttons act on the saved defaults.
+"0 of 17 settings change" and its three buttons act on the saved defaults.
 With none in force it proposes something else: for a file an older version
 saved, that file's values in their new form; with none saved, the seed
 values. Then every one of the 15 settings reads as a change, Dry run waits
@@ -333,7 +333,9 @@ twice or in two letter cases, more than 400 names: only a hand-edited file
 holds one) get a page with no buttons that says why and links to the seed
 values.
 
-- **The dropdown bar** at its top carries the backtest bar's sixteen
+- **The dropdown bar** at its top carries two settings of its own, Pair
+  choice and K by days (both off until saved on; see
+  `docs/claude/known-gotchas/pair-choice-and-k-by-days.md`), and the backtest bar's sixteen
   settings, in its order and words: Model based trading, Model,
   Per-category k, Spread band, Tier floors,
   k, Size cap, Skip if closing within, Rebalance, Min. price movement,
@@ -385,10 +387,10 @@ values.
   table is offered only when saving it would be accepted, and a grey note
   says why one is missing. At Yes each pair is sized, added to and trimmed
   at the k of its own Kalshi category and mid-spread band, and the bar
-  shows the eight settings the table holds fixed at their fixed values
-  alone (Spread band 0-1, Tier floors off, Skip if closing within off,
-  Min. price movement any, Sell off, Min. days to maturity any, nothing
-  excluded), and k, Size cap and Wait after a trade at their own values (k is
+  shows the nine settings the table holds fixed at their fixed values
+  alone (K by days off, Spread band 0-1, Tier floors off, Skip if closing
+  within off, Min. price movement any, Sell off, Min. days to maturity any,
+  nothing excluded), and k, Size cap and Wait after a trade at their own values (k is
   unused; the size cap still caps each trade, and the wait still holds back
   each rebalance); Rebalance and Rebalance until stay free. Picking
   No offers every choice again, the held settings keeping their fixed
@@ -556,7 +558,7 @@ Trading tab:
   [Confirm and save] ─► save if changed ─► /saved        │
   [Confirm and trade] ─► save if changed, read back ─────┴─► start the run ─► Run tab = /runs/<id>
 
-start the run = python -m kalshi_betting.main --mode prod <all fifteen toggles as flags>
+start the run = python -m kalshi_betting.main --mode prod <all seventeen toggles as flags>
                 --result-file live_runs/<id>/result.json [--dry-run]
                 (its own session, from this checkout; everything it prints → live_runs/<id>/output.log)
 /runs/<id>    = reloads every 2 s while it runs, then the outcome: trades completed, a dry
@@ -748,7 +750,7 @@ A live run rebalances the pairs the account holds only when `rebalance` is saved
 1. **Save the live defaults with rebalancing off.** The seed values turn Rebalance yes, so do not start with `./start_dashboard.sh --seed`. Start the defaults server (`./start_dashboard.sh`) and open `http://127.0.0.1:8765/confirm?tier_floors=off&spread_min=0.0&spread_max=0.5&k=0.8&size_cap=0.1&rebalance=off` (with no file saved, the dashboard's Trading tab opens on the seed values, and choosing Rebalance no in its dropdown bar proposes the same). Review the table, click Confirm and save, and check that the page it lands on (`/saved`) names that checkout's `live_defaults.json`. The link carries no `source` note on purpose: the seed's note may label only the seed values themselves, and the server refuses it on any others. From then on every live run, the scheduled ones included, trades these values and neither adds to nor trims a held pair. The seed caps each trade at 10% of the portfolio value; a `main.py` flag still overrides any toggle for one run. A checkout whose saved defaults already read rebalancing as off (a file that leaves the key out) starts at step 2; one whose file an older version saved (every file saved before the same-title cap was removed) saves it again first (see [Save the live defaults](#save-the-live-defaults-do-this-first-after-upgrading)).
 2. **Verify the sale orders.** Run the probe's `yes-close` step on a liquid, cheap market the account holds nothing on, exactly as for [live selling](#turn-on-live-selling): a trim sends the same two order shapes (the reduce-only ask that sells a held YES and the reduce-only YES bid that sells a held NO), and `yes-close` is the step that sends the first of them.
 3. **Dry-run the rule.** `python3 -m kalshi_betting.main --mode prod --dry-run --rebalance` sends no orders and saves nothing (add `--min-price-move 10` to also ask for a 10c price move, up or down, since the pair last traded, before an add-on or a trim). This is the first time a trading run reads Kalshi's lists of the account's fills and of the orders resting on it. In `kalshi_arb.log` check: the `Sizing on portfolio value $X = cash $Y + open positions $Z` line, which must show the open positions as a dollar figure (not `not read`), with no `Kalshi's value of the open positions (…) is not used` WARNING after it (either means the run adds to no held pair and trims nothing, and says so: `Not adding to held pairs this run: …`, `Not trimming this run: …`); each `Held pair to add to: …` line (and each `Held market to add to (its partner has paid out): …` line, the same way, for its one market): its `cost $C (fees $F)` against that pair's fills in the Kalshi UI (count × price plus fees for the cost, the fees alone for `$F`, both legs together), and its `worth $W at today's prices` against the asks the Kalshi UI shows (count × the ask of the side held, both legs together); each `Add-on check: … -> may add` line (the day the pair last traded and, with a minimum, its price then and now, against the Kalshi UI) and each `Not adding to …: <reason>` line, which holds that pair back this run, then `Held pairs that may be added to this run: N of M`; the `Resting orders on the account: N` line (a run trims nothing while N is above 0, since Kalshi holds the cash of a resting order outside both its balance and its value of the open positions, so cancel a resting order of your own before a run that should trim; a `Not trimming this run: the account's resting orders could not be read, …` WARNING on every run means `GET /portfolio/orders` no longer answers, and trimming stays off); the `Fills read: N on M market(s), <oldest day> to <newest day> (UTC)` line (it can appear twice, read once for the trims and once for the add-ons; does the list reach back as far as the account's history? it must reach back the 7 days of the wait, or nothing is trimmed or added to; and with a minimum set, a pair whose last fill is older than the list's first day is neither trimmed nor added to until it trades again, since its price then cannot be read: if the list starts after many of your purchases, a minimum leaves those pairs as they are); the `Kelly trim sizes on …` line (how far apart are Kalshi's value of the open positions and what the held markets fetch at this run's bids?); and each `Kelly trim check: …` line against the Kalshi UI (the pair's kind; the day it last traded; `$V a pair at the best bids`, what one contract pair fetches after the fee, which is the two held sides' best bids added, less the fee, so it is below the bids the Kalshi UI shows; and, with a minimum, its price then and now; a pair with no fill listed says so instead; a lone leg's line names its paid-out partner, `(alone: YES <ticker> paid out $0)`, priced `a contract` (its one bid less the fee), so check that market's settlement, side and count in the Kalshi UI), then `Pairs to trim this run: N of M` (and `Lone legs to trim this run (partner paid out): N of M` when a lone leg was looked at) and a `[DRY RUN] Would sell …` line per trim. A `-> sell` verdict stands only when `Pairs to trim this run` counts it: a `Not trimming any held pair this run, including any marked '-> sell' above: …` WARNING cancels every trim of the run. If the value is missing or refused, a cost or its fees are wrong, a pair's kind, last-trade day or prices are wrong, or the trims would sell more at once than you want (the `+$Y` on the `Dry run: sizing as if the sales filled — cash $X (+$Y)` line), stop here and leave rebalancing off.
-4. **Save the setting.** Run `./start_dashboard.sh --seed` and click Confirm and save (after step 1 the page shows 1 of 15 settings change; it also sets every other toggle to the seed's), or open the step 1 link with `rebalance=on` in place of `rebalance=off` (add `&min_price_move=0.1` for a 10c minimum). Or, in the dashboard's Trading tab, choose Rebalance yes and then the Min. price movement you want (and the "Rebalance until" choice) in its dropdown bar; the page shows the change, and Confirm and save saves it. That bar sends every setting as it shows it, so a saved sell level and the rest stay as they are. Or choose them on the Backtest tab's filter bar of a page built with the Rebalance view (a page built before the Trading tab does not follow it: rebuild it with `python3 -m kalshi_betting.backtest --start-date <its start>`), which the Trading tab follows: the bar sends `rebalance` and `min_price_move` together (from a page with the "Rebalance until" choices, with `rebalance_min_days_to_maturity` beside them: `0`, no days limit, at "maturity"), and from a page with the Sell view it also sends no selling (Rebalance yes shuts Sell), which turns a saved sell level off; to keep one, choose on the Trading tab or use the link instead. The Trading tab keeps its excluded categories and tags unless a box of the bar's Exclude menus is ticked or unticked. Or open `/confirm?tier_floors=…&spread_min=…&spread_max=…&k=…&size_cap=…&rebalance=on` (and `&min_price_move=0.1`) with the five required fields set to the values you want kept (and `exclude_category` and `exclude_tag` when a filter is saved: a link without them proposes nothing excluded); it names no sell level, so the saved one is kept. Check that the next run's `Live settings:` line reads `rebalance yes | min price movement any` (or the minimum chosen, `min price movement 10c`).
+4. **Save the setting.** Run `./start_dashboard.sh --seed` and click Confirm and save (after step 1 the page shows 1 of 17 settings change; it also sets every other toggle to the seed's), or open the step 1 link with `rebalance=on` in place of `rebalance=off` (add `&min_price_move=0.1` for a 10c minimum). Or, in the dashboard's Trading tab, choose Rebalance yes and then the Min. price movement you want (and the "Rebalance until" choice) in its dropdown bar; the page shows the change, and Confirm and save saves it. That bar sends every setting as it shows it, so a saved sell level and the rest stay as they are. Or choose them on the Backtest tab's filter bar of a page built with the Rebalance view (a page built before the Trading tab does not follow it: rebuild it with `python3 -m kalshi_betting.backtest --start-date <its start>`), which the Trading tab follows: the bar sends `rebalance` and `min_price_move` together (from a page with the "Rebalance until" choices, with `rebalance_min_days_to_maturity` beside them: `0`, no days limit, at "maturity"), and from a page with the Sell view it also sends no selling (Rebalance yes shuts Sell), which turns a saved sell level off; to keep one, choose on the Trading tab or use the link instead. The Trading tab keeps its excluded categories and tags unless a box of the bar's Exclude menus is ticked or unticked. Or open `/confirm?tier_floors=…&spread_min=…&spread_max=…&k=…&size_cap=…&rebalance=on` (and `&min_price_move=0.1`) with the five required fields set to the values you want kept (and `exclude_category` and `exclude_tag` when a filter is saved: a link without them proposes nothing excluded); it names no sell level, so the saved one is kept. Check that the next run's `Live settings:` line reads `rebalance yes | min price movement any` (or the minimum chosen, `min price movement 10c`).
 5. **Watch the first live trim.** Read its orders' lines in `kalshi_arb.log` (a pair's two; a lone leg's one). For a pair, a refused NO close shows as `Sale order on <ticker> raised…` on the NO market, then either `Not sold '…': … nothing sent on …` (the NO went first, and nothing was sold) or a `SALE LEFT A PAIR UNBALANCED` CRITICAL (the NO went second; the trade log and the run page call it `unbalanced`). A lone leg's refused order logs `Not sold '…': …` alone (it has one order, so it can never end `unbalanced`). Either way, save rebalancing off until it is understood. A `Kalshi's value of the open positions (…) is not used: this run's sales sold, or may have sold, contracts, yet it is not below …` WARNING after a small trim is expected: that run sizes its buys on the cash alone and adds to nothing. Then run a dry run with `--rebalance` and compare the trimmed pair's `Held pair to add to: … cost $C (fees $F)` line with the Kalshi UI, to learn how Kalshi restates a pair's cost and fees after a part sale.
 
 **To turn it off**, choose Rebalance no in the dashboard's Trading tab (or on the Backtest tab's filter bar of a page that shows it) and click Confirm and save, or open `/confirm?tier_floors=…&spread_min=…&spread_max=…&k=…&size_cap=…&rebalance=off&min_price_move=off` with the five required fields set to the values you want kept (and `exclude_category` and `exclude_tag` when a filter is saved): both fields, since a saved minimum kept with rebalancing off is refused (`--no-rebalance` turns rebalancing off for one run and clears the minimum too). Do this before going back to code from before Rebalance: that code refuses a saved file holding `rebalance` (one saved with Rebalance yes), so every live run, the scheduled ones included, would exit 2 until the defaults were saved again there.
@@ -760,7 +762,7 @@ python3 -m kalshi_betting.model_lab --show-pins                                 
 python3 -m kalshi_betting.main --mode prod --dry-run --model '<the pin JSON>'         # step 3 (no orders)
 ```
 
-A live run sizes, adds to and trims each pair at a trained model's chance of paying, in place of `k`, only when a model is saved under Model based trading (or `--model` is given for one run). The seed saves none. Once a model is saved, every real-money run trades with that one file, the scheduled runs included, until model mode is saved off. Model mode also holds six settings at fixed values (tier floors off, spread band 0–1, no sell level or minimum of days, "Skip if closing within" off, per-category k off), and one trade can reach your whole size cap, since a model's chance has no ceiling the way a fixed `k` has. Turn it on in this order:
+A live run sizes, adds to and trims each pair at a trained model's chance of paying, in place of `k`, only when a model is saved under Model based trading (or `--model` is given for one run). The seed saves none. Once a model is saved, every real-money run trades with that one file, the scheduled runs included, until model mode is saved off. Model mode also holds seven settings at fixed values (tier floors off, spread band 0–1, no sell level or minimum of days, "Skip if closing within" off, per-category k off, K by days off), and one trade can reach your whole size cap, since a model's chance has no ceiling the way a fixed `k` has. Turn it on in this order:
 
 1. **Check the model files.** `python3 -m kalshi_betting.model_lab --show-pins` prints, for each kind of model (logit, random forest, XGBoost, neural network), the newest file that passes the model file checks, as a ready `--model='…'` argument. A full backtest trains the models (or `python3 -m kalshi_betting.model_lab`). Training adds new files and never removes old ones, so a saved model stays usable after the next backtest.
 2. **Compare it with the saved settings.** On the dashboard's Models tab, read how each kind scored when tested month by month. On the Backtest tab's filter bar, choose Model based trading Yes and the kind, at the size cap and rebalancing you mean to trade, and compare the replay with the saved live settings.
@@ -768,7 +770,7 @@ A live run sizes, adds to and trims each pair at a trained model's chance of pay
 4. **Save the model.** In the dashboard's Trading tab choose Model based trading Yes and the Model in its dropdown bar. Read the red lines (what model mode switches off, and that one trade can reach your whole size cap), then click Confirm and save. Check that the next run's `Live settings:` line names the model. If the scheduler runs, its next run trades with it; the scheduler daemon names the model when it starts.
 5. **Watch the first real run.** Read its `Model score …` lines and its orders in `kalshi_arb.log`, and the run on the Live trading tab. A run whose model file cannot be used (deleted, changed, or trained under library versions other than those installed now, for example after upgrading scikit-learn or XGBoost) stops with exit code 2 before any request, and the Scheduler tab says so in red: train the models again and save the new file, or turn model mode off.
 
-**To turn it off**, choose Model based trading No in the dashboard's Trading tab and click Confirm and save (`--no-model` turns it off for one run). The six settings model mode held fixed keep those values until you change them; the page names them in red, so set them back on the same bar before saving if you want your earlier values.
+**To turn it off**, choose Model based trading No in the dashboard's Trading tab and click Confirm and save (`--no-model` turns it off for one run). The seven settings model mode held fixed keep those values until you change them; the page names in red all but the three that are simply off (Per-category k, K by days and Min. days to maturity), so set them back on the same bar before saving if you want your earlier values.
 
 **Before going back to code from before model trading** (for example after reverting this change), turn model mode off and save first, as above. Older code refuses every real-money run while model mode is saved, the scheduled ones included (each exits with code 2), and code from before model mode refuses the saved file outright.
 
@@ -827,16 +829,17 @@ page's attention warning read.
 ```bash
 # Production dry run replaying the live rule as it stood before the 2026-09-27
 # decision, for this run only (for time-series pairs, the only kind the bot
-# trades). It gives all fifteen toggles, because a toggle no flag gives keeps its
+# trades). It gives all seventeen toggles, because a toggle no flag gives keeps its
 # saved value (--no-rebalance, --rebalance-wait-days 7, --no-sell,
-# --no-buy-min-days-to-close, --no-category-k and --no-model too, so a saved "yes", a
+# --no-buy-min-days-to-close, --pair-choice widest, --no-k-by-days, --no-category-k and
+# --no-model too, so a saved "yes", a
 # saved sell level, a saved "Skip if closing within", a saved per-category k table or a
 # saved model does not leak into a replay of a rule that never rebalanced, sold, skipped
 # a market for closing soon or sized at more than one k (a saved model would price every
 # pair at the model's forecast instead); a saved table would also refuse --tier-floors,
 # and the run would exit 2); each flag that departs from the saved live defaults is marked
 # "(default: X)"
-python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --rebalance-wait-days 7 --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag --no-category-k --no-model
+python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --rebalance-wait-days 7 --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag --pair-choice widest --no-k-by-days --no-category-k --no-model
 
 # Let this run rebalance the pairs the account holds; no orders are sent. It sells part of
 # each exact held time-series pair, and each lone leg whose partner paid out $0, that has
@@ -911,7 +914,7 @@ python3 -m kalshi_betting.main --mode prod --dry-run --no-exclude-category --no-
 # shell); a command-line backtest builds a table from its own candidates by default
 # (--no-category-k-sweep skips it), shows it on the backtest page and, when it ran the
 # option's four runs, writes it beside the page as k_table.json in this same compact text,
-# but no command reads that file. It needs eight toggles at fixed
+# but no command reads that file. It needs nine toggles at fixed
 # values, saved or given (tier floors off, spread band 0-1, no category or tag
 # excluded, no minimum price movement, no sell level or minimum of days, "Skip if
 # closing within" off), or the run exits 2 naming each one that differs; so does a
@@ -938,7 +941,7 @@ python3 -m kalshi_betting.main --mode prod --dry-run --model '<the pin JSON>'
 python3 -m kalshi_betting.main --mode prod --dry-run --no-model
 ```
 
-The live strategy has fifteen toggles: whether the time-series deadline-gap tier
+The live strategy has seventeen toggles: whether the time-series deadline-gap tier
 floors apply, the time-series spread band on `pB − pA`, the interval discount
 `k`, the per-trade Kelly cap, the Kalshi categories a pair may not trade in (`exclude_categories`, `null` for
 none) and the tags it may not trade in (`exclude_tags`, `null` for none), whether a
@@ -971,12 +974,19 @@ each live run, prod and dev, applies it at the moment it reads the markets, to t
 held pairs it may add to and to the markets the pair finder reads, as the Live
 Trading Data Flow above shows) and per-category k (`category_k`, DR-81: left out
 for off, or a table giving the `k` each pair is sized, added to and trimmed at by
-its Kalshi category and band of mid spread, which holds eight other toggles fixed;
+its Kalshi category and band of mid spread, which holds nine other toggles fixed;
 see `docs/claude/known-gotchas/per-category-k.md`) and model mode (`model`: left out
 for off, or a pin naming one trained model file whose chance of paying would replace
-`k`, which holds six other toggles fixed; every run mode takes it, real-money runs
+`k`, which holds seven other toggles fixed; every run mode takes it, real-money runs
 included;
-see `docs/claude/known-gotchas/pair-data-and-models.md`). **A
+see `docs/claude/known-gotchas/pair-data-and-models.md`), which of a question's
+pairs it may buy and in what order (`pair_choice`, "Pair choice": left out for
+`widest`, only the question's widest pair, bought in order of what a win earns; or
+`expected`, every tradeable pair, bought in order of expected return on the money at
+risk per 30 days, as the backtest ranks) and K by days (`k_by_days`: left out for off,
+or a `k` for each group of days between a pair's two deadlines, which a full backtest
+measures and which needs `expected`; for both see
+`docs/claude/known-gotchas/pair-choice-and-k-by-days.md`). **A
 live run reads them only from the saved live defaults, `live_defaults.json` in
 the repo root** (gitignored operator state, like `scheduler_state.json`, in the
 checkout the scheduler runs from). With no file saved, every live run, prod and
@@ -987,7 +997,7 @@ anything, and says how to save one: in the dashboard's Trading tab
 0–0.5, `k` 0.80, a 10% per-trade cap, no category
 or tag excluded, Rebalance yes with no minimum price movement and a 7-day wait
 after a trade, selling off, "Skip if closing within" 7 days, per-category k
-off and model mode off). A saved file
+off, model mode off, Pair choice "Widest gap" and K by days off). A saved file
 that leaves `rebalance` out reads it as **off**: a file saved before the
 setting existed (nobody confirmed a value for it), or one saved with it off,
 which the writer leaves out. To turn it on for every run, follow the order under
@@ -995,9 +1005,9 @@ which the writer leaves out. To turn it on for every run, follow the order under
 first; the dashboard's Trading tab offers the choice, and the backtest page's
 filter bar passes it to the Trading tab only from a page that shows it.
 `min_price_move`, `rebalance_min_days_to_maturity`, `sell_at`,
-`sell_min_days`, `category_k` and `model` are left out the same way while they
-are off (no minimum, always, never selling, no minimum of days, per-category k
-off, model mode off).
+`sell_min_days`, `category_k`, `model`, `pair_choice` and `k_by_days` are left out
+the same way while they are off (no minimum, always, never selling, no minimum of
+days, per-category k off, model mode off, Pair choice "Widest gap", K by days off).
 **"Skip if closing within" and "Wait after a trade" are the two exceptions:** a
 saved file that leaves `buy_min_days_to_close` out (every file saved before the
 setting existed) reads it as **7 days**, the one-week default, not as off, so
@@ -1007,7 +1017,7 @@ writes that key, as `null` for off, so a file saved with it off reads back off
 otherwise). Likewise a saved file that leaves `rebalance_wait_days` out (every
 file saved before the setting existed) reads it as **7 days**, the wait every
 live run used before it could be chosen, and the writer always writes it. So a
-file with the other seven off holds the six required toggles,
+file with the other nine off holds the six required toggles,
 `rebalance_wait_days` and `buy_min_days_to_close` (code from before
 the same-title cap was removed cannot read it, since it requires
 `same_title_size_cap`, and code from before "Skip if closing within" refuses
@@ -1110,14 +1120,14 @@ also clears the minimum of days), `--sell-min-days N` / `--no-sell-min-days`
 14; it needs no other setting), `--category-k JSON` / `--no-category-k`
 (per-category k: the table's JSON text in one argument, which the run sizes,
 adds to and trims each pair by, keeping `--interval-discount`'s `k` but using it
-nowhere; it needs the eight toggles a table holds fixed, saved or given — tier
+nowhere; it needs the nine toggles a table holds fixed, saved or given — tier
 floors off, spread band 0–1, no category or tag excluded, no minimum price
 movement, no sell level or minimum of days, "Skip if closing within" off; with
 Rebalance yes, a higher `k` for a held pair's category and band also sells),
 `--model JSON` / `--no-model` (model mode: the model pin's JSON text in one
 argument, `{"kind": ..., "file": ..., "digest": ...}`, naming one trained model
 file whose chance of paying would size, add to and trim each pair in place of
-`k`; it sets the six toggles model mode holds fixed — tier floors off, spread
+`k`; it sets the seven toggles model mode holds fixed — tier floors off, spread
 band 0–1, no sell level or minimum of days, "Skip if closing within" off,
 per-category k off — before the other flags, and a flag that gives one of them
 another value is refused; every run, real-money runs included, loads the model
@@ -1258,7 +1268,7 @@ together) is logged as a likely typo: an excluded category of that kind
 excludes nothing.
 
 Every run logs a `Live defaults:` line naming the saved file, when and from
-what it was saved, then one `Live settings:` line naming all fifteen, each one a
+what it was saved, then one `Live settings:` line naming all seventeen, each one a
 flag moved away from the saved defaults marked `(default: X)`. A production run
 that will submit orders under any such departure also logs a WARNING saying its
 trades follow the flags, not the saved defaults (a dry run and a dev run do

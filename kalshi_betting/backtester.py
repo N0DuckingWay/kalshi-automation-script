@@ -94,7 +94,7 @@ Dependencies:
     PAIR_DATA_START_DATE and PAIR_DATA_PREFILTER_TAG (the pair database's
     first day and its download filter's version name, both bound by value,
     so tests patch backtester's binding),
-    SHORT_DEADLINE_GAP_DAYS, TIME_SERIES_INTERVAL_PROB_DISCOUNT and
+    DEADLINE_GAP_GROUPS, TIME_SERIES_INTERVAL_PROB_DISCOUNT and
     TIME_SERIES_SAME_EVENT_LADDERS, KTable (the per-category k table, which
     types BacktestSweep.live_category_k and CategoryKResults.table and which
     _category_k_table builds),
@@ -169,7 +169,8 @@ Dependencies:
     rule's report that dashboard._live_rule_html shares with this module's
     log line — _live_rule_view with its _LIVE_RULE_PRIMARY and
     _LIVE_RULE_NOT_SIMULATED verdicts, _live_rule_ladder_note,
-    _live_filter_text, _live_sizing_note, _live_rebalance_note, _live_sell_note,
+    _live_filter_text, _live_sizing_note, _live_pair_choice_note,
+    _live_rebalance_note, _live_sell_note,
     _LIVE_RULE_LABEL and _LIVE_RULE_NONE; an
     IntervalCalibration carries the CalibrationObservations its pooled row
     was reduced from, so a report can regroup that population through
@@ -185,7 +186,9 @@ Dependencies:
     _model_results) it reads MODEL_FIXED_TOGGLES, MODEL_LABEL_SETTLE_DAYS,
     MODEL_SEED, ModelPin and trade_filter_for from config.py, and
     series_labels from historical.py (the filing the saved exclusions
-    read); it imports model_lab (the forecasts file's readers, the one
+    read, there, in the side-by-side rankings, _ranking_replays, and where
+    K by days is measured, _k_by_days_results); it
+    imports model_lab (the forecasts file's readers, the one
     would-buy rule and the forecast scores) only inside the functions that
     read it (_forecast_lookups, _model_views and _model_results), and
     model_lab never imports this module. (backtest.py imports model_lab on
@@ -587,9 +590,14 @@ from .config import (
     CATEGORY_K_MIN_COUNT_PERCENTILE,
     CATEGORY_K_MIN_TABLE_CANDIDATES,
     CONTRACT_PAYOUT_DOLLARS,
+    DEADLINE_GAP_GROUPS,
     FORECAST_SCORE_PROB_FLOOR,
     INTEGRITY_MAX_EXAMPLES,
     INTERVAL_DISCOUNT_SWEEP,
+    K_BY_DAYS_LABEL,
+    K_BY_DAYS_MIN_GROUP_PAIRS,
+    K_BY_DAYS_MIN_PAIRS,
+    K_BY_DAYS_SETTLE_DAYS,
     LARGE_GROUP_WARN_THRESHOLD,
     MAX_DEADLINE_GAP_DAYS,
     MIN_ACTIVE_PRICE_DOLLARS,
@@ -605,15 +613,20 @@ from .config import (
     MODEL_OUTCOMES,
     MODEL_ROW_SETS,
     MODEL_SEED,
+    PAIR_CHOICE_EXPECTED,
+    PAIR_CHOICE_LABELS,
     PAIR_DATA_PREFILTER_TAG,
     PAIR_DATA_START_DATE,
     PRICE_EPSILON,
+    RANK_BY_CHOICES,
+    RANK_BY_DEFAULT,
+    RANK_BY_EXPECTED,
+    RANK_BY_LABELS,
     REBALANCE_MATURITY_DAYS,
     REBALANCE_MIN_DAYS_SINCE_TRADE,
     REBALANCE_WAIT_DAYS_CHOICES,
     SCHEDULED_RUN,
     SETTLED_PREFILTER_CACHE_TAG,
-    SHORT_DEADLINE_GAP_DAYS,
     SPREAD_BAND_SWEEP_CEILINGS,
     SPREAD_BAND_SWEEP_FLOORS,
     TAKE_PROFIT_HOLD_DAYS,
@@ -622,7 +635,11 @@ from .config import (
     TAKE_PROFIT_MIN_DAYS,
     TIME_SERIES_INTERVAL_PROB_DISCOUNT,
     TIME_SERIES_SAME_EVENT_LADDERS,
+    KByDays,
+    KByDaysTooLarge,
     KCell,
+    KDaysGroup,
+    KDaysRules,
     KellyTrim,
     KTable,
     KTableTooLarge,
@@ -643,10 +660,12 @@ from .config import (
     days_left_reached,
     days_to_maturity,
     describe_time_series_rule,
+    expected_monthly_return,
     fee_leg_exact,
     fee_per_pair_approx,
     held_pair_fraction,
     held_pair_kelly_prob,
+    k_by_days_values_text,
     kelly_trim_count,
     live_defaults,
     max_kelly_fraction,
@@ -705,6 +724,7 @@ from .scanner import (
     _cash_binds,
     _enrich_pair,
     _market_from_dict,
+    closed_on_its_deadline,
     cross_event_deadline_check,
     cumulative_deadline_pair,
     deadline_pair_refusal,
@@ -752,24 +772,6 @@ _HOLD_DAYS_MAX = TAKE_PROFIT_HOLD_DAYS_MAX
 # date.toordinal() of 1970-01-01, so a UTC midnight's Unix time is
 # (ordinal - _EPOCH_ORDINAL) * _DAY_SECONDS.
 _EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
-
-# Deadline-gap bands the interval-discount calibration report groups its
-# candidates into, as inclusive (lo, hi) day counts; the row label is derived
-# from the pair, so the numbers exist exactly once. Reporting only — nothing
-# sizes, prices or filters on these bands.
-#
-# The edges come from config wherever config defines one, so a band can never
-# straddle the price tier it is labelled with: the short tier ends at
-# SHORT_DEADLINE_GAP_DAYS and _find_entry rejects any pair beyond
-# MAX_DEADLINE_GAP_DAYS, so every band's tier is min_price_diff_for_gap of its
-# own upper edge. The short tier is split at 7 days purely so the report can
-# show whether the empirical discount drifts WITHIN a tier — one row per tier
-# could not reveal that.
-_CALIBRATION_GAP_BANDS: tuple[tuple[int, int], ...] = (
-    (0, 7),
-    (8, SHORT_DEADLINE_GAP_DAYS),
-    (SHORT_DEADLINE_GAP_DAYS + 1, MAX_DEADLINE_GAP_DAYS),
-)
 
 # Label of the calibration's all-bands row. Not a gap band, so it carries no
 # single price tier (see IntervalCalibrationBucket.tier).
@@ -893,6 +895,143 @@ def _cap_label(cap: float) -> str:
     return "no cap" if cap >= 1.0 else f"cap {_cap_percent(cap)}%"
 
 
+@dataclass
+class RankingReplays:
+    """
+    The saved live settings replayed twice over one run's candidates, once under each ranking.
+
+    When more pairs pass sizing than the cash allows, which of them are
+    bought depends on what the day's pairs are ranked by
+    (config.RANK_BY_CHOICES). Every full backtest run replays the saved live
+    settings under both, so the backtest page can show the two side by side
+    without a second run. Both replays trade the same candidates over the
+    same days from the same balance and differ only in the ranking. Built
+    during the run (_ranking_replays) and kept on
+    BacktestSweep.ranking_replays; nothing else of the run reads it.
+
+    Attributes:
+        rule (str): The saved settings in a few words, as the Models tab
+            names their column: "Band 20–80% · k 0.75", "Per-category k" or
+            the name of the model they trade on.
+        start (date): The first day both replays may buy.
+        end (date): The last day of both.
+        pairs (int): How many candidate pairs both replays could choose from.
+        pairs_excluded (int): How many more the saved settings leave out by
+            category or tag. They are dropped before either replay, so
+            neither spends cash on a pair a live run would not buy.
+        runs (dict[str, SweepPoint]): Each of config.RANK_BY_CHOICES -> its
+            replay.
+    """
+    rule: str
+    start: date
+    end: date
+    pairs: int
+    pairs_excluded: int
+    runs: dict[str, "SweepPoint"]
+
+
+# The two k choices K by days is compared under, and the three forecasts scored
+_K_DAYS_RUNS = ("set", "days")
+_K_DAYS_SCORES = ("set", "one", "days")
+
+
+@dataclass
+class KByDaysResults:
+    """
+    K by days as one run measured it, and how it did beside the k the live settings hold.
+
+    K by days gives a pair the k measured on settled pairs whose deadlines
+    were about as far apart (config.KByDays). The run measures it on the pairs
+    the saved live settings would buy, then replays those settings twice, once
+    at their own k and once with each day's values, which know only results
+    already in by that day. Built during the run (_k_by_days_results) and kept
+    on BacktestSweep.k_by_days, so building the page later reads no setting.
+
+    Attributes:
+        table (KByDays): The values measured on every pair that counted by
+            `end`. Only these can be saved for live trading, and no replay or
+            score here reads them.
+        set_k (float): The one k the live settings hold.
+        start (date): The first day with values, on which both replays start.
+        end (date): The last day of both.
+        pairs (int): The pairs that could be measured, of those kept.
+        lost (int): How many of them lost their whole stake (the event
+            happened between the two deadlines).
+        left_out (int): The pairs across two events left out because a
+            contract's close was not set in advance: closing early, it would
+            put the pair in the wrong group of days.
+        left_out_lost (int): How many of those lost.
+        excluded (int): The pairs left out by the saved settings' excluded
+            categories and tags.
+        runs (dict[str, SweepPoint]): "set" and "days" -> the replay at the
+            set k and the one with K by days.
+        scored (int): The pairs all three forecasts were scored on: first
+            priced on `start` or later, and counted by `end`.
+        score_sums (dict[str, tuple[float, float]]): "set", "one" (one k for
+            every pair, measured day by day too) and "days" -> the sums
+            _forecast_score_sums gives over the scored pairs.
+    """
+    table: KByDays
+    set_k: float
+    start: date
+    end: date
+    pairs: int
+    lost: int
+    left_out: int
+    left_out_lost: int
+    excluded: int
+    runs: dict[str, "SweepPoint"]
+    scored: int
+    score_sums: dict[str, tuple[float, float]]
+
+    def scores(self, forecast: str) -> tuple[float, float]:
+        """
+        One forecast's average scores over the scored pairs; lower is better for both.
+
+        Args:
+            forecast (str): "set", "one" or "days".
+
+        Returns:
+            tuple[float, float]: (Brier score, log loss).
+        """
+        return _mean_forecast_scores(self.score_sums[forecast], self.scored)
+
+
+def _checked_rank_by(rank_by: Any) -> str:
+    """
+    Return a ranking choice, refusing anything but config's.
+
+    Args:
+        rank_by (Any): What a caller asks a simulation to rank by.
+
+    Returns:
+        str: The same choice.
+
+    Raises:
+        ValueError: If it is not one of config.RANK_BY_CHOICES.
+    """
+    if rank_by not in RANK_BY_CHOICES:
+        raise ValueError(f"rank_by must be one of {RANK_BY_CHOICES}, got {rank_by!r}")
+    return rank_by
+
+
+def _rank_option(rank_by: str) -> dict:
+    """
+    Name the ranking keyword a caller hands _simulate_at_discount, if it needs one.
+
+    Every call that simulates goes through here (or _sim_options, which calls
+    it), so a run asked for the ranking a simulation uses anyway carries no
+    extra keyword, and any other run's choice reaches every simulation of it.
+
+    Args:
+        rank_by (str): The run's ranking, one of config.RANK_BY_CHOICES.
+
+    Returns:
+        dict: {"rank_by": rank_by}, or {} at config.RANK_BY_DEFAULT.
+    """
+    return {} if rank_by == RANK_BY_DEFAULT else {"rank_by": rank_by}
+
+
 def _sim_options(size_cap: float | None, quiet: bool, *,
                  end_date: date | None = None,
                  tier_floors: bool = True,
@@ -902,7 +1041,8 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
                  trim_to_kelly: bool = False,
                  min_move: float | None = None,
                  rebalance_min_days_to_maturity: int | None = None,
-                 rebalance_wait_days: int | None = None) -> dict:
+                 rebalance_wait_days: int | None = None,
+                 rank_by: str = RANK_BY_DEFAULT) -> dict:
     """
     Build the keyword arguments a sweep helper forwards to _simulate_at_discount.
 
@@ -948,7 +1088,8 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
     only when it is set (a run that stops adding to and trimming a pair
     near its maturity), and rebalance_wait_days only when it is set (a run
     that waits other than this module's REBALANCE_MIN_DAYS_SINCE_TRADE after
-    a trade), so a call that sets none of them carries none of them.
+    a trade), and rank_by only when it is not config.RANK_BY_DEFAULT
+    (_rank_option), so a call that sets none of them carries none of them.
 
     Kalshi's /series listing never goes in here: each caller that forwards
     these keywords also names series_categories=None by hand beside them (a
@@ -1001,14 +1142,18 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
             it or trim it (the wait after a trade, see
             _simulate_at_discount); forwarded only when it is not None.
             Default None, not forwarded.
+        rank_by (str): Keyword-only. What the simulation ranks each day's
+            candidates by, one of config.RANK_BY_CHOICES (see
+            _simulate_at_discount); forwarded only when it is not
+            config.RANK_BY_DEFAULT, the default.
 
     Returns:
         dict: {} on a default call; otherwise "size_cap", "quiet",
             "end_date", "tier_floors" (always False when present),
             "add_to_held" (always True when present), "sell_at",
             "sell_min_days", "trim_to_kelly" (always True when present),
-            "min_move", "rebalance_min_days_to_maturity" and/or
-            "rebalance_wait_days".
+            "min_move", "rebalance_min_days_to_maturity",
+            "rebalance_wait_days" and/or "rank_by".
     """
     out: dict = {}
     if size_cap is not None and size_cap != BUDGET_FRACTION:
@@ -1034,6 +1179,7 @@ def _sim_options(size_cap: float | None, quiet: bool, *,
         out["rebalance_min_days_to_maturity"] = rebalance_min_days_to_maturity
     if rebalance_wait_days is not None:
         out["rebalance_wait_days"] = rebalance_wait_days
+    out.update(_rank_option(rank_by))
     return out
 
 # ─── Data structures ──────────────────────────────────────────────────────────
@@ -1956,9 +2102,9 @@ class BacktestTrade:
             actually invested.
         monthly_profit_ratio (float): Realized profit_ratio scaled to 30 days:
             profit_ratio * 30 / holding_days. Reporting only — trades are
-            ranked on an expected ratio computed at entry, which never reads
-            how the markets settled (though its horizon ends at whichever
-            leg actually closed last).
+            ranked on a return worked out at entry (_simulate_at_discount's
+            rank_by), which never reads how the markets settled (though its
+            horizon ends at whichever leg actually closed last).
         kelly_fraction (float): Capped Kelly fraction used for sizing (on an
             add-on, the share of the portfolio value held_pair_fraction
             allowed); <= the size cap it was simulated under —
@@ -2135,6 +2281,10 @@ class BacktestTrade:
     # _interval_calibration DOES band k-hat on the same quantity via
     # CalibrationObservation.gap_days, so a ladder's bands are stated-gap bands.
     deadline_gap_days: int | None = None
+    # The same days once the earlier leg has paid out, as a live trim of the
+    # leg left counts them (_lone_gap_days). Set only on a run with K by days,
+    # the one rule that reads them; None there means they are not known
+    lone_gap_days: int | None = None
     # Market A's event ticker ("" when absent) and whether the pair is a
     # same-event ladder (time_series, both legs on one non-empty event
     # ticker). Set by _simulate_at_discount; defaulted so a trade constructed
@@ -2489,6 +2639,15 @@ class SweepPoint:
             four runs (CategoryKResults.runs) have one: every point among a
             sweep's points, scenarios and families has None. Defaults to
             None.
+        rank_by (str): What the simulation ranked each day's candidates by
+            (_simulate_at_discount's rank_by, one of config.RANK_BY_CHOICES).
+            _band_sweep_cell's population runs, _half_split and
+            _ex_top_event re-simulate the point under this ranking. Defaults
+            to config.RANK_BY_DEFAULT, what a simulation told nothing uses.
+        k_by_days (bool): True when every trade was sized with that day's K
+            by days values (_simulate_at_discount's k_by_days_tables): each
+            trade records its own k, and `k` prices none of them. False (the
+            default) for every other point.
     """
     k: float
     trades: list[BacktestTrade]
@@ -2515,6 +2674,8 @@ class SweepPoint:
     rebalance_waits: tuple[int, ...] | None = field(default=None, repr=False, compare=False)
     daily_rebalance: bool = False
     category_k_digest: str | None = None
+    rank_by: str = RANK_BY_DEFAULT
+    k_by_days: bool = False
 
 
 @dataclass(frozen=True)
@@ -2631,7 +2792,7 @@ class IntervalCalibrationBucket:
     """
     One row of the interval-discount calibration report.
 
-    A bucket is either one deadline-gap band from _CALIBRATION_GAP_BANDS or
+    A bucket is either one deadline-gap band from config.DEADLINE_GAP_GROUPS or
     the pooled all-bands row. Every field is a measurement over the candidates
     in that bucket; nothing here is written back to config.py.
 
@@ -3351,6 +3512,12 @@ class CapSweep:
             (_simulate_at_discount's rebalance_wait_days: 1, 2, 3 or 7).
             Needs add_to_held or trim_to_kelly. Forwarded only when set.
             Default None (this module's REBALANCE_MIN_DAYS_SINCE_TRADE).
+        rank_by (str): What every simulation it runs, and its checks, rank
+            each day's candidates by (_simulate_at_discount's rank_by, one of
+            config.RANK_BY_CHOICES): the ranking its eager points were
+            simulated under, and a point of any other is refused. The
+            ranking never reads the cap, so sharing a run across caps holds
+            under either. Default config.RANK_BY_DEFAULT.
         end_dates (dict): (band, k, population) -> the day that population's
             curves end on, for a cell with no eager point (the eager map is
             empty for a sweep whose setting no eager run shares: one that
@@ -3404,6 +3571,8 @@ class CapSweep:
     # The wait after a trade before an add-on or a trim (None: this module's
     # REBALANCE_MIN_DAYS_SINCE_TRADE); only with add_to_held or trim_to_kelly
     rebalance_wait_days: int | None = None
+    # What every simulation ranks each day's candidates by
+    rank_by: str = RANK_BY_DEFAULT
 
     def _own_setting(self) -> str | None:
         """
@@ -3474,6 +3643,13 @@ class CapSweep:
             _resolve_sell_at(self.sell_at)
         # The days rule, checked the same way (it needs a sell level)
         _resolve_sell_min_days(self.sell_min_days, self.sell_at)
+        # The ranking, checked the same way, and against the run's own points:
+        # one table of size caps must never mix two rankings
+        _checked_rank_by(self.rank_by)
+        other = sorted({point.rank_by for point in self.eager.values()} - {self.rank_by})
+        if other:
+            raise ValueError(f"a CapSweep ranking by {self.rank_by!r} was handed points "
+                             f"ranked by {', '.join(map(repr, other))}")
         if self._own_setting() is not None and self.eager:
             raise ValueError(
                 "a CapSweep that adds to held pairs, sells early or trims to Kelly "
@@ -3583,7 +3759,8 @@ class CapSweep:
                                    min_move=self.min_move,
                                    rebalance_min_days_to_maturity=(
                                        self.rebalance_min_days_to_maturity),
-                                   rebalance_wait_days=self.rebalance_wait_days))
+                                   rebalance_wait_days=self.rebalance_wait_days,
+                                   rank_by=self.rank_by))
                 self.simulated += 1
                 if self.checks and population in _CHECKED_POPULATIONS:
                     point.halves = _half_split(
@@ -3595,7 +3772,8 @@ class CapSweep:
                         trim_to_kelly=self.trim_to_kelly,
                         min_move=self.min_move,
                         rebalance_min_days_to_maturity=self.rebalance_min_days_to_maturity,
-                        rebalance_wait_days=self.rebalance_wait_days)
+                        rebalance_wait_days=self.rebalance_wait_days,
+                        rank_by=self.rank_by)
                     point.ex_top_event = _ex_top_event(
                         point, subset, self.start_date, self.initial_balance, band,
                         population=population, tier_floors=self.tier_floors, quiet=True,
@@ -3835,6 +4013,11 @@ class SellSweep:
         end_dates (dict): (band, k, "all") -> the day the tier-on eager
             point's curve ended. Not in repr.
         off_end_dates (dict): The same for the tier-off family. Not in repr.
+        rank_by (str): What every simulation ranks each day's candidates by,
+            the run's own ranking (one of config.RANK_BY_CHOICES), handed to
+            each CapSweep. It travels with the family to the worker
+            processes that simulate the page's menus. Default
+            config.RANK_BY_DEFAULT.
     """
     levels: tuple[float, ...]
     min_days: tuple[int, ...]
@@ -3850,6 +4033,7 @@ class SellSweep:
     off_entries_by_band: dict = field(repr=False)
     end_dates: dict = field(repr=False)
     off_end_dates: dict = field(repr=False)
+    rank_by: str = RANK_BY_DEFAULT
 
     def sweep(self, level: float | None, *, min_days: int | None = None,
               tier_floors: bool = True,
@@ -3904,7 +4088,7 @@ class SellSweep:
             entries_by_band=self.entries_by_band if tier_floors else self.off_entries_by_band,
             eager={}, tier_floors=tier_floors,
             end_dates=self.end_dates if tier_floors else self.off_end_dates,
-            sell_at=level, sell_min_days=min_days)
+            sell_at=level, sell_min_days=min_days, rank_by=self.rank_by)
 
     def cell(self, level: float, band: tuple[float, float], k: float, *,
              min_days: int | None = None,
@@ -4207,6 +4391,11 @@ class RebalanceSweep:
             a choice of config.REBALANCE_WAIT_DAYS_CHOICES. Empty (default)
             on a family built without them: sweep() then takes no wait and
             wait_grid() yields nothing.
+        rank_by (str): What every simulation ranks each day's candidates by,
+            the run's own ranking (one of config.RANK_BY_CHOICES), handed to
+            each CapSweep. It travels with the family to the worker
+            processes that simulate the page's menus. Default
+            config.RANK_BY_DEFAULT.
     """
     caps: tuple[float, ...]
     primary_cap: float
@@ -4226,6 +4415,8 @@ class RebalanceSweep:
     maturity_days: tuple[int, ...] = ()
     # The waits after a trade besides base_wait (empty: none simulated)
     wait_days: tuple[int, ...] = ()
+    # What every simulation ranks each day's candidates by
+    rank_by: str = RANK_BY_DEFAULT
 
     @property
     def base_wait(self) -> int:
@@ -4367,7 +4558,7 @@ class RebalanceSweep:
             end_dates=self.end_dates if tier_floors else self.off_end_dates,
             trim_to_kelly=True, min_move=min_move,
             rebalance_min_days_to_maturity=rebalance_min_days_to_maturity,
-            rebalance_wait_days=rebalance_wait_days)
+            rebalance_wait_days=rebalance_wait_days, rank_by=self.rank_by)
 
     def move_grid(self, band: tuple[float, float], k: float, *, tier_floors: bool = True,
                   caps: Iterable[float] | None = None,
@@ -5003,6 +5194,11 @@ class CloseSweep:
         end_dates (dict): (band, k, "all") -> the day the run's own tier-on
             eager point's curve ended. Not in repr.
         off_end_dates (dict): The same for the tier-off family. Not in repr.
+        rank_by (str): What every simulation ranks each day's candidates by,
+            the run's own ranking (one of config.RANK_BY_CHOICES), handed to
+            each CapSweep. It travels with the family to the worker
+            processes that simulate the page's menus. Default
+            config.RANK_BY_DEFAULT.
     """
     days: tuple[int, ...]
     own_days: int
@@ -5018,6 +5214,7 @@ class CloseSweep:
     off_entries_by_days: dict = field(repr=False)
     end_dates: dict = field(repr=False)
     off_end_dates: dict = field(repr=False)
+    rank_by: str = RANK_BY_DEFAULT
 
     def __post_init__(self) -> None:
         """
@@ -5095,7 +5292,7 @@ class CloseSweep:
             initial_balance=self.initial_balance, split_date=None, checks=False,
             entries_by_band=(self.entries_by_days if tier_floors
                              else self.off_entries_by_days)[days],
-            eager={}, tier_floors=tier_floors, end_dates=end_dates)
+            eager={}, tier_floors=tier_floors, end_dates=end_dates, rank_by=self.rank_by)
 
     def cell(self, days: int, band: tuple[float, float], k: float, *,
              tier_floors: bool = True) -> dict[float, dict[str, SweepPoint]]:
@@ -5371,6 +5568,13 @@ class ModelView:
             other) -> how many trades the saved exclusions dropped from that
             replay (at least 0; 0 in every column when kept_settings excludes
             no category and no tag).
+        not_measured (tuple[str, ...]): The columns with nothing to show from
+            this month on: only ever the saved settings' own, when they use K
+            by days and the month begins before the backtest had any values.
+            Such a column's replay is None, its forecast rows but share_paid
+            are (None, None, None) and saved_trades_set_aside is None, so no
+            page can read its missing trades as a return of zero. The same in
+            both row sets. () when every column was measured.
     """
     start: date
     end: date
@@ -5383,6 +5587,7 @@ class ModelView:
     metrics: dict[str, dict[str, tuple[float | None, float | None, float | None]]]
     replays: dict[str, SweepPoint]
     trades_excluded: dict[str, int]
+    not_measured: tuple[str, ...]
 
 
 @dataclass
@@ -5426,8 +5631,9 @@ class ModelResults:
     Attributes:
         saved_name (str | None): The saved live settings' column name (its
             header): "Band 20–80% · k 0.75" (their spread band and
-            k) or "Per-category k" (each pair sized at the k of its Kalshi
-            category). Never one of config.MODEL_NAMES' names. None when no
+            k), "Per-category k" (each pair sized at the k of its Kalshi
+            category) or "K by days" (at the k of the days between its
+            deadlines). Never one of config.MODEL_NAMES' names. None when no
             live settings were saved, or when they trade in model mode (a
             model's forecast in place of k), which gives them no column of
             their own.
@@ -5585,6 +5791,9 @@ class ModelResults:
             replay of cap_replays held: kept_settings' own values, the saved
             live defaults' or, with none saved, the run's own. Set exactly
             when cap_replays is.
+        rank_by (str | None): What every replay here ranked each day's pairs
+            by, one of config.RANK_BY_CHOICES: the run's own ranking. None =
+            not recorded (hand-built results).
     """
     saved_name: str | None
     saved_model_kind: str | None
@@ -5603,6 +5812,7 @@ class ModelResults:
     not_trained: dict[str, str]
     cap_replays: dict | None = None
     held_rebalance: tuple | None = None
+    rank_by: str | None = None
 
 
 def model_results_problems(results: ModelResults) -> list[str]:
@@ -5791,6 +6001,9 @@ def _check_model_results(results: Any, problems: list[str]) -> None:
     _history_problems(results.history, trained, starts, problems)
     _settle_dropped_problems(results.settle_dropped, starts, problems)
     _model_dates_problems(results, trained, starts, problems)
+    if results.rank_by is not None and results.rank_by not in RANK_BY_CHOICES:
+        problems.append(f"rank_by {results.rank_by!r} is not one of "
+                        f"{', '.join(map(repr, RANK_BY_CHOICES))}, or None")
     _cap_replays_problems(results, trained, problems)
 
 
@@ -6021,8 +6234,16 @@ def _model_views_problems(results: ModelResults, columns: tuple[str, ...],
             problems.append(f"{where} is a {type(view).__name__}, not a ModelView")
             continue
         by_start.setdefault(start, {})[row_set] = view
+        saved_column = results.saved_name is not None
+        if view.not_measured not in ((), (results.saved_name,)) or (view.not_measured
+                                                                    and not saved_column):
+            problems.append(f"{where}: its not_measured is {view.not_measured!r}, neither () "
+                            f"nor the saved settings' own column alone")
+        elif view.not_measured:
+            # That column shows nothing, so it has no trades to count either
+            saved_column = False
         _one_view_problems(where, key, view, columns, results.data_through,
-                           saved_column=results.saved_name is not None,
+                           saved_column=saved_column,
                            nothing_excluded=nothing_excluded, problems=problems)
     for start in sorted(by_start):
         pair = by_start[start]
@@ -6034,7 +6255,7 @@ def _model_views_problems(results: ModelResults, columns: tuple[str, ...],
         first, *others = MODEL_ROW_SETS
         for row_set in others:
             for name in ("end", "columns", "set_aside_pairs", "saved_trades_set_aside",
-                         "trades_excluded"):
+                         "trades_excluded", "not_measured"):
                 if getattr(pair[first], name) != getattr(pair[row_set], name):
                     problems.append(f"the views from {start.isoformat()} differ in their "
                                     f"{name} between the {first} and {row_set} row sets")
@@ -6102,6 +6323,11 @@ def _one_view_problems(where: str, key: tuple[date, str], view: ModelView,
                         f"trained kind's name in the model kinds' order, then saved_name when "
                         f"it is set)")
     _view_metrics_problems(where, view.metrics, columns, view.rows, problems)
+    if isinstance(view.metrics, dict) and any(
+            isinstance(row, dict) and row.get(column) != (None, None, None)
+            for metric, row in view.metrics.items() if metric != "share_paid"
+            for column in view.not_measured):
+        problems.append(f"{where}: a column of its not_measured holds a forecast figure")
     _view_replays_problems(where, view, columns, problems)
     excluded = view.trades_excluded
     if not isinstance(excluded, dict):
@@ -6241,6 +6467,11 @@ def _view_replays_problems(where: str, view: ModelView, columns: tuple[str, ...]
         if column not in replays:
             continue
         point = replays[column]
+        if column in view.not_measured:
+            if point is not None:
+                problems.append(f"{where}: the replay of {column!r} is set, though its "
+                                f"not_measured names the column")
+            continue
         if not isinstance(point, SweepPoint):
             problems.append(f"{where}: the replay of {column!r} is a {type(point).__name__}, "
                             f"not a SweepPoint")
@@ -6926,6 +7157,16 @@ class BacktestSweep:
             (the Models tab's replays read the saved settings themselves).
             A plain default, so a
             hand-built sweep may leave it out.
+        live_pair_choice (str | None): Their "Pair choice", one of
+            config.PAIR_CHOICES; None when not recorded. Reporting only:
+            this run weighed every pair of a question and ranked them by
+            rank_by, whatever live runs do.
+        live_k_by_days (KByDays | None): Their K by days values (one k for
+            each group of days between a pair's deadlines); None = they had
+            none saved, or were not recorded. A live run that holds them
+            sizes each pair at its own k from them, never at
+            live_interval_discount. Reporting only: _live_sizing_note names
+            them.
         models (ModelResults | None): The Models tab's results: each trained
             kind of model and the saved live defaults replayed from each
             tested month to the last day of data, and their forecast scores
@@ -6938,6 +7179,22 @@ class BacktestSweep:
             mid spread, or results that break their layout: each one
             WARNING). A plain default, so a hand-built sweep may leave it
             out.
+        rank_by (str | None): What every simulation of the run ranked each
+            day's candidates by (run_backtest_sweep's rank_by, one of
+            config.RANK_BY_CHOICES): one choice for every point, family,
+            per-category k run and model replay here. None = not recorded (a
+            hand-built sweep). Both production constructions record it.
+        ranking_replays (RankingReplays | str | None): The saved live
+            settings replayed under each ranking, for the page's
+            side-by-side table (run_backtest_sweep's compare_rankings, on for
+            every full backtest run); a line saying why when they could not
+            be. None = not asked for. These two replays alone use both
+            rankings, whatever rank_by is.
+        k_by_days (KByDaysResults | str | None): The k measured for each group
+            of days between a pair's deadlines, under the saved live settings,
+            and how it did beside the k they hold (run_backtest_sweep's
+            measure_k_by_days, on for every full backtest run); a line saying
+            why when nothing was measured. None = not asked for.
     """
     primary: SweepPoint
     points: list[SweepPoint]
@@ -7001,8 +7258,18 @@ class BacktestSweep:
     # The saved live defaults' model pin as (kind, file, digest) (None: off or
     # not recorded)
     live_model: tuple[str, str, str] | None = None
+    # The saved live defaults' "Pair choice" (None: not recorded)
+    live_pair_choice: str | None = None
+    # The saved live defaults' K by days values (None: off, or not recorded)
+    live_k_by_days: KByDays | None = None
     # The Models tab's results (None: no training run handed in)
     models: ModelResults | None = None
+    # What every simulation ranked each day's candidates by (None: not recorded)
+    rank_by: str | None = None
+    # The saved live settings under each ranking, or why there is none (None:
+    # not asked for)
+    ranking_replays: RankingReplays | str | None = None
+    k_by_days: KByDaysResults | str | None = None
 
 
 def _settlement_receipt(n: int, outcome_a: str, outcome_b: str, pair_type: str) -> float:
@@ -8495,6 +8762,39 @@ def _last_bought_first(position: list[BacktestTrade], pairs: int) -> list[int]:
     return out
 
 
+def _lone_gap_days(mA: dict, mB: dict, gap_days: int | None, is_ladder: bool) -> int | None:
+    """
+    Count a pair's days between deadlines once its earlier leg has paid out, as a live trim does.
+
+    The backtest's mirror of scanner.held_pair_gap_days for a lone leg: two
+    deadlines on one event keep the days their wording states; for two events
+    the earlier contract's real close counts, and only when it closed on its
+    worded deadline.
+
+    Args:
+        mA (dict): The earlier market's record.
+        mB (dict): The later market's record.
+        gap_days (int | None): The days the pair was bought at.
+        is_ladder (bool): Whether both markets are deadlines on one event.
+
+    Returns:
+        int | None: The whole days; None when they are not known, so with K
+            by days on the leg has no k and is not trimmed.
+    """
+    if is_ladder:
+        return gap_days
+    closed = _parse_iso_datetime(mA.get("close_time"))
+    deadline = _stated_deadline_dict(mA, _deadline_profile_dict(mA))
+    # The one test of a close that says when the deadline was, shared with live
+    if closed is None or deadline is None or not closed_on_its_deadline(closed, deadline):
+        return None
+    try:
+        return abs(_maturity_close(mB) - closed).days
+    except TypeError:
+        # No readable close on the later market, or only one with a time zone
+        return None
+
+
 def _kelly_trim(position: list[BacktestTrade], day: date, portfolio_value: float,
                 settings: LiveSettings, cap: float, *,
                 stale_check: bool = True,
@@ -8599,7 +8899,12 @@ def _kelly_trim(position: list[BacktestTrade], day: date, portfolio_value: float
     win_prob = held_pair_kelly_prob(first.pair_type, 1.0 - no_bid_a, 1.0 - yes_bid_a,
                                     1.0 - no_bid_b, 1.0 - yes_bid_b,
                                     settings=settings, category=first.kalshi_category,
-                                    model_p=model_p)
+                                    model_p=model_p,
+                                    # A live trim of a lone leg counts the days anew
+                                    # with K by days on, the one rule that reads them
+                                    gap_days=(first.lone_gap_days
+                                              if lone and settings.k_by_days is not None
+                                              else first.deadline_gap_days))
     if win_prob is None:
         return _NO_TRIM, None
     # The best bid of the side each leg holds (scanner.leg_sides), and what
@@ -9602,6 +9907,11 @@ def _same_event_title_dicts(mA: dict, mB: dict) -> bool:
 # (whole Unix seconds), written by _prepare_candidates only while the
 # scheduled-close switch is on and its series' rule gives one; popped otherwise
 _SCHEDULED_CLOSE_KEY = "_scheduled_close"
+# ... and beside it, which of the market's own times that close was worked out
+# from (market_details.CLOSE_RULE_FIELDS). "close_time" is when a settled market
+# really closed, which can be early; the two expiration times are dates set in
+# advance (_close_known_ahead)
+_SCHEDULED_CLOSE_FIELD_KEY = "_scheduled_close_field"
 
 
 def _maturity_close(m: dict, *, as_date: bool = False,
@@ -13608,7 +13918,7 @@ def _report_pair_facts(ts_pairs: list, details: dict, facts: dict) -> dict[str, 
 
 def _write_scheduled_close(m: dict, timing: tuple | None, rules: dict) -> int | None:
     """
-    Write a market's scheduled close on its record, or pop the key when there is none.
+    Write a market's scheduled close and its source on its record, or pop both when there is none.
 
     Args:
         m (dict): A pair market's record.
@@ -13625,8 +13935,11 @@ def _write_scheduled_close(m: dict, timing: tuple | None, rules: dict) -> int | 
     if epoch is None:
         # A record reused from an earlier call never keeps a stale close
         m.pop(_SCHEDULED_CLOSE_KEY, None)
+        m.pop(_SCHEDULED_CLOSE_FIELD_KEY, None)
     else:
         m[_SCHEDULED_CLOSE_KEY] = epoch
+        # The rule's first item names the time it reads (learn_close_rules)
+        m[_SCHEDULED_CLOSE_FIELD_KEY] = rules[series_ticker(m.get("event_ticker") or "")][0]
     return epoch
 
 
@@ -13656,6 +13969,7 @@ def _apply_scheduled_closes(needed_tickers: dict, details: dict, rules: dict | N
     if rules is None:
         for m in needed_tickers.values():
             m.pop(_SCHEDULED_CLOSE_KEY, None)
+            m.pop(_SCHEDULED_CLOSE_FIELD_KEY, None)
         return None
     used = no_rule = mismatched = 0
     for ticker, m in needed_tickers.items():
@@ -14850,7 +15164,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
     """
     Name the BacktestSweep keywords that record the saved live defaults.
 
-    Both production BacktestSweep constructions spread this, so the sixteen
+    Both production BacktestSweep constructions spread this, so the eighteen
     fields (one per live toggle, and where the defaults were read) are
     recorded together from one read or not at all. The model pin
     (live_model) is recorded as a plain (kind, file, digest) tuple, so the
@@ -14860,7 +15174,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
         live (LiveSettings | None): _live_settings_for_report()'s result.
 
     Returns:
-        dict: The sixteen live_* keywords from live; {} when live is None.
+        dict: The eighteen live_* keywords from live; {} when live is None.
     """
     if live is None:
         return {}
@@ -14875,7 +15189,8 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
             "live_buy_min_days_to_close": live.buy_min_days_to_close,
             "live_category_k": live.category_k,
             "live_model": (None if live.model is None
-                           else (live.model.kind, live.model.file, live.model.digest))}
+                           else (live.model.kind, live.model.file, live.model.digest)),
+            "live_pair_choice": live.pair_choice, "live_k_by_days": live.k_by_days}
 
 
 # The label a recorded live rule is named with, in the log line and page header
@@ -14891,7 +15206,7 @@ _LIVE_RULE_NONE = ("none recorded — no usable live defaults were saved when th
 
 def _live_sizing_note(sweep: BacktestSweep) -> str:
     """
-    State how the saved defaults size (their k and cap, or their per-category table) when it differs from this run's primary.
+    State how the saved defaults size (their k and cap, or a k for each kind of pair) when it differs from this run's primary.
 
     A backtest's own points size at config.py's k and cap (this module's
     by-value bindings), not the saved defaults', so its primary scenario can
@@ -14901,21 +15216,28 @@ def _live_sizing_note(sweep: BacktestSweep) -> str:
     sizes each pair at its own k from that table and never at the saved k,
     so the note names the table by its digest (as the "Live settings:" line
     does) and says the saved k is unused, then the saved per-trade cap when
-    the primary capped at another.
+    the primary capped at another. K by days values, which give each pair the
+    k of the days between its deadlines, are named the same way.
 
     Args:
         sweep (BacktestSweep): The run's sweep.
 
     Returns:
         str: A "; ..." clause, or "" when a value is unrecorded or both
-            agree. Never "" when the saved defaults hold a table.
+            agree. Never "" when the saved defaults hold a table or K by
+            days values.
 
     Raises:
         Nothing. It only formats values the sweep already holds.
     """
+    source = None
     if sweep.live_category_k is not None:
-        note = (f"; live runs size each pair from the saved per-category table "
-                f"{sweep.live_category_k.digest}; its k is unused")
+        source = f"from the saved per-category table {sweep.live_category_k.digest}"
+    elif sweep.live_k_by_days is not None:
+        source = ("by the days between its deadlines, from the saved "
+                  f"{K_BY_DAYS_LABEL} values {sweep.live_k_by_days.digest}")
+    if source is not None:
+        note = f"; live runs size each pair {source}; its k is unused"
         caps = (sweep.live_size_cap, sweep.primary.size_cap)
         if None not in caps and caps[0] != caps[1]:
             note += (f", and the live defaults cap each trade at {_cap_text(caps[0], 'no cap')}, "
@@ -14945,6 +15267,33 @@ def _live_sizing_note(sweep: BacktestSweep) -> str:
 
     return (f"; the live defaults size at {sizing(*live)}, where this run's primary sized "
             f"at {sizing(*run)}")
+
+
+def _live_pair_choice_note(sweep: BacktestSweep) -> str:
+    """
+    Say how the saved live defaults choose pairs, when that is not how this run ranked them.
+
+    A backtest always weighs every tradeable pair of a question and buys in
+    order of its own ranking (rank_by). A live run at the "Highest expected
+    return" pair choice does the same with the expected-return ranking; at
+    "Widest gap" it prices only each question's widest pair, so its trades
+    can differ from this run's at the same prices. _live_rule_line and
+    dashboard._live_rule_html add it to the live-rule line.
+
+    Args:
+        sweep (BacktestSweep): The run's sweep.
+
+    Returns:
+        str: "; the live defaults choose pairs by widest gap, where this run
+            ranked every pair by highest expected return", or "" when the two
+            agree or either is not recorded.
+    """
+    choice, ranking = sweep.live_pair_choice, sweep.rank_by
+    if (choice is None or ranking is None
+            or (choice == PAIR_CHOICE_EXPECTED and ranking == RANK_BY_EXPECTED)):
+        return ""
+    return (f"; the live defaults choose pairs by {PAIR_CHOICE_LABELS[choice].lower()}, where "
+            f"this run ranked every pair by {RANK_BY_LABELS[ranking]}")
 
 
 def _live_rebalance_note(sweep: BacktestSweep) -> str:
@@ -15131,7 +15480,9 @@ def _live_rule_line(sweep: BacktestSweep) -> str:
     own Live rule line names the boxes), [; <ladder note>] when the run's
     ladder switch departs from config.py's, _live_sizing_note when the saved
     defaults size differently from this run's primary (always when they hold
-    a per-category k table, which it names), then
+    a per-category k table or K by days values, which it names),
+    _live_pair_choice_note when
+    they choose pairs otherwise than this run ranked them, then
     _live_rebalance_note and _live_sell_note when they rebalance held pairs
     or sell. A rule this run did not simulate has no filter-bar clause or
     ladder note.
@@ -15153,7 +15504,8 @@ def _live_rule_line(sweep: BacktestSweep) -> str:
         rule += f"; category/tag filter ({_live_filter_text(excluded, tags)})"
     if view.where == _LIVE_RULE_NOT_SIMULATED:
         return (f"{prefix}{rule} — not simulated by this run{_live_sizing_note(sweep)}"
-                f"{_live_rebalance_note(sweep)}{_live_sell_note(sweep)}")
+                f"{_live_pair_choice_note(sweep)}{_live_rebalance_note(sweep)}"
+                f"{_live_sell_note(sweep)}")
     # Tier floors off at a band no tier binds at: the tier-on cell holds it
     never_binds = ("" if sweep.live_tier_floors or not view.tier_floors else
                    " (no tier floor binds at this band, so off and on are one rule)")
@@ -15179,7 +15531,8 @@ def _live_rule_line(sweep: BacktestSweep) -> str:
                  "its Exclude tags menu ticks the tags the filter leaves out (the page's "
                  "Live rule line names them)")
     return (f"{prefix}{rule} — {tail}{_live_rule_ladder_note(sweep)}"
-            f"{_live_sizing_note(sweep)}{_live_rebalance_note(sweep)}{_live_sell_note(sweep)}")
+            f"{_live_sizing_note(sweep)}{_live_pair_choice_note(sweep)}"
+            f"{_live_rebalance_note(sweep)}{_live_sell_note(sweep)}")
 
 
 def _tier_floors_bind(band: tuple[float, float]) -> bool:
@@ -16021,6 +16374,8 @@ def _simulate_at_discount(
     series_categories: Mapping | None = None,
     buy_min_days_to_close: int | None = None,
     model: Any = None,
+    rank_by: str = RANK_BY_DEFAULT,
+    k_by_days_tables: Any = None,
 ) -> SweepPoint:
     """
     Choose, size and settle trades from prepared entries at one interval
@@ -16402,6 +16757,25 @@ def _simulate_at_discount(
             config.ModelPin the run's settings hold. Set, the completion
             line's label names "model <its name> <the first 8 digits of its
             fingerprint>" in place of the k.
+        rank_by (str): Keyword-only. What each day's candidates are ranked
+            by, best first, for the cash and the free ladders of that day:
+            config.RANK_BY_EXPECTED, the pair's expected return per 30 days
+            on the money it puts at risk (config.expected_monthly_return, at
+            the chance the Kelly check used that day), or
+            config.RANK_BY_WIN_PROFIT, its profit if it wins, on what its
+            contracts cost, per 30 days. Both read that day's top-of-the-book
+            prices and the days to the later market's close, and neither
+            reads the cap, so which pairs pass, their Kelly fractions and
+            the caps a run is shared across are the same under either.
+            Default config.RANK_BY_DEFAULT.
+        k_by_days_tables (Any): Keyword-only. K by days' values for each day
+            (_KByDaysTables in the package; a test may hand any object with
+            its rules and table_on), or None (default) for none. Set, each
+            pair is bought, added to and trimmed at the k of its own group of
+            days in that day's values; on a day without values, or for a pair
+            whose days are not known, nothing is. The entries must have been
+            found under the values' own rules, and it goes with neither
+            day_tables nor model.
 
     Returns:
         SweepPoint: The trades and daily equity curve, stamped with the resolved
@@ -16418,12 +16792,12 @@ def _simulate_at_discount(
             add-on and trim it made (rebalance_waits), whether it
             rebalanced every day (daily_rebalance), and,
             given per-category k tables, the digest of the all-time one
-            (category_k_digest). Each trade records the k it was sized at
-            and its Kalshi category.
+            (category_k_digest), and what it ranked by (rank_by). Each trade
+            records the k it was sized at and its Kalshi category.
 
     Raises:
-        ValueError: For an unknown population, a bad spread band, a bad size
-            cap, a bad sell_at, a sell_min_days without sell_at or not a
+        ValueError: For an unknown population, an unknown rank_by, a bad
+            spread band, a bad size cap, a bad sell_at, a sell_min_days without sell_at or not a
             whole number of at least 1, a min_move without
             add_to_held or trim_to_kelly or not a number in (0, 1], a
             rebalance_min_days_to_maturity not an int of
@@ -16448,6 +16822,7 @@ def _simulate_at_discount(
         raise ValueError(
             f"population must be one of {_SIMULATION_LABELS}, got {population!r}"
         )
+    _checked_rank_by(rank_by)
     # The band the entries were found under; it goes into the live spread
     # rule (the settings below). config.time_series_spread_band owns the
     # default and the validation; resolving here (once, before the loop)
@@ -16542,20 +16917,46 @@ def _simulate_at_discount(
         # never the run's k); LiveSettings checks the values model mode holds
         settings = replace(settings, model=model.pin)
 
-    # Per-category k: each table a day has read, with the simulation's
+    if k_by_days_tables is not None:
+        # K by days holds only for the kind of pair it was measured on, so a
+        # run given its tables takes entries found under the tables' own rules
+        # alone, and no other source of a pair's k
+        measured = k_by_days_tables.rules
+        rules = (("tier_floors", measured.tier_floors, tier_floors is not False),
+                 ("spread_band", measured.spread_band, (band_lo, band_hi)),
+                 ("buy_min_days_to_close", measured.buy_min_days_to_close,
+                  buy_min_days_to_close or None),
+                 ("day_tables", None, day_tables), ("model", None, model))
+        broken = [f"{name} must be {needed!r}, got {value!r}"
+                  for name, needed, value in rules if value != needed]
+        if broken:
+            raise ValueError("K by days (k_by_days_tables) takes entries found under the rules "
+                             "it was measured with only: " + "; ".join(broken))
+        # What LiveSettings asks of settings with K by days on. None of these
+        # moves a trade here: the entries were already found, and filtered,
+        # under them, and rank_by orders each day's pairs
+        settings = replace(settings, pair_choice=PAIR_CHOICE_EXPECTED,
+                           buy_min_days_to_close=measured.buy_min_days_to_close,
+                           exclude_categories=measured.exclude_categories,
+                           exclude_tags=measured.exclude_tags)
+    # The run's day-by-day tables, and the setting each day's goes into; with
+    # neither kind, every day reads the run's own settings
+    tables_read = day_tables if k_by_days_tables is None else k_by_days_tables
+
+    # Per-category k or K by days: each table a day has read, with the simulation's
     # settings holding it, by the table's id. The table itself is kept
     # beside them, so no other object can take its id while the run lasts.
     # Every table the Kelly gate or the walk reads lands here, which
     # cap_free_from reads after the walk
-    table_settings: dict[int, tuple[KTable, LiveSettings]] = {}
+    table_settings: dict[int, tuple[KTable | KByDays, LiveSettings]] = {}
 
     def settings_on(day: date) -> LiveSettings | None:
         """
         The settings the simulation buys, adds to and trims at on `day`.
 
-        On a single-k run (no day_tables), the simulation's own settings
-        every day. With per-category k, the same settings with that day's
-        table in them (day_tables.table_on), built the first time a table
+        On a single-k run (no tables), the simulation's own settings
+        every day. With per-category k or K by days, the same settings with that
+        day's table in them (the tables' table_on), built the first time a table
         is read and kept for every later day that reads it, so every day
         keeps this simulation's cap, band, tier setting and Rebalance choice.
 
@@ -16567,18 +16968,20 @@ def _simulate_at_discount(
             LiveSettings | None: The settings; None when that day has no
                 table (nothing is bought, added to or trimmed on it).
         """
-        if day_tables is None:
+        if tables_read is None:
             return settings
-        # The caller's tables (a _DayTables in the package): the one that day reads
-        table = day_tables.table_on(day)
+        # The caller's tables (a _DayTables or a _KByDaysTables): the one that day reads
+        table = tables_read.table_on(day)
         if table is None:
             return None
         known = table_settings.get(id(table))
         if known is None:
             # The simulation's own settings with the day's table in them,
             # never settings built elsewhere (LiveSettings checks the table
-            # and the values per-category k holds fixed)
-            known = table_settings[id(table)] = (table, replace(settings, category_k=table))
+            # and the values it goes with)
+            known = table_settings[id(table)] = (
+                table, replace(settings, category_k=table) if k_by_days_tables is None
+                else replace(settings, k_by_days=table))
         return known[1]
 
     # A model replay: each day the model had no forecast for a pair, counted
@@ -16709,10 +17112,10 @@ def _simulate_at_discount(
             fee_approx = fee_per_pair_approx(price_a, price_b, multiplier_a=mult_a,
                                              multiplier_b=mult_b)
             net_spread = (1.0 - price_a - price_b) - fee_approx
-            # REPORTED/RANKED return on the contracts' cost (feeds
-            # entry_monthly_ratio, the ranking key — see the note above
-            # expected_days) — the mirror of strategy.TradeSpec.profit_ratio,
-            # fee-less denominator and all.
+            # The return if the pair wins, on the contracts' cost: what a run
+            # ranking by win profit ranks on (rank_score, below), and the
+            # mirror of strategy.TradeSpec.profit_ratio, fee-less denominator
+            # and all.
             profit_ratio_entry = net_spread / (price_a + price_b) if net_spread > 0 else 0.0
             # Kelly's "b": the SAME numerator over the dollars actually at risk,
             # which include the fee — a losing pair loses cost + fees, not cost
@@ -16762,7 +17165,7 @@ def _simulate_at_discount(
                 continue
             pair_k = (None if monday_settings is None else
                       pair_interval_discount(monday_settings, kalshi_category, spread,
-                                             model_p=model_p))
+                                             model_p=model_p, gap_days=entry["gap_days"]))
             if pair_k is None:
                 # No table that day, or no category or band, or in a model
                 # replay a forecast or mid spread that gives no k: not bought
@@ -16775,14 +17178,18 @@ def _simulate_at_discount(
             # value once the fee is counted on the losing side too (DR-62)
             kelly_f = (p - q / kelly_b_entry) if kelly_b_entry > 0 else -1.0
             if kelly_f > 0:
-                passing.append((monday, kelly_f, profit_ratio_entry, add_on_only, model_p))
+                # What either ranking reads of this day, scored once the days
+                # to the later close are known: the return if it wins, or the
+                # chance it pays, what the contracts cost and their fee
+                returns = (profit_ratio_entry, p, price_a + price_b, fee_approx)
+                passing.append((monday, kelly_f, returns, add_on_only, model_p))
         if not passing:
             # No qualifying Monday has positive expected value at its k
             continue
         # Any passing Monday may be the one traded (and any other passing day
         # the one added on)
         peak_kelly = max(peak_kelly,
-                         *(kelly_f for _m, kelly_f, _ratio, _only, _p in passing))
+                         *(kelly_f for _m, kelly_f, _returns, _only, _p in passing))
         # config.pair_size_cap: the one definition live sizing caps through
         size_cap_for_pair = pair_size_cap(pair_type, cap)
 
@@ -16866,17 +17273,26 @@ def _simulate_at_discount(
 
         # One candidate per passing Monday, priced and ranked on that Monday
         # (and on a daily walk, per other passing day)
-        for monday, kelly_f, profit_ratio_entry, add_on_only, model_p in passing:
+        for monday, kelly_f, returns, add_on_only, model_p in passing:
             entry_date = monday["entry_date"]
             holding_days = max(1, (exit_date - entry_date).days)
 
-            # Ranking metric: the expected return at this Monday's prices per
-            # 30 days to the later close. With no scheduled close carried, a
-            # paid-out market's close time is when it actually closed, which
-            # can be earlier than scheduled, so this can use something not
-            # known on that Monday.
+            # What this day's candidates are ranked by: a return at this
+            # Monday's prices per 30 days to the later close, the pair's
+            # expected return on the money at risk or, for a run ranking by
+            # win profit, its return if it wins. With no scheduled close
+            # carried, a paid-out market's close time is when it actually
+            # closed, which can be earlier than scheduled, so this can use
+            # something not known on that Monday.
             expected_days = max(1, (max(close_a_d, close_b_d) - entry_date).days)
-            entry_monthly_ratio = profit_ratio_entry * 30.0 / expected_days
+            profit_ratio_entry, p, contracts_cost, fee_approx = returns
+            if rank_by == RANK_BY_EXPECTED:
+                # The one definition of the score, at the chance the Kelly
+                # check above used that day
+                rank_score = expected_monthly_return(p, contracts_cost, fee_approx,
+                                                     expected_days)
+            else:
+                rank_score = profit_ratio_entry * 30.0 / expected_days
 
             # Whether this Monday can walk a synthetic book (both markets
             # have one there): decides cap_free_from after the walk
@@ -16896,7 +17312,7 @@ def _simulate_at_discount(
                 "outcome_a": outcome_a,
                 "outcome_b": outcome_b,
                 "kelly_f_capped": min(size_cap_for_pair, kelly_f),
-                "entry_monthly_ratio": entry_monthly_ratio,
+                "rank_score": rank_score,
                 "holding_days": holding_days,
                 "title_a": title_a,
                 "title_b": title_b,
@@ -16984,10 +17400,10 @@ def _simulate_at_discount(
         )
 
     # Chronological order for the cash simulation; within one entry date, take
-    # the best ENTRY-TIME expected return first (the sort is stable, so ties
-    # keep scan order). The ladder rule in Pass 2 decides which rung of a
-    # ladder trades
-    candidates.sort(key=lambda c: (c["entry_date"], -c["entry_monthly_ratio"]))
+    # the best score first (rank_by's, at that day's prices; the sort is
+    # stable, so ties keep scan order). The ladder rule in Pass 2 decides
+    # which rung of a ladder trades
+    candidates.sort(key=lambda c: (c["entry_date"], -c["rank_score"]))
 
     # ── Pass 2: chronological cash-constrained greedy selection ───────────────
     # Walk the candidates in date order with a running cash balance. Each date
@@ -17789,6 +18205,8 @@ def _simulate_at_discount(
             holding_days=c["holding_days"],
             balance_at_entry=checkpoint_value,
             deadline_gap_days=c["gap_days"],
+            lone_gap_days=(None if k_by_days_tables is None
+                           else _lone_gap_days(mA, mB, c["gap_days"], is_ladder)),
             event_ticker=event_a,
             same_event_ladder=is_ladder,
             subtitle_a=mA.get("subtitle") or "",
@@ -17893,15 +18311,18 @@ def _simulate_at_discount(
     # trim's own dependence on it, trim_floor, is added at the return). A
     # walked book is also averaged only as deep as config.max_kelly_fraction
     # allows, which stops moving once the cap reaches the pair type's own
-    # ceiling (its value with no per-trade cap). With per-category k that
-    # ceiling reads the smallest k of the day's table, so the run's is read
-    # at the table with the smallest k of every table the run read
-    if day_tables is None:
+    # ceiling (its value with no per-trade cap). With per-category k or K by
+    # days that ceiling reads the smallest k of the day's table, so the run's
+    # is read at the table with the smallest k of every table the run read
+    if tables_read is None:
         uncapped = replace(settings, size_cap=1.0)
     elif table_settings:
         lowest = min((table for table, _held in table_settings.values()),
                      key=lambda table: table.smallest_k)
-        uncapped = replace(settings, size_cap=1.0, category_k=lowest)
+        if k_by_days_tables is None:
+            uncapped = replace(settings, size_cap=1.0, category_k=lowest)
+        else:
+            uncapped = replace(settings, size_cap=1.0, k_by_days=lowest)
     else:
         # No table was read, so no Monday passed and no book was walked
         uncapped = None
@@ -17953,6 +18374,8 @@ def _simulate_at_discount(
         k_label = f"model {MODEL_NAMES[model.pin.kind]} {model.pin.digest[:8]}"
     elif day_tables is not None:
         k_label = f"per-category k (table {day_tables.all_time.digest})"
+    elif k_by_days_tables is not None:
+        k_label = K_BY_DAYS_LABEL
     else:
         k_label = "k=" + _exact_label(effective_k, ".3f")
     run_label = "{}, band {}{}, {}{}{}{}{}".format(
@@ -18219,6 +18642,7 @@ def _simulate_at_discount(
         daily_rebalance=daily_walk,
         # The run given per-category k tables is named by its all-time table
         category_k_digest=None if day_tables is None else day_tables.all_time.digest,
+        rank_by=rank_by, k_by_days=k_by_days_tables is not None,
     )
 
 
@@ -18486,6 +18910,80 @@ def _settled_utc_date(value: object) -> date | None:
         return None
 
 
+def _calibration_observation(rec: dict) -> tuple[CalibrationObservation | None, bool]:
+    """
+    Reduce one candidate pair to what measuring k needs, or say why it cannot be measured.
+
+    The one place a pair becomes an observation, for the k report
+    (_interval_calibration) and for K by days (_k_by_days_results) alike, so
+    the two measure a pair's gap and count its loss the same way.
+
+    Args:
+        rec (dict): A prepared entry record.
+
+    Returns:
+        tuple[CalibrationObservation | None, bool]: The observation, or None
+            when the pair is not a time-series one, its result is missing or
+            not yes or no, or its premise broke; and whether the premise
+            broke (earlier YES, later NO).
+    """
+    # Only a time-series record has an in-between cell and a deadline
+    # gap; the backtest refuses any other type, so none is measured.
+    if rec["pair_type"] != "time_series":
+        return None, False
+
+    entry = rec["entry"]
+    mA, mB = entry["mA"], entry["mB"]
+    outcome_a = mA.get("result", "")
+    outcome_b = mB.get("result", "")
+
+    # A missing or non-binary settlement cannot be classified as
+    # in-between or not, so it can be neither numerator nor denominator.
+    if outcome_a not in ("yes", "no") or outcome_b not in ("yes", "no"):
+        return None, False
+
+    # Earlier YES with later NO is impossible for a cumulative-deadline
+    # pair: most likely the grouping admitted a non-cumulative one (a
+    # wording false negative), though a genuinely nested pair inverted by
+    # early-REALIZED-close leg ordering can land here too (DR-72).
+    if outcome_a == "yes" and outcome_b == "no":
+        return None, True
+
+    # Market A's event ticker, so a report files the observation under
+    # the series its trade would be filed under ("" when it is missing,
+    # and when it is not a string, which would otherwise raise out of
+    # infer_category)
+    event_ticker = _record_event_ticker(entry)
+    # The UTC date each market settled on (None when its settlement time
+    # cannot be read): the outcome was known once both had settled
+    settled_a = _settled_utc_date(mA.get("settlement_ts"))
+    settled_b = _settled_utc_date(mB.get("settlement_ts"))
+    return CalibrationObservation(
+        # Carried out of _find_entry rather than recomputed, so a
+        # candidate is always bucketed under the very gap its price tier
+        # and the MAX_DEADLINE_GAP_DAYS cutoff were applied on.
+        gap_days=entry["gap_days"],
+        # The market's in-between chance at the midpoints, from the first
+        # qualifying Monday's four quotes: the input the forecast's k
+        # multiplies (config.time_series_mid_spread, DR-78), so k-hat and
+        # k are fractions of one quantity
+        implied=time_series_mid_spread(entry["pA"], entry["nA"],
+                                       entry["pB"], entry["nB"]),
+        in_between=(outcome_a == "no" and outcome_b == "yes"),
+        event_ticker=event_ticker,
+        # The ticker-prefix label BacktestTrade.category carries, which a
+        # report falls back to when the series has no Kalshi category
+        category=infer_category(event_ticker),
+        # The later of the two settlement dates, or None when either is
+        # unreadable; it changes no k-hat figure here
+        known_on=(None if settled_a is None or settled_b is None
+                  else max(settled_a, settled_b)),
+        # The first qualifying Monday, the one whose quotes implied was
+        # measured at
+        entry_on=entry["entry_date"],
+    ), False
+
+
 def _interval_calibration(
     raw_entries: list[dict],
     spread_min: float | None = None,
@@ -18596,63 +19094,12 @@ def _interval_calibration(
     excluded = 0
 
     for rec in raw_entries:
-        # Only a time-series record has an in-between cell and a deadline
-        # gap; the backtest refuses any other type, so none is measured.
-        if rec["pair_type"] != "time_series":
-            continue
-
-        entry = rec["entry"]
-        mA, mB = entry["mA"], entry["mB"]
-        outcome_a = mA.get("result", "")
-        outcome_b = mB.get("result", "")
-
-        # A missing or non-binary settlement cannot be classified as
-        # in-between or not, so it can be neither numerator nor denominator.
-        if outcome_a not in ("yes", "no") or outcome_b not in ("yes", "no"):
-            continue
-
-        # Earlier YES with later NO is impossible for a cumulative-deadline
-        # pair: most likely the grouping admitted a non-cumulative one (a
-        # wording false negative), though a genuinely nested pair inverted by
-        # early-REALIZED-close leg ordering can land here too (DR-72).
-        # Excluded from the denominator and counted for the report either way.
-        if outcome_a == "yes" and outcome_b == "no":
-            excluded += 1
-            continue
-
-        # Market A's event ticker, so a report files the observation under
-        # the series its trade would be filed under ("" when it is missing,
-        # and when it is not a string, which would otherwise raise out of
-        # infer_category)
-        event_ticker = _record_event_ticker(entry)
-        # The UTC date each market settled on (None when its settlement time
-        # cannot be read): the outcome was known once both had settled
-        settled_a = _settled_utc_date(mA.get("settlement_ts"))
-        settled_b = _settled_utc_date(mB.get("settlement_ts"))
-        observations.append(CalibrationObservation(
-            # Carried out of _find_entry rather than recomputed, so a
-            # candidate is always bucketed under the very gap its price tier
-            # and the MAX_DEADLINE_GAP_DAYS cutoff were applied on.
-            gap_days=entry["gap_days"],
-            # The market's in-between chance at the midpoints, from the first
-            # qualifying Monday's four quotes: the input the forecast's k
-            # multiplies (config.time_series_mid_spread, DR-78), so k-hat and
-            # k are fractions of one quantity
-            implied=time_series_mid_spread(entry["pA"], entry["nA"],
-                                           entry["pB"], entry["nB"]),
-            in_between=(outcome_a == "no" and outcome_b == "yes"),
-            event_ticker=event_ticker,
-            # The ticker-prefix label BacktestTrade.category carries, which a
-            # report falls back to when the series has no Kalshi category
-            category=infer_category(event_ticker),
-            # The later of the two settlement dates, or None when either is
-            # unreadable; it changes no k-hat figure here
-            known_on=(None if settled_a is None or settled_b is None
-                      else max(settled_a, settled_b)),
-            # The first qualifying Monday, the one whose quotes implied was
-            # measured at
-            entry_on=entry["entry_date"],
-        ))
+        observation, broken = _calibration_observation(rec)
+        # A broken premise is excluded from the denominator and counted for
+        # the report; a record that cannot be measured is neither
+        excluded += broken
+        if observation is not None:
+            observations.append(observation)
 
     if not observations and not excluded:
         # Nothing measurable and nothing excluded — an empty run (or one
@@ -18663,7 +19110,7 @@ def _interval_calibration(
         return None
 
     buckets: list[IntervalCalibrationBucket] = []
-    for lo, hi in _CALIBRATION_GAP_BANDS:
+    for lo, hi in DEADLINE_GAP_GROUPS:
         band = [o for o in observations
                 if o.gap_days is not None and lo <= o.gap_days <= hi]
         if not band:
@@ -18673,7 +19120,7 @@ def _interval_calibration(
             f"{lo}-{hi}d",
             # Never hardcode the 0.15/0.30 tiers: read them from the same
             # helper _find_entry and the live scanner select with. A band
-            # never straddles the tier boundary (see _CALIBRATION_GAP_BANDS),
+            # never straddles the tier boundary (see config.DEADLINE_GAP_GROUPS),
             # so its upper edge names the whole band's tier. spread_min is the
             # same band floor _find_entry layered on that tier, so the label
             # is the floor these entries were actually detected under — the
@@ -19306,6 +19753,7 @@ def _category_k_results(
     live_wait: int | None,
     run_cap: float,
     single_k: float,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> CategoryKResults | None:
     """
     Build per-category k's tables from the backtest's own candidates, run its four runs and score its forecast.
@@ -19384,6 +19832,8 @@ def _category_k_results(
         single_k (float): The run's own k (its primary point's resolved k),
             in (0, 1]: stamped on each run's point and scored against the
             table.
+        rank_by (str): What the four runs rank each day's candidates by, the
+            run's own ranking; config.RANK_BY_DEFAULT by default.
 
     Returns:
         CategoryKResults | None: The results; their runs and score sums are
@@ -19482,7 +19932,7 @@ def _category_k_results(
             # A wait is refused on a run that does not rebalance
             rebalance_wait_days=live_wait if rebalance else None, day_tables=day_tables,
             series_categories=series_categories,
-            buy_min_days_to_close=fixed["buy_min_days_to_close"])
+            buy_min_days_to_close=fixed["buy_min_days_to_close"], **_rank_option(rank_by))
     results.runs = runs
 
     # The scored set: each candidate priced on a Monday that reads a
@@ -19517,7 +19967,7 @@ def _category_k_results(
                                                         replace(base, category_k=day_table))
         # The one rule a pair's k is read by; with a band and a category, the
         # table always gives one (KTable.lookup)
-        k = pair_interval_discount(known[1], filed_under, o.implied)
+        k = pair_interval_discount(known[1], filed_under, o.implied, gap_days=o.gap_days)
         groups.setdefault(k, []).append(o)
         scored.append(o)
     results.scored = len(scored)
@@ -19981,6 +20431,7 @@ def _half_split(
     min_move: float | None = None,
     rebalance_min_days_to_maturity: int | None = None,
     rebalance_wait_days: int | None = None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> HalfSplit:
     """
     Simulate each half of one scenario's entries alone and keep three numbers each.
@@ -20044,6 +20495,9 @@ def _half_split(
             held pair must go without a trade for both halves to add to it
             or trim it, as the scenario did; forwarded only when set.
             Default None.
+        rank_by (str): Keyword-only. What both halves rank each day's
+            candidates by, as the scenario did; forwarded only when it is not
+            config.RANK_BY_DEFAULT, the default.
 
     Returns:
         HalfSplit: Each half's total return, trade count and entry count. An
@@ -20063,7 +20517,7 @@ def _half_split(
                            sell_min_days=sell_min_days, trim_to_kelly=trim_to_kelly,
                            min_move=min_move,
                            rebalance_min_days_to_maturity=rebalance_min_days_to_maturity,
-                           rebalance_wait_days=rebalance_wait_days)
+                           rebalance_wait_days=rebalance_wait_days, rank_by=rank_by)
     h1 = _simulate_at_discount(first, start_date, initial_balance, k=k,
                                spread_band=band, population=f"{population}/H1",
                                series_categories=None, **options)
@@ -20110,7 +20564,8 @@ def _ex_top_event(
     (point.trim_to_kelly), after the point's minimum price move
     (point.min_move), until its "Rebalance until" days
     (point.rebalance_min_days_to_maturity) and after its wait after a trade
-    (point.rebalance_wait_days).
+    (point.rebalance_wait_days), and it ranks each day's candidates as the
+    point did (point.rank_by).
 
     Args:
         point (SweepPoint): The scenario's "all" or "time_series" point.
@@ -20156,7 +20611,8 @@ def _ex_top_event(
                                                    rebalance_min_days_to_maturity=(
                                                        point.rebalance_min_days_to_maturity),
                                                    rebalance_wait_days=(
-                                                       point.rebalance_wait_days)))
+                                                       point.rebalance_wait_days),
+                                                   rank_by=point.rank_by))
     return top, _total_return(without, initial_balance)
 
 
@@ -20353,7 +20809,8 @@ def _band_sweep_cell(
     own "All" row. Every other population gets a standalone simulation from
     the initial balance, never a slice of the "all" run, so its return,
     drawdown and Sharpe are defined. A population with no entry at this band
-    is skipped rather than simulated as an empty scenario.
+    is skipped rather than simulated as an empty scenario. Every simulation
+    here ranks each day's candidates as the "all" point did (point.rank_by).
 
     Args:
         point (SweepPoint): The cell's "all" point, already simulated.
@@ -20381,7 +20838,7 @@ def _band_sweep_cell(
     cell = [point]
     point.halves = _half_split(halves_by_population["all"], start_date,
                                initial_balance, point_k, band, population="all",
-                               tier_floors=tier_floors)
+                               tier_floors=tier_floors, rank_by=point.rank_by)
     point.ex_top_event = _ex_top_event(point, entries, start_date,
                                        initial_balance, band, population="all",
                                        tier_floors=tier_floors)
@@ -20394,12 +20851,13 @@ def _band_sweep_cell(
         pop_point = _simulate_at_discount(
             subset, start_date, initial_balance, k=point_k,
             spread_band=band, population=label, series_categories=None,
-            **_sim_options(None, False, tier_floors=tier_floors),
+            **_sim_options(None, False, tier_floors=tier_floors, rank_by=point.rank_by),
         )
         if label in _CHECKED_POPULATIONS:
             pop_point.halves = _half_split(
                 halves_by_population[label], start_date, initial_balance,
-                point_k, band, population=label, tier_floors=tier_floors)
+                point_k, band, population=label, tier_floors=tier_floors,
+                rank_by=point.rank_by)
             pop_point.ex_top_event = _ex_top_event(
                 pop_point, subset, start_date, initial_balance, band,
                 population=label, tier_floors=tier_floors)
@@ -20514,7 +20972,8 @@ class _ForecastLookup:
         return self.forecast(ticker_a, ticker_b, moment)[0]
 
 
-def _forecast_lookups(model_run: Any) -> dict[str, _ForecastLookup]:
+def _forecast_lookups(model_run: Any, *,
+                      only: str | None = None) -> dict[str, _ForecastLookup]:
     """
     Build one forecast lookup per trained kind of a training run, in config.MODEL_KINDS order.
 
@@ -20526,10 +20985,13 @@ def _forecast_lookups(model_run: Any) -> dict[str, _ForecastLookup]:
 
     Args:
         model_run (model_lab.TrainingRun): A training run with a forecasts file.
+        only (str | None): Keyword-only. The one kind to read, when a caller
+            needs no other; None (default) reads every trained kind.
 
     Returns:
         dict[str, _ForecastLookup]: Kind -> its lookup, for each kind in
-            final_models.
+            final_models (with only given, that kind alone, or {} when it
+            was not trained).
 
     Raises:
         model_lab.ModelLabError: If the forecasts file is missing or not of
@@ -20541,6 +21003,8 @@ def _forecast_lookups(model_run: Any) -> dict[str, _ForecastLookup]:
     from . import model_lab
     lookups: dict[str, _ForecastLookup] = {}
     for kind, file, digest, _trained_at, _data_through in model_run.final_models:
+        if only is not None and kind != only:
+            continue
         # The pin of the final model; it only turns model pricing on
         pin = ModelPin(kind=kind, file=file, digest=digest)
         # This kind's forecasts at every day's checkpoint; the dict is
@@ -20602,16 +21066,16 @@ class _SavedRule:
     The saved live settings as the Models tab's replays read them; never kept on a sweep.
 
     Built by _saved_rule from the one read of the saved live defaults a run
-    makes. Three cases: settings at a k or with per-category k have a
-    column of their own (name and settings set); settings in model mode
+    makes. Three cases: settings at a k, with per-category k or with K by
+    days have a column of their own (name and settings set); settings in model mode
     stand for that kind's column (model_kind set); with none usable saved,
     every column runs with the run's own values (name, model_kind, settings
     and read_on all None).
 
     Attributes:
         name (str | None): Their column's name (ModelResults.saved_name):
-            "Band <floor>–<ceiling>% · k <k>" for settings at one k, or
-            "Per-category k"; None otherwise.
+            "Band <floor>–<ceiling>% · k <k>" for settings at one k,
+            "Per-category k" or "K by days"; None otherwise.
         model_kind (str | None): The kind they trade in model mode
             (ModelResults.saved_model_kind); None otherwise.
         read_on (date | None): The Pacific calendar day they were read
@@ -20651,12 +21115,14 @@ def _saved_column_name(live: LiveSettings) -> str:
         live (LiveSettings): Saved settings not in model mode.
 
     Returns:
-        str: "Per-category k" with per-category k on; else "Band <floor>–
+        str: "Per-category k" or "K by days" with one of those on; else "Band <floor>–
             <ceiling>% · k <k>", e.g. "Band 20–80% · k 0.75" (the k to two
             decimals, or exactly when two decimals would change it).
     """
     if live.category_k is not None:
         return "Per-category k"
+    if live.k_by_days is not None:
+        return K_BY_DAYS_LABEL
     low, high = live.spread_band
     k = live.interval_discount
     k_text = f"{k:.2f}" if float(f"{k:.2f}") == k else _exact_number(k)
@@ -20712,7 +21178,7 @@ def _saved_rule(live: LiveSettings | None, read_on: date | None, run_cap: float)
 def _saved_entries_found(
     live: LiveSettings,
     *,
-    model_entries: list[dict],
+    model_entries: list[dict] | None,
     no_band: tuple[float, float],
     entries_by_band: Mapping[tuple[float, float], list[dict]],
     tier_off_entries: Mapping[tuple[float, float], list[dict]],
@@ -20734,7 +21200,9 @@ def _saved_entries_found(
 
     Args:
         live (LiveSettings): Saved settings not in model mode.
-        model_entries (list[dict]): The entries model mode's rules found.
+        model_entries (list[dict] | None): The entries model mode's rules
+            found; None when this sweep never looked for them, so a rule that
+            would read them asks for a scan instead of trading nothing.
         no_band (tuple[float, float]): The band 0-1, as the sweep resolved it.
         entries_by_band (Mapping): The run's own entries by band (tier floors
             on, the run's own "Skip if closing within").
@@ -20773,7 +21241,7 @@ def _saved_entries_found(
 
 def _model_mode_options(*, run_k: float, size_cap: float, rebalance: bool,
                         min_move: float | None, until: int | None,
-                        wait: int | None) -> dict:
+                        wait: int | None, rank_by: str = RANK_BY_DEFAULT) -> dict:
     """
     Name the _simulate_at_discount keywords of one replay in model mode.
 
@@ -20801,6 +21269,9 @@ def _model_mode_options(*, run_k: float, size_cap: float, rebalance: bool,
             None for until maturity.
         wait (int | None): The whole days a held pair must go without a
             trade before a rebalance; None for the walk's own.
+        rank_by (str): What each day's candidates are ranked by, the run's
+            own ranking; named only when it is not config.RANK_BY_DEFAULT,
+            the default.
 
     Returns:
         dict: The keywords, without the entries, start, balance, end and model.
@@ -20813,10 +21284,12 @@ def _model_mode_options(*, run_k: float, size_cap: float, rebalance: bool,
             "min_move": min_move if rebalance else None,
             "rebalance_min_days_to_maturity": until if rebalance else None,
             "rebalance_wait_days": wait if rebalance else None,
-            "buy_min_days_to_close": model_fixed["buy_min_days_to_close"]}
+            "buy_min_days_to_close": model_fixed["buy_min_days_to_close"],
+            **_rank_option(rank_by)}
 
 
-def _model_replay_options(kept: dict, run_k: float) -> dict:
+def _model_replay_options(kept: dict, run_k: float, *,
+                          rank_by: str = RANK_BY_DEFAULT) -> dict:
     """
     Name the _simulate_at_discount keywords every model column's replay runs with.
 
@@ -20827,6 +21300,8 @@ def _model_replay_options(kept: dict, run_k: float) -> dict:
     Args:
         kept (dict): _SavedRule.kept.
         run_k (float): The run's own k, in (0, 1].
+        rank_by (str): Keyword-only. The run's ranking, as
+            _model_mode_options takes it.
 
     Returns:
         dict: The keywords, without the entries, start, balance and end.
@@ -20834,10 +21309,11 @@ def _model_replay_options(kept: dict, run_k: float) -> dict:
     return _model_mode_options(
         run_k=run_k, size_cap=kept["size_cap"], rebalance=kept["rebalance"],
         min_move=kept["min_price_move"], until=kept["rebalance_min_days_to_maturity"],
-        wait=kept["rebalance_wait_days"])
+        wait=kept["rebalance_wait_days"], rank_by=rank_by)
 
 
-def _saved_replay_options(live: LiveSettings, day_tables: Any) -> dict:
+def _saved_replay_options(live: LiveSettings, day_tables: Any, *,
+                          rank_by: str = RANK_BY_DEFAULT) -> dict:
     """
     Name the _simulate_at_discount keywords the saved settings' own column replays with.
 
@@ -20848,7 +21324,10 @@ def _saved_replay_options(live: LiveSettings, day_tables: Any) -> dict:
     Args:
         live (LiveSettings): Saved settings not in model mode.
         day_tables (Any): With per-category k, the run's walk-forward tables
-            (_DayTables); None otherwise.
+            (_DayTables); with K by days, the values each day may use
+            (_KByDaysTables); None otherwise.
+        rank_by (str): Keyword-only. What each day's candidates are ranked
+            by; named only when it is not config.RANK_BY_DEFAULT, the default.
 
     Returns:
         dict: The keywords, without the entries, start, balance and end.
@@ -20864,9 +21343,12 @@ def _saved_replay_options(live: LiveSettings, day_tables: Any) -> dict:
                "rebalance_min_days_to_maturity": (live.rebalance_min_days_to_maturity
                                                   if rebalance else None),
                "rebalance_wait_days": live.rebalance_wait_days if rebalance else None,
-               "buy_min_days_to_close": live.buy_min_days_to_close}
+               "buy_min_days_to_close": live.buy_min_days_to_close,
+               **_rank_option(rank_by)}
     if live.category_k is not None:
         options["day_tables"] = day_tables
+    elif live.k_by_days is not None:
+        options["k_by_days_tables"] = day_tables
     return options
 
 
@@ -20961,8 +21443,9 @@ class _ModelReplays:
         columns (tuple[str, ...]): Each trained kind's name
             (config.MODEL_NAMES) in config.MODEL_KINDS order, then
             saved.name when it is set.
-        replays (dict[date, dict[str, SweepPoint]]): From month -> column
-            -> its replay, one SweepPoint per column.
+        replays (dict[date, dict[str, SweepPoint | None]]): From month -> column
+            -> its replay, one SweepPoint per column; None for the saved
+            settings' in a month that begins before K by days had values.
         trades_excluded (dict[date, dict[str, int]]): From month -> column
             -> the trades the saved exclusions dropped from its replay.
         set_aside_pairs (dict[date, int]): From month -> the pairs with a
@@ -20978,17 +21461,559 @@ class _ModelReplays:
         day_tables (Any): With per-category k saved, the walk-forward
             tables its column's replay read (_DayTables, built as
             per-category k's own runs build them), whose table_on(month)
-            prices its forecast; None otherwise.
+            prices its forecast. With K by days saved, the values each day
+            may use (_KByDaysTables), never the saved ones, or None when
+            nothing could be measured. None otherwise.
     """
     saved: _SavedRule
     data_through: date
     months: tuple[date, ...]
     columns: tuple[str, ...]
-    replays: dict[date, dict[str, SweepPoint]]
+    replays: dict[date, dict[str, SweepPoint | None]]
     trades_excluded: dict[date, dict[str, int]]
     set_aside_pairs: dict[date, int]
     saved_trades_set_aside: dict[date, int | None]
     day_tables: Any = None
+
+
+# Why a run whose dates hold no Monday to trade on has no side-by-side rankings
+_NO_CHECKPOINT_TO_RANK = "this run's dates hold no Monday the backtest could trade on"
+
+
+def _live_tradeable_entries(entries: list[dict], live: LiveSettings,
+                            series_categories: Mapping | None) -> list[dict] | None:
+    """
+    Keep the candidate pairs the saved settings' excluded categories and tags let a live run buy.
+
+    A live run never buys a market in an excluded category or tag, as either
+    leg of a pair, and while anything is excluded it leaves out a market
+    whose series Kalshi's /series listing lacks (main._market_exclusion).
+    This is that rule for a backtest candidate, applied before anything is
+    simulated or measured, so no cash is spent on such a pair. The Backtest
+    tab's filter bar instead drops a finished run's trades, and files each
+    by its earlier market alone.
+
+    Args:
+        entries (list[dict]): Prepared entry records.
+        live (LiveSettings): The saved settings (exclude_categories and
+            exclude_tags are read).
+        series_categories (Mapping | None): Kalshi's /series listing.
+
+    Returns:
+        list[dict] | None: The records kept, in order (the same list when
+            nothing is excluded); None when something is excluded and there
+            is no listing to file a market by.
+    """
+    nothing_excluded = live.exclude_categories is None and live.exclude_tags is None
+    if nothing_excluded or not series_categories:
+        return entries if nothing_excluded else None
+    # The one definition of the live category/tag filter
+    keeps = trade_filter_for(live.exclude_categories, live.exclude_tags)
+
+    def tradeable(market: dict) -> bool:
+        """
+        Say whether a live run could buy one market under the saved exclusions.
+
+        Args:
+            market (dict): A settled market's record.
+
+        Returns:
+            bool: False when its series is excluded or not in the listing.
+        """
+        event = market.get("event_ticker") or ""
+        # The one filing rule the live fetch and filter use
+        return (listed_category(event, series_categories) is not None
+                and keeps(*series_labels(event, infer_category(event), series_categories)))
+
+    return [rec for rec in entries
+            if tradeable(rec["entry"]["mA"]) and tradeable(rec["entry"]["mB"])]
+
+
+def _ranking_replays(
+    live: LiveSettings | None,
+    *,
+    saved: _SavedRule,
+    entries: list[dict],
+    model_run: Any,
+    start_date: date,
+    initial_balance: float,
+    end_date: date | None,
+    run_k: float,
+    series_categories: Mapping | None,
+) -> RankingReplays | str:
+    """
+    Replay the saved live settings under each ranking, for the page's side-by-side table.
+
+    Both replays run in this process, during the backtest, and are kept with
+    its results, so building the page later reads no saved setting. They
+    trade the candidates the saved settings' own rules find, less those
+    their excluded categories and tags leave out, and differ only in what
+    each day's pairs are ranked by. Settings at one k use that k; with
+    per-category k each day reads its own table (_DayTables), and in model
+    mode each day reads that day's forecast from the run's own training
+    (from the first tested month, before which no forecast exists).
+
+    Args:
+        live (LiveSettings | None): The run's read of the saved live
+            defaults; None when none usable were saved.
+        saved (_SavedRule): Keyword-only, like everything after it. What
+            _saved_rule made of them.
+        entries (list[dict]): The entries their own rules find (model mode's
+            entries when they trade on a model or per-category k).
+        model_run (Any): The training run (or its failure reason, or None),
+            read only when the saved settings trade on a model.
+        start_date (date): The run's first day.
+        initial_balance (float): Its starting balance, in dollars.
+        end_date (date | None): The last day the run's curves reach; None
+            reads today (UTC).
+        run_k (float): The run's primary k, which a model replay is stamped
+            with and never prices by.
+        series_categories (Mapping | None): Kalshi's /series listing.
+
+    Returns:
+        RankingReplays | str: The two replays; or, when they could not be
+            made, one line that says why, which the page shows.
+    """
+    if live is None:
+        why = "no usable live settings were saved"
+        logging.info("Side-by-side rankings: skipped: %s", why)
+        return why
+    last_day = datetime.now(UTC).date() if end_date is None else end_date
+    start, lookup, day_tables = start_date, None, None
+    rule, why = saved.name, None
+    if live.k_by_days is not None:
+        # K by days is compared on its own (_k_by_days_results), and only one
+        # of the two rankings goes with it, so both replays use the set k
+        live = replace(live, k_by_days=None)
+        rule = _saved_column_name(live)
+    if saved.model_kind is not None:
+        from . import model_lab
+        rule = MODEL_NAMES[saved.model_kind]
+        if not _replays_wanted(model_run):
+            why = f"the saved live settings trade on the {rule} model, and this run trained none"
+        else:
+            try:
+                # The forecasts each day would have had, for this kind alone
+                lookup = _forecast_lookups(model_run, only=saved.model_kind).get(saved.model_kind)
+            except (model_lab.ModelLabError, sqlite3.Error) as exc:
+                why = f"the {rule} model's forecasts could not be read ({exc})"
+            else:
+                if lookup is None:
+                    why = (f"the saved live settings trade on the {rule} model, which this "
+                           "run did not train")
+        if lookup is not None:
+            start = max(start_date, model_run.first_month)
+    elif live.category_k is not None:
+        # Each day's table, built from every candidate per-category k's own
+        # rules find, excluded categories included, as its own runs build it
+        _observations, day_tables = _category_k_day_tables(
+            entries, series_categories, start_date=start_date, last_day=last_day)
+        if day_tables.all_time is None:
+            why = "no per-category k table could be built for the saved live settings"
+    kept = None if why is not None else _live_tradeable_entries(entries, live, series_categories)
+    if why is None and kept is None:
+        why = ("the saved live settings exclude categories or tags, and Kalshi's category "
+               "listing could not be read")
+    if why is not None:
+        logging.warning("Side-by-side rankings: skipped: %s", why)
+        return why
+    # A model's replays begin where its forecasts do
+    records = kept if start == start_date else _entries_from(kept, start)
+    whole = entries if start == start_date else _entries_from(entries, start)
+    runs: dict[str, SweepPoint] = {}
+    for rank_by in RANK_BY_CHOICES:
+        if lookup is None:
+            runs[rank_by] = _saved_replay(
+                records, start, initial_balance, last_day,
+                _saved_replay_options(live, day_tables, rank_by=rank_by),
+                series_categories=series_categories)
+        else:
+            runs[rank_by] = _simulate_at_discount(
+                records, start, initial_balance, quiet=True, end_date=last_day,
+                series_categories=series_categories, model=lookup,
+                **_model_replay_options(saved.kept, run_k, rank_by=rank_by))
+    results = RankingReplays(rule=rule, start=start, end=last_day, pairs=len(records),
+                             pairs_excluded=len(whole) - len(records), runs=runs)
+    logging.info(
+        "Side-by-side rankings: the saved live settings (%s) from %s to %s on %s (%d left out "
+        "by category or tag): %s", rule, start, last_day,
+        _counted(len(records), "candidate pair", "candidate pairs"), results.pairs_excluded,
+        "; ".join(f"{RANK_BY_LABELS[choice]}: {_counted(len(point.trades), 'trade', 'trades')}, "
+                  f"{_total_return(point, initial_balance):+.1%}"
+                  for choice, point in runs.items()))
+    return results
+
+
+def _close_set_ahead(m: dict) -> bool:
+    """
+    Say whether a settled market's close is a date Kalshi set in advance.
+
+    A market whose event happens early closes early, so its real close would
+    make the days between two deadlines look shorter just when the pair lost.
+
+    Args:
+        m (dict): A pair market's record.
+
+    Returns:
+        bool: True when it carries a scheduled close worked out from an
+            expiration date. False for one worked out from close_time, which
+            on a settled market is when it really closed, and for none.
+    """
+    return (_maturity_close(m, scheduled_only=True) is not None
+            and m.get(_SCHEDULED_CLOSE_FIELD_KEY) not in (None, "close_time"))
+
+
+def _days_known_ahead(rec: dict) -> bool:
+    """
+    Say whether K by days may use a pair: whether the days between its deadlines hold however it ended.
+
+    Args:
+        rec (dict): A prepared entry record.
+
+    Returns:
+        bool: True for two deadlines on one event, whose days are in their
+            wording, and for two events whose closes were both set in
+            advance (_close_set_ahead).
+    """
+    mA, mB = rec["entry"]["mA"], rec["entry"]["mB"]
+    return (_is_ladder_pair(rec["pair_type"], mA, mB)
+            or (_close_set_ahead(mA) and _close_set_ahead(mB)))
+
+
+def _k_days_counts_on(rec: dict, known_on: date | None) -> date | None:
+    """
+    The first day a pair's result may count toward a measured k.
+
+    A pair that loses can settle early, while one that wins waits for its
+    deadline, so the newest results hold too many losses. Each pair therefore
+    counts only config.K_BY_DAYS_SETTLE_DAYS days after its later deadline,
+    and never before both contracts have settled.
+
+    Args:
+        rec (dict): A prepared entry record.
+        known_on (date | None): The day by which both contracts had settled
+            (CalibrationObservation.known_on).
+
+    Returns:
+        date | None: That day; None when the settlement or a deadline cannot
+            be read, so the pair never counts. A deadline is the one in the
+            wording, or the scheduled close when that cannot be read.
+    """
+    deadlines = [_stated_deadline_dict(m, _deadline_profile_dict(m))
+                 or _maturity_close(m, as_date=True, scheduled_only=True)
+                 for m in (rec["entry"]["mA"], rec["entry"]["mB"])]
+    if known_on is None or None in deadlines:
+        return None
+    # A result is known the day after the one it came in on, as each day's
+    # pairs are priced in the morning
+    return max(max(deadlines) + timedelta(days=K_BY_DAYS_SETTLE_DAYS),
+               known_on + timedelta(days=1))
+
+
+def _k_by_days_table(observations: Sequence[CalibrationObservation], rules: KDaysRules, *,
+                     built_from: str) -> KByDays | None:
+    """
+    Measure K by days from one set of settled pairs.
+
+    Each k is the share of the pairs that lost, divided by their average mid
+    spread (_calibration_bucket, the backtest's one definition), held at 1 at
+    most. A group of days with too few pairs, or none that lost, uses the k of
+    all pairs together.
+
+    Args:
+        observations (Sequence[CalibrationObservation]): The pairs, each with
+            a usable mid spread and known days between its deadlines.
+        rules (KDaysRules): The rules they were found under.
+        built_from (str): Keyword-only. One line saying which pairs they are.
+
+    Returns:
+        KByDays | None: The values; None when no pair lost, which leaves
+            nothing to measure a k from.
+    """
+    def measured(members: Sequence[CalibrationObservation]) -> tuple[int, int, float | None]:
+        """
+        Count some pairs and their events, and measure their k.
+
+        Args:
+            members (Sequence[CalibrationObservation]): The pairs; may be empty.
+
+        Returns:
+            tuple[int, int, float | None]: Pairs, events (each pair filed
+                under its earlier contract's), and the k; None with no pairs.
+        """
+        return (len(members), len({o.event_ticker for o in members}),
+                _calibration_bucket("", 0.0, members).empirical_k)
+
+    pairs, events, k = measured(observations)
+    if not k:
+        return None
+    overall = KDaysGroup(pairs=pairs, events=events, measured=k, k=min(1.0, k), source="own")
+    groups = []
+    for first, last in DEADLINE_GAP_GROUPS:
+        pairs, events, k = measured([o for o in observations if first <= o.gap_days <= last])
+        own = pairs >= K_BY_DAYS_MIN_GROUP_PAIRS and bool(k)
+        groups.append(KDaysGroup(pairs=pairs, events=events, measured=k,
+                                 k=min(1.0, k) if own else overall.k,
+                                 source="own" if own else "all"))
+    return KByDays(groups=tuple(groups), overall=overall, min_pairs=K_BY_DAYS_MIN_GROUP_PAIRS,
+                   rules=rules, built_from=built_from)
+
+
+class _KByDaysTables:
+    """
+    The K by days values each day may use: measured only on pairs that counted by that day.
+
+    A simulation reads each day's k from table_on (_simulate_at_discount's
+    k_by_days_tables). Unlike per-category k's _DayTables, a day before
+    enough pairs have counted gets no values at all, never ones that know
+    later results, so nothing is bought at a measured k before first_day.
+
+    Attributes:
+        rules (KDaysRules): The rules the pairs were found under.
+        first_day (date | None): The first day that has values: the day
+            config.K_BY_DAYS_MIN_PAIRS pairs have counted and at least one of
+            them lost. None when that never happens.
+    """
+
+    def __init__(self, counted: Iterable[tuple[date, CalibrationObservation]],
+                 rules: KDaysRules, *, built_from: str) -> None:
+        """
+        Keep the pairs in the order they count from.
+
+        Args:
+            counted (Iterable[tuple[date, CalibrationObservation]]): Each
+                pair with the first day it counts (_k_days_counts_on).
+            rules (KDaysRules): The rules the pairs were found under.
+            built_from (str): Keyword-only. One line saying which pairs they
+                are, which each day's values extend with their own count.
+        """
+        self.rules = rules
+        self._built_from = built_from
+        # One order whatever order they came in, so the sums never differ
+        self._counted = sorted(counted, key=lambda item: (item[0], _table_order(item[1])))
+        self._days = [day for day, _observation in self._counted]
+        self._tables: dict[int, KByDays | None] = {}
+        lost = next((day for day, o in self._counted if o.in_between), None)
+        self.first_day = (None if lost is None or len(self._days) < K_BY_DAYS_MIN_PAIRS
+                          else max(lost, self._days[K_BY_DAYS_MIN_PAIRS - 1]))
+
+    def table_on(self, day: date) -> KByDays | None:
+        """
+        The values one day may use.
+
+        Args:
+            day (date): Any day.
+
+        Returns:
+            KByDays | None: Measured on the pairs that count from that day or
+                earlier, one object per distinct set of pairs; None before first_day.
+        """
+        if self.first_day is None or day < self.first_day:
+            return None
+        count = bisect.bisect_right(self._days, day)
+        if count not in self._tables:
+            self._tables[count] = _k_by_days_table(
+                [o for _day, o in self._counted[:count]], self.rules,
+                built_from=(f"{self._built_from}, the {count:,} that counted by "
+                            f"{self._days[count - 1].isoformat()}"))
+        return self._tables[count]
+
+
+@dataclass
+class _KDaysPairs:
+    """
+    The pairs K by days is measured on, compared on and scored on: the same ones each time.
+
+    Attributes:
+        kept (list[dict]): Their records, in scan order.
+        observations (list[tuple[date | None, CalibrationObservation]]): Each
+            kept pair that can be measured, with the first day it counts.
+        tables (_KByDaysTables): The values each day may use.
+        left_out (list[CalibrationObservation]): The measurable pairs left
+            out because a contract's close was not set in advance.
+        excluded (int): The pairs left out by category or tag.
+    """
+    kept: list[dict]
+    observations: list[tuple[date | None, CalibrationObservation]]
+    tables: _KByDaysTables
+    left_out: list[CalibrationObservation]
+    excluded: int
+
+
+def _k_by_days_pairs(entries: list[dict], live: LiveSettings,
+                     series_categories: Mapping | None, *, start_date: date,
+                     same_event_ladders: bool) -> _KDaysPairs | None:
+    """
+    Pick the pairs K by days may use, and build the values each day may read from them.
+
+    Two kinds are left out of everything K by days does here: pairs in an
+    excluded category or tag, which live runs never buy, and pairs across two
+    events unless both contracts' closes were set in advance
+    (_days_known_ahead).
+
+    Args:
+        entries (list[dict]): The records the saved settings' own rules find.
+        live (LiveSettings): The saved settings.
+        series_categories (Mapping | None): Kalshi's /series listing.
+        start_date (date): Keyword-only. The run's first day.
+        same_event_ladders (bool): Keyword-only. Whether the run paired two
+            deadlines on one event.
+
+    Returns:
+        _KDaysPairs | None: The pairs; None when categories or tags are
+            excluded and there is no listing to file a market by.
+    """
+    tradeable = _live_tradeable_entries(entries, live, series_categories)
+    if tradeable is None:
+        return None
+    kept: list[dict] = []
+    observations: list[tuple[date | None, CalibrationObservation]] = []
+    left_out: list[CalibrationObservation] = []
+    for rec in tradeable:
+        ours = _days_known_ahead(rec)
+        if ours:
+            kept.append(rec)
+        observation, _broken = _calibration_observation(rec)
+        # A pair with no usable mid spread has no forecast to measure
+        if observation is None or category_k_band(observation.implied) is None:
+            continue
+        if ours:
+            observations.append((_k_days_counts_on(rec, observation.known_on), observation))
+        else:
+            left_out.append(observation)
+    rules = KDaysRules(tier_floors=live.tier_floors, spread_band=live.spread_band,
+                       buy_min_days_to_close=live.buy_min_days_to_close,
+                       exclude_categories=live.exclude_categories,
+                       exclude_tags=live.exclude_tags, same_event_ladders=same_event_ladders)
+    tables = _KByDaysTables(
+        ((day, o) for day, o in observations if day is not None), rules,
+        built_from=f"backtest pairs from {start_date.isoformat()} under the saved live rules")
+    return _KDaysPairs(kept=kept, observations=observations, tables=tables, left_out=left_out,
+                       excluded=len(entries) - len(tradeable))
+
+
+def _k_by_days_results(
+    live: LiveSettings | None,
+    *,
+    entries: list[dict],
+    start_date: date,
+    initial_balance: float,
+    end_date: date | None,
+    same_event_ladders: bool,
+    series_categories: Mapping | None,
+) -> KByDaysResults | str:
+    """
+    Measure K by days on the saved live rules' pairs, and compare it with the k those settings hold.
+
+    Both replays trade the same pairs under the same settings, start on the
+    first day K by days has values, and rank each day's pairs by expected
+    return, the one ranking K by days is allowed with; only the k differs.
+    The three forecasts are then scored on the pairs first priced from that
+    day on. Every measured k they use knows only results in by the day the
+    pair was priced.
+
+    Args:
+        live (LiveSettings | None): The run's read of the saved live
+            settings; None when none usable were saved.
+        entries (list[dict]): Keyword-only, like everything after it. The
+            entries those settings' own rules find, with their quotes.
+        start_date (date): The run's first day.
+        initial_balance (float): Its starting balance, in dollars.
+        end_date (date | None): The last day the run's curves reach; None
+            reads today (UTC).
+        same_event_ladders (bool): Whether the run paired two deadlines on one event.
+        series_categories (Mapping | None): Kalshi's /series listing.
+
+    Returns:
+        KByDaysResults | str: The values and the comparison; or, when there
+            are none, one line that says why, which the page shows. Values
+            are never given without a comparison.
+    """
+    def skipped(why: str) -> str:
+        """
+        Log why nothing was measured, and hand the reason back.
+
+        Args:
+            why (str): The reason.
+
+        Returns:
+            str: The same reason.
+        """
+        logging.info("K by days: not measured: %s", why)
+        return why
+
+    if live is None:
+        return skipped("no usable live settings were saved")
+    pairs = _k_by_days_pairs(entries, live, series_categories, start_date=start_date,
+                             same_event_ladders=same_event_ladders)
+    if pairs is None:
+        return skipped("the saved live settings exclude categories or tags, and Kalshi's "
+                       "category listing could not be read")
+    last_day = datetime.now(UTC).date() if end_date is None else end_date
+    first = pairs.tables.first_day
+    lost = sum(o.in_between for _day, o in pairs.observations)
+    counted = sum(day is not None and day <= last_day for day, _o in pairs.observations)
+    if first is None or first > last_day:
+        return skipped(f"only {_counted(counted, 'pair', 'pairs')} settled long enough before "
+                       f"{last_day}, and it takes {K_BY_DAYS_MIN_PAIRS}"
+                       if counted < K_BY_DAYS_MIN_PAIRS else
+                       f"none of the {counted:,} pairs that settled lost, so there is no k "
+                       "to measure")
+    # The pairs every forecast can be scored on: priced once there were
+    # values, and settled in time
+    scored = [o for day, o in pairs.observations
+              if day is not None and day <= last_day and o.entry_on >= first]
+    if not scored:
+        return skipped(f"no pair first priced on or after {first}, when the first values were "
+                       "known, has settled long enough to compare them on")
+
+    try:
+        # The saved settings with one k, then with each day's values: any other
+        # source of k they hold is set aside, and both rank as K by days must
+        base = replace(live, category_k=None, model=None, k_by_days=None,
+                       pair_choice=PAIR_CHOICE_EXPECTED)
+        records = _entries_from(pairs.kept, first)
+        final = pairs.tables.table_on(last_day)
+        runs = {key: _saved_replay(records, first, initial_balance, last_day,
+                                   _saved_replay_options(settings, pairs.tables,
+                                                         rank_by=RANK_BY_EXPECTED),
+                                   series_categories=series_categories)
+                # The replay reads each day's own values: `final` only says that K
+                # by days is on
+                for key, settings in zip(_K_DAYS_RUNS, (base, replace(base, k_by_days=final)),
+                                         strict=True)}
+
+        sums = dict.fromkeys(_K_DAYS_SCORES, (0.0, 0.0))
+        for o in scored:
+            table = pairs.tables.table_on(o.entry_on)
+            # The one rule a pair's k is read by, at the days it was bought at
+            by_days = pair_interval_discount(replace(base, k_by_days=table), None, o.implied,
+                                             gap_days=o.gap_days)
+            for key, k in zip(_K_DAYS_SCORES, (base.interval_discount, table.overall.k, by_days),
+                              strict=True):
+                squared, logs = _forecast_score_sums((o,), k)
+                sums[key] = (sums[key][0] + squared, sums[key][1] + logs)
+        results = KByDaysResults(
+            table=final, set_k=base.interval_discount, start=first,
+            end=last_day, pairs=len(pairs.observations), lost=lost, left_out=len(pairs.left_out),
+            left_out_lost=sum(o.in_between for o in pairs.left_out), excluded=pairs.excluded,
+            runs=runs, scored=len(scored), score_sums=sums)
+    except KByDaysTooLarge as exc:
+        # Every day's values hold all those names, so their size is no fault of
+        # the backtest: it says so and goes on, and stops on any other refusal
+        return skipped("the names of the categories and tags the saved live settings exclude "
+                       f"are too long to keep with the values ({exc})")
+    logging.info(
+        "K by days: %s (values %s), beside a set k of %g; from %s to %s: %s; forecast error "
+        "over %s: set k %.4f, one measured k %.4f, K by days %.4f",
+        k_by_days_values_text(results.table), results.table.digest, results.set_k, first,
+        last_day,
+        "; ".join(f"{name} {_counted(len(runs[key].trades), 'trade', 'trades')}, "
+                  f"{_total_return(runs[key], initial_balance):+.1%}"
+                  for key, name in (("set", "set k"), ("days", "K by days"))),
+        _counted(len(scored), "later pair", "later pairs"),
+        *(results.scores(key)[0] for key in _K_DAYS_SCORES))
+    return results
 
 
 def _replays_wanted(model_run: Any) -> bool:
@@ -21022,6 +22047,7 @@ def _model_replays(
     run_k: float,
     series_categories: Mapping | None,
     lookups: Mapping[str, _ForecastLookup] | None = None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> _ModelReplays:
     """
     Replay every trained kind of model, and the saved settings, from each tested month to the last day of data.
@@ -21073,6 +22099,9 @@ def _model_replays(
             trained kind's forecasts (_forecast_lookups' dict), when the
             caller has read them already, so the forecasts file is read once
             per run; None (default) reads them here.
+        rank_by (str): Keyword-only. What every replay ranks each day's
+            candidates by, the run's own ranking; config.RANK_BY_DEFAULT by
+            default.
 
     Returns:
         _ModelReplays | None: Every From month's replays and counts; None,
@@ -21110,6 +22139,15 @@ def _model_replays(
                             "listing was not read, or no candidate had a band and a "
                             "settlement day), so this run keeps no model results")
             return None
+    by_days = saved.settings is not None and saved.settings.k_by_days is not None
+    if by_days:
+        # The values each day may use, measured on this run's own pairs under
+        # the saved rules; the saved column trades only the pairs behind them
+        measured = _k_by_days_pairs(
+            saved_entries, saved.settings, series_categories, start_date=start_date,
+            same_event_ladders=saved.settings.k_by_days.rules.same_event_ladders)
+        saved_entries = [] if measured is None else measured.kept
+        day_tables = None if measured is None else measured.tables
     if lookups is None:
         # Forecasts by pair and day, one lookup per trained kind
         lookups = _forecast_lookups(model_run)
@@ -21131,9 +22169,9 @@ def _model_replays(
     # nothing excluded, every trade kept)
     excluded = (saved.kept["exclude_categories"], saved.kept["exclude_tags"])
     keeps = trade_filter_for(*excluded) if any(excluded) else None
-    model_options = _model_replay_options(saved.kept, run_k)
+    model_options = _model_replay_options(saved.kept, run_k, rank_by=rank_by)
     saved_options = (None if saved.name is None
-                     else _saved_replay_options(saved.settings, day_tables))
+                     else _saved_replay_options(saved.settings, day_tables, rank_by=rank_by))
     columns = (*(MODEL_NAMES[kind] for kind in lookups),
                *(() if saved.name is None else (saved.name,)))
     replays: dict[date, dict[str, SweepPoint]] = {}
@@ -21156,6 +22194,11 @@ def _model_replays(
             row[name], dropped[name] = _without_excluded(
                 point, keeps, series_categories, month, initial_balance, data_through)
         if saved.name is None:
+            saved_trades_set_aside[month] = None
+        elif by_days and (day_tables is None or day_tables.table_on(month) is None):
+            # No values yet when the month begins: not measured, never a
+            # replay whose missing trades would read as a return of zero
+            row[saved.name], dropped[saved.name] = None, 0
             saved_trades_set_aside[month] = None
         else:
             point = _saved_replay(
@@ -21196,6 +22239,7 @@ def _model_cap_replays(
     held_wait: int | None,
     run_k: float,
     series_categories: Mapping | None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> dict[tuple[str, float, str], SweepPoint]:
     """
     Replay every trained model at every size cap and rebalancing choice for the Backtest tab.
@@ -21266,6 +22310,8 @@ def _model_cap_replays(
             never reads it).
         series_categories (Mapping | None): Kalshi's /series listing, handed
             to each walk as the Models tab's model replays hand it.
+        rank_by (str): What each walk ranks each day's candidates by, the
+            run's own ranking; config.RANK_BY_DEFAULT by default.
 
     Returns:
         dict[tuple[str, float, str], SweepPoint]: (kind, cap as a builtin
@@ -21299,7 +22345,8 @@ def _model_cap_replays(
                     # Model mode's fixed rules, this cap and this choice, with
                     # the held movement and wait on the choices that rebalance
                     **_model_mode_options(run_k=run_k, size_cap=cap, rebalance=rebalance,
-                                          min_move=held_move, until=until, wait=held_wait))
+                                          min_move=held_move, until=until, wait=held_wait,
+                                          rank_by=rank_by))
                 simulated += 1
                 # The first point at or above the cap it shares from sizes as
                 # every larger cap
@@ -21349,12 +22396,35 @@ def _market_event_tickers(entries: list[dict]) -> dict[str, str]:
     return event_tickers
 
 
+def _pair_gap_days(entries: list[dict]) -> dict[frozenset, int]:
+    """
+    Map each pair of the entries to the days the backtest counts between its two deadlines.
+
+    A scored pair's k can depend on those days, and the backtest and live
+    runs count them one way: two rungs of one event by their wording, two
+    events by their scheduled closes (_find_entry's "gap_days"). The pair
+    database counts every pair by its wording, so its own count is not read.
+    A pair is named by its two tickers in no order, since the database orders
+    a pair by its stated deadlines and the backtest by its markets' closes.
+
+    Args:
+        entries (list[dict]): Prepared entry records.
+
+    Returns:
+        dict[frozenset, int]: {market A's ticker, market B's ticker} -> days.
+    """
+    return {frozenset((rec["entry"]["mA"]["ticker"], rec["entry"]["mB"]["ticker"])):
+            rec["entry"]["gap_days"] for rec in entries}
+
+
 def _saved_forecasts(
     rows: Any,
     settings: LiveSettings,
     month_tables: Sequence[tuple[int, KTable]] | None,
     event_tickers: Mapping[str, str],
     *,
+    day_values: Any = None,
+    gap_days: Mapping[frozenset, int],
     series_categories: Mapping | None,
 ) -> np.ndarray | None:
     """
@@ -21390,11 +22460,19 @@ def _saved_forecasts(
             first at or before every row's hour; None at one k.
         event_tickers (Mapping[str, str]): Market ticker -> its event
             ticker (_market_event_tickers).
+        day_values (Any): Keyword-only. With K by days, the values each day
+            may use (_KByDaysTables); None otherwise. An hour reads its own
+            UTC day's.
+        gap_days (Mapping[frozenset, int]): Each pair's two market tickers ->
+            the days between its deadlines as the backtest counts them
+            (_pair_gap_days). A pair it lacks has no days to give the k rule.
         series_categories (Mapping | None): Kalshi's /series listing.
 
     Returns:
-        np.ndarray | None: float64, one forecast per row, each from 0 to 1.
-            None when an hour has no usable mid spread (an ask missing, or
+        np.ndarray | None: float64, one forecast per row, each from 0 to 1,
+            or NaN where K by days gives the hour's pair no k (its day has no
+            values yet, or its days are not known). None when an hour has no
+            usable mid spread (an ask missing, or
             the spread PRICE_EPSILON or less, which a buyable test hour
             never has), and one WARNING then says so.
     """
@@ -21412,6 +22490,9 @@ def _saved_forecasts(
     # The saved settings holding each month's table (LiveSettings checks
     # it), one copy per month
     month_settings: dict[int, LiveSettings] = {}
+    # ... and with K by days each day's values, one copy per set of values
+    # (the tables keep them, so no other object can take their id)
+    days_settings: dict[int, LiveSettings] = {}
     band_read = 0
     for place in range(len(rows.p)):
         yes_a, no_a, yes_b, no_b = (float(price) for price in rows.asks[place])
@@ -21423,15 +22504,29 @@ def _saved_forecasts(
                             "(%r), so this run keeps no model results", int(rows.ts[place]),
                             ticker_a, ticker_b, spread)
             return None
-        if month_of is None:
+        # The days the backtest counts between the pair's deadlines, never the
+        # pair database's own count, which reads two events by their wording
+        days = gap_days.get(frozenset(rows.tickers[int(rows.pair[place])]))
+        if day_values is not None:
+            values = day_values.table_on(datetime.fromtimestamp(int(rows.ts[place]), UTC).date())
+            # The one rule, at that day's values; no values, or no days, is no k
+            if values is not None and id(values) not in days_settings:
+                days_settings[id(values)] = replace(settings, k_by_days=values)
+            k = (None if values is None else
+                 pair_interval_discount(days_settings[id(values)], None, spread, gap_days=days))
+            if k is None:
+                forecasts[place] = np.nan
+                continue
+        elif month_of is None:
             # At one k: the saved k, by the one rule (which reads no category then)
-            k = pair_interval_discount(settings, None, spread)
+            k = pair_interval_discount(settings, None, spread, gap_days=days)
         else:
             month = int(month_of[place])
             if month not in month_settings:
                 month_settings[month] = replace(settings, category_k=month_tables[month][1])
             k = pair_interval_discount(month_settings[month],
-                                       categories[int(rows.pair[place])], spread)
+                                       categories[int(rows.pair[place])], spread,
+                                       gap_days=days)
             if k is None:
                 # No listed category: the band's k, every category together
                 k = month_tables[month][1].bands[band].k
@@ -21473,6 +22568,7 @@ def _model_views(
     replays: _ModelReplays,
     event_tickers: Mapping[str, str],
     *,
+    gap_days: Mapping[frozenset, int],
     series_categories: Mapping | None,
 ) -> dict[tuple[date, str], ModelView] | None:
     """
@@ -21506,6 +22602,9 @@ def _model_views(
         event_tickers (Mapping[str, str]): Market ticker -> its event
             ticker (_market_event_tickers), for the saved settings'
             per-category k.
+        gap_days (Mapping[frozenset, int]): Each pair's two market tickers ->
+            the days between its deadlines (_pair_gap_days), which the saved
+            settings' k is read with.
         series_categories (Mapping | None): Kalshi's /series listing.
 
     Returns:
@@ -21528,6 +22627,9 @@ def _model_views(
     if not kinds or not starts:
         return {}
     month_tables = None
+    # K by days reads each hour's own day's values, never the saved ones
+    day_values = (replays.day_tables if saved.settings is not None
+                  and saved.settings.k_by_days is not None else None)
     if saved.settings is not None and saved.settings.category_k is not None:
         # Each month's walk-forward table, never the latest, as the saved
         # column's replay reads it on the month's first day. A month before
@@ -21569,6 +22671,7 @@ def _model_views(
         if saved.name is not None:
             # The saved settings' forecast on the same hours
             saved_p = _saved_forecasts(base, saved.settings, month_tables, event_tickers,
+                                       day_values=day_values, gap_days=gap_days,
                                        series_categories=series_categories)
             if saved_p is None:
                 return None
@@ -21576,9 +22679,20 @@ def _model_views(
         group = _group_ranks(base.groups, base.group)
         for month, moment in starts:
             mask = base.ts >= moment
+            # A column with no replay from this month was not measured (K by
+            # days had no values yet). Where it was, every column is scored on
+            # the same hours: those whose pair K by days gives a k
+            missing = tuple(column for column in replays.columns
+                            if replays.replays[month][column] is None)
+            if day_values is not None and not missing:
+                mask &= ~np.isnan(forecasts[saved.name])
             paid, break_even, groups = base.paid[mask], base.break_even[mask], group[mask]
             metrics: dict[str, dict[str, tuple]] = {metric: {} for metric in MODEL_METRICS}
             for column in replays.columns:
+                if column in missing:
+                    for metric in MODEL_METRICS:
+                        metrics[metric][column] = (None, None, None)
+                    continue
                 p = forecasts[column][mask]
                 # Each figure and its 90% range, the would-buy rule the same for every column
                 scores = model_lab.forecast_metrics(p, paid, model_lab.would_buy(p, break_even),
@@ -21597,7 +22711,7 @@ def _model_views(
                 saved_trades_set_aside=(None if set_aside_trades is None
                                         else int(set_aside_trades)),
                 columns=tuple(replays.columns), metrics=metrics,
-                replays=dict(replays.replays[month]),
+                replays=dict(replays.replays[month]), not_measured=missing,
                 trades_excluded={column: int(count) for column, count
                                  in replays.trades_excluded[month].items()})
     return {(month, row_set): built[(month, row_set)]
@@ -21616,6 +22730,7 @@ def _model_results(
     series_categories: Mapping | None,
     caps: tuple[float, ...] | None = None,
     end_date: date | None = None,
+    rank_by: str = RANK_BY_DEFAULT,
 ) -> ModelResults | None:
     """
     Build the models' results from a training run (or its failure) and the saved settings.
@@ -21667,14 +22782,17 @@ def _model_results(
         end_date (date | None): Keyword-only. The day those replays' curves
             end (the run's primary curve's last day); None reads today
             (UTC), as a walk does.
+        rank_by (str): Keyword-only. What every replay ranks each day's
+            candidates by, the run's own ranking; config.RANK_BY_DEFAULT by
+            default.
 
     Returns:
         ModelResults | None: The results; None when the forecasts file
             could not be read (a missing file, one of another format, or
             tables that cannot be read), the saved settings use per-category
-            k and no table can be built to replay them with, the views could
-            not be built, or the results break their layout, each with one
-            WARNING.
+            k or K by days and no table can be built or kept to replay them
+            with, the views could not be built, or the results break their
+            layout, each with one WARNING.
     """
     from . import model_lab
     if isinstance(model_run, str):
@@ -21686,7 +22804,7 @@ def _model_results(
             saved_read_on=saved.read_on, kept_settings=dict(saved.kept), views={},
             entry_check={}, calibration={}, importance={}, history={}, settle_dropped={},
             first_month=None, data_through=None, trained_at=None, final_models=(),
-            not_trained=dict.fromkeys(MODEL_KINDS, reason))
+            not_trained=dict.fromkeys(MODEL_KINDS, reason), rank_by=rank_by)
     else:
         views: dict[tuple[date, str], ModelView] | None = {}
         if not _replays_wanted(model_run):
@@ -21701,7 +22819,7 @@ def _model_results(
                 replayed = _model_replays(
                     model_run, entries=entries, saved=saved, saved_entries=saved_entries,
                     start_date=start_date, initial_balance=initial_balance, run_k=run_k,
-                    series_categories=series_categories, lookups=lookups)
+                    series_categories=series_categories, lookups=lookups, rank_by=rank_by)
                 if replayed is None:
                     return None
                 logging.info("Models tab: replayed %d From month(s) x %d column(s) (%s) to %s",
@@ -21710,7 +22828,12 @@ def _model_results(
                 # Scored on the forecasts file's test hours; per-category k's
                 # saved forecast files each pair by market A's event ticker,
                 # which the entries hold
+                # K by days is scored only on pairs whose days hold however they ended
+                by_days = saved.settings is not None and saved.settings.k_by_days is not None
                 views = _model_views(model_run, replayed, _market_event_tickers(entries),
+                                     gap_days=_pair_gap_days(
+                                         [rec for rec in entries if _days_known_ahead(rec)]
+                                         if by_days else entries),
                                      series_categories=series_categories)
             except (model_lab.ModelLabError, sqlite3.Error) as exc:
                 # A missing file or one of another format (ModelLabError), or
@@ -21720,6 +22843,13 @@ def _model_results(
                 # rather than stop the run and lose them all
                 logging.warning("Models tab: the forecasts file could not be read (%s), so "
                                 "this run keeps no model results", exc)
+                return None
+            except KByDaysTooLarge as exc:
+                # A day's K by days values with every name the saved settings
+                # exclude pass the size limit: the saved column cannot be
+                # replayed, and as with per-category k no results are kept
+                logging.warning("Models tab: the saved settings (K by days) cannot be "
+                                "replayed: %s, so this run keeps no model results", exc)
                 return None
             if views is None:
                 return None
@@ -21740,7 +22870,7 @@ def _model_results(
                 lookups, entries, first_month=model_run.first_month, start_date=start_date,
                 initial_balance=initial_balance, end_date=end_date, caps=caps,
                 held_move=held_rebalance[0], held_wait=walk_wait, run_k=run_k,
-                series_categories=series_categories)
+                series_categories=series_categories, rank_by=rank_by)
         results = ModelResults(
             saved_name=saved.name, saved_model_kind=saved.model_kind,
             saved_read_on=saved.read_on, kept_settings=dict(saved.kept), views=views,
@@ -21750,7 +22880,7 @@ def _model_results(
             data_through=model_run.data_through, trained_at=model_run.trained_at,
             final_models=tuple(model_run.final_models),
             not_trained=dict(model_run.not_trained), cap_replays=cap_replays,
-            held_rebalance=held_rebalance)
+            held_rebalance=held_rebalance, rank_by=rank_by)
     # The layout's one shape check: results that break it are not kept
     problems = model_results_problems(results)
     if problems:
@@ -21782,6 +22912,9 @@ def _sweep_from_candidates(
     series_categories: Mapping | None = None,
     model_run: Any = None,
     live_read_on: date | None = None,
+    rank_by: str = RANK_BY_DEFAULT,
+    compare_rankings: bool = False,
+    measure_k_by_days: bool = False,
 ) -> BacktestSweep:
     """
     Run every entry pass and every simulation of one backtest over one fetch.
@@ -22087,6 +23220,21 @@ def _sweep_from_candidates(
         live_read_on (date | None): Keyword-only. The Pacific calendar day
             live was read, when the caller read it; None (default) reads
             today's in Pacific time when the replays need it.
+        rank_by (str): Keyword-only. What every simulation ranks each day's
+            candidates by (run_backtest_sweep's rank_by), handed to every
+            family, per-category k's runs and the model replays too, and kept
+            on BacktestSweep.rank_by.
+        compare_rankings (bool): Keyword-only. When True, the saved live
+            settings are also replayed under each ranking, on the entries
+            their own rules find (taken in Phase 1 as the Models tab's saved
+            column takes them, with or without a training run), and the two
+            replays kept on BacktestSweep.ranking_replays (_ranking_replays).
+            False (default) runs none.
+        measure_k_by_days (bool): Keyword-only. When True, K by days is
+            measured on the entries the saved live settings' own rules find,
+            compared with the k they hold, and kept on
+            BacktestSweep.k_by_days (_k_by_days_results). False (default)
+            measures nothing.
 
     Returns:
         BacktestSweep: primary, points (the primary band's k sweep),
@@ -22096,15 +23244,16 @@ def _sweep_from_candidates(
             (carried from candidates), config_same_event_ladders (the
             configured switch, read beside same_event_ladders's
             resolution), tier_off_scenarios, tier_off_calibrations_by_band,
-            cap_sweep, tier_off_cap_sweep, the sixteen
+            cap_sweep, tier_off_cap_sweep, the eighteen
             live_* fields, entry_checkpoint, sell_sweep, depth_model,
             rebalance_sweep, the run's settings (scheduled_close,
             stale_quote_max_age, max_volume_share, buy_min_days_to_close,
-            carried from candidates), close_sweep, category_k and models —
-            see BacktestSweep.
+            carried from candidates), close_sweep, category_k, models and
+            rank_by — see BacktestSweep.
 
     Raises:
-        ValueError: If tier_off_sweep is set without band_sweep (the tier-off
+        ValueError: If rank_by is not one of config.RANK_BY_CHOICES; if
+            tier_off_sweep is set without band_sweep (the tier-off
             family is a band-sweep family: its split date, rescans and cells
             are the band sweep's), checked first; if move_sweep is set
             without rebalance_sweep (the minimum price movements are part of
@@ -22122,6 +23271,9 @@ def _sweep_from_candidates(
             all_pairs and candles_by_ticker were deleted) — loud rather than
             a silent sweep with no pairs and therefore no entries.
     """
+    # The run's ranking, handed to every simulation below when it is not the
+    # one a simulation uses anyway
+    ranked = _rank_option(_checked_rank_by(rank_by))
     if tier_off_sweep and not band_sweep:
         raise ValueError("tier_off_sweep needs band_sweep: the tier-off family "
                          "re-runs the band sweep's binding bands")
@@ -22144,7 +23296,7 @@ def _sweep_from_candidates(
     # Whether the Models tab's replays run: a training run with forecasts
     replays_wanted = _replays_wanted(model_run)
     saved_rule = None
-    if model_run is not None:
+    if model_run is not None or compare_rankings or measure_k_by_days:
         # The saved live defaults, read before the entry passes, whose
         # settings the replays keep: run_backtest_sweep's read, or our own
         # for a direct caller
@@ -22156,16 +23308,30 @@ def _sweep_from_candidates(
         # What every replay keeps of them, and their own column
         saved_rule = _saved_rule(live if isinstance(live, LiveSettings) else None,
                                  live_read_on, _resolve_size_cap(None))
+    # Whether the saved settings are replayed under each ranking: only when
+    # usable ones are saved
+    rankings_wanted = compare_rankings and isinstance(live, LiveSettings)
+    # ... and whether K by days is measured under them
+    days_wanted = measure_k_by_days and isinstance(live, LiveSettings)
+    # Whether those settings hold a per-category k table, whose replays trade
+    # the entries per-category k's fixed rules find. K by days needs them too
+    # when the settings trade on a model, whose fixed rules are the same
+    table_wanted = ((rankings_wanted or days_wanted) and saved_rule.settings is not None
+                    and saved_rule.settings.category_k is not None
+                    or days_wanted and saved_rule.settings is None)
     # A run with the Rebalance family, or with per-category k (three of its
     # four runs rebalance), or with model replays (three of the Backtest
     # tab's four rebalancing choices rebalance, whatever the saved settings
-    # say), checks held pairs every day, so every entry pass below also
+    # say), or whose side-by-side rankings or K by days comparison replay
+    # saved settings that rebalance, checks held pairs every day, so every entry pass below also
     # lists the days between Mondays and every quote gets a daily
     # checkpoint; every other run keeps the weekly ones. A walk that
     # rebalances nothing reads the same figures either way, but the daily
     # lists and quotes cost time and memory on a run that would otherwise
     # keep the weekly ones (no Rebalance family and no per-category k)
-    candidates.daily_rebalance = bool(rebalance_sweep or category_k_sweep or replays_wanted)
+    candidates.daily_rebalance = bool(rebalance_sweep or category_k_sweep or replays_wanted
+                                      or ((rankings_wanted or days_wanted)
+                                          and saved_rule.kept["rebalance"]))
     start_date = candidates.start_date
     primary_band = time_series_spread_band(spread_band)
     # The saved live defaults: run_backtest_sweep's read, or our own for a
@@ -22370,17 +23536,21 @@ def _sweep_from_candidates(
                                                    _close_days=0)
             category_k_scanned = True
 
-    # ── The Models tab (model_run): the entries its replays trade ──────────
+    # ── The Models tab (model_run), the side-by-side rankings
+    # (compare_rankings) and K by days (measure_k_by_days): the entries
+    # their replays trade ──────────────────────────────────────────────────
     # Model mode's fixed rules are per-category k's (tier floors off, spread
     # band 0-1, "Skip if closing within" off), so its entries come from the
-    # same sources, else one more full scan
-    model_entries: list[dict] = []
+    # same sources, else one more full scan. Saved settings with per-category
+    # k trade them too, with or without a training run
+    # None until found, so entries never looked for are not read as "no pair"
+    model_entries: list[dict] | None = None
     model_scanned = False
     # The saved settings' own entries, when they are at a k or with
     # per-category k (None otherwise)
     saved_entries: list[dict] | None = None
     saved_scanned = False
-    if replays_wanted:
+    if replays_wanted or table_wanted:
         if category_k_sweep:
             model_entries = category_k_entries
         elif 0 in close_off_entries and no_band in close_off_entries[0]:
@@ -22388,29 +23558,30 @@ def _sweep_from_candidates(
         elif own_off and no_band in tier_off_entries:
             model_entries = tier_off_entries[no_band]
         else:
-            logging.info("Models tab: scanning every time-series pair at %s with the tier "
-                         "floors off and \"Skip if closing within\" off", _band_label(no_band))
+            logging.info("Model and per-category k replays: scanning every time-series pair at "
+                         "%s with the tier floors off and \"Skip if closing within\" off",
+                         _band_label(no_band))
             model_entries = _entries_for_band(candidates, no_band, tier_floors=False,
                                               _close_days=0)
             model_scanned = True
-        if saved_rule.settings is not None:
-            saved_entries = _saved_entries_found(
-                saved_rule.settings, model_entries=model_entries, no_band=no_band,
-                entries_by_band=entries_by_band, tier_off_entries=tier_off_entries,
-                close_entries=close_entries, close_off_entries=close_off_entries,
-                own_close=candidates.buy_min_days_to_close)
-            if saved_entries is None:
-                band = time_series_spread_band(saved_rule.settings.spread_band)
-                close = saved_rule.settings.buy_min_days_to_close
-                logging.info("Models tab: scanning every time-series pair at %s with the tier "
-                             "floors %s and \"Skip if closing within\" %s, the saved settings' "
-                             "rules", _band_label(band),
-                             "on" if saved_rule.settings.tier_floors else "off",
-                             _close_choice_label(close or 0))
-                saved_entries = _entries_for_band(
-                    candidates, band, tier_floors=saved_rule.settings.tier_floors,
-                    _close_days=close or 0)
-                saved_scanned = True
+    if (replays_wanted or rankings_wanted or days_wanted) and saved_rule.settings is not None:
+        saved_entries = _saved_entries_found(
+            saved_rule.settings, model_entries=model_entries, no_band=no_band,
+            entries_by_band=entries_by_band, tier_off_entries=tier_off_entries,
+            close_entries=close_entries, close_off_entries=close_off_entries,
+            own_close=candidates.buy_min_days_to_close)
+        if saved_entries is None:
+            band = time_series_spread_band(saved_rule.settings.spread_band)
+            close = saved_rule.settings.buy_min_days_to_close
+            logging.info("Saved live settings' replays: scanning every time-series pair at %s "
+                         "with the tier floors %s and \"Skip if closing within\" %s, their own "
+                         "rules", _band_label(band),
+                         "on" if saved_rule.settings.tier_floors else "off",
+                         _close_choice_label(close or 0))
+            saved_entries = _entries_for_band(
+                candidates, band, tier_floors=saved_rule.settings.tier_floors,
+                _close_days=close or 0)
+            saved_scanned = True
 
     # The prices that value every entry's trades at market while open (every
     # band's records, tier floors on and off, every closing choice's and
@@ -22474,7 +23645,7 @@ def _sweep_from_candidates(
                  else f"{interval_discount:.2f}")
     primary = _simulate_at_discount(
         primary_entries, start_date, initial_balance, k=interval_discount,
-        spread_band=primary_band, population="all",
+        spread_band=primary_band, population="all", series_categories=None, **ranked,
     )
     # Read the RESOLVED discount back off the point rather than re-deriving it
     # from the sentinel: one resolution, so the grid membership below cannot
@@ -22574,7 +23745,7 @@ def _sweep_from_candidates(
                 logging.info("Sweeping interval discount %d/%d: k = %.2f", ki, len(grid), point_k)
                 point = _simulate_at_discount(
                     entries, start_date, initial_balance, k=point_k,
-                    spread_band=band, population="all",
+                    spread_band=band, population="all", series_categories=None, **ranked,
                 )
             if band == primary_band:
                 points.append(point)
@@ -22626,7 +23797,8 @@ def _sweep_from_candidates(
                      bi, len(tier_off_bands), _band_label(band), len(entries))
         for point_k in grid:
             point = _simulate_at_discount(entries, start_date, initial_balance, k=point_k,
-                                          spread_band=band, population="all", tier_floors=False)
+                                          spread_band=band, population="all", tier_floors=False,
+                                          series_categories=None, **ranked)
             if lazy_families:
                 lazy_off_end_dates[(band, point_k, "all")] = _curve_end_date(point)
             # Never recorded in eager: the tier-on CapSweep below re-simulates
@@ -22660,7 +23832,7 @@ def _sweep_from_candidates(
                           ks=tuple(grid), primary_k=effective_k, start_date=start_date,
                           initial_balance=initial_balance, split_date=split_date,
                           checks=band_sweep, entries_by_band=entries_by_band,
-                          eager=eager)
+                          eager=eager, rank_by=rank_by)
         logging.info("Size-cap sweep: %d caps (%s) x %d band(s) x %d k, simulated on "
                      "demand, one (band, k) cell at a time, when a report reads them",
                      len(caps),
@@ -22678,7 +23850,7 @@ def _sweep_from_candidates(
                               start_date=start_date, initial_balance=initial_balance,
                               split_date=split_date, checks=True,
                               entries_by_band=tier_off_entries, eager=off_eager,
-                              tier_floors=False)
+                              tier_floors=False, rank_by=rank_by)
         logging.info("Tier floors off: size-cap sweep: %d caps x %d binding band(s) x %d k, "
                      "simulated on demand, one (band, k) cell at a time, when a report "
                      "reads them", len(caps), len(tier_off_bands), len(grid))
@@ -22698,7 +23870,7 @@ def _sweep_from_candidates(
             off_bands=tuple(tier_off_bands), ks=tuple(grid), primary_k=effective_k,
             start_date=start_date, initial_balance=initial_balance,
             entries_by_band=entries_by_band, off_entries_by_band=tier_off_entries,
-            end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates)
+            end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates, rank_by=rank_by)
         logging.info("Selling early: %d level(s) x %d minimum-days option(s) x %d size cap(s) "
                      "x %d band(s) (%d with the tier floors off) x %d k, each simulated "
                      "when the dashboard reads it",
@@ -22722,7 +23894,7 @@ def _sweep_from_candidates(
             end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates,
             min_moves=_resolve_min_moves() if move_sweep else (),
             maturity_days=_resolve_maturity_days() if maturity_sweep else (),
-            wait_days=other_waits)
+            wait_days=other_waits, rank_by=rank_by)
         logging.info("Rebalancing: %d size cap(s) x %d band(s) (%d with the tier floors off) "
                      "x %d k, checked every day, each simulated when the dashboard reads it",
                      len(rebalance_caps), len(bands), len(tier_off_bands), len(grid))
@@ -22741,7 +23913,7 @@ def _sweep_from_candidates(
             off_bands=tuple(tier_off_bands), ks=tuple(grid), primary_k=effective_k,
             start_date=start_date, initial_balance=initial_balance,
             entries_by_days=close_entries, off_entries_by_days=close_off_entries,
-            end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates)
+            end_dates=lazy_end_dates, off_end_dates=lazy_off_end_dates, rank_by=rank_by)
         logging.info("Other \"Skip if closing within\" choices: %s x %d size cap(s) x %d "
                      "band(s) (%d with the tier floors off) x %d k, each simulated when a "
                      "report reads it",
@@ -22761,7 +23933,7 @@ def _sweep_from_candidates(
             end_date=_curve_end_date(primary), series_categories=series_categories,
             live_cap=live.size_cap if isinstance(live, LiveSettings) else None,
             live_wait=live.rebalance_wait_days if isinstance(live, LiveSettings) else None,
-            run_cap=primary.size_cap, single_k=effective_k)
+            run_cap=primary.size_cap, single_k=effective_k, **ranked)
 
     models = None
     if model_run is not None:
@@ -22776,11 +23948,35 @@ def _sweep_from_candidates(
         # and every rebalancing choice, its curves ending where the primary's
         # ends. Nothing else of the sweep reads them
         models = _model_results(
-            model_run, saved=saved_rule, entries=model_entries, saved_entries=saved_entries,
+            model_run, saved=saved_rule, entries=model_entries or [],
+            saved_entries=saved_entries,
             start_date=start_date, initial_balance=initial_balance, run_k=effective_k,
             series_categories=series_categories,
             caps=tuple(float(cap) for cap in (caps if cap_sweep else (primary.size_cap,))),
-            end_date=_curve_end_date(primary))
+            end_date=_curve_end_date(primary), **ranked)
+
+    ranking_replays = None
+    if compare_rankings:
+        # The saved live settings under each ranking, or why there is none:
+        # handed no ranking of the run's, since it replays both. Settings in
+        # model mode trade model mode's entries
+        ranking_replays = _ranking_replays(
+            live if rankings_wanted else None, saved=saved_rule,
+            entries=(model_entries or []) if saved_entries is None else saved_entries,
+            model_run=model_run, start_date=start_date, initial_balance=initial_balance,
+            end_date=_curve_end_date(primary), run_k=effective_k,
+            series_categories=series_categories)
+
+    k_by_days = None
+    if measure_k_by_days:
+        # The k of each group of days, measured on the pairs the saved live
+        # settings would buy and compared with the k they hold, or why not
+        k_by_days = _k_by_days_results(
+            live if days_wanted else None,
+            entries=(model_entries or []) if saved_entries is None else saved_entries,
+            start_date=start_date, initial_balance=initial_balance,
+            end_date=_curve_end_date(primary), same_event_ladders=ladders,
+            series_categories=series_categories)
 
     return BacktestSweep(
         primary=primary, points=points, calibration=calibration,
@@ -22826,6 +24022,12 @@ def _sweep_from_candidates(
         # The Models tab's results (None: no training run handed in, or
         # results that could not be built whole)
         models=models,
+        # What every simulation above ranked each day's candidates by
+        rank_by=rank_by,
+        # The saved live settings under each ranking (None: not asked for)
+        ranking_replays=ranking_replays,
+        # K by days and its comparison (None: not asked for)
+        k_by_days=k_by_days,
     )
 
 
@@ -22859,6 +24061,9 @@ def run_backtest_sweep(
     category_k_sweep: bool = False,
     series_categories: Mapping | None = None,
     model_run: Any = None,
+    rank_by: str = RANK_BY_DEFAULT,
+    compare_rankings: bool = False,
+    measure_k_by_days: bool = False,
 ) -> BacktestSweep:
     """
     Replay the time-series pair strategy at one interval discount, or at a grid
@@ -23138,6 +24343,24 @@ def run_backtest_sweep(
             runs none of it and leaves models None. backtest.main hands it
             the training run of every full run (backtest._train_models),
             or the reason there is none, and None with --no-models.
+        rank_by (str): Keyword-only. What every simulation of the run ranks
+            each day's candidate pairs by, best first, one of
+            config.RANK_BY_CHOICES (_simulate_at_discount says what each
+            means; backtest.py's --rank-by). Default config.RANK_BY_DEFAULT.
+            It is handed on as an argument all the way down, and the
+            families simulated while the page is built carry it, since the
+            page's worker processes would not see a changed global. Kept on
+            BacktestSweep.rank_by.
+        compare_rankings (bool): Keyword-only. When True, the saved live
+            settings are also replayed under each ranking, side by side, and
+            kept on BacktestSweep.ranking_replays (_sweep_from_candidates
+            says how). backtest.py's full run asks for them. False (default)
+            runs none.
+        measure_k_by_days (bool): Keyword-only. When True, K by days is
+            measured on the pairs the saved live settings' rules find,
+            compared with the k they hold, and kept on
+            BacktestSweep.k_by_days (_k_by_days_results). backtest.py's full
+            run asks for it. False (default) measures nothing.
 
     Returns:
         BacktestSweep: primary (the effective-discount, primary-band result),
@@ -23155,10 +24378,12 @@ def run_backtest_sweep(
             lazy sell_sweep, depth_model, the lazy rebalance_sweep, the
             run's settings (scheduled_close, stale_quote_max_age,
             max_volume_share, buy_min_days_to_close), the lazy close_sweep,
-            category_k and models — see BacktestSweep.
+            category_k, models, rank_by, ranking_replays and k_by_days —
+            see BacktestSweep.
 
     Raises:
-        ValueError: Before any fetch or log line, if tier_off_sweep is set
+        ValueError: Before any fetch or log line, if rank_by is not one of
+            config.RANK_BY_CHOICES, if tier_off_sweep is set
             without band_sweep, if move_sweep, maturity_sweep or wait_sweep
             is set without rebalance_sweep, if interval_discount is not a number in
             (0, 1], if this module's REBALANCE_MIN_DAYS_SINCE_TRADE
@@ -23217,6 +24442,8 @@ def run_backtest_sweep(
     # invalid band is a caller bug, and it must surface in milliseconds, not
     # after a multi-hour fetch. config owns the default and the rule.
     primary_band = time_series_spread_band(spread_band)
+    # ... and so is what every simulation ranks each day's candidates by
+    _checked_rank_by(rank_by)
     # The same for the tier-off family, a band-sweep family: without the band
     # sweep there is no grid, split date or rescan for it to re-run
     if tier_off_sweep and not band_sweep:
@@ -23371,6 +24598,15 @@ def run_backtest_sweep(
             if wait_sweep else
             "off — the dashboard's Wait after a trade select offers the run's own wait alone",
         )
+    # And for what each day's candidate pairs are bought in order of
+    logging.info(
+        "Pair ranking (backtest): %s, per 30 days (--rank-by %s); the saved live settings "
+        "under both rankings: %s", RANK_BY_LABELS[rank_by], rank_by,
+        "on" if compare_rankings else "off",
+    )
+    if measure_k_by_days:
+        logging.info("K by days (backtest): measured under the saved live settings and compared "
+                     "with the k they hold")
     # And the depth model this run builds every trade's synthetic book from
     # (load_depth_model's own line says it was loaded)
     if depth_model is None:
@@ -23478,7 +24714,7 @@ def run_backtest_sweep(
         # band and shapes its equity curve exactly as every other point does.
         empty = _simulate_at_discount(
             [], start_date, initial_balance, k=interval_discount,
-            spread_band=primary_band,
+            spread_band=primary_band, series_categories=None, **_rank_option(rank_by),
         )
         # The Models tab's results with no entry to replay (None: no
         # training run handed in): a training failure still names its reason
@@ -23492,7 +24728,7 @@ def run_backtest_sweep(
                 model_run, saved=saved_rule, entries=[],
                 saved_entries=None if saved_rule.name is None else [],
                 start_date=start_date, initial_balance=initial_balance, run_k=empty.k,
-                series_categories=series_categories)
+                series_categories=series_categories, **_rank_option(rank_by))
         # label_coverage is None on this path by construction — the fetch was
         # skipped, so nothing was censused. The dashboard renders that as "not
         # measured" rather than as healthy coverage, and it is what tells an
@@ -23520,6 +24756,13 @@ def run_backtest_sweep(
                                # ... and no candidate to build a per-category k table from
                                category_k=None,
                                models=models,
+                               rank_by=rank_by,
+                               # Nothing to replay under either ranking
+                               ranking_replays=(_NO_CHECKPOINT_TO_RANK if compare_rankings
+                                                else None),
+                               # ... nor to measure K by days on
+                               k_by_days=(_NO_CHECKPOINT_TO_RANK if measure_k_by_days
+                                          else None),
                                **_live_rule_fields(live))
     else:
         # Every entry pass and simulation. It deletes the candles and pair list
@@ -23540,6 +24783,12 @@ def run_backtest_sweep(
             # The training run the Models tab's replays read, and the day
             # the saved live defaults were read
             model_run=model_run, live_read_on=live_read_on,
+            # What every simulation ranks each day's candidates by
+            rank_by=rank_by,
+            # ... and whether the saved live settings are replayed under both
+            compare_rankings=compare_rankings,
+            # ... and whether K by days is measured under them
+            measure_k_by_days=measure_k_by_days,
         )
     # On every path, "none recorded" included, so the report never omits it
     logging.info("%s", _live_rule_line(result))

@@ -17,6 +17,7 @@ python3 -m kalshi_betting.backtest --start-date 2023-01-01 --balance 50000   # s
 python3 -m kalshi_betting.backtest --no-cache   # instead of reading the disk cache, put the assembled market list together again and fetch every candle again, and the same for the pair database's rebuild (its own market list and candles, so the candles of markets both use are fetched twice)
 python3 -m kalshi_betting.backtest --max-horizon-days 14
 python3 -m kalshi_betting.backtest --interval-discount 0.60   # override k for this run only
+python3 -m kalshi_betting.backtest --rank-by win-profit      # buy each Monday's pairs in order of what a win earns, as backtests did before 2026-12-23 (default: expected, the expected return on the money at risk; docs/claude/known-gotchas/pair-choice-and-k-by-days.md)
 python3 -m kalshi_betting.backtest --no-sweep   # skip the k-grid re-simulation (the dashboard filter bar's k select offers one point; one k column in the scenario explorer)
 python3 -m kalshi_betting.backtest --same-event-ladders     # force same-event deadline ladders ON for this run (the configured default)
 python3 -m kalshi_betting.backtest --no-same-event-ladders  # force them OFF for this run (the rule before the 2026-09-26 decision)
@@ -65,7 +66,7 @@ whose table the page's Per-category k Table section shows; the run simulated the
 already, so no size-cap flag narrows them, and since a rebuild never removes `k_table.json`, an
 earlier one is left beside the page, while a rebuild whose saved run holds the four runs writes
 it again); and `--workers` applies. The flags that shape a run (`--start-date`, `--balance`, `--no-cache`,
-`--max-horizon-days`, `--interval-discount`, `--no-sweep`, the ladder flags, `--spread-min`,
+`--max-horizon-days`, `--interval-discount`, `--no-sweep`, `--rank-by`, the ladder flags, `--spread-min`,
 `--spread-max`, `--no-band-sweep`, the scheduled-close, stale-quote, volume-cap and "Skip if closing
 within" flags, `--no-pair-data`, `--pair-data-only` and `--no-models`) are refused with it; it never trains the models,
 and the page keeps the saved run's model results. Because those lazy cells are simulated with

@@ -165,7 +165,7 @@ class _EndsItsReader:
 
 
 def _sweep(rebalance: dict | None = None, close: dict | None = None,
-           sell: dict | None = None) -> BacktestSweep:
+           sell: dict | None = None, *, contest: str | None = None) -> BacktestSweep:
     """
     A run with every family over two bands, two ks and both Tier floors settings.
 
@@ -174,6 +174,11 @@ def _sweep(rebalance: dict | None = None, close: dict | None = None,
             with these fields.
         close (dict | None): The same for _BadClose.
         sell (dict | None): The same for _BadSell.
+        contest (str | None): Keyword-only. Adds to every band two pairs of
+            one ladder that the rankings order differently
+            (test_backtester._rank_contest), and ranks every simulation by
+            this one of config.RANK_BY_CHOICES. None (default) adds none and
+            names no ranking.
 
     Returns:
         BacktestSweep: The run.
@@ -183,19 +188,26 @@ def _sweep(rebalance: dict | None = None, close: dict | None = None,
     waits = _tb.TestWaitGrid
     entries = {_BANDS[0]: waits._rise(), _BANDS[1]: _FIXTURE._trim_entries()}
     off_entries = {_BANDS[0]: waits._dip(), _BANDS[1]: _FIXTURE._add_on_entries()}
+    named = {} if contest is None else {"rank_by": contest}
+    if contest is not None:
+        monday = next(iter(entries[_BANDS[0]]))["entry"]["entry_date"]
+        for by_band in (entries, off_entries):
+            for band in _BANDS:
+                by_band[band] = [*by_band[band], *_tb._rank_contest(monday)]
     days = {(band, k, "all"): _END for band in _BANDS for k in _KS}
 
     def points(by_band: dict, tier_floors: bool) -> dict:
         """The run's own point at every band and k."""
         return {(band, k): backtester._simulate_at_discount(
                     by_band[band], _START, 10_000.0, k=k, spread_band=band, size_cap=0.20,
-                    quiet=True, end_date=_END, tier_floors=tier_floors)
+                    quiet=True, end_date=_END, tier_floors=tier_floors, **named)
                 for band in _BANDS for k in _KS}
 
     plain, tier_off = points(entries, True), points(off_entries, False)
     primary = plain[_BANDS[1], 0.75]
     axes = {"caps": _CAPS, "primary_cap": 0.20, "bands": _BANDS, "ks": _KS,
             "primary_k": 0.75, "start_date": _START, "initial_balance": 10_000.0}
+    axes |= named
     lazy = {**axes, "split_date": None, "checks": False}
     both = {**axes, "off_bands": _BANDS, "end_dates": days, "off_end_dates": days}
     by_band = {"entries_by_band": entries, "off_entries_by_band": off_entries}
@@ -322,6 +334,17 @@ class TestSamePage:
         monkeypatch.setattr(config, "CONFIRMED_FEE_MULTIPLIERS", frozenset({1.0}))
         one = _page(tmp_path / "one", _sweep(), 1)
         assert _page(tmp_path / "two", _sweep(), 2) == one
+
+    def test_the_run_s_ranking_reaches_the_workers(self, tmp_path):
+        # Two pairs only one of which can be bought, which the rankings order
+        # differently: a worker that fell back on the default would draw
+        # another page than the main process does
+        pages = {}
+        for choice in config.RANK_BY_CHOICES:
+            pages[choice] = _page(tmp_path / f"{choice}-1", _sweep(contest=choice), 1)
+            assert _page(tmp_path / f"{choice}-2", _sweep(contest=choice), 2) == pages[choice]
+        first, second = pages.values()
+        assert first != second
 
     def test_workers_that_cannot_be_used_leave_the_same_page(self, tmp_path, monkeypatch,
                                                              plain, caplog):
@@ -541,6 +564,24 @@ class TestTakenUpAgain:
         one = _page(tmp_path / "one", fewer, 1)
         assert golden.digest(_build(folder, fewer, 2, self._open(folder))) == one
         assert _warnings(caplog) == []
+
+    def test_a_build_of_the_other_ranking_starts_its_own(self, tmp_path):
+        # What one ranking's build finished is never read by the other's
+        first, second = config.RANK_BY_CHOICES
+        folder = tmp_path / "page"
+        kept = self._open(folder)
+        sweep = _sweep(contest=first)
+        with pytest.MonkeyPatch.context() as mp:
+            def publish(*_args):
+                raise KeyboardInterrupt
+            mp.setattr(dashboard, "_publish_page", publish)
+            with pytest.raises(KeyboardInterrupt):
+                _build(folder, sweep, 2, kept)
+        kept.close()
+        jobs = {path.name for path in kept.folder.iterdir() if path.is_dir()}
+        assert len(jobs) == 3
+        alone = _page(tmp_path / "one", _sweep(contest=second), 1)
+        assert golden.digest(_build(folder, _sweep(contest=second), 2, self._open(folder))) == alone
 
     def test_one_worker_keeps_nothing(self, tmp_path, plain):
         folder = tmp_path / "page"

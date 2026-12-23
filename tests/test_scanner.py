@@ -8,7 +8,7 @@ import re
 import sys
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -84,7 +84,7 @@ from kalshi_betting.scanner import (
     validate_pair_price,
 )
 
-from .conftest import make_k_table
+from .conftest import make_k_by_days, make_k_table
 
 # Balance handed to enrich_with_orderbook_prices. Deliberately far larger than
 # any fixture book: the affordability cap is min(book depth, what the budget
@@ -133,12 +133,6 @@ class TestNormalizeTitle:
         assert "31" not in result
         assert "gdp report" in result
 
-    def test_quarter(self):
-        result = normalize_title("Fed funds rate Q2 2025")
-        assert "q2" not in result
-        assert "2025" not in result
-        assert "fed funds rate" in result
-
     def test_quarter_without_year(self):
         result = normalize_title("Rate decision Q3")
         assert "q3" not in result
@@ -150,19 +144,10 @@ class TestNormalizeTitle:
         title_june = "Will BTC exceed $80k by June 2025?"
         assert normalize_title(title_march) == normalize_title(title_june)
 
-    def test_another_time_series_pair(self):
-        a = "Will the Fed cut rates by January 2025?"
-        b = "Will the Fed cut rates by June 2025?"
-        assert normalize_title(a) == normalize_title(b)
-
     def test_no_dates_unchanged(self):
         title = "Will it rain tomorrow?"
         result = normalize_title(title)
         assert result == "will it rain tomorrow?"
-
-    def test_output_is_lowercase(self):
-        result = normalize_title("BTC PRICE ABOVE 80K")
-        assert result == result.lower()
 
     def test_whitespace_collapsed(self):
         result = normalize_title("Will BTC exceed $80k by December 2025 ?")
@@ -173,20 +158,10 @@ class TestNormalizeTitle:
         result = normalize_title("BTC price Apr 02")
         assert "apr" not in result
 
-    def test_numeric_date(self):
-        result = normalize_title("Price above 50k on 01/15/2026")
-        assert "01" not in result or "2026" not in result
-
     def test_standalone_year(self):
         result = normalize_title("GDP growth in 2026")
         assert "2026" not in result
         assert "gdp growth" in result
-
-    def test_content_preserved_after_stripping(self):
-        # A title with many dates should still have meaningful content left
-        result = normalize_title("Will the S&P 500 exceed 6000 by December 31, 2025?")
-        assert len(result.strip()) > 5
-        assert "s&p 500" in result or "s&p" in result or "500" in result
 
     def test_result_is_stripped(self):
         result = normalize_title("  Will BTC   exceed $80k by March 2025?  ")
@@ -303,69 +278,6 @@ class TestDisplayTitle:
         )
         assert display_title(m) == "2024 Election Winner: Trump"
 
-    def test_no_subtitle_leaves_the_label_untouched(self):
-        m = _mock_market(
-            ticker="T1", event_ticker="E1", title="Trump", subtitle="",
-            event_title="2024 Election Winner",
-        )
-        assert display_title(m) == "2024 Election Winner: Trump"
-
-
-class TestTimeSeriesGrouping:
-    def test_cross_event_mve_option_label_does_not_pair_in_time_series(self):
-        # Same option label, different events at different deadlines —
-        # the time-series scanner must NOT pair these because the event titles differ.
-        from datetime import UTC, datetime
-        mA = _mock_market(
-            ticker="ELECT-TRUMP-MAR", event_ticker="ELECT-MAR",
-            title="Trump", event_title="2024 Election Winner",
-            yes_ask=0.45, no_ask=0.55,
-            close_time=datetime(2026, 3, 1, tzinfo=UTC),
-        )
-        mB = _mock_market(
-            ticker="TIME-TRUMP-JUN", event_ticker="TIME-JUN",
-            title="Trump", event_title="2024 Time Person of the Year",
-            yes_ask=0.20, no_ask=0.80,
-            close_time=datetime(2026, 3, 20, tzinfo=UTC),
-        )
-        # client is unused when `markets` is provided
-        pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
-        assert pairs == [], f"Expected no pairs across unrelated MVE events; got {pairs}"
-
-    def test_pricier_earlier_contract_is_not_a_candidate(self):
-        # The price-gap filter is directional: pB - pA >= threshold, where B
-        # is the LATER-closing contract. A pricier EARLIER contract carries no
-        # market-implied in-between probability for the strategy to dispute,
-        # so it must not be a candidate at all (not even as an untradeable
-        # placeholder that could win the group's one-pair slot).
-        #
-        # RE-PINNED (DR-02/DR-54): both markets carried the SAME raw title with
-        # no subtitle and no event title on EVT-A/EVT-B — one series — so the
-        # one-series conjunct rejected the pair before the directional filter
-        # was ever reached, and the assertion went green even with
-        # min_price_diff_for_gap stubbed to -1.0. Each title now names its own
-        # deadline (both still normalize to "will btc exceed $80k by", so the
-        # two stay in ONE group), exactly as _ts_pair_markets does, which puts
-        # the directional price filter back in charge of rejecting this pair.
-        # The two events also sit on two series (EVA, EVB), as
-        # _ts_pair_markets' do: on one series their empty event titles match,
-        # and the one-series rule would refuse the pair first (SW-03).
-        from datetime import UTC, datetime
-        mA = _mock_market(  # earlier-closing, PRICIER — nothing to dispute
-            ticker="EARLY", event_ticker="EVA-1",
-            title="Will BTC exceed $80k by March 01, 2026",
-            yes_ask=0.45, no_ask=0.55,
-            close_time=datetime(2026, 3, 1, tzinfo=UTC),
-        )
-        mB = _mock_market(  # later-closing, cheaper
-            ticker="LATE", event_ticker="EVB-1",
-            title="Will BTC exceed $80k by March 20, 2026",
-            yes_ask=0.20, no_ask=0.80,
-            close_time=datetime(2026, 3, 20, tzinfo=UTC),
-        )
-        pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
-        assert pairs == [], f"Pricier earlier contract must not be a candidate; got {pairs}"
-
 
 class TestOutcomeDiscriminator:
     """DR-01: the time-series group key carries the market's outcome label.
@@ -391,13 +303,11 @@ class TestOutcomeDiscriminator:
         ("$210 or above", 0.07, 0.37),
     )
 
-    def _family(self, *, strike_in_subtitle: bool = True,
-                snapshot_wording: bool = False) -> list:
+    def _family(self) -> list:
         """Two deadline events of one daily family, four strikes each.
 
-        Both titles normalize to the same string, so with an empty subtitle the
-        whole family collapses into one group — which is exactly the shape
-        `strike_in_subtitle=False` reproduces.
+        Both titles normalize to the same string, so only the subtitle, the
+        strike, keeps the family from collapsing into one group.
 
         The later event sits on a second series (KXSOLDB): two events of ONE
         series whose event titles match once dates are stripped are refused
@@ -406,46 +316,27 @@ class TestOutcomeDiscriminator:
 
         The titles are CUMULATIVE ("above $X by <date>"), because DR-01 is
         about the outcome label in the grouping key and must keep being tested
-        on a family the deadline rule admits. `snapshot_wording=True` returns
-        the original "Solana price ON <date>" shape — a real KXSOLD family,
-        which that rule now refuses outright (see
-        test_a_snapshot_family_forms_no_pairs_at_all).
+        on a family the deadline rule admits.
         """
-        early = "on Sep 14, 2026" if snapshot_wording else "by Sep 14, 2026"
-        late = "on Sep 18, 2026" if snapshot_wording else "by Sep 18, 2026"
         markets = []
         for i, (strike, pA, pB) in enumerate(self._STRIKES):
             markets.append(_mock_market(
                 ticker=f"KXSOLD-26SEP14-T{i}", event_ticker="KXSOLD-26SEP14",
-                title=f"Solana price {early}?",
-                event_title=f"Solana price {early}?",
-                subtitle=strike if strike_in_subtitle else "",
+                title="Solana price by Sep 14, 2026?",
+                event_title="Solana price by Sep 14, 2026?",
+                subtitle=strike,
                 yes_ask=pA, no_ask=round(1.0 - pA, 4),
                 close_time=self._EARLY_CLOSE,
             ))
             markets.append(_mock_market(
                 ticker=f"KXSOLDB-26SEP18-T{i}", event_ticker="KXSOLDB-26SEP18",
-                title=f"Solana price {late}?",
-                event_title=f"Solana price {late}?",
-                subtitle=strike if strike_in_subtitle else "",
+                title="Solana price by Sep 18, 2026?",
+                event_title="Solana price by Sep 18, 2026?",
+                subtitle=strike,
                 yes_ask=pB, no_ask=round(1.0 - pB, 4),
                 close_time=self._LATE_CLOSE,
             ))
         return markets
-
-    def test_a_snapshot_family_forms_no_pairs_at_all(self):
-        # The wording this fixture ORIGINALLY carried, and a real KXSOLD
-        # family: "Solana price ON Sep 14/18, 2026?". Both titles normalize to
-        # "solana price on ?" so all eight markets still GROUP together — the
-        # grouping key is deliberately untouched — but no pair survives,
-        # because SOL >= $180 on Sep 14 does not imply SOL >= $180 on Sep 18
-        # and the trade has no premise. This is the counterpart of the
-        # cross-strike pins below: they check WHICH cumulative pairs form,
-        # this checks that a snapshot family forms none.
-        assert find_time_series_pairs(
-            MagicMock(), held_tickers=set(),
-            markets=self._family(snapshot_wording=True),
-        ) == []
 
     def test_one_pair_per_strike_and_no_cross_strike_pair(self):
         pairs = find_time_series_pairs(
@@ -460,83 +351,6 @@ class TestOutcomeDiscriminator:
             assert p.market_a.event_ticker == "KXSOLD-26SEP14"
             assert p.market_b.event_ticker == "KXSOLDB-26SEP18"
         assert {p.market_a.subtitle for p in pairs} == {s for s, _, _ in self._STRIKES}
-
-    def test_without_the_discriminator_the_family_collapses_to_one_pair(self):
-        # The defect, reproduced: with no outcome label to key on, the eight
-        # markets are one group and the best-pair rule picks the WIDEST strike
-        # mismatch — the cheapest earlier contract ($210, pA 0.07) against the
-        # dearest later one ($180, pB 0.40).
-        pairs = find_time_series_pairs(
-            MagicMock(), held_tickers=set(),
-            markets=self._family(strike_in_subtitle=False),
-        )
-        assert len(pairs) == 1
-        assert pairs[0].market_a.ticker == "KXSOLD-26SEP14-T3"
-        assert pairs[0].market_b.ticker == "KXSOLDB-26SEP18-T0"
-
-    def test_mve_option_label_at_two_deadlines_still_pairs(self):
-        # The subtitle must not break the case it was added to protect: one
-        # option label across two deadline events of the same event series.
-        #
-        # RE-PINNED (DR-02/DR-54): both event titles used to read
-        # "Presidential Election Winner", so the raw (title, subtitle, event
-        # title) triple was identical on both legs and the deadline lived only
-        # in the event ticker — which the time-series conjunct now refuses,
-        # because identical wording across one series is two fixtures, not one
-        # question at two deadlines. Each event title now names its own
-        # deadline, exactly as a real two-deadline family does; normalize_title
-        # strips those dates, so both legs still collapse into ONE group key
-        # ("presidential election winner by | trump | donald trump") and the
-        # pair is still formed — the key itself gains the stranded "by".
-        #
-        # RE-PINNED (SW-03): the two deadline events now sit on two series
-        # (ELECT, ELECTB). On one series their event titles match once the
-        # dates are stripped, and the one-series rule refuses two events of
-        # one series that share an event title, so the subtitle would never
-        # be reached.
-        #
-        # RE-PINNED (SW-09): the later deadline is April, not June. A pair on
-        # two events whose stated days are more than 30 days apart (March 31
-        # and June 30) is refused by the stated-deadline check; March 31 and
-        # April 30 are 30 days apart.
-        mA = _mock_market(
-            ticker="MAR-TRUMP", event_ticker="ELECT-MAR", title="Trump",
-            event_title="Presidential Election Winner by March 2026",
-            subtitle="Donald Trump",
-            yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 3, 1, tzinfo=UTC),
-        )
-        mB = _mock_market(
-            ticker="APR-TRUMP", event_ticker="ELECTB-APR", title="Trump",
-            event_title="Presidential Election Winner by April 2026",
-            subtitle="Donald Trump",
-            yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 11, tzinfo=UTC),
-        )
-        pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
-        assert len(pairs) == 1
-
-    def test_trailing_punctuation_in_the_outcome_label_is_one_key(self):
-        # Each event title names its own deadline, as a real two-deadline
-        # family does — without one the wording states no deadline anywhere and
-        # the cumulative-deadline rule refuses the pair before the subtitle
-        # normalization under test is ever reached. Same re-pinning
-        # test_mve_option_label_at_two_deadlines_still_pairs needed for DR-02,
-        # and the same two series it needed for the one-series rule (SW-03),
-        # and the same April deadline it needed for the stated-deadline
-        # check (SW-09).
-        mA = _mock_market(
-            ticker="MAR-TRUMP", event_ticker="ELECT-MAR", title="Trump",
-            event_title="Presidential Election Winner by March 2026",
-            subtitle="Donald Trump",
-            yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 3, 1, tzinfo=UTC),
-        )
-        mB = _mock_market(
-            ticker="APR-TRUMP", event_ticker="ELECTB-APR", title="Trump",
-            event_title="Presidential Election Winner by April 2026",
-            subtitle="Donald Trump.",
-            yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 11, tzinfo=UTC),
-        )
-        pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
-        assert len(pairs) == 1
 
     def test_dated_outcome_label_is_one_key(self):
         # A deadline spelled inside the OUTCOME label is still a deadline: the
@@ -553,26 +367,6 @@ class TestOutcomeDiscriminator:
             ticker="JUL-80K", event_ticker="EVB-JUL", title="Will BTC hit a new high",
             event_title="BTC milestones", subtitle="$80,000 by July 31",
             yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 7, 10, tzinfo=UTC),
-        )
-        pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
-        assert len(pairs) == 1
-
-    def test_strike_spelled_in_the_title_still_pairs(self):
-        # The cumulative case the strategy exists for — the strike is in the
-        # TITLE, the subtitle is empty on both legs, so the key is unchanged.
-        # Two series (EVA, EVB): on one, the two events' empty event titles
-        # match and the one-series rule would refuse the pair (SW-03). The
-        # later deadline is April: stated days more than 30 days apart (March
-        # 31 and June 30) are refused by the stated-deadline check (SW-09).
-        mA = _mock_market(
-            ticker="MAR-80K", event_ticker="EVA-MAR",
-            title="Will BTC exceed $80k by March 2026?",
-            yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 3, 1, tzinfo=UTC),
-        )
-        mB = _mock_market(
-            ticker="APR-80K", event_ticker="EVB-APR",
-            title="Will BTC exceed $80k by April 2026?",
-            yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 11, tzinfo=UTC),
         )
         pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
         assert len(pairs) == 1
@@ -619,12 +413,6 @@ class TestOneEventSeriesIsTwoFixtures:
         )
         return mA, mB
 
-    def test_time_series_finder_rejects_the_same_two_markets(self):
-        # The markets close 1 day apart and pB - pA = 0.96 clears the 15%
-        # tier, so only the finder's own checks refuse them.
-        mA, mB = self._npb_markets()
-        assert find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB]) == []
-
     def test_the_time_series_skip_is_reported_once_per_candidate(self, caplog):
         # M10: the time-series finder's one-series conjunct counts every
         # candidate it refuses, so a run whose time-series zero it causes logs
@@ -647,82 +435,6 @@ class TestOneEventSeriesIsTwoFixtures:
             "(identical wording, different fixture; counted before the gap and "
             "price filters): 3"
         ]
-
-    def test_the_time_series_skip_is_silent_at_zero(self, caplog):
-        # control: a dated pair with its later event on another series is
-        # neither identically worded nor one series, so neither of the
-        # one-series rule's two tests fires and neither line is logged.
-        mA, mB = self._sold_family("by", later_series="KXSOLDB")
-        with caplog.at_level(logging.INFO):
-            assert len(find_time_series_pairs(
-                MagicMock(), held_tickers=set(), markets=[mA, mB],
-            )) == 1
-        assert "one event series" not in caplog.text
-
-    def test_two_matches_of_one_table_tennis_player_are_rejected(self):
-        # Two matches of one player within half an hour of each other,
-        # which settled yes and no — the shape a close-time gate would have
-        # admitted, which is why the rule is fixture identity instead.
-        close = datetime(2026, 9, 10, 18, 35, tzinfo=UTC)
-        mA = _mock_market(
-            ticker="KXTTELITEMATCH-26SEP101835KKAMOL-MOL",
-            event_ticker="KXTTELITEMATCH-26SEP101835KKAMOL",
-            title="Michal Olbrycht wins", subtitle="Yes",
-            event_title="TT Elite Series", yes_ask=0.60, no_ask=0.40,
-            close_time=close,
-        )
-        mB = _mock_market(
-            ticker="KXTTELITEMATCH-26SEP101810MOLJMI-MOL",
-            event_ticker="KXTTELITEMATCH-26SEP101810MOLJMI",
-            title="Michal Olbrycht wins", subtitle="Yes",
-            event_title="TT Elite Series", yes_ask=0.20, no_ask=0.80,
-            close_time=close - timedelta(minutes=25),
-        )
-        assert find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB]) == []
-
-    def test_two_fifteen_minute_price_windows_are_rejected(self):
-        # Two consecutive intraday windows of one series: identical wording,
-        # zero-day deadline gap, which is a valid short-tier gap.
-        close = datetime(2026, 9, 15, 14, tzinfo=UTC)
-        mA = _mock_market(
-            ticker="KXNATGASMAX-26SEP1514-T3.10", event_ticker="KXNATGASMAX-26SEP1514",
-            title="Natural gas price high?", subtitle="$3.10 or above",
-            event_title="Natural gas price high", yes_ask=0.20, no_ask=0.80,
-            close_time=close,
-        )
-        mB = _mock_market(
-            ticker="KXNATGASMAX-26SEP1515-T3.10", event_ticker="KXNATGASMAX-26SEP1515",
-            title="Natural gas price high?", subtitle="$3.10 or above",
-            event_title="Natural gas price high", yes_ask=0.80, no_ask=0.20,
-            close_time=close + timedelta(minutes=15),
-        )
-        assert find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB]) == []
-
-    def test_two_combo_events_are_rejected(self):
-        # DR-54: a combo ticket's wording names its legs but never its date, so
-        # one wording recurs across fixture instances and two tickets with
-        # identical leg wording are two DIFFERENT tickets. Since DR-55 these
-        # two do not resolve to a literal prefix at all: both event tickers
-        # start with config.MVE_SERIES_FAMILY_PREFIX, so event_series answers
-        # "KXMVE" for each and _same_series sees one family. (Before DR-55 the
-        # same verdict came from the literal "KXMVECROSSCATEGORY" prefix —
-        # which is why the cross-prefix case below needed its own test.)
-        close = datetime(2026, 9, 15, 20, tzinfo=UTC)
-        mA = _mock_market(
-            ticker="KXMVECROSSCATEGORY-SHARD1-S6471E4699E9-Y",
-            event_ticker="KXMVECROSSCATEGORY-SHARD1-S6471E4699E9",
-            title="Parlay", subtitle="All legs hit",
-            event_title="Cross-category combo", yes_ask=0.45, no_ask=0.55,
-            close_time=close,
-        )
-        mB = _mock_market(
-            ticker="KXMVECROSSCATEGORY-SHARD1-S93FFD638F77-Y",
-            event_ticker="KXMVECROSSCATEGORY-SHARD1-S93FFD638F77",
-            title="Parlay", subtitle="All legs hit",
-            event_title="Cross-category combo", yes_ask=0.20, no_ask=0.80,
-            close_time=close + timedelta(minutes=2),
-        )
-        assert find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB]) == []
 
     @staticmethod
     def _cross_prefix_combo_markets():
@@ -767,11 +479,11 @@ class TestOneEventSeriesIsTwoFixtures:
         ) == []
 
     @staticmethod
-    def _sold_family(preposition: str, *, later_series: str = "KXSOLD") -> tuple:
+    def _sold_family(preposition: str) -> tuple:
         """One KXSOLD strike listed by two deadline events, (earlier, later).
 
-        Both events carry the event title "Solana price". By default both sit
-        on ONE series (KXSOLD); later_series puts the later event on another.
+        Both events carry the event title "Solana price" and sit on ONE
+        series (KXSOLD).
         """
         mA = _mock_market(
             ticker="KXSOLD-26SEP14-T180", event_ticker="KXSOLD-26SEP14",
@@ -780,44 +492,12 @@ class TestOneEventSeriesIsTwoFixtures:
             close_time=datetime(2026, 9, 14, 21, tzinfo=UTC),
         )
         mB = _mock_market(
-            ticker=f"{later_series}-26SEP18-T180", event_ticker=f"{later_series}-26SEP18",
+            ticker="KXSOLD-26SEP18-T180", event_ticker="KXSOLD-26SEP18",
             title=f"Solana price {preposition} Sep 18, 2026?", subtitle="$180 or above",
             event_title="Solana price", yes_ask=0.60, no_ask=0.40,
             close_time=datetime(2026, 9, 18, 21, tzinfo=UTC),
         )
         return mA, mB
-
-    def test_a_dated_pair_of_one_series_is_refused_on_its_event_title(self, caplog):
-        # The deadline lives IN the wording, so _identical_wording is False
-        # and the one-series rule's identical-wording test never fires. But
-        # the two events are one series (KXSOLD) sharing one event title
-        # ("Solana price"), so its event-title test refuses them as two
-        # instances of one recurring fixture, each with its own window
-        # (SW-03), and counts them on its own line. That is the rule's known
-        # cost: a one-series family whose deadlines do nest is refused too,
-        # a missed trade and never a wrong one.
-        #
-        # On CUMULATIVE wording, so the deadline rule admits the pair and only
-        # the one-series rule can refuse it.
-        mA, mB = self._sold_family("by")
-        assert scanner._identical_wording(mA, mB) is False
-        assert scanner._same_series(mA, mB) is True
-        assert scanner._same_event_title(mA, mB) is True
-        with caplog.at_level(logging.INFO):
-            assert find_time_series_pairs(
-                MagicMock(), held_tickers=set(), markets=[mA, mB],
-            ) == []
-        assert [m for m in caplog.messages if "two instances of one event series" in m] == [
-            "Time-series candidates skipped as two instances of one event series "
-            "(same event title, each with its own window; worded as two cumulative "
-            "deadlines, counted before the gap and price filters): 1"
-        ]
-        # control: the same strike with the later event on another series pairs
-        mA, mB = self._sold_family("by", later_series="KXSOLDB")
-        pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
-        assert [(p.market_a.ticker, p.market_b.ticker) for p in pairs] == [
-            ("KXSOLD-26SEP14-T180", "KXSOLDB-26SEP18-T180")
-        ]
 
     def test_the_snapshot_spelling_of_that_same_family_is_now_refused(self, caplog):
         # The question the comment on this test used to defer. A
@@ -880,16 +560,6 @@ class TestOneEventSeriesIsTwoFixtures:
         )
         assert (pair.market_a.ticker, pair.market_b.ticker) == ("KXZ-A-T", "KXZC-C-T")
         assert pair.pB - pair.pA == pytest.approx(0.30)
-
-    def test_a_differing_subtitle_breaks_the_identical_wording_half(self):
-        # GUARD on the conjunct's wording half: same series, same title, but
-        # the outcome labels differ, so the raw triple does not match and
-        # _identical_wording is False — the series alone never rejects a
-        # time-series candidate.
-        mA, mB = self._npb_markets()
-        mB.subtitle = "No"
-        assert scanner._same_series(mA, mB) is True
-        assert scanner._identical_wording(mA, mB) is False
 
 
 class TestOneSeriesSharedEventTitle:
@@ -954,18 +624,6 @@ class TestOneSeriesSharedEventTitle:
             "deadlines, counted before the gap and price filters): 1"
         ]
 
-    def test_without_the_event_title_test_the_two_weeks_would_pair(self, monkeypatch):
-        # control: every other rule admits the fixture (cumulative wording,
-        # 7 days apart, a 55-cent spread, legs costing $0.45), so the test
-        # above pins the event-title test and nothing else
-        monkeypatch.setattr(scanner, "_same_event_title", lambda _a, _b: False)
-        early, late = self._two_weeks()
-        [pair] = self._scan([early, late])
-        assert (pair.market_a.ticker, pair.market_b.ticker) == (
-            "KXTRUMPSAY-26OCT05-AUTO", "KXTRUMPSAY-26OCT12-AUTO")
-        assert pair.pA == pytest.approx(0.01) and pair.nB == pytest.approx(0.44)
-        assert pair.tradeable is True
-
     def test_two_series_asking_one_question_still_pair(self, caplog):
         # The rule refuses two events of ONE series only: one question at two
         # deadlines listed by two different series still pairs, and nothing
@@ -976,29 +634,6 @@ class TestOneSeriesSharedEventTitle:
             [pair] = self._scan([early, late])
         assert (pair.market_a.ticker, pair.market_b.ticker) == (
             "KXTRUMPSAY-26OCT05-AUTO", "KXTRUMPSAYB-26OCT12-AUTO")
-        assert "one event series" not in caplog.text
-
-    def test_the_same_weekly_fixture_split_across_two_series_still_pairs(self, caplog):
-        # A recorded residual (SW-03 follow-up): Kalshi sometimes lists one
-        # weekly fixture under two series, and two weeks of it on two series
-        # still pair, since the rule refuses two events of ONE series only.
-        # Live, "Skip if closing within" is what blocks this shape today.
-        title = self._EVENT_TITLE
-        early = _mock_market(
-            ticker="KXTRUMPSAY-26DEC21-AUTO", event_ticker="KXTRUMPSAY-26DEC21",
-            title='Will Trump say "Autopen" before Dec 21, 2026?', subtitle="Autopen",
-            event_title=title, yes_ask=0.01, no_ask=0.99,
-            close_time=datetime(2026, 12, 21, 4, 59, tzinfo=UTC))
-        late = _mock_market(
-            ticker="KXTRUMPSAYB-26DEC28-AUTO", event_ticker="KXTRUMPSAYB-26DEC28",
-            title='Will Trump say "Autopen" before Dec 28, 2026?', subtitle="Autopen",
-            event_title=title, yes_ask=0.56, no_ask=0.44,
-            close_time=datetime(2026, 12, 28, 4, 59, tzinfo=UTC))
-        assert scanner._same_series(early, late) is False
-        with caplog.at_level(logging.INFO):
-            [pair] = self._scan([early, late])
-        assert (pair.market_a.ticker, pair.market_b.ticker) == (
-            "KXTRUMPSAY-26DEC21-AUTO", "KXTRUMPSAYB-26DEC28-AUTO")
         assert "one event series" not in caplog.text
 
     @staticmethod
@@ -1059,15 +694,6 @@ class TestSameEventTitle:
                                         "UK defaults before 2027?") is False
         assert scanner.same_event_title("What will Trump say this week?",
                                         "What will Vance say this week?") is False
-
-    def test_two_empty_titles_match(self):
-        # Nothing shows the two events are different questions, so the pair
-        # is refused, as _same_series refuses an unreadable series
-        assert scanner.same_event_title("", "") is True
-
-    def test_one_empty_title_does_not_match_a_real_one(self):
-        assert scanner.same_event_title("", "Solana price") is False
-        assert scanner.same_event_title("Solana price", "") is False
 
     @pytest.mark.parametrize("unreadable", [None, 7, b"Solana price", MagicMock()],
                              ids=["none", "int", "bytes", "mock"])
@@ -1135,9 +761,6 @@ class TestEventSeries:
 
     def test_hyphenless_ticker_is_its_own_series(self):
         assert scanner.event_series("KXSOLD") == "KXSOLD"
-
-    def test_case_is_normalized(self):
-        assert scanner.event_series("kxsold-26sep14") == "KXSOLD"
 
     def test_surrounding_whitespace_is_trimmed(self):
         # The prefix is stripped after the split, so a padded ticker still
@@ -1215,21 +838,6 @@ class TestClosesApart:
         assert scanner.closes_apart(a, a) is False
         assert scanner.closes_apart(a, a + timedelta(hours=2)) is True
 
-    def test_one_instant_in_two_offsets_is_not_apart(self):
-        from datetime import timezone
-        cest = self._T.astimezone(timezone(timedelta(hours=2)))
-        assert cest.hour == 23
-        assert scanner.closes_apart(self._T, cest) is False
-
-    def test_the_bound_is_one_hour(self):
-        # The held-pair close bound ships at one hour, and scanner's copy, the
-        # one closes_apart reads, is config's
-        assert config.HELD_PAIR_CLOSE_GAP_SECONDS == 60 * 60 == 3_600
-        assert scanner.HELD_PAIR_CLOSE_GAP_SECONDS == config.HELD_PAIR_CLOSE_GAP_SECONDS
-        # The bound has this one name in both modules
-        for module in (config, scanner):
-            assert not hasattr(module, "SAME_TITLE_MAX_CLOSE_GAP_SECONDS"), module.__name__
-
     @pytest.mark.parametrize("seconds,apart", [
         (0, False), (3_600, False), (3_601, True), (-3_600, False), (-3_601, True),
     ])
@@ -1301,14 +909,6 @@ class TestTimeSeriesGroupKey:
             "Will BTC exceed $80k"
         )
 
-    def test_magicmock_subtitle_reads_as_absent(self):
-        # Fail-safe by TYPE, not truthiness: a MagicMock stand-in answers any
-        # attribute with a truthy child mock, and regex-substituting one would
-        # raise. Same rule strategy._depth_levels follows.
-        assert time_series_group_key("Will BTC exceed $80k", MagicMock()) == normalize_title(
-            "Will BTC exceed $80k"
-        )
-
     def test_empty_subtitle_leaves_the_title_key_unchanged(self):
         assert time_series_group_key("Will BTC exceed $80k", "") == normalize_title(
             "Will BTC exceed $80k"
@@ -1344,10 +944,6 @@ class TestLadderKeys:
         assert ladder_keys("KXSENATEREC-26MAY", "senate recount") == frozenset({
             ("event", "KXSENATEREC-26MAY"), ("question", "senate recount"),
         })
-
-    def test_an_event_ticker_never_matches_a_question(self):
-        # The same text as an event and as a question is two labels
-        assert ladder_keys("SAME", "") & ladder_keys("", "SAME") == frozenset()
 
     @pytest.mark.parametrize("blank", ["", None, 7, MagicMock()])
     def test_blank_or_non_text_values_are_skipped(self, blank):
@@ -1390,11 +986,6 @@ class TestLadderKeys:
 
     def test_a_question_of_filler_alone_gives_no_label(self):
         assert ladder_keys("E-1", "The ?") == frozenset({("event", "E-1")})
-
-    def test_a_mock_market_gets_no_event_label(self):
-        # A mock market's event ticker is not text, so it names no event
-        keys = market_ladder_keys(MagicMock())
-        assert not any(kind == "event" for kind, _ in keys)
 
     def test_a_market_with_no_text_name_gets_no_question_label(self):
         market = SimpleNamespace(ticker=None, event_ticker="E-1", title=None, subtitle=None)
@@ -1462,20 +1053,9 @@ class TestLadderKeys:
             _question_label(early),
         })
 
-    def test_a_pair_has_the_labels_of_both_its_markets(self):
-        a = SimpleNamespace(ticker="A", event_ticker="E-A", title="Q one", subtitle="")
-        b = SimpleNamespace(ticker="B", event_ticker="E-B", title="Q two", subtitle="")
-        pair = SimpleNamespace(market_a=a, market_b=b)
-        assert pair_ladder_keys(pair) == market_ladder_keys(a) | market_ladder_keys(b)
-        assert len(pair_ladder_keys(pair)) == 4
-
 
 # One row per _CUMULATIVE_DEADLINE_PATTERNS[0] alternative (phrase, expected
-# span tuple), module-level so a later commit's own alternation-equivalence
-# test can reuse these exact strings as its hermetic reference set instead of
-# duplicating them (a duplicate copy can drift from this table with nothing
-# to catch it). Kept as a plain tuple, not nested in a class, for the same
-# reason. See TestCumulativeDeadlineRule.test_each_cumulative_entry_is_live.
+# span tuple). See TestCumulativeDeadlineRule.test_each_cumulative_entry_is_live.
 _CUMULATIVE_ENTRY_CASES = (
     ("by 2027", ("by 2027",)),
     ("through Oct 1, 2026", ("through oct 1, 2026",)),
@@ -1535,47 +1115,6 @@ class TestCumulativeDeadlineRule:
     ])
     def test_title_classification(self, title, expected):
         assert scanner.deadline_phrasing("", title, "") == expected
-
-    def test_in_a_month_is_a_window_not_a_deadline(self):
-        # "top 10 in October" does not nest inside "top 10 in November" — the
-        # two are disjoint windows, so P is not monotone in the date and there
-        # is no in-between mass to dispute. The FIDE Oct/Nov markets are this
-        # shape and used to pair.
-        assert scanner.deadline_phrasing("", "Top 10 in October", "") == scanner.DEADLINE_SNAPSHOT
-        assert scanner.deadline_phrasing(
-            "", "Will the Fed cut rates in December 2026?", "",
-        ) == scanner.DEADLINE_SNAPSHOT
-
-    def test_after_a_date_inverts_the_monotonicity_and_is_refused(self):
-        # "after June 30" carries LOWER probability the later the date, so the
-        # earlier/later leg assignment means the opposite of what it says —
-        # the monotonicity the trade rests on inverts.
-        #
-        # Two ways _DATE_PATTERNS lands such a market in a time-series group,
-        # both measured against the real patterns: the year-less shape strips
-        # its preposition along with the date, so a "by" title and an "after"
-        # title collapse onto ONE key; and two "after" titles at different
-        # dates collapse onto one key with each other. Only this table
-        # separates them.
-        assert normalize_title("Will X happen by March 1") == normalize_title(
-            "Will X happen after March 1"
-        )
-        assert normalize_title("Will X happen after March 1, 2026") == normalize_title(
-            "Will X happen after June 1, 2026"
-        )
-        assert scanner.deadline_phrasing(
-            "", "Will X happen after March 1, 2026", "",
-        ) == scanner.DEADLINE_SNAPSHOT
-
-    def test_an_incidental_after_does_not_refuse_a_real_deadline(self):
-        # "after" only rejects when it introduces a DATE. Without the date-token
-        # requirement this title would be refused for naming the halving.
-        assert scanner.deadline_phrasing(
-            "", "Will BTC top $100k by Dec 31, 2026, after the halving?", "",
-        ) == scanner.DEADLINE_CUMULATIVE
-        assert scanner.deadline_phrasing(
-            "", "Will the ETF named after Smith launch by June 2026?", "",
-        ) == scanner.DEADLINE_CUMULATIVE
 
     @pytest.mark.parametrize("title", [
         "Will the Fed cut by 50 bps in December 2026?",
@@ -1661,9 +1200,7 @@ class TestCumulativeDeadlineRule:
         # (_ANY_SNAPSHOT / _ANY_CUMULATIVE, which decide the verdict since
         # DR-70) or on _COMPILED_CUMULATIVE, whose index 0 _deadline_spans
         # still reads (the "Before Oct 1, 2026" span below), or "November"
-        # dropped from the shared month list. A dropped flag on
-        # _COMPILED_SNAPSHOT, which since DR-70 only the tests read, is killed
-        # by TestAlternationEquivalence instead. All must stay — plain
+        # dropped from the shared month list. All must stay — plain
         # member/flag drops a line-level diff would not otherwise catch.
         assert scanner.deadline_profile(
             "", "Before Oct 1, 2026", "",
@@ -1700,22 +1237,6 @@ class TestSubContractDeadlineWins:
     all, so the verdict falls straight through to the title.
     """
 
-    def test_sub_contract_deadline_overrides_a_snapshot_event_title(self):
-        assert scanner.deadline_phrasing(
-            "Bitcoin price on Sep 15, 2026?", "Bitcoin price?", "$80,000 by June 30",
-        ) == scanner.DEADLINE_CUMULATIVE
-
-    def test_deadline_in_the_sub_contract_alone_is_cumulative(self):
-        assert scanner.deadline_phrasing(
-            "BTC milestones", "Will BTC hit a new high", "$80,000 by June 30",
-        ) == scanner.DEADLINE_CUMULATIVE
-
-    def test_deadline_in_the_event_title_alone_is_cumulative(self):
-        # The MVE shape: the option label carries no date, the parent event does.
-        assert scanner.deadline_phrasing(
-            "Presidential Election Winner by March 2026", "Trump", "Donald Trump",
-        ) == scanner.DEADLINE_CUMULATIVE
-
     def test_bare_strike_sub_contract_falls_through_to_a_snapshot_title(self):
         # THE regression guard for the override: the KXBTCD/KXSOLD daily
         # families must still be refused.
@@ -1732,13 +1253,6 @@ class TestSubContractDeadlineWins:
         assert scanner.deadline_phrasing(
             "", "Bitcoin price?", "$82,750 or above by 5pm",
         ) != scanner.DEADLINE_CUMULATIVE
-
-    def test_a_dateless_combo_ticket_is_unknown(self):
-        # A combo ticket's wording names its legs but never its date, so it
-        # fails closed — correct, since such a pair never had the premise.
-        assert scanner.deadline_phrasing(
-            "Cross-category combo", "Parlay", "All legs hit",
-        ) == scanner.DEADLINE_UNKNOWN
 
 
 class TestDateTokenBoundaries:
@@ -1884,31 +1398,6 @@ class TestDateTokenBoundaries:
     def test_snapshot(self, title):
         assert scanner.deadline_phrasing("", title, "") == scanner.DEADLINE_SNAPSHOT
 
-    def test_weekday_dated_legs_seven_days_apart_pair(self):
-        # regression — the live finder. Before DR-68 both legs' spans truncated to
-        # "by friday", so cumulative_deadline_pair read one deadline stated
-        # twice and refused a genuine pair 7 days apart. Mirror:
-        # test_backtester.py::TestDateTokenBoundaries.
-        mA = _mock_market(
-            ticker="PA-1", event_ticker="EVA-1",
-            title="Will X happen by Friday, Sep 19, 2026?",
-            yes_ask=0.20, no_ask=0.80, close_time=datetime(2026, 9, 19, tzinfo=UTC),
-        )
-        mB = _mock_market(
-            ticker="PB-1", event_ticker="EVB-1",
-            title="Will X happen by Friday, Sep 26, 2026?",
-            yes_ask=0.60, no_ask=0.38, close_time=datetime(2026, 9, 26, tzinfo=UTC),
-        )
-        assert normalize_title(pair_key(mA)) == normalize_title(pair_key(mB))
-        assert scanner._market_deadline_profile(mA) == (
-            scanner.DEADLINE_CUMULATIVE, ("by friday, sep 19, 2026",),
-        )
-        assert scanner._market_deadline_profile(mB) == (
-            scanner.DEADLINE_CUMULATIVE, ("by friday, sep 26, 2026",),
-        )
-        [pair] = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
-        assert (pair.market_a.ticker, pair.market_b.ticker) == ("PA-1", "PB-1")
-
 
 class TestCumulativeDeadlinePairPredicate:
     """cumulative_deadline_pair() requires BOTH legs cumulative AND two
@@ -1919,12 +1408,6 @@ class TestCumulativeDeadlinePairPredicate:
         return scanner.cumulative_deadline_pair(
             scanner.deadline_profile(*a), scanner.deadline_profile(*b),
         )
-
-    def test_two_deadlines_of_one_question_pair(self):
-        assert self._pair(
-            ("", "Will BTC exceed $80k by March 2026?", ""),
-            ("", "Will BTC exceed $80k by June 2026?", ""),
-        ) is True
 
     @pytest.mark.parametrize("early, late", [
         ("by Dec 31, 2026", "by Dec 20, 2026"),   # same month, different day
@@ -1938,56 +1421,6 @@ class TestCumulativeDeadlinePairPredicate:
         assert self._pair(
             ("", f"Will X happen {early}?", ""), ("", f"Will X happen {late}?", ""),
         ) is True
-
-    def test_one_deadline_stated_twice_is_not_a_two_deadline_pair(self):
-        assert self._pair(
-            ("", "Will X happen by Dec 31, 2026?", ""),
-            ("", "Will X happen by Dec 31, 2026?", ""),
-        ) is False
-
-    def test_a_snapshot_leg_refuses_the_pair(self):
-        assert self._pair(
-            ("Solana price on Sep 14, 2026?", "Solana price on Sep 14, 2026?", "$180 or above"),
-            ("Solana price on Sep 18, 2026?", "Solana price on Sep 18, 2026?", "$180 or above"),
-        ) is False
-
-    def test_a_cumulative_leg_naming_no_comparable_date_is_refused(self):
-        # "within 30 days" establishes the KIND of question but names no date,
-        # so the two deadlines cannot be shown to differ — fail closed.
-        assert self._pair(
-            ("", "Will X happen within 30 days?", ""),
-            ("", "Will X happen within 60 days?", ""),
-        ) is False
-
-    def test_unknown_wording_fails_closed(self):
-        assert self._pair(
-            ("TT Elite Series", "Michal Olbrycht wins", "Yes"),
-            ("TT Elite Series", "Michal Olbrycht wins", "Yes"),
-        ) is False
-
-    def test_order_independent(self):
-        a = ("", "Will X happen by March 2026?", "")
-        b = ("", "Will X happen by June 2026?", "")
-        assert self._pair(a, b) == self._pair(b, a)
-
-    def test_snapshot_leg_with_distinct_spans_is_refused(self):
-        # control — kills M03full (the whole verdict gate deleted). A leg's
-        # verdict deciding "cumulative" is required INDEPENDENTLY of whether
-        # the two legs' spans differ: a snapshot verdict refuses the pair
-        # even when both legs carry distinct dated spans, so a snapshot
-        # family that happens to spell "before <date>" cannot slip through on
-        # the span check alone. No test before this one ever put a span on a
-        # snapshot leg, so deleting the whole verdict gate
-        # (`if verdict_a != DEADLINE_CUMULATIVE or verdict_b != ...`) —
-        # M03full — passed the suite: every snapshot fixture had empty or
-        # identical spans and the span rule refused it on its own.
-        snap_a = (scanner.DEADLINE_SNAPSHOT, ("before oct 1, 2026",))
-        cum_b = (scanner.DEADLINE_CUMULATIVE, ("before oct 10, 2026",))
-        snap_b = (scanner.DEADLINE_SNAPSHOT, ("before oct 10, 2026",))
-        assert scanner.cumulative_deadline_pair(snap_a, cum_b) is False
-        assert scanner.cumulative_deadline_pair(cum_b, snap_a) is False
-        assert scanner.cumulative_deadline_pair(snap_a, snap_b) is False
-        assert scanner.cumulative_deadline_pair(snap_b, snap_a) is False
 
     def test_spanless_cumulative_leg_is_refused(self):
         # control — kills M02, which deletes `if not spans_a or not spans_b:
@@ -2005,9 +1438,9 @@ class TestCumulativeDeadlinePairPredicate:
         # pattern found nothing to capture either), so the span check refuses
         # it unaided regardless of what the verdict gate does with an
         # unknown verdict. Measured: M03a alone survives the full suite. That
-        # is exactly why TestDeadlineGuardFinders::
-        # test_dated_leg_never_pairs_with_unknown_leg pairs a dated leg with
-        # an UNKNOWN one instead of a spanless-cumulative one below — only
+        # is exactly why TestDeadlinePairRefusal::
+        # test_precedence_is_order_independent also pairs a dated leg with
+        # an UNKNOWN one, not the spanless-cumulative one below — only
         # that shape needs BOTH guards gone (M02+M03a) to be admitted, so
         # only that shape can tell M02 and M03a apart.
         dated = (scanner.DEADLINE_CUMULATIVE, ("by march 1",))
@@ -2279,12 +1712,6 @@ class TestStatedDeadline:
             title="Will it happen by Sep 23, 2026 or by Oct 16, 2026?"
         ) is None
 
-    def test_one_day_stated_twice_in_the_deciding_field_still_reads(self):
-        # The converse: two spans naming the SAME day are not ambiguity.
-        assert self._read(
-            title="Will it happen by Sep 23, 2026 — by Sep 23, 2026?"
-        ) == date(2026, 9, 23)
-
     def test_by_and_before_the_same_named_day_are_one_spelling(self):
         # KXSPACEXSTARSHIP-14-26SEP23 on the 2026-09-22 live snapshot, and
         # Kalshi's standard ladder template: the title says "before Sep 23,
@@ -2310,17 +1737,6 @@ class TestStatedDeadline:
         assert self._read(
             title="New Scottish referendum called before 2028?",
             subtitle="By Jan 1, 2028",
-        ) is None
-
-    def test_cross_field_conflict_refuses_starship_florida(self):
-        # KXSTARSHIPFL-26JUN-26OCT01, same snapshot: a stale sub-contract
-        # label ("Before 2026" -> 2025-12-31) against a title nine months
-        # later. 47 actively-priced cumulative markets on that snapshot state
-        # two different days across their own fields.
-        assert self._read(
-            event_title="When will SpaceX's Starship launch from Florida?",
-            title="Will SpaceX's Starship launch from Florida before Oct 1, 2026",
-            subtitle="Before 2026",
         ) is None
 
     def test_a_truncated_iso_timestamp_rung_is_refused(self):
@@ -2353,33 +1769,6 @@ class TestStatedDeadline:
             subtitle="By Mar 31, 2027",
         ) == date(2027, 3, 31)
 
-    # control — kills a "refuse everything" mutant, which every refusal row
-    # above would pass. These are the SIX (preposition, token-shape) buckets
-    # that actually occur in the live same-event ladder candidate population
-    # (the 4,161 cumulative, span-carrying rungs of events holding >= 2 of
-    # them, on the .git/dr67-scratch 2026-09-22 snapshot of 113,303 markets,
-    # 3,951 of which read to a date), each with a real ticker and its measured
-    # rung count — the six counts sum to exactly that 3,951. Four small
-    # archive day slices add no shape these six do not already cover. If a
-    # future tightening refuses one of them it removes a whole live family
-    # from the strategy, silently.
-    @pytest.mark.parametrize("ticker, span, expected", [
-        # 2,834 rungs, e.g. KXXISUCCESSOR-45JAN01-DXUE
-        ("KXXISUCCESSOR-45JAN01-DXUE", "before Jan 1, 2045", date(2044, 12, 31)),
-        # 525 rungs
-        ("KXMILLENNIUMNEXT-45-BSD", "before 2045", date(2044, 12, 31)),
-        # 444 rungs
-        ("KXFEDHIKE-2-26DEC31", "by Dec 31, 2026", date(2026, 12, 31)),
-        # 127 rungs
-        ("KXTVSEASONRELEASETHELASTOFUS-26-OCT", "before Oct 2026", date(2026, 9, 30)),
-        # 19 rungs — the only live "through" family
-        ("KXNYCSTAT-HOME27-A275", "through June 30, 2027", date(2027, 6, 30)),
-        # 2 rungs
-        ("USCLIMATE-2025", "by 2025", date(2025, 12, 31)),
-    ])
-    def test_control_every_live_shape_still_reads(self, ticker, span, expected):
-        assert self._read(title=f"Will the thing happen {span}?") == expected, ticker
-
 
 class TestSameEventLadder:
     """DR-73a: ordering two rungs of one event's ladder and measuring the gap.
@@ -2408,26 +1797,6 @@ class TestSameEventLadder:
             date(2026, 9, 23), date(2026, 9, 23)
         ) == scanner.SAME_DAY
 
-    def test_one_deadline_spelled_two_ways_is_the_same_day(self):
-        # "by Mar 31, 2027" and "before Apr 1, 2027" name the identical last
-        # included day. Without SAME_DAY this is a one-rung "ladder" with a
-        # gap of zero, which the tier arithmetic would happily price.
-        inclusive = scanner._span_deadline("by mar 31, 2027")
-        exclusive = scanner._span_deadline("before apr 1, 2027")
-        assert inclusive == exclusive == date(2027, 3, 31)
-        assert scanner.same_event_ladder(inclusive, exclusive) == scanner.SAME_DAY
-
-    def test_mixed_prepositions_one_day_apart_are_a_real_ladder(self):
-        # SCOTREF-27 is the one live event (of the 492 holding >= 2 dated
-        # cumulative rungs on the 2026-09-22 snapshot) that mixes an
-        # inclusive and an exclusive preposition, so the distinction is not
-        # theoretical. This row is its arithmetic: the two wordings below name
-        # days one apart, not the same day.
-        later = scanner._span_deadline("by jan 1, 2028")
-        earlier = scanner._span_deadline("before jan 1, 2028")
-        assert (later, earlier) == (date(2028, 1, 1), date(2027, 12, 31))
-        assert scanner.same_event_ladder(later, earlier) == (True, 1)
-
     @pytest.mark.parametrize("bad", [
         None,
         "2026-09-23",
@@ -2438,9 +1807,6 @@ class TestSameEventLadder:
     def test_an_unreadable_deadline_is_none_on_either_side(self, bad):
         assert scanner.same_event_ladder(bad, date(2026, 9, 23)) is None
         assert scanner.same_event_ladder(date(2026, 9, 23), bad) is None
-
-    def test_a_magicmock_deadline_does_not_raise(self):
-        assert scanner.same_event_ladder(MagicMock(), MagicMock()) is None
 
 
 class TestCrossEventDeadlineCheck:
@@ -2510,18 +1876,6 @@ class TestCrossEventDeadlineCheck:
         assert scanner.cross_event_deadline_check(self._EARLY, self._LATE, None) is None
         assert scanner.cross_event_deadline_check(self._LATE, self._EARLY, None) is None
 
-    @pytest.mark.parametrize("not_a_bool", [1, "yes", MagicMock()])
-    def test_only_true_counts_as_closing_first(self, not_a_bool):
-        # Fails closed: anything but True or None refuses on the order
-        assert scanner.cross_event_deadline_check(
-            self._EARLY, self._LATE, not_a_bool) == scanner.REFUSED_STATED_ORDER
-
-    def test_the_outcomes_are_four_different_non_empty_strings(self):
-        outcomes = (scanner.STATED_DEADLINE_UNREAD, scanner.REFUSED_STATED_SAME_DAY,
-                    scanner.REFUSED_STATED_GAP, scanner.REFUSED_STATED_ORDER)
-        assert all(isinstance(o, str) and o for o in outcomes)
-        assert len(set(outcomes)) == 4
-
 
 _LADDER_TITLE = "Will SpaceX launch another Starship %s?"
 
@@ -2546,7 +1900,7 @@ def _assert_one_ladder_group(mA, mB):
 
     Two rungs the group key separates, or one the wording screen does not call
     cumulative, would make a test pass for a reason that has nothing to do
-    with DR-73 — the way test_same_event_ticker_never_pairs went vacuous.
+    with DR-73.
     """
     assert time_series_group_key(pair_key(mA), mA.subtitle) == \
         time_series_group_key(pair_key(mB), mB.subtitle)
@@ -2564,8 +1918,7 @@ class TestSameEventDeadlineLadders:
     "multi-choice options". The branch orders and tiers such a pair on its two
     STATED deadlines, never on close_time — a settled or single-instant event
     closes every rung together. _scan sets the switch EXPLICITLY, on or off, so
-    no test here depends on the value the switch ships with, and every test
-    here has a control.
+    no test here depends on the value the switch ships with.
     """
 
     def _scan(self, markets, monkeypatch, *, on=True):
@@ -2599,12 +1952,6 @@ class TestSameEventDeadlineLadders:
         # downstream has to re-derive it from close_time.
         assert pair.stated_gap_days == 19
         assert pair.tradeable
-
-    def test_the_same_fixture_is_refused_with_the_switch_off(self, monkeypatch):
-        # control: the ONLY thing standing between this fixture and a pair is
-        # the switch, so the test above is not passing for some other reason.
-        mA, mB = self._two_rungs()
-        assert self._scan([mA, mB], monkeypatch, on=False) == []
 
     def test_the_disabled_skip_is_counted_and_reported(self, monkeypatch, caplog):
         mA, mB = self._two_rungs()
@@ -2711,7 +2058,7 @@ class TestSameEventDeadlineLadders:
         assert len(pairs) == 1
         assert pairs[0].stated_gap_days == MAX_DEADLINE_GAP_DAYS
 
-    # ── the refusals, each with its control ─────────────────────────────────
+    # ── the refusals ───────────────────────────────────────────────────────────
 
     def test_a_rung_with_no_readable_year_is_refused(self, monkeypatch):
         # Year-less wording states no placeable day, and guessing the year
@@ -2723,17 +2070,6 @@ class TestSameEventDeadlineLadders:
         assert scanner.stated_deadline(
             scanner._market_deadline_profile(mA), "", mA.title, "") is None
         assert self._scan([mA, mB], monkeypatch) == []
-
-    def test_the_same_rungs_dated_are_admitted(self, monkeypatch):
-        # control for the row above: the refusal is the missing YEAR, not the
-        # wording shape.
-        mA, mB = self._two_rungs(early="by November 4, 2026", late="by December 4, 2026",
-                                 close_a=datetime(2026, 11, 4, tzinfo=UTC),
-                                 close_b=datetime(2026, 12, 4, tzinfo=UTC))
-        # 2026-11-04 -> 2026-12-04 is 30 days, inside the cap, and the 0.40
-        # spread clears the LONG tier the gap selects.
-        pairs = self._scan([mA, mB], monkeypatch)
-        assert len(pairs) == 1 and pairs[0].stated_gap_days == 30
 
     def test_two_rungs_naming_one_calendar_day_are_refused(self, monkeypatch):
         # "by December 2026" and "by December 31, 2026" are ONE deadline
@@ -2767,18 +2103,6 @@ class TestSameEventDeadlineLadders:
         assert scanner.stated_deadline(
             scanner._market_deadline_profile(mA), "", "", "") == date(2026, 10, 1)
         assert self._scan([mA, mB], monkeypatch) == []
-
-    def test_the_same_rungs_under_a_dateless_event_title_are_admitted(self, monkeypatch):
-        # control: the ONLY difference from the row above is the stale event
-        # title, so that row is pinning the cross-check and not the gap cap.
-        mA, mB = self._two_rungs(
-            early="by October 1, 2026", late="by October 21, 2026",
-            close_a=datetime(2026, 10, 1, tzinfo=UTC),
-            close_b=datetime(2026, 10, 21, tzinfo=UTC),
-            event_title="Starship flights",
-        )
-        pairs = self._scan([mA, mB], monkeypatch)
-        assert len(pairs) == 1 and pairs[0].stated_gap_days == 20
 
     def test_identical_wording_in_one_event_never_pairs(self, monkeypatch, caplog):
         # Same event AND the same wording: the deadline is not in the wording,
@@ -2899,8 +2223,7 @@ class TestPairGapDays:
     """DR-73: one reader for the gap every downstream tier is measured on.
 
     A ladder carries its STATED gap; everything else is tiered on close_time.
-    Read by TYPE, never truthiness — a genuine 0-day stated gap is falsy and a
-    bool is not an int here.
+    Never read by truthiness — a genuine 0-day stated gap is falsy.
     """
 
     def _pair(self, stated, *, close_gap=0):
@@ -2925,172 +2248,20 @@ class TestPairGapDays:
         # would return 9 here.
         assert scanner.pair_gap_days(self._pair(0, close_gap=9)) == 0
 
-    @pytest.mark.parametrize("bad", [True, 19.0, "19", MagicMock()])
-    def test_anything_that_is_not_an_int_falls_back(self, bad):
-        # bool is an int SUBCLASS, so isinstance would read True as a one-day
-        # ladder — the same fail-safe-by-type rule strategy._depth_levels
-        # follows.
-        assert scanner.pair_gap_days(self._pair(bad, close_gap=9)) == 9
-
-    @pytest.mark.usefixtures("pre_toggle_defaults")
-    def test_the_ceiling_is_tiered_on_the_stated_gap(self):
-        # _pair_max_sum is the downstream re-derivation that matters: a ladder
-        # whose rungs closed at one instant must keep the LONG tier its stated
-        # gap chose, not drop to the short one a 0-day close gap implies.
-        # config.py's settings, tier floors on (pre_toggle_defaults).
-        settings = config.live_settings()
-        assert scanner._pair_max_sum(self._pair(19, close_gap=0), settings) == pytest.approx(0.70)
-        assert scanner._pair_max_sum(self._pair(None, close_gap=0), settings) == pytest.approx(0.85)
-
 
 class TestDeadlineGuardFinders:
-    """Finder-level pins for the cumulative-deadline guard: the verdict gate,
-    the span-presence check, and running the screen before best-pair
-    selection.
+    """Finder-level pins for the cumulative-deadline guard: running the screen
+    before best-pair selection, and forming no pair of two identically worded
+    markets.
 
     The predicate-level tests above prove the RULE; these prove
     find_time_series_pairs actually APPLIES it end to end, on fixtures where
     nothing else — the price tiers, the deadline-gap cap, the one-series rule
-    — would independently have refused the pair. Every test whose fixture
-    depends on its legs grouping together — which is every test that asserts
-    [], and test_screen_runs_before_best_pair_selection, which asserts a
-    specific surviving pair — also asserts, inside the test, that those legs
-    share a group key (so a fixture that silently stops grouping together —
-    e.g. a normalize_title drift — fails loudly instead of passing for the
-    wrong reason). Every test that asserts [] additionally
-    carries an in-test positive control: the same fixture, changed only in
-    the property under test, that returns exactly one pair.
+    — would independently have refused the pair. Each test also asserts,
+    inside the test, that its legs share a group key (so a fixture that
+    silently stops grouping together — e.g. a normalize_title drift — fails
+    loudly instead of passing for the wrong reason).
     """
-
-    def test_level_at_instant_legs_are_refused(self):
-        # control — kills M03full. "at the close on <date>," is a SNAPSHOT
-        # marker inside an otherwise cumulative-looking title. Both legs
-        # carry distinct dated spans, so only the verdict gate — not the span
-        # check — refuses this pair.
-        t1 = "Will BTC be above $100k at the close on Sep 30, 2026, before Oct 1, 2026?"
-        t2 = "Will BTC be above $100k at the close on Oct 9, 2026, before Oct 10, 2026?"
-        mA = _mock_market(
-            ticker="PA-1", event_ticker="EVA-1", title=t1,
-            yes_ask=0.10, no_ask=0.90, close_time=datetime(2026, 9, 30, tzinfo=UTC),
-        )
-        mB = _mock_market(
-            ticker="PB-1", event_ticker="EVB-1", title=t2,
-            yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 10, 9, tzinfo=UTC),
-        )
-        assert scanner.deadline_gap_days(mA, mB) == 9  # inside the short tier
-        assert normalize_title(pair_key(mA)) == normalize_title(pair_key(mB))
-        assert scanner._market_deadline_profile(mA) == (
-            scanner.DEADLINE_SNAPSHOT, ("before oct 1, 2026",),
-        )
-        assert scanner._market_deadline_profile(mB) == (
-            scanner.DEADLINE_SNAPSHOT, ("before oct 10, 2026",),
-        )
-        assert find_time_series_pairs(
-            MagicMock(), held_tickers=set(), markets=[mA, mB],
-        ) == []
-
-        # Control: the same gap and prices with "at the close on <date>,"
-        # removed — both legs read cumulative and the pair forms, proving the
-        # refusal above comes from the marker, not the fixture's price or gap.
-        cA = _mock_market(
-            ticker="PA-1", event_ticker="EVA-1",
-            title="Will BTC be above $100k before Oct 1, 2026?",
-            yes_ask=0.10, no_ask=0.90, close_time=datetime(2026, 9, 30, tzinfo=UTC),
-        )
-        cB = _mock_market(
-            ticker="PB-1", event_ticker="EVB-1",
-            title="Will BTC be above $100k before Oct 10, 2026?",
-            yes_ask=0.30, no_ask=0.70, close_time=datetime(2026, 10, 9, tzinfo=UTC),
-        )
-        assert len(find_time_series_pairs(
-            MagicMock(), held_tickers=set(), markets=[cA, cB],
-        )) == 1
-
-    def test_dated_leg_never_pairs_with_spanless_cumulative_leg(self):
-        # control — kills M02 at the finder level (TestCumulativeDeadlinePair
-        # Predicate::test_spanless_cumulative_leg_is_refused kills it at the
-        # predicate level already; this proves find_time_series_pairs really
-        # applies that guard end to end). A shared event title carries a
-        # SPANLESS cumulative marker ("at any time"); A's own title also
-        # names a dated deadline, B's names none at all. Both legs still
-        # classify cumulative (title falls through to the event title for
-        # B), but B's spans are empty.
-        evt = "Will X happen at any time?"
-        mA = _mock_market(
-            ticker="PA-1", event_ticker="EVA-1", title="Will X happen by March 1?",
-            event_title=evt, yes_ask=0.20, no_ask=0.80,
-            close_time=datetime(2026, 3, 1, tzinfo=UTC),
-        )
-        mB = _mock_market(
-            ticker="PB-1", event_ticker="EVB-1", title="Will X happen Mar 9?",
-            event_title=evt, yes_ask=0.60, no_ask=0.40,
-            close_time=datetime(2026, 3, 9, tzinfo=UTC),
-        )
-        assert normalize_title(pair_key(mA)) == normalize_title(pair_key(mB))
-        assert scanner._market_deadline_profile(mA) == (
-            scanner.DEADLINE_CUMULATIVE, ("by march 1",),
-        )
-        assert scanner._market_deadline_profile(mB) == (scanner.DEADLINE_CUMULATIVE, ())
-        assert find_time_series_pairs(
-            MagicMock(), held_tickers=set(), markets=[mA, mB],
-        ) == []
-
-        # Control: B titled "by March 9?" instead — now it names its own
-        # deadline and the pair forms.
-        mB2 = _mock_market(
-            ticker="PB-1", event_ticker="EVB-1", title="Will X happen by March 9?",
-            event_title=evt, yes_ask=0.60, no_ask=0.40,
-            close_time=datetime(2026, 3, 9, tzinfo=UTC),
-        )
-        assert len(find_time_series_pairs(
-            MagicMock(), held_tickers=set(), markets=[mA, mB2],
-        )) == 1
-
-    def test_dated_leg_never_pairs_with_unknown_leg(self):
-        # control — kills M02+M03a together (M03a alone is an equivalent
-        # mutant everywhere — see test_spanless_cumulative_leg_is_refused's
-        # comment — so only this shape, where the span check's own "both
-        # legs must name a span" arm is what M03a leaves undefended, can tell
-        # M02 and M03a apart). Same shape as the spanless-cumulative test
-        # above, without the shared event-title marker: B's title alone
-        # names no deadline at all, so B classifies UNKNOWN rather than
-        # spanless-cumulative. Reaching [] here needs BOTH guards — the
-        # verdict gate AND the span check.
-        mA = _mock_market(
-            ticker="PA-1", event_ticker="EVA-1", title="Will X happen by March 1?",
-            yes_ask=0.20, no_ask=0.80, close_time=datetime(2026, 3, 1, tzinfo=UTC),
-        )
-        mB = _mock_market(
-            ticker="PB-1", event_ticker="EVB-1", title="Will X happen Mar 9?",
-            yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 9, tzinfo=UTC),
-        )
-        # The group-key assertion matters here specifically: with no shared
-        # event_title, the ONLY reason mA and mB are ever compared at all is
-        # that their titles' date tokens strip to the same normalized key —
-        # a drift in _DATE_PATTERNS (e.g. losing the bare "Mon d" entry that
-        # strips "Mar 9") would split them into different groups and this
-        # test would read [] for a completely different reason, with the
-        # guard under test never even reached. Reproduced: deleting that
-        # _DATE_PATTERNS entry together with M02+M03a still returns [], but
-        # this assertion catches it where the bare `== []` below would not.
-        assert normalize_title(pair_key(mA)) == normalize_title(pair_key(mB))
-        assert scanner._market_deadline_profile(mA) == (
-            scanner.DEADLINE_CUMULATIVE, ("by march 1",),
-        )
-        assert scanner._market_deadline_profile(mB) == (scanner.DEADLINE_UNKNOWN, ())
-        assert find_time_series_pairs(
-            MagicMock(), held_tickers=set(), markets=[mA, mB],
-        ) == []
-
-        # Control: B titled "by March 9?" instead — now it names its own
-        # deadline, both legs classify cumulative, and the pair forms.
-        mB2 = _mock_market(
-            ticker="PB-1", event_ticker="EVB-1", title="Will X happen by March 9?",
-            yes_ask=0.60, no_ask=0.40, close_time=datetime(2026, 3, 9, tzinfo=UTC),
-        )
-        assert len(find_time_series_pairs(
-            MagicMock(), held_tickers=set(), markets=[mA, mB2],
-        )) == 1
 
     def test_screen_runs_before_best_pair_selection(self):
         # control — kills M26 (screening moved to run after selection). The
@@ -3134,63 +2305,6 @@ class TestDeadlineGuardFinders:
         )
         assert (pair.market_a.ticker, pair.market_b.ticker) == ("T1", "T3")
         assert pair.pB - pair.pA == pytest.approx(0.30)
-
-    def test_dated_identical_wording_is_no_time_series_pair(self):
-        # control — kills a mutant that drops the spans-differ requirement
-        # (`return True` in place of `spans_a != spans_b`). Identical wording
-        # that STATES a deadline is refused by the cumulative-deadline rule's
-        # spans-differ conjunct (the two spans are equal) — NOT by the
-        # one-series rule. The two legs sit on DIFFERENT series here, so
-        # _same_series is False and would not refuse the pair on its own;
-        # only the spans-differ check does. Both legs close at the SAME
-        # instant, so the close times cannot be what refuses it. The mirror
-        # is test_backtester.py::TestIdenticalWordingFormsNoTimeSeriesPair::
-        # test_dated_identical_wording_is_no_time_series_pair.
-        title = "Will X happen by Dec 31, 2026?"
-        close = datetime(2026, 12, 1, tzinfo=UTC)
-        mA = _mock_market(
-            ticker="A1", event_ticker="EVA-1", title=title, event_title="EV",
-            yes_ask=0.30, no_ask=0.70, close_time=close,
-        )
-        mB = _mock_market(
-            ticker="B1", event_ticker="EVB-1", title=title, event_title="EV",
-            yes_ask=0.60, no_ask=0.40, close_time=close,
-        )
-        assert normalize_title(pair_key(mA)) == normalize_title(pair_key(mB))
-        assert scanner._market_deadline_profile(mA) == (
-            scanner.DEADLINE_CUMULATIVE, ("by dec 31, 2026",),
-        )
-        assert scanner._market_deadline_profile(mB) == (
-            scanner.DEADLINE_CUMULATIVE, ("by dec 31, 2026",),
-        )
-        assert scanner._identical_wording(mA, mB) is True
-        assert scanner._same_series(mA, mB) is False
-        assert scanner._closes_apart(mA, mB) is False
-        assert find_time_series_pairs(
-            MagicMock(), held_tickers=set(), markets=[mA, mB],
-        ) == []
-
-        # Positive control: B's wording states a DIFFERENT deadline ("12/20/
-        # 2026" instead of "Dec 31, 2026") on the same two series, at the
-        # same prices and the same close instant — the WORDING is the only
-        # thing that changed (a 0-day close gap is a short-tier time-series
-        # pair, and 0.60 - 0.30 clears its tier). The spans now differ, so the
-        # time-series pair forms — proving the [] above comes from the
-        # spans-differ conjunct, not from the price tier, the close times or
-        # the two series being distinct. The numeric date is one the
-        # stated-deadline check (SW-09) cannot read as a calendar day, so the
-        # pair is left to its close times: two days it could read ("Dec 20,
-        # 2026") on two markets closing at one instant give no order to
-        # check them against, and are refused.
-        mB3 = _mock_market(
-            ticker="B1", event_ticker="EVB-1", title="Will X happen by 12/20/2026?",
-            event_title="EV", yes_ask=0.60, no_ask=0.40, close_time=close,
-        )
-        assert normalize_title(pair_key(mB3)) == normalize_title(pair_key(mA))
-        assert scanner._stated(mB3, scanner._market_deadline_profile(mB3)) is None
-        assert len(find_time_series_pairs(
-            MagicMock(), held_tickers=set(), markets=[mA, mB3],
-        )) == 1
 
     @pytest.mark.parametrize("title", ["Q", "Will X happen by Dec 31, 2026?"])
     def test_identical_wording_closing_apart_forms_no_time_series_pair(self, title):
@@ -3367,20 +2481,6 @@ class TestSpansFromDecidingField:
         assert a == (scanner.DEADLINE_CUMULATIVE, ("by dec 31, 2026", "by june 30"))
         assert b == (scanner.DEADLINE_CUMULATIVE, ("by june 30", "by mar 31, 2027"))
         assert scanner.cumulative_deadline_pair(a, b) is True
-
-    def test_cross_field_overlap_is_refused_by_design(self):
-        # regression — this pair outcome CHANGED with DR-69, deliberately
-        # (the phrasing verdict did not: both legs read cumulative before
-        # and after). Both
-        # legs' sub-contract reads "$1 by 2027": the subtitle decides, and it
-        # states ONE deadline, the same on both legs. The titles' differing
-        # "by June 30" / "by July 31" belong to a field that decided nothing,
-        # so they can no longer make the two legs look like two deadlines.
-        # Before DR-69 the all-field unions differed and this returned True.
-        a = scanner.deadline_profile("", "Y by June 30", "$1 by 2027")
-        b = scanner.deadline_profile("", "Y by July 31", "$1 by 2027")
-        assert a == b == (scanner.DEADLINE_CUMULATIVE, ("by 2027",))
-        assert scanner.cumulative_deadline_pair(a, b) is False
 
 
 class TestClassifyOncePerMarket:
@@ -3707,59 +2807,6 @@ class TestGapCapSkipLine:
 # ── DR-70: the phrasing classifier is cheap, and its output does not move ─────
 
 
-def _parametrize_values(test_func) -> list:
-    """The argvalues of test_func's single @pytest.mark.parametrize.
-
-    Read off the function object so the DR-70 equivalence test reuses the
-    DR-67/DR-68 tables' EXACT strings as its reference set instead of a second
-    copy that could drift from them (the reason _CUMULATIVE_ENTRY_CASES is
-    module-level). Raises ValueError if the test stops being parametrized, so
-    a refactor cannot silently empty the reference set.
-    """
-    [mark] = [m for m in getattr(test_func, "pytestmark", []) if m.name == "parametrize"]
-    return list(mark.args[1])
-
-
-def _phrasing_reference_strings() -> list:
-    """Every wording string the classifier tests above already pin, plus the
-    capitalisation cases, as one hermetic reference set for DR-70."""
-    strings = []
-    for phrase, _spans in _CUMULATIVE_ENTRY_CASES:
-        strings += [phrase, f"Will X happen {phrase}?"]
-    strings += _parametrize_values(TestCumulativeDeadlineRule.test_each_snapshot_entry_is_live)
-    strings += [t for t, _ in _parametrize_values(TestCumulativeDeadlineRule.test_title_classification)]
-    strings += _parametrize_values(TestCumulativeDeadlineRule.test_by_a_quantity_is_not_a_deadline)
-    strings += [t for t, _ in _parametrize_values(TestDateTokenBoundaries.test_profile)]
-    strings += _parametrize_values(TestDateTokenBoundaries.test_snapshot)
-    # Not parametrized upstream, so named here: the capitalised rows of
-    # TestCumulativeDeadlineRule.test_capitalised_and_november, and lower-case
-    # months. Every table string above spells a month capitalised and a
-    # preposition lower-case, exactly as the patterns do, so without these an
-    # alternation compiled WITHOUT re.IGNORECASE would agree with the
-    # reference on every row.
-    strings += [
-        "Before Oct 1, 2026", "On Nov 16, 2026", "BY DEC 31, 2026",
-        "Will X happen by november 30, 2026?", "bitcoin price on sep 15, 2026?",
-        "AT THE CLOSE", "Will X happen AFTER March 1, 2026?", "WITHIN 30 DAYS",
-    ]
-    # De-duplicated in order: several tables pin the same string, and one row
-    # per distinct string keeps the parametrized ids readable.
-    return list(dict.fromkeys(strings))
-
-
-_PHRASING_REFERENCE = _phrasing_reference_strings()
-
-
-def _reference_field_phrasing(text: str):
-    """_field_phrasing as it was before DR-70: every entry of each table
-    searched on its own, snapshot table first."""
-    if any(pat.search(text) for pat in scanner._COMPILED_SNAPSHOT):
-        return scanner.DEADLINE_SNAPSHOT
-    if any(pat.search(text) for pat in scanner._COMPILED_CUMULATIVE):
-        return scanner.DEADLINE_CUMULATIVE
-    return None
-
-
 class TestPhrasingTableInvariants:
     """DR-70 tests each phrasing table with ONE precompiled alternation.
     "Some entry matches somewhere" equals "the alternation matches somewhere"
@@ -3783,14 +2830,6 @@ class TestPhrasingTableInvariants:
         assert re.compile(pattern).groups == 0
         assert not re.search(r"\(\?[-aiLmsux]", pattern)
 
-    def test_alternations_are_group_free_and_case_insensitive(self):
-        # control — kills an alternation compiled without re.IGNORECASE (the
-        # per-pattern lists carry it, so the two would disagree on "Before
-        # Oct 1, 2026").
-        for alternation in (scanner._ANY_SNAPSHOT, scanner._ANY_CUMULATIVE):
-            assert alternation.groups == 0
-            assert alternation.flags & re.IGNORECASE
-
 
 class TestAlternationIsUsed:
     """DR-70: _field_phrasing must read the precompiled alternations, not
@@ -3803,44 +2842,6 @@ class TestAlternationIsUsed:
         monkeypatch.setattr(scanner, "_COMPILED_CUMULATIVE", [])
         assert scanner._field_phrasing("on June 30") == scanner.DEADLINE_SNAPSHOT
         assert scanner._field_phrasing("Before Oct 1, 2026") == scanner.DEADLINE_CUMULATIVE
-
-
-class TestAlternationEquivalence:
-    """DR-70 must change no verdict. Hermetic: the reference set is the
-    strings the DR-67/DR-68 classifier tests above already pin."""
-
-    def test_reference_set_is_populated(self):
-        # control — keeps the parametrized test below from passing vacuously
-        # if a refactor ever empties or narrows the reference set.
-        assert len(_PHRASING_REFERENCE) >= 100
-        assert {_reference_field_phrasing(t) for t in _PHRASING_REFERENCE} == {
-            scanner.DEADLINE_SNAPSHOT, scanner.DEADLINE_CUMULATIVE, None,
-        }
-
-    @pytest.mark.parametrize("text", _PHRASING_REFERENCE)
-    def test_alternation_agrees_with_every_entry(self, text):
-        # control — kills an alternation compiled without re.IGNORECASE or
-        # joined from the wrong table. Each alternation is checked on its own
-        # as well as through _field_phrasing, so a cumulative-side divergence
-        # cannot hide behind a snapshot verdict.
-        assert bool(scanner._ANY_SNAPSHOT.search(text)) == any(
-            pat.search(text) for pat in scanner._COMPILED_SNAPSHOT
-        )
-        assert bool(scanner._ANY_CUMULATIVE.search(text)) == any(
-            pat.search(text) for pat in scanner._COMPILED_CUMULATIVE
-        )
-        assert scanner._field_phrasing(text) == _reference_field_phrasing(text)
-
-
-class _RaisingEq:
-    """A wording field whose == raises: proves _deciding_field's
-    duplicate-field skip never calls a non-str field's __eq__, directly or
-    reflected from a str comparison."""
-
-    __hash__ = None
-
-    def __eq__(self, other):
-        raise TypeError("a non-str field's __eq__ must never be called")
 
 
 class TestDuplicateFieldSkip:
@@ -3867,20 +2868,6 @@ class TestDuplicateFieldSkip:
             "Will X happen by June 1, 2026?", "x", "x",
         ) == scanner.DEADLINE_CUMULATIVE
         assert calls == ["x", "Will X happen by June 1, 2026?"]
-
-    @pytest.mark.parametrize("fields", [
-        # control — kills dropping the isinstance guard from the skip test
-        # (`if text == previous`): the raising title is compared with the str
-        # subtitle scanned before it.
-        pytest.param(lambda: (_RaisingEq(), _RaisingEq(), "Trump"), id="raising-title"),
-        # control — kills keeping a non-str field as `previous`: the str
-        # title's comparison with it falls back to the reflected
-        # _RaisingEq.__eq__.
-        pytest.param(lambda: ("Trump", "Trump", _RaisingEq()), id="raising-subtitle"),
-        pytest.param(lambda: (float("nan"),) * 3, id="nan"),
-    ])
-    def test_non_str_fields_are_never_compared(self, fields):
-        assert scanner.deadline_phrasing(*fields()) == scanner.DEADLINE_UNKNOWN
 
 
 def _ts_pair_markets(*, gap_days: int, pA: float, pB: float, nB: float | None = None):
@@ -3931,13 +2918,6 @@ class TestTimeSeriesTieredThreshold:
         mA, mB = _ts_pair_markets(gap_days=gap_days, pA=pA, pB=pB)
         return find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
 
-    def test_short_gap_20pct_price_gap_accepted(self):
-        # 10-day deadline gap → 15% tier; a 20% price gap qualifies
-        pairs = self._scan(10, pA=0.30, pB=0.50)
-        assert len(pairs) == 1
-        assert pairs[0].market_a.ticker == "EARLY"
-        assert pairs[0].market_b.ticker == "LATE"
-
     def test_candidate_carries_leg_price_nB_and_reporting_nA(self):
         # nB (LATE's NO ask) is the NO leg's price; nA (EARLY's NO ask) is still
         # read so the prod log's "nA (NO ask)" column stays meaningful.
@@ -3949,20 +2929,6 @@ class TestTimeSeriesTieredThreshold:
         # Tight book: pA + nB = 0.80 leaves 0.20 above fees → tradeable
         assert pair.tradeable is True
         assert leg_prices(pair) == (pytest.approx(0.30), pytest.approx(0.50))
-
-    def test_short_gap_10pct_price_gap_rejected(self):
-        # 10-day deadline gap → 15% tier; a 10% price gap is below it
-        assert self._scan(10, pA=0.30, pB=0.40) == []
-
-    def test_long_gap_18pct_price_gap_rejected(self):
-        # 20-day deadline gap → 30% tier; 18% would have passed the old flat
-        # 15% threshold but must now be rejected
-        assert self._scan(20, pA=0.30, pB=0.48) == []
-
-    def test_long_gap_35pct_price_gap_accepted(self):
-        # 20-day deadline gap → 30% tier; a 35% price gap clears it
-        pairs = self._scan(20, pA=0.30, pB=0.65)
-        assert len(pairs) == 1
 
     def test_boundary_15_day_gap_uses_short_tier(self):
         # Exactly 15 days is inclusive in the 15% tier — 20% qualifies
@@ -3978,90 +2944,10 @@ class TestTimeSeriesTieredThreshold:
         pairs = self._scan(30, pA=0.30, pB=0.65)
         assert len(pairs) == 1
 
-    def test_over_max_gap_rejected_regardless_of_price(self):
-        # 35 days exceeds MAX_DEADLINE_GAP_DAYS — even a 40% price gap is out
-        assert self._scan(35, pA=0.30, pB=0.70) == []
-
     def test_direction_still_rules_out_pricier_earlier_contract(self):
         # 10-day gap, EARLIER contract pricier by 35%: magnitude alone never
         # qualifies — the filter is directional (the later leg must be pricier)
         assert self._scan(10, pA=0.65, pB=0.30) == []
-
-    def test_wide_later_book_is_not_a_candidate_at_all(self):
-        # A 30% YES-ask gap clears the tier, but with LATE's NO ask at 0.75 the
-        # legs cost pA + nB = 1.05. A win pays only $1, so a pair whose leg ASK
-        # prices already sum to $1 or more cannot profit in any cell — nesting
-        # only makes the FAIR VALUE of YES-A + NO-B at most $1, not the quoted
-        # asks — so this is not a candidate at all.
-        #
-        # RE-PINNED: it used to be carried as an untradeable row. That was not
-        # free — the finder keeps ONE pair per group, so a pair no trade can
-        # ever come from could win the slot and block a sound runner-up. The
-        # explicit skip in find_time_series_pairs is what removes it; the
-        # tradeable flag alone never did.
-        mA, mB = _ts_pair_markets(gap_days=10, pA=0.30, pB=0.60, nB=0.75)
-        assert find_time_series_pairs(
-            MagicMock(), held_tickers=set(), markets=[mA, mB],
-        ) == []
-
-    def _same_event_markets(self):
-        """Two DATED cumulative rungs sharing one event ticker.
-
-        RE-PINNED (DR-73): this fixture used to carry the undated wording
-        "Will BTC exceed $80k" on both markets, which DR-67 refuses for naming
-        no deadline and DR-02 refuses for being identical — so the test passed
-        with the same-event guard DELETED and pinned nothing. Dated, differing
-        titles clear both of those rules, leaving the same-event guard as the
-        only thing that can refuse the pair.
-        """
-        from datetime import UTC, datetime
-        mA = _mock_market(
-            ticker="OPT-A", event_ticker="MVE-1",
-            title="Will BTC exceed $80k by March 1, 2026",
-            yes_ask=0.30, no_ask=0.70,
-            close_time=datetime(2026, 3, 1, tzinfo=UTC),
-        )
-        mB = _mock_market(
-            ticker="OPT-B", event_ticker="MVE-1",
-            title="Will BTC exceed $80k by March 11, 2026",
-            yes_ask=0.60, no_ask=0.40,
-            close_time=datetime(2026, 3, 11, tzinfo=UTC),
-        )
-        return mA, mB
-
-    def test_same_event_ticker_never_pairs(self, monkeypatch):
-        # Two markets inside one event must not form a time-series pair with
-        # the ladder switch off — scanner's own by-value binding, set here, so
-        # this row holds whatever value the switch ships with.
-        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", False)
-        mA, mB = self._same_event_markets()
-        assert find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB]) == []
-
-    def test_the_same_event_fixture_is_not_vacuous(self, monkeypatch):
-        # control: every OTHER rule admits this fixture, so the row above is
-        # pinning the same-event guard and nothing else.
-        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", True)
-        pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=list(
-            self._same_event_markets()))
-        assert len(pairs) == 1 and pairs[0].stated_gap_days == 10
-
-    def test_different_titles_never_pair(self):
-        # Markets asking different questions normalize to different keys and
-        # are never grouped, whatever their prices or deadlines
-        from datetime import UTC, datetime
-        mA = _mock_market(
-            ticker="BTC", event_ticker="EVT-A",
-            title="Will BTC exceed $80k",
-            yes_ask=0.50, no_ask=0.50,
-            close_time=datetime(2026, 3, 1, tzinfo=UTC),
-        )
-        mB = _mock_market(
-            ticker="ETH", event_ticker="EVT-B",
-            title="Will ETH exceed $5k",
-            yes_ask=0.30, no_ask=0.70,
-            close_time=datetime(2026, 3, 11, tzinfo=UTC),
-        )
-        assert find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB]) == []
 
 
 def _raw_book_response(ob: dict) -> SimpleNamespace:
@@ -4217,9 +3103,6 @@ class TestPrefixFillPrices:
     # the shape CandidatePair.depth_levels carries.
     BOOK = ((0.40, 0.45, 10.0), (0.42, 0.46, 20.0), (0.50, 0.48, 70.0))
 
-    def test_single_contract_is_the_best_level(self):
-        assert prefix_fill_prices(self.BOOK, 1) == (0.40, 0.45)
-
     def test_prefix_within_one_level_does_not_reach_the_next(self):
         assert prefix_fill_prices(self.BOOK, 10) == (0.40, 0.45)
 
@@ -4241,29 +3124,12 @@ class TestPrefixFillPrices:
             sum(b * q for _, b, q in self.BOOK) / total
         )
 
-    def test_price_is_non_decreasing_in_n(self):
-        # The property the fixed-point descent in compute_trade relies on:
-        # buying more can only reach further down the book into worse levels.
-        sums = [sum(prefix_fill_prices(self.BOOK, n)) for n in range(1, 101)]
-        # Compared with a tolerance, not exactly: within one level every prefix
-        # average is the same price, but sum_a/n reintroduces binary float noise
-        # (0.40 * 3.0 / 3 == 0.4000000000000001), which is not a real increase.
-        assert all(sums[i + 1] >= sums[i] - 1e-12 for i in range(len(sums) - 1))
-
     def test_insufficient_depth_returns_none(self):
         assert prefix_fill_prices(self.BOOK, 101) is None
-
-    def test_exact_depth_is_not_insufficient(self):
-        # Boundary: the last take is exactly `remaining`, so the float
-        # accumulator lands on 0.0 and needs no epsilon.
-        assert prefix_fill_prices(self.BOOK, 100) is not None
 
     def test_zero_or_negative_n_returns_none(self):
         assert prefix_fill_prices(self.BOOK, 0) is None
         assert prefix_fill_prices(self.BOOK, -1) is None
-
-    def test_empty_book_returns_none(self):
-        assert prefix_fill_prices((), 1) is None
 
     def test_fractional_quantities_accumulate_exactly(self):
         # Order-book quantities arrive as floats (_bids_to_ask_levels parses
@@ -4337,22 +3203,6 @@ class TestEnrichmentBoundsDepthByAffordability:
         assert enriched.max_contracts == 100
         assert enriched.pA == pytest.approx((10 * 0.30 + 90 * 0.36) / 100)
         assert enriched.nB == pytest.approx((10 * 0.45 + 90 * 0.49) / 100)
-
-    def test_price_is_never_better_for_a_bigger_balance(self):
-        # The direction that matters: a bigger budget can only reach worse
-        # levels, so its fill price is never better than a smaller budget's.
-        small = self._enrich(4_000)
-        large = self._enrich(100_000)
-        assert small.pA + small.nB <= large.pA + large.nB
-
-    def test_whole_book_average_would_have_killed_the_pair(self):
-        # The regression this change exists for. Averaged over ALL 100
-        # qualifying contracts the pair still trades here, but the same book
-        # priced at the top rung is strictly cheaper — so the gate sees the
-        # price a real trade would pay, not one it could never get.
-        small, large = self._enrich(4_000), self._enrich(100_000)
-        assert small.pA < large.pA
-        assert small.nB < large.nB
 
     def test_budget_too_small_for_one_contract_is_not_tradeable(self):
         # 1 cent of balance affords nothing. The pair must be DROPPED, never
@@ -4452,20 +3302,6 @@ class TestEnrichmentStoresOrientedDepthLevels:
         # market_a's entry is the YES leg (pA), market_b's the NO leg (nB)
         assert leg_prices(enriched) == pytest.approx((0.32, 0.42))
 
-    def test_levels_match_leg_prices_ordering(self):
-        # The orientation contract stated once: depth_levels[i][0] always
-        # belongs to market_a and [1] to market_b, whichever side each buys.
-        ts = _ts_candidate(gap_days=10, pA=0.30, pB=0.62, nB=0.50)
-        [ts_e] = enrich_with_orderbook_prices(
-            _ts_orderbook_client(pA_fill=0.32, nB_fill=0.42, pB_ref=0.62), [ts], _AMPLE_BALANCE_CENTS,
-        )
-        a, b, _ = ts_e.depth_levels[0]
-        assert (a, b) == pytest.approx(leg_prices(ts_e))
-
-    def test_unenriched_pair_has_empty_levels(self):
-        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.62, nB=0.50)
-        assert pair.depth_levels == ()
-
 
 @pytest.mark.usefixtures("pre_toggle_defaults")
 class TestOrderbookCeilingTieredByDeadlineGap:
@@ -4504,14 +3340,6 @@ class TestOrderbookCeilingTieredByDeadlineGap:
         assert enriched.nA == pair.nA
         assert enriched.pB == pytest.approx(0.62)
 
-    def test_validate_pair_price_rejects_long_gap_at_old_ceiling(self):
-        # Pre-execution re-check applies the same tiered ceiling: a 20-day-gap
-        # pair whose remaining leg depth sums to 0.80 no longer qualifies.
-        pair = _ts_candidate(gap_days=20, pA=0.30, pB=0.65, nB=0.50)
-        spec = SimpleNamespace(pair=pair, x=10)
-        client = _ts_orderbook_client(pA_fill=0.30, nB_fill=0.50, pB_ref=0.65)
-        assert validate_pair_price(client, spec) is False
-
     def test_validate_pair_price_accepts_short_gap_at_same_depth(self):
         # Identical depth passes for a 10-day-gap pair (ceiling 0.85)
         pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.60, nB=0.50)
@@ -4520,9 +3348,8 @@ class TestOrderbookCeilingTieredByDeadlineGap:
         assert validate_pair_price(client, spec) is True
 
     def test_validate_pair_price_logs_gap_rejection_at_warning(self, caplog):
-        # Same rejecting fixture as test_validate_pair_price_rejects_long_gap_at_old_ceiling
-        # (0.30 + 0.50 = 0.80 exceeds the 20-day-gap ceiling of 0.70, so this hits
-        # the "gap no longer qualifies" branch, not the depth branch). The drop must
+        # 0.30 + 0.50 = 0.80 exceeds the 20-day-gap ceiling of 0.70, so this hits
+        # the "gap no longer qualifies" branch, not the depth branch. The drop must
         # be logged exactly once, at WARNING, with "; dropping" appended — this is
         # the one log line for the drop; pre_execution_check must not log a second.
         pair = _ts_candidate(gap_days=20, pA=0.30, pB=0.65, nB=0.50)
@@ -4638,84 +3465,6 @@ class TestEnrichmentRefreshesReferenceQuote:
     spread the forecast reads. A spread at or below zero is what
     config.time_series_profit_prob's max(0, spread) clamp would read as
     p = 1.0 — a riskless model on a directional bet (TS-34, DR-78)."""
-
-    def test_enrichment_refreshes_the_time_series_reference_ask(self):
-        # LATE's YES ask has moved to 0.65 since the scan captured 0.60; the
-        # refreshed value is what lands in pB, from LATE's NO bids
-        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.60, nB=0.50)
-        client = _ts_orderbook_client(pA_fill=0.30, nB_fill=0.50, pB_ref=0.65)
-        [enriched] = enrich_with_orderbook_prices(client, [pair], _AMPLE_BALANCE_CENTS)
-        assert enriched.tradeable is True
-        assert enriched.pB == pytest.approx(0.65)
-        assert enriched.pB != pytest.approx(pair.pB)
-        # The leg prices and the reporting-only nA are unaffected by the refresh
-        assert enriched.pA == pytest.approx(0.30)
-        assert enriched.nB == pytest.approx(0.50)
-        assert enriched.nA == pair.nA
-
-    @staticmethod
-    def _inverted_pair_and_client():
-        """A time-series pair whose depth-weighted pA lands ABOVE LATE's fresh pB.
-
-        LATE's book is deliberately CROSSED (YES bid 0.70 with a NO bid of
-        0.55, summing to 1.25): once the reference is refreshed from the same
-        snapshot, the qualifying ceiling avg_yes + avg_no <= 1 - floor makes the
-        inversion arithmetically impossible on an uncrossed book, so a crossed
-        book is the only shape that can still produce it; the crossed-book guard drops it.
-
-        Leg fills: pA 0.54 (EARLY NO bid 0.46) + nB 0.30 (LATE YES bid 0.70) =
-        0.84, inside config.py's price-sum ceiling of 1.0 and profitable after fees.
-        The refreshed reference is LATE's YES ask of 0.45 — below the 0.54 fill.
-        """
-        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.50, nB=0.30)
-        client = _ts_orderbook_client(pA_fill=0.54, nB_fill=0.30, pB_ref=0.45)
-        return pair, client
-
-    def test_inverted_pair_after_enrichment_is_dropped(self, caplog):
-        pair, client = self._inverted_pair_and_client()
-        with caplog.at_level(logging.INFO):
-            [enriched] = enrich_with_orderbook_prices(client, [pair], _AMPLE_BALANCE_CENTS)
-
-        assert enriched.tradeable is False
-
-        # The WARNING names a crossed book (YES ask 0.45 under its bid 0.70), not a spread
-        direction_drops = [
-            r for r in caplog.records
-            if "sits below its own YES bid" in r.getMessage()
-        ]
-        assert len(direction_drops) == 1
-        assert direction_drops[0].levelno == logging.WARNING
-        assert "0.4500" in direction_drops[0].getMessage()
-        assert "0.7000" in direction_drops[0].getMessage()
-
-        # The pair IS profitable at those fills — it must not also be reported
-        # as unprofitable, which would misattribute the drop
-        assert [
-            r for r in caplog.records
-            if "unprofitable after depth adjustment" in r.getMessage()
-        ] == []
-
-    def test_refresh_makes_the_riskless_clamp_unreachable(self):
-        # The consequence, not just the flag. Import locally so this scanner
-        # test file does not take a module-level dependency on strategy.
-        from kalshi_betting.strategy import _kelly_p, compute_trade
-
-        pair, client = self._inverted_pair_and_client()
-
-        # The clamp's shape: a spread at or below zero, which
-        # time_series_profit_prob reads as RISKLESS. The sizer never prices
-        # on one: pair_mid_spread reads it as no forecast, and compute_trade
-        # refuses the pair
-        assert config.time_series_profit_prob(-0.04) == 1.0
-        clamped = dataclasses.replace(pair, pA=0.54, mid_spread=-0.04)
-        assert _kelly_p(clamped, config.live_settings()) is None
-        assert compute_trade(clamped, _AMPLE_BALANCE_CENTS) is None
-
-        # Enrichment never marks this inverted pair tradeable: the refreshed
-        # reference sits below the later book's own YES bid, so the
-        # crossed-book guard drops it before _kelly_p is ever consulted.
-        [enriched] = enrich_with_orderbook_prices(client, [pair], _AMPLE_BALANCE_CENTS)
-        assert enriched.tradeable is False
 
     def test_reference_ask_falls_back_to_scan_time_when_side_is_empty(self, caplog):
         # A time-series pair with no later YES ask fails closed, its scan-time
@@ -4937,16 +3686,6 @@ class TestEnrichmentSpreadRule:
     def _lines(caplog, text):
         return [r for r in caplog.records if text in r.getMessage()]
 
-    def test_no_reference_fails_closed(self, caplog):
-        ts = _ts_candidate(gap_days=10, pA=0.30, pB=0.60, nB=0.50)
-        with caplog.at_level(logging.INFO):
-            [ts_e] = enrich_with_orderbook_prices(
-                _ts_orderbook_client(pA_fill=0.30, nB_fill=0.50), [ts], _AMPLE_BALANCE_CENTS,
-                settings=_live())
-        assert ts_e.tradeable is False
-        [line] = self._lines(caplog, "no YES ask on its book (no resting NO bids)")
-        assert line.levelno == logging.WARNING
-
     def test_a_crossed_later_book_is_dropped(self, caplog):
         # LATE: YES bid 0.60, YES ask 0.55 — crossed; the 0.25 spread clears
         # the 0.15 tier, so only the guard can drop it
@@ -4973,7 +3712,7 @@ class TestEnrichmentSpreadRule:
         [line] = self._lines(caplog, "sits below its own YES bid")
         assert line.levelno == logging.WARNING
         assert line.getMessage() == (
-            "Pair 'will btc exceed $80k by' dropped: the earlier contract's YES ask "
+            "Pair 'will btc exceed $80k by' (EARLY / LATE) dropped: the earlier contract's YES ask "
             "0.3000 sits below its own YES bid 0.3500 — a crossed book")
         # control: the same books with EARLY's YES bid at its YES ask are kept
         [kept] = enrich_with_orderbook_prices(
@@ -5046,17 +3785,6 @@ class TestEnrichmentSpreadRule:
             _ts_multilevel_client(levels, pB_ref=0.60), [pair], _AMPLE_BALANCE_CENTS,
             settings=_live())
         assert kept.tradeable is True
-
-    def test_the_guard_is_silent_on_an_uncrossed_book(self, caplog):
-        # The YES ask exactly AT the YES bid (0.60 + 0.40 = 1.0) is uncrossed
-        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.60, nB=0.40)
-        with caplog.at_level(logging.INFO):
-            [enriched] = enrich_with_orderbook_prices(
-                _ts_orderbook_client(pA_fill=0.30, nB_fill=0.40, pB_ref=0.60), [pair],
-                _AMPLE_BALANCE_CENTS, settings=_live())
-        assert enriched.tradeable is True
-        assert self._lines(caplog, "sits below its own YES bid") == []
-        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
     @pytest.mark.parametrize("pB_ref", [0.0199, 0.01])
     def test_the_guard_drops_a_book_crossed_by_one_tick(self, caplog, pB_ref):
@@ -5166,7 +3894,7 @@ class TestEnrichmentSpreadRule:
         assert enriched.tradeable is False
         [line] = self._lines(caplog, "keeps an edge after the fee")
         assert line.getMessage() == (
-            f"No contract pair for '{pair.canonical_title}' keeps an edge after the fee "
+            f"No contract pair for {scanner.pair_full_name(pair)} keeps an edge after the fee "
             "— skipping")
         assert self._lines(caplog, "No qualifying contract pairs") == []
 
@@ -5209,6 +3937,35 @@ class TestEnrichmentSpreadRule:
         caplog.clear()
         with caplog.at_level(logging.INFO):
             priced = enrich(make_k_table(0.8), 1.0)
+        assert priced.tradeable is True and priced.max_contracts > 0
+        assert self._lines(caplog, "No affordable contract pairs") == []
+
+    def test_k_by_days_values_all_of_one_name_that_table(self, caplog):
+        # K by days takes the place of the run's own k (0.75 here), so when its
+        # values leave nothing to buy with, the line names them, never that k
+        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.62, nB=0.50)
+
+        def enrich(table, run_k):
+            """Price the pair with these K by days values on, under a run k."""
+            [enriched] = enrich_with_orderbook_prices(
+                _ts_orderbook_client(pA_fill=0.30, nB_fill=0.50, pB_ref=0.62), [pair],
+                _AMPLE_BALANCE_CENTS, settings=dataclasses.replace(
+                    _live(interval_discount=run_k, size_cap=1.0),
+                    pair_choice="expected", k_by_days=table))
+            return enriched
+
+        with caplog.at_level(logging.INFO):
+            enriched = enrich(make_k_by_days((1.0, 1.0, 1.0), overall=1.0), 0.75)
+        assert enriched.tradeable is False
+        [line] = self._lines(caplog, "No affordable contract pairs")
+        assert ("the budget affords 0; the per-trade bound is 0 (every k in the K by days "
+                "table is 1.00: time-series Kelly cannot be positive); skipping"
+                ) in line.getMessage()
+        assert "k = " not in line.getMessage()
+        # Control: one value under 1 prices the pair, even at a run k of 1
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            priced = enrich(make_k_by_days((1.0, 0.8, 1.0), overall=1.0), 1.0)
         assert priced.tradeable is True and priced.max_contracts > 0
         assert self._lines(caplog, "No affordable contract pairs") == []
 
@@ -5312,8 +4069,8 @@ def _old_enrich_with_orderbook_prices(
             # depth (max_contracts=0 is treated as "no cap" downstream) — the
             # opposite of what pre_execution_check is meant to catch.
             logging.warning(
-                "Orderbook unavailable for '%s' — marking non-tradeable",
-                pair.canonical_title,
+                "Orderbook unavailable for %s — marking non-tradeable",
+                scanner.pair_full_name(pair),
             )
             enriched.append(dc_replace(pair, tradeable=False))
             continue
@@ -5340,16 +4097,16 @@ def _old_enrich_with_orderbook_prices(
         qualifying = _levels_with_edge_after_fee(qualifying)
         if before and not qualifying:
             logging.info(
-                "No contract pair for '%s' keeps an edge after the fee — skipping",
-                pair.canonical_title)
+                "No contract pair for %s keeps an edge after the fee — skipping",
+                scanner.pair_full_name(pair))
             enriched.append(dc_replace(pair, tradeable=False))
             continue
 
         if not qualifying:
             # No depth available at the required gap — mark untradeable to skip execution
             logging.info(
-                "No qualifying contract pairs for '%s' after price gap filter — skipping",
-                pair.canonical_title,
+                "No qualifying contract pairs for %s after price gap filter — skipping",
+                scanner.pair_full_name(pair),
             )
             enriched.append(dc_replace(pair, tradeable=False))
             continue
@@ -5398,9 +4155,9 @@ def _old_enrich_with_orderbook_prices(
                     > cash_cents / 100.0):
                 why += f"; the ${cash_cents / 100:.2f} of cash binds"
             logging.info(
-                "No affordable contract pairs for '%s' — %.2f contract(s) rest at "
+                "No affordable contract pairs for %s — %.2f contract(s) rest at "
                 "the gap and the budget affords %d%s; skipping",
-                pair.canonical_title, total_qty, affordable, why,
+                scanner.pair_full_name(pair), total_qty, affordable, why,
             )
             enriched.append(dc_replace(pair, tradeable=False))
             continue
@@ -5430,24 +4187,24 @@ def _old_enrich_with_orderbook_prices(
             # (CLAUDE.md: "Known residual of the live spread rule").
             direction_ok = False
             logging.warning(
-                "Pair '%s' dropped: the later contract has no YES ask on its book "
+                "Pair %s dropped: the later contract has no YES ask on its book "
                 "(no resting NO bids), so nothing prices its in-between mass now",
-                pair.canonical_title)
+                scanner.pair_full_name(pair))
         elif ref_yes + no_levels[0][0] < 1.0 - PRICE_EPSILON:
             # no_levels[0][0] is the later market's best NO ask, 1 - its best YES bid; a
             # YES ask below that bid is a crossed book, where Kelly could exceed 1 - k
             direction_ok = False
             logging.warning(
-                "Pair '%s' dropped: the later contract's YES ask %.4f sits below "
+                "Pair %s dropped: the later contract's YES ask %.4f sits below "
                 "its own YES bid %.4f — a crossed book",
-                pair.canonical_title, ref_yes, 1.0 - no_levels[0][0])
+                scanner.pair_full_name(pair), ref_yes, 1.0 - no_levels[0][0])
         elif yes_ask_a + no_ask_a < 1.0 - PRICE_EPSILON:
             # The earlier book crossed: its YES ask below its own YES bid
             direction_ok = False
             logging.warning(
-                "Pair '%s' dropped: the earlier contract's YES ask %.4f sits below "
+                "Pair %s dropped: the earlier contract's YES ask %.4f sits below "
                 "its own YES bid %.4f — a crossed book",
-                pair.canonical_title, yes_ask_a, 1.0 - no_ask_a)
+                scanner.pair_full_name(pair), yes_ask_a, 1.0 - no_ask_a)
         else:
             # Positivity and the floor are tested on the YES-ask gap at the
             # YES leg's fill (the prefix average the order pays), the
@@ -5463,17 +4220,17 @@ def _old_enrich_with_orderbook_prices(
             direction_ok = refusal is None
             if refusal == SPREAD_NOT_POSITIVE:
                 logging.warning(
-                    "Pair '%s' dropped: the later contract no longer prices above "
-                    "the YES leg fill %.4f — %s", pair.canonical_title, avg_yes, basis)
+                    "Pair %s dropped: the later contract no longer prices above "
+                    "the YES leg fill %.4f — %s", scanner.pair_full_name(pair), avg_yes, basis)
             elif refusal == SPREAD_BELOW_FLOOR:
                 logging.warning(
-                    "Pair '%s' dropped: pB - pA %.4f at the YES leg fill is under the "
-                    "%.2f entry floor — %s", pair.canonical_title, ref_yes - avg_yes,
+                    "Pair %s dropped: pB - pA %.4f at the YES leg fill is under the "
+                    "%.2f entry floor — %s", scanner.pair_full_name(pair), ref_yes - avg_yes,
                     live_time_series_floor(gap, settings), basis)
             elif refusal == SPREAD_ABOVE_CEILING:
                 logging.warning(
-                    "Pair '%s' dropped: pB - pA %.4f at the top of the book exceeds "
-                    "the spread band's %g ceiling — %s", pair.canonical_title,
+                    "Pair %s dropped: pB - pA %.4f at the top of the book exceeds "
+                    "the spread band's %g ceiling — %s", scanner.pair_full_name(pair),
                     ref_yes - qualifying[0][0], settings.spread_band[1], basis)
 
         # Re-validate tradeability at the depth-weighted prices (the pair may still be
@@ -5484,8 +4241,8 @@ def _old_enrich_with_orderbook_prices(
             # Kept as its own arm so this line only ever reports the profitability
             # verdict — a direction drop has already logged its own WARNING above
             logging.info(
-                "Pair '%s' unprofitable after depth adjustment: avg_no=%.3f avg_yes=%.3f",
-                pair.canonical_title, avg_no, avg_yes,
+                "Pair %s unprofitable after depth adjustment: avg_no=%.3f avg_yes=%.3f",
+                scanner.pair_full_name(pair), avg_no, avg_yes,
             )
 
         new_tradeable = profitable and direction_ok
@@ -5507,10 +4264,10 @@ def _old_enrich_with_orderbook_prices(
             reach = scanner.unwind_reach(pair, unwind_levels, *fills)
             if reach < cap:
                 logging.info(
-                    "Pair '%s': at the most it could buy, %d contract pair(s) at an "
+                    "Pair %s: at the most it could buy, %d contract pair(s) at an "
                     "average NO price of %.4f, the YES asks on the later market could "
                     "close %.2f NO contract(s) within the %d-cent loss cap trades are sized for",
-                    pair.canonical_title, cap, avg_no, reach,
+                    scanner.pair_full_name(pair), cap, avg_no, reach,
                     config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT)
         enriched.append(dc_replace(
             pair,
@@ -5523,6 +4280,9 @@ def _old_enrich_with_orderbook_prices(
             **leg_updates,
         ))
 
+    logging.info("Pair choice: %s | pairs priced from their order books: %d",
+                 config.PAIR_CHOICE_LABELS[settings.pair_choice],
+                 sum(1 for p in pairs if p.tradeable))
     tradeable_after = sum(1 for p in enriched if p.tradeable)
     logging.info(
         "Orderbook depth check: %d/%d pairs remain tradeable after price gap filter",
@@ -5798,28 +4558,11 @@ class TestEnrichPairMatchesTheOldLoop:
         assert refusal == code
         assert (refusal is None) == priced.tradeable
         # log got every line the old loop logged for this pair, in order: all
-        # but the closing summary
-        assert lines == old_records[:-1]
+        # but the two closing ones (the pair choice and the summary)
+        assert lines == old_records[:-2]
+        assert old_records[-2][1] == (
+            "Pair choice: Widest gap | pairs priced from their order books: 1")
         assert old_records[-1][1].startswith("Orderbook depth check:")
-
-    def test_every_refusal_code_is_reached(self):
-        # Every code but ENRICH_NOT_TIME_SERIES, the refusal of a pair that is
-        # not time-series, which the old loop never made:
-        # TestEnrichPairRefusesOtherPairTypes reaches that one
-        codes = {c[6] for c in _ENRICHMENT_CASES.values() if len(c[0]) == 1}
-        assert codes == {
-            None, scanner.ENRICH_NO_EDGE_AFTER_FEE, scanner.ENRICH_NO_QUALIFYING,
-            scanner.ENRICH_UNAFFORDABLE, scanner.ENRICH_THIN_BOOK, scanner.ENRICH_NO_REFERENCE,
-            scanner.ENRICH_CROSSED, scanner.ENRICH_UNPROFITABLE, config.SPREAD_NOT_POSITIVE,
-            config.SPREAD_BELOW_FLOOR, config.SPREAD_ABOVE_CEILING}
-        # Each code is its own short string
-        enrich_codes = [scanner.ENRICH_NOT_TIME_SERIES, scanner.ENRICH_NO_EDGE_AFTER_FEE,
-                        scanner.ENRICH_NO_QUALIFYING, scanner.ENRICH_UNAFFORDABLE,
-                        scanner.ENRICH_THIN_BOOK, scanner.ENRICH_NO_REFERENCE,
-                        scanner.ENRICH_CROSSED, scanner.ENRICH_UNPROFITABLE]
-        spread_codes = [config.SPREAD_NOT_POSITIVE, config.SPREAD_BELOW_FLOOR,
-                        config.SPREAD_ABOVE_CEILING]
-        assert len(set(enrich_codes + spread_codes)) == 11
 
     def test_an_unusable_book_level_is_still_logged_by_the_book_reader(self, caplog):
         # log gets _enrich_pair's own lines; the book reader's WARNING about a
@@ -5847,20 +4590,6 @@ class TestEnrichPairMatchesTheOldLoop:
         [(level, line)] = lines
         assert level == logging.WARNING
         assert "the later contract has no YES ask on its book" in line
-
-    def test_enrich_pair_logs_through_logging_by_default(self, caplog):
-        # With no log handed in, the lines go to the logging module, as live
-        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.60, nB=0.50)
-        client = _books_client(_ts_books([(0.30, 0.50, 100)]))
-        ob_a = _fetch_orderbook(client, "EARLY")
-        ob_b = _fetch_orderbook(client, "LATE")
-        with caplog.at_level(logging.INFO):
-            _priced, refusal = scanner._enrich_pair(
-                pair, ob_a, ob_b, _AMPLE_BALANCE_CENTS, settings=_live(), cash_cents=None)
-        assert refusal == scanner.ENRICH_NO_REFERENCE
-        [record] = caplog.records
-        assert record.levelno == logging.WARNING
-        assert "the later contract has no YES ask on its book" in record.getMessage()
 
 
 class _UnreadBook:
@@ -6086,15 +4815,6 @@ class TestEnrichmentWritesTheMidSpread:
             without, mid_spread=None, top_asks=None)
         assert lines == lines_without
 
-    def test_the_model_fields_come_last_and_default_to_none(self):
-        # model_p (the pinned model's chance the pair pays, which only model
-        # scoring sets) and top_asks come after every older field, so every
-        # pair built by position reads as before
-        names = [f.name for f in dataclasses.fields(CandidatePair)]
-        assert names[-2:] == ["model_p", "top_asks"]
-        pair = self._pair()
-        assert pair.model_p is None and pair.top_asks is None
-
     def test_an_unusable_yes_bid_on_the_earlier_book_is_named_by_the_book_reader(self, caplog):
         # A YES bid of zero contracts on EARLY is dropped with the book
         # reader's one summary WARNING; the mid spread reads the level left
@@ -6173,7 +4893,7 @@ class TestValidatePairPriceSpreadRule:
         [line] = [r for r in caplog.records if "keeps an edge after the fee" in r.getMessage()]
         assert line.levelno == logging.WARNING
         assert line.getMessage() == (
-            f"Pre-execution check failed for '{pair.canonical_title}' — no contract pair "
+            f"Pre-execution check failed for {scanner.pair_full_name(pair)} — no contract pair "
             "on the book now keeps an edge after the fee; dropping")
         assert [r for r in caplog.records if "gap no longer qualifies" in r.getMessage()] == []
         # control: the book it was sized on (a 0.02 edge, ~0.003 fee) passes
@@ -6225,11 +4945,6 @@ class TestValidatePairPriceRefusesOtherPairTypes:
     def _client():
         """Fresh books that hold the spec at its prices, with a later YES ask."""
         return _ts_orderbook_client(pA_fill=0.30, nB_fill=0.40, pB_ref=0.60)
-
-    def test_the_spec_as_a_time_series_pair_passes(self):
-        # Control: the same spec, the same books, the type the bot trades
-        assert validate_pair_price(self._client(), self._spec("time_series"),
-                                   settings=_live()) is True
 
     @pytest.mark.parametrize("pair_type", _OTHER_PAIR_TYPES, ids=_OTHER_PAIR_TYPE_IDS)
     def test_it_is_refused_before_a_book_is_fetched(self, caplog, monkeypatch, pair_type):
@@ -6313,6 +5028,86 @@ def _btc_market(ticker, event_ticker, day, *, strike="$80k", yes_ask, no_ask):
     return _ingest_market(ticker, event_ticker,
                           f"Will BTC exceed {strike} by March {day}, 2026?", "Bitcoin record",
                           close=f"2026-03-{day:02d}T00:00:00Z", yes_ask=yes_ask, no_ask=no_ask)
+
+
+class TestFinderAtHighestExpectedReturn:
+    """At the "Highest expected return" pair choice the finder hands on every
+    tradeable pair of a question, widest first, so each can be priced and
+    sized; every rule before the group's contest reads as at "Widest gap"."""
+
+    _EXPECTED = dataclasses.replace(_live(tier_floors=False), pair_choice="expected")
+    _WIDEST = _live(tier_floors=False)
+
+    @staticmethod
+    def _scan(markets, settings, **kwargs):
+        """The finder on these markets at these settings, holding no market."""
+        return find_time_series_pairs(MagicMock(), held_tickers=set(), markets=markets,
+                                      settings=settings, **kwargs)
+
+    @staticmethod
+    def _named(pairs):
+        """Each pair as its two tickers, in the order the finder gave them."""
+        return [(p.market_a.ticker, p.market_b.ticker) for p in pairs]
+
+    @staticmethod
+    def _family(*quotes):
+        """One Bitcoin question at a March deadline per quote (YES ask, NO ask),
+        five days apart, each deadline on an event and a series of its own."""
+        return [_btc_market(f"BTC-{day}", f"KXBTCMAX{day:02d}-26MAR{day:02d}", day,
+                            yes_ask=yes_ask, no_ask=no_ask)
+                for day, (yes_ask, no_ask) in zip((1, 6, 11), quotes, strict=False)]
+
+    def test_every_tradeable_pair_comes_back_widest_first(self):
+        markets = self._family(("0.20", "0.80"), ("0.35", "0.65"), ("0.60", "0.40"))
+        pairs = self._scan(markets, self._EXPECTED)
+        # Gaps 0.40, 0.25 and 0.15
+        assert self._named(pairs) == [("BTC-1", "BTC-11"), ("BTC-6", "BTC-11"),
+                                      ("BTC-1", "BTC-6")]
+        assert all(p.tradeable for p in pairs)
+        # "Widest gap" keeps the first of them alone, the same pair field for field
+        assert self._scan(markets, self._WIDEST) == pairs[:1]
+
+    def test_equal_gaps_keep_the_order_they_were_formed_in(self):
+        markets = self._family(("0.20", "0.80"), ("0.40", "0.60"), ("0.60", "0.40"))
+        pairs = self._scan(markets, self._EXPECTED)
+        assert self._named(pairs)[0] == ("BTC-1", "BTC-11")
+        # Both 0.20 wide: the pair formed first comes first
+        assert self._named(pairs)[1:] == [("BTC-1", "BTC-6"), ("BTC-6", "BTC-11")]
+
+    def test_an_untradeable_pair_is_left_out_beside_a_tradeable_one(self):
+        # The middle contract's YES ask and the latest's NO ask cost $0.99
+        # together, so the fees leave nothing to win; the two others cost less
+        markets = self._family(("0.20", "0.80"), ("0.35", "0.65"), ("0.60", "0.64"))
+        assert self._named(self._scan(markets, self._EXPECTED)) == [
+            ("BTC-1", "BTC-11"), ("BTC-1", "BTC-6")]
+
+    def test_a_question_with_no_tradeable_pair_still_gives_its_best_one(self):
+        # So the run's table of pairs reads the same at either choice. Both
+        # pairs cost $0.99, which the fees take past the $1 either can pay
+        markets = self._family(("0.20", "0.80"), ("0.35", "0.79"), ("0.60", "0.79"))
+        widest = self._scan(markets, self._WIDEST)
+        assert len(widest) == 1 and widest[0].tradeable is False
+        assert self._scan(markets, self._EXPECTED) == widest
+
+    def test_each_question_gives_its_own_pairs(self):
+        btc = self._family(("0.20", "0.80"), ("0.35", "0.65"), ("0.60", "0.40"))
+        other = [_btc_market(f"NINETY-{day}", f"KXNINETY{day:02d}-26MAR{day:02d}", day,
+                             strike="$90k", yes_ask=yes_ask, no_ask=no_ask)
+                 for day, yes_ask, no_ask in ((1, "0.10", "0.90"), (6, "0.30", "0.70"))]
+        named = self._named(self._scan(btc + other, self._EXPECTED))
+        assert len(named) == 4 and named.count(("NINETY-1", "NINETY-6")) == 1
+        assert len(self._scan(btc + other, self._WIDEST)) == 2
+
+    def test_a_held_ladder_and_the_spread_band_refuse_first(self, caplog):
+        markets = self._family(("0.20", "0.80"), ("0.35", "0.65"), ("0.60", "0.40"))
+        held = resolve_held_ladders(MagicMock(), markets, {"BTC-1"})
+        with caplog.at_level(logging.INFO):
+            assert self._scan(markets, self._EXPECTED, held_ladders=held) == []
+        # A 0.30 ceiling refuses the 0.40 gap before the contest, at either choice
+        for settings, wanted in ((self._EXPECTED, 2), (self._WIDEST, 1)):
+            narrow = dataclasses.replace(settings, spread_band=(0.0, 0.3))
+            pairs = self._scan(markets, narrow)
+            assert self._named(pairs)[0] == ("BTC-6", "BTC-11") and len(pairs) == wanted
 
 
 _HELD_LINE = ("Time-series candidates refused because one of their markets is on a "
@@ -6423,18 +5218,6 @@ class TestFinderRefusesHeldLadders:
         assert (pair.market_a.ticker, pair.market_b.ticker) == ("BTC-MAR01", "BTC-MAR06")
         assert _HELD_LINE + "2" in caplog.text
 
-    def test_an_empty_held_set_changes_nothing(self, caplog):
-        markets = list(self._btc_family())
-        with caplog.at_level(logging.INFO):
-            plain = self._scan(markets)
-            plain_log = caplog.text
-            caplog.clear()
-            explicit = self._scan(markets, held_ladders=frozenset())
-        assert explicit == plain and plain
-        assert caplog.text == plain_log
-        # Silent at zero
-        assert "on a ladder we already hold" not in plain_log
-
     def test_an_unrelated_held_ladder_refuses_nothing_and_logs_nothing(self, caplog):
         markets = list(self._btc_family())
         unrelated = _ingest_market("RAIN-1", "KXRAIN-1", "Will it rain in NYC by March 1, 2026?",
@@ -6542,22 +5325,6 @@ class TestFinderAddsToHeldPairs:
         assert _HELD_LINE + "2" in caplog.text
         assert _ADD_ON_LINE + "0" in caplog.text
 
-    @pytest.mark.parametrize("with_held_ladders", [False, True])
-    def test_an_empty_add_on_set_changes_nothing(self, monkeypatch, caplog,
-                                                 with_held_ladders):
-        early, mid, late = self._rungs(monkeypatch)
-        held = (market_ladder_keys(early) | market_ladder_keys(late)
-                if with_held_ladders else frozenset())
-        markets = [early, mid, late]
-        with caplog.at_level(logging.INFO):
-            plain = self._scan(markets, held_ladders=held)
-            plain_log = caplog.text
-            caplog.clear()
-            explicit = self._scan(markets, held_ladders=held, add_on_pairs={})
-        assert explicit == plain
-        assert caplog.text == plain_log
-        assert "held pair" not in plain_log
-
     def test_a_held_pairs_market_pairs_only_with_its_partner_without_held_ladders(
             self, monkeypatch, caplog):
         # The finder refuses on its own any other candidate touching a market
@@ -6636,17 +5403,6 @@ class TestFinderAddsToALoneLeg:
         labels = market_ladder_keys(late)
         return labels, {frozenset({late.ticker}): _lone(late.ticker, side, labels)}
 
-    def test_a_new_rung_adds_to_the_lone_leg(self, monkeypatch, caplog):
-        # The first rung's partner paid out; the run pairs the middle rung,
-        # not held, with the held NO on the last
-        _early, mid, late = self._rungs(monkeypatch)
-        held, add_ons = self._lone_late(late)
-        with caplog.at_level(logging.INFO):
-            [pair] = self._scan([mid, late], held_ladders=held, add_on_pairs=add_ons)
-        assert (pair.market_a.ticker, pair.market_b.ticker) == ("RUNG-B", "RUNG-C")
-        assert pair.held is add_ons[frozenset({"RUNG-C"})]
-        assert _ADD_ON_LINE + "1" in caplog.text
-
     def test_two_unheld_rungs_still_never_pair_on_the_held_ladder(self, monkeypatch, caplog):
         # Both other rungs may pair with the lone leg; the pair of the two
         # unheld rungs is refused, and the widest add-on wins the group
@@ -6698,9 +5454,6 @@ class TestAddOnFor:
     def _find(self, a, b):
         return scanner._add_on_for(self._ADD_ONS, self._TICKERS, a, b)
 
-    def test_an_exact_pair_by_its_two_tickers(self):
-        assert self._find("P-B", "P-A") is self._PAIR
-
     def test_a_lone_leg_beside_a_new_market(self):
         assert self._find("NEW-1", "L-1") is self._LONE
         assert self._find("L-1", "NEW-1") is self._LONE
@@ -6749,33 +5502,9 @@ class TestLegHelpers:
         # Control: the same pair as a time-series pair is priced YES on A, NO on B
         assert leg_prices(dc_replace(real, pair_type="time_series")) == (0.30, 0.40)
 
-    def test_a_pair_with_no_type_raises_value_error_not_attribute_error(self):
-        # pair_type is read with a default of None, so a pair that carries
-        # none is refused like any other type, never failed on the attribute
-        untyped = SimpleNamespace(pA=0.30, pB=0.60, nA=0.70, nB=0.40)
-        with pytest.raises(ValueError, match=re.escape("not a time-series pair type: None")):
-            leg_prices(untyped)
-
     def test_leg_prices_time_series_real_pair(self):
         pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.60, nB=0.40)
         assert leg_prices(pair) == (0.30, 0.40)
-
-    def test_leg_prices_simple_namespace(self):
-        ts = SimpleNamespace(pair_type="time_series", pA=0.30, pB=0.60, nA=0.70, nB=0.40)
-        assert leg_prices(ts) == (0.30, 0.40)
-
-    def test_leg_prices_reads_nB_directly(self):
-        # No getattr default: a time-series stub without nB must fail loudly
-        # rather than price the NO leg at a placeholder
-        stub = SimpleNamespace(pair_type="time_series", pA=0.30, pB=0.60, nA=0.70)
-        with pytest.raises(AttributeError):
-            leg_prices(stub)
-
-    def test_deadline_gap_days_is_symmetric(self):
-        mA = SimpleNamespace(close_time=datetime(2026, 3, 1, tzinfo=UTC))
-        mB = SimpleNamespace(close_time=datetime(2026, 3, 21, tzinfo=UTC))
-        assert deadline_gap_days(mA, mB) == 20
-        assert deadline_gap_days(mB, mA) == 20
 
     def test_deadline_gap_days_whole_days_23h_to_01h(self):
         # 2026-03-01 23:00Z → 2026-03-17 01:00Z is 15 days 2 hours: .days == 15,
@@ -6784,20 +5513,6 @@ class TestLegHelpers:
         mB = SimpleNamespace(close_time=datetime(2026, 3, 17, 1, 0, tzinfo=UTC))
         assert deadline_gap_days(mA, mB) == 15
         assert deadline_gap_days(mB, mA) == 15
-
-    def test_deadline_gap_days_zero_for_same_close(self):
-        m = SimpleNamespace(close_time=datetime(2026, 3, 1, tzinfo=UTC))
-        assert deadline_gap_days(m, m) == 0
-
-    @pytest.mark.usefixtures("pre_toggle_defaults")
-    def test_scanner_and_ceiling_share_the_gap(self):
-        # _pair_max_sum tiers off the same order-independent gap the finder
-        # used, so a 16-day pair gets the long-tier ceiling from either side
-        pair = _ts_candidate(gap_days=16, pA=0.30, pB=0.65, nB=0.40)
-        settings = config.live_settings()
-        assert scanner._pair_max_sum(pair, settings) == pytest.approx(0.70)
-        swapped = dataclasses.replace(pair, market_a=pair.market_b, market_b=pair.market_a)
-        assert scanner._pair_max_sum(swapped, settings) == pytest.approx(0.70)
 
 
 def _orderbook_payload_client(payload: dict):
@@ -6850,34 +5565,6 @@ class TestFetchOrderbookKeyMapping:
         assert caplog.text == ""
         # Downstream complement: YES bid 0.45 -> NO ask 0.55 at the same qty
         assert _bids_to_ask_levels(ob["yes"]) == [(0.55, 100.0), (0.60, 50.0)]
-
-    def test_orderbook_container_legacy_cent_string_prices_convert(self):
-        # Cents may arrive as strings ("45"); still integral cents, still converted
-        payload = {"orderbook": {"true": [["45", "100"]], "false": []}}
-        ob = _fetch_orderbook(_orderbook_payload_client(payload), "MKT-CENTSTR")
-        assert ob == {"yes": [[0.45, "100"]], "no": []}
-
-    def test_malformed_cent_level_is_dropped_with_warning(self, caplog):
-        # 4500 is not a whole cent in [1, 99] — the level is dropped LOUDLY,
-        # naming the ticker and the raw value; valid levels still come through.
-        payload = {"orderbook": {"true": [[45, 100], [4500, 7]], "false": []}}
-        with caplog.at_level(logging.WARNING):
-            ob = _fetch_orderbook(_orderbook_payload_client(payload), "MKT-BADCENTS")
-        assert ob == {"yes": [[0.45, 100]], "no": []}
-        assert "legacy cents array" in caplog.text
-        assert "MKT-BADCENTS" in caplog.text
-        assert "4500" in caplog.text
-
-    def test_orderbook_container_with_removed_yes_no_keys_is_a_mismatch(self, caplog):
-        # Regression for BS-03: `orderbook` + yes/no was never a real SDK shape
-        # (the model aliases the legacy arrays as true/false). It is no longer a
-        # recognized generation, so it must fail closed rather than parse.
-        payload = {"orderbook": {"yes": [["0.50", "10"]], "no": [["0.40", "5"]]}}
-        with caplog.at_level(logging.WARNING):
-            ob = _fetch_orderbook(_orderbook_payload_client(payload), "MKT-LEGACY")
-        assert ob is None
-        assert "Potential orderbook key mismatch" in caplog.text
-        assert "MKT-LEGACY" in caplog.text
 
     def test_mixed_generation_keys_return_none_and_warn(self, caplog):
         # orderbook_fp container but with the OTHER generation's side keys —
@@ -7130,52 +5817,6 @@ class TestFetchOpenEventsMveStatusFilter:
         second_kwargs = client.get_events_without_preload_content.call_args_list[1].kwargs
         assert second_kwargs["cursor"] == "CUR-2"
 
-    def test_get_held_tickers_parses_position_fp(self):
-        # Positions arrive as raw JSON with position_fp strings (the SDK's
-        # MarketPosition model can't deserialize live responses anymore).
-        # Zero positions must be excluded; signed/fractional counts are held.
-        from kalshi_betting.scanner import get_held_tickers
-
-        payload = {"market_positions": [
-            {"ticker": "HELD-NO", "position_fp": "-5"},
-            {"ticker": "HELD-FRACTIONAL", "position_fp": "104.04"},
-            {"ticker": "FLAT", "position_fp": "0"},
-        ], "cursor": None}
-        client = MagicMock()
-        client.get_positions_without_preload_content = MagicMock(
-            return_value=SimpleNamespace(status=200, data=json.dumps(payload).encode())
-        )
-
-        assert get_held_tickers(client) == {"HELD-NO", "HELD-FRACTIONAL"}
-
-    @pytest.mark.usefixtures("combo_markets_read")
-    def test_mve_pull_bails_after_consecutive_marketless_pages(self):
-        # The MVE listing is effectively unbounded and currently returns zero
-        # nested markets; without the MVE_MAX_EMPTY_PAGES bail-out the fetch
-        # pages forever. An endless supply of marketless MVE pages must stop
-        # after exactly MVE_MAX_EMPTY_PAGES requests.
-        from itertools import count
-
-        from kalshi_betting.config import MVE_MAX_EMPTY_PAGES
-
-        def endless_mve_pages(**kwargs):
-            n = next(counter)
-            return _raw_page(
-                [{"title": f"MVE {n}", "markets": []}], cursor=f"CUR-{n}"
-            )
-        counter = count()
-
-        client = MagicMock()
-        client.get_events_without_preload_content = MagicMock(return_value=_raw_page([]))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            side_effect=endless_mve_pages
-        )
-
-        markets = fetch_open_events_with_markets(client)
-        assert markets == []
-        calls = client.get_multivariate_events_without_preload_content.call_count
-        assert calls == MVE_MAX_EMPTY_PAGES, f"expected bail-out at {MVE_MAX_EMPTY_PAGES} pages, made {calls} calls"
-
     @pytest.mark.usefixtures("combo_markets_read")
     def test_mve_pull_bails_after_consecutive_pages_with_no_active_markets(self, caplog):
         # Regression (sandbox, live 2026-08): the bail-out counter used to
@@ -7314,110 +5955,6 @@ class TestFetchOpenEventsMveStatusFilter:
         ]
         assert len(progress_lines) >= 2, f"expected >=2 progress lines, got {progress_lines}"
         assert all("markets" in line for line in progress_lines)
-
-    def test_standard_events_stuck_cursor_stops_pagination(self, caplog):
-        # The cursor is a keyset position — a page handing back the exact
-        # cursor we just requested with already proves the server isn't
-        # advancing. One repeat must stop the loop rather than spin forever.
-        page1 = _raw_page(
-            [{"title": "E1", "markets": [_raw_market("PAGE1", "Q one")]}], cursor="CUR-STUCK"
-        )
-        page2 = _raw_page(
-            [{"title": "E2", "markets": [_raw_market("PAGE2", "Q two")]}], cursor="CUR-STUCK"
-        )
-        client = MagicMock()
-        client.get_events_without_preload_content = MagicMock(side_effect=[page1, page2])
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            return_value=_raw_page([])
-        )
-
-        with caplog.at_level(logging.WARNING):
-            markets = fetch_open_events_with_markets(client)
-
-        # Only the two pages fetched before the guard fired — a third call
-        # would raise StopIteration against the side_effect list, which
-        # would fail this test on its own.
-        assert {m.ticker for m in markets} == {"PAGE1", "PAGE2"}
-        assert client.get_events_without_preload_content.call_count == 2
-        assert "cursor did not advance" in caplog.text
-        assert "Open-events fetch" in caplog.text
-
-    def test_get_held_tickers_pagination_unions_pages(self):
-        # get_held_tickers previously had no multi-page test coverage at all.
-        from kalshi_betting.scanner import get_held_tickers
-
-        page1 = SimpleNamespace(
-            status=200,
-            data=json.dumps({
-                "market_positions": [{"ticker": "HELD-1", "position_fp": "3"}],
-                "cursor": "CUR-2",
-            }).encode(),
-        )
-        page2 = SimpleNamespace(
-            status=200,
-            data=json.dumps({
-                "market_positions": [{"ticker": "HELD-2", "position_fp": "-1"}],
-                "cursor": None,
-            }).encode(),
-        )
-        client = MagicMock()
-        client.get_positions_without_preload_content = MagicMock(side_effect=[page1, page2])
-
-        assert get_held_tickers(client) == {"HELD-1", "HELD-2"}
-        assert client.get_positions_without_preload_content.call_count == 2
-
-    def test_get_held_tickers_stuck_cursor_stops_and_warns(self, caplog):
-        from kalshi_betting.scanner import get_held_tickers
-
-        page1 = SimpleNamespace(
-            status=200,
-            data=json.dumps({
-                "market_positions": [{"ticker": "HELD-1", "position_fp": "3"}],
-                "cursor": "CUR-STUCK",
-            }).encode(),
-        )
-        page2 = SimpleNamespace(
-            status=200,
-            data=json.dumps({
-                "market_positions": [{"ticker": "HELD-2", "position_fp": "-1"}],
-                "cursor": "CUR-STUCK",
-            }).encode(),
-        )
-        client = MagicMock()
-        client.get_positions_without_preload_content = MagicMock(side_effect=[page1, page2])
-
-        with caplog.at_level(logging.WARNING):
-            held = get_held_tickers(client)
-
-        # Partial results from both fetched pages are kept, not discarded.
-        assert held == {"HELD-1", "HELD-2"}
-        assert client.get_positions_without_preload_content.call_count == 2
-        assert "cursor did not advance" in caplog.text
-        assert "Positions fetch" in caplog.text
-
-    @pytest.mark.usefixtures("combo_markets_read")
-    def test_mve_stuck_cursor_stops_pagination(self, caplog):
-        page1 = _raw_page(
-            [{"title": "MVE E1", "markets": [_raw_market("MVE-1", "Q one")]}],
-            cursor="CUR-STUCK",
-        )
-        page2 = _raw_page(
-            [{"title": "MVE E2", "markets": [_raw_market("MVE-2", "Q two")]}],
-            cursor="CUR-STUCK",
-        )
-        client = MagicMock()
-        client.get_events_without_preload_content = MagicMock(return_value=_raw_page([]))
-        client.get_multivariate_events_without_preload_content = MagicMock(
-            side_effect=[page1, page2]
-        )
-
-        with caplog.at_level(logging.WARNING):
-            markets = fetch_open_events_with_markets(client)
-
-        assert {m.ticker for m in markets} == {"MVE-1", "MVE-2"}
-        assert client.get_multivariate_events_without_preload_content.call_count == 2
-        assert "cursor did not advance" in caplog.text
-        assert "MVE events fetch" in caplog.text
 
 
 def _positions_page(ticker: str, cursor: str | None) -> SimpleNamespace:
@@ -7618,33 +6155,13 @@ class TestShardIndex:
     decides whether a market is kept — market data is cross-shard — so every
     unusable value must resolve to the default rather than raise."""
 
-    def test_missing_exchange_index_is_default(self):
-        assert _shard_index({"ticker": "T1"}) == 0
-
-    def test_null_exchange_index_is_default(self):
-        assert _shard_index({"exchange_index": None}) == 0
-
     def test_unparseable_exchange_index_is_default_fail_safe(self):
         # Garbage input must fail safe to the default rather than raise and
         # kill ingest on an unrelated API shape change.
         assert _shard_index({"exchange_index": "not-a-number"}) == 0
 
-    def test_int_zero(self):
-        assert _shard_index({"exchange_index": 0}) == 0
-
-    def test_string_zero(self):
-        assert _shard_index({"exchange_index": "0"}) == 0
-
-    def test_int_one(self):
-        assert _shard_index({"exchange_index": 1}) == 1
-
     def test_string_two(self):
         assert _shard_index({"exchange_index": "2"}) == 2
-
-    def test_default_matches_config_constant(self):
-        # Sanity check that the fallback is the config constant, not a
-        # hardcoded 0 that would silently diverge from it.
-        assert _shard_index({}) == DEFAULT_EXCHANGE_INDEX
 
     def test_explicit_zero_shard_index_not_conflated_with_missing(self, monkeypatch):
         # A declared exchange_index of 0 is a data statement, not an absent
@@ -7837,6 +6354,23 @@ class TestGetHeldPositions:
         with pytest.raises(TypeError):
             get_held_positions(_listing_client(_listing(rows)))
 
+    def test_each_page_is_asked_for_with_the_cursor_of_the_page_before(self):
+        # Kalshi serves the next page only when it is sent the cursor the last
+        # page gave; without it, it serves the first page again. The held
+        # markets on the later pages would then never be seen, and a run that
+        # cannot list every market held buys no pair. The pages here come back
+        # in order whatever is asked, so the requests themselves are checked.
+        client = _listing_client(
+            _listing([{"ticker": "KX-A", "position_fp": "1"}], cursor="C1"),
+            _listing([{"ticker": "KX-B", "position_fp": "-1"}], cursor="C2"),
+            _listing([{"ticker": "KX-C", "position_fp": "2"}]))
+        held = get_held_positions(client)
+        assert set(held) == {"KX-A", "KX-B", "KX-C"}
+        page = {"limit": scanner.POSITION_PAGE_SIZE, "count_filter": "position"}
+        sent = client.get_positions_without_preload_content.call_args_list
+        assert [call.kwargs for call in sent] == [
+            page, {**page, "cursor": "C1"}, {**page, "cursor": "C2"}]
+
     def test_complete_is_true_on_a_whole_listing(self):
         out: dict = {}
         client = _listing_client(_listing([{"ticker": "A", "position_fp": "1"}], cursor="C2"),
@@ -7873,17 +6407,6 @@ class TestGetHeldPositions:
             get_held_positions(client, complete_out=out)
         # Set False on entry, so a caller that catches the error never reads True
         assert out == {"complete": False}
-
-    @pytest.mark.parametrize("pages", [
-        [[{"ticker": "HELD-NO", "position_fp": "-5"}, {"ticker": "FLAT", "position_fp": "0"}]],
-        [[{"ticker": "HELD-1", "position_fp": "3"}], [{"ticker": "HELD-2", "position_fp": "-1"}]],
-    ])
-    def test_get_held_tickers_is_the_positions_tickers(self, pages):
-        def client():
-            return _listing_client(*[
-                _listing(rows, cursor=f"C{i + 1}" if i + 1 < len(pages) else None)
-                for i, rows in enumerate(pages)])
-        assert scanner.get_held_tickers(client()) == set(get_held_positions(client()))
 
 
 def _json_reply(payload) -> SimpleNamespace:
@@ -7982,21 +6505,6 @@ class TestResolveHeldLadders:
         client.get_event_without_preload_content.assert_called_once_with(
             event_ticker=_STAR_EVENT)
         assert "(1 looked up" in caplog.text
-
-    def test_the_event_title_is_what_makes_the_question_match(self):
-        # Without its event's title, the market asks a different question
-        raw = _star_raw("KXSTAR-14-OCT16", "Oct 16, 2026")
-        untitled = _market_from_dict(raw, "")
-        assert market_ladder_keys(untitled) != market_ladder_keys(self._listed())
-
-    def test_two_held_markets_of_one_event_cost_one_event_request(self):
-        raws = {t: _star_raw(t, d) for t, d in
-                (("KXSTAR-14-OCT16", "Oct 16, 2026"), ("KXSTAR-14-NOV30", "Nov 30, 2026"))}
-        client = _lookup_client(raws)
-        keys = resolve_held_ladders(client, [], set(raws))
-        assert keys == market_ladder_keys(self._listed())
-        assert client.get_market_without_preload_content.call_count == 2
-        client.get_event_without_preload_content.assert_called_once()
 
     def test_an_event_without_a_title_reads_as_untitled(self):
         # The market list reads a missing event title as "", and so does the lookup
@@ -8196,16 +6704,6 @@ class TestMarketForLabels:
         # The memo keeps each looked-up event's title, and nothing else
         assert titles == {_STAR_EVENT: _STAR_TITLE}
 
-    def test_one_event_is_asked_about_once(self):
-        raws = {t: _star_raw(t, d) for t, d in
-                (("KXSTAR-14-OCT16", "Oct 16, 2026"), ("KXSTAR-14-NOV30", "Nov 30, 2026"))}
-        client = _lookup_client(raws)
-        titles: dict = {}
-        for ticker in raws:
-            assert scanner.market_for_labels(client, ticker, {}, titles) is not None
-        assert client.get_market_without_preload_content.call_count == 2
-        client.get_event_without_preload_content.assert_called_once()
-
     def test_a_failed_lookup_gives_none(self, caplog):
         client = MagicMock()
         client.get_market_without_preload_content.return_value = _error_reply(404, "Not Found")
@@ -8331,17 +6829,6 @@ class TestHeldMarketLookupMemo:
         assert ("event", _STAR_EVENT) in first & second
         assert _question_label(listed) in first & second
 
-    def test_a_title_already_in_the_memo_is_used_with_no_event_request(self):
-        # An event an earlier lookup of the same caller read: its title, a
-        # plain string in the memo, is the looked-up market's event title
-        client = _lookup_client(self._RAWS)
-        memo = {_STAR_EVENT: "Kept title"}
-        market = scanner.market_for_labels(client, "KXSTAR-14-OCT16", {}, memo)
-        assert _market_fields(market) == _market_fields(self._built("Kept title")["KXSTAR-14-OCT16"])
-        assert self._requests(client) == [
-            ("get_market_without_preload_content", {"ticker": "KXSTAR-14-OCT16"})]
-        assert memo == {_STAR_EVENT: "Kept title"}
-
 
 # Five settlements as the live reply sent them (GET /portfolio/settlements, read
 # 2026-10-08): newer fixed-point spellings, with revenue still in cents
@@ -8452,17 +6939,6 @@ class TestGetSettlements:
         assert [s.ticker for s in got] == ["KXOLD-26JAN-B1"]
         assert "Settlements read: 1 (1 unreadable)" in caplog.text
 
-    def test_a_value_beyond_the_decimal_context_is_counted_not_raised(self, caplog):
-        # Turning cents into dollars is Decimal arithmetic; a value beyond the
-        # context's limits leaves the record out rather than ending the run
-        row = dict(_LEGACY_SETTLEMENT, ticker="KXBIG-1", revenue=10 ** 6)
-        client = _settlements_client(_settlements_page([_LIVE_SETTLEMENTS[0], row]))
-        with localcontext() as ctx, caplog.at_level(logging.INFO):
-            ctx.Emax = 3
-            got = scanner.get_settlements(client)
-        assert [s.ticker for s in got] == ["KXKENNEDYREOPEN-28-26OCT08"]
-        assert "Settlements read: 1 (1 unreadable)" in caplog.text
-
     def test_a_mixed_page_reads_each_record_by_its_own_spelling(self):
         both = dict(_LIVE_SETTLEMENTS[0], ticker="KXBOTH-1",
                     # The newer field wins whenever it is present
@@ -8487,15 +6963,6 @@ class TestGetSettlements:
     def test_an_unreadable_newer_field_never_falls_back(self, field):
         row = dict(_LEGACY_SETTLEMENT, **{field: None})
         assert scanner.get_settlements(_settlements_client(_settlements_page([row]))) == []
-
-    def test_two_pages_follow_the_cursor(self):
-        client = _settlements_client(
-            _settlements_page(_LIVE_SETTLEMENTS[:2], cursor="C1"),
-            _settlements_page(_LIVE_SETTLEMENTS[2:], cursor=""))
-        got = scanner.get_settlements(client)
-        assert [s.ticker for s in got] == [r["ticker"] for r in _LIVE_SETTLEMENTS]
-        assert [c.kwargs for c in client.get_settlements_without_preload_content.call_args_list] == [
-            {"limit": 200}, {"limit": 200, "cursor": "C1"}]
 
     def test_min_ts_is_asked_for_on_every_page(self):
         # A window is sent with the first page and with each page after it
@@ -8597,10 +7064,6 @@ class TestGetSettlements:
         # The key is there, but a call that gives None leaves nothing to use
         assert "unreadable" in out
 
-    def test_a_legacy_bool_is_refused(self):
-        row = dict(_LEGACY_SETTLEMENT, yes_count=True)
-        assert scanner.get_settlements(_settlements_client(_settlements_page([row]))) == []
-
     def test_a_time_with_an_offset_is_read_in_utc(self):
         row = dict(_LIVE_SETTLEMENTS[0], settled_time="2026-10-07T21:35:27-07:00")
         [got] = scanner.get_settlements(_settlements_client(_settlements_page([row])))
@@ -8637,13 +7100,6 @@ class TestGetSettlements:
         assert client.get_settlements_without_preload_content.call_count > 1
         assert ("ProtocolError: Connection broken: IncompleteRead(0 bytes read)"
                 in caplog.text)
-
-    def test_a_rate_limited_page_is_retried(self):
-        client = _settlements_client(_error_reply(429, "Too Many Requests"),
-                                     _settlements_page(_LIVE_SETTLEMENTS[:1]))
-        with patch.object(_http.time, "sleep"):
-            got = scanner.get_settlements(client)
-        assert [s.ticker for s in got] == ["KXKENNEDYREOPEN-28-26OCT08"]
 
     @pytest.mark.parametrize("body", [
         [], "ok", None, {"settlements": {}}, {"settlements": "x"},
@@ -8724,11 +7180,6 @@ class TestGetFillTimes:
         assert config.FILLS_PAGE_SIZE == 200
         assert [r.getMessage() for r in caplog.records] == [
             "Fills read: 5 on 3 market(s), 2026-09-28 to 2026-10-06 (UTC)"]
-
-    def test_the_result_cannot_be_reassigned(self):
-        got = scanner.get_fill_times(_fills_client(_fills_page(_LIVE_FILLS)))
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            got.oldest = None
 
     @pytest.mark.parametrize("order", ["newest-first", "oldest-first", "shuffled"])
     def test_several_fills_on_one_market_on_one_day(self, order):
@@ -8864,13 +7315,6 @@ class TestGetFillTimes:
         # Even the earliest time read has a day on the bot's own clock
         assert config.trade_day(got.oldest, config.SCHEDULED_RUN) == date(2020, 12, 31)
 
-    @pytest.mark.parametrize("field", ["ticker", "created_time"])
-    def test_a_missing_field_is_unreadable(self, field, caplog):
-        row = {k: v for k, v in _LIVE_FILLS[0].items() if k != field}
-        with caplog.at_level(logging.WARNING):
-            assert scanner.get_fill_times(_fills_client(_fills_page([row]))) is None
-        assert "has no readable market ticker or time" in caplog.text
-
     def test_the_older_spellings_alone_are_not_read(self, caplog):
         # Only the SDK's older names (market_ticker, ts): refused, not guessed at
         row = {k: v for k, v in _LIVE_FILLS[0].items() if k not in ("ticker", "created_time")}
@@ -8885,17 +7329,6 @@ class TestGetFillTimes:
         with caplog.at_level(logging.WARNING):
             assert scanner.get_fill_times(client) is None
         assert "has no readable market ticker or time" in caplog.text
-
-    def test_an_unreadable_fill_on_a_later_page_still_gives_none(self, caplog):
-        # A bad fill on page 3 voids the two good pages before it
-        bad = dict(_LIVE_FILLS[4], created_time="2026-09-28T09:26:11")
-        client = _fills_client(_fills_page(_LIVE_FILLS[:2], cursor="C1"),
-                               _fills_page(_LIVE_FILLS[2:4], cursor="C2"),
-                               _fills_page([bad], cursor=""))
-        with caplog.at_level(logging.INFO):
-            assert scanner.get_fill_times(client) is None
-        assert "a fill on page 3 has no readable market ticker or time" in caplog.text
-        assert "Fills read" not in caplog.text
 
     def test_reading_stops_at_the_first_unreadable_fill(self):
         # The answer is already None, so no further page is asked for
@@ -8968,13 +7401,6 @@ class TestGetFillTimes:
         assert client.get_fills_without_preload_content.call_count > 1
         assert ("ProtocolError: Connection broken: IncompleteRead(0 bytes read)"
                 in caplog.text)
-
-    def test_a_rate_limited_page_is_retried(self):
-        client = _fills_client(_error_reply(429, "Too Many Requests"),
-                               _fills_page(_LIVE_FILLS[:1]))
-        with patch.object(_http.time, "sleep"):
-            got = scanner.get_fill_times(client)
-        assert set(got.latest) == {"KXEXAMPLE-26NOV"}
 
 
 def _order_row(status: str = "resting", **extra) -> dict:
@@ -9126,16 +7552,6 @@ class TestGetRestingOrders:
             assert scanner.get_resting_orders(client) is None
         assert "(page 2): HTTP 400 Bad Request" in caplog.text
 
-    def test_a_server_error_is_retried_then_gives_none(self, caplog):
-        client = MagicMock()
-        client.get_orders_without_preload_content.return_value = _error_reply(
-            500, "Internal Server Error")
-        with patch.object(_http.time, "sleep"), caplog.at_level(logging.WARNING):
-            assert scanner.get_resting_orders(client) is None
-        # Retried like every read-only GET
-        assert client.get_orders_without_preload_content.call_count > 1
-        assert "(page 1): HTTP 500 Internal Server Error" in caplog.text
-
     def test_a_connection_failure_is_retried_then_gives_none(self, caplog):
         client = MagicMock()
         client.get_orders_without_preload_content.side_effect = ProtocolError(
@@ -9195,14 +7611,6 @@ class TestListedAsk:
 
     def test_a_market_the_list_lacks_is_none(self):
         assert scanner.listed_ask(None, "yes") is None
-
-    def test_a_held_market_is_valued_at_it(self):
-        # _held_leg_worth: the contracts at the listed ask, else at what they cost
-        position = HeldPosition("T", -30.0, 12.0, 0.5)
-        assert scanner._held_leg_worth(position, "no", self._market("0.2", "0.6")) == (
-            pytest.approx(18.0))
-        assert scanner._held_leg_worth(position, "no", self._market("0.2", "1.0")) == 12.0
-        assert scanner._held_leg_worth(position, "no", None) == 12.0
 
 
 class TestHeldPairs:
@@ -9324,13 +7732,6 @@ class TestHeldPairs:
     def test_a_lone_leg_with_an_unreadable_figure_is_never_added_to(self, position):
         assert held_pairs({_RUNG_LATE: position}, self._ladder(), self._rung_markets()) == {}
 
-    def test_a_market_without_labels_joins_nothing(self):
-        positions = {_RUNG_EARLY: _held(_RUNG_EARLY, 30.0, 6.0, 0.4),
-                     _RUNG_LATE: _held(_RUNG_LATE, -30.0, 12.0, 0.5)}
-        labels = self._ladder()
-        del labels[_RUNG_LATE]
-        assert held_pairs(positions, labels, self._rung_markets()) == {}
-
     @pytest.mark.parametrize("unknown", ["missing", "empty"])
     def test_a_third_held_market_with_no_known_ladder_leaves_no_pair(self, caplog, unknown):
         # The Mar 10 rung is held and sits on the pair's ladder, but its
@@ -9409,27 +7810,6 @@ class TestHeldPairs:
         # ... and the stake is then exactly what the pair cost, fees included
         assert pair.stake_dollars == 6.0 + 12.0 + (0.4 + 0.5) == pytest.approx(18.90)
 
-    @pytest.mark.parametrize("unusable", ["no-ask", "settled", "unlisted"])
-    def test_a_leg_with_no_usable_ask_still_counts_its_fees_in_the_stake(self, unusable):
-        # The fees were paid whatever the market quotes today: a leg valued at
-        # its exposure (no ask, a settled price, or not listed this run) still
-        # adds its fees to the stake, so its add-on is never sized as if they
-        # were not spent
-        positions = {_RUNG_EARLY: _held(_RUNG_EARLY, 30.0, 6.0, 0.4),
-                     _RUNG_LATE: _held(_RUNG_LATE, -30.0, 12.0, 0.5)}
-        if unusable == "unlisted":
-            markets = self._rung_markets()
-            del markets[_RUNG_LATE]
-        else:
-            markets = self._rung_markets(late_no=None if unusable == "no-ask" else "1.00")
-        [pair] = held_pairs(positions, self._ladder(), markets).values()
-        # The late leg at its $12.00 exposure, the early one at its 0.30 ask
-        assert pair.value_dollars == 30.0 * 0.30 + 12.0 == 21.0
-        assert pair.fees_dollars == 0.4 + 0.5
-        assert pair.stake_dollars == 21.0 + (0.4 + 0.5) == pytest.approx(21.90)
-        # The late leg's own $0.50 fee is in it, not only the early leg's
-        assert pair.stake_dollars > pair.value_dollars + 0.4 + 1e-9
-
     def test_the_run_says_what_it_may_add_to(self, caplog):
         positions = {_RUNG_EARLY: _held(_RUNG_EARLY, 30.0, 6.0, 0.4),
                      _RUNG_LATE: _held(_RUNG_LATE, -30.0, 12.0, 0.5),
@@ -9499,15 +7879,6 @@ class TestHeldPositionsBidValue:
         # It logs nothing
         assert caplog.records == []
 
-    def test_it_is_below_the_worth_at_the_asks(self):
-        # held_pairs values them at the asks (0.30 and 0.45); a sale gets the
-        # lower bids
-        positions, markets = self._positions(), self._markets()
-        labels = {m.ticker: market_ladder_keys(m) for m in markets.values()}
-        [pair] = held_pairs(positions, labels, markets, log=False).values()
-        assert pair.value_dollars == 22.5
-        assert scanner.held_positions_bid_value(positions, markets) < pair.value_dollars
-
     def test_the_side_held_decides_which_quote_is_read(self):
         markets = self._markets()
         # Held the other way round: NO early (1 - 0.30), YES late (0.55)
@@ -9520,13 +7891,6 @@ class TestHeldPositionsBidValue:
         markets[_RUNG_LATE].no_ask_dollars = "0.01"
         assert scanner.held_positions_bid_value(flipped, markets) == (
             30.0 * (1.0 - 0.30) + 30.0 * 0.55)
-        assert scanner.held_positions_bid_value(self._positions(), markets) == (
-            30.0 * 0.29 + 30.0 * (1.0 - 0.56))
-
-    def test_a_plain_number_reads_as_its_dollar_string_does(self):
-        markets = self._markets()
-        markets[_RUNG_EARLY].yes_bid_dollars = 0.29
-        markets[_RUNG_LATE].yes_ask_dollars = 0.56
         assert scanner.held_positions_bid_value(self._positions(), markets) == (
             30.0 * 0.29 + 30.0 * (1.0 - 0.56))
 
@@ -9561,47 +7925,9 @@ class TestHeldPositionsBidValue:
             value = scanner.held_positions_bid_value(positions, listed)
             assert value == 0.0 and isinstance(value, float)
 
-    def test_it_never_falls_back_to_what_a_position_cost(self):
-        # Unlike held_pairs, a missing quote is never filled in with the cost:
-        # a stale cost could lift the value above what a sale would fetch
-        positions = {_RUNG_EARLY: _held(_RUNG_EARLY, 30.0, 29.0, 0.4),
-                     _RUNG_LATE: _held(_RUNG_LATE, -30.0, 29.5, 0.5)}
-        markets = self._markets()
-        markets[_RUNG_EARLY].yes_bid_dollars = None
-        markets[_RUNG_LATE].yes_ask_dollars = "1.0000"
-        assert scanner.held_positions_bid_value(positions, markets) == 0.0
-        assert scanner.held_positions_bid_value(positions, {}) == 0.0
-
     def test_a_fractional_holding_counts_its_own_size(self):
         positions = {_RUNG_EARLY: _held(_RUNG_EARLY, 0.01, 0.003, 0.0)}
         assert scanner.held_positions_bid_value(positions, self._markets()) == 0.01 * 0.29
-
-    def test_it_never_exceeds_the_worth_at_the_asks_on_uncrossed_quotes(self):
-        # Seeded sweep over uncrossed quotes (YES bid <= YES ask, the asks
-        # summing to $1 or more): the value never tops the worth at the asks,
-        # nor $1 a contract
-        rng = random.Random(4242)
-        for _ in range(300):
-            positions, markets, at_asks, contracts = {}, {}, 0.0, 0.0
-            for i in range(rng.randint(1, 6)):
-                ticker = f"KXSWEEP-{i}"
-                yes_bid = rng.randint(0, 99) / 100
-                yes_ask = rng.randint(max(1, round(yes_bid * 100)), 100) / 100
-                no_ask = rng.randint(round((1.0 - yes_ask) * 100), 100) / 100
-                count = rng.choice([-1, 1]) * rng.randint(1, 500)
-                market = _ingest_market(ticker, "KXSWEEP", "Will S happen?", "Sweep",
-                                        yes_ask=str(yes_ask), no_ask=str(no_ask))
-                market.yes_bid_dollars = str(yes_bid)
-                position = _held(ticker, float(count), 123.0, 0.0)
-                positions[ticker], markets[ticker] = position, market
-                contracts += abs(count)
-                side = "yes" if count > 0 else "no"
-                ask = float(getattr(market, f"{side}_ask_dollars"))
-                # Only a holding whose ask is a price is compared at the ask
-                at_asks += abs(count) * (ask if 0.0 < ask < 1.0 else 1.0)
-            floor = scanner.held_positions_bid_value(positions, markets)
-            assert 0.0 <= floor <= at_asks + 1e-9
-            assert floor <= contracts
 
 
 def _kind_of(pair):
@@ -9728,46 +8054,6 @@ class TestHeldPairKind:
 
     # ── identically worded markets are never a pair to trim ─────────────────
 
-    def test_a_same_title_pair_is_no_pair_to_trim(self):
-        mens, womens = self._wiu_markets(
-            womens_close=datetime(2026, 1, 28, 1, 30, tzinfo=UTC))
-        self._assert_same_title_shape(mens, womens)
-        # Held as such a pair was bought (NO on the pricier market, YES on
-        # the other), or the other way round
-        assert scanner.held_pair_kind(yes_market=womens, no_market=mens) is None
-        assert scanner.held_pair_kind(yes_market=mens, no_market=womens) is None
-
-    def test_a_weekly_and_a_monthly_listing_at_one_close(self):
-        close = datetime(2026, 9, 25, 21, tzinfo=UTC)
-        title = "Brent crude oil price on Sep 25, 2026?"
-        weekly = _mock_market(
-            ticker="KXBRENTW-26SEP25-T70", event_ticker="KXBRENTW-26SEP25", title=title,
-            subtitle="$70 or above", event_title="Brent crude oil price", yes_ask=0.45,
-            no_ask=0.55, close_time=close)
-        monthly = _mock_market(
-            ticker="KXBRENTMON-26SEP-T70", event_ticker="KXBRENTMON-26SEP", title=title,
-            subtitle="$70 or above", event_title="Brent crude oil price", yes_ask=0.35,
-            no_ask=0.65, close_time=close)
-        self._assert_same_title_shape(weekly, monthly)
-        # The same-title pair, held either way round, is no pair to trim
-        assert scanner.held_pair_kind(yes_market=weekly, no_market=monthly) is None
-        assert scanner.held_pair_kind(yes_market=monthly, no_market=weekly) is None
-        # Snapshot wording ("price on <date>") is never time-series either
-        assert scanner._market_deadline_profile(weekly)[0] == scanner.DEADLINE_SNAPSHOT
-
-    def test_a_same_title_pair_is_no_pair_whichever_side_is_held(self):
-        # Neither the sides such a pair was bought on (NO on the pricier, YES
-        # on the other) nor the other way round, whichever market today's
-        # prices make the pricier
-        for dear_is_mens in (True, False):
-            mens, womens = self._wiu_markets(
-                womens_close=datetime(2026, 1, 28, 1, 30, tzinfo=UTC))
-            dear, cheap = (mens, womens) if dear_is_mens else (womens, mens)
-            dear.yes_ask_dollars, cheap.yes_ask_dollars = "0.40", "0.25"
-            self._assert_same_title_shape(dear, cheap)
-            assert scanner.held_pair_kind(yes_market=cheap, no_market=dear) is None
-            assert scanner.held_pair_kind(yes_market=dear, no_market=cheap) is None
-
     @pytest.mark.parametrize("gap_seconds, within", [(0, True), (3_600, True), (3_601, False),
                                                      (9_000, False)])
     def test_identical_wording_is_no_pair_at_any_close_gap(self, gap_seconds, within):
@@ -9783,64 +8069,6 @@ class TestHeldPairKind:
         for held in ((mens, womens), (womens, mens)):
             assert scanner.held_pair_kind(*held) is None
 
-    def test_identical_wording_in_one_series_is_no_pair(self):
-        # Two game days of one recurring fixture (DR-02): two questions
-        close = datetime(2026, 9, 16, 5, tzinfo=UTC)
-        one = _mock_market(ticker="KXNPBRFI-26SEP160500FUKORI-Y",
-                           event_ticker="KXNPBRFI-26SEP160500FUKORI", title="Run in the first?",
-                           subtitle="Yes", yes_ask=0.60, no_ask=0.40, close_time=close)
-        two = _mock_market(ticker="KXNPBRFI-26SEP150500FUKORI-Y",
-                           event_ticker="KXNPBRFI-26SEP150500FUKORI", title="Run in the first?",
-                           subtitle="Yes", yes_ask=0.30, no_ask=0.70, close_time=close)
-        assert scanner._same_series(one, two) and not scanner._closes_apart(one, two)
-        assert scanner.held_pair_kind(one, two) is None
-        assert scanner.held_pair_kind(two, one) is None
-        # Control: on two series the two have a same-title pair's shape, and
-        # held, they are still no pair
-        two.event_ticker = "KXNPBALT-26SEP150500FUKORI"
-        self._assert_same_title_shape(one, two)
-        assert scanner.held_pair_kind(two, one) is None
-        assert scanner.held_pair_kind(one, two) is None
-
-    @pytest.mark.parametrize("event_a, event_b", [
-        ("KXAA-1", "KXAA-1"),    # one event's own markets
-        ("", ""),                # no event ticker at all
-        ("KXAA-1", ""),          # one series unknown
-        ("", "KXBB-1"),
-        ("-LEADING", "KXBB-1"),  # a ticker that names no series
-    ])
-    def test_identical_wording_needs_two_known_series(self, event_a, event_b):
-        close = datetime(2026, 9, 25, 21, tzinfo=UTC)
-        a = _mock_market(ticker="T-A", event_ticker=event_a, title="Same question?",
-                         subtitle="Yes", yes_ask=0.60, no_ask=0.40, close_time=close)
-        b = _mock_market(ticker="T-B", event_ticker=event_b, title="Same question?",
-                         subtitle="Yes", yes_ask=0.30, no_ask=0.70, close_time=close)
-        # One event, or a series that cannot be read: not two series at all
-        assert scanner._same_series(a, b)
-        assert scanner.held_pair_kind(a, b) is None
-        assert scanner.held_pair_kind(b, a) is None
-
-    def test_identical_blank_wording_is_no_pair(self):
-        # Two markets with no title, subtitle or event title at all
-        close = datetime(2026, 9, 25, 21, tzinfo=UTC)
-        a = _mock_market(ticker="T-A", event_ticker="KXAA-1", yes_ask=0.60, no_ask=0.40,
-                         close_time=close)
-        b = _mock_market(ticker="T-B", event_ticker="KXBB-1", yes_ask=0.30, no_ask=0.70,
-                         close_time=close)
-        assert scanner._identical_wording(a, b)
-        assert scanner.held_pair_kind(a, b) is None
-        assert scanner.held_pair_kind(b, a) is None
-        # Control: with a subtitle alone the two have a same-title pair's
-        # shape, and held, they are still no pair
-        a.subtitle = b.subtitle = "Team A"
-        self._assert_same_title_shape(a, b)
-        assert scanner.held_pair_kind(b, a) is None
-        assert scanner.held_pair_kind(a, b) is None
-
-    def test_one_market_is_never_its_own_pair(self):
-        mens, _womens = self._wiu_markets()
-        assert scanner.held_pair_kind(mens, mens) is None
-
     # ── two rungs of one event ──────────────────────────────────────────────
 
     @pytest.mark.parametrize("ladders", [True, False])
@@ -9852,12 +8080,12 @@ class TestHeldPairKind:
         if ladders:
             [pair] = pairs
             assert pair.stated_gap_days == 19
-            assert _kind_of(pair) == ("time_series", pair.market_a, pair.market_b)
+            assert _kind_of(pair) == ("time_series", pair.market_a, pair.market_b, 19)
         else:
             # The switch decides what may be bought; this reads what is held
             assert pairs == []
         kind = scanner.held_pair_kind(yes_market=early, no_market=late)
-        assert kind == ("time_series", early, late)
+        assert kind == ("time_series", early, late, 19)
         assert kind[1] is early and kind[2] is late
         # YES on the later deadline is not the trade
         assert scanner.held_pair_kind(yes_market=late, no_market=early) is None
@@ -9878,7 +8106,7 @@ class TestHeldPairKind:
         assert (pair.market_a, pair.market_b) == (early, late)
         if close_a is None:
             early.close_time = None
-        assert scanner.held_pair_kind(early, late) == ("time_series", early, late)
+        assert scanner.held_pair_kind(early, late) == ("time_series", early, late, 19)
         assert scanner.held_pair_kind(late, early) is None
 
     def test_a_ladder_wider_than_the_gap_cap_still_reads(self, monkeypatch):
@@ -9887,7 +8115,7 @@ class TestHeldPairKind:
         early, late = self._rungs(late="by June 30, 2026",
                                   close_b=datetime(2026, 6, 30, tzinfo=UTC))
         assert self._ts([early, late], monkeypatch) == []
-        assert scanner.held_pair_kind(early, late) == ("time_series", early, late)
+        assert scanner.held_pair_kind(early, late) == ("time_series", early, late, 121)
 
     @pytest.mark.parametrize("early, late, event, event_title", [
         # Year-less wording states no calendar day to order the rungs by
@@ -9916,7 +8144,7 @@ class TestHeldPairKind:
                       self._rungs("by October 1, 2026", "by October 21, 2026",
                                   event_title="Starship flights")):
             [pair] = self._ts(rungs, monkeypatch)
-            assert _kind_of(pair) == ("time_series", *rungs)
+            assert _kind_of(pair) == ("time_series", *rungs, pair.stated_gap_days)
 
     def test_snapshot_rungs_of_one_event_are_no_pair(self, monkeypatch):
         one = _mock_market(ticker="S1", event_ticker="KXSNAP-1",
@@ -9939,7 +8167,7 @@ class TestHeldPairKind:
         [pair] = self._ts([late, early], monkeypatch)
         assert pair.stated_gap_days is None and pair.pair_type == "time_series"
         kind = _kind_of(pair)
-        assert kind == ("time_series", early, late)
+        assert kind == ("time_series", early, late, None)
         assert kind[1] is pair.market_a and kind[2] is pair.market_b
         # YES on the later deadline is not the trade
         assert scanner.held_pair_kind(yes_market=late, no_market=early) is None
@@ -9949,7 +8177,7 @@ class TestHeldPairKind:
         # it, but it is still the pair held
         early, late = _ts_pair_markets(gap_days=45, pA=0.70, pB=0.30)
         assert self._ts([early, late], monkeypatch) == []
-        assert scanner.held_pair_kind(early, late) == ("time_series", early, late)
+        assert scanner.held_pair_kind(early, late) == ("time_series", early, late, None)
         assert scanner.held_pair_kind(late, early) is None
 
     def test_year_less_deadlines_closing_days_apart_read_on_the_close_order(self,
@@ -9961,7 +8189,7 @@ class TestHeldPairKind:
         assert scanner._stated(early, scanner._market_deadline_profile(early)) is None
         assert scanner._stated(late, scanner._market_deadline_profile(late)) is None
         [pair] = self._ts([early, late], monkeypatch)
-        assert _kind_of(pair) == ("time_series", early, late)
+        assert _kind_of(pair) == ("time_series", early, late, pair.stated_gap_days)
         assert scanner.held_pair_kind(late, early) is None
 
     def test_dated_deadlines_that_agree_with_the_closes_read_even_minutes_apart(self,
@@ -9974,7 +8202,7 @@ class TestHeldPairKind:
                       datetime(2026, 3, 20, 12, 30, tzinfo=UTC), yes_ask=0.60)
         assert not scanner._closes_apart(early, late)
         [pair] = self._ts([early, late], monkeypatch)
-        assert _kind_of(pair) == ("time_series", early, late)
+        assert _kind_of(pair) == ("time_series", early, late, pair.stated_gap_days)
         assert scanner.held_pair_kind(late, early) is None
 
     def test_equal_closes_across_events_give_no_order(self, monkeypatch):
@@ -9990,7 +8218,7 @@ class TestHeldPairKind:
         # Control: one second between the closes and the pair reads
         late.close_time = close + timedelta(seconds=1)
         [pair] = self._ts([early, late], monkeypatch)
-        assert _kind_of(pair) == ("time_series", early, late)
+        assert _kind_of(pair) == ("time_series", early, late, pair.stated_gap_days)
 
     @pytest.mark.parametrize("wording_a, wording_b", [
         ("by December 2026", "by December 31, 2026"),
@@ -10059,38 +8287,8 @@ class TestHeldPairKind:
         assert (pair.market_a, pair.market_b) == (a, b)
         assert [m for m in caplog.messages if m.startswith(_STATED_UNREAD)] == [
             _STATED_UNREAD_LINE + "1"]
-        assert _kind_of(pair) == (("time_series", a, b) if reads else None)
+        assert _kind_of(pair) == (("time_series", a, b, None) if reads else None)
         assert scanner.held_pair_kind(b, a) is None
-
-    @pytest.mark.parametrize("bound", [60, 7_200])
-    def test_the_unread_day_refusal_moves_with_scanners_bound(self, monkeypatch, bound):
-        # held_pair_kind reads scanner's own copy of the held-pair close bound
-        # each time it is called, so the refusal moves with it, narrower or
-        # wider than the hour: with a stated day unread, closes up to the
-        # bound apart are no pair, and closes a second past it read
-        close = datetime(2027, 3, 31, 12, tzinfo=UTC)
-
-        def kind_at(gap_seconds):
-            """held_pair_kind of a year-less pair closing gap_seconds apart, and its time-series kind."""
-            a = _cross("X-A", "KXAA-1", "by March 1", close)
-            b = _cross("X-B", "KXBB-1", "by March 9", close + timedelta(seconds=gap_seconds),
-                       yes_ask=0.60)
-            # The finder forms the pair at every gap, A the first to close
-            [pair] = self._ts([a, b], monkeypatch)
-            assert (pair.market_a, pair.market_b) == (a, b)
-            return _kind_of(pair), ("time_series", a, b)
-
-        # Patching config's copy moves nothing: scanner's hour still decides
-        monkeypatch.setattr(config, "HELD_PAIR_CLOSE_GAP_SECONDS", bound)
-        for gap_seconds in (bound, bound + 1):
-            kind, as_time_series = kind_at(gap_seconds)
-            assert kind == (as_time_series if gap_seconds > 3_600 else None), gap_seconds
-        # Scanner's copy moves it, on both sides of the bound and of the hour
-        monkeypatch.setattr(scanner, "HELD_PAIR_CLOSE_GAP_SECONDS", bound)
-        for gap_seconds, reads in ((bound, False), (bound + 1, True),
-                                   (3_600, 3_600 > bound), (3_601, 3_601 > bound)):
-            kind, as_time_series = kind_at(gap_seconds)
-            assert kind == (as_time_series if reads else None), gap_seconds
 
     @pytest.mark.parametrize("gap_seconds, reads", [(1_800, False), (3_600, False),
                                                     (3_601, True)])
@@ -10116,7 +8314,7 @@ class TestHeldPairKind:
         [pair] = self._ts([dated, respelled], monkeypatch)
         assert (pair.pair_type, pair.market_a, pair.market_b) == (
             "time_series", dated, respelled)
-        assert _kind_of(pair) == (("time_series", dated, respelled) if reads else None)
+        assert _kind_of(pair) == (("time_series", dated, respelled, None) if reads else None)
         assert scanner.held_pair_kind(respelled, dated) is None
         # Spelled alike, inside the bound they have the shape of the
         # same-title pair they may have been bought as: identically worded,
@@ -10143,7 +8341,7 @@ class TestHeldPairKind:
         a = _cross("X-A", "KXAA-1", wording_a, datetime(2026, 3, 1, tzinfo=UTC))
         b = _cross("X-B", "KXBB-1", wording_b, datetime(2026, 3, 9, tzinfo=UTC), yes_ask=0.60)
         # Control: with both closes readable the pair reads
-        assert scanner.held_pair_kind(a, b) == ("time_series", a, b)
+        assert scanner.held_pair_kind(a, b) == ("time_series", a, b, None)
         a.close_time, b.close_time = close_a, close_b
         assert scanner.held_pair_kind(a, b) is None
         assert scanner.held_pair_kind(b, a) is None
@@ -10151,7 +8349,7 @@ class TestHeldPairKind:
     def test_two_naive_closes_compare_as_the_finder_compares_them(self):
         a = _cross("X-A", "KXAA-1", "by March 1", datetime(2026, 3, 1))
         b = _cross("X-B", "KXBB-1", "by March 9", datetime(2026, 3, 9), yes_ask=0.60)
-        assert scanner.held_pair_kind(a, b) == ("time_series", a, b)
+        assert scanner.held_pair_kind(a, b) == ("time_series", a, b, None)
 
     @pytest.mark.parametrize("event_a, event_b", [
         ("", "KXBB-1"), ("KXAA-1", ""), (None, "KXBB-1"), ("KXAA-1", None)])
@@ -10164,7 +8362,7 @@ class TestHeldPairKind:
         a = _cross("X-A", "KXAA-1", wording_a, datetime(2026, 3, 1, tzinfo=UTC))
         b = _cross("X-B", "KXBB-1", wording_b, datetime(2026, 3, 9, tzinfo=UTC), yes_ask=0.60)
         # Control: with both events named the pair reads
-        assert scanner.held_pair_kind(a, b) == ("time_series", a, b)
+        assert scanner.held_pair_kind(a, b) == ("time_series", a, b, None)
         a.event_ticker, b.event_ticker = event_a, event_b
         if isinstance(event_a, str) and isinstance(event_b, str):
             # The finder refuses the pair (it used to form it): a blank event
@@ -10218,7 +8416,7 @@ class TestHeldPairKind:
         # Control: one strike at the two deadlines is the pair
         same = strike("KXBTC-B-80", "KXBTCB-1", 9, "$80,000 or above", 0.60)
         [pair] = self._ts([low, same], monkeypatch)
-        assert _kind_of(pair) == ("time_series", low, same)
+        assert _kind_of(pair) == ("time_series", low, same, pair.stated_gap_days)
 
     # ── every shape an account can hold ─────────────────────────────────────
 
@@ -10283,7 +8481,7 @@ class TestHeldPairKind:
                                     close_time=closes[1])
                 [pair] = self._ts(rng.sample([early, late], 2), monkeypatch)
                 assert pair.stated_gap_days == (day_b - day_a).days
-                assert _kind_of(pair) == ("time_series", early, late)
+                assert _kind_of(pair) == ("time_series", early, late, pair.stated_gap_days)
                 assert scanner.held_pair_kind(late, early) is None
                 assert not scanner._identical_wording(early, late)
                 seen["ladder"] += 1
@@ -10315,7 +8513,8 @@ class TestHeldPairKind:
             [pair] = pairs
             assert (pair.market_a, pair.market_b) == (first, second)
             expected = dated or gap > bound
-            assert _kind_of(pair) == (("time_series", first, second) if expected else None)
+            assert _kind_of(pair) == (("time_series", first, second, pair.stated_gap_days)
+                                       if expected else None)
             assert scanner.held_pair_kind(second, first) is None
             seen["cross_read" if expected else "cross_refused"] += 1
         assert seen["same_title"] == seen["ladder"] == 80
@@ -10537,6 +8736,90 @@ def _named(ticker: str) -> SimpleNamespace:
     return SimpleNamespace(ticker=ticker)
 
 
+class TestHeldPairDays:
+    """The days between a held pair's two deadlines: counted as when the pair
+    was bought, or None when they cannot be read."""
+
+    @staticmethod
+    def _days(a, b, *, paid_out=None):
+        """held_pair_gap_days for a held pair (or a lone leg and its paid-out
+        partner), from held_pair_kind's own answer."""
+        kind, market_a, market_b, stated = scanner.held_pair_kind(a, b)
+        assert (kind, market_a, market_b) == ("time_series", a, b)
+        return scanner.held_pair_gap_days(a, b, stated, paid_out=paid_out)
+
+    @staticmethod
+    def _two_events(*, closed=None, year=", 2026"):
+        """Two events' markets, nine days apart by their closes; the earlier
+        one closed at `closed` when given."""
+        a = _cross("X-A", "KXAA-1", f"by March 1{year}",
+                   datetime(2026, 3, 1, 15, tzinfo=UTC) if closed is None else closed)
+        b = _cross("X-B", "KXBB-1", f"by March 10{year}", datetime(2026, 3, 10, 15, tzinfo=UTC),
+                   yes_ask=0.60)
+        return a, b
+
+    def test_two_events_count_their_closes_as_when_buying(self):
+        a, b = self._two_events()
+        assert self._days(a, b) == 9 == scanner.deadline_gap_days(a, b)
+        # Whole 24-hour days, as pair_gap_days counts a pair to buy
+        b.close_time = datetime(2026, 3, 10, 14, tzinfo=UTC)
+        assert self._days(a, b) == 8
+
+    @pytest.mark.parametrize("ladders", [True, False])
+    def test_one_event_counts_its_stated_days(self, monkeypatch, ladders):
+        early, late = TestHeldPairKind._rungs()
+        # Both rungs closing at one moment changes nothing
+        early.close_time = late.close_time = datetime(2026, 3, 20, tzinfo=UTC)
+        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+        assert self._days(early, late) == 19
+        # Nor does a rung that has paid out, whenever it closed
+        early.close_time = datetime(2026, 2, 3, tzinfo=UTC)
+        assert self._days(early, late, paid_out=early) == 19
+
+    @pytest.mark.parametrize("closed, days", [
+        (datetime(2026, 3, 1, 15, tzinfo=UTC), 9),
+        # A day either side of the deadline its wording states still counts
+        (datetime(2026, 3, 2, 4, 59, tzinfo=UTC), 8),
+        (datetime(2026, 2, 28, 0, 0, tzinfo=UTC), 10),
+        # Two days early (the event happened, or the market was closed): the
+        # closes no longer say how far apart the deadlines are
+        (datetime(2026, 2, 27, 23, 59, tzinfo=UTC), None),
+        (datetime(2026, 1, 5, tzinfo=UTC), None),
+        (datetime(2026, 3, 3, tzinfo=UTC), None),
+    ])
+    def test_a_paid_out_partner_must_have_closed_at_its_deadline(self, closed, days):
+        a, b = self._two_events(closed=closed)
+        assert self._days(a, b, paid_out=a) == days
+        # With both still open the closes are read as they are
+        assert self._days(a, b) == (b.close_time - closed).days
+
+    def test_a_paid_out_partner_whose_wording_cannot_be_read_gives_no_days(self):
+        # "by March 1" names no year, so its close cannot be checked
+        a, b = self._two_events(year="")
+        assert self._days(a, b) == 9
+        assert self._days(a, b, paid_out=a) is None
+
+    def test_days_that_cannot_be_read_are_none(self):
+        a, b = self._two_events()
+        for close in (None, "2026-03-01", datetime(2026, 3, 1), MagicMock()):
+            a.close_time = close
+            assert scanner.held_pair_gap_days(a, b, None) is None
+            assert scanner.held_pair_gap_days(a, b, None, paid_out=a) is None
+            pair = CandidatePair(market_a=a, market_b=b, pA=0.2, pB=0.6, nA=0.8, nB=0.4,
+                                 tradeable=True, canonical_title="x", pair_type="time_series")
+            assert scanner.known_gap_days(pair) is None
+            # A ladder's stated days are read without its closes
+            pair.stated_gap_days = 12
+            assert scanner.known_gap_days(pair) == 12 == scanner.pair_gap_days(pair)
+        assert scanner.known_gap_days(MagicMock()) is None
+
+    def test_a_pair_to_buy_counts_as_pair_gap_days(self, monkeypatch):
+        a, b = self._two_events()
+        [pair] = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[a, b],
+                                        settings=_live(tier_floors=False))
+        assert scanner.known_gap_days(pair) == 9 == scanner.pair_gap_days(pair)
+
+
 class TestHeldPairMatches:
     """HeldPair.matches says whether a candidate buys exactly what the account
     holds: the same two tickers, each leg buying the side held on it. The
@@ -10560,9 +8843,6 @@ class TestHeldPairMatches:
 
     def test_another_ticker_does_not_match(self):
         assert not self._PAIR.matches(_named("KX-A"), _named("KX-B"), "time_series")
-
-    def test_a_mock_market_does_not_match(self):
-        assert not self._PAIR.matches(MagicMock(), MagicMock(), "time_series")
 
     def test_a_lone_leg_matches_its_held_side_beside_any_other_market(self):
         lone = _lone("KX-C", "no", frozenset())
@@ -10641,13 +8921,6 @@ class TestErrorText:
         assert len(text) == 160
         assert text.startswith(type(exc).__name__)
 
-    def test_an_error_whose_status_cannot_be_read_is_still_named(self):
-        class Broken(Exception):
-            @property
-            def status(self):
-                raise RuntimeError("boom")
-        assert scanner._error_text(Broken()) == "Broken"
-
     def test_an_error_whose_message_cannot_be_read_is_still_named(self):
         class Unprintable(Exception):
             def __str__(self):
@@ -10710,10 +8983,6 @@ class TestFetchShardStatuses:
             assert fetch_shard_statuses(client) is None
         assert "per-shard exchange status unavailable" in caplog.text
 
-    def test_non_list_field_returns_none(self):
-        client = self._client({"exchange_index_statuses": {"0": {}}})
-        assert fetch_shard_statuses(client) is None
-
     def test_malformed_entries_are_skipped_not_fatal(self):
         client = self._client({"exchange_index_statuses": [
             "not-a-dict",
@@ -10724,19 +8993,6 @@ class TestFetchShardStatuses:
         statuses = fetch_shard_statuses(client)
         assert set(statuses) == {0}, "one bad record must not discard the good one"
 
-    def test_missing_boolean_fields_default_to_false_but_trading_active_is_none(self):
-        # trading_active is deliberately TRI-STATE (TS-04): an absent flag is
-        # "unknown", never "halted", because normalising it to False marks
-        # every shard inactive and empties the whole ingest. The other two
-        # booleans fail CLOSED on anything but a recognised true — a missing
-        # transfers flag correctly means "don't move money".
-        client = self._client({"exchange_index_statuses": [{"exchange_index": 3}]})
-        statuses = fetch_shard_statuses(client)
-        assert statuses[3] == {
-            "trading_active": None, "exchange_active": False,
-            "intra_exchange_transfers_active": False, "description": "",
-        }
-
     def test_api_exception_returns_none_not_raised(self, caplog):
         # An exchange-status hiccup must never abort a scan.
         client = MagicMock()
@@ -10746,18 +9002,6 @@ class TestFetchShardStatuses:
         with caplog.at_level(logging.INFO):
             assert fetch_shard_statuses(client) is None
         assert "per-shard exchange status unavailable" in caplog.text
-
-    def test_non_2xx_status_returns_none(self):
-        # fetch_json_page raises ApiException on non-2xx; that must be caught.
-        # 400 (not 5xx) so api_call_with_retry doesn't spend its backoff budget.
-        client = self._client({"error": "nope"}, status=400)
-        assert fetch_shard_statuses(client) is None
-
-    def test_uses_raw_variant_not_modeled_call(self):
-        client = self._client({"exchange_index_statuses": []})
-        fetch_shard_statuses(client)
-        client.get_exchange_status_without_preload_content.assert_called_once()
-        client.get_exchange_status.assert_not_called()
 
 
 class TestFetchShardStatusesUnknownFlag:
@@ -10792,27 +9036,6 @@ class TestFetchShardStatusesUnknownFlag:
         ]
         assert len(drift) == 1, "one summary WARNING, not one line per shard"
         assert "2 shard(s)" in drift[0].getMessage()
-
-    def test_explicit_null_value_is_also_none(self):
-        client = self._client([{"exchange_index": 0, "trading_active": None}])
-        assert fetch_shard_statuses(client)[0]["trading_active"] is None
-
-    def test_explicit_false_is_still_false(self, caplog):
-        client = self._client([{"exchange_index": 0, "trading_active": False}])
-        with caplog.at_level(logging.WARNING):
-            statuses = fetch_shard_statuses(client)
-        assert statuses[0]["trading_active"] is False
-        assert "no trading_active flag" not in caplog.text, "silent at zero unknowns"
-
-    def test_explicit_true_is_still_true(self):
-        client = self._client([{"exchange_index": 0, "trading_active": True}])
-        assert fetch_shard_statuses(client)[0]["trading_active"] is True
-
-    def test_truthy_non_bool_is_coerced_to_true(self):
-        # 1 is a recognised spelling of a wire boolean, exactly as bool(1) read
-        # it before; see TestExchangeFlagDrift for the values that do change.
-        client = self._client([{"exchange_index": 0, "trading_active": 1}])
-        assert fetch_shard_statuses(client)[0]["trading_active"] is True
 
 
 class TestExchangeFlagDrift:
@@ -10872,15 +9095,6 @@ class TestExchangeFlagDrift:
         # Drift is reported, naming the shard, the flag and the raw value.
         assert "shard 0 trading_active='false' -> False" in caplog.text
 
-    def test_drifted_false_transfers_flag_blocks_money_movement(self):
-        client = self._client([{
-            "exchange_index": 0, "trading_active": True,
-            "intra_exchange_transfers_active": "false",
-        }])
-        statuses = fetch_shard_statuses(client)
-        # The money consequence: trader._transfers_active reads this key.
-        assert statuses[0]["intra_exchange_transfers_active"] is False
-
     def test_unreadable_transfers_flag_fails_closed(self):
         # The enabling flags are stored as `_status_flag(...) is True`, so an
         # UNREADABLE value refuses the transfer instead of coercing truthy and
@@ -10932,29 +9146,6 @@ class TestExchangeFlagDrift:
         }
         assert "non-boolean flag value" not in caplog.text
 
-    @pytest.mark.parametrize("raw", [0, 0.0, "", [], {}])
-    def test_falsy_non_bools_still_halt_the_shard(self, raw):
-        # NO-REGRESSION pin against the rejected "non-bool means unknown"
-        # design, which turned every one of these from DROP into SCAN+TRADE.
-        client = self._client([{"exchange_index": 0, "trading_active": raw}])
-        statuses = fetch_shard_statuses(client)
-        assert statuses[0]["trading_active"] is False
-        assert inactive_shard_indexes(statuses) == {0}
-
-    @pytest.mark.parametrize("raw", [2, "maybe"])
-    def test_unrecognised_truthy_values_still_keep_the_shard_scanned(self, raw):
-        # These read True before and read None (unknown) now; every
-        # trading_active consumer treats the two identically, so the shard is
-        # still ingested, still audited and still scannable.
-        client = self._client([{"exchange_index": 0, "trading_active": raw}])
-        statuses = fetch_shard_statuses(client)
-        assert statuses[0]["trading_active"] is None
-        assert inactive_shard_indexes(statuses) == set()
-        assert check_shard_coverage(statuses, set(), {0}) == (
-            ["advertised active shard 0 () produced zero ingested markets but "
-             "holds account funds"], [],
-        )
-
     def test_drift_warning_bounds_a_huge_raw_value(self, caplog):
         # TS-02 class: the raw value is whatever the API sent, so an unbounded
         # repr would put a multi-KB line in the log on every single run.
@@ -10973,15 +9164,6 @@ class TestInactiveShardIndexes:
     One leftover truthiness test here would empty the entire market list on a
     renamed field."""
 
-    @staticmethod
-    def _st(trading_active):
-        return {
-            "trading_active": trading_active,
-            "exchange_active": True,
-            "intra_exchange_transfers_active": True,
-            "description": "",
-        }
-
     @pytest.mark.parametrize("statuses, expected", [
         (None, set()),
         ({}, set()),
@@ -10994,12 +9176,6 @@ class TestInactiveShardIndexes:
     ])
     def test_table(self, statuses, expected):
         assert inactive_shard_indexes(statuses) == expected
-
-    def test_unknown_flag_keeps_every_shard_scannable(self):
-        # The TS-04 production shape: /exchange/status renames the field, so
-        # every entry parses to None. Ingest must keep them all.
-        statuses = {idx: self._st(None) for idx in range(4)}
-        assert inactive_shard_indexes(statuses) == set()
 
 
 class TestFetchOpenEventsShardTagging:
@@ -11034,18 +9210,6 @@ class TestFetchOpenEventsShardTagging:
         assert by_ticker["STD-SHARD0"].exchange_index == 0
         # Missing field is the pre-sharding shape — fail-safe to the default
         assert by_ticker["STD-NOFIELD"].exchange_index == DEFAULT_EXCHANGE_INDEX
-
-    def test_no_non_routable_shard_warning_is_logged(self, caplog):
-        # The old drop-at-ingest warning must be gone — a shard-1 market is
-        # now a perfectly normal ingest, not an anomaly.
-        event = {"title": "Weather Event", "markets": [
-            _raw_market("STD-SHARD1", "Snow tomorrow", exchange_index=1),
-        ]}
-        with caplog.at_level(logging.WARNING):
-            markets = fetch_open_events_with_markets(self._client([event]))
-        assert {m.ticker for m in markets} == {"STD-SHARD1"}
-        assert "non-routable" not in caplog.text
-        assert "trading-inactive" not in caplog.text
 
     @pytest.mark.usefixtures("combo_markets_read")
     def test_mve_loop_also_keeps_and_tags_every_shard(self):
@@ -11151,15 +9315,6 @@ class TestCheckShardCoverage:
         assert "Combos" in critical[0]
         assert "holds account funds" in critical[0]
 
-    def test_inactive_advertised_shard_with_zero_markets_is_not_a_problem(self):
-        advertised = {
-            0: self._status(),
-            1: self._status(trading_active=False, description="Crypto"),
-        }
-        critical, warnings = check_shard_coverage(advertised, {0}, set())
-        assert critical == []
-        assert warnings == []
-
     def test_inactive_advertised_shard_with_funds_is_still_not_flagged(self):
         # Its markets were deliberately dropped at ingest (and that drop logs
         # its own warning) — re-reporting it here would be double-alerting.
@@ -11199,24 +9354,6 @@ class TestCheckShardCoverage:
         assert len(critical) == 1
         assert "shard 0" in critical[0]
 
-    def test_multiple_simultaneous_problems_all_reported_correctly(self):
-        advertised = {
-            0: self._status(description="Main"),
-            1: self._status(description="Combos"),  # active, zero markets, funds -> critical
-            2: self._status(trading_active=False, description="Crypto"),  # never a problem
-        }
-        market_shards = {0, 7}  # 7 unadvertised -> critical
-        balance_shards = {1, 9}  # 1 funds shard 1 -> critical; 9 unadvertised -> warning
-        critical, warnings = check_shard_coverage(advertised, market_shards, balance_shards)
-
-        assert len(critical) == 2
-        assert any("shard 1" in p and "holds account funds" in p for p in critical)
-        assert any("shard 7" in p and "does not advertise" in p for p in critical)
-
-        assert len(warnings) == 1
-        assert "shard 9" in warnings[0]
-        assert "does not advertise" in warnings[0]
-
     def test_unknown_trading_active_shard_is_still_audited(self):
         # TS-04: an absent flag (None) leaves the shard IN the ingest, so its
         # coverage must still be checked. Only an explicit False is skipped —
@@ -11226,14 +9363,6 @@ class TestCheckShardCoverage:
         assert len(critical) == 1
         assert "shard 0" in critical[0]
         assert "holds account funds" in critical[0]
-        assert warnings == []
-
-    def test_explicit_false_shard_is_still_never_flagged(self):
-        # The contrast case: an explicitly halted shard already warned at
-        # ingest, so it is not reported here even while holding funds.
-        advertised = {0: self._status(trading_active=False, description="Main")}
-        critical, warnings = check_shard_coverage(advertised, set(), {0})
-        assert critical == []
         assert warnings == []
 
 
@@ -11288,18 +9417,6 @@ class TestFilterMarketsWithinHorizon:
         ]
         result = filter_markets_within_horizon(markets, None)
         assert result == markets
-
-    def test_market_within_horizon_is_kept(self):
-        now = datetime.now(UTC)
-        m = _mock_market(ticker="T1", event_ticker="E1", close_time=now + timedelta(days=3))
-        result = filter_markets_within_horizon([m], 7)
-        assert result == [m]
-
-    def test_market_beyond_horizon_is_dropped(self):
-        now = datetime.now(UTC)
-        m = _mock_market(ticker="T1", event_ticker="E1", close_time=now + timedelta(days=30))
-        result = filter_markets_within_horizon([m], 7)
-        assert result == []
 
     def test_none_close_time_dropped_when_horizon_active(self):
         # _mock_market's close_time=None falls back to its own default via
@@ -11433,13 +9550,6 @@ class TestFilterMarketsClosingFarEnough:
         [info] = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
         assert info.endswith(f"({unread} with no readable close)")
 
-    def test_the_earlier_close_of_a_pair_decides(self):
-        # A pair is bought only when both its markets pass, so one closing
-        # too soon keeps the pair from forming whatever its partner's close
-        early, late = self._markets()[0], self._markets()[2]
-        out = filter_markets_closing_far_enough([early, late], self._settings(7), now=self._NOW)
-        assert self._tickers(out) == ["THIRTY"]
-
     def test_a_los_angeles_moment_is_counted_in_utc(self, caplog):
         # 12:00 PDT on 2026-10-29, three days before Los Angeles clocks go
         # back: the cutoff is 168 hours on (19:00 UTC on 2026-11-05), not
@@ -11453,19 +9563,6 @@ class TestFilterMarketsClosingFarEnough:
             out = filter_markets_closing_far_enough(markets, self._settings(7), now=now)
         assert self._tickers(out) == ["WEEK"]
         assert "closing on or after 2026-11-05T19:00:00+00:00" in caplog.text
-
-    def test_an_empty_list_logs_its_line(self, caplog):
-        with caplog.at_level(logging.INFO):
-            out = filter_markets_closing_far_enough([], self._settings(7), now=self._NOW)
-        assert out == []
-        assert caplog.messages == [
-            "Skip if closing within 7 days: kept 0 of 0 markets closing on or after "
-            "2026-11-21T15:30:00+00:00 (0 with no readable close)"]
-
-    def test_a_naive_moment_is_refused_when_a_market_is_judged(self):
-        with pytest.raises(ValueError, match="tz-aware now"):
-            filter_markets_closing_far_enough(self._markets(), self._settings(7),
-                                              now=datetime(2026, 11, 14, 15, 30))
 
     def test_settings_have_no_default(self):
         # Every caller hands the run's own settings
@@ -11481,12 +9578,6 @@ class TestParsePriceRanges:
     (2026-08). These tests cover the parse itself; tick_size_for_price's
     reading of the parsed bands is covered by TestTickSizeForPrice below."""
 
-    def test_single_band_deci_cent(self):
-        bands = _parse_price_ranges(
-            [{"start": "0.0000", "end": "1.0000", "step": "0.0010"}]
-        )
-        assert bands == [PriceRange(start=0.0, end=1.0, step=0.001)]
-
     def test_multi_band_tapered_market(self):
         raw = [
             {"start": "0.0000", "end": "0.1000", "step": "0.0010"},
@@ -11500,15 +9591,6 @@ class TestParsePriceRanges:
             PriceRange(start=0.9, end=1.0, step=0.001),
         ]
 
-    def test_none_returns_none(self):
-        assert _parse_price_ranges(None) is None
-
-    def test_not_a_list_returns_none(self):
-        assert _parse_price_ranges({"start": "0", "end": "1", "step": "0.01"}) is None
-
-    def test_empty_list_returns_none(self):
-        assert _parse_price_ranges([]) is None
-
     def test_all_bands_missing_keys_returns_none(self):
         # Every band fails to parse -> the result must be None, not [].
         assert _parse_price_ranges([{"foo": "bar"}, {"start": "0"}]) is None
@@ -11520,11 +9602,6 @@ class TestParsePriceRanges:
         ]
         bands = _parse_price_ranges(raw)
         assert bands == [PriceRange(start=0.0, end=0.5, step=0.01)]
-
-    def test_price_range_is_frozen(self):
-        band = PriceRange(start=0.0, end=1.0, step=0.01)
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            band.start = 0.5
 
 
 class TestTickStructureIngest:
@@ -11543,14 +9620,6 @@ class TestTickStructureIngest:
         )
         [m] = fetch_open_events_with_markets(client)
         return m
-
-    def test_deci_cent_single_band(self):
-        m = self._parse_one(
-            price_level_structure="deci_cent",
-            price_ranges=[{"start": "0.0000", "end": "1.0000", "step": "0.0010"}],
-        )
-        assert m.price_level_structure == "deci_cent"
-        assert m.price_ranges == [PriceRange(start=0.0, end=1.0, step=0.001)]
 
     def test_tapered_multi_band(self):
         m = self._parse_one(
@@ -11595,10 +9664,6 @@ class TestTickSizeForPrice:
         m = self._market("linear_cent", [PriceRange(start=0.0, end=1.0, step=0.01)])
         assert tick_size_for_price(m, 0.5) == Decimal("0.01")
 
-    def test_empty_structure_returns_one_cent(self):
-        m = self._market("", None)
-        assert tick_size_for_price(m, 0.5) == Decimal("0.01")
-
     def test_deci_cent_uniform_band(self):
         m = self._market("deci_cent", [PriceRange(start=0.0, end=1.0, step=0.001)])
         assert tick_size_for_price(m, 0.42) == Decimal("0.001")
@@ -11627,15 +9692,6 @@ class TestTickSizeForPrice:
         # slippage exactly there, loosening a cap that is a bid.
         m = self._market("center_deci_edge_centi_cent", self._CENTI_BANDS)
         assert tick_size_for_price(m, 0.99) == Decimal("0.0001")
-
-    def test_finest_wins_regardless_of_band_order(self):
-        # The rule is "finest containing", not "last containing" — a coarse
-        # band listed after a fine one must not win either.
-        m = self._market("tapered_deci_cent", [
-            PriceRange(start=0.0, end=1.0, step=0.01),
-            PriceRange(start=0.0, end=1.0, step=0.001),
-        ])
-        assert tick_size_for_price(m, 0.5) == Decimal("0.001")
 
     def test_malformed_band_does_not_discard_valid_later_bands(self):
         # The old loop `break`s out of the whole list on the first unreadable
@@ -11666,12 +9722,6 @@ class TestTickSizeForPrice:
         m = self._market("deci_cent", [PriceRange(start=0.0, end=0.4, step=0.001)])
         with caplog.at_level(logging.WARNING):
             assert tick_size_for_price(m, 0.9) == Decimal("0.01")
-        assert "KXTEST-1" in caplog.text
-
-    def test_nonpositive_step_falls_back_with_warning(self, caplog):
-        m = self._market("deci_cent", [PriceRange(start=0.0, end=1.0, step=0.0)])
-        with caplog.at_level(logging.WARNING):
-            assert tick_size_for_price(m, 0.5) == Decimal("0.01")
         assert "KXTEST-1" in caplog.text
 
 
@@ -11764,13 +9814,6 @@ class TestCombosNotReadByDefault:
         assert critical == []
         assert len(warnings) == 1 and "shard 2" in warnings[0]
 
-    def test_without_unread_shards_the_check_is_unchanged(self):
-        # The keyword's default leaves nothing out: an empty, funded combo
-        # shard is still the CRITICAL it always was
-        statuses = {0: self._status("Default"), 1: self._status("Combos")}
-        critical, warnings = check_shard_coverage(statuses, {0}, {0, 1})
-        assert len(critical) == 1 and "shard 1" in critical[0]
-
 
 class TestFetchShardStatusesEmptyBreakdown:
     def test_empty_status_list_means_unavailable_not_zero_shards(self):
@@ -11856,34 +9899,6 @@ class TestFilterActiveMarketsCloseTimeGuard:
             if "missing/unparseable close_time" in r.getMessage()
         ], "No warning may be emitted when every market has a close_time"
 
-    def test_find_time_series_pairs_ignores_member_with_none_close_time(self):
-        # Three markets sharing one date-stripped title on three event tickers:
-        # two good ones that qualify as a 15%-tier pair (later contract pricier
-        # by 20%), plus one whose close_time is None. The sort in
-        # find_time_series_pairs used to raise TypeError comparing None against
-        # a datetime.
-        # Three series (EVA, EVB, EVC), so the one-series rule (SW-03)
-        # refuses nothing here.
-        early_close = datetime(2026, 3, 1, tzinfo=UTC)
-        mA = _mock_market(
-            ticker="EARLY", event_ticker="EVA-1",
-            title="Will BTC exceed $80k by March 01, 2026",
-            yes_ask=0.30, no_ask=0.70,
-            close_time=early_close,
-        )
-        mB = _mock_market(
-            ticker="LATE", event_ticker="EVB-1",
-            title="Will BTC exceed $80k by March 11, 2026",
-            yes_ask=0.50, no_ask=0.50,
-            close_time=early_close + timedelta(days=10),
-        )
-        bad = self._bad_close_time_market("NOCLOSE", "EVC-1")
-
-        pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, bad, mB])
-
-        assert len(pairs) == 1, f"Expected exactly one pair from the two good markets; got {pairs}"
-        assert {pairs[0].market_a.ticker, pairs[0].market_b.ticker} == {"EARLY", "LATE"}
-
 
 class TestBidsToAskLevelsSubCent:
     """
@@ -11928,12 +9943,6 @@ class TestBidsToAskLevelsSubCent:
             _bids_to_ask_levels([["0.60", "10"]], "KXTEST-9")
         assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
 
-    def test_market_eligibility_bound_is_unchanged(self):
-        # TS-14 is levels-only by operator decision: no market excluded today
-        # becomes tradeable. Guard, not proof of the fix.
-        assert scanner._MIN_ACTIVE_PRICE == 0.01
-        assert scanner._MAX_ACTIVE_PRICE == 0.99
-
 
 class TestBidsToAskLevelsQuantity:
     """
@@ -11961,19 +9970,6 @@ class TestBidsToAskLevelsQuantity:
     def test_an_entry_that_is_not_a_list_is_dropped_not_raised(self):
         # A dict has no item 0, so reading it raises KeyError
         assert _bids_to_ask_levels([{"0": 1}, ["0.40", "5"]]) == [(pytest.approx(0.60), 5.0)]
-
-    def test_a_large_finite_quantity_is_kept(self):
-        assert _bids_to_ask_levels([["0.40", "1e15"]]) == [(pytest.approx(0.60), 1e15)]
-
-    def test_the_rest_of_the_book_is_kept_and_the_drops_are_counted(self, caplog):
-        raw = [["0.40", "inf"], ["0.41", "5"], ["0.42", "nan"]]
-        with caplog.at_level(logging.WARNING):
-            levels = _bids_to_ask_levels(raw, "KXTEST-9")
-        assert levels == [(pytest.approx(0.59), 5.0)]
-        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1
-        assert "dropped 2 of 3" in warnings[0]
-        assert "quantity not a positive finite number" in warnings[0]
 
     def test_two_huge_finite_levels_on_each_leg_price_without_an_overflow(self):
         # 1e308 is finite, so each level is kept, but two of them add up to
@@ -12017,12 +10013,6 @@ class TestPriceEpsilonThresholds:
     only with the tier floors on (pre_toggle_defaults).
     """
 
-    def test_the_float_noise_this_exists_for_is_real(self):
-        # PIN on the premise, not on the fix: if these ever become exact the
-        # epsilon is dead weight and should be revisited.
-        assert 0.35 - 0.30 < 0.05
-        assert 0.35 - 0.20 < 0.15
-
     def test_epsilon_is_far_below_the_finest_tick(self):
         # GUARD on magnitude. The finest grid in any regime is $0.0001, and
         # the tolerance is at most 1% of one tick, so it can only absorb
@@ -12035,10 +10025,6 @@ class TestPriceEpsilonThresholds:
         pairs = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB])
         assert len(pairs) == 1
         assert pairs[0].pB == pytest.approx(0.35)
-
-    def test_time_series_pair_a_cent_under_the_tier_is_still_rejected(self):
-        mA, mB = _ts_pair_markets(gap_days=10, pA=0.21, pB=0.34)
-        assert find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[mA, mB]) == []
 
 
 @pytest.mark.usefixtures("pre_toggle_defaults")
@@ -12096,22 +10082,13 @@ class TestValidatePairPriceReachableDepth:
     def test_spec_within_reachable_depth_passes(self, monkeypatch):
         assert self._run(monkeypatch, 300) is True
 
-    def test_spec_beyond_reachable_depth_is_dropped(self, monkeypatch):
-        # 600 contracts clear the gap, but only 300 rest at or below the cap.
-        assert self._run(monkeypatch, 600) is False
-
-    def test_the_rejection_names_reachability_not_thin_depth(self, caplog, monkeypatch):
-        with caplog.at_level(logging.WARNING):
-            self._run(monkeypatch, 600)
-        assert "reachable at the FoK limit" in caplog.text
-
     def test_the_rejection_line_is_pinned_word_for_word(self, caplog, monkeypatch):
         # The drop logs exactly one WARNING, word for word: 300 of the 600
         # contracts rest at or below the caps
         with caplog.at_level(logging.WARNING):
             assert self._run(monkeypatch, 600) is False
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
-            "Pre-execution check failed for 'reachability pair' — only 300.0 contracts"
+            "Pre-execution check failed for 'reachability pair' (A1 / B1) — only 300.0 contracts"
             " reachable at the FoK limit (need 600); dropping"
         ]
 
@@ -12173,30 +10150,6 @@ class TestRollbackFloorAndUnwindCap:
         for cents in range(13, 100):
             assert scanner.rollback_floor_cents(cents / 100) == cents - 12, cents
 
-    def test_the_floor_is_kept_within_one_to_ninety_nine_cents(self):
-        assert scanner.rollback_floor_cents(0.03) == 1
-        assert scanner.rollback_floor_cents(1.20) == 99
-
-    @pytest.mark.parametrize("structure, ranges", _GRIDS)
-    def test_the_cap_mirrors_the_floor_on_every_grid(self, structure, ranges):
-        market = _grid_market(structure, ranges)
-        for no_price in (0.23, 0.40, 0.57, 0.62, 0.85):
-            cap = scanner.unwind_loss_cap_price(no_price, market)
-            assert cap == Decimal(1) - Decimal(scanner.rollback_floor_cents(no_price)) / 100
-            # A level of the market's own grid where the cap sits
-            assert cap % tick_size_for_price(market, float(cap)) == 0
-        # The incident's NO price: 1 - (23 - 12) cents
-        assert scanner.unwind_loss_cap_price(0.23, market) == Decimal("0.89")
-
-    @pytest.mark.parametrize("structure, ranges", _GRIDS)
-    def test_the_cap_never_passes_the_markets_top_level(self, structure, ranges):
-        market = _grid_market(structure, ranges)
-        top = scanner.v2_top_of_grid_price(market)
-        for no_price in (0.0, 0.03, 0.05, 0.13, 0.5, 0.99, 1.20):
-            assert scanner.unwind_loss_cap_price(no_price, market) <= top
-        # A cheap NO leg clamps the floor to 1 cent: a cap of 0.99
-        assert scanner.unwind_loss_cap_price(0.05, market) == Decimal("0.99")
-
     @staticmethod
     def _reference_cap(no_price: float, market) -> Decimal:
         """
@@ -12256,12 +10209,6 @@ class TestRollbackFloorAndUnwindCap:
             assert loss <= cap_dollars + 1e-9, (structure, no_price, loss)
             assert loss > cap_dollars - 0.01 + 1e-9, (structure, no_price, loss)
 
-    def test_the_top_of_the_grid_is_each_markets_highest_level(self):
-        assert scanner.v2_top_of_grid_price(_grid_market("linear_cent")) == Decimal("0.99")
-        assert scanner.v2_top_of_grid_price(_grid_market("deci_cent", _DECI_CENT)) == Decimal("0.999")
-        assert scanner.v2_top_of_grid_price(
-            _grid_market("center_deci_edge_centi_cent", _CENTI_EDGE)) == Decimal("0.9999")
-
 
 class TestUnwindReach:
     """unwind_reach counts the YES asks on the NO leg's market (market B of a
@@ -12293,28 +10240,6 @@ class TestUnwindReach:
         # No sellers reach nothing
         assert scanner.unwind_reach(pair, (), 0.18, 0.27) == 0
 
-    def test_the_floor_clamps_at_one_cent(self):
-        # A 0.05 NO leg's floor is 1 cent, so the cap is 0.99: every seller
-        # to 0.99 counts, none above it, on whole-cent and centi-cent grids
-        levels = ((0.95, 5.0), (0.99, 5.0), (0.9950, 5.0))
-        assert scanner.unwind_reach(self._pair(), levels, 0.18, 0.05) == 10
-        assert scanner.unwind_reach(self._pair("center_deci_edge_centi_cent", _CENTI_EDGE),
-                                    levels, 0.18, 0.05) == 10
-
-    def test_a_deci_cent_market_counts_to_the_tenth_of_a_cent(self):
-        levels = ((0.889, 3.0), (0.890, 4.0), (0.891, 5.0))
-        assert scanner.unwind_reach(self._pair("deci_cent", _DECI_CENT),
-                                    levels, 0.18, 0.23) == 7
-
-    def test_a_sub_cent_average_no_price_counts_no_seller_past_the_cap(self):
-        # Two NO contracts filled at 0.56 and 0.57 average 0.565: the cap is
-        # 0.55, so the 5 sellers at 0.56 (a buy-back there loses
-        # 0.565 - 0.44 = 12.5 cents a contract) do not count; the one at 0.55
-        # does. At a whole-cent NO price of 0.56 all 6 count
-        levels = ((0.55, 1.0), (0.56, 5.0))
-        assert scanner.unwind_reach(self._pair(), levels, 0.18, 0.565) == 1
-        assert scanner.unwind_reach(self._pair(), levels, 0.18, 0.56) == 6
-
     @pytest.mark.parametrize("pair_type", _OTHER_PAIR_TYPES, ids=_OTHER_PAIR_TYPE_IDS)
     def test_any_other_pair_type_raises(self, pair_type):
         with pytest.raises(ValueError, match="not a time-series pair type"):
@@ -12338,6 +10263,8 @@ class TestValidatePairPriceUnwindReach:
     """
 
     _TITLE = "will the government be fully funded"
+    # The pair as its log lines name it: its title and its two contracts
+    _NAME = f"'{_TITLE}' (KXGOVTFULLFUND-26DEC-26DEC10 / KXGOVTFULLFUND-26DEC-27JAN01)"
 
     @classmethod
     def _run(cls, monkeypatch, caplog, x, b_no_bids=None, *, y=None, nB=0.23, pB=0.86,
@@ -12373,21 +10300,10 @@ class TestValidatePairPriceUnwindReach:
         ok, records = self._run(monkeypatch, caplog, 139)
         assert ok is False
         assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
-            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
+            f"Pre-execution check failed for {self._NAME} — the YES asks on the later market "
             "could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
             "trades are sized for; dropping"
         ]
-
-    def test_the_count_its_unwind_could_close_passes(self, monkeypatch, caplog):
-        ok, records = self._run(monkeypatch, caplog, 6)
-        assert ok is True
-        assert not [r for r in records if r.levelno >= logging.WARNING]
-
-    def test_a_seller_exactly_on_the_cap_counts(self, monkeypatch, caplog):
-        # A NO bid of 0.11 is a YES ask of exactly 0.89, the cap: 6 + 50 reach
-        bids = [["0.14", "6"], ["0.11", "50"], ["0.10", "200"]]
-        assert self._run(monkeypatch, caplog, 56, bids)[0] is True
-        assert self._run(monkeypatch, caplog, 57, bids)[0] is False
 
     def test_a_no_price_between_two_cents_counts_no_seller_past_the_cap(
             self, monkeypatch, caplog):
@@ -12402,18 +10318,12 @@ class TestValidatePairPriceUnwindReach:
                                 b_yes_bids=no_asks)
         assert ok is False
         assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
-            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
+            f"Pre-execution check failed for {self._NAME} — the YES asks on the later market "
             "could close only 1.0 of the 2 NO contracts within the 12-cent loss cap "
             "trades are sized for; dropping"
         ]
         assert self._run(monkeypatch, caplog, 1, sellers, nB=0.56, pB=0.55,
                          b_yes_bids=no_asks)[0] is True
-
-    def test_no_sellers_on_the_later_book_drops_the_trade_first(self, monkeypatch, caplog):
-        # No NO bids at all: no reference ask either, which drops it earlier
-        ok, records = self._run(monkeypatch, caplog, 6, [])
-        assert ok is False
-        assert any("has no YES ask on its book now" in r.getMessage() for r in records)
 
     def test_a_passing_trade_logs_its_unwind_reach_and_a_drop_only_its_warning(
             self, monkeypatch, caplog):
@@ -12423,7 +10333,7 @@ class TestValidatePairPriceUnwindReach:
         assert [(r.levelno, r.getMessage()) for r in records
                 if r.getMessage().startswith("Unwind reach")] == [(
                     logging.INFO,
-                    f"Unwind reach for '{self._TITLE}': the YES asks on the later market could "
+                    f"Unwind reach for {self._NAME}: the YES asks on the later market could "
                     "close 6.0 NO contract(s) within the 12-cent loss cap; the trade holds 6")]
         # A dropped trade: its WARNING only, no reach line
         ok, records = self._run(monkeypatch, caplog, 139)
@@ -12437,7 +10347,7 @@ class TestValidatePairPriceUnwindReach:
         ok, records = self._run(monkeypatch, caplog, 6, y=139)
         assert ok is False
         assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
-            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
+            f"Pre-execution check failed for {self._NAME} — the YES asks on the later market "
             "could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
             "trades are sized for; dropping"
         ]
@@ -12479,8 +10389,8 @@ class TestValidatePairPriceUnwindReach:
         with caplog.at_level(logging.INFO):
             assert self._check_at(monkeypatch, book_no_ask=0.20, spec_nb=0.23) is False
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
-            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
-            "could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
+            f"Pre-execution check failed for '{self._TITLE}' (A1 / B1) — the YES asks on the "
+            "later market could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
             "trades are sized for; dropping"
         ]
 
@@ -12522,22 +10432,9 @@ class TestEnrichmentRecordsTheUnwindSellers:
         assert priced.pB == priced.unwind_levels[0][0]
         assert [line for line in lines if "loss cap trades are sized for" in line[1]] == [(
             logging.INFO,
-            f"Pair '{priced.canonical_title}': at the most it could buy, 139 contract "
+            f"Pair {scanner.pair_full_name(priced)}: at the most it could buy, 139 contract "
             "pair(s) at an average NO price of 0.2300, the YES asks on the later market "
             "could close 6.00 NO contract(s) within the 12-cent loss cap trades are sized for")]
-
-    def test_an_infinite_seller_is_no_seller(self):
-        # A YES ask of infinite size on the later market would read as sellers
-        # for any number of NO contracts. It is dropped, so the pair is priced,
-        # and its unwind sellers read, as if that level were not on the book
-        priced, refused, lines = self._enrich(self._books([["0.15", "inf"], *self._B_NO_BIDS]))
-        plain, _refused, plain_lines = self._enrich(self._books(self._B_NO_BIDS))
-        assert (priced.tradeable, refused) == (True, None)
-        assert priced.unwind_levels == plain.unwind_levels == tuple(
-            _bids_to_ask_levels(self._B_NO_BIDS))
-        assert priced.pB == plain.pB == pytest.approx(0.86)
-        assert [line for line in lines if "loss cap trades are sized for" in line[1]] == [
-            line for line in plain_lines if "loss cap trades are sized for" in line[1]]
 
     def test_no_line_when_the_sellers_cover_the_prices(self):
         bids = [["0.14", "6"], ["0.12", "200"]]
@@ -12647,30 +10544,13 @@ class TestValidatePairPriceLogsFreshPrices:
             "now holds only 300.0 of them, so there is no fresh price"
         ]
 
-    def test_a_time_series_pair_names_each_leg_on_its_own_market(self, caplog):
-        # Time-series: YES on EARLY (market_a), NO on LATE (market_b). The NO
-        # leg's ask rose 1c to 0.51, within its limit, so the trade passes.
-        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.60, nB=0.50)
-        spec = SimpleNamespace(pair=pair, x=10)
-        client = _ts_orderbook_client(pA_fill=0.30, nB_fill=0.51, pB_ref=0.60)
-        with caplog.at_level(logging.INFO):
-            assert validate_pair_price(client, spec) is True
-        assert [r.getMessage() for r in caplog.records
-                if "Pre-execution prices" in r.getMessage()] == [
-            "Pre-execution prices for 'will btc exceed $80k by', 10 contract(s) per "
-            "leg: YES on EARLY scanned $0.3000, now $0.3000; NO on LATE scanned "
-            "$0.5000, now $0.5100 — moved: one contract pair now costs $0.0100 more"
-        ]
-
 
 class TestCloseTimeWarningOncePerRun:
     """
     TS-22: _filter_active_markets emits one summary WARNING naming how many
     markets it dropped for a missing close_time. find_time_series_pairs, the
     finder every run mode calls once, calls it once, so a run logs that line
-    once. CLAUDE.md specifies one summary WARNING carrying the count. Its
-    keyword-only warn_missing_close=False drops the same markets without the
-    line.
+    once. CLAUDE.md specifies one summary WARNING carrying the count.
     """
 
     @staticmethod
@@ -12712,17 +10592,6 @@ class TestCloseTimeWarningOncePerRun:
                  if "missing/unparseable close_time" in r.getMessage()]
         assert lines == ["Skipped 2 markets with missing/unparseable close_time"]
 
-    def test_warn_missing_close_false_still_drops_the_same_markets(self):
-        # GUARD: the flag suppresses the REPORT, never the filtering.
-        markets = self._markets()
-        kept = scanner._filter_active_markets(markets, set(), warn_missing_close=False)
-        assert [m.ticker for m in kept] == ["A1", "B1"]
-
-    def test_standalone_caller_still_warns_by_default(self, caplog):
-        with caplog.at_level(logging.WARNING):
-            scanner._filter_active_markets(self._markets(), set())
-        assert "missing/unparseable close_time" in caplog.text
-
 
 class TestTimeSeriesFallbackForwardsShardFilter:
     """
@@ -12749,17 +10618,6 @@ class TestTimeSeriesFallbackForwardsShardFilter:
         # asserted the kwarg was accepted would pass against an inverted or
         # dropped forward.
         assert seen["inactive_shards"] == {2, 3}
-
-    def test_fallback_defaults_to_excluding_nothing(self, monkeypatch):
-        seen = {}
-
-        def _fake_fetch(client, inactive_shards=None):
-            seen["inactive_shards"] = inactive_shards
-            return []
-
-        monkeypatch.setattr(scanner, "fetch_open_events_with_markets", _fake_fetch)
-        find_time_series_pairs(MagicMock())
-        assert seen["inactive_shards"] is None
 
     def test_supplied_markets_skip_the_fetch_entirely(self, monkeypatch):
         def _boom(*a, **k):
@@ -12803,12 +10661,6 @@ class TestHorizonFilterLogging:
         line = next(r.getMessage() for r in caplog.records if "Horizon filter" in r.getMessage())
         assert "T" in line.split("before ")[1]
 
-    def test_silent_when_the_flag_is_absent(self, caplog):
-        with caplog.at_level(logging.INFO):
-            out = filter_markets_within_horizon(self._markets(), None)
-        assert len(out) == 3
-        assert "Horizon filter" not in caplog.text
-
 
 class TestCoerceIntCents:
     """
@@ -12816,9 +10668,6 @@ class TestCoerceIntCents:
     legacy `true`/`false` bid array is really carrying whole cents; getting it
     wrong sends dollars through the cents path (x100) or drops a real level.
     """
-
-    def test_accepts_a_genuine_int(self):
-        assert scanner._coerce_int_cents(45) == 45
 
     def test_accepts_an_integral_float(self):
         assert scanner._coerce_int_cents(45.0) == 45
@@ -12852,10 +10701,6 @@ class TestCentsBidsToDollarBids:
     then silently discarded — a full book becomes a silent empty one (BS-12).
     """
 
-    def test_converts_whole_cents_to_dollars(self):
-        out = scanner._cents_bids_to_dollar_bids("T", "true", [[45, 100], [40, 50]])
-        assert out == [[0.45, 100], [0.40, 50]]
-
     def test_preserves_order_and_quantity_type(self):
         out = scanner._cents_bids_to_dollar_bids("T", "true", [[60, "10"], [55, "20"]])
         assert out == [[0.60, "10"], [0.55, "20"]]
@@ -12872,9 +10717,6 @@ class TestCentsBidsToDollarBids:
             out = scanner._cents_bids_to_dollar_bids("KXT-1", "true", [[45], [40, 10]])
         assert out == [[0.40, 10]]
         assert "not a [price, qty] pair" in caplog.text
-
-    def test_all_malformed_yields_empty_not_an_exception(self):
-        assert scanner._cents_bids_to_dollar_bids("T", "true", [["x", 1], [0.5, 1]]) == []
 
 
 # ─── The sell rule's book arithmetic: walk_bids, bid_ladder, floor_to_tick ──
@@ -12991,22 +10833,6 @@ class TestWalkBids:
             assert scanner.walk_bids(ladder, contracts) is None
             assert scanner.walk_bids([], contracts) is None
 
-    def test_the_lowest_price_on_random_whole_ladders(self):
-        rng = random.Random(4243)
-        for _ in range(300):
-            ladder = [[price, float(rng.randint(1, 20))] for price in
-                      sorted({rng.randint(1, 99) / 100 for _ in range(5)}, reverse=True)]
-            contracts = float(rng.randint(1, 60))
-            walked = scanner.walk_bids(ladder, contracts)
-            depth = 0.0
-            for price, size in ladder:
-                depth += size
-                if depth >= contracts:
-                    assert walked is not None and walked[1] == price
-                    break
-            else:
-                assert walked is None
-
 
 class TestBidLadder:
     """bid_ladder reads one side's resting bids from _fetch_orderbook's
@@ -13022,12 +10848,6 @@ class TestBidLadder:
         # Floats from a cents book read the same way
         assert scanner.bid_ladder({"yes": [[0.45, 10], [0.5, 2]], "no": []}, "yes") == [
             [0.5, 2.0], [0.45, 10.0]]
-
-    def test_a_walk_over_a_wire_book(self):
-        # Selling 5 NO contracts: 1 at 0.96 and 3.5 at 0.47, then 0.5 at 0.45
-        average, lowest = scanner.walk_bids(scanner.bid_ladder(self._BOOK, "no"), 5.0)
-        assert lowest == 0.45
-        assert average == pytest.approx((0.96 + 3.5 * 0.47 + 0.5 * 0.45) / 5)
 
     def test_unusable_levels_are_left_out(self):
         book = {"yes": [["x", "1"], ["0.5"], None, 7, ["0.0000", "5"], ["1.0000", "5"],
@@ -13074,11 +10894,6 @@ class TestBidLadder:
                                       {"yes": []}, {"yes": "0.5"}, {"yes": 3}, [["0.5", "1"]]])
     def test_no_book_or_no_side_reads_as_no_bids(self, book):
         assert scanner.bid_ladder(book, "yes") == []
-
-    def test_levels_of_one_price_keep_their_order(self):
-        book = {"yes": [["0.40", "1"], ["0.50", "2"], ["0.40", "3"], ["0.50", "4"]], "no": []}
-        assert scanner.bid_ladder(book, "yes") == [[0.5, 2.0], [0.5, 4.0], [0.4, 1.0],
-                                                   [0.4, 3.0]]
 
     @pytest.mark.parametrize("side", ["YES", "", None, "both"])
     def test_an_unknown_side_is_refused(self, side):

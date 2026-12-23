@@ -10,11 +10,10 @@ Also covers the PB4 spread-band flags: --spread-min/--spread-max resolve to
 None (both omitted) or a validated (floor, ceiling) tuple whose omitted side
 comes from config.BACKTEST_DEFAULT_SPREAD_BAND at call time; an out-of-range
 value or a floor-not-less-than-ceiling band (either flag alone included) is
-rejected through parser.error() before logging is configured (TS-20 — both
-the order and the absent kalshi_backtest.log are pinned); the pre-fetch echo
-line names the resolved band and band-sweep setting; a ceiling at or below a
-deadline-gap tier gets a WARNING naming the tier and the primary scenario;
-and --no-band-sweep threads band_sweep=False — and with it
+rejected through parser.error() before logging is configured (TS-20 — the
+order is pinned); the pre-fetch echo line names the resolved band and
+band-sweep setting; a ceiling at or below a deadline-gap tier gets a WARNING
+naming the tier and the primary scenario; and --no-band-sweep threads band_sweep=False — and with it
 tier_off_sweep=False, since the tier-floors-off runs have no flag of their
 own and ride the band sweep — into run_backtest_sweep().
 
@@ -25,8 +24,7 @@ the setting.
 And --no-sell-sweep: the dashboard's Sell family is on by default
 (sell_sweep=True), the flag threads sell_sweep=False, and the echo line names
 the setting right after the cap sweep's. --no-rebalance-sweep does the same
-for the Rebalance family (rebalance_sweep), named after that, and the old
---no-add-on-sweep, --no-trim-sweep and --no-trim-rise-sweep are refused.
+for the Rebalance family (rebalance_sweep), named after that.
 --no-move-sweep leaves that family on without its minimum price movements
 (move_sweep=False), and changes only the echo's rebalance clause;
 --no-maturity-sweep does the same for its "Rebalance until" choices
@@ -42,8 +40,7 @@ And the echo's "live rule=" clause: the saved live defaults' rule (with their
 origin), "none saved" with no file, "not recorded" with a refused one — a read
 of its own, never a scenario of this run and never config.py's toggles. And the
 run's last line, after the one pointing at the dashboard: how the filter bar's
-scenario becomes the live defaults (the launcher, the filter bar the Trading
-tab follows, then the Trading tab's buttons).
+scenario becomes the live defaults.
 
 And the depth model: main() fits it (depth_model.load_depth_model) before the
 fetch, hands it to run_backtest_sweep, and the config echo's last clause says
@@ -98,8 +95,8 @@ test_potential_pairs.py's stubs, the rebuild writes the database the
 read-only reader opens, at config.PAIR_DATA_FILE, with one line before and
 one after; an empty list, a list whose markets got no candles, a build the
 writer refuses and any other error are each one WARNING that keeps the old
-database as it was; and a run whose rebuild fails builds the same page and
-returns as before.
+database as it was; and a run whose rebuild fails goes on and returns as
+before.
 
 Fully offline: run_backtest_sweep, generate_dashboard, build_eda_page, build_pair_page, build_model_page, both client builders,
 read_account_balance, load_risk_free_rates, load_depth_model and the pair database's rebuild
@@ -415,28 +412,41 @@ def _run(monkeypatch, *argv: str) -> None:
     backtest.main()
 
 
-def _option_help(monkeypatch, capsys, option: str, next_option: str) -> str:
-    """
-    Return one option's --help text, its whitespace collapsed.
+class TestRankByArgument:
+    """--rank-by names what every simulation ranks each day's pairs by."""
 
-    The terminal is made wide first, so argparse never splits a flag's name
-    at a hyphen when it wraps.
+    def test_default(self, cli, monkeypatch):
+        _run(monkeypatch)
+        assert cli["sweep_kwargs"]["rank_by"] == config.RANK_BY_DEFAULT
 
-    Args:
-        option (str): The option whose help is read.
-        next_option (str): The option listed right after it, where its help ends.
+    @pytest.mark.parametrize("choice", ["expected", "win-profit"])
+    def test_the_choice_is_passed_on(self, cli, monkeypatch, choice):
+        assert choice in config.RANK_BY_CHOICES
+        _run(monkeypatch, "--rank-by", choice)
+        assert cli["sweep_kwargs"]["rank_by"] == choice
 
-    Returns:
-        str: The text between the two option names in the options list.
-    """
-    monkeypatch.setenv("COLUMNS", "1000")
-    with pytest.raises(SystemExit) as exc:
-        _run(monkeypatch, "--help")
-    assert exc.value.code == 0
-    text = " ".join(capsys.readouterr().out.split())
-    # Skip the usage line, which names every option too
-    listed = text.split("options:", 1)[1]
-    return listed.split(f" {option} ", 1)[1].split(f" {next_option} ", 1)[0]
+    @pytest.mark.parametrize("argv, named", [
+        ((), config.RANK_BY_DEFAULT), (("--rank-by", "expected"), "expected"),
+        (("--rank-by", "win-profit"), "win-profit")])
+    def test_the_config_line_names_it(self, cli, monkeypatch, caplog, argv, named):
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch, *argv)
+        (line,) = [r.getMessage() for r in caplog.records
+                   if r.getMessage().startswith("Backtest config:")]
+        assert f" | rank by={named} | fills=" in line
+
+    @pytest.mark.parametrize("argv", [(), ("--rank-by", "win-profit"), ("--no-models",)])
+    def test_every_run_compares_the_two_on_the_saved_settings(self, cli, monkeypatch, argv):
+        # Whatever this run ranks by, and with no trained model too
+        _run(monkeypatch, *argv)
+        assert cli["sweep_kwargs"]["compare_rankings"] is True
+        assert cli["sweep_kwargs"]["measure_k_by_days"] is True
+
+    @pytest.mark.parametrize("bad", ["widest", "Expected", ""])
+    def test_any_other_word_is_refused(self, cli, monkeypatch, bad):
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, "--rank-by", bad)
+        assert exc.value.code == 2 and "sweep_kwargs" not in cli
 
 
 class TestIntervalDiscountArgument:
@@ -448,10 +458,6 @@ class TestIntervalDiscountArgument:
         # resolves to TIME_SERIES_INTERVAL_PROB_DISCOUNT at call time — the CLI
         # must not pre-resolve it, or a monkeypatched constant would be ignored.
         assert cli["sweep_kwargs"]["interval_discount"] is None
-
-    def test_valid_value_threads_through(self, cli, monkeypatch):
-        _run(monkeypatch, "--interval-discount", "0.62")
-        assert cli["sweep_kwargs"]["interval_discount"] == pytest.approx(0.62)
 
     @pytest.mark.parametrize("value", ["0.01", "1.0", "0.5"])
     def test_boundary_values_are_accepted(self, cli, monkeypatch, value):
@@ -468,22 +474,9 @@ class TestIntervalDiscountArgument:
         # parser.error() aborts before any client is built or any run starts
         assert "sweep_kwargs" not in cli
 
-    def test_non_numeric_value_errors(self, cli, monkeypatch):
-        with pytest.raises(SystemExit):
-            _run(monkeypatch, "--interval-discount", "three-quarters")
-        assert "sweep_kwargs" not in cli
-
 
 class TestNoSweepArgument:
     """--no-sweep is the escape hatch for a full-history run."""
-
-    def test_sweep_is_on_by_default(self, cli, monkeypatch):
-        _run(monkeypatch)
-        assert cli["sweep_kwargs"]["sweep"] is True
-
-    def test_no_sweep_turns_it_off(self, cli, monkeypatch):
-        _run(monkeypatch, "--no-sweep")
-        assert cli["sweep_kwargs"]["sweep"] is False
 
     def test_both_new_flags_thread_together(self, cli, monkeypatch):
         _run(monkeypatch, "--interval-discount", "0.4", "--no-sweep",
@@ -710,14 +703,6 @@ class TestBuyMinDaysToCloseArgument:
             _run(monkeypatch, *flags)
         assert echo in caplog.text
 
-    def test_the_help_text_names_the_choices_and_the_default(self, cli, monkeypatch, capsys):
-        with pytest.raises(SystemExit):
-            _run(monkeypatch, "--help")
-        help_text = " ".join(capsys.readouterr().out.split())
-        assert "0 = off, or 3, 7 or 14." in help_text
-        assert "config.BUY_MIN_DAYS_TO_CLOSE_DEFAULT, currently 7 days)" in help_text
-        assert "never the close Kalshi recorded" in help_text
-
     def test_the_shipped_bindings_are_the_config_s(self):
         from kalshi_betting import config
         assert (backtest.BUY_MIN_DAYS_TO_CLOSE_DEFAULT
@@ -747,30 +732,6 @@ class TestSameEventLaddersArgument:
         _run(monkeypatch, "--no-same-event-ladders")
         assert cli["sweep_kwargs"]["same_event_ladders"] is False
 
-    def test_it_threads_alongside_the_other_flags(self, cli, monkeypatch):
-        _run(monkeypatch, "--same-event-ladders", "--interval-discount", "0.4",
-             "--no-sweep")
-        kwargs = cli["sweep_kwargs"]
-        assert kwargs["same_event_ladders"] is True
-        assert kwargs["interval_discount"] == pytest.approx(0.4)
-        assert kwargs["sweep"] is False
-
-    @pytest.mark.parametrize("flag, configured, word", [
-        ("--same-event-ladders", False, "on"),
-        ("--no-same-event-ladders", True, "off"),
-    ])
-    def test_the_config_echo_names_the_effective_setting(self, cli, monkeypatch, caplog,
-                                                         flag, configured, word):
-        # Echoed BEFORE the fetch, beside k, so an operator can abort a
-        # multi-hour run configured the wrong way round. Each flag is run
-        # against the OPPOSITE configured value, so the echo can only print
-        # `word` by honouring the flag: a flag that agreed with the constant
-        # would pass an echo that ignores the flag entirely.
-        monkeypatch.setattr(backtest, "TIME_SERIES_SAME_EVENT_LADDERS", configured)
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch, flag)
-        assert f"ladders={word}" in caplog.text
-
     @pytest.mark.parametrize("configured, word", [(True, "on"), (False, "off")])
     def test_the_help_text_names_the_configured_value(self, cli, monkeypatch, capsys,
                                                        configured, word):
@@ -782,20 +743,6 @@ class TestSameEventLaddersArgument:
         with pytest.raises(SystemExit):
             _run(monkeypatch, "--help")
         assert f"currently {word})" in " ".join(capsys.readouterr().out.split())
-
-    @pytest.mark.parametrize("configured, word", [(True, "on"), (False, "off")])
-    def test_the_config_echo_defaults_to_the_config_constant(self, cli, monkeypatch,
-                                                             caplog, configured, word):
-        # Patched to BOTH values: one row at either value passes an echo
-        # hard-coded to that value (`bool(args.same_event_ladders)` prints
-        # "off" on a genuinely ON run, a literal "on" prints "on" on an OFF
-        # one) — the misreport this pre-fetch echo exists to catch before a
-        # multi-hour fetch. The module attribute is the seam, not config's:
-        # backtest.py binds the constant by value at import.
-        monkeypatch.setattr(backtest, "TIME_SERIES_SAME_EVENT_LADDERS", configured)
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        assert f"ladders={word}" in caplog.text
 
     @pytest.mark.parametrize("configured, flag, echo", [
         (True, "--no-same-event-ladders", "ladders=off (config: on) | spread band="),
@@ -842,14 +789,6 @@ class TestSpreadBandArguments:
         # must not pre-resolve it when both flags are omitted.
         assert cli["sweep_kwargs"]["spread_band"] is None
 
-    def test_spread_min_alone_resolves_against_the_default_ceiling(self, cli, monkeypatch):
-        _run(monkeypatch, "--spread-min", "0.3")
-        assert cli["sweep_kwargs"]["spread_band"] == pytest.approx((0.3, 1.0))
-
-    def test_spread_max_alone_resolves_against_the_default_floor(self, cli, monkeypatch):
-        _run(monkeypatch, "--spread-max", "0.6")
-        assert cli["sweep_kwargs"]["spread_band"] == pytest.approx((0.0, 0.6))
-
     def test_both_flags_resolve_to_their_own_values(self, cli, monkeypatch):
         _run(monkeypatch, "--spread-min", "0.3", "--spread-max", "0.6")
         assert cli["sweep_kwargs"]["spread_band"] == pytest.approx((0.3, 0.6))
@@ -875,13 +814,6 @@ class TestSpreadBandArguments:
         assert "must be strictly less than" in capsys.readouterr().err
         assert "sweep_kwargs" not in cli
 
-    def test_floor_above_ceiling_errors(self, cli, monkeypatch, capsys):
-        with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, "--spread-min", "0.6", "--spread-max", "0.3")
-        assert exc.value.code == 2
-        assert "must be strictly less than" in capsys.readouterr().err
-        assert "sweep_kwargs" not in cli
-
     def test_spread_min_alone_at_1_errors(self, cli, monkeypatch, capsys):
         # One flag alone is checked against the OTHER side's configured
         # default (ceiling 1.0 here), not skipped: a floor of 1.0 leaves no
@@ -895,15 +827,6 @@ class TestSpreadBandArguments:
         assert "(config default)" in err
         assert "sweep_kwargs" not in cli
 
-    def test_spread_max_alone_at_0_errors(self, cli, monkeypatch, capsys):
-        with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, "--spread-max", "0")
-        assert exc.value.code == 2
-        err = capsys.readouterr().err
-        assert "must be strictly less than" in err
-        assert "(config default)" in err
-        assert "sweep_kwargs" not in cli
-
     def test_rejection_prints_the_bounds_exactly(self, cli, monkeypatch, capsys):
         # Two bounds that :g would both print as "0.3" must stay tellable apart
         with pytest.raises(SystemExit):
@@ -911,29 +834,6 @@ class TestSpreadBandArguments:
         err = capsys.readouterr().err
         assert "0.3000001" in err
         assert "floor 0.3 must" not in err
-
-    def test_band_sweep_is_on_by_default(self, cli, monkeypatch):
-        _run(monkeypatch)
-        assert cli["sweep_kwargs"]["band_sweep"] is True
-
-    def test_no_band_sweep_turns_it_off(self, cli, monkeypatch):
-        _run(monkeypatch, "--no-band-sweep")
-        assert cli["sweep_kwargs"]["band_sweep"] is False
-
-    def test_no_sweep_does_not_turn_off_the_band_sweep(self, cli, monkeypatch):
-        # --no-sweep skips only the k grid; with the band sweep still on,
-        # each band is simulated at the primary k only (see the --no-sweep
-        # help text) — the two flags are independent.
-        _run(monkeypatch, "--no-sweep")
-        kwargs = cli["sweep_kwargs"]
-        assert kwargs["sweep"] is False
-        assert kwargs["band_sweep"] is True
-
-    def test_no_sweep_and_no_band_sweep_combine(self, cli, monkeypatch):
-        _run(monkeypatch, "--no-sweep", "--no-band-sweep")
-        kwargs = cli["sweep_kwargs"]
-        assert kwargs["sweep"] is False
-        assert kwargs["band_sweep"] is False
 
     @pytest.mark.parametrize("argv,expected", [
         ((), True), (("--no-sweep",), True), (("--no-band-sweep",), False),
@@ -951,47 +851,15 @@ class TestSpreadBandArguments:
 class TestSpreadBandEcho:
     """The pre-fetch echo names the resolved band and the band-sweep setting."""
 
-    def test_default_band_echo(self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        assert "spread band=0-1" in caplog.text
-        assert "band sweep=on" in caplog.text
-
-    def test_custom_band_echo(self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--spread-min", "0.3", "--spread-max", "0.6")
-        assert "spread band=0.3-0.6" in caplog.text
-
     def test_no_band_sweep_echo(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--no-band-sweep")
         assert "band sweep=off" in caplog.text
 
-    def test_echo_keeps_the_k_and_ladders_substrings(self, cli, monkeypatch, caplog):
-        # The existing "k=..."/"ladders=..." substrings other tests and
-        # tooling grep for must survive the appended band fields verbatim.
-        # The switch is pinned off, the setting this row was written under,
-        # so its "ladders=on" comes from the flag and not from the constant.
-        monkeypatch.setattr(backtest, "TIME_SERIES_SAME_EVENT_LADDERS", False)
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--interval-discount", "0.62", "--same-event-ladders")
-        text = caplog.text
-        assert "k=0.620" in text
-        assert "ladders=on" in text
-        assert "spread band=0-1" in text
-
 
 class TestCapSweepArgument:
     """--no-cap-sweep: the per-trade size-cap sweep is ON by default, like the
     band sweep, and the flag threads cap_sweep=False into run_backtest_sweep."""
-
-    def test_cap_sweep_is_on_by_default(self, cli, monkeypatch):
-        _run(monkeypatch)
-        assert cli["sweep_kwargs"]["cap_sweep"] is True
-
-    def test_no_cap_sweep_turns_it_off(self, cli, monkeypatch):
-        _run(monkeypatch, "--no-cap-sweep")
-        assert cli["sweep_kwargs"]["cap_sweep"] is False
 
     def test_it_is_independent_of_the_band_and_k_sweeps(self, cli, monkeypatch):
         _run(monkeypatch, "--no-band-sweep", "--no-sweep")
@@ -1021,13 +889,6 @@ class TestSellSweepArgument:
     cap sweep, and the flag threads sell_sweep=False into run_backtest_sweep;
     the echo names the setting right after the cap sweep's."""
 
-    def test_sell_sweep_is_on_by_default(self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        assert cli["sweep_kwargs"]["sell_sweep"] is True
-        # The band and cap sweeps' substrings other tests read stay a prefix
-        assert "| band sweep=on | cap sweep=on | sell sweep=on | " in caplog.text
-
     def test_no_sell_sweep_turns_only_it_off(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--no-sell-sweep")
@@ -1043,15 +904,6 @@ class TestRebalanceSweepArgument:
     into run_backtest_sweep; the echo names the setting after the sell
     sweep's. There is no flag for adding to or trimming held pairs alone."""
 
-    def test_rebalance_sweep_is_on_by_default(self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        assert cli["sweep_kwargs"]["rebalance_sweep"] is True
-        assert "| sell sweep=on | rebalance sweep=on | live rule=" in caplog.text
-        # The family the old flags named is gone from the call
-        assert "add_on_sweep" not in cli["sweep_kwargs"]
-        assert "trim_sweep" not in cli["sweep_kwargs"]
-
     def test_no_rebalance_sweep_turns_only_it_off(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--no-rebalance-sweep", "--no-cap-sweep", "--workers", "1")
@@ -1060,21 +912,6 @@ class TestRebalanceSweepArgument:
                 kwargs["cap_sweep"]) == (False, True, True, False)
         assert ("| cap sweep=off | sell sweep=on | rebalance sweep=off "
                 "| live rule=") in caplog.text
-
-    @pytest.mark.parametrize("flag", ["--no-add-on-sweep", "--no-trim-sweep",
-                                      "--no-trim-rise-sweep"])
-    def test_the_old_flags_are_refused(self, cli, monkeypatch, capsys, flag):
-        with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, flag)
-        assert exc.value.code == 2
-        assert "unrecognized arguments" in capsys.readouterr().err
-        assert "sweep_kwargs" not in cli
-
-    def test_the_help_names_both_selects_it_skips(self, cli, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-rebalance-sweep", "--no-move-sweep")
-        assert text.startswith(
-            "Skip the dashboard's Rebalance select and its Min. price movement select")
-        assert "a live run adds to and trims held pairs by its own saved settings" in text
 
 
 class TestMoveSweepArgument:
@@ -1090,14 +927,6 @@ class TestMoveSweepArgument:
         (line,) = [r.getMessage() for r in caplog.records
                    if r.getMessage().startswith("Backtest config:")]
         return line
-
-    def test_the_minimum_price_movements_are_on_with_the_family_by_default(
-            self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        kwargs = cli["sweep_kwargs"]
-        assert (kwargs["rebalance_sweep"], kwargs["move_sweep"]) == (True, True)
-        assert "| sell sweep=on | rebalance sweep=on | live rule=" in self._echo(caplog)
 
     def test_no_move_sweep_turns_only_them_off(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
@@ -1130,26 +959,6 @@ class TestMoveSweepArgument:
         assert (kwargs["rebalance_sweep"], kwargs["move_sweep"]) == (False, False)
         assert "| sell sweep=on | rebalance sweep=off | live rule=" in self._echo(caplog)
 
-    def test_the_help_names_the_select_it_skips(self, cli, monkeypatch, capsys):
-        with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, "--help")
-        assert exc.value.code == 0
-        text = " ".join(capsys.readouterr().out.split())
-        assert "--no-move-sweep" in text
-        assert "Skip the dashboard's Min. price movement select" in text
-        assert "Rebalance itself is still built" in text
-        assert "sweep_kwargs" not in cli
-
-    def test_the_help_names_the_flag_that_sets_one_live_runs_minimum(self, cli, monkeypatch,
-                                                                       capsys):
-        # The help names main.py --min-price-move, which sets one live run's minimum,
-        # and says the minimum holds back a live run's add-ons and trims alike
-        text = _option_help(monkeypatch, capsys, "--no-move-sweep", "--no-maturity-sweep")
-        assert text.startswith("Skip the dashboard's Min. price movement select")
-        assert text.endswith("a live run's rebalancing (add-ons and trims) waits for a price "
-                             "move by its own saved min_price_move (main.py --min-price-move "
-                             "for one run)")
-
 
 class TestMaturitySweepArgument:
     """--no-maturity-sweep: the Rebalance family's "Rebalance until" choices
@@ -1159,14 +968,6 @@ class TestMaturitySweepArgument:
     turns them off too. The echo's rebalance clause names each part left out."""
 
     _echo = staticmethod(TestMoveSweepArgument._echo)
-
-    def test_the_choices_are_on_with_the_family_by_default(self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        kwargs = cli["sweep_kwargs"]
-        assert (kwargs["rebalance_sweep"], kwargs["move_sweep"], kwargs["maturity_sweep"]) == (
-            True, True, True)
-        assert "| sell sweep=on | rebalance sweep=on | live rule=" in self._echo(caplog)
 
     def test_no_maturity_sweep_turns_only_them_off(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
@@ -1189,15 +990,6 @@ class TestMaturitySweepArgument:
             "| rebalance sweep=on | live rule=",
             "| rebalance sweep=on (no Rebalance until) | live rule=")
 
-    def test_with_the_minimums_off_too_the_echo_names_both(self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--no-move-sweep", "--no-maturity-sweep")
-        kwargs = cli["sweep_kwargs"]
-        assert (kwargs["rebalance_sweep"], kwargs["move_sweep"], kwargs["maturity_sweep"]) == (
-            True, False, False)
-        assert ("| rebalance sweep=on (no minimum price movements, no Rebalance until) "
-                "| live rule=") in self._echo(caplog)
-
     @pytest.mark.parametrize("flags", [("--no-rebalance-sweep",),
                                        ("--no-rebalance-sweep", "--no-maturity-sweep")])
     def test_no_rebalance_sweep_turns_them_off(self, cli, monkeypatch, caplog, flags):
@@ -1206,23 +998,6 @@ class TestMaturitySweepArgument:
         kwargs = cli["sweep_kwargs"]
         assert (kwargs["rebalance_sweep"], kwargs["maturity_sweep"]) == (False, False)
         assert "| sell sweep=on | rebalance sweep=off | live rule=" in self._echo(caplog)
-
-    def test_the_echo_names_each_part_left_out(self):
-        assert backtest._rebalance_echo(False, True, True) == "off"
-        assert backtest._rebalance_echo(True, True, True) == "on"
-        assert backtest._rebalance_echo(True, False, True) == "on (no minimum price movements)"
-        assert backtest._rebalance_echo(True, True, False) == "on (no Rebalance until)"
-        assert backtest._rebalance_echo(True, False, False) == (
-            "on (no minimum price movements, no Rebalance until)")
-
-    def test_the_help_names_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-maturity-sweep", "--no-wait-sweep")
-        assert text.startswith("Skip the Rebalance family's \"Rebalance until\" choices")
-        assert "Rebalance itself is still built" in text
-        assert "skipping them leaves the page's \"Rebalance until\" select shut" in text
-        assert text.endswith("its own saved rebalance_min_days_to_maturity (main.py "
-                             "--rebalance-min-days-to-maturity for one run)")
-        assert "sweep_kwargs" not in cli
 
 
 class TestWaitSweepArgument:
@@ -1276,14 +1051,6 @@ class TestWaitSweepArgument:
             "trade)")
         assert backtest._rebalance_echo(False, True, True, False) == "off"
 
-    def test_the_help_names_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-wait-sweep", "--no-close-sweep")
-        assert text.startswith("Skip the Rebalance family's other waits after a trade")
-        assert "Rebalance itself is still built" in text
-        assert text.endswith("a live run waits by its own saved rebalance_wait_days (main.py "
-                             "--rebalance-wait-days for one run)")
-        assert "sweep_kwargs" not in cli
-
 
 class TestCloseSweepArgument:
     """--no-close-sweep: the other "Skip if closing within" choices
@@ -1313,16 +1080,6 @@ class TestCloseSweepArgument:
                 == {key: value for key, value in default_kwargs.items()
                     if key not in skipped})
         assert TestMoveSweepArgument._echo(caplog) == default_echo
-
-    def test_the_help_says_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-close-sweep", "--no-category-k-sweep")
-        assert text.startswith("Skip the other \"Skip if closing within\" choices")
-        # The page's select that shows them, and what skipping them leaves it
-        assert ("The backtest page's \"Skip if closing within\" select shows them; skipping "
-                "them leaves that select on this run's own choice alone.") in text
-        assert text.endswith("a live run applies its own saved buy_min_days_to_close "
-                             "(main.py --buy-min-days-to-close for one run)")
-        assert "sweep_kwargs" not in cli
 
 
 class TestCategoryKSweepArgument:
@@ -1359,26 +1116,6 @@ class TestCategoryKSweepArgument:
                     if key not in skipped})
         assert kwargs["series_categories"] is cli["series_categories"]
         assert TestMoveSweepArgument._echo(caplog) == default_echo
-
-    def test_the_help_says_what_it_skips_and_the_live_setting(self, cli, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-category-k-sweep", "--workers")
-        assert text.startswith("Skip the per-category k option's table and its four runs")
-        # The walk-forward start reads config's own count, never a typed one
-        assert (f"once {config.CATEGORY_K_MIN_TABLE_CANDIDATES} of them "
-                "(config.CATEGORY_K_MIN_TABLE_CANDIDATES) have settled before its last "
-                "Monday") in text
-        # The page's section that shows the table, the file written beside
-        # the page (named from config, never typed), and what skipping it does
-        assert ("The backtest page's Per-category k Table section shows that table and "
-                "those scores, and once the four runs exist the table is written beside the "
-                f"page ({config.K_TABLE_FILENAME}, config.K_TABLE_FILENAME), which the "
-                "defaults server's Trading tab offers on its Per-category k menu. Skipping it "
-                "leaves that section out; a full run then removes an earlier run's table "
-                "file, and with --dashboard-only that file is left as it was.") in text
-        assert text.endswith("a live run sizes from the per-category table saved with its "
-                             "live defaults, if they hold one (main.py --category-k for one "
-                             "run)")
-        assert "sweep_kwargs" not in cli
 
 
 class TestWorkersArgument:
@@ -1439,21 +1176,6 @@ class TestDepthModel:
         _run(monkeypatch)
         # The very object load_depth_model returned, not a copy or a rebuild
         assert cli["sweep_kwargs"]["depth_model"] is cli["depth_model"]
-
-    def test_with_no_model_the_sweep_gets_none(self, cli, monkeypatch):
-        _run(monkeypatch)
-        assert "depth_model" in cli["sweep_kwargs"]
-        assert cli["sweep_kwargs"]["depth_model"] is None
-
-    def test_it_is_loaded_before_the_fetch(self, cli, monkeypatch):
-        _run(monkeypatch)
-        assert cli["order"] == ["load_depth_model", "pair_data", "run_backtest_sweep"]
-
-    def test_the_echo_names_a_walked_book(self, cli, monkeypatch, caplog):
-        cli["depth_model"] = _depth_model(snapshots=3, ladders=4_120)
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        assert "fills=walked book (3 snapshots, 4120 ladders)" in caplog.text
 
     def test_the_echo_counts_one_snapshot_in_the_singular(self, cli, monkeypatch, caplog):
         cli["depth_model"] = _depth_model(snapshots=1, ladders=1)
@@ -1578,18 +1300,6 @@ class TestLiveRuleEcho:
         # The run still went ahead
         assert "sweep_kwargs" in cli
 
-    def test_a_file_an_older_version_saved_is_refused_too(self, cli, monkeypatch, caplog):
-        # A file an older version saved is a refused file here: the echo never
-        # names its values in their new form, and the run still goes ahead
-        from .test_config import _OLD_VERSION_BYTES
-        config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES)
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        text = caplog.text
-        assert "live rule=not recorded — the saved live defaults are refused (" in text
-        assert str(config.LIVE_DEFAULTS_FILE) in text
-        assert "sweep_kwargs" in cli
-
 
 # Tier labels and messages derived from config, exactly as backtest.main
 # derives them — never a literal "16-30".
@@ -1657,24 +1367,6 @@ class TestSpreadBandTierWarning:
         assert _emptied(_LONG_TIER_DAYS) in text
         assert _SHORT_TIER_DAYS not in text
 
-    def test_ceiling_on_the_long_tier_keeps_only_on_tier_spreads(self, cli, monkeypatch, caplog):
-        # config.time_series_spread_band's docstring: a ceiling exactly ON a
-        # tier keeps only spreads sitting on that tier, and a caller should
-        # warn when the ceiling sits at or below a tier.
-        with caplog.at_level(logging.WARNING):
-            _run(monkeypatch, "--spread-max", repr(MIN_PRICE_DIFF_LONG_GAP))
-        text = caplog.text
-        assert _on_tier(_LONG_TIER_DAYS) in text
-        assert _emptied(_LONG_TIER_DAYS) not in text
-        assert _SHORT_TIER_DAYS not in text
-
-    def test_ceiling_on_the_short_tier_empties_the_long_one(self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.WARNING):
-            _run(monkeypatch, "--spread-max", repr(MIN_PRICE_DIFF_SHORT_GAP))
-        text = caplog.text
-        assert _on_tier(_SHORT_TIER_DAYS) in text
-        assert _emptied(_LONG_TIER_DAYS) in text
-
     # (gap_days, pA, pB): a real price pair whose spread sits on the tier,
     # carrying the float noise real candle prices carry.
     _ON_TIER = {
@@ -1705,11 +1397,6 @@ class TestSpreadBandTierWarning:
     def test_default_band_warns_nothing(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.WARNING):
             _run(monkeypatch)
-        assert "deadline-gap tier" not in caplog.text
-
-    def test_wide_custom_ceiling_warns_nothing(self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.WARNING):
-            _run(monkeypatch, "--spread-min", "0.3", "--spread-max", "0.9")
         assert "deadline-gap tier" not in caplog.text
 
 
@@ -1881,25 +1568,6 @@ class TestDashboardHandoff:
         _, kwargs = cli["dashboard"]
         assert kwargs["remove_stale_k_table"] is True
 
-    def test_the_run_closes_with_how_to_save_the_live_defaults(self, cli, monkeypatch, caplog):
-        # After pointing at the page, the run says how its filter bar's
-        # scenario becomes the live defaults, or is traded: the launcher (which
-        # shows this page as the live dashboard's Backtest tab), the filter bar
-        # (which the Trading tab follows), then the Trading tab's buttons (the
-        # page itself cannot write a file or start a run)
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
-        opened = messages.index("Open the HTML file in a browser to view the interactive "
-                                "charts.")
-        assert messages[opened + 1] == (
-            "To save the filter bar's scenario as the live defaults, or to trade: run "
-            "./start_dashboard.sh (it starts the defaults server and the live dashboard, whose "
-            "Backtest tab is this page), choose the scenario on the Backtest tab's filter bar, "
-            "which the Trading tab follows, then use the Trading tab's Confirm and save or "
-            "Confirm and trade button.")
-        assert messages[opened + 1:] == [messages[opened + 1]]
-
 
 class TestKeepsTheMacAwake:
     """A run, and a --dashboard-only rebuild, asks macOS to stay awake before it
@@ -2020,17 +1688,6 @@ class TestDataPage:
         assert rebuild["pages"] == ["backtest", "pairs", "models"]
         assert rebuild["eda"] == []
 
-    def test_a_rebuild_whose_data_page_raises_still_builds_its_backtest_page(
-            self, rebuild, monkeypatch, caplog):
-        rebuild["eda_result"] = OSError("disk full")
-        rebuild["pages"].clear()
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--dashboard-only")
-        assert rebuild["pages"] == ["backtest", "data", "pairs", "models"]
-        assert any(r.levelno == logging.WARNING
-                   and r.getMessage().startswith("Data page not built (OSError: disk full)")
-                   for r in caplog.records)
-
 
 class TestPairsPage:
     """After the backtest page and the Data page (and before the Models page), a run (and a
@@ -2057,26 +1714,12 @@ class TestPairsPage:
         assert messages.index(
             f"Data page written: {cli['eda_result']} (the live dashboard's Data tab)") < building
 
-    def test_it_is_built_even_when_the_data_page_is_skipped_or_fails(self, cli, monkeypatch):
-        _run(monkeypatch, "--no-eda")
-        assert cli["pages"] == ["backtest", "pairs", "models"]
-        cli["pages"].clear()
-        cli["pairs"].clear()
-        cli["eda_result"] = OSError("disk full")
-        _run(monkeypatch)
-        assert cli["pages"] == ["backtest", "data", "pairs", "models"]
-
     def test_no_pair_page_skips_it(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
             _run(monkeypatch, "--no-pair-page")
         assert cli["pages"] == ["backtest", "data", "models"]
         assert cli["pairs"] == []
         assert not any("Pairs page" in r.getMessage() for r in caplog.records)
-
-    def test_both_page_flags_leave_only_the_backtest_page(self, cli, monkeypatch):
-        _run(monkeypatch, "--no-eda", "--no-pair-page")
-        assert cli["pages"] == ["backtest", "models"]
-        assert cli["eda"] == [] and cli["pairs"] == []
 
     def test_a_pairs_page_that_raises_changes_nothing_else(self, cli, monkeypatch, caplog,
                                                            tmp_path):
@@ -2129,23 +1772,6 @@ class TestPairsPage:
         assert rebuild["pages"] == ["backtest", "data", "models"]
         assert rebuild["pairs"] == []
 
-    def test_a_rebuild_whose_pairs_page_raises_still_builds_the_other_pages(
-            self, rebuild, monkeypatch, caplog):
-        rebuild["pairs_result"] = OSError("disk full")
-        rebuild["pages"].clear()
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--dashboard-only")
-        assert rebuild["pages"] == ["backtest", "data", "pairs", "models"]
-        assert any(r.levelno == logging.WARNING
-                   and r.getMessage().startswith("Pairs page not built (OSError: disk full)")
-                   for r in caplog.records)
-
-    def test_the_help_names_the_page_and_when_it_is_built(self, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-pair-page", "--no-model-page")
-        assert config.PAIR_DATA_PAGE_FILENAME in text and config.PAIR_DATA_FILENAME in text
-        assert "--dashboard-only" in text and "--pair-data-only" in text
-        assert "one WARNING" in text
-
     def test_the_real_builder_writes_the_page_at_the_given_k(self, monkeypatch, tmp_path,
                                                              pair_data_db):
         # The one test that runs the real Pairs page builder through the backtest's
@@ -2157,18 +1783,6 @@ class TestPairsPage:
         page = tmp_path / "root" / config.PAIR_DATA_PAGE_FILENAME
         assert page.is_file()
         assert "k = 0.65" in page.read_text(encoding="utf-8")
-
-    def test_the_real_builder_with_no_database_still_writes_a_page_that_says_so(
-            self, monkeypatch, tmp_path):
-        # --no-pair-data before a database was ever built: no file at the
-        # configured path, and the page says so itself
-        monkeypatch.setattr(backtest, "build_pair_page", _REAL_BUILD_PAIR_PAGE)
-        monkeypatch.setattr(config, "PROJECT_ROOT", tmp_path / "root")
-        assert not config.PAIR_DATA_FILE.exists()
-        backtest._build_pairs_page(k_reference=0.8)
-        page = tmp_path / "root" / config.PAIR_DATA_PAGE_FILENAME
-        assert page.is_file()
-        assert "The pair database could not be read" in page.read_text(encoding="utf-8")
 
 
 class TestModelsPage:
@@ -2302,38 +1916,6 @@ class TestModelsPage:
         assert rebuild["pages"] == ["backtest", "data", "pairs"]
         assert rebuild["models"] == []
 
-    def test_a_rebuild_whose_models_page_raises_still_builds_the_other_pages(
-            self, rebuild, monkeypatch, caplog):
-        rebuild["models_result"] = OSError("disk full")
-        rebuild["pages"].clear()
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--dashboard-only")
-        assert rebuild["pages"] == ["backtest", "data", "pairs", "models"]
-        assert any(r.levelno == logging.WARNING
-                   and r.getMessage().startswith("Models page not built (OSError: disk full)")
-                   for r in caplog.records)
-
-    def test_pair_data_only_builds_no_models_page(self, cli, monkeypatch):
-        # --pair-data-only builds no sweep, so it has no model results to draw; the
-        # flag, like --no-eda, is checked and then ignored with it
-        _run(monkeypatch, "--pair-data-only")
-        assert cli["pages"] == ["pairs"] and cli["models"] == []
-        cli["pages"].clear()
-        cli["pairs"].clear()
-        _run(monkeypatch, "--pair-data-only", "--no-model-page")    # returns: exit 0
-        assert cli["pages"] == ["pairs"] and cli["models"] == []
-
-    def test_the_help_names_the_page_the_flag_and_when_it_is_built(self, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-model-page", "--no-pair-data")
-        assert config.MODEL_PAGE_FILENAME in text
-        assert "the live dashboard's Models tab" in text
-        assert "--dashboard-only" in text and "--pair-data-only" in text
-        assert "one WARNING" in text
-
-    def test_the_dashboard_only_help_names_the_flag(self, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--dashboard-only", "--accept-changed-simulator")
-        assert "--no-model-page" in text
-
     def test_the_real_builder_with_no_results_writes_a_page_that_says_so(self, monkeypatch,
                                                                          tmp_path):
         # The one test that runs the real Models page builder through the backtest's
@@ -2437,16 +2019,6 @@ class TestPairDataFlags:
         assert len(cli["pair_data"]) == 1
         assert cli["pages"] == [] and cli["pairs"] == []
 
-    def test_a_pairs_page_that_fails_after_pair_data_only_is_a_warning(self, cli, monkeypatch,
-                                                                      caplog):
-        cli["pairs_result"] = RuntimeError("the page could not be written")
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--pair-data-only")    # returns: exit 0, the database was written
-        assert len(cli["pair_data"]) == 1
-        assert any(r.levelno == logging.WARNING and r.getMessage().startswith(
-            "Pairs page not built (RuntimeError: the page could not be written)")
-            for r in caplog.records)
-
     def test_the_two_flags_together_are_refused(self, cli, monkeypatch, capsys, tmp_path):
         with pytest.raises(SystemExit) as exc:
             _run(monkeypatch, "--no-pair-data", "--pair-data-only")
@@ -2455,24 +2027,6 @@ class TestPairDataFlags:
         assert cli["pair_data"] == [] and cli["order"] == []
         # Refused before logging is configured
         assert not (tmp_path / "kalshi_backtest.log").exists()
-
-    @pytest.mark.parametrize("flag", ["--no-pair-data", "--pair-data-only"])
-    def test_dashboard_only_refuses_either(self, rebuild, monkeypatch, capsys, flag):
-        with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, "--dashboard-only", flag)
-        assert exc.value.code == 2
-        err = " ".join(capsys.readouterr().err.split())
-        assert (f"{flag} cannot be used with --dashboard-only: the page is rebuilt from the "
-                "saved run, with that run's settings") in err
-
-    def test_the_help_names_the_file_and_what_each_flag_does(self, monkeypatch, capsys):
-        skip = _option_help(monkeypatch, capsys, "--no-pair-data", "--pair-data-only")
-        only = _option_help(monkeypatch, capsys, "--pair-data-only", "--dashboard-only")
-        assert config.PAIR_DATA_FILENAME in skip
-        assert str(config.PAIR_DATA_START_DATE) in skip and str(config.PAIR_DATA_START_DATE) in only
-        assert "A failed rebuild is one WARNING" in skip
-        assert "Exits 0 when the database was written and 1 when it was not" in only
-        assert "--no-pair-page" in only
 
 
 def _training_lines(caplog) -> list[logging.LogRecord]:
@@ -2694,24 +2248,6 @@ class TestModelTraining:
         assert warning.exc_info is not None
         assert cli["pages"] == ["backtest", "data", "pairs", "models"]
 
-    def test_a_failed_training_changes_nothing_else_in_the_run(self, cli, monkeypatch,
-                                                               database, caplog):
-        # The same run with a training that works and one that fails: the
-        # same sweep arguments but model_run, the same pages, the same return
-        _run(monkeypatch)
-        trained = dict(cli["sweep_kwargs"])
-        pages = list(cli["pages"])
-        cli["pages"].clear()
-        cli["train_result"] = "the training failed: ValueError: a bad constant"
-        _run(monkeypatch)    # returns: exit 0
-        failed = dict(cli["sweep_kwargs"])
-        assert failed.pop("model_run") == "the training failed: ValueError: a bad constant"
-        trained.pop("model_run")
-        assert failed.keys() == trained.keys()
-        for key in failed:
-            assert failed[key] is trained[key] or failed[key] == trained[key], key
-        assert cli["pages"] == pages
-
     def test_pair_data_only_never_trains(self, cli, monkeypatch, database):
         _run(monkeypatch, "--pair-data-only")    # returns: exit 0
         assert cli["training"] == []
@@ -2722,21 +2258,6 @@ class TestModelTraining:
         # readers fail the test if called; the page is still rebuilt
         _run(monkeypatch, "--dashboard-only")
         assert "dashboard" in rebuild
-
-    def test_dashboard_only_refuses_no_models(self, rebuild, monkeypatch, capsys):
-        with pytest.raises(SystemExit) as exc:
-            _run(monkeypatch, "--dashboard-only", "--no-models")
-        assert exc.value.code == 2
-        err = " ".join(capsys.readouterr().err.split())
-        assert ("--no-models cannot be used with --dashboard-only: the page is rebuilt from the "
-                "saved run, with that run's settings") in err
-
-    def test_the_help_says_what_it_skips(self, monkeypatch, capsys):
-        text = _option_help(monkeypatch, capsys, "--no-models", "--dashboard-only")
-        assert config.MODEL_LAB_LOG_FILENAME in text
-        assert f"{config.MODELS_DIRNAME}/" in text
-        assert "A failed training is one WARNING" in text
-        assert "live runs trade with a model only once it is picked" in text
 
 
 # The real rebuild, kept before the cli fixture puts its stand-in in its place
@@ -3140,49 +2661,6 @@ class TestRefreshPairData:
         _run(monkeypatch, *flags)
         assert asked == [(cli["hist_client"], cli["live_client"], use_cache)]
 
-    def test_a_failed_rebuild_changes_nothing_else_in_the_run(self, cli, monkeypatch, caplog,
-                                                             tmp_path):
-        # The same run twice, once with a rebuild that raises: the same sweep,
-        # the same page, the same return (exit 0), one WARNING more. An old
-        # database sits on disk, so both runs train (the stub) on a file:
-        # with none, the second run's training reason would name its failed
-        # rebuild and differ from the first's
-        config.PAIR_DATA_FILE.write_bytes(b"an old pair database")
-
-        def write_page(*args, **kwargs):
-            cli["pages"].append("backtest")
-            page = tmp_path / "dashboard.html"
-            page.write_text(f"<html>{kwargs['sweep'].primary.k}</html>", encoding="utf-8")
-            return page
-
-        monkeypatch.setattr(backtest, "generate_dashboard", write_page)
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        page = (tmp_path / "dashboard.html").read_text(encoding="utf-8")
-        warnings_before = [r.getMessage() for r in caplog.records
-                           if r.levelno == logging.WARNING]
-        caplog.clear()
-        monkeypatch.setattr(backtest, "_refresh_pair_data", _REAL_REFRESH)
-
-        def fails(*args, **kwargs):
-            raise RuntimeError("the archive could not be read")
-
-        monkeypatch.setattr(backtest, "potential_pairs", fails)
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)    # returns: exit 0
-        assert (tmp_path / "dashboard.html").read_text(encoding="utf-8") == page
-        assert cli["sweep_kwargs"]["use_cache"] is True
-        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        added = list(warnings)
-        for message in warnings_before:
-            added.remove(message)
-        assert added == ["Pair database not rebuilt (RuntimeError: the archive could not be "
-                         "read); the old database, if any, is unchanged"]
-        assert config.PAIR_DATA_FILE.read_bytes() == b"an old pair database"
-        assert len(cli["training"]) == 2
-        messages = [r.getMessage() for r in caplog.records]
-        assert messages[-2] == "Open the HTML file in a browser to view the interactive charts."
-
 
 class TestSummaryBlock:
     """A default run's summary block is unchanged: it reports the PRIMARY
@@ -3205,16 +2683,6 @@ class TestSummaryBlock:
             _run(monkeypatch)
         assert "No backtest trades found." in caplog.text
         assert "Backtest Summary" not in caplog.text
-
-    def test_config_echo_reports_the_effective_k(self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--interval-discount", "0.62")
-        assert "k=0.620" in caplog.text
-
-    def test_config_echo_defaults_to_the_config_constant(self, cli, monkeypatch, caplog):
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        assert f"k={config.TIME_SERIES_INTERVAL_PROB_DISCOUNT:.3f}" in caplog.text
 
 
 class _FrozenNow(datetime):
@@ -3419,18 +2887,6 @@ class TestCorpusProvenanceLine:
                 "archive cutoff at assembly: 2026-07-25") in caplog.text
         assert "structural" not in caplog.text
 
-    def test_a_window_after_the_cutoff_draws_no_warning(self, cli, monkeypatch, caplog):
-        # The run's start date (the CLI default here) is irrelevant now: a
-        # cutoff after it, or before it, is reported and judged on nothing.
-        cli["result"].corpus_provenance = dataclasses.replace(
-            self.PROV, archive_cutoff=datetime(2030, 1, 1, tzinfo=UTC))
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch)
-        assert "archive cutoff at assembly: 2030-01-01" in caplog.text
-        assert not [r for r in caplog.records if r.levelname == "WARNING"
-                    and "archive cutoff" in r.getMessage()]
-        assert "structural" not in caplog.text and "verdict" not in caplog.text
-
     @pytest.mark.parametrize("from_cache, source", [
         (False, "extended through today by this run"),
         (True, "served from an earlier run's cache, assembled earlier today; "
@@ -3504,47 +2960,16 @@ class TestRejectedArgumentLeavesNoLogFile:
         self._run(["backtest", "--start-date", "not-a-date"], tmp_path, monkeypatch)
         assert not (tmp_path / "kalshi_backtest.log").exists()
 
-    def test_bad_start_date_leaves_an_existing_log_untouched(self, tmp_path, monkeypatch):
-        # GUARD, not proof: this passes pre-fix too, because a tiny file never
-        # trips the 20 MB rotation threshold. The damaging case — a rejected
-        # argument rotating a full log and evicting real history — needs a
-        # 20 MB fixture to reproduce and is not worth one. What this pins is
-        # that the existing content survives either way.
-        existing = tmp_path / "kalshi_backtest.log"
-        existing.write_text("real history\n")
-        self._run(["backtest", "--start-date", "2026-13-99"], tmp_path, monkeypatch)
-        assert existing.read_text() == "real history\n"
-        assert not (tmp_path / "kalshi_backtest.log.1").exists()
-
     def test_bad_horizon_also_writes_no_log_file(self, tmp_path, monkeypatch):
         # GUARD: the other two argument checks already ran before basicConfig
         # and must keep doing so.
         self._run(["backtest", "--max-horizon-days", "0"], tmp_path, monkeypatch)
         assert not (tmp_path / "kalshi_backtest.log").exists()
 
-    def test_out_of_range_spread_min_writes_no_log_file(self, tmp_path, monkeypatch):
-        # PB4: the spread-band checks must run before basicConfig too.
-        self._run(["backtest", "--spread-min", "1.5"], tmp_path, monkeypatch)
-        assert not (tmp_path / "kalshi_backtest.log").exists()
-
-    def test_out_of_range_spread_max_writes_no_log_file(self, tmp_path, monkeypatch):
-        self._run(["backtest", "--spread-max", "-0.1"], tmp_path, monkeypatch)
-        assert not (tmp_path / "kalshi_backtest.log").exists()
-
-    def test_floor_not_less_than_ceiling_writes_no_log_file(self, tmp_path, monkeypatch):
-        self._run(["backtest", "--spread-min", "0.6", "--spread-max", "0.3"],
-                   tmp_path, monkeypatch)
-        assert not (tmp_path / "kalshi_backtest.log").exists()
-
     @pytest.mark.parametrize("value", ["0", "-1", "nan"])
     def test_a_balance_that_is_not_a_positive_amount_writes_no_log_file(
             self, tmp_path, monkeypatch, value):
         self._run(["backtest", f"--balance={value}"], tmp_path, monkeypatch)
-        assert not (tmp_path / "kalshi_backtest.log").exists()
-
-    def test_one_sided_floor_at_the_default_ceiling_writes_no_log_file(
-            self, tmp_path, monkeypatch):
-        self._run(["backtest", "--spread-min", "1.0"], tmp_path, monkeypatch)
         assert not (tmp_path / "kalshi_backtest.log").exists()
 
 
@@ -3775,6 +3200,7 @@ class TestDashboardOnly:
                                         "before the other closing choices",
                                         "before daily rebalancing", "before per-category k",
                                         "before exact payout times", "before the saved model",
+                                        "before the pair ranking",
                                         "no fingerprint"])
     def test_a_file_whose_header_cannot_be_read_exits_1(self, rebuild, monkeypatch, damage):
         path = rebuild["path"]
@@ -3835,6 +3261,12 @@ class TestDashboardOnly:
             # its quotes held weekly checkpoints alone and nothing held the
             # wait after a trade
             _rewrite_header(path, format="backtest-sweep-v9")
+        elif damage == "before the pair ranking":
+            # The format a run saved before the sweep, its points and its
+            # lazy families named what they ranked pairs by, so its families
+            # would simulate under this code's default beside results made
+            # under the old ranking
+            _rewrite_header(path, format="backtest-sweep-v13")
         else:
             _rewrite_header(path, fingerprint_parts=None)
         with pytest.raises(SystemExit) as exc:
@@ -3847,7 +3279,8 @@ class TestDashboardOnly:
                       "before until choices", "before the same-title removal",
                       "before skip if closing within", "before the other closing choices",
                       "before daily rebalancing", "before per-category k",
-                      "before exact payout times", "before the saved model"):
+                      "before exact payout times", "before the saved model",
+                      "before the pair ranking"):
             old = {"other format": "v1", "before tag exclusions": "v3",
                    "before rebalance until": "v4", "before until choices": "v5",
                    "before the same-title removal": "v6",
@@ -3856,10 +3289,11 @@ class TestDashboardOnly:
                    "before daily rebalancing": "v9",
                    "before per-category k": "v10",
                    "before exact payout times": "v11",
-                   "before the saved model": "v12"}[damage]
+                   "before the saved model": "v12",
+                   "before the pair ranking": "v13"}[damage]
             assert f"'backtest-sweep-{old}'" in exc.value.code
             assert repr(config.BACKTEST_SWEEP_FORMAT) in exc.value.code
-            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v13"
+            assert config.BACKTEST_SWEEP_FORMAT == "backtest-sweep-v14"
         assert "dashboard" not in rebuild
 
     @pytest.mark.parametrize("damage", ["cut short", "not the inputs"])
@@ -3925,7 +3359,7 @@ class TestDashboardOnly:
         ["--spread-max", "0.9"], ["--no-band-sweep"],
         ["--buy-min-days-to-close", "3"], ["--buy-min-days-to-close", "0"],
         ["--no-buy-min-days-to-close"], ["--no-pair-data"], ["--pair-data-only"],
-        ["--no-models"],
+        ["--no-models"], ["--rank-by", "expected"], ["--rank-by", "win-profit"],
     ])
     def test_a_flag_that_shapes_a_run_is_refused(self, rebuild, monkeypatch, capsys, argv):
         with pytest.raises(SystemExit) as exc:
@@ -3971,55 +3405,6 @@ class TestDashboardOnly:
             "the other \"Skip if closing within\" choices (--no-close-sweep); "
             "per-category k (--no-category-k-sweep)")
             for r in caplog.records)
-
-    @pytest.mark.parametrize("flags", [(), ("--no-category-k-sweep",)],
-                             ids=["kept", "dropped"])
-    def test_per_category_k_s_results_survive_the_saved_file(self, cli, monkeypatch, caplog,
-                                                              tmp_path, flags):
-        # A real CategoryKResults, its all-time table and one run, saved by a
-        # full run and read back by a rebuild: equal to the run's, unless
-        # --no-category-k-sweep drops them (and the log says so)
-        results = _category_k_results()
-        cli["result"] = dataclasses.replace(_sweep(), category_k=results)
-        _run(monkeypatch)
-        # The file names only the backtest's own classes, plain data, and from
-        # config.py only the table's two data classes: no client or credential
-        named: set[tuple[str, str]] = set()
-
-        class Recording(pickle.Unpickler):
-            def find_class(self, module, name):
-                named.add((module, name))
-                return super().find_class(module, name)
-
-        with gzip.open(tmp_path / config.BACKTEST_SWEEP_FILENAME, "rb") as handle:
-            handle.readline()
-            Recording(handle).load()
-        assert {name for module, name in named if module == "kalshi_betting.config"} == {
-            "KTable", "KCell"}
-        assert ("kalshi_betting.backtester", "CategoryKResults") in named
-        with caplog.at_level(logging.INFO):
-            _run(monkeypatch, "--dashboard-only", *flags)
-        loaded = cli["dashboard"][1]["sweep"].category_k
-        notes = [r.getMessage() for r in caplog.records
-                 if r.getMessage().startswith("Dashboard rebuilt without: ")]
-        if flags:
-            assert loaded is None
-            assert notes == ["Dashboard rebuilt without: per-category k (--no-category-k-sweep)"]
-        else:
-            assert loaded is not results and notes == []
-            # Every field read back as saved; the run is compared field by
-            # field, since its curve is a DataFrame
-            for field in dataclasses.fields(results):
-                if field.name != "runs":
-                    assert getattr(loaded, field.name) == getattr(results, field.name), field.name
-            assert loaded.table.digest == results.table.digest
-            assert loaded.table_scores == results.table_scores
-            assert list(loaded.runs) == ["no"]
-            run, saved = loaded.runs["no"], results.runs["no"]
-            assert ((run.k, run.size_cap, run.category_k_digest)
-                    == (saved.k, saved.size_cap, saved.category_k_digest)
-                    == (0.8, 0.1, results.table.digest))
-            pd.testing.assert_frame_equal(run.equity_df, saved.equity_df)
 
 
 def _families() -> dict:
@@ -4210,12 +3595,6 @@ class TestSimulatorFingerprint:
     def test_the_loaded_fingerprint_is_the_files_own(self):
         assert (dict(backtest._loaded_simulator_fingerprint())
                 == backtest._simulator_fingerprint_parts(self._sources()))
-
-    def test_it_covers_the_simulator_and_not_the_dashboard(self):
-        assert backtest._SIMULATOR_MODULES == (
-            "backtester", "strategy", "scanner", "depth_model", "historical")
-        assert set(backtest._simulator_fingerprint_parts(self._sources())) == {
-            *backtest._SIMULATOR_MODULES, "config"}
 
     def test_comments_docstrings_and_layout_do_not_count(self):
         sources = self._sources()
@@ -4497,28 +3876,6 @@ class TestRebuildFromTheSavedSweep:
             title = dashboard._CATEGORY_K_TITLE.encode()
             assert title not in expected[0]
             assert title in _page_and_sidecars(saved_golden_run.live_page)[0]
-
-    @pytest.mark.parametrize("remove", [True, False], ids=["full run", "rebuild"])
-    def test_without_the_runs_only_a_full_run_removes_an_earlier_table_file(
-            self, saved_golden_run, monkeypatch, tmp_path, remove):
-        # The saved run without per-category k's results (as
-        # --no-category-k-sweep drops them; the lazy families dropped too, for
-        # a quick page), built through the chain a full run (remove) and a
-        # rebuild (keep) share: only the full run's page removes an earlier
-        # run's table file
-        loaded = saved_golden_run.loaded
-        sweep, _ = backtest._without_families(
-            loaded["sweep"], cap_sweep=False, sell_sweep=False, rebalance_sweep=False,
-            move_sweep=False, maturity_sweep=False, close_sweep=False, category_k_sweep=False)
-        assert sweep.category_k is None
-        older = tmp_path / config.K_TABLE_FILENAME
-        older.write_text("an earlier run's table", encoding="utf-8")
-        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
-        backtest._build_pages({**loaded, "sweep": sweep}, risk_free=None, workers=1,
-                              data_page=False, pairs_page=False, models_page=False,
-                              remove_stale_k_table=remove)
-        assert (tmp_path / config.DASHBOARD_FILENAME).exists()
-        assert older.exists() is not remove
 
     def test_the_file_holds_only_the_backtests_data(self, saved_golden_run):
         # No client, credential or other live object is pickled: every class

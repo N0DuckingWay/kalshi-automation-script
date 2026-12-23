@@ -10,7 +10,7 @@ Purpose:
     --no-same-event-ladders, --scheduled-close / --no-scheduled-close,
     --stale-quote-hours / --no-stale-quote-check,
     --max-volume-share / --no-volume-cap,
-    --buy-min-days-to-close / --no-buy-min-days-to-close,
+    --buy-min-days-to-close / --no-buy-min-days-to-close, --rank-by,
     --spread-min, --spread-max, --no-band-sweep,
     --no-cap-sweep, --no-sell-sweep, --no-rebalance-sweep,
     --no-move-sweep, --no-maturity-sweep, --no-wait-sweep, --no-close-sweep,
@@ -437,7 +437,7 @@ Notes:
     run (_RUN_ONLY_FLAGS: --start-date, --balance, --no-cache,
     --max-horizon-days, --interval-discount, --no-sweep, the ladder flags,
     the scheduled-close, stale-quote, volume-cap and "Skip if closing
-    within" flags, --spread-min/--spread-max, --no-band-sweep,
+    within" flags, --rank-by, --spread-min/--spread-max, --no-band-sweep,
     --no-pair-data, --pair-data-only and --no-models) are refused with it;
     the other --no-*-sweep flags drop their lazy family (or, for
     --no-category-k-sweep, per-category k's results) from the loaded sweep
@@ -512,6 +512,8 @@ from .config import (
     PAIR_DATA_START_DATE,
     PRICE_EPSILON,
     PROJECT_ROOT,
+    RANK_BY_CHOICES,
+    RANK_BY_DEFAULT,
     SHORT_DEADLINE_GAP_DAYS,
     TIME_SERIES_INTERVAL_PROB_DISCOUNT,
     TIME_SERIES_SAME_EVENT_LADDERS,
@@ -1234,7 +1236,7 @@ _RUN_ONLY_FLAGS = (
     ("max_volume_share", "--max-volume-share"),
     ("no_volume_cap", "--no-volume-cap"),
     ("buy_min_days_to_close", "--buy-min-days-to-close"),
-    ("no_buy_min_days_to_close", "--no-buy-min-days-to-close"),
+    ("no_buy_min_days_to_close", "--no-buy-min-days-to-close"), ("rank_by", "--rank-by"),
     ("spread_min", "--spread-min"), ("spread_max", "--spread-max"),
     ("no_band_sweep", "--no-band-sweep"),
     ("no_pair_data", "--no-pair-data"), ("pair_data_only", "--pair-data-only"),
@@ -2176,6 +2178,17 @@ def _build_parser() -> argparse.ArgumentParser:
              "this backtest only — the live sizer reads the saved live defaults' k "
              "unless main.py's own --interval-discount overrides it for one live run.",
     )
+    # None is the "not given" sentinel (main() fills in config's default), so
+    # --dashboard-only can refuse the flag whichever choice it names
+    parser.add_argument(
+        "--rank-by", choices=RANK_BY_CHOICES, default=None,
+        help="What each day's candidate pairs are ranked by, best first, while the cash "
+             "and the ladders last: expected, the profit a pair is expected to make on "
+             "the money it puts at risk, per 30 days, or win-profit, the profit it makes "
+             "if it wins, per 30 days, which leaves out how likely it is to win. Every "
+             f"simulation of the run uses it (default: {RANK_BY_DEFAULT}). Affects the "
+             "backtest only",
+    )
     parser.add_argument(
         "--no-sweep", action="store_true",
         help="Skip the k sweep; with the band sweep on, each band is "
@@ -2502,7 +2515,7 @@ def main() -> None:
     --same-event-ladders / --no-same-event-ladders, --scheduled-close /
     --no-scheduled-close, --stale-quote-hours / --no-stale-quote-check,
     --max-volume-share / --no-volume-cap, --buy-min-days-to-close /
-    --no-buy-min-days-to-close, --spread-min,
+    --no-buy-min-days-to-close, --rank-by, --spread-min,
     --spread-max, --no-band-sweep, --no-cap-sweep, --no-sell-sweep,
     --no-rebalance-sweep, --no-move-sweep, --no-maturity-sweep, --no-wait-sweep,
     --no-close-sweep, --no-category-k-sweep, --workers (or --sell-workers), --no-eda,
@@ -2811,7 +2824,7 @@ def main() -> None:
         "Backtest config: start=%s | balance=$%.2f | cache=%s | scheduled close=%s "
         "| k=%.3f | stale quotes=%s | volume cap=%s | ladders=%s | spread band=%g-%g "
         "| skip if closing within=%s | band sweep=%s | cap sweep=%s "
-        "| sell sweep=%s | rebalance sweep=%s | live rule=%s | fills=%s",
+        "| sell sweep=%s | rebalance sweep=%s | live rule=%s | rank by=%s | fills=%s",
         start_date, start.dollars, "on" if use_cache else "off", scheduled_echo,
         effective_k, stale_echo, volume_echo, ladders_echo, echo_floor, echo_ceiling,
         skip_echo, "on" if band_sweep else "off", "on" if cap_sweep else "off",
@@ -2819,7 +2832,7 @@ def main() -> None:
         # A default run reads "on"; the family without its minimum price
         # movements, its "Rebalance until" choices or its other waits says so
         _rebalance_echo(rebalance_sweep, move_sweep, maturity_sweep, wait_sweep),
-        live_rule_echo, _fills_echo(depth_model),
+        live_rule_echo, args.rank_by or RANK_BY_DEFAULT, _fills_echo(depth_model),
     )
     # Warn on a ceiling that empties a tier. config.time_series_spread_band's
     # docstring asks a caller taking an operator-typed ceiling to warn when it
@@ -2962,6 +2975,12 @@ def main() -> None:
             # The training run (or why there is none; None with --no-models): the
             # Models page's replays of each trained model and the saved settings
             model_run=model_run,
+            # What every simulation ranks each day's candidate pairs by
+            rank_by=args.rank_by or RANK_BY_DEFAULT,
+            # The saved live settings replayed under both rankings (simulated now)
+            compare_rankings=True,
+            # K by days measured under them and compared with their k (simulated now)
+            measure_k_by_days=True,
         )  # returns BacktestSweep — primary point, one point per swept k and the calibration, plus the band-sweep payload (scenarios, calibrations_by_band) and the tier-floors-off family (tier_off_scenarios, tier_off_calibrations_by_band) unless --no-band-sweep, the lazy size-cap sweeps (cap_sweep, and tier_off_cap_sweep with the band sweep) unless --no-cap-sweep, the lazy sell and Rebalance families (sell_sweep, rebalance_sweep) unless --no-sell-sweep / --no-rebalance-sweep, the lazy other "Skip if closing within" choices (close_sweep) unless --no-close-sweep, and per-category k's results (category_k) unless --no-category-k-sweep or no table could be built, and the Models page's results (models) unless --no-models
     # What the dashboard is handed, saved before the page is built, so
     # --dashboard-only can rebuild the page (or finish a build that stopped)

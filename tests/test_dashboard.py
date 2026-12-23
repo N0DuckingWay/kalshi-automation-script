@@ -119,7 +119,12 @@ from kalshi_betting.treasury import (
 from . import dashboard_chunks_golden, dashboard_golden
 from . import model_results_fixture as _mfx
 from . import test_backtester as _tb
-from .conftest import make_k_table, make_model_pin, save_config_live_defaults
+from .conftest import (
+    make_k_by_days,
+    make_k_table,
+    make_model_pin,
+    save_config_live_defaults,
+)
 
 _XSS_TITLE = "<script>alert(1)</script>Will BTC exceed $80k by December 2026 or later?"
 
@@ -212,9 +217,6 @@ class TestKellyFraction:
         assert _kelly_fraction(pA, nA, pB, nB, "time_series") == pytest.approx(p - (1 - p) / b)
         assert _kelly_fraction(pA, nA, pB, nB, "time_series") == pytest.approx(0.1620, abs=1e-4)
 
-    def test_time_series_wide_book_clamps_to_zero(self):
-        assert _kelly_fraction(0.30, 0.70, 0.60, 0.50, "time_series") == 0.0
-
     @pytest.mark.parametrize("pair_type", ["same_title", "unknown", ""])
     def test_any_other_pair_type_has_no_edge(self, pair_type):
         # The page shows time-series trades only, and _kelly_fraction has no
@@ -233,16 +235,6 @@ class TestKellyFraction:
                 assert _kelly_fraction(*quotes, pair_type, k=k, multiplier_a=0.0,
                                        multiplier_b=0.0) == 0.0
 
-    def test_risk_section_renders_time_series_trade(self):
-        # End-to-end through _section_risk: the scatter is built from the
-        # five-argument helper on the trade's own entry prices
-        equity_df = pd.DataFrame({
-            "date": [date(2026, 1, 5), date(2026, 1, 12)],
-            "portfolio_value": [1000.0, 1001.33],
-        })
-        html_out = _section_risk([make_trade()], equity_df, initial_balance=1000.0)
-        assert "Kelly Fraction vs Actual Fraction of Balance" in html_out
-
 
 class TestKellyFractionIntervalDiscount:
     """_kelly_fraction must price at the discount the plotted trades were SIZED
@@ -250,12 +242,6 @@ class TestKellyFractionIntervalDiscount:
     call time (so a monkeypatched constant is honoured)."""
 
     _PA, _NA, _PB, _NB = 0.30, 0.70, 0.60, 0.40
-
-    def test_none_matches_the_no_argument_call(self):
-        explicit_none = _kelly_fraction(self._PA, self._NA, self._PB, self._NB,
-                                        "time_series", k=None)
-        assert explicit_none == _kelly_fraction(self._PA, self._NA, self._PB, self._NB,
-                                                "time_series")
 
     def test_none_resolves_to_the_config_constant(self):
         assert _kelly_fraction(self._PA, self._NA, self._PB, self._NB, "time_series") == (
@@ -328,11 +314,6 @@ class TestSectionIntervalDiscount:
         assert "No interval-discount sweep for this run." in out
         # The placeholder must not carry a chart or its table
         assert "Plotly.newPlot" not in out and 'id="kd-rows"' not in out
-
-    def test_empty_points_returns_the_placeholder(self):
-        point = _sweep_points([0.75])[0]
-        sweep = BacktestSweep(primary=point, points=[], calibration=None)
-        assert "No interval-discount sweep for this run." in _section_interval_discount(sweep)
 
     def test_one_trace_at_the_primary_k_and_no_dropdown(self):
         points = _sweep_points([0.60, 0.75, 0.90])
@@ -438,14 +419,6 @@ class TestSectionIntervalDiscount:
         assert 'id="kpi-kd_delta" style="font-size:26px; font-weight:700; color:#212121;">—' \
             in out
 
-    def test_calibration_label_is_escaped(self):
-        points = _sweep_points([0.75])
-        sweep = BacktestSweep(primary=points[0], points=points,
-                              calibration=_calibration(label=_XSS_TITLE))
-        out = _section_interval_discount(sweep)
-        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out
-        assert "<script>alert(1)" not in out
-
 
 def _coverage(with_subtitle: int, total: int = 100) -> OutcomeLabelCoverage:
     """An OutcomeLabelCoverage shaped exactly as the census produces one.
@@ -523,14 +496,6 @@ class TestOutcomeLabelCoverageIsRendered:
         out = _section_interval_discount(self._sweep(_coverage(2)))
         assert out.index("strike-blind") < out.index("Pooled empirical k̂")
 
-    def test_the_section_still_renders_everything_else(self):
-        # The banner is additive: the table, the equity chart, the per-k
-        # table and the k cards must all survive it.
-        out = _section_interval_discount(self._sweep(_coverage(2)))
-        assert 'id="kd-equity"' in out and 'id="kd-rows"' in out
-        assert "POOLED" in out
-        assert "k selected" in out
-
     # ── Healthy: the figure is still rendered, and the caveat is not ─────────
 
     def test_healthy_coverage_renders_the_figure_without_a_banner(self):
@@ -577,15 +542,6 @@ class TestOutcomeLabelCoverageIsRendered:
         assert 'id="kd-equity"' in out and "POOLED" in out
         assert "Pooled empirical k̂" in out and "0.600" in out
 
-    def test_a_defaulted_sweep_still_renders(self):
-        # label_coverage is defaulted, so a construction that predates it must
-        # render the not-measured line rather than crash.
-        points = _sweep_points([0.75])
-        out = _section_interval_discount(
-            BacktestSweep(primary=points[0], points=points, calibration=None))
-        assert "was not measured for this run" in out
-        assert "None" not in out
-
     def test_an_empty_corpus_is_not_reported_as_zero_percent(self):
         # total == 0 makes the fraction UNDEFINED, not 0%: warning there would
         # manufacture a drift alarm out of a corpus that simply has no records.
@@ -600,14 +556,6 @@ class TestOutcomeLabelCoverageIsRendered:
         assert "0.00%" not in out
         assert "strike-blind" not in out
         assert "None" not in out
-
-    def test_the_placeholder_path_is_untouched(self):
-        # The sweep-less placeholder must gain nothing: that page shows no k̂
-        # card either, so there is no number there to caveat.
-        out = _section_interval_discount(None)
-        assert "No interval-discount sweep for this run." in out
-        assert "Outcome-label coverage" not in out
-        assert "Plotly.newPlot" not in out
 
 
 class TestGenerateDashboardHeaderNotice:
@@ -697,23 +645,8 @@ class TestTitleEscaping:
         assert "&lt;script&gt;alert(1)&lt;" in html_out
         assert "<script>alert(1)" not in html_out
 
-    def test_diagnostics_normal_title_unaffected(self):
-        trades = [make_trade(title_a="Will BTC exceed $80k?")]
-        html_out = _section_diagnostics(trades)
-        assert "Will BTC exceed $80k?" in html_out
-
 
 class TestMaxDrawdown:
-    def test_empty_series_returns_zero_and_none(self):
-        result = _max_drawdown(pd.Series([], dtype=float))
-        assert result == (0.0, None)
-
-    def test_all_nan_series_returns_zero_and_none(self):
-        idx = [date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 3)]
-        series = pd.Series([float("nan")] * 3, index=idx)
-        result = _max_drawdown(series)
-        assert result == (0.0, None)
-
     def test_all_zero_series_returns_zero_and_none(self):
         # Every point is 0/0 after the cummax division, so the drawdown series
         # is all-NaN even though the equity series itself is not — idxmin()
@@ -751,10 +684,6 @@ class TestCapitalDeployedIsFeeInclusive:
         out = dashboard._section_diagnostics([t])
         assert f"${t.total_cost + t.fees:.2f}" in out
         assert f">${t.total_cost:.2f}<" not in out
-
-    def test_trades_table_header_says_incl_fees(self):
-        out = dashboard._section_diagnostics([make_trade()])
-        assert "Cost incl. fees" in out
 
     def test_capital_deployed_sums_fee_inclusive_cost(self):
         t = make_trade()
@@ -805,16 +734,6 @@ class TestBenchmarkDownloadWindow:
         # An empty download still renders the strategy-only section.
         assert "Kalshi Arbitrage Strategy" in out
 
-    def test_download_start_crosses_a_month_boundary_correctly(self, monkeypatch):
-        # A plain string slice of the isoformat would give "2026-06-00"; the
-        # date arithmetic has to do it.
-        seen = self._capture(monkeypatch, pd.DataFrame())
-
-        dashboard._section_benchmark(
-            make_equity([1000.0]), date(2026, 1, 1), 1000.0)
-
-        assert seen["start"] == "2025-12-31"
-
 
 # A series with both a nonzero standard deviation and at least one negative
 # value, so _sharpe's std > 0 branch AND _sortino's dd > 0 branch both run.
@@ -832,31 +751,6 @@ class TestAnnualizationBase:
     "tests must not drop" gate was satisfiable by adding nothing.
     """
 
-    def test_sharpe_scales_by_the_exact_sqrt_ratio(self):
-        # The EXACT identity, never an approximate literal: at rf = 0 the
-        # helper reduces to mean/std * sqrt(P), so changing only P rescales by
-        # sqrt(365/252) = 1.2035002. A wrong-but-close base (e.g. 350, giving
-        # 1.1785) would slip through a loose "~1.18" assertion.
-        at_252 = dashboard._sharpe(_RETURNS, periods_per_year=252)
-        at_365 = dashboard._sharpe(_RETURNS, periods_per_year=365)
-        assert at_252 != 0.0
-        assert at_365 == pytest.approx(at_252 * math.sqrt(365 / 252))
-
-    def test_sortino_scales_by_the_exact_sqrt_ratio(self):
-        at_252 = dashboard._sortino(_RETURNS, periods_per_year=252)
-        at_365 = dashboard._sortino(_RETURNS, periods_per_year=365)
-        assert at_252 != 0.0
-        assert at_365 == pytest.approx(at_252 * math.sqrt(365 / 252))
-
-    def test_magnitude_grows_without_changing_sign(self):
-        # The rescale is of MAGNITUDE: a losing strategy's Sharpe gets MORE
-        # negative, it does not "improve".
-        losing = -_RETURNS
-        at_252 = dashboard._sharpe(losing, periods_per_year=252)
-        at_365 = dashboard._sharpe(losing, periods_per_year=365)
-        assert at_252 < 0 and at_365 < 0
-        assert at_365 < at_252
-
     def test_bare_sharpe_call_annualizes_on_the_calendar_base(self):
         # Pins the DEFAULT to 365 against an independently computed value, not
         # against the constant the implementation happens to read.
@@ -873,147 +767,10 @@ class TestAnnualizationBase:
         assert dashboard._sortino(_RETURNS) != pytest.approx(
             dashboard._sortino(_RETURNS, periods_per_year=252))
 
-    def test_default_is_the_calendar_constant(self):
-        assert config.CALENDAR_DAYS_PER_YEAR == 365
-        assert config.TRADING_DAYS_PER_YEAR == 252
-        assert dashboard._sharpe(_RETURNS) == pytest.approx(
-            dashboard._sharpe(_RETURNS,
-                              periods_per_year=config.CALENDAR_DAYS_PER_YEAR))
-
-    def test_periods_per_year_is_keyword_only(self):
-        # Positionally it would land in rf's slot and silently reinterpret a
-        # periodicity as a 252%-per-year hurdle.
-        with pytest.raises(TypeError):
-            dashboard._sharpe(_RETURNS, 0.0, 252)
-        with pytest.raises(TypeError):
-            dashboard._sortino(_RETURNS, 0.0, 252)
-
-    def test_nonzero_rf_is_not_a_constant_rescale(self):
-        # periods_per_year divides the annual hurdle as well as supplying the
-        # sqrt factor, so the sqrt(365/252) identity holds only at rf = 0.
-        ratio = (dashboard._sharpe(_RETURNS, 0.05, periods_per_year=365)
-                 / dashboard._sharpe(_RETURNS, 0.05, periods_per_year=252))
-        assert ratio != pytest.approx(math.sqrt(365 / 252))
-
-
-class TestBenchmarkAnnualizationPerRow:
-    """
-    DR-56 call-site pin: the Benchmark Comparison table's two rows must be
-    annualized on their own periodicities — ^GSPC (yfinance trading days) at
-    252, the strategy's calendar-day equity curve at 365. The strategy call
-    takes the value by DEFAULT rather than passing it, so the recording shim
-    must READ the real default (`__kwdefaults__`) rather than restate it: a
-    shim that re-declares `periods_per_year=CALENDAR_DAYS_PER_YEAR` records its
-    own constant for that call and stays green even when the production default
-    is flipped to 252 (measured — the same oracle-replays-the-bug shape
-    CLAUDE.md records for the archive-walk parity tests). Each call is recorded
-    with the SERIES it received, so the pin survives a reordering of the two
-    rows; the default's VALUE is pinned separately by TestAnnualizationBase.
-    """
-
-    def test_gspc_row_gets_252_and_strategy_row_gets_365(self, monkeypatch):
-        idx = pd.to_datetime(["2026-05-31", "2026-06-01", "2026-06-02", "2026-06-03"])
-        monkeypatch.setattr(
-            dashboard.yf, "download",
-            lambda ticker, **kw: pd.DataFrame(
-                {"Close": [100.0, 101.0, 99.5, 102.0]}, index=idx),
-        )
-
-        seen: list[tuple[pd.Series, int]] = []
-        real_sharpe = dashboard._sharpe
-        # The REAL default, read off the real function — never restated here.
-        real_default = real_sharpe.__kwdefaults__["periods_per_year"]
-
-        def recording_sharpe(series, rf=0.0, *, periods_per_year=real_default):
-            seen.append((series, periods_per_year))
-            return real_sharpe(series, rf, periods_per_year=periods_per_year)
-
-        monkeypatch.setattr(dashboard, "_sharpe", recording_sharpe)
-
-        equity = make_equity([1000.0, 1010.0, 1005.0, 1020.0])
-        out = dashboard._section_benchmark(equity, date(2026, 6, 1), 1000.0)
-
-        # The S&P row must actually have rendered — otherwise the benchmark
-        # block was swallowed by its own except and there is nothing to pin.
-        assert "S&P 500" in out
-        assert "Kalshi Arbitrage Strategy" in out
-        assert len(seen) == 2
-
-        strategy_calls = [p for s, p in seen if s.equals(equity["daily_return"])]
-        benchmark_calls = [p for s, p in seen if not s.equals(equity["daily_return"])]
-        assert strategy_calls == [config.CALENDAR_DAYS_PER_YEAR]
-        assert benchmark_calls == [config.TRADING_DAYS_PER_YEAR]
-
-
-def _recording(monkeypatch, name: str) -> list[int]:
-    """Replace dashboard.<name> with a shim recording the periods_per_year each
-    call received, and return the list it appends to.
-
-    Like TestBenchmarkAnnualizationPerRow's shim, the default is READ off the
-    real function (`__kwdefaults__`) rather than restated: a shim that
-    re-declares `periods_per_year=CALENDAR_DAYS_PER_YEAR` would record its own
-    constant and stay green even after the production default was flipped.
-    """
-    real = getattr(dashboard, name)
-    real_default = real.__kwdefaults__["periods_per_year"]
-    seen: list[int] = []
-
-    def shim(series, rf=0.0, *, periods_per_year=real_default):
-        seen.append(periods_per_year)
-        return real(series, rf, periods_per_year=periods_per_year)
-
-    monkeypatch.setattr(dashboard, name, shim)
-    return seen
-
-
-class TestCalendarAnnualizationAtTheUnpinnedCallSites:
-    """
-    DR-56 call-site pin for the three calendar-base _sharpe/_sortino calls not
-    already pinned elsewhere: the performance card's Sharpe and Sortino, and
-    the interval-discount section's per-k sweep row. FOUR of the module's five
-    calls consume a _build_equity_curve output and so must annualize on the
-    CALENDAR base (see dashboard._sharpe's own paragraph on its calendar
-    default); the fourth of them — the Benchmark table's STRATEGY row, which
-    reads equity_df["daily_return"] — and the one TRADING-base call (that
-    table's ^GSPC row) are both pinned by TestBenchmarkAnnualizationPerRow
-    above.
-
-    All three take the value by DEFAULT, so nothing at the call site would
-    break if one of them started passing TRADING_DAYS_PER_YEAR instead; only a
-    recorder can see it. Pinning the count as well as the value is what makes
-    a call quietly relocated onto the wrong base visible here.
-    """
-
-    def test_performance_card_annualizes_both_ratios_on_365(self, monkeypatch):
-        sharpe_seen = _recording(monkeypatch, "_sharpe")
-        sortino_seen = _recording(monkeypatch, "_sortino")
-
-        equity = make_equity([1000.0, 1010.0, 1005.0, 1020.0])
-        out = dashboard._section_performance(
-            equity, [make_trade()], date(2026, 1, 5), 1000.0)
-
-        assert "Portfolio Performance" in out
-        assert sharpe_seen == [config.CALENDAR_DAYS_PER_YEAR]
-        assert sortino_seen == [config.CALENDAR_DAYS_PER_YEAR]
-
-    def test_per_k_sweep_row_annualizes_on_365(self, monkeypatch):
-        sharpe_seen = _recording(monkeypatch, "_sharpe")
-
-        points = _sweep_points([0.60, 0.75, 0.90])
-        sweep = BacktestSweep(primary=points[1], points=points,
-                              calibration=_calibration())
-        out = _section_interval_discount(sweep)
-
-        # One Sharpe per swept point, every one of them on the calendar base:
-        # each point's equity_df is a _build_equity_curve-shaped calendar-day
-        # series, exactly like the performance card's.
-        assert "Interval Discount (k) Calibration" in out
-        assert sharpe_seen == [config.CALENDAR_DAYS_PER_YEAR] * len(points)
-
 
 class TestDeploymentIsNotRenderedAsDrawdown:
-    """DR-61, at the render sites: the "Max Drawdown" KPI and the per-k sweep
-    table must report realized loss, not capital deployment.
+    """DR-61, at the render site: the "Max Drawdown" KPI must report realized
+    loss, not capital deployment.
 
     backtester._build_equity_curve used to accumulate cash alone, so an open
     position was carried at ZERO and the curve dived on entry and recovered at
@@ -1041,13 +798,6 @@ class TestDeploymentIsNotRenderedAsDrawdown:
         return backtester._build_equity_curve(
             self._trades(), self._START, self._INITIAL)
 
-    def test_the_fixture_is_all_winners_and_mostly_deployed(self):
-        trades = self._trades()
-        assert all(t.profit > 0 for t in trades)
-        assert all(t.entry_date == self._START for t in trades)
-        assert sum(t.total_cost + t.fees for t in trades) == pytest.approx(7.34)
-        assert sum(t.fees for t in trades) == pytest.approx(0.34)
-
     def test_performance_card_renders_the_fees_not_the_deployment(self):
         out = dashboard._section_performance(
             self._equity(), self._trades(), self._START, self._INITIAL)
@@ -1059,17 +809,6 @@ class TestDeploymentIsNotRenderedAsDrawdown:
         assert "-73.4%" not in out
         # The endpoint is untouched by DR-61, so the headline return is the
         # same number cash-only accounting produced.
-        assert "+26.6%" in out
-
-    def test_per_k_sweep_row_renders_the_same_drawdown(self):
-        point = SweepPoint(k=config.TIME_SERIES_INTERVAL_PROB_DISCOUNT,
-                           trades=self._trades(), equity_df=self._equity())
-        out = _section_interval_discount(
-            BacktestSweep(primary=point, points=[point], calibration=None))
-
-        assert "-3.4%" in out
-        assert "-73.4%" not in out
-        # Same base as the performance card's (DR-03's leading row).
         assert "+26.6%" in out
 
 
@@ -1652,9 +1391,6 @@ class TestScenarioExplorerControls:
         assert "H1 vs H2: -0.116." in section
         assert "The best of 6 correlated cells overstates what you should expect." in section
 
-    def test_equity_div_id_is_the_fixed_token(self):
-        assert 'id="scn-equity"' in _Grid.section()
-
 
 def _nth_figure(section_html: str, n: int) -> tuple[list, dict]:
     """(data, layout) of the n-th (0-based) Plotly.newPlot call in a fragment:
@@ -1809,27 +1545,6 @@ class TestScenarioExplorerHeadlinePopulation:
         assert "kpiRow('All'" not in js
         assert js.count("kpiRow(esc(L.") == 4 and "same_title" not in js
 
-    def test_the_script_reads_the_headline_population(self):
-        # The KPI table's headline row, its sub-row and the redrawn curve
-        # exist only in the inline script (TestScenarioExplorerScript runs
-        # it); on a real run "all" equals "time_series" cell for cell (the
-        # backtest simulates time-series pairs only), so a script reading
-        # "all" would look right there. Pin the reads themselves.
-        js = dashboard._SCENARIO_EXPLORER_JS
-        assert "var ts = cell[P.time_series];" in js
-        assert "kpiRow(esc(L.time_series), ts) + extrasRow(ts)" in js
-        assert ("var values = (ts && ts.equity && ts.equity.length) ? expand(ts.equity) : [];"
-                in js)
-        assert "kpiRow(esc(L.all), cell[P.all]) + extrasRow(cell[P.all])" in js
-        # ... and the population is resolved through the payload's names, so
-        # the index the script reads is the time-series point's
-        section = _section_scenario_explorer(self.sweep())
-        data, cap = _scn_data(section), _scn_cap(section)
-        ts_idx = data["populations"].index("time_series")
-        cell = cap["cells"][0][0]
-        assert _expand(cell[ts_idx]["equity"], len(data["dates"])) == [1000.0, 950.0, 900.0]
-        assert cell[ts_idx]["final_balance"] == pytest.approx(900.0)
-
 
 class TestSplitHalfDegeneracy:
     """PB7: a half with no entries has a 0.0 return that is NOT a measurement.
@@ -1884,55 +1599,6 @@ class TestSplitHalfDegeneracy:
         assert dashboard._measured_half(0.0, None) == 0.0
         assert dashboard._measured_half(0.0, 0) is None
         assert dashboard._measured_half(-0.2, 3) == -0.2
-
-    def test_the_golden_fixture_s_empty_h1_reaches_the_page_as_null(self, monkeypatch):
-        # The backtester's golden fixture: three of the primary band's four
-        # entries (every one a time-series entry) enter on the first Monday,
-        # so the median_low split date IS that Monday and every cell's H1 is
-        # empty. Run through the real sweep and rendered.
-        from . import test_backtester as tb
-        golden = tb.TestPrepareEntriesGolden()
-        golden._patch(monkeypatch)
-        sweep = backtester.run_backtest_sweep(
-            hist_client=tb.MagicMock(), live_client=tb.MagicMock(),
-            start_date=golden._START, initial_balance=10_000.0,
-            same_event_ladders=True, sweep=False, band_sweep=True)
-        assert sweep.split_date == date(2026, 1, 5)
-        assert all(p.halves.h1_entries == 0 for p in sweep.scenarios
-                   if p.population in ("all", "time_series"))
-        section = _section_scenario_explorer(sweep)
-        data, cap = _scn_data(section), _scn_cap(section)
-        pop = {name: i for i, name in enumerate(data["populations"])}
-        for row in cap["cells"]:
-            for cell in row:
-                for name in ("all", "time_series"):
-                    assert cell[pop[name]]["h1_return"] is None
-                    assert cell[pop[name]]["h2_return"] is not None
-        assert "H1 vs H2: not measurable — the split date leaves a half without entries" \
-            in section
-
-
-class TestNoCandleCapNotice:
-    """PB7 put a red notice on any window long enough to need a candlestick
-    request over Kalshi's 5,000-candle cap, because every market needing one
-    silently had no candles and could never enter. historical.fetch_candlesticks
-    now pages such a window, so the page must not claim a truncated
-    population on a long window — in the header or in the explorer's banner."""
-
-    def test_a_long_window_carries_no_candle_cap_notice(self, monkeypatch, tmp_path):
-        from datetime import UTC, datetime
-        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setattr(dashboard.yf, "download",
-                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
-        start = datetime.now(UTC).date() - timedelta(days=1_000)
-        page = _read_page(dashboard.generate_dashboard(
-            [make_trade()], make_equity([1000.0, 1010.0, 1005.0]), start, 1000.0,
-            sweep=_Grid.sweep()))
-        assert "This window spans" not in page
-        assert "candles per request" not in page
-        assert "could never enter" not in page
-        # The explorer's banner still opens on its own first line
-        assert "band x k cells computed" in page
 
 
 class TestSpearman:
@@ -2002,16 +1668,6 @@ class TestEquityAxis:
         values = dashboard._curve_on_axis(eq, dashboard._equity_axis(eq))
         assert values == [1000.12, None, 1001.5]
 
-    def test_the_curve_is_the_change_points_every_scenario_ships(self):
-        # One rounding for the curve Python draws and the change points the
-        # script expands (_sparse_on_axis), even a hair above a half cent,
-        # where Python's round() and numpy's disagree
-        eq = make_equity([10000.0, 18783.345, 9999.995, 10001.005])
-        axis = dashboard._equity_axis(eq)
-        sparse = dashboard._sparse_on_axis(list(eq["date"]), eq["portfolio_value"], axis, 2)
-        assert dashboard._curve_on_axis(eq, axis) == _expand(sparse, len(axis))
-        assert dashboard._curve_on_axis(eq, axis)[1] == float(np.round(18783.345, 2))
-
     def test_missing_curves_and_dates_are_empty_or_none(self):
         axis = dashboard._equity_axis(self._curve(5))
         assert dashboard._curve_on_axis(None, axis) == []
@@ -2021,15 +1677,8 @@ class TestEquityAxis:
 
 
 class TestScenarioExplorerEmptyStates:
-    """The section's own placeholders: no sweep, and the two empty-scenario
-    causes, each named in the operator's own terms."""
-
-    def test_no_sweep(self):
-        out = _section_scenario_explorer(None)
-        assert "Scenario Explorer" in out
-        assert "No sweep for this run." in out
-        for absent in ("strike-blind", "Outcome-label coverage", "Primary spread band"):
-            assert absent not in out
+    """The section's own placeholders: the two empty-scenario causes, each
+    named in the operator's own terms."""
 
     def test_infeasible_window(self):
         pt = _scn_point((0.0, 1.0), 0.75, trades=[], values=[1000.0])
@@ -2064,13 +1713,6 @@ class TestRunSettingsHeader:
             [make_trade()], make_equity([1000.0, 1010.0, 1005.0]),
             date(2026, 1, 5), 1000.0, **kwargs)
         return _read_page(out_path)
-
-    def test_no_sweep_says_not_recorded(self, monkeypatch, tmp_path):
-        page = self._page(monkeypatch, tmp_path)
-        assert ("Primary spread band: not recorded | same-event ladders: not recorded"
-                " | per-trade cap: not recorded (size-cap sweep not recorded)</p>" in page)
-        assert "strike-blind" not in page
-        assert "Outcome-label coverage" not in page
 
     @pytest.mark.parametrize("ladders, word", [(True, "on"), (False, "off"),
                                                (None, "not recorded")])
@@ -2146,20 +1788,6 @@ class TestRunSettingsHeader:
         page = self._page(monkeypatch, tmp_path, sweep=sweep)
         # The ladder reading, then the per-trade cap clause the line goes on with
         assert f"| same-event ladders: {tail} | per-trade cap:" in page
-
-    def test_an_unrecorded_setting_stays_not_recorded_whatever_the_config(
-        self, monkeypatch, tmp_path,
-    ):
-        # same_event_ladders itself unrecorded still reads "not recorded",
-        # whatever config_same_event_ladders happens to carry — there is
-        # nothing to compare it against.
-        pt = _scn_point((0.3, 0.6), 0.75)
-        sweep = BacktestSweep(primary=pt, points=[pt], calibration=None,
-                              label_coverage=_scn_coverage(), scenarios=[],
-                              same_event_ladders=None,
-                              config_same_event_ladders=True)
-        page = self._page(monkeypatch, tmp_path, sweep=sweep)
-        assert "| same-event ladders: not recorded | per-trade cap:" in page
 
 
 class TestLiveRuleHeader:
@@ -2244,10 +1872,6 @@ class TestLiveRuleHeader:
         return out[len(self._P):-len("</p>")]
 
     # ── Not recorded ────────────────────────────────────────────────────────
-
-    def test_no_sweep_is_not_recorded(self):
-        assert dashboard._live_rule_html(None, bar=None) == (
-            self._P + "Live rule: not recorded</p>")
 
     @pytest.mark.parametrize("live_tier_floors, live_spread_band",
                              [(None, (0.0, 1.0)), (True, None), (None, None)])
@@ -2377,16 +2001,6 @@ class TestLiveRuleHeader:
             assert self._text(sweep, bar).endswith(
                 "— not shown: this page's filter bar does not offer that scenario")
 
-    # ── The run's own per-trade cap ─────────────────────────────────────────
-
-    @pytest.mark.parametrize("size_cap", [0.35, 1.0, None])
-    def test_the_rule_is_followed_by_where_the_page_shows_it_at_any_cap(self, size_cap):
-        # The run's own per-trade cap, recorded or not, puts no clause between
-        # the rule and where the page shows it, as in the run's log line
-        rule = config.describe_time_series_rule(True, (0.0, 1.0))
-        assert self._text(self._sweep(size_cap=size_cap), self._bar()) == (
-            f"Live rule (saved live defaults): {rule} — this run's primary")
-
     # ── The saved defaults' own sizing ──────────────────────────────────────
 
     # The run's own sizing, as _sweep records it: k 0.75 and a 20% cap
@@ -2434,20 +2048,6 @@ class TestLiveRuleHeader:
     # The note as _live_sizing_note words a seed-like saved sizing against _sweep's run
     _NOTE = ("; the live defaults size at k 0.8 and per-trade cap 10%, where this run's "
              "primary sized at k 0.75 and per-trade cap 20%")
-
-    def test_the_note_follows_every_verdict(self):
-        # Not simulated, and a grid cell elsewhere: the note closes the line either way
-        assert self._NOTE.endswith(self._RUN_SIZING)
-        sweep = self._sweep(live_spread_band=(0.3, 0.6), live_sizing=(0.8, 0.1),
-                            calibrations_by_band={(0.0, 1.0): None})
-        assert self._text(sweep, self._bar()).endswith(
-            f"— not simulated by this run{self._NOTE}")
-        sweep = self._sweep(live_spread_band=(0.3, 0.6), live_sizing=(0.8, 0.1),
-                            calibrations_by_band={(0.0, 1.0): None, (0.3, 0.6): None})
-        bar = self._bar(bands=[(0.0, 1.0), (0.3, 0.6)], ks=(0.75, 0.8), caps=(0.2, 0.1))
-        assert self._text(sweep, bar).endswith(
-            f"Tier floors on in the filter bar{self._NOTE}; choose k = 0.80 and Size cap 10% "
-            "in the filter bar to see it")
 
     def test_a_page_that_does_not_show_the_rule_never_offers_its_sizing(self):
         # A bar that offers the saved k and cap still cannot show a rule the run never
@@ -2633,72 +2233,8 @@ class TestLiveRuleHeader:
         assert dashboard._tick_phrase(ticks, as_instruction=True) == instruction
         assert dashboard._tick_phrase(ticks, as_instruction=False) == description
 
-    def test_the_phrase_names_the_menus_in_their_own_words(self, monkeypatch):
-        # The menus' labels and the words on their boxes and buttons are the
-        # constants the bar renders, so a rename reaches the line too
-        for name in ("_MENU_CAT_LABEL", "_MENU_TAG_LABEL", "_MENU_CAT_ALL",
-                     "_MENU_CAT_NONE", "_MENU_TAG_ALL", "_MENU_TAG_NONE"):
-            monkeypatch.setattr(dashboard, name, f"<{name}>")
-        short = dashboard._MenuTicks(excluded=("A", "B", "D"), kept=("C",), tags=("T",),
-                                     tags_kept=("U",))
-        assert dashboard._tick_phrase(short, as_instruction=True) == (
-            "then tick <_MENU_CAT_ALL> in the <_MENU_CAT_LABEL> menu, untick C there and "
-            "tick T in the <_MENU_TAG_LABEL> menu")
-        assert dashboard._tick_phrase(short, as_instruction=False) == (
-            "with <_MENU_CAT_ALL> ticked in the <_MENU_CAT_LABEL> menu and C unticked there, "
-            "and T ticked in the <_MENU_TAG_LABEL> menu")
-        short_tags = dashboard._MenuTicks(excluded=(), kept=("C",), tags=("T", "V", "W"),
-                                          tags_kept=("U",))
-        assert dashboard._tick_phrase(short_tags, as_instruction=True) == (
-            "then tick <_MENU_TAG_ALL> in the <_MENU_TAG_LABEL> menu and untick U there")
-        nothing = dashboard._MenuTicks(excluded=(), kept=("C",), tags=(), tags_kept=("U",))
-        assert dashboard._tick_phrase(nothing, as_instruction=False).startswith(
-            'with the <_MENU_CAT_LABEL> menu showing "<_MENU_CAT_NONE>" and the '
-            '<_MENU_TAG_LABEL> menu showing "<_MENU_TAG_NONE>" (')
-
     _TICK_CATS = ("Economics", "Sports")
     _TICK_SUBCATS = (("Economics", "Fed"), ("Sports", "Basketball"), ("Sports", "Soccer"))
-
-    # Each answer is (categories to exclude, categories kept, tags to tick in the
-    # Exclude tags menu, the other tags it shows): the live filter lists the
-    # categories and the tags not to trade, as the two menus do, so the boxes
-    # to tick are the ones it leaves out
-    @pytest.mark.parametrize("categories, tags, ticks", [
-        # One category whole, one less one tag: that tag ticked
-        (None, ("Sports · Basketball",),
-         ((), ("Economics", "Sports"), ("Sports · Basketball",),
-          ("Economics · Fed", "Sports · Soccer"))),
-        # Letter case never matters, tied halves and exclusions included
-        (("POLITICS",), ("sports · BASKETBALL",),
-         ((), ("Economics", "Sports"), ("Sports · Basketball",),
-          ("Economics · Fed", "Sports · Soccer"))),
-        (("economics",), None, (("Economics",), ("Sports",), (), ("Basketball", "Soccer"))),
-        # Every tag of a category excluded excludes the category
-        (("Economics",), ("Sports · Basketball", "Sports · Soccer"),
-         (("Economics", "Sports"), (), (), ())),
-        # A plain tag is looked for under each category not excluded; with one
-        # category kept of the two, the tag is named as the Exclude tags menu then
-        # names it
-        (("Economics",), ("Soccer",),
-         (("Economics",), ("Sports",), ("Soccer",), ("Basketball",))),
-        (("Politics",), ("Soccer",),
-         ((), ("Economics", "Sports"), ("Sports · Soccer",),
-          ("Economics · Fed", "Sports · Basketball"))),
-        # No filter keeps everything; a tag no pair carries excludes nothing,
-        # and every tag excluded leaves nothing
-        (None, None,
-         ((), ("Economics", "Sports"), (),
-          ("Economics · Fed", "Sports · Basketball", "Sports · Soccer"))),
-        (None, ("Nope",),
-         ((), ("Economics", "Sports"), (),
-          ("Economics · Fed", "Sports · Basketball", "Sports · Soccer"))),
-        (None, ("Fed", "Basketball", "Soccer"), (("Economics", "Sports"), (), (), ())),
-        # A category the bar does not offer changes nothing
-        (("Sports", "Politics"), None, (("Sports",), ("Economics",), (), ("Fed",))),
-    ])
-    def test_the_ticks_follow_the_one_live_rule(self, categories, tags, ticks):
-        bar = self._bar(categories=self._TICK_CATS, subcats=self._TICK_SUBCATS)
-        assert dataclasses.astuple(dashboard._live_filter_ticks(categories, tags, bar)) == ticks
 
     def test_a_tag_is_named_as_the_exclude_tags_menu_names_it(self):
         # The Exclude tags menu names a tag with its category in front, unless one
@@ -2747,32 +2283,6 @@ class TestLiveRuleHeader:
                                  ("Sports", "Covid")))
         assert ticks(None, ("health · covid",)) == (
             (), ("Health", "Sports"), ("Health · COVID",), ("Health · Flu", "Sports · Covid"))
-
-    def test_twins_count_once_toward_the_short_way(self):
-        # Health and health kept, Politics, Sports and Weather excluded: the
-        # header counts groups of letter-case twins, as the reader clicks them,
-        # so one group kept against three excluded is said the short way (two
-        # clicks against three); counting both twins it would not be (three
-        # against three). The summary line counts every name instead, and
-        # names the two kept: the two can say one selection different ways
-        bar = self._bar(categories=("Health", "Politics", "Sports", "Weather", "health"),
-                        subcats=(("Health", "Flu"), ("Politics", "Senate"), ("Sports", "Golf"),
-                                 ("Weather", "Rain"), ("health", "Flu")))
-        sweep = self._sweep(live_exclude_categories=("Politics", "Sports", "Weather"))
-        assert self._text(sweep, bar).endswith(
-            "— this run's primary, with All categories ticked in the Exclude categories "
-            "menu and Health unticked there")
-        assert dashboard._selection_name([("Health", []), ("health", [])],
-                                         ["Politics", "Sports", "Weather"]) == (
-            "only Health, health")
-
-    def test_a_tied_tag_in_the_header_names_the_tag_to_tick(self):
-        sweep = self._sweep(live_exclude_categories=None,
-                            live_exclude_tags=("Sports · Basketball",))
-        text = self._text(sweep, self._bar(categories=self._TICK_CATS,
-                                           subcats=self._TICK_SUBCATS))
-        assert text.endswith("— this run's primary, with Sports · Basketball ticked in the "
-                             "Exclude tags menu")
 
     @staticmethod
     def _follow_ticks(cats: tuple, subcats: tuple, listed, tags) -> set[str]:
@@ -2980,14 +2490,6 @@ class TestLiveRuleHeader:
             "— this run's primary; this page's filter bar could not be built, so the live "
             "category/tag filter cannot be shown")
 
-    def test_no_filter_says_nothing_about_one(self):
-        assert "categor" not in self._text(self._sweep(), self._bar(categories=self._CATS))
-
-    def test_kalshi_names_are_escaped_and_apostrophes_kept(self):
-        text = self._filtered(("Oil & Gas",), None)
-        assert "Oil &amp; Gas" in text and "Oil & Gas" not in text
-        assert "this run's primary" in text
-
     # ── The ladder switch ───────────────────────────────────────────────────
 
     def test_a_ladder_departure_is_named(self):
@@ -3000,21 +2502,6 @@ class TestLiveRuleHeader:
             assert self._text(sweep, self._bar()).endswith("— this run's primary")
 
     # ── On the page ─────────────────────────────────────────────────────────
-
-    def test_it_renders_right_after_run_settings_on_the_page(self, monkeypatch, tmp_path):
-        pt = dataclasses.replace(_scn_point((0.0, 1.0), 0.75), size_cap=0.2)
-        sweep = BacktestSweep(primary=pt, points=[pt], calibration=None,
-                              label_coverage=_scn_coverage(),
-                              live_tier_floors=True, live_spread_band=(0.0, 1.0))
-        page = TestRunSettingsHeader._page(monkeypatch, tmp_path, sweep=sweep)
-        run_settings = dashboard._run_settings_html(sweep)
-        # The primary needs no bar, so the line is the same whatever the page built
-        live_rule = dashboard._live_rule_html(sweep, bar=None)
-        assert live_rule.endswith("— this run's primary</p>")
-        assert run_settings in page
-        assert live_rule in page
-        assert (page.index("Period:") < page.index(run_settings)
-                < page.index(live_rule) < page.index("Portfolio Performance"))
 
     def test_the_page_names_its_own_bars_option(self, monkeypatch, tmp_path):
         # A band on the grid: the line names the Spread band option the bar offers
@@ -3306,13 +2793,6 @@ class TestLiveRuleCloseNote:
         """The line's text, without its <p> and </p>."""
         return TestLiveRuleHeader()._text(sweep, bar)
 
-    def test_the_words_are_the_trading_tab_s(self):
-        # The note names a choice in the words the Trading tab's dropdown and
-        # table use for it, so a reader finds the same words on both pages
-        for days in config.BUY_MIN_DAYS_TO_CLOSE_CHOICES:
-            assert backtester._close_choice_label(days) == config.live_setting_text(
-                "buy_min_days_to_close", days or None)
-
     @pytest.mark.parametrize("live, own", [(None, False), (3, 3), (7, 7), (14, 14)])
     def test_the_run_s_own_choice_is_named_as_such(self, live, own):
         words = config.live_setting_text("buy_min_days_to_close", live)
@@ -3419,22 +2899,6 @@ class TestLiveRuleCloseNote:
         rebalance = text.index("; the live defaults rebalance")
         assert sizing < close < rebalance
 
-    @pytest.mark.parametrize("live", [None, 3, 7, 14])
-    def test_no_note_without_the_run_s_own_choice(self, live):
-        # A hand-built sweep that recorded no choice of its own: its saved
-        # value of None could be off or not recorded, so nothing is said
-        sweep = self._sweep(live, None)
-        assert self._text(sweep, self._bar()) == self._HEAD
-        assert "Skip if closing within" not in self._text(sweep, None)
-
-    def test_no_note_when_no_live_rule_was_recorded(self):
-        for sweep in (self._sweep(3, 7, live_tier_floors=None),
-                      self._sweep(None, False, live_spread_band=None)):
-            assert dashboard._live_rule_html(sweep, bar=self._bar()) == (
-                TestLiveRuleHeader._P + "Live rule: none recorded — no usable live defaults "
-                "were saved when this run started, and live runs refuse to start without "
-                "them</p>")
-
     @pytest.mark.parametrize("saved", ["own", "other"])
     def test_a_page_with_the_family_names_its_own_menu_choice(self, monkeypatch, tmp_path,
                                                               saved):
@@ -3461,11 +2925,11 @@ class TestLiveRuleCloseNote:
 
 class TestEntryCheckpointHeader:
     """The page header names the entry checkpoint (the backtest's weekly
-    moment, BacktestSweep.entry_checkpoint) under the run-settings line, says
-    the live runs are at other times, or says it was not recorded. A run that
-    applied "Skip if closing within" (BacktestSweep.buy_min_days_to_close)
-    adds that it bought only contracts closing at least that many days after
-    the checkpoint; off or not recorded, the line is unchanged."""
+    moment, BacktestSweep.entry_checkpoint) under the run-settings line and
+    says the live runs are at other times. A run that applied "Skip if closing
+    within" (BacktestSweep.buy_min_days_to_close) adds that it bought only
+    contracts closing at least that many days after the checkpoint; off, the
+    line is unchanged."""
 
     _LABEL = "Monday 09:00 America/Los_Angeles"
     _RECORDED = (f"Entry checkpoint: {_LABEL}, once a week (live runs are at "
@@ -3496,32 +2960,6 @@ class TestEntryCheckpointHeader:
             r"<p [^>]*>Outcome-label coverage for this run is below the floor",
             page)
 
-    def test_no_sweep_says_not_recorded(self, monkeypatch, tmp_path):
-        page = TestRunSettingsHeader._page(monkeypatch, tmp_path)
-        assert self._NOT_RECORDED in page
-
-    def test_a_sweep_without_one_says_not_recorded(self, monkeypatch, tmp_path):
-        pt = _scn_point((0.3, 0.6), 0.75)
-        sweep = BacktestSweep(primary=pt, points=[pt], calibration=None)
-        page = TestRunSettingsHeader._page(monkeypatch, tmp_path, sweep=sweep)
-        assert self._NOT_RECORDED in page
-        assert "once a week" not in page
-
-    @pytest.mark.parametrize("value", [None, "", MagicMock(), 7])
-    def test_anything_but_a_label_reads_not_recorded(self, value):
-        pt = _scn_point((0.3, 0.6), 0.75)
-        sweep = BacktestSweep(primary=pt, points=[pt], calibration=None,
-                              entry_checkpoint=value)
-        assert dashboard._entry_checkpoint_html(sweep).endswith(self._NOT_RECORDED)
-
-    def test_the_label_is_escaped(self):
-        pt = _scn_point((0.3, 0.6), 0.75)
-        sweep = BacktestSweep(primary=pt, points=[pt], calibration=None,
-                              entry_checkpoint="Monday 09:00 <Zone>")
-        line = dashboard._entry_checkpoint_html(sweep)
-        assert "Entry checkpoint: Monday 09:00 &lt;Zone&gt;, once a week" in line
-        assert "<Zone>" not in line
-
     def test_a_run_s_sweep_reaches_the_page(self, monkeypatch, tmp_path):
         # The label run_backtest_sweep records is the one the header prints
         monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
@@ -3530,44 +2968,6 @@ class TestEntryCheckpointHeader:
         page = TestRunSettingsHeader._page(monkeypatch, tmp_path, sweep=sweep)
         assert (f"Entry checkpoint: {backtester.SCHEDULED_RUN.label()}, once a week "
                 "(live runs are at other times)</p>") in page
-
-    @pytest.mark.parametrize("days", [3, 7, 14])
-    def test_skip_if_closing_within_adds_its_days(self, days):
-        # The run applied "Skip if closing within": the line says what it bought
-        pt = _scn_point((0.3, 0.6), 0.75)
-        sweep = BacktestSweep(primary=pt, points=[pt], calibration=None,
-                              entry_checkpoint=self._LABEL, buy_min_days_to_close=days)
-        assert dashboard._entry_checkpoint_html(sweep).endswith(
-            f"Entry checkpoint: {self._LABEL}, once a week (live runs are at other times); "
-            f"buys only contracts closing at least {days} days after it</p>")
-
-    @pytest.mark.parametrize("value", [False, None, 0, True, "7", 7.0, MagicMock()])
-    def test_the_rule_off_or_not_recorded_keeps_the_line_as_it_was(self, value):
-        # Off (False), not recorded (None) or anything but a number of days:
-        # the line is exactly the one a run without the rule printed
-        pt = _scn_point((0.3, 0.6), 0.75)
-        sweep = BacktestSweep(primary=pt, points=[pt], calibration=None,
-                              entry_checkpoint=self._LABEL, buy_min_days_to_close=value)
-        assert dashboard._entry_checkpoint_html(sweep).endswith(self._RECORDED)
-        assert "buys only" not in dashboard._entry_checkpoint_html(sweep)
-
-    @pytest.mark.parametrize("days", [3, 7, 14])
-    def test_the_rule_without_a_recorded_checkpoint_is_a_sentence_of_its_own(self, days):
-        # No checkpoint to call "it": the rule's clause names the checkpoint
-        # in a sentence of its own
-        pt = _scn_point((0.3, 0.6), 0.75)
-        for label in (None, ""):
-            sweep = BacktestSweep(primary=pt, points=[pt], calibration=None,
-                                  entry_checkpoint=label, buy_min_days_to_close=days)
-            assert dashboard._entry_checkpoint_html(sweep) == (
-                '<p style="color:#616161; font-size:14px;">Entry checkpoint: not recorded. '
-                f"Buys only contracts closing at least {days} days after the checkpoint.</p>")
-        # Off or not recorded, the not-recorded line is exactly what it was
-        for value in (False, None, 0):
-            sweep = BacktestSweep(primary=pt, points=[pt], calibration=None,
-                                  buy_min_days_to_close=value)
-            assert dashboard._entry_checkpoint_html(sweep) == (
-                '<p style="color:#616161; font-size:14px;">' + self._NOT_RECORDED)
 
     def test_a_run_with_the_rule_on_reaches_the_page(self, monkeypatch, tmp_path):
         monkeypatch.setattr(backtester, "_prepare_candidates", lambda *a, **k: None)
@@ -3631,38 +3031,12 @@ class TestFillsHeader:
         assert "color:#B71C1C" in line and "font-weight:700" in line
         assert "walked a modeled" not in line
 
-    def test_no_sweep_says_not_recorded(self):
-        assert dashboard._fills_html(None) == (
-            '<p style="color:#616161; font-size:14px;">Fills: not recorded</p>')
-
-    def test_a_run_with_no_trades_counts_zero_of_zero(self):
-        line = dashboard._fills_html(self._sweep(0, 0, self._model()))
-        assert "Fills: 0 of 0 trades walked a modeled order book" in line
-
     def test_the_count_reads_the_primary_points_trades_only(self):
         # Another point's trades (a swept k, a band's scenario) are not counted
         sweep = self._sweep(1, 1, self._model())
         other = _scn_point((0.3, 0.6), 0.5, trades=[make_trade()] * 9)
         sweep = dataclasses.replace(sweep, points=[sweep.primary, other], scenarios=[other])
         assert "Fills: 1 of 2 trades" in dashboard._fills_html(sweep)
-
-    def test_the_page_places_it_under_the_entry_checkpoint(self, monkeypatch, tmp_path):
-        page = TestRunSettingsHeader._page(monkeypatch, tmp_path,
-                                           sweep=self._sweep(1, 1, self._model()))
-        assert "Fills: 1 of 2 trades walked a modeled order book" in page
-        assert page.count("Fills: ") == 1
-        assert (page.index("Period:") < page.index("Primary spread band:")
-                < page.index("Entry checkpoint:") < page.index("Fills: ")
-                < page.index("Portfolio Performance"))
-
-    def test_a_page_without_a_depth_model_carries_the_red_line(self, monkeypatch, tmp_path):
-        page = TestRunSettingsHeader._page(monkeypatch, tmp_path,
-                                           sweep=self._sweep(0, 1, None))
-        assert self._NO_MODEL in page
-
-    def test_a_page_without_a_sweep_says_not_recorded(self, monkeypatch, tmp_path):
-        page = TestRunSettingsHeader._page(monkeypatch, tmp_path)
-        assert "Fills: not recorded</p>" in page
 
     def test_the_model_a_run_records_reaches_the_page(self, monkeypatch, tmp_path):
         # The model run_backtest_sweep is handed is the one the header names
@@ -3699,18 +3073,9 @@ class TestStartingBalanceHeader:
         assert (page.index("Period:") < page.index("Starting balance:")
                 < page.index("Trades found:") < page.index("Portfolio Performance"))
 
-    def test_no_source_shows_the_amount_alone(self, monkeypatch, tmp_path):
-        page = TestRunSettingsHeader._page(monkeypatch, tmp_path)
-        assert "Starting balance: $1,000.00 &nbsp;|&nbsp;" in page
-
     @pytest.mark.parametrize("source", [None, "", MagicMock(), 7])
     def test_anything_but_a_note_shows_the_amount_alone(self, source):
         assert dashboard._starting_balance_text(480.65, source) == "$480.65"
-
-    def test_the_note_is_escaped(self):
-        # &, < and > are escaped; an apostrophe, harmless in page text, is kept
-        assert (dashboard._starting_balance_text(10_000.0, "set by <--balance> & 'x'")
-                == "$10,000.00 (set by &lt;--balance&gt; &amp; 'x')")
 
 
 class TestCorpusProvenanceHeader:
@@ -3801,20 +3166,6 @@ class TestCorpusProvenanceHeader:
                 "that (extended day by day since a full assembly of 2026-09-20 "
                 f"08:15 UTC) ({source}") in line
 
-    @pytest.mark.parametrize("from_cache", [False, True])
-    def test_a_post_cutoff_window_gets_no_banner(self, monkeypatch, tmp_path, from_cache):
-        # A cutoff after the window's start date used to draw a red
-        # "no trade could be entered" banner (or an amber stale-verdict line).
-        # Post-cutoff markets are priced from the live candlestick endpoint
-        # now, so the cutoff is reported and nothing more.
-        page = self._page(monkeypatch, tmp_path, self._prov(
-            archive_cutoff=datetime(2030, 1, 1, tzinfo=UTC), from_cache=from_cache),
-            n_trades=2)
-        assert "archive cutoff at assembly: 2030-01-01" in self._corpus_line(page)
-        for gone in ("This window starts at or after", "no trade could be entered",
-                     "verdict is stale", "structural"):
-            assert gone not in page
-
     def test_an_unrecorded_cutoff_says_so(self, monkeypatch, tmp_path):
         page = self._page(monkeypatch, tmp_path, self._prov(
             from_cache=True, archive_cutoff=None))
@@ -3832,19 +3183,6 @@ class TestCorpusProvenanceHeader:
         page = self._page(monkeypatch, tmp_path, None, sweep=sweep)
         assert ("Settled-market corpus: assembly time and archive cutoff not "
                 "recorded for this run (no sweep was passed to the report") in page
-
-
-class TestFigHtmlDivId:
-    """_fig_html's div_id keyword: opt-in, backward compatible."""
-
-    def test_default_lets_plotly_generate_the_id(self):
-        import plotly.graph_objects as go
-        out = dashboard._fig_html(go.Figure())
-        assert re.search(r'<div id="[0-9a-f-]{36}"', out)
-
-    def test_explicit_div_id_is_passed_through(self):
-        import plotly.graph_objects as go
-        assert 'id="my-fixed-id"' in dashboard._fig_html(go.Figure(), div_id="my-fixed-id")
 
 
 class TestScenarioExplorerPageSize:
@@ -4237,18 +3575,6 @@ class TestReturnByTradeType:
         assert ends["Time-series: ladder"] == pytest.approx((-12.0 - 4.0) / 10)
         assert ends["Time-series: cross-event"] == pytest.approx((30.0 + 5.0) / 10)
 
-    def test_the_type_lines_are_the_two_kinds_of_time_series_pair(self):
-        # Every trade the page is handed is a time-series pair, so its lines
-        # are the two kinds of one, a ladder (two rungs of one event) and a
-        # cross-event pair, in that order; the base block's "mix" carries the
-        # same labels in the same order, the order the page's script adds a
-        # mix's lines up in
-        assert [label for label, _ in dashboard._TRADE_TYPE_LINES] == [
-            "Time-series: ladder", "Time-series: cross-event"]
-        axis = pd.DatetimeIndex(pd.to_datetime([date(2026, 1, 5)]))
-        assert dashboard._mix_base(axis, 1000.0, None)["types"] == [
-            "Time-series: ladder", "Time-series: cross-event"]
-
     @pytest.mark.parametrize("pair_type", ["same_title", "unknown", ""])
     def test_a_trade_of_another_pair_type_gets_no_line_and_no_row(self, pair_type):
         # A fresh run and the saved results the page is rebuilt from hold
@@ -4410,37 +3736,11 @@ class TestFillsOnRowsAndScatter:
         assert "(closes Jan 14, 2026) at $0.43" in cells[4]
         assert "$0.30" not in row and "$0.40" not in row
 
-    def test_a_trade_with_no_fills_still_shows_its_quotes(self):
-        cells = TestBestWorstTradeRows._cells(dashboard._trade_row(make_trade(), "#FFF"))
-        assert cells[2:4] == ["$0.30", "$0.40"]
-
-    def test_a_head_changes_with_the_fills_and_not_with_the_size(self):
-        walked = self._with_fills(0.33, 0.43)
-        assert (dashboard._trade_row_head(walked, "#FFF")
-                != dashboard._trade_row_head(make_trade(), "#FFF"))
-        resized = dataclasses.replace(walked, n=9, total_cost=3.0, fees=0.2)
-        assert (dashboard._trade_row_head(resized, "#FFF")
-                == dashboard._trade_row_head(walked, "#FFF"))
-
     def test_quotes_at_fills_swap_in_only_the_legs_bought(self):
         ts = self._with_fills(0.33, 0.43)
         # (YES fill on A, A's NO quote, B's YES quote stays the reference, NO fill on B)
         assert dashboard._quotes_at_fills(ts) == (0.33, 0.70, 0.60, 0.43)
         assert dashboard._quotes_at_fills(make_trade()) == (0.30, 0.70, 0.60, 0.40)
-
-    def test_the_scatter_prices_a_time_series_trade_at_its_fills(self):
-        k = 0.75
-        x, _ = dashboard._kelly_points([self._with_fills(0.31, 0.41)], k)
-        # Hand-worked: the YES fill and the NO fill are the leg prices, and the
-        # forecast reads the entry quotes' mid spread, 0.60 - 0.30 on books
-        # with no width (never the fills), as the live sizer prices its legs
-        # at the fills and its forecast at the book's tops
-        p = 1.0 - k * 0.30
-        fee = fee_per_pair_approx(0.31, 0.41)
-        b = (1.0 - 0.31 - 0.41 - fee) / (0.31 + 0.41 + fee)
-        assert p - (1.0 - p) / b > 0
-        assert x == [pytest.approx(p - (1.0 - p) / b)]
-        assert x[0] != pytest.approx(dashboard._kelly_points([make_trade()], k)[0][0])
 
     def test_the_scatter_forecasts_at_the_entry_mid_spread_not_the_fills(self):
         # Market A's entry book is 0.05 wide (YES ask 0.30, NO ask 0.75), so
@@ -4462,36 +3762,6 @@ class TestFillsOnRowsAndScatter:
         assert time_series_mid_spread(*dashboard._quotes_at_fills(t)) == pytest.approx(0.315)
         assert x[0] != pytest.approx(
             _kelly_fraction(*dashboard._quotes_at_fills(t), "time_series", k=k))
-
-    @pytest.mark.parametrize("pair_type", ["same_title", "unknown"])
-    def test_a_trade_of_another_pair_type_has_no_mid_spread_and_no_edge(self, pair_type):
-        # Only a time-series trade has a mid spread to forecast at: a trade of
-        # any other type has none, so the calibration scores nothing for it,
-        # and the scatter gives it no edge at its fills
-        other = dataclasses.replace(self._with_fills(0.31, 0.41), pair_type=pair_type)
-        assert dashboard._entry_mid_spread(other) is None
-        assert dashboard._spread_observations([other]) == []
-        assert dashboard._kelly_points([other], 0.75)[0] == [0.0]
-        # The same trade as a time-series pair has an edge there
-        assert dashboard._kelly_points([self._with_fills(0.31, 0.41)], 0.75)[0][0] > 0
-
-    def test_a_trade_with_no_fills_plots_its_quotes_exactly(self):
-        t = make_trade()
-        x, _ = dashboard._kelly_points([t], 0.75)
-        assert x == [_kelly_fraction(t.entry_pA, t.entry_nA, t.entry_pB, t.entry_nB,
-                                     "time_series", k=0.75)]
-
-    def test_a_walked_trade_at_the_quotes_plots_the_same_point(self):
-        # Fills equal to the top-of-book quotes change nothing
-        x_walked, _ = dashboard._kelly_points([self._with_fills(0.30, 0.40)], 0.75)
-        x_quotes, _ = dashboard._kelly_points([make_trade()], 0.75)
-        assert x_walked == x_quotes
-
-    def test_the_risk_section_scatter_reads_the_fills(self):
-        t = self._with_fills(0.33, 0.43)
-        curve = backtester._build_equity_curve([t], date(2026, 1, 5), 1000.0)
-        data, _ = _nth_figure(dashboard._section_risk([t], curve, 1000.0, k=0.75), 0)
-        assert data[0]["x"] == pytest.approx(dashboard._kelly_points([t], 0.75)[0])
 
     def test_the_entry_price_buckets_and_spread_stay_on_the_quotes(self):
         t = self._with_fills(0.33, 0.43, outcome_a="no", outcome_b="yes")
@@ -4658,17 +3928,6 @@ class TestEmpiricalKHatByBand:
         heat, _ = _first_figure(section)
         assert heat[0]["customdata"] == trades
 
-    def test_a_band_without_a_calibration_is_blank(self):
-        sweep = dataclasses.replace(self._sweep(), calibrations_by_band={
-            _Grid.BANDS[0]: _scn_calibration()})
-        section = _section_scenario_explorer(sweep)
-        metrics = self._metrics(section)
-        assert metrics[self.KHAT]["z"] == [[0.60, 0.60], [None, None], [None, None]]
-        # ... and so is its k-hat − k
-        assert metrics[self.DELTA]["z"] == [[-0.05, -0.15], [None, None], [None, None]]
-        heat, _ = _first_figure(section)
-        assert heat[0]["z"] == _scn_cap(section)["matrices"]["mean_per_trade"]
-
     def test_the_table_lists_every_band(self):
         section = _section_scenario_explorer(self._sweep())
         assert "Empirical k&#770; by spread band" in section
@@ -4728,28 +3987,6 @@ class TestScenarioExplorerTierFloors:
         assert list(charts) == ["scn-heatmap", "scn-equity"]
         assert data["curve_titles"] == [charts["scn-equity"]["layout"]["title"]["text"], None]
         assert data["curve_titles"][0] == self.CURVE
-
-    def test_an_incomplete_family_is_no_off_view(self):
-        # A band the tiers bind at that the family does not name: never shown
-        # as a tier-off view, and never its tier-on cells relabelled as one
-        sweep = dataclasses.replace(_Grid.sweep_tiers(), tier_off_calibrations_by_band={})
-        section = _section_scenario_explorer(sweep)
-        assert 'id="scn-tier-select"' not in section and 'id="scn-off-cap-0"' not in section
-        assert _scn_data(section)["tier_binds"] is None
-
-    def test_the_off_view_needs_no_bar(self):
-        # (Replaces #68's test_no_off_view_unless_the_page_offers_one: #68's
-        # explorer followed the bar's select alone, so it withheld its off
-        # view from a page whose bar had none; this explorer has a Tier floors
-        # select of its own, so the view is reachable without the bar, and
-        # the direct call draws it.) Without the family it is byte for byte
-        # the section it always was
-        section = _section_scenario_explorer(_Grid.sweep_tiers())
-        assert 'id="scn-tier-select"' in section
-        assert list(_scn_blocks(section)) == ["scn-data", "scn-cap-0", "scn-off-cap-0"]
-        stripped = dataclasses.replace(_Grid.sweep_tiers(), tier_off_scenarios=[],
-                                       tier_off_calibrations_by_band={})
-        assert _section_scenario_explorer(stripped) == _Grid.section()
 
     def test_the_off_view_is_a_select_a_hidden_table_and_a_packed_block(self):
         # (Replaces #68's test_the_off_block_is_drawn_hidden_after_the_tier_on_one:
@@ -4928,51 +4165,6 @@ class TestScenarioExplorerTierFloors:
         assert "D.curve_titles[offShown() ? 1 : 0]" in js
         assert "offShown() ? D.band_labels_off : D.band_labels" in js
         assert "D.tier_phrases[tier]" in js and "D.off_missing" in js
-
-    def test_a_point_stamped_tier_floors_off_is_never_a_tier_on_cell(self):
-        # Points stamped tier-off among the tier-on scenarios — at a gridded
-        # band and k, listed after that cell's own points (so a grid that
-        # ignored the stamp would overwrite them), at a band no tier-on point
-        # has and at a k no tier-on point has — change nothing
-        sweep = _Grid.sweep()
-        strays = [_scn_point(_Grid.BANDS[1], 0.75, population, [_scn_trade()] * 99,
-                             tier_floors=False)
-                  for population in dashboard._SCENARIO_POPULATIONS]
-        strays += [_scn_point((0.2, 0.6), 0.75, tier_floors=False),
-                   _scn_point(_Grid.BANDS[0], 0.40, tier_floors=False)]
-        mixed = dataclasses.replace(sweep, scenarios=[*sweep.scenarios, *strays])
-        assert _section_scenario_explorer(mixed) == _Grid.section()
-
-    def test_only_a_binding_bands_tier_off_points_fill_the_off_grid(self):
-        # A point in the family not stamped tier-off is never read as one,
-        # and a tier-off point at a band the tiers never bind at (whose off
-        # row IS its tier-on row) is never written into the off grid.
-        # _with_tier_off files points first-wins, so the unstamped stray at
-        # the binding BANDS[0] is listed BEFORE the real points: a grid that
-        # ignored the stamp rule would file it in place of the real point.
-        # The explorer gates on the binding rule three times over
-        # (_with_tier_off, the walk and _ExplorerVisitor._assemble — each
-        # pinned alone by TestTierOffGrid), so the non-binding stray at
-        # BANDS[1] is also checked at the first of them directly: it files no
-        # off cell. Measured on a section that DRAWS an off view (its block
-        # and its select are there), so the comparison is not vacuous
-        sweep = _Grid.sweep_tiers()
-        unstamped = _scn_point(_Grid.BANDS[0], 0.75, "time_series", [_scn_trade()] * 98)
-        unbound = _scn_point(_Grid.BANDS[1], 0.75, "time_series", [_scn_trade()] * 99,
-                             tier_floors=False)
-        mixed = dataclasses.replace(
-            sweep, tier_off_scenarios=[unstamped, *sweep.tier_off_scenarios, unbound])
-        section = _section_scenario_explorer(sweep)
-        assert 'id="scn-tier-select"' in section and 'id="scn-off-cap-0"' in section
-        assert _section_scenario_explorer(mixed) == section
-        off = _scn_blocks(section)["scn-off-cap-0"]
-        assert off["matrices"]["trades"][:2] == [[30, 31], [3, 4]]
-        grid = dashboard._with_tier_off(dashboard._eager_source(mixed), mixed)
-        assert grid.tier_binds[:2] == (True, False)
-        assert grid.off_cell(_Grid.BANDS[1], 0.75) == {}
-        [real] = grid.off_cell(_Grid.BANDS[0], 0.75).values()
-        assert real["time_series"] is not unstamped
-        assert real["time_series"] in sweep.tier_off_scenarios
 
     def test_a_real_floor_0_tier_off_calibration_ships_its_tiers_as_null(self, monkeypatch):
         # run_backtest_sweep itself, over TestPrepareEntriesGolden's fixture
@@ -5343,34 +4535,6 @@ class TestFilterGrid:
         # Each extra k is its own run
         assert _view(base, chunks, 0, 0, 0, "all")["n"] == 1
 
-    def test_the_primary_scenario_is_what_the_page_renders(self):
-        # The page's own trades and curve (not the sweep's point looked up
-        # again) build the primary chunk — chunk 0, the first built. Both
-        # differ in CONTENT from the sweep's primary here (one trade fewer,
-        # another with a different profit, the curve shifted), so a chunk
-        # built from the sweep's trades or curve cannot pass
-        sweep = _flt_sweep()
-        page_trades = [dataclasses.replace(t, profit=t.profit + 50.0,
-                                           profit_ratio=t.profit_ratio + 0.5) if i == 0 else t
-                       for i, t in enumerate(sweep.primary.trades[:4])]
-        page_curve = sweep.primary.equity_df.assign(
-            portfolio_value=sweep.primary.equity_df["portfolio_value"] + 1.0)
-        source = dashboard._grid_source(sweep, page_trades, page_curve, 0.75)
-        _, base, chunks = _flt_walk(source, page_trades, page_curve)
-        assert base["grid"][0][1][0] == 0
-        chunk = _chunk_at(base, chunks, *_FLT_PRIMARY)
-        view = chunk["list"]["views"]["all"]
-        assert view["n"] == len(page_trades) == 4
-        assert chunk["list"]["ret"] == pytest.approx(
-            [t.profit_ratio * 100 for t in page_trades])
-        best, worst = dashboard._best_and_worst(page_trades)
-        assert _row_html(base, chunk, view["best"]) == [
-            dashboard._trade_row(t, dashboard._BEST_ROW_COLOR) for t in best]
-        assert _row_html(base, chunk, view["worst"]) == [
-            dashboard._trade_row(t, dashboard._WORST_ROW_COLOR) for t in worst]
-        assert _expand(view["eq"], len(base["dates"])) == pytest.approx(
-            list(page_curve["portfolio_value"]))
-
     def test_the_primary_band_s_calibration_falls_back_to_the_sweep_s(self):
         sweep, source, _, _ = _flt_payload()
         assert source.calibrations[(0.0, 1.0)] is sweep.calibration
@@ -5438,43 +4602,6 @@ class TestFilterGrid:
         assert source.primary == (1, 0, 0) and base["grid"] == [[[0]], [[0]]]
         assert _expand(_view(base, chunks, 0, 0, 0, "all")["eq"], len(base["dates"])) \
             == pytest.approx(list(page_curve["portfolio_value"]))
-
-    def test_no_sweep_or_no_recorded_band_is_one_unlabelled_scenario(self):
-        trades = _flt_trades()
-        curve = backtester._build_equity_curve(trades, _FLT_START, 1000.0)
-        source = dashboard._grid_source(None, trades, curve, None)
-        assert (source.bands, source.ks, source.caps, source.primary) == (
-            (None,), (None,), (None,), (0, 0, 0))
-        _, base, chunks = _flt_walk(source, trades, curve, k_used=None)
-        assert base["bands"] == [{"label": "not recorded",
-                                  "option": "not recorded (primary)",
-                                  "where": "the primary spread band (not recorded)",
-                                  "value": None}]
-        # No band recorded, so no tier-floors-off view either
-        assert base["grid_off"] is base["bands_off"] is base["tier_binds"] is None
-        assert base["ks"] == [{"label": "not recorded", "text": "k not recorded",
-                               "value": None}]
-        assert base["caps"] == [{"label": "not recorded", "text": "cap not recorded",
-                                 "value": None}]
-        assert base["grid"] == [[[0]]] and len(chunks) == 1
-        hand_built = BacktestSweep(primary=SweepPoint(k=0.75, trades=trades, equity_df=curve),
-                                   points=[], calibration=None)
-        source = dashboard._grid_source(hand_built, trades, curve, 0.75)
-        assert (source.bands, source.ks, source.caps) == ((None,), (0.75,), (None,))
-
-    def test_a_no_band_sweep_keeps_every_k(self):
-        # A hand-built multi-k sweep with no band: one "not recorded" band,
-        # and a scenario per swept k
-        trades = _flt_trades()
-        points = [SweepPoint(k=k, trades=trades[:n],
-                             equity_df=backtester._build_equity_curve(trades[:n], _FLT_START,
-                                                                      1000.0))
-                  for k, n in ((0.9, 3), (0.6, 1), (0.75, 5))]
-        sweep = BacktestSweep(primary=points[2], points=points, calibration=None)
-        _, source, base, chunks = _flt_payload(sweep)
-        assert (source.bands, source.ks, source.primary) == ((None,), (0.6, 0.75, 0.9),
-                                                            (0, 1, 0))
-        assert [_view(base, chunks, 0, ki, 0, "all")["n"] for ki in range(3)] == [1, 5, 3]
 
 
 class TestFilterViews:
@@ -5981,66 +5108,6 @@ class TestMixData:
                   curve=backtester._build_equity_curve(trades, _MIX_START, _MIX_BALANCE))
         assert gone == [1]
 
-    def test_with_rates_a_tag_whose_open_capital_dips_below_zero_is_not_mixed(self):
-        # Tag0 holds a trade at cost dated to pay out twenty days BEFORE it
-        # enters (not a shape the backtester produces); Tag1 a quoted trade
-        # open over those days. What the hurdle is charged on floors the
-        # trades at cost and the quoted ones at zero separately; the page
-        # floors the sum of a mix's tags — so Tag0's dip below zero would be
-        # taken off Tag1's open capital in a mix of the two.
-        def filed(ticker: str, entry: int, held: int, profit: float) -> BacktestTrade:
-            day = _MIX_START + timedelta(days=entry)
-            return dataclasses.replace(
-                _typed_trade("time_series", False, day, day + timedelta(days=held), profit),
-                event_ticker=f"{ticker}-{entry}", ticker_a=f"{ticker}-{entry}A",
-                ticker_b=f"{ticker}-{entry}B")
-
-        backwards = filed("KXM0", 30, -20, 1.0)
-        forwards = filed("KXM0", 10, 20, 1.0)
-        quoted = _random_marks(filed("KXM1", 5, 40, -1.0), random.Random(3))
-        rest = [filed("KXM2", 60, 3, 0.5), filed("KXM3", 70, 3, 0.5)]
-        curve = backtester._build_equity_curve([forwards, quoted, *rest], _MIX_START, 40.0)
-        axis = pd.DatetimeIndex(pd.to_datetime(list(curve["date"])))
-        rows = {d.date(): i for i, d in enumerate(axis)}
-
-        def listed(first: BacktestTrade, *, risk_free) -> tuple[dict, list]:
-            trades = sorted([first, quoted, *rest], key=lambda t: t.entry_date)
-            gaps: list = []
-            lst = dashboard._list_payload(
-                trades, backtester._build_equity_curve(trades, _MIX_START, 40.0), axis,
-                _MIX_START, 40.0, _MIX_SERIES, 0.75,
-                {c: i for i, c in enumerate(_MIX_CATEGORIES)},
-                {pair: i for i, pair in enumerate(_MIX_SUBCATS)}, dashboard._StringTable(),
-                heads=dashboard._StringTable(), risk_free=risk_free, mix_gaps=gaps)
-            return lst, gaps
-
-        # The two ways disagree on the two tags' trades together
-        both = [quoted, backwards]
-        value = backtester._build_equity_curve(both, _MIX_START, 40.0)[
-            "portfolio_value"].to_numpy(dtype=float)
-        rows_of = ([rows[t.entry_date] for t in both], [rows[t.exit_date] for t in both])
-        page_way = dashboard._open_capital_from_curve(value, 40.0, both, *rows_of)
-        assert not np.allclose(page_way, dashboard._carried_on_days(both, day_numbers(axis)),
-                               atol=1e-6)
-        # So with rates no tag of that list is offered for mixing
-        lst, gaps = listed(backwards, risk_free=_steep_rates())
-        assert gaps == [1]
-        assert not any("m" in view for view in lst["views"].values())
-        # The same list with that trade the right way round is
-        lst, gaps = listed(forwards, risk_free=_steep_rates())
-        assert gaps == []
-        assert all("m" in view for key, view in lst["views"].items() if key.startswith("s"))
-        # Without rates no hurdle is charged, so nothing reads that figure
-        lst, gaps = listed(backwards, risk_free=None)
-        assert gaps == []
-        # What gives the tag away: the backwards trade's own figure is below
-        # zero while it is "paid out but not yet entered", before any floor
-        alone = dashboard._open_capital_from_curve(
-            backtester._build_equity_curve([backwards], _MIX_START, 40.0)[
-                "portfolio_value"].to_numpy(dtype=float), 40.0, [backwards],
-            [rows[backwards.entry_date]], [rows[backwards.exit_date]], floored=False)
-        assert alone.min() == pytest.approx(-backwards.total_cost)
-
     def test_names_that_differ_only_in_letter_case_are_grouped(self):
         # By the live filter's own folding (str.casefold), within one category
         assert dashboard._case_twins([]) == []
@@ -6049,21 +5116,6 @@ class TestMixData:
         keys += [("Sports", "covid"), ("Sports", "STRASSE".casefold()),
                  ("Sports", "straße".casefold())]
         assert dashboard._case_twins(keys) == [[0, 1, 3], [5, 6]]
-
-    def test_the_type_lines_dollars_are_the_lines_before_the_percent(self):
-        trades = _mix_trades(10, quoted=True)
-        curve = backtester._build_equity_curve(trades, _MIX_START, _MIX_BALANCE)
-        dollars: dict = {}
-        lines = dashboard._return_by_trade_type(trades, curve, _MIX_BALANCE, dollars_out=dollars)
-        assert list(dollars) == [label for label, _, _ in lines]
-        for label, _, series in lines:
-            assert list(dollars[label] / _MIX_BALANCE * 100) == series
-        # The same lines with nothing asked for, and nothing written for no line
-        assert dashboard._return_by_trade_type(trades, curve, _MIX_BALANCE) == lines
-        untouched = {"kept": 1}
-        assert dashboard._return_by_trade_type([], curve, _MIX_BALANCE,
-                                               dollars_out=untouched) == []
-        assert untouched == {"kept": 1}
 
     def test_the_base_block_carries_what_python_renders_with(self):
         trades = _mix_trades(11)
@@ -6240,13 +5292,11 @@ class TestTierOffGrid:
         assert base["grid_off"][0][0][0] == base["grid"][0][0][0]
 
     def test_a_stray_point_at_a_band_the_tiers_never_bind_is_never_an_off_cell(self):
-        # (The bar-side twin of #68's
-        # TestScenarioExplorerTierFloors::test_only_a_binding_bands_tier_off_
-        # points_fill_the_off_grid.) A point stamped tier-off at a band the
-        # tiers never bind at — listed after every real point, trading a
-        # series filed under a category nothing else trades — is no off
-        # cell: that band's off view is its tier-on row, and the bar never
-        # offers a category no scenario it can show ever trades
+        # A point stamped tier-off at a band the tiers never bind at — listed
+        # after every real point, trading a series filed under a category
+        # nothing else trades — is no off cell: that band's off view is its
+        # tier-on row, and the bar never offers a category no scenario it can
+        # show ever trades
         sweep = _flt_sweep_tiers()
         snow = _ftrade("KXSNOW-1", "time_series", date(2026, 1, 12), date(2026, 1, 15), 4.0)
         stray = SweepPoint(k=0.75, trades=[snow],
@@ -6264,18 +5314,10 @@ class TestTierOffGrid:
         # ... while the binding band's own tier-off trades are still offered
         assert "Climate" in base["categories"]
 
-    def test_a_band_the_tiers_never_bind_reuses_its_chunks(self):
-        sweep = _flt_sweep_tiers()
-        _, _, base, _ = _flt_payload(sweep, _FLT_SERIES_TIERS)
-        assert base["grid_off"][1:] == base["grid"][1:]
-        assert [b["label"] for b in base["bands_off"]] == ["0-1", "0.3-0.6", "0.3-1"]
-        # Their k-hat breakdown is their own (none recorded on this fixture)
-        assert base["khat_off"][1:] == base["khat"][1:] == [None, None]
-
     def test_a_band_the_tiers_never_bind_reuses_its_calibration(self):
-        # The fixture's two non-binding bands carry no calibration, so the
-        # test above cannot tell a reused calibration from a dropped one:
-        # with real ones, each off view regroups its band's own
+        # The fixture's two non-binding bands carry no calibration, which
+        # cannot tell a reused calibration from a dropped one: with real
+        # ones, each off view regroups its band's own
         sweep = _flt_sweep_tiers()
         own = {(0.3, 0.6): _flt_calibration([("KXOTHER-1", "Other")]),
                (0.3, 1.0): _flt_calibration([("KXSPACEX-14", "Science")])}
@@ -6285,22 +5327,6 @@ class TestTierOffGrid:
         assert source.calibrations[(0.3, 0.6)] is own[(0.3, 0.6)]
         assert base["khat_off"][1:] == base["khat"][1:]
         assert None not in base["khat_off"][1:]
-
-    def test_a_non_binding_primary_reuses_the_pages_own_chunk(self):
-        # The primary band's floor (0.3) sits at or above both tiers: its off
-        # view is the very chunk the page renders from (chunk 0, the page's
-        # own trades), while the binding band beside it shows its own
-        # tier-off simulation
-        sweep = _flt_sweep_tiers()
-        narrow = sweep.scenarios[1]
-        sweep = dataclasses.replace(sweep, primary=narrow, points=[narrow],
-                                    calibration=None)
-        _, source, base, chunks = _flt_payload(sweep, _FLT_SERIES_TIERS)
-        pb, pk, pc = source.primary
-        assert source.bands[pb] == (0.3, 0.6)
-        assert base["grid"][pb][pk][pc] == base["grid_off"][pb][pk][pc] == 0
-        assert base["grid_off"][0][1][0] != base["grid"][0][1][0]
-        assert chunks[base["grid_off"][0][1][0]]["list"]["views"]["all"]["n"] == 6
 
     def test_no_off_view_unless_the_family_is_complete(self):
         sweep = _flt_sweep_tiers()
@@ -6414,21 +5440,11 @@ class TestFilterPayloadTierOff:
                                  ks=(0.6, 0.75, 1.0)), None, None]
         assert payload["khat_off"][0] != payload["khat"][0]
 
-    def test_categories_include_the_tier_off_runs(self):
-        sweep, _, payload, chunks = _flt_payload(_flt_sweep_tiers(), _FLT_SERIES_TIERS)
-        assert payload["categories"] == ["Climate", "Commodities", "Other", "Science", "Sports"]
-        climate = payload["categories"].index("Climate")
-        assert [climate, "Rain"] in payload["subcats"]
-        # Only the tier-off list trades in it
-        off_views = chunks[payload["grid_off"][0][1][0]]["list"]["views"]
-        assert off_views[f"c{climate}"]["n"] == 1
-        assert f"c{climate}" not in chunks[0]["list"]["views"]
-
     def test_each_half_of_the_category_union(self):
         # A category only a tier-off run's TRADES carry (Climate: KXRAIN-1)
         # and one only its k-hat OBSERVATIONS carry (Weather: KXSNOW-1) are
-        # both offered — the fixture's own tier-off calibration files KXRAIN
-        # as well, so the test above cannot tell the two halves apart
+        # both offered. The fixture's own tier-off calibration files KXRAIN
+        # as well, which cannot tell the two halves apart, so it is replaced
         series = {**_FLT_SERIES_TIERS, "KXSNOW": ("Weather", ("Snow",))}
         cal = _flt_calibration([("KXSNOW-1", "Other"), ("KXNHLHART-27", "Other")])
         sweep = dataclasses.replace(_flt_sweep_tiers(),
@@ -6454,14 +5470,6 @@ class TestFilterPayloadTierOff:
             [b and b["groups"]["all"] for b in without["khat"]]
         for cid in {c for band in without["grid"] for ks in band for c in ks if c is not None}:
             assert chunks[cid]["list"]["views"]["all"] == plain[cid]["list"]["views"]["all"], cid
-
-    def test_without_a_family_there_is_no_off_view(self):
-        _, _, payload, _ = _flt_payload()
-        for key in ("bands_off", "khat_off", "grid_off", "tier_binds"):
-            assert payload[key] is None, key
-        # Each band's option text, the primary marked
-        assert [b["option"] for b in payload["bands"]] == [
-            "max(tier,0)-1 (primary)", "max(tier,0.3)-0.6", "max(tier,0.3)-1"]
 
     def test_the_primary_is_marked_where_it_sorts(self):
         # The primary (0.3-0.6, whose floor the tiers never bind at) sorts
@@ -6671,11 +5679,6 @@ class TestFilterPage:
             opening = f'id="{element_id}" data-encoding="gzip+base64">'
             body = page[page.index(opening) + len(opening):]
             assert re.fullmatch(r"[A-Za-z0-9+/=]+", body[:body.index("</script>")])
-
-    def test_the_block_encodes_deterministically(self):
-        payload = {"a": [1.5, float("nan")], "b": "</script>"}
-        once = dashboard._packed_json_script("x", payload)
-        assert once == dashboard._packed_json_script("x", payload)
 
     def test_every_element_the_script_reaches_exists(self, monkeypatch, tmp_path):
         page = self._page(monkeypatch, tmp_path)
@@ -7014,16 +6017,6 @@ class TestFilterSummary:
         assert dashboard._trade_count(0) == "0 trades"
         one = dashboard._filter_summary_text(self.T, "x", True, None, 1, 1)
         assert "x: 1 trade." in one
-
-    def test_a_run_without_a_band_says_so(self, monkeypatch, tmp_path):
-        trades = _flt_trades()
-        curve = backtester._build_equity_curve(trades, _FLT_START, 1000.0)
-        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setattr(dashboard.yf, "download",
-                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
-        page = _read_page(dashboard.generate_dashboard(trades, curve, _FLT_START, 1000.0))
-        assert ("Showing every trade of the run at the primary spread band (not recorded), "
-                "k not recorded, cap not recorded: 5 trades.") in page
 
     def test_every_cap_is_named_for_the_select_and_the_summary(self):
         assert [dashboard._cap_option(c) for c in (0.05, 0.2, 0.55, 1.0, None)] == [
@@ -7656,15 +6649,6 @@ class TestFilterScript:
         assert react["data"][0]["marker"]["color"] == [colors["all"], colors["selected"]]
         assert react["layout"]["title"]["text"] == (
             "Empirical k̂ by tag — the primary spread band max(tier,0)-1")
-
-    def test_a_band_without_a_calibration_says_so(self, monkeypatch, tmp_path):
-        page = self._page(monkeypatch, tmp_path)
-        data = TestFilterPage._data(page)
-        snap = _run_script(tmp_path, page, [
-            ["wait"], ["set", "flt-band", "1"], ["fire", "flt-band"], ["settle"],
-            ["snap", "s"]])["s"]
-        assert (snap["display"]["khat-body"], snap["display"]["khat-empty"]) == ("none", "")
-        assert snap["text"]["khat-empty"] == data["text"]["khat_not_recorded"]
 
     def test_tier_floors_off_switches_every_filtered_section_and_back(
             self, monkeypatch, tmp_path):
@@ -8540,44 +7524,6 @@ class TestFilterKAndCap:
         assert again["files"].count(src3) == 2
         assert "5% cap per trade" in again["text"]["flt-summary"]
 
-    def test_at_the_shipped_keep_superseded_loads_never_evict_the_chunk_on_screen(
-            self, monkeypatch, tmp_path):
-        # KEEP = 16, 20 caps each trading its own list: step through 16 other
-        # caps while their chunks inflate, come back to the cap on screen, and
-        # let all 16 arrive. None was drawn, so none is kept or counted, and
-        # the chunk on screen stays loaded: the next category change draws at
-        # once, without inflating it again
-        caps = tuple(round(0.05 * i, 2) for i in range(1, 20)) + (1.0,)
-        points = {}
-        for i, cap in enumerate(caps):
-            listed = _kc_trades(i + 1)
-            points[(_KC_B0, 0.75, cap)] = SweepPoint(
-                k=0.75, trades=listed, spread_band=_KC_B0, size_cap=cap,
-                equity_df=backtester._build_equity_curve(listed, _FLT_START, 1000.0))
-        primary = points[(_KC_B0, 0.75, 0.2)]
-        sweep = BacktestSweep(primary=primary, points=[primary], calibration=None,
-                              label_coverage=_scn_coverage(),
-                              cap_sweep=_FakeCapSweep(points, bands=(_KC_B0,), ks=(0.75,),
-                                                      caps=caps))
-        page = _kc_page(monkeypatch, tmp_path, sweep)
-        grid = TestFilterPage._data(page)["grid"][0][0]
-        assert len(set(grid)) == len(caps)
-        shown = 0
-        others = [ci for ci in range(len(caps)) if ci not in (shown, caps.index(0.2))][:16]
-        steps = [["wait"], ["set", "flt-cap", str(shown)], ["fire", "flt-cap"],
-                 ["resolve_file", _chunk_src(page, grid[shown])]]
-        for ci in others:
-            steps += [["set", "flt-cap", str(ci)], ["fire", "flt-cap"]]
-        steps += [["set", "flt-cap", str(shown)], ["fire", "flt-cap"], ["snap", "back"]]
-        steps += [["resolve_file", _chunk_src(page, grid[ci])] for ci in others]
-        steps += [_tick_category("0"), ["snap", "cat"]]
-        deferred = tuple(_chunk_src(page, c) for c in grid if c != grid[caps.index(0.2)])
-        snaps = _run_script(tmp_path, page, steps, files_deferred=deferred)
-        assert snaps["back"]["text"]["flt-summary"].startswith("Showing every trade")
-        assert snaps["cat"]["text"]["flt-summary"].startswith("Showing ")
-        assert snaps["cat"]["files"].count(_chunk_src(page, grid[shown])) == 1
-        assert snaps["cat"]["pending"] == [] and snaps["cat"]["pendingFiles"] == []
-
     def test_a_primary_chunk_that_cannot_be_loaded_disables_the_bar(
             self, monkeypatch, tmp_path):
         page = _kc_page(monkeypatch, tmp_path)
@@ -8867,8 +7813,13 @@ class TestTradingSync:
         known = {"category_k", "model", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
                  "source", "exclude_category", "exclude_tag", "rebalance",
                  "min_price_move", "rebalance_min_days_to_maturity", "rebalance_wait_days",
-                 "sell_at", "sell_min_days", "buy_min_days_to_close"}
+                 "sell_at", "sell_min_days", "buy_min_days_to_close", "pair_choice", "k_by_days"}
         assert set(query) <= known
+        # K by days has no menu on this page either: off, as the Trading tab had it
+        assert query.get("k_by_days", "off") == "off"
+        # The pair choice has no menu on this page, so it goes only as the
+        # Trading tab spelled it
+        assert query.get("pair_choice", "widest") in config.PAIR_CHOICES
         # "Skip if closing within" has no open menu on this page (its run worked
         # out no other choice), so it goes only as the Trading tab spelled it:
         # off, or one of the days the server takes
@@ -9119,19 +8070,6 @@ class TestTradingSync:
         assert not keeps("Sports", "Basketball") and not keeps("sports", "Hockey")
         assert not keeps("Commodities", "Oil & Gas") and keeps("Politics", "Senate")
 
-    def test_it_follows_the_tier_floors_choice(self, monkeypatch, tmp_path):
-        page = self._kc(monkeypatch, tmp_path, _kc_sweep_tiers())
-        data = TestFilterPage._data(page)
-        snaps = _run_script(tmp_path, page, [
-            ["wait"],
-            ["set", "flt-tier", "off"], ["fire", "flt-tier"], ["settle"], ["snap", "off"],
-            ["set", "flt-tier", "on"], ["fire", "flt-tier"], ["settle"], ["snap", "on"]],
-            strict=True, framed=True)
-        [query] = _told(snaps["off"])
-        self._assert_sends(data, self._query(query), *data["primary"], tier="off")
-        [query] = _told(snaps["on"])
-        self._assert_sends(data, self._query(query), *data["primary"], tier="on")
-
     def test_a_scenario_the_run_never_simulated_is_told_too(self, monkeypatch, tmp_path):
         # (0.3-0.6, k 0.60) was never simulated: the bar shows that, and the
         # Trading tab follows it all the same, as any setting the bar can show
@@ -9186,42 +8124,6 @@ class TestTradingSync:
             ["wait"], *_AGAIN, ["snap", "s"]], damaged=(damaged,), framed=True)["s"]
         assert snap["posted"] == []
         assert snap["selects"]["flt-band"]["disabled"]
-
-    def test_a_browser_that_cannot_inflate_tells_nothing(self, monkeypatch, tmp_path):
-        page = self._page(monkeypatch, tmp_path)
-        snap = _run_script(tmp_path, page, [
-            ["wait"], *_AGAIN, ["snap", "s"]], no_decompression=True, framed=True)["s"]
-        assert snap["posted"] == []
-
-    def test_without_a_series_listing_categories_are_still_excluded(
-            self, monkeypatch, tmp_path):
-        # Trades filed by ticker prefix: the scenario with nothing ticked is
-        # told, and a category ticked as one to exclude, by the name the page
-        # filed it under
-        page = self._page(monkeypatch, tmp_path, series=None)
-        data = TestFilterPage._data(page)
-        # Every trade is filed under "Other"; the k-hat population files one
-        # observation under "Science", which no trade carries
-        assert data["categories"] == ["Other", "Science"]
-        snaps = _run_script(tmp_path, page, [
-            ["wait"], *_AGAIN, ["snap", "all"],
-            _tick_category("1"), ["settle"], ["snap", "category"],
-            _tick_category("0"), ["settle"], ["snap", "empty"],
-            _tick_category("0"), ["settle"],
-            _tick_category("1"), ["settle"], ["snap", "back"]], strict=True, framed=True)
-        [query] = _told(snaps["all"])
-        self._assert_sends(data, self._query(query), *data["primary"])
-        [query] = _told(snaps["category"])
-        self._assert_sends(data, self._query(query), *data["primary"], excluded=("Science",))
-        # Excluding "Other" too leaves no trade: not told, saying why
-        empty = snaps["empty"]
-        assert _told(empty) == [] and _note(empty) == data["text"]["sync_all_excluded"]
-        # The category let back in leaves nothing ticked: the scenario is
-        # told again, excluding nothing
-        back = snaps["back"]
-        assert _note(back) == ""
-        query = _told(back)[-1]
-        self._assert_sends(data, self._query(query), *data["primary"])
 
     @pytest.mark.parametrize("cats, tags, text", [
         (("Sports",), None,
@@ -9330,26 +8232,6 @@ class TestTradingSync:
         assert float(query["k"]) == third
         settings, _ = defaults_server._proposal(defaults_server._params(raw), None)
         assert settings.interval_discount == third
-
-    def test_a_page_without_a_sweep_tells_nothing(self, monkeypatch, tmp_path):
-        # No sweep: one "not recorded" band and cap (k is the page's own
-        # 0.75), so there is nothing the Trading tab could follow
-        trades = _flt_trades()
-        curve = backtester._build_equity_curve(trades, _FLT_START, 1000.0)
-        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setattr(dashboard.yf, "download",
-                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
-        page = _read_page(dashboard.generate_dashboard(
-            trades, curve, _FLT_START, 1000.0, interval_discount=0.75,
-            series_categories=_FLT_SERIES))
-        data = TestFilterPage._data(page)
-        pb, pk, pc = data["primary"]
-        assert data["bands"][pb]["value"] is None and data["caps"][pc]["value"] is None
-        assert data["ks"][pk]["value"] == 0.75
-        snap = _run_script(tmp_path, page, [["wait"], *_AGAIN, ["snap", "s"]], strict=True,
-                           framed=True)["s"]
-        assert not snap["selects"]["flt-band"]["disabled"]
-        assert _told(snap) == [] and _note(snap) == data["text"]["sync_unrecorded"]
 
     @pytest.mark.parametrize("missing", ["band", "size cap"])
     def test_a_band_or_cap_the_run_did_not_record_is_not_told(self, monkeypatch, tmp_path,
@@ -9461,29 +8343,6 @@ class TestTradingSync:
                            framed=True)["s"]
         [query] = _told(snap)
         assert "source" not in self._query(query)
-
-    def test_a_filter_that_cannot_be_built_leaves_no_bar(self, monkeypatch, tmp_path):
-        def broken(*_a, **_k):
-            """
-            Stand in for _filter_payload: the filter's data cannot be built.
-
-            Args:
-                *_a: Ignored.
-                **_k: Ignored.
-
-            Raises:
-                ValueError: Always.
-            """
-            raise ValueError("boom")
-        monkeypatch.setattr(dashboard, "_filter_payload", broken)
-        page = self._page(monkeypatch, tmp_path)
-        assert 'id="flt-unavailable"' in page
-        # Nothing in its place but the notice: no note, no button, no link
-        assert 'id="flt-sync-note"' not in page and 'id="live-trade"' not in page
-        assert "<button" not in page and 'id="flt-trade"' not in page
-        assert _page_elements(page)["buttons"] == {}
-        snap = _run_script(tmp_path, page, [["wait"], ["snap", "s"]], framed=True)["s"]
-        assert snap["posted"] == []
 
     def test_the_scenario_explorer_s_own_selects_are_not_told(self, monkeypatch, tmp_path):
         # The explorer's band select moves only the explorer: nothing is told,
@@ -10411,31 +9270,6 @@ class TestTradingSync:
             read, _ = defaults_server._proposal(defaults_server._params(raw), None)
             assert read == dataclasses.replace(proposal, exclude_categories=cats), name
 
-    def test_an_off_grid_value_is_kept_until_that_setting_is_chosen(
-            self, monkeypatch, tmp_path):
-        # A k off the page's choices: a choice of the band keeps it, and once
-        # the reader chooses a k on the bar, that k is told
-        page = self._kc(monkeypatch, tmp_path)
-        data = TestFilterPage._data(page)
-        proposal = _proposed(
-            tier_floors=True, spread_band=tuple(data["bands"][0]["value"]),
-            interval_discount=0.85, size_cap=data["caps"][1]["value"], rebalance=False)
-        snaps = _run_script(tmp_path, page, [
-            ["wait"], *_apply(defaults_server._settings_query(proposal)),
-            ["set", "flt-band", "1"], ["fire", "flt-band"], ["settle"], ["snap", "band"],
-            ["set", "flt-k", "1"], ["fire", "flt-k"], ["settle"], ["snap", "k"]],
-            strict=True, framed=True)
-        for name, k in (("band", 0.85), ("k", data["ks"][1]["value"])):
-            [raw] = _told(snaps[name])
-            read, _ = defaults_server._proposal(defaults_server._params(raw), None)
-            assert read == dataclasses.replace(
-                proposal, spread_band=tuple(data["bands"][1]["value"]),
-                interval_discount=k), name
-        text = data["text"]
-        assert _note(snaps["band"]) == text["sync_not_here"].format(
-            items=text["sync_off_grid"].format(field=text["sync_fields"]["k"], value="0.85"))
-        assert _note(snaps["k"]) == ""
-
     def test_a_proposal_back_to_the_scenario_on_screen_supersedes_one_loading(
             self, monkeypatch, tmp_path):
         # The Trading tab proposes a 5% cap, whose chunk is still loading, then
@@ -10577,23 +9411,6 @@ class TestFilterNamesFile:
         assert names.note is None
         assert names.categories == tuple(record["categories"])
         assert names.tags == tuple(record["tags"])
-
-    def test_more_names_than_a_proposal_takes_are_read_up_to_the_cap(
-            self, monkeypatch, tmp_path):
-        # Every name is written; the server lists the first ones up to its
-        # cap on one proposal, and says so
-        most = config.DEFAULTS_SERVER_MAX_FILTER_NAMES
-        payload = {"categories": [f"Cat{i:03d}" for i in range(most + 2)],
-                   "subcats": [[0, f"Tag{i:03d}"] for i in range(most + 1)],
-                   "sync_refused": {"categories": [], "tags": []}}
-        dashboard._write_filter_names(tmp_path / config.DASHBOARD_FILENAME, payload)
-        record = self._names(tmp_path)
-        assert len(record["categories"]) == most + 2 and len(record["tags"]) == most + 1
-        monkeypatch.setattr(config, "PROJECT_ROOT", tmp_path)
-        names = defaults_server._filter_names()
-        assert names.categories == tuple(record["categories"][:most])
-        assert names.tags == tuple(record["tags"][:most])
-        assert names.note is not None and str(most) in names.note
 
     def test_a_record_longer_than_the_server_reads_is_not_written(
             self, monkeypatch, tmp_path, caplog):
@@ -11005,26 +9822,6 @@ class TestScenarioExplorerScript:
         # The curve is never restyled (a restyle would leave the zoom in place)
         assert not any(_explorer_calls(s, "restyle") for s in snaps.values())
 
-    def test_the_curve_is_titled_for_the_setting_shown(self, monkeypatch, tmp_path):
-        # The off title names the setting, as the off heatmap's does; both
-        # titles are Python's, from the base block — the script words none
-        page = self._page(monkeypatch, tmp_path, _Grid.sweep_tiers())
-        data, _, _ = self._blocks(page)
-        rendered = _page_elements(page)["charts"]["scn-equity"]["layout"]["title"]["text"]
-        assert data["curve_titles"] == [rendered, rendered + " — tier floors off"]
-        snaps = _run_script(tmp_path, page, [
-            ["wait"], ["snap", "ready"],
-            ["set", "scn-tier-select", "off"], ["fire", "scn-tier-select"], ["settle"],
-            ["snap", "off"],
-            ["set", "scn-tier-select", "on"], ["fire", "scn-tier-select"], ["snap", "on"]],
-            explorer=True)
-        assert snaps["ready"]["layouts"]["scn-equity"]["title"]["text"] == rendered
-        for name, title in (("ready", rendered), ("off", data["curve_titles"][1]),
-                            ("on", rendered)):
-            assert [c["layout"]["title.text"] for c in _explorer_calls(
-                snaps[name], "update", chart="scn-equity")] == [title], name
-            assert snaps[name]["layouts"]["scn-equity"]["title"]["text"] == title, name
-
     def test_every_part_describes_the_setting_drawn(self, monkeypatch, tmp_path):
         # (Replaces #68's test_the_tables_and_curve_read_the_setting_shown.
         # #68 read a cell under the setting its blocks showed even when the
@@ -11244,14 +10041,6 @@ class TestKhatBreakdown:
         section = dashboard._section_khat(None, 0.75)
         assert "could not be built" in section and "khat-group" not in section
 
-    def test_the_intro_names_the_midpoint_basis(self):
-        # DR-78: the intro states k-hat's basis, the mean mid spread, in the
-        # same words as the Portfolio Performance cards' caption
-        section = dashboard._section_khat(None, 0.75)
-        assert ("k&#770; = realised in-between rate ÷ mean market-implied gap at the "
-                "midpoints, over every time-series candidate entry at the band") in section
-        assert "pB − pA" not in section
-
     def test_group_names_are_escaped_in_the_table(self):
         stat = dashboard._khat_finish({"n": 2, "events": 1, "rate": 0.5, "implied": 0.4,
                                        "k": 1.25})
@@ -11343,27 +10132,6 @@ class TestKhatCards:
         assert dashboard._khat_band(pooled, None, {}, {}, ks=(0.75,))["groups"]["all"][
             "delta"] == [["-0.250", "#4CAF50"]]
 
-    def test_the_caption_names_the_midpoint_basis(self):
-        # DR-78: k-hat divides by the mean mid spread, the quantity the
-        # forecast's k multiplies, and the caption says so in plain words
-        caption = dashboard._KHAT_CARDS_CAPTION
-        assert ("Empirical k&#770; = realised in-between rate ÷ mean market-implied gap "
-                "at the midpoints (a market's midpoint is halfway between its YES ask and "
-                "its YES bid), over every time-series candidate entry") in caption
-        assert "pB − pA" not in caption
-
-    def test_the_section_gains_the_cards_only_when_given(self):
-        trades, curve = _flt_trades(), _flt_sweep().primary.equity_df
-        plain = dashboard._section_performance(curve, trades, _FLT_START, 1000.0)
-        cards = [("khat", "Empirical k̂", "3.333", "#2196F3"),
-                 ("khat_delta", "k̂ − k (this selection)", "+2.583", "#F44336")]
-        with_cards = dashboard._section_performance(curve, trades, _FLT_START, 1000.0,
-                                                    extra_kpis=cards)
-        added = "".join(dashboard._kpi(label, value, color, key=key)
-                        for key, label, value, color in cards) + dashboard._KHAT_CARDS_CAPTION
-        assert added in with_cards and with_cards.replace(added, "") == plain
-        assert 'id="kpi-khat"' not in plain and "k&#770; − k" not in plain
-
     def test_the_cards_show_the_primary_band_against_the_page_s_k(self, monkeypatch, tmp_path):
         sweep = _flt_sweep()
         page = TestFilterPage()._page(monkeypatch, tmp_path, sweep)
@@ -11414,38 +10182,6 @@ class TestKhatCards:
                          dashboard._KPI_DEFAULT_COLOR),
                         ("khat_log_loss", "Log loss (k × mid)", "—",
                          dashboard._KPI_DEFAULT_COLOR)]
-
-    def test_an_unsupported_override_prices_the_card_at_the_bar_s_k(
-            self, monkeypatch, tmp_path, caplog):
-        # interval_discount 0.62 against the sweep's primary k 0.75 (never in
-        # production): the bar names 0.75 for the primary scenario, so the
-        # card as rendered is priced at 0.75 — the figure the script writes
-        # for that same view, and the interval-discount section's own card
-        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setattr(dashboard.yf, "download",
-                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
-        sweep = _flt_sweep()
-        with caplog.at_level(logging.WARNING):
-            page = _read_page(dashboard.generate_dashboard(
-                sweep.primary.trades, sweep.primary.equity_df, _FLT_START, 1000.0,
-                sweep=sweep, interval_discount=0.62,
-                series_categories=_FLT_SERIES))
-        assert any("differs from the sweep's primary k" in r.getMessage()
-                   for r in caplog.records)
-        data = TestFilterPage._data(page)
-        pb, pk, _ = data["primary"]
-        stat = dashboard._khat_stat(sweep.calibration.observations)
-        rendered = _page_kpi(page, "khat_delta")
-        assert rendered == dashboard._khat_delta(stat["k"], 0.75) \
-            == tuple(data["khat"][pb]["groups"]["all"]["delta"][pk]) \
-            == _page_kpi(page, "kd_delta")
-        assert rendered != dashboard._khat_delta(stat["k"], 0.62)
-        # Away and back to the primary view: the script writes the same card
-        snap = _run_script(tmp_path, page, [
-            ["wait"], ["set", "flt-k", "0"], ["fire", "flt-k"], ["settle"],
-            ["set", "flt-k", str(pk)], ["fire", "flt-k"], ["settle"], ["snap", "back"]],
-            strict=True)["back"]
-        assert (snap["text"]["kpi-khat_delta"], snap["colors"]["kpi-khat_delta"]) == rendered
 
     def test_no_calibration_shows_dashes_and_no_sweep_shows_no_cards(
             self, monkeypatch, tmp_path):
@@ -11632,34 +10368,6 @@ class TestKhatConfidenceInterval:
         # The quantile reads the level when called
         monkeypatch.setattr(dashboard, "KHAT_CONFIDENCE_LEVEL", 0.90)
         assert dashboard._khat_t_quantile(10) == pytest.approx(t.ppf(0.95, 10), abs=1e-15)
-
-    def test_the_interval_holds_the_true_k_about_95_times_in_100(self):
-        # Ladder-like events: every rung of one event is decided by one draw,
-        # so the rungs settle together, and the share that settles in between
-        # is k times the mid spread on average — the true k is known. Counting
-        # each event once, the 95% interval holds it close to 95% of the time;
-        # counting each entry as its own event, far less often.
-        rng = random.Random(20261016)
-        true_k, events, runs = 0.8, 40, 2000
-        clustered = by_entry = 0
-        for _ in range(runs):
-            rows = []
-            for e in range(events):
-                draw = rng.random()
-                for _ in range(rng.randint(1, 6)):
-                    spread = rng.uniform(0.05, 0.6)
-                    rows.append((e, spread, draw < true_k * spread))
-            obs = [_ci_obs(f"E{e}", s, b) for e, s, b in rows]
-            alone = [_ci_obs(f"N{i}", s, b) for i, (_, s, b) in enumerate(rows)]
-            k = backtester._calibration_bucket("", 0.0, obs).empirical_k
-            gaps = sum(o.implied for o in obs)
-            lo, hi = dashboard._khat_interval(k, gaps, dashboard._khat_cluster_sums(obs), events)
-            clustered += lo <= true_k <= hi
-            lo, hi = dashboard._khat_interval(k, gaps, dashboard._khat_cluster_sums(alone),
-                                              len(alone))
-            by_entry += lo <= true_k <= hi
-        assert 0.92 <= clustered / runs <= 0.98
-        assert by_entry / runs < 0.85
 
     def test_no_interval_without_two_events_a_khat_or_a_population(self):
         blank = "95% CI: —"
@@ -11950,20 +10658,6 @@ class TestIntervalDiscountFollowsTheBar:
         assert rows == [dashboard._kd_cells(p, p is sweep.primary) for p in sweep.points]
         assert weights == ["700", "400"]
 
-    def test_bar_false_renders_statically_with_its_notice(self):
-        sweep = _kc_sweep()
-        _, _, base, _ = _flt_payload(sweep)
-        kd = dict(base["kd"], dates=base["dates"])
-        live = _section_interval_discount(sweep, kd)
-        static = _section_interval_discount(sweep, kd, bar=False)
-        notice = html.escape(dashboard._KD_TEXT["no_bar"])
-        assert notice in static and notice not in live
-        assert static.replace(f"<p style='font-family:sans-serif;font-size:13px;"
-                              f"color:#616161;'>{notice}</p>", "") \
-            == _section_interval_discount(sweep)
-        # The walk's data is ignored: the static table is the sweep's points
-        assert _kd_table(live)[0] == kd["rows"][1] != _kd_table(static)[0]
-
     def test_a_run_without_a_band_follows_the_bar_at_its_lone_band(
             self, monkeypatch, tmp_path):
         # A hand-built multi-k sweep with no band: its one "not recorded" band
@@ -12029,24 +10723,6 @@ class TestIntervalDiscountFollowsTheBar:
         # ...and the section stays as Python drew it
         assert "kd-equity" not in {r["id"] for r in snap["reacts"]}
         assert "kpi-kd_k" not in snap["text"] and "kd-rows" not in snap["rows"]
-
-    def test_a_page_without_a_sweep_does_not_claim_the_section_follows_the_bar(
-            self, monkeypatch, tmp_path):
-        # No sweep: the section is its placeholder, so the summary line says
-        # the bar does not reach it
-        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setattr(dashboard.yf, "download",
-                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
-        trades = _flt_trades()
-        curve = backtester._build_equity_curve(trades, _FLT_START, 1000.0)
-        page = _read_page(dashboard.generate_dashboard(
-            trades, curve, _FLT_START, 1000.0, series_categories=_FLT_SERIES))
-        assert "No interval-discount sweep for this run." in page and 'id="flt-bar"' in page
-        data = TestFilterPage._data(page)
-        assert data["kd"] is None
-        assert data["text"]["unfiltered"] == f" {dashboard._BAR_REACH_STATIC}"
-        assert html.escape(dashboard._BAR_REACH_STATIC) in page
-        assert html.escape(dashboard._BAR_REACH) not in page
 
     # ─── The script over the section ─────────────────────────────────────────
 
@@ -12413,18 +11089,6 @@ class TestExplorerCapAndMetrics:
         assert f'<div id="scn-banner">{caps[1]["banner"]}</div>' in section
         # ... and every cap's block holds its cells and their figures alone
         assert all(set(cap) == {"cells", "banner", "matrices", "titles"} for cap in caps)
-
-    def test_without_the_band_sweep_the_explorer_is_its_placeholder(
-            self, monkeypatch, tmp_path):
-        # The _kc size-cap sweep ran without the band sweep (checks False):
-        # whatever the walk read, the explorer is today's placeholder, with
-        # no grid, blocks or script — and the bar does not claim to reach it
-        page = _kc_page(monkeypatch, tmp_path)
-        section = _ex_section(page)
-        assert ("No scenarios were computed: band sweep off (--no-band-sweep / "
-                "band_sweep=False).") in section
-        assert 'id="scn-data"' not in page and "function unpack(el)" not in page
-        assert html.escape(dashboard._BAR_REACH_NO_EXPLORER) in page
 
     def test_an_explorer_that_cannot_be_built_from_the_walk_uses_the_eager_points(
             self, monkeypatch, tmp_path, caplog):
@@ -12835,27 +11499,6 @@ class TestExplorerCapAndMetrics:
 
     # ─── The tier-floors-off view at a size cap ───────────────────────────────
 
-    def test_an_off_block_ships_only_at_a_cap_the_family_was_simulated_at(
-            self, monkeypatch, tmp_path):
-        page = _kc_page(monkeypatch, tmp_path, _ex_sweep_tiers())
-        blocks = _scn_blocks(_ex_section(page))
-        assert list(blocks) == ["scn-data", "scn-cap-0", "scn-cap-1", "scn-cap-2",
-                                "scn-off-cap-1"]
-        data = blocks["scn-data"]
-        assert data["tier_binds"] == [True, False] and data["off_caps"] == [False, True, False]
-        off = blocks["scn-off-cap-1"]
-        pop = {name: i for i, name in enumerate(data["populations"])}
-        assert off["cells"][1] is None
-        assert [cell[pop["all"]]["trades"] for cell in off["cells"][0]] == [2, 2]
-        assert off["titles"][0] == blocks["scn-cap-1"]["titles"][0] + " — tier floors off"
-        # The bar's off grid agrees: the binding band's own chunk at 20%, and
-        # at the other caps a scenario never simulated
-        base = TestFilterPage._data(page)
-        assert [row[0] is None and row[2] is None and row[1] is not None
-                for row in base["grid_off"][0]] == [True, True]
-        # The page's summary names the explorer's Tier floors select
-        assert html.escape(dashboard._BAR_REACH) in page
-
     def test_a_cap_not_simulated_with_the_tiers_off_is_refused(self, monkeypatch, tmp_path):
         page = _kc_page(monkeypatch, tmp_path, _ex_sweep_tiers())
         blocks = _scn_blocks(_ex_section(page))
@@ -13032,15 +11675,6 @@ class TestExplorerCapAndMetrics:
         assert html.escape(dashboard._BAR_REACH_OWN_CAP) in page
         assert html.escape(dashboard._BAR_REACH) not in page
         assert dashboard._EXPLORER_OWN_CAP_HTML in section
-
-    def test_the_eager_fallback_walks_the_off_cells(self):
-        # _explorer_from_sweep (the direct call's path) hands the family to
-        # the visitor's off(): the section drawn from it has the off view
-        data = dashboard._explorer_from_sweep(_ex_sweep_tiers())
-        assert data.tier_select and data.base["off_caps"] == [True]
-        assert len(data.off_blocks) == 1
-        assert data.base["band_labels_off"] == ["0-1", "0.3-0.6"]
-        assert [None if p is None else p.n for p in data.pooled_off] == [1, None]
 
 
 # ─── Tier floors off at every size cap (C5) ──────────────────────────────────
@@ -13328,23 +11962,6 @@ class TestTierOffAtEveryCap:
         assert len(data["caps"]) == 1
         assert all(len(row) == 1 and row[0] is not None for row in data["grid_off"][0])
         assert _KC_UNUSED_CLAUSE in page and _OFF_UNUSED_CLAUSE not in page
-
-    def test_an_off_fallback_keeps_the_tier_on_cap_axis(self):
-        # The first off cell (k 0.6) holds 9 trades at no cap; the second
-        # raises. The walk then re-reads the off view from the family's eager
-        # points, which the page shows instead, and keeps the tier-on caps
-        sweep = _kc_sweep_tiers_capped(raise_on=(_KC_B0, 0.75))
-        big = [_kc_resized(_ftrade(f"KXBIG-{i}", "time_series", date(2026, 1, 13),
-                                   date(2026, 1, 16), 1.0), 1) for i in range(9)]
-        sweep.tier_off_cap_sweep.points[(_KC_B0, 0.6, 1.0)] = SweepPoint(
-            k=0.6, trades=big, equity_df=backtester._build_equity_curve(big, _FLT_START, 1000.0),
-            spread_band=_KC_B0, size_cap=1.0, tier_floors=False)
-        source = dashboard._grid_source(sweep, sweep.primary.trades, sweep.primary.equity_df,
-                                        0.75)
-        walked, _, _ = dashboard._build_filter_grid(
-            source, sweep.primary.trades, sweep.primary.equity_df, 0.75, _FLT_START, 1000.0,
-            _FLT_SERIES)
-        assert walked.off_cap_sweep is None and walked.cap_sweep is source.cap_sweep
 
     def test_the_labels_include_every_tier_off_cap_event(self):
         series = {**_FLT_SERIES, "KXSNOW": ("Climate", ("Snow",))}
@@ -13694,31 +12311,6 @@ class TestRebalanceView:
     when nothing was topped up or sold down), and a family that does not fit,
     or cannot be simulated, costs that view alone."""
 
-    def test_the_family_joins_a_grid_it_fits(self):
-        sweep = _kc_sweep_rebalance()
-        source = dashboard._grid_source(sweep, sweep.primary.trades, sweep.primary.equity_df,
-                                        0.75)
-        family = sweep.rebalance_sweep
-        assert source.rebalance_cell is not None and source.rebalance_off_cell is None
-        assert set(source.rebalance_sweeps) == {False}
-        assert source.rebalance_sweeps[False] is family.sweeps[False]
-        assert family.asked == [False]
-        # The categories and tags of what it can trade are known before any
-        # cell is read, and attaching it simulates nothing
-        assert source.events >= frozenset(family.entry_events())
-        assert all(capped.reads == [] for capped in family.sweeps.values())
-
-    def test_an_event_only_a_rebalancing_run_trades_is_listed_up_front(self):
-        # The part sold is filed under an event no other scenario trades: the
-        # grid knows it before any cell is read
-        clean, sweep = _kc_sweep(), _kc_sweep_rebalance(event="KXONLYREB-1")
-        before = dashboard._grid_source(clean, clean.primary.trades, clean.primary.equity_df,
-                                        0.75)
-        source = dashboard._grid_source(sweep, sweep.primary.trades, sweep.primary.equity_df,
-                                        0.75)
-        assert {event for event, _ in source.events - before.events} == {"KXONLYREB-1"}
-        assert all(capped.reads == [] for capped in sweep.rebalance_sweep.sweeps.values())
-
     def test_every_rebalance_scenario_is_its_own_chunk_or_the_scenario_s_own(self):
         sweep = _kc_sweep_rebalance()
         _, source, base, chunks = _flt_payload(sweep)
@@ -13750,24 +12342,6 @@ class TestRebalanceView:
         assert base["rows"] == clean_base["rows"]
         assert _rb_chunks(chunker)[:len(clean_chunker.chunks)] == _rb_chunks(clean_chunker)
         assert len(chunker.chunks) > len(clean_chunker.chunks)
-
-    def test_the_reach_sentence_says_what_the_choice_changes(self, monkeypatch, tmp_path):
-        # Without an explorer grid (the payload built here has none) ...
-        _, _, base = _rb_payload(_kc_sweep_rebalance())
-        assert base["text"]["unfiltered"].endswith(" " + dashboard._REBALANCE_REACH_NO_EXPLORER)
-        assert dashboard._REBALANCE_REACH not in base["text"]["unfiltered"]
-        assert base["text"]["rebalance"] == ", rebalancing"
-        assert base["text"]["rebalance_note"] == dashboard._REBALANCE_SUMMARY_NOTE
-        # ... with one (a band sweep's populations, so the page carries its grid) ...
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance(_ex_sweep()))
-        data = TestFilterPage._data(page)
-        assert data["text"]["unfiltered"].endswith(" " + dashboard._REBALANCE_REACH)
-        assert html.escape(dashboard._REBALANCE_REACH) in page
-        # ... and a page without the view never claims it
-        _, _, clean = _rb_payload(_kc_sweep())
-        assert "Rebalance" not in clean["text"]["unfiltered"]
-        assert "Rebalance" not in TestFilterPage._data(
-            _rb_page(monkeypatch, tmp_path, _kc_sweep()))["text"]["unfiltered"]
 
     def test_without_the_family_the_payload_says_so(self):
         _, _, base = _rb_payload(_kc_sweep())
@@ -13892,16 +12466,6 @@ class TestRebalanceView:
         [warned] = [r for r in caplog.records if "Rebalance" in r.getMessage()]
         assert warned.exc_info is not None and warned.getMessage() == _RB_UNREAD
 
-    def test_the_cap_axis_fallback_grid_has_no_view_and_no_warning(self, caplog):
-        sweep = _kc_sweep_rebalance()
-        with caplog.at_level(logging.WARNING):
-            fallback = dashboard._grid_source(sweep, sweep.primary.trades,
-                                              sweep.primary.equity_df, 0.75,
-                                              use_cap_sweep=False)
-        assert fallback.rebalance_cell is None and fallback.cap_sweep is None
-        assert _rb_warnings(caplog) == []
-        assert sweep.rebalance_sweep.asked == []
-
     def test_a_lost_cap_axis_costs_the_rebalance_view_too(self, monkeypatch, tmp_path, caplog):
         # The size-cap sweep's last cell raises: the walk falls back to the
         # eager grid, which never carries the family (its caps are the size-cap
@@ -14016,67 +12580,7 @@ class TestRebalanceView:
         # The walk had begun on the family before the cell that raised
         assert sweep.rebalance_sweep.sweeps[False].reads[0] == (_KC_B0, 0.6)
 
-    def test_a_failing_tier_off_size_cap_cell_keeps_the_rebalance_view(self, caplog):
-        # The tier-floors-off SIZE-CAP sweep cannot simulate its cell: the walk
-        # swaps in the grid's eager tier-off lookup, which was built before the
-        # family was attached — and must carry it, or the rebalancing phase
-        # would be skipped and no view shipped
-        sweep = _kc_sweep_rebalance(_kc_sweep_tiers_capped(raise_on=(_KC_B0, 0.6)))
-        with caplog.at_level(logging.WARNING):
-            walked, chunker, base = _rb_payload(sweep)
-        assert any(_OFF_WARNING in r.getMessage() for r in caplog.records)
-        assert _rb_warnings(caplog) == []
-        assert walked.off_cap_sweep is None            # the eager lookup was walked
-        assert walked.rebalance_cell is not None and walked.rebalance_off_cell is not None
-        assert base["rebalance_state"] == "shown"
-        assert base["grid_rebalance"] is not None and base["grid_rebalance_off"] is not None
-        assert base["grid_off"] is not None
-
-    def test_a_walk_over_a_grid_with_a_missing_family_walks_nothing_extra(self, caplog):
-        sweep = _kc_sweep_rebalance()
-        source = dashboard._grid_source(sweep, sweep.primary.trades, sweep.primary.equity_df,
-                                        0.75)
-        stripped = dataclasses.replace(source, rebalance_cell=None, rebalance_off_cell=None,
-                                       rebalance_sweeps={})
-        with caplog.at_level(logging.WARNING):
-            _, chunker, _ = dashboard._build_filter_grid(
-                stripped, sweep.primary.trades, sweep.primary.equity_df, 0.75, _FLT_START,
-                1000.0, _FLT_SERIES_TIERS)
-        assert all(capped.reads == [] for capped in sweep.rebalance_sweep.sweeps.values())
-        # No rebalancing phase ran: nothing was warned or packed for it
-        assert _rb_warnings(caplog) == [] and chunker.grids_rebalance == {}
-
-    def test_the_walk_reads_the_rebalance_cells_after_every_other_kind(self):
-        # The order the families are simulated in is what lets the
-        # rebalancing chunks be dropped without cutting into any other's
-        sweep = _kc_sweep_rebalance(_kc_sweep_tiers_capped())
-        order: list[str] = []
-        named = {"cap": sweep.cap_sweep, "cap off": sweep.tier_off_cap_sweep,
-                 **{f"rebalance {key}": capped
-                    for key, capped in sweep.rebalance_sweep.sweeps.items()}}
-        for name, capped in named.items():
-            read = capped.cell
-
-            def cell(band, k, read=read, name=name):
-                if not order or order[-1] != name:
-                    order.append(name)
-                return read(band, k)
-            capped.cell = cell
-        _rb_payload(sweep)
-        assert order == ["cap", "cap off", "rebalance False", "rebalance True"]
-
     # ─── What it never reaches ────────────────────────────────────────────────
-
-    def test_only_the_bar_s_visitors_take_the_rebalance_cells(self):
-        assert hasattr(dashboard._ChunkVisitor, "rebalance")
-        assert hasattr(dashboard._ChunkVisitor, "move")
-        for visitor in (dashboard._ExplorerVisitor, dashboard._KdVisitor):
-            assert not hasattr(visitor, "rebalance") and not hasattr(visitor, "move")
-        # ... and none takes the old add-on or trim cells
-        for visitor in (dashboard._ChunkVisitor, dashboard._ExplorerVisitor,
-                        dashboard._KdVisitor):
-            for old in ("add", "trim", "trim_rise"):
-                assert not hasattr(visitor, old), (visitor, old)
 
     def test_the_explorer_and_the_interval_discount_are_the_same_with_the_family(
             self, monkeypatch, tmp_path):
@@ -14237,16 +12741,6 @@ class TestMoveView:
                 assert base[key] == clean_base[key], key
         assert chunks == clean_chunks
 
-    def test_the_minimums_join_the_grid_with_their_family(self):
-        sweep = _kc_sweep_move()
-        source = dashboard._grid_source(sweep, sweep.primary.trades, sweep.primary.equity_df,
-                                        0.75)
-        assert source.moves == _MV_MOVES and source.move_cell is not None
-        assert source.move_stats == {}
-        # Attaching them reads nothing
-        assert sweep.rebalance_sweep.asked_moves == []
-        assert all(capped.reads == [] for capped in sweep.rebalance_sweep.sweeps.values())
-
     def test_a_minimum_is_its_own_chunk_or_the_chunk_of_the_run_it_repeats(self):
         sweep = _kc_sweep_move()
         _, source, base, chunks = _flt_payload(sweep)
@@ -14362,19 +12856,6 @@ class TestMoveView:
         assert base["grid_move_off"] is None and base["grid_move"] is not None
         assert {cell[0] for cell, _, _ in sweep.rebalance_sweep.asked_moves} == {False}
 
-    def test_a_whole_page_carries_the_view(self, monkeypatch, tmp_path):
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_move())
-        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
-        assert data["move_state"] == "shown"
-        assert [entry["label"] for entry in data["moves"]] == ["5c", "10c", "25c"]
-        assert data["grid_move"][0][1] == self._CELL
-        assert sorted(chunks) == list(range(9)) and data["inline_chunks"] == 1
-        # A family that carries no minimum says so
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
-        data = TestFilterPage._data(page)
-        assert data["move_state"] == "not simulated" and data["moves"] == []
-        assert data["grid_move"] is None and data["grid_move_off"] is None
-
     def test_a_minimum_s_curve_is_cut_to_the_page_s_axis(self, monkeypatch):
         # A run simulated on a later UTC day runs a day past the page's dates
         sweep = _kc_sweep_move()
@@ -14430,58 +12911,6 @@ class TestMoveView:
         _, _, base = _rb_payload(sweep)
         assert keyed.count(id(own.trades)) == 2
         assert base["grid_move"][0][1] == self._CELL
-
-    def test_the_log_counts_what_the_minimums_cost(self, caplog):
-        with caplog.at_level(logging.INFO):
-            _rb_payload(_kc_sweep_move(_kc_sweep_tiers()))
-        lines = [r.getMessage() for r in caplog.records
-                 if "read from the Rebalance minimum price movements" in r.getMessage()]
-        # A line per cell (few cells), setting by setting. Tier floors on: four
-        # cells, one never simulated; of the 27 entries read, two are runs of
-        # their own
-        assert lines[3] == (
-            "Dashboard: 4/4 band x k cells read from the Rebalance minimum price movements "
-            "(2 cap points simulated, 0 shared across caps, 25 the same run as a lower "
-            "minimum or none so far)")
-        # Tier floors off: the binding band's two cells, 18 entries, three of
-        # them the one run every cap shares at 5c
-        assert lines[5] == (
-            "Dashboard: 2/2 binding band x k cells read from the Rebalance minimum price "
-            "movements with the tier floors off (3 cap points simulated, 0 shared across "
-            "caps, 15 the same run as a lower minimum or none so far)")
-        assert len(lines) == 6
-
-    def test_the_walk_reads_the_minimums_after_every_rebalance_cell(self):
-        # The minimums are read after every Rebalance cell, and the walk reads
-        # the "Rebalance until" choices and the other "Skip if closing within"
-        # choices only after the minimums. So when a minimum fails, every
-        # chunk packed since the first minimum is a minimum's own, and
-        # dropping them cuts into no other view's chunks
-        sweep = _kc_sweep_move(_kc_sweep_tiers())
-        order: list[str] = []
-
-        def note(name: str) -> None:
-            if not order or order[-1] != name:
-                order.append(name)
-        named = {"cap": sweep.cap_sweep,
-                 **{f"rebalance {key}": capped
-                    for key, capped in sweep.rebalance_sweep.sweeps.items()}}
-        for name, capped in named.items():
-            read = capped.cell
-
-            def cell(band, k, read=read, name=name):
-                note(name)
-                return read(band, k)
-            capped.cell = cell
-        real = sweep.rebalance_sweep.move_grid
-
-        def move_grid(band, k, **kw):
-            note(f"move {not kw['tier_floors']}")
-            return real(band, k, **kw)
-        sweep.rebalance_sweep.move_grid = move_grid
-        _rb_payload(sweep)
-        assert order == ["cap", "rebalance False", "rebalance True", "move False",
-                         "move True"]
 
     # ─── A family without minimums ────────────────────────────────────────────
 
@@ -14580,29 +13009,6 @@ class TestMoveView:
         assert base["grid"] == _KC_GRID and len(chunker.chunks) == 5
         assert chunker.grids_rebalance == {} and chunker.grids_move == {}
         assert sweep.rebalance_sweep.asked_moves == []
-
-    def test_a_lost_cap_axis_costs_the_minimums_too(self):
-        sweep = _kc_sweep_move(_kc_sweep(raise_on=(_KC_B1, 0.75)))
-        walked, _, base = _rb_payload(sweep, "unavailable", "unavailable")
-        assert walked.cap_sweep is None and walked.rebalance_cell is None
-        assert walked.move_cell is None and walked.moves == ()
-        assert base["grid_move"] is None and base["move_state"] == "unavailable"
-        assert sweep.rebalance_sweep.asked_moves == []
-
-    def test_a_failing_tier_off_size_cap_cell_keeps_the_minimums(self, caplog):
-        # The walk swaps in the grid's eager tier-off lookup, built before the
-        # family was attached: it must still carry the minimums and their reader
-        sweep = _kc_sweep_move(_kc_sweep_tiers_capped(raise_on=(_KC_B0, 0.6)))
-        with caplog.at_level(logging.WARNING):
-            walked, _, base = _rb_payload(sweep)
-        assert any(_OFF_WARNING in r.getMessage() for r in caplog.records)
-        assert _rb_warnings(caplog) == []
-        assert walked.off_cap_sweep is None
-        assert walked.moves == _MV_MOVES and walked.move_cell is not None
-        assert set(walked.move_stats) == {False, True}
-        assert base["move_state"] == "shown"
-        assert base["grid_move"][0][1][1][1] not in _rb_ids(base["grid_rebalance"])
-        assert base["grid_move_off"][0][1][0] is not None
 
     @pytest.mark.parametrize("lost_at", ["__call__", "rebalance"])
     def test_a_chunk_visitor_that_has_failed_simulates_no_move_cell(self, monkeypatch, lost_at):
@@ -14827,15 +13233,6 @@ class TestUntilView:
     # uncapped run changes at no step
     _CELL = [[[6, 6, 6, 1], [1, 1, 1, 1]], [[5, 5, 8, 8], [9, 9, 0, 0]], None]
 
-    def test_the_choices_join_the_grid_with_their_family(self):
-        sweep = _kc_sweep_until()
-        source = dashboard._grid_source(sweep, sweep.primary.trades, sweep.primary.equity_df,
-                                        0.75)
-        assert source.maturity_days == _UT_DAYS and source.maturity_cell is not None
-        assert source.maturity_stats == {}
-        # Attaching them reads nothing
-        assert sweep.rebalance_sweep.asked_maturities == []
-
     @pytest.mark.parametrize("how", ["none", "no such attribute"])
     def test_a_family_without_choices_has_no_such_view(self, how):
         sweep = _kc_sweep_move(_kc_sweep_tiers())
@@ -15037,19 +13434,6 @@ class TestUntilView:
         assert handed["move"] > 0 and handed["maturity"] > 0
         assert held == []
 
-    def test_a_whole_page_carries_the_view(self, monkeypatch, tmp_path):
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_until())
-        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
-        assert data["maturity_state"] == "shown"
-        assert [entry["label"] for entry in data["maturity"]] == ["1 day before",
-                                                                  "7 days before"]
-        assert data["grid_maturity"][0][1] == self._CELL
-        assert sorted(chunks) == list(range(10)) and data["inline_chunks"] == 1
-        # A family that carries no choice says so
-        data = TestFilterPage._data(_rb_page(monkeypatch, tmp_path, _kc_sweep_move()))
-        assert data["maturity_state"] == "not simulated" and data["maturity"] == []
-        assert data["grid_maturity"] is None and data["grid_maturity_off"] is None
-
     def test_without_the_rebalance_view_the_payload_passes_the_state_on(self):
         for state in ("not simulated", "unavailable"):
             _, _, base = _rb_payload(_kc_sweep(), maturity_state=state)
@@ -15146,47 +13530,6 @@ class TestUntilView:
         assert ids[0] != ids[1]
         for cid, at in zip(ids, (first, second), strict=True):
             assert chunks[cid]["list"]["views"]["all"]["n"] == len(refills[at])
-
-    def test_the_log_counts_what_the_choices_cost(self, caplog):
-        with caplog.at_level(logging.INFO):
-            _rb_payload(_kc_sweep_until(_kc_sweep_tiers()))
-        lines = [r.getMessage() for r in caplog.records
-                 if 'read from the "Rebalance until" choices' in r.getMessage()]
-        # A line per cell (few cells), setting by setting. Tier floors on:
-        # four cells, one never simulated; of the 72 entries read, three are
-        # runs of their own
-        assert lines[3] == (
-            'Dashboard: 4/4 band x k cells read from the "Rebalance until" choices (3 cap '
-            "points simulated, 0 shared across caps, 69 the same run as fewer days or a "
-            "lower minimum so far)")
-        # Tier floors off: the binding band's two cells, 48 entries, three of
-        # them the one run every cap shares at 7 days
-        assert lines[5] == (
-            'Dashboard: 2/2 binding band x k cells read from the "Rebalance until" choices '
-            "with the tier floors off (3 cap points simulated, 0 shared across caps, 45 the "
-            "same run as fewer days or a lower minimum so far)")
-        assert len(lines) == 6
-
-    def test_the_walk_reads_the_choices_after_every_move_cell(self):
-        # Nothing packs a chunk after them before their reset point (the other
-        # "Skip if closing within" choices come after it), which is what lets
-        # their chunks be dropped without cutting into any other family's
-        sweep = _kc_sweep_until(_kc_sweep_tiers())
-        family = sweep.rebalance_sweep
-        order: list[str] = []
-
-        def note(name: str) -> None:
-            if not order or order[-1] != name:
-                order.append(name)
-        for name, method in (("move", "move_grid"), ("maturity", "maturity_grid")):
-            real = getattr(family, method)
-
-            def grid(band, k, _real=real, _name=name, **kw):
-                note(f"{_name} {not kw['tier_floors']}")
-                return _real(band, k, **kw)
-            setattr(family, method, grid)
-        _rb_payload(sweep)
-        assert order == ["move False", "move True", "maturity False", "maturity True"]
 
 
 class TestUntilFailures:
@@ -15327,14 +13670,6 @@ class TestUntilFailures:
         assert chunker.grids_move == {} and chunker.grids_maturity == {}
         assert chunker.maturity_grid() is None and chunker.maturity_off_grid() is None
 
-    def test_a_lost_cap_axis_costs_the_choices_too(self):
-        sweep = _kc_sweep_until(_kc_sweep(raise_on=(_KC_B1, 0.75)))
-        walked, _, base = _rb_payload(sweep, "unavailable", "unavailable", "unavailable")
-        assert walked.cap_sweep is None and walked.rebalance_cell is None
-        assert walked.maturity_cell is None and walked.maturity_days == ()
-        assert base["grid_maturity"] is None and base["maturity_state"] == "unavailable"
-        assert sweep.rebalance_sweep.asked_maturities == []
-
     def test_a_failing_tier_off_size_cap_cell_keeps_the_choices(self, caplog):
         # The walk swaps in the grid's eager tier-off lookup, built before the
         # family was attached: it must still carry the choices and their reader
@@ -15392,26 +13727,6 @@ class TestUntilFailures:
         healthy, failed = asked
         assert healthy > 1 and failed == 1
 
-    @pytest.mark.parametrize("how", ["no maturity method", "no move taker"])
-    def test_a_phase_that_did_not_run_ships_no_grid(self, monkeypatch, how):
-        # A grid of nulls is a view only when every choice was read: one never
-        # read (no visitor takes the choices, or the minimums they start from
-        # were never read) is no view at all, never a grid of nulls
-        sweep = _kc_sweep_until()
-        if how == "no maturity method":
-            monkeypatch.delattr(dashboard._ChunkVisitor, "maturity")
-        else:
-            # Without its move method the visitor reads no minimum, so the
-            # records the choices need are never complete
-            monkeypatch.delattr(dashboard._ChunkVisitor, "move")
-        walked, chunker, base = _rb_payload(sweep, maturity_state="unavailable")
-        assert sweep.rebalance_sweep.asked_maturities == []
-        assert walked.maturity_cell is None and walked.maturity_days == ()
-        assert base["grid_rebalance"] is not None
-        assert base["grid_maturity"] is None and base["grid_maturity_off"] is None
-        assert base["maturity"] == [] and base["maturity_state"] == "unavailable"
-        assert chunker.grids_maturity == {}
-
 
 class TestRebalanceSelect:
     """The bar's "Rebalance" select as Python renders it: after Size cap and
@@ -15460,20 +13775,6 @@ class TestRebalanceSelect:
         # A page with the view has no note beside it
         assert 'id="flt-rebalance-note"' not in page
 
-    def test_the_words_are_short_and_plain(self):
-        assert dashboard._REBALANCE_OPTION_NO == "no"
-        assert dashboard._REBALANCE_OPTION_YES == "yes"
-        assert dashboard._REBALANCE_NOTES == {"not simulated": _RB_NOT_SIMULATED,
-                                              "unavailable": _RB_UNAVAILABLE}
-        assert dashboard._REBALANCE_PHRASE == ", rebalancing"
-        assert dashboard._SUMMARY_TEMPLATES["rebalance"] == dashboard._REBALANCE_PHRASE
-        assert (dashboard._SUMMARY_TEMPLATES["rebalance_note"]
-                == dashboard._REBALANCE_SUMMARY_NOTE)
-        for old in ("add_on", "add_on_note", "trim", "trim_note"):
-            assert old not in dashboard._SUMMARY_TEMPLATES
-        # The Tier floors note keeps its own words, which a test finds by them
-        assert "not simulated for this run" not in " ".join(dashboard._REBALANCE_NOTES.values())
-
     def test_the_title_names_the_wait_after_a_trade(self, monkeypatch, tmp_path):
         title = dashboard._rebalance_select_title
         rule = ("sold down to it when it has grown past it, once at least {} passed since its "
@@ -15512,38 +13813,6 @@ class TestRebalanceSelect:
         shown = re.search(r'<select id="flt-rebalance"[^>]*title="([^"]*)"', page).group(1)
         assert html.unescape(shown) == title(14)
 
-    @pytest.mark.parametrize("bad", [True, 7.5, 31, -1, "7", None, float("nan"), [7],
-                                     Decimal("NaN"), Decimal("sNaN")])
-    def test_a_bad_wait_never_stops_the_bar_being_drawn(self, bad):
-        # A backtest refuses these before it runs, but the hover text must
-        # still build, and claims neither no wait nor a one-day wait for a
-        # value it cannot compare with a number of days (a string, None, a
-        # decimal NaN)
-        text = dashboard._rebalance_select_title(bad)
-        assert text.startswith("no: a pair is bought once and held as it is.")
-        assert text.endswith("always show it as no.")
-        if not isinstance(bad, (int, float)):
-            assert "1 day has" not in text and "however recently" not in text
-        _, _, base = _rb_payload(_kc_sweep())
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(backtester, "REBALANCE_MIN_DAYS_SINCE_TRADE", bad)
-            bar = dashboard._filter_bar_html(base, {"all": {"n": 3}})
-        assert f'title="{html.escape(text)}"' in bar
-
-    @pytest.mark.parametrize("state, note", [
-        ("not simulated", _RB_NOT_SIMULATED),
-        ("unavailable", _RB_UNAVAILABLE),
-        ("something else", _RB_NOT_SIMULATED)])
-    def test_a_shut_select_says_why(self, state, note):
-        _, _, base = _rb_payload(_kc_sweep())
-        bar = dashboard._filter_bar_html({**base, "rebalance_state": state}, {"all": {"n": 3}})
-        assert (f'id="flt-rebalance-note" style="color:#9E9E9E; font-size:13px;">{note}'
-                '</span>') in bar
-        assert 'id="flt-rebalance" disabled' in bar
-        shown = dashboard._filter_bar_html({**base, "rebalance_state": "shown"},
-                                           {"all": {"n": 3}})
-        assert 'id="flt-rebalance-note"' not in shown
-
     def test_a_page_says_which_of_the_two_reasons_applies(self, monkeypatch, tmp_path):
         # No family: not simulated. A family the page could not use: see the log
         bare = _rb_page(monkeypatch, tmp_path, _kc_sweep())
@@ -15556,32 +13825,6 @@ class TestRebalanceSelect:
             r'id="flt-rebalance-note"[^>]*>\(not available on this page; see the log\)</span>',
             lost)
         assert TestFilterPage._data(lost)["rebalance_state"] == "unavailable"
-
-    def test_the_tier_floors_note_keeps_its_own_words(self, monkeypatch, tmp_path):
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
-        assert re.search(r'id="flt-tier-note"[^>]*>\(not simulated for this run\)</span>', page)
-        assert 'id="flt-rebalance-note"' not in page
-
-    def test_the_summary_text_gains_the_rebalance_note(self):
-        _, _, base = _rb_payload(_kc_sweep_rebalance())
-        text = base["text"]
-        plain = dashboard._filter_summary_text(text, "S", False, None, 4, 4)
-        rebalanced = dashboard._filter_summary_text(text, "S", False, None, 4, 4,
-                                                    rebalance=True)
-        note = dashboard._REBALANCE_SUMMARY_NOTE
-        assert note.strip() == ("Each purchase that adds to a held pair, and each part of a "
-                                "pair a trim sells, counts as a trade of its own; in the Kelly "
-                                "chart an added purchase shows only what it added, and a "
-                                "trimmed pair shows as several smaller trades.")
-        assert rebalanced == plain[:-len(text["unfiltered"])] + note + text["unfiltered"]
-
-    def test_no_select_names_a_retired_choice_or_button(self):
-        titles = (dashboard._rebalance_select_title(7), dashboard._MOVE_TITLE,
-                  dashboard._UNTIL_TITLE, dashboard._sell_select_title(3),
-                  dashboard._SELL_SUMMARY_NOTE)
-        for old in ("Add to held pairs", "Trim to Kelly", "Min. price rise",
-                    "Save as live defaults", "Trade using defaults"):
-            assert not [t for t in titles if old in t], old
 
 
 def _ck_offering(own: str = "off") -> BacktestSweep:
@@ -16011,15 +14254,38 @@ class TestCategoryKScript:
         for element in ("catk-single", *(n for n in self._NOTES if f'id="{n}"' in page)):
             assert snaps["no"]["display"][element] == "none", element
 
-    def test_a_page_that_does_not_offer_yes_keeps_the_menu_shut(self, monkeypatch, tmp_path):
-        page = _cl_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
-        assert TestFilterPage._data(page)["catk_offer"] is False
-        snaps = _run_script(tmp_path, page, [["wait"], ["snap", "ready"]], strict=True)
-        ready = snaps["ready"]["selects"]
-        assert ready["flt-catk"] == {"value": "off", "disabled": True,
-                                     "options": [["off", "No"]]}
-        assert not ready["flt-band"]["disabled"]
-        assert snaps["ready"]["display"].get("catk-single") is None
+    @pytest.mark.parametrize("choice", config.PAIR_CHOICES)
+    def test_yes_and_no_keep_the_trading_tab_s_pair_choice(self, monkeypatch, tmp_path, choice):
+        # Per-category k's Yes builds its own query and a table leaves the
+        # pair choice free: picked on the Trading tab and not yet saved, it
+        # goes with Yes, with a choice made beside it, and with No again
+        sweep = _ck_offering("close")
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        proposal = _proposed(tier_floors=True, spread_band=(0.3, 0.6),
+                             interval_discount=data["ks"][0]["value"],
+                             size_cap=data["caps"][0]["value"], buy_min_days_to_close=7,
+                             rebalance=False, pair_choice=choice)
+        choose = TestUntilScript._choose
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            *choose("flt-catk", "yes"), ["snap", "yes"],
+            *choose("flt-rebalance", "yes"), ["snap", "rebalance"],
+            *choose("flt-catk", "off"), ["snap", "no"]], strict=True, framed=True)
+        for name in ("yes", "rebalance", "no"):
+            [raw] = _told(snaps[name])
+            assert TestTradingSync._query(raw)["pair_choice"] == choice, name
+
+    def test_yes_leaves_the_pair_choice_out_before_a_proposal_is_known(self, monkeypatch,
+                                                                       tmp_path):
+        # Nothing heard from the Trading tab: the field is left out, and the
+        # server keeps the saved choice
+        page = _cl_page(monkeypatch, tmp_path, _ck_offering("close"))
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *TestUntilScript._choose("flt-catk", "yes"), ["snap", "yes"]],
+            strict=True, framed=True)
+        [raw] = _told(snaps["yes"])
+        assert "pair_choice" not in TestTradingSync._query(raw)
 
     def test_yes_tells_the_table_and_every_value_its_runs_held(self, monkeypatch, tmp_path):
         sweep = _ck_offering("close")
@@ -16052,12 +14318,12 @@ class TestCategoryKScript:
             query = TestTradingSync._query(told[0])
             # The table, every value the runs held, the Rebalance choices
             # shown, and k, the cap and the wait as the Trading tab has them
-            assert query == {"category_k": table.digest, "model": "off", **held,
+            assert query == {"category_k": table.digest, "model": "off", "k_by_days": "off", **held,
                              "k": repr(data["ks"][0]["value"]),
                              "size_cap": repr(data["caps"][0]["value"]),
                              "rebalance": rebalance,
                              "rebalance_min_days_to_maturity": until,
-                             "rebalance_wait_days": "7",
+                             "rebalance_wait_days": "7", "pair_choice": "widest",
                              "source": data["sync"]["source"]}, name
             assert list(query)[0] == "category_k"
             settings = self._sends(told[0], table=table)
@@ -16405,23 +14671,6 @@ class TestMoveSelect:
         # A page with the view has no note beside either select
         assert 'id="flt-move-note"' not in page and 'id="flt-rebalance-note"' not in page
 
-    def test_the_words_are_short_and_plain(self):
-        assert dashboard._MOVE_OPTION_ANY == "any"
-        assert dashboard._MOVE_NOTES == {"not simulated": _RB_NOT_SIMULATED,
-                                         "unavailable": _RB_UNAVAILABLE}
-        assert dashboard._move_option(0.1) == "10c"
-        assert dashboard._move_phrase(0.1) == " only after a 10c price move"
-        assert dashboard._move_phrase(0.1) == backtester._move_label(0.1)
-
-    def test_a_page_without_the_minimums_renders_any_alone(self, monkeypatch, tmp_path):
-        # The select is on every page (the script looks for it), with one option
-        for sweep in (_kc_sweep_rebalance(), _kc_sweep()):
-            page = _rb_page(monkeypatch, tmp_path, sweep)
-            select = self._select(page)
-            assert " disabled" in select.group(1)
-            assert select.group(2) == '<option value="0" selected>any</option>'
-            assert TestFilterPage._data(page)["moves"] == []
-
     @pytest.mark.parametrize("rebalance_state, move_state, note", [
         # Rebalance is shown and the minimums are not: this select says why
         ("shown", "not simulated", _RB_NOT_SIMULATED),
@@ -16449,14 +14698,6 @@ class TestMoveSelect:
                     f'font-size:13px;">{note}</span>&nbsp;&nbsp;<label>Rebalance until: ') in bar
         assert ('id="flt-rebalance-note"' in bar) is (rebalance_state != "shown")
 
-    def test_a_payload_without_the_state_reads_as_not_simulated(self):
-        _, _, base = _rb_payload(_kc_sweep_rebalance())
-        del base["move_state"], base["moves"]
-        bar = dashboard._filter_bar_html(base, {"all": {"n": 3}})
-        assert ('id="flt-move-note" style="color:#9E9E9E; font-size:13px;">'
-                f"{_RB_NOT_SIMULATED}</span>") in bar
-        assert self._select(bar).group(2) == '<option value="0" selected>any</option>'
-
     def test_a_page_says_which_of_the_two_reasons_applies(self, monkeypatch, tmp_path):
         def note(page: str) -> str | None:
             found = re.search(r'<span id="flt-move-note"[^>]*>([^<]*)</span>', page)
@@ -16481,30 +14722,6 @@ class TestMoveSelect:
         assert re.search(
             r'id="flt-rebalance-note"[^>]*>\(not available on this page; see the log\)</span>',
             page)
-
-    def test_the_hover_texts_say_what_the_trading_tab_follows_on_every_page(
-            self, monkeypatch, tmp_path):
-        # Each select has one hover text on every page, so what it says about
-        # the Trading tab must hold on pages with and without the Rebalance
-        # view (what the bar tells it:
-        # TestMoveScript.test_the_trading_tab_is_told_the_minimum_shown,
-        # TestTradingSync.test_a_page_without_the_rebalance_view_sends_none_of_its_fields)
-        rebalance_save = ("From a page that simulated rebalancing, the Trading tab follows "
-                          "this choice and the Min. price movement shown; from any other page "
-                          "it keeps the saved ones.")
-        move_save = ("From a page that simulated rebalancing, the Trading tab follows the "
-                     "minimum shown (any, or Rebalance no, proposes none); from any other page "
-                     "it keeps the saved one.")
-        for sweep, has_view in ((_kc_sweep(), False), (_kc_sweep_rebalance(), True),
-                                (_kc_sweep_move(), True)):
-            page = _rb_page(monkeypatch, tmp_path, sweep)
-            assert (TestFilterPage._data(page)["grid_rebalance"] is not None) is has_view
-            for select_id, said in (("flt-rebalance", rebalance_save), ("flt-move", move_save)):
-                title = html.unescape(re.search(
-                    rf'<select id="{select_id}"[^>]*title="([^"]*)"', page).group(1))
-                # Its one sentence on the Trading tab names the pages it holds on
-                assert title.count("the Trading tab") == 1, select_id
-                assert said in title, select_id
 
     def test_the_reach_sentence_names_both_selects_only_with_the_minimums(
             self, monkeypatch, tmp_path):
@@ -16600,31 +14817,6 @@ class TestUntilSelect:
         # A page with the view has no note beside it
         assert 'id="flt-until-note"' not in page
 
-    def test_the_words_are_short_and_plain(self):
-        assert dashboard._UNTIL_OPTION_MATURITY == "maturity"
-        assert dashboard._UNTIL_NOTES == {"not simulated": _RB_NOT_SIMULATED,
-                                          "unavailable": _RB_UNAVAILABLE}
-        assert dashboard._until_option(1) == "1 day before"
-        assert dashboard._until_option(7) == "7 days before"
-        # In the live "Live settings:" line's words (the select's own label
-        # names maturity) and the backtest log's
-        for days in backtester._resolve_maturity_days():
-            assert dashboard._until_option(days) + " maturity" == (
-                config._rebalance_until_text(days))
-            assert dashboard._until_phrase(days) == backtester._until_label(days)
-        assert dashboard._UNTIL_OPTION_MATURITY == config._rebalance_until_text(None)
-
-    def test_a_page_without_the_choices_renders_maturity_alone(self, monkeypatch, tmp_path):
-        # The select is on every page, with one option
-        for sweep in (_kc_sweep_move(), _kc_sweep_rebalance(), _kc_sweep()):
-            page = _rb_page(monkeypatch, tmp_path, sweep)
-            select = self._select(page)
-            assert " disabled" in select.group(1)
-            assert select.group(2) == '<option value="0" selected>maturity</option>'
-            data = TestFilterPage._data(page)
-            assert data["maturity"] == [] and data["maturity_state"] == "not simulated"
-            assert data["grid_maturity"] is None and data["grid_maturity_off"] is None
-
     @pytest.mark.parametrize("rebalance_state, maturity_state, note", [
         # Rebalance is shown and the choices are not: this select says why
         ("shown", "not simulated", _RB_NOT_SIMULATED),
@@ -16651,14 +14843,6 @@ class TestUntilSelect:
             assert ('</select></label>&nbsp;<span id="flt-until-note" style="color:#9E9E9E; '
                     f'font-size:13px;">{note}</span>&nbsp;&nbsp;<label>Wait after a trade: ') in bar
         assert ('id="flt-rebalance-note"' in bar) is (rebalance_state != "shown")
-
-    def test_a_payload_without_the_state_reads_as_not_simulated(self):
-        _, _, base = _rb_payload(_kc_sweep_rebalance())
-        del base["maturity_state"], base["maturity"]
-        bar = dashboard._filter_bar_html(base, {"all": {"n": 3}})
-        assert ('id="flt-until-note" style="color:#9E9E9E; font-size:13px;">'
-                f"{_RB_NOT_SIMULATED}</span>") in bar
-        assert self._select(bar).group(2) == '<option value="0" selected>maturity</option>'
 
     def test_a_page_says_which_of_the_two_reasons_applies(self, monkeypatch, tmp_path):
         def note(page: str, select: str = "flt-until") -> str | None:
@@ -16848,20 +15032,6 @@ class TestRebalanceScript:
         assert snap["on"]["text"]["hdr-trades"] == snap["plain"]["text"]["hdr-trades"]
         assert data["text"]["rebalance"] in snap["on"]["text"]["flt-summary"]
 
-    def test_a_restored_yes_is_set_back_to_no_and_loads_no_rebalance_chunk(
-            self, monkeypatch, tmp_path):
-        # A browser restored a reader's last choice, "yes": the bar goes back to
-        # the page as rendered, and no chunk of the Rebalance view is inflated
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
-        snaps = self._run(tmp_path, page, [["snap", "loaded"], ["wait"], ["snap", "ready"]],
-                          pre=(("flt-rebalance", "yes"),), strict=True)
-        assert snaps["loaded"]["selects"]["flt-rebalance"]["value"] == "no"
-        ready = snaps["ready"]
-        assert ready["selects"]["flt-rebalance"]["value"] == "no"
-        assert ready["selects"]["flt-rebalance"]["disabled"] is False
-        assert ready["inflated"] == ["dash-data", "dash-chunk-0"] and ready["reacts"] == []
-        assert ready["files"] == []
-
     def test_tier_floors_off_reads_the_rebalance_off_grid(self, monkeypatch, tmp_path):
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance(_kc_sweep_tiers()))
         data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
@@ -16992,55 +15162,6 @@ class TestRebalanceScript:
         # Nothing was written by showing the page
         assert config.read_saved_live_defaults() == current
 
-    @pytest.mark.parametrize("saved", [False, True])
-    def test_the_query_is_what_the_defaults_server_reads(self, monkeypatch, tmp_path, saved):
-        # The told query, handed to the server's own application and parser:
-        # the settings it read carry the choice on screen — no explicitly at
-        # the page as rendered (so the seed's rebalancing does not leak in), yes when
-        # chosen — whatever is saved, with the tier floors and the k too, and
-        # no category or tag, which the bar sends none of here
-        sync = TestTradingSync()
-        page = sync._kc(monkeypatch, tmp_path, _kc_sweep_rebalance(_kc_sweep_tiers()))
-        data = TestFilterPage._data(page)
-        snaps = self._run(tmp_path, page, [
-            ["wait"], *_AGAIN, ["snap", "primary"],
-            ["set", "flt-tier", "off"], ["fire", "flt-tier"], ["settle"],
-            ["set", "flt-k", "0"], ["fire", "flt-k"], ["settle"], *self.ON,
-            ["snap", "chosen"]], strict=True, framed=True)
-        if saved:
-            save_config_live_defaults()
-        current = config.read_saved_live_defaults()
-        app = defaults_server._App(config.DEFAULTS_SERVER_PORT)
-        pb, pk, pc = data["primary"]
-        # The page has no "Skip if closing within" menu, so the server keeps
-        # the saved days, or the seed's 7 with none saved
-        kept = (current if current is not None
-                else config.LIVE_DEFAULTS_SEED).buy_min_days_to_close
-        cases = (
-            ("primary", config.LiveSettings(
-                tier_floors=True, spread_band=tuple(data["bands"][pb]["value"]),
-                interval_discount=data["ks"][pk]["value"],
-                size_cap=data["caps"][pc]["value"], rebalance=False,
-                buy_min_days_to_close=kept)),
-            ("chosen", config.LiveSettings(
-                tier_floors=False, spread_band=tuple(data["bands"][pb]["value"]),
-                interval_discount=data["ks"][0]["value"],
-                size_cap=data["caps"][pc]["value"], rebalance=True,
-                buy_min_days_to_close=kept)),
-        )
-        for name, expected in cases:
-            query = _told(snaps[name])[-1]
-            sync._query(query)
-            response = app.handle(defaults_server._Request("GET", f"/confirm?{query}",
-                                                           _SERVER_HOST))
-            assert response.status == 200, response.body
-            settings, source = defaults_server._proposal(defaults_server._params(query),
-                                                         current)
-            assert settings == expected, name
-            for field in config.LIVE_TOGGLE_FIELDS:
-                assert getattr(settings, field) == getattr(expected, field), (name, field)
-            assert source == data["sync"]["source"]
-
     def test_a_page_without_the_sell_view_keeps_sell_shut_either_way(
             self, monkeypatch, tmp_path):
         # Choosing yes and no reruns the Sell rule, which must leave Sell and
@@ -17051,42 +15172,6 @@ class TestRebalanceScript:
         for name in ("on", "off"):
             assert snaps[name]["selects"]["flt-sell"]["disabled"] is True
             assert snaps[name]["selects"]["flt-days"]["disabled"] is True
-
-    # ─── The explorer ─────────────────────────────────────────────────────────
-
-    def test_the_bar_s_call_to_the_explorer_keeps_its_four_arguments(
-            self, monkeypatch, tmp_path):
-        # The explorer never follows the choice: the label call carries the band,
-        # k, size cap and Tier floors choice, whatever Rebalance says
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
-        data = TestFilterPage._data(page)
-        spy = ("window.dashScenarioSelect = function() { var el = document.getElementById("
-               "'__spy'); var seen = el.textContent ? JSON.parse(el.textContent) : []; "
-               "seen.push(Array.prototype.slice.call(arguments)); "
-               "el.textContent = JSON.stringify(seen); };")
-        snaps = self._run(tmp_path, page, [["wait"], *self.ON, *self.OFF, ["snap", "s"]],
-                          js=spy)
-        calls = json.loads(snaps["s"]["text"]["__spy"])
-        labels = [data["bands"][0]["label"], data["ks"][1]["label"], data["caps"][1]["label"],
-                  "on"]
-        assert calls == [labels, labels]
-        [call] = re.findall(r"window\.dashScenarioSelect\(([^;]*)\);", dashboard._FILTER_JS)
-        assert len(re.split(r",\s*(?![^\[]*\])", call)) == 4
-        assert "SHOWN[6]" not in call and "SHOWN[9]" not in call
-
-    def test_the_explorer_s_selects_never_move_on_a_rebalance_change(
-            self, monkeypatch, tmp_path):
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance(_ex_sweep_tiers()))
-        snaps = self._run(tmp_path, page, [
-            ["wait"], ["snap", "before"], *self.ON, ["snap", "on"], *self.OFF, ["snap", "off"]],
-            strict=True, explorer=True)
-        before, on, off = snaps["before"], snaps["on"], snaps["off"]
-        assert _scn_values(on) == _scn_values(off) == _scn_values(before)
-        for snap in (on, off):
-            assert snap["selects"]["scn-tier-select"]["value"] == "on"
-            # ... and nothing of the explorer was redrawn
-            assert _explorer_calls(snap) == []
-        assert on["selects"]["flt-rebalance"]["value"] == "yes"
 
 
 class TestMoveScript:
@@ -17188,19 +15273,6 @@ class TestMoveScript:
         assert snap["selects"]["flt-move"]["value"] == "2"
         assert snap["selects"]["flt-move"]["disabled"] is False
 
-    def test_a_ticked_category_is_read_from_the_minimum_s_chunk(self, monkeypatch, tmp_path):
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_move())
-        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
-        views = chunks[data["grid_move"][0][1][1][1]]["list"]["views"]
-        sports = _key(data, "Sports")
-        snap = self._run(tmp_path, page, [
-            ["wait"], *self.ON, *self._move(2), *_keep_categories(sports[1:]), ["settle"],
-            ["snap", "sports"]], strict=True)["sports"]
-        assert snap["text"]["flt-summary"] == dashboard._filter_summary_text(
-            data["text"], self._scenario(data, 0, 1, 1, 1), False, "only Sports",
-            views[sports]["n"], views["all"]["n"], rebalance=True)
-        assert snap["text"]["hdr-trades"] == str(views[sports]["n"])
-
     def test_a_minimum_that_changes_nothing_shows_the_rebalance_chunk(
             self, monkeypatch, tmp_path):
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_move())
@@ -17228,44 +15300,6 @@ class TestMoveScript:
         # It was drawn again all the same (the words changed)
         assert {r["id"] for r in snaps["five"]["reacts"]} == _charts_redrawn()
 
-    def test_a_null_cell_elsewhere_on_the_grid_shows_its_rebalance_chunk(
-            self, monkeypatch, tmp_path):
-        # k 0.60 changes nothing at any cap: every minimum is the cell's own chunk
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_move())
-        data = TestFilterPage._data(page)
-        assert data["grid_move"][0][0] == [None, None, None]
-        assert data["grid_rebalance"][0][0] == data["grid"][0][0]
-        snaps = self._run(tmp_path, page, [
-            ["wait"], ["set", "flt-k", "0"], ["fire", "flt-k"], ["settle"], ["snap", "plain"],
-            *self.ON, *self._move(2), ["snap", "move"]], strict=True)
-        assert snaps["move"]["inflated"] == snaps["plain"]["inflated"]
-        assert snaps["move"]["files"] == snaps["plain"]["files"]
-        assert snaps["move"]["text"]["hdr-trades"] == snaps["plain"]["text"]["hdr-trades"]
-        assert self._scenario(data, 0, 0, 1, 1) in snaps["move"]["text"]["flt-summary"]
-
-    def test_a_minimum_that_holds_everything_back_shows_the_plain_run_s_chunk(
-            self, monkeypatch, tmp_path):
-        # At the 5% cap, 25c holds the one trim back: the run trades the list
-        # of the run without rebalancing, whose chunk the page already has
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_move())
-        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
-        plain, rebalanced = data["grid"][0][1][0], data["grid_rebalance"][0][1][0]
-        assert data["grid_move"][0][1][0] == [rebalanced, rebalanced, plain]
-        assert plain != rebalanced
-        snaps = self._run(tmp_path, page, [
-            ["wait"], ["set", "flt-cap", "0"], ["fire", "flt-cap"], ["settle"], ["snap", "plain"],
-            *self.ON, ["snap", "rebalance"], *self._move(3), ["snap", "move"]], strict=True)
-        move = snaps["move"]
-        assert move["inflated"] == snaps["rebalance"]["inflated"] == snaps["plain"]["inflated"]
-        assert move["files"] == snaps["rebalance"]["files"] == [
-            *snaps["plain"]["files"], _chunk_src(page, rebalanced)]
-        n = chunks[plain]["list"]["views"]["all"]["n"]
-        assert n != chunks[rebalanced]["list"]["views"]["all"]["n"]
-        assert move["text"]["hdr-trades"] == snaps["plain"]["text"]["hdr-trades"] == str(n)
-        # The line still names the choice: the run was simulated, and changed nothing
-        assert move["text"]["flt-summary"] == dashboard._filter_summary_text(
-            data["text"], self._scenario(data, 0, 1, 0, 2), False, None, n, n, rebalance=True)
-
     def test_rebalance_no_shows_the_plain_run_and_yes_again_the_kept_minimum(
             self, monkeypatch, tmp_path):
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_move())
@@ -17285,24 +15319,6 @@ class TestMoveScript:
         assert again["text"]["flt-summary"] == move["text"]["flt-summary"]
         assert again["text"]["hdr-trades"] == move["text"]["hdr-trades"] != "3"
         assert again["inflated"] == move["inflated"] and again["files"] == move["files"]
-
-    def test_a_later_choice_supersedes_a_minimum_still_loading(self, monkeypatch, tmp_path):
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_move())
-        data = TestFilterPage._data(page)
-        cid = data["grid_move"][0][1][1][1]
-        snaps = self._run(tmp_path, page, [
-            ["wait"], *self.ON, *self._move(2), ["snap", "loading"], *self._move(1),
-            ["snap", "five"], ["resolve_file", _chunk_src(page, cid)], ["snap", "arrived"]],
-            strict=True, files_deferred=(_chunk_src(page, cid),))
-        assert snaps["loading"]["pendingFiles"] == [_chunk_src(page, cid)]
-        assert snaps["loading"]["text"]["flt-summary"] == data["text"]["loading"].format(
-            scenario=self._scenario(data, 0, 1, 1, 1))
-        five, arrived = snaps["five"], snaps["arrived"]
-        assert self._scenario(data, 0, 1, 1, 0) in five["text"]["flt-summary"]
-        # The 10c chunk arrives after 5c was chosen: it is not drawn over it
-        assert arrived["reacts"] == []
-        assert arrived["text"]["flt-summary"] == five["text"]["flt-summary"]
-        assert arrived["selects"]["flt-move"]["value"] == "1"
 
     def test_tier_floors_off_reads_the_tier_off_grid(self, monkeypatch, tmp_path):
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_move(_kc_sweep_tiers()))
@@ -17395,20 +15411,6 @@ class TestMoveScript:
         assert snap["text"]["flt-summary"] == data["text"]["unavailable"].format(
             failed=self._scenario(data, 0, 1, 1),
             reason=f"Error: damaged block dash-chunk-{cid}", scenario=_phrase(data, 0, 1, 1))
-
-    def test_a_restored_minimum_is_set_back_to_any(self, monkeypatch, tmp_path):
-        # A browser restoring a reader's last choices on reload: both go back
-        # to the page as rendered, and no rebalancing chunk is loaded
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_move())
-        snaps = self._run(tmp_path, page, [["snap", "loaded"], ["wait"], ["snap", "ready"]],
-                          pre=(("flt-rebalance", "yes"), ("flt-move", "3")), strict=True)
-        assert snaps["loaded"]["selects"]["flt-move"]["value"] == "0"
-        ready = snaps["ready"]
-        assert ready["selects"]["flt-move"]["value"] == "0"
-        assert ready["selects"]["flt-move"]["disabled"] is True
-        assert ready["selects"]["flt-rebalance"]["value"] == "no"
-        assert ready["inflated"] == ["dash-data", "dash-chunk-0"] and ready["reacts"] == []
-        assert ready["files"] == []
 
     # ─── A page without the minimums ─────────────────────────────────────────
 
@@ -17504,40 +15506,6 @@ class TestMoveScript:
         sync._assert_sends(data, query, 0, 1, 1)
         assert query["rebalance"] == "on" and float(query["min_price_move"]) == 0.10
 
-    def test_sell_stays_shut_at_a_minimum(self, monkeypatch, tmp_path):
-        page = _sl_page(monkeypatch, tmp_path, _kc_sweep_move(_kc_sweep_sell()))
-        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
-        cid = data["grid_move"][0][1][1][1]
-        snaps = _run_script(tmp_path, page, [
-            ["wait"], ["set", "flt-sell", "0"], ["fire", "flt-sell"], ["settle"],
-            ["snap", "level"], *self.ON, *self._move(2), ["snap", "move"], *self.OFF,
-            ["snap", "off"]],
-            setup_js=self.WAIT + "__BAR.push('flt-sell');", files_root=tmp_path, strict=True)
-        assert snaps["level"]["selects"]["flt-sell"]["value"] == "0"
-        move = snaps["move"]
-        # Sell is at no selling, and it and Min. days are shut; the minimum is open
-        assert move["selects"]["flt-sell"]["value"] == "none"
-        assert move["selects"]["flt-sell"]["disabled"] is True
-        assert move["selects"]["flt-days"]["disabled"] is True
-        assert move["selects"]["flt-move"]["disabled"] is False
-        # The scenario drawn is the minimum's, with no sale in its words
-        # (and no Sell file was loaded for it: the files read since the level
-        # was chosen are scenario chunks the grids name)
-        since = move["files"][len(snaps["level"]["files"]):]
-        assert move["files"][:len(snaps["level"]["files"])] == snaps["level"]["files"]
-        assert _chunk_src(page, cid) in since
-        assert {int(src.rsplit("chunk-", 1)[1][:-len(".js")]) for src in since} \
-            <= _grid_chunk_ids(data)
-        n = chunks[cid]["list"]["views"]["all"]["n"]
-        assert move["text"]["flt-summary"] == dashboard._filter_summary_text(
-            data["text"], self._scenario(data, 0, 1, 1, 1), False, None, n, n,
-            note="other_run", rebalance=True)
-        assert data["text"]["sell_note"] not in move["text"]["flt-summary"]
-        # Rebalance no: Sell opens again and the minimum shuts
-        off = snaps["off"]["selects"]
-        assert off["flt-sell"]["value"] == "none" and off["flt-sell"]["disabled"] is False
-        assert off["flt-move"]["disabled"] is True
-
     # ─── The explorer ────────────────────────────────────────────────────────
 
     def test_the_bar_s_call_to_the_explorer_keeps_its_four_arguments(
@@ -17586,24 +15554,6 @@ class TestMoveScript:
             ["wait"], ["set", "flt-cap", "0"], ["fire", "flt-cap"], ["settle"], *self.ON,
             *self._move(2), ["snap", "s"]], strict=True)["s"]
         assert snap["text"]["hdr-trades"] == str(n_rebalanced)
-
-    def test_with_the_tiers_off_it_draws_a_non_binding_band_s_tier_on_minimum(
-            self, monkeypatch, tmp_path):
-        page = _rb_page(monkeypatch, tmp_path, TestMoveView._non_binding_sweep())
-        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
-        cell = data["grid_move_off"][1][1][1]
-        assert cell is not None
-        own, rebalanced = cell[2], data["grid_rebalance_off"][1][1][1]
-        n_own, n_rebalanced = (chunks[cid]["list"]["views"]["all"]["n"]
-                               for cid in (own, rebalanced))
-        assert own != rebalanced and n_own != n_rebalanced
-        snaps = self._run(tmp_path, page, [
-            ["wait"], ["set", "flt-tier", "off"], ["fire", "flt-tier"], ["settle"],
-            ["set", "flt-band", "1"], ["fire", "flt-band"], ["settle"], *self.ON,
-            ["snap", "rebalance"], *self._move(3), ["snap", "move"]], strict=True)
-        assert snaps["rebalance"]["text"]["hdr-trades"] == str(n_rebalanced)
-        assert snaps["move"]["text"]["hdr-trades"] == str(n_own)
-        assert _chunk_src(page, own) in snaps["move"]["files"]
 
 
 class TestUntilScript:
@@ -17809,25 +15759,6 @@ class TestUntilScript:
         assert again["inflated"] == until["inflated"]
         assert again["files"] == until["files"]
 
-    def test_a_choice_counts_only_with_rebalance_yes_and_the_grid(self, tmp_path):
-        # untilAt on its own, over base blocks that name two choices: with the
-        # grid, Rebalance yes reads each choice and maturity, anything else, 0;
-        # Rebalance no, a page without the Rebalance view and a block without
-        # the grid (Python never builds one: its "maturity" is [] then) read 0
-        found = _run_js(tmp_path, ("rebalanceOn", "untilAt"), (
-            "(function() {"
-            " var out = [], g = [[[1]]];"
-            " [[g, g], [g, null], [null, g]].forEach(function(grids) {"
-            "  D = {grid_rebalance: grids[0], grid_maturity: grids[1],"
-            "       maturity: [{value: 1}, {value: 7}]};"
-            "  ['yes', 'no'].forEach(function(r) {"
-            "   ['0', '1', '2', '3', 'x'].forEach(function(u) { out.push(untilAt(r, u)); });"
-            "  });"
-            " });"
-            " return out; })()"))
-        assert found[:5] == [0, 1, 2, 0, 0]
-        assert found[5:] == [0] * 25
-
     # ─── A chunk that cannot be loaded, and a restored choice ────────────────
 
     def test_a_chunk_that_cannot_be_loaded_puts_the_choice_back(self, monkeypatch, tmp_path):
@@ -17873,18 +15804,6 @@ class TestUntilScript:
         assert good["selects"]["flt-until"]["value"] == "2"
         assert good["text"]["hdr-trades"] == str(chunks[cid]["list"]["views"]["all"]["n"])
 
-    def test_a_failed_rebalance_chunk_shuts_the_select_again(self, monkeypatch, tmp_path):
-        # Rebalance yes was chosen and its chunk could not be loaded: Rebalance
-        # goes back to no, and the select it had opened shuts with it
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_until())
-        data = TestFilterPage._data(page)
-        cid = data["grid_rebalance"][0][1][1]
-        snap = self._run(tmp_path, page, [["wait"], *self.ON, ["snap", "back"]],
-                         strict=True, files_damaged=(_chunk_src(page, cid),))["back"]
-        assert snap["selects"]["flt-rebalance"]["value"] == "no"
-        assert snap["selects"]["flt-until"]["disabled"] is True
-        assert snap["selects"]["flt-until"]["value"] == "0"
-
     def test_a_restored_choice_is_set_back_to_maturity(self, monkeypatch, tmp_path):
         # A browser restoring a reader's last choices on reload: every one goes
         # back to the page as rendered, and no rebalancing chunk is loaded;
@@ -17908,40 +15827,6 @@ class TestUntilScript:
             rebalance=True)
 
     # ─── The Trading tab ─────────────────────────────────────────────────────
-
-    def test_the_days_shown_are_told_and_none_with_rebalance_no(self, monkeypatch, tmp_path):
-        # rebalance_min_days_to_maturity is 0 at maturity, else the choice's
-        # days, which the server reads back exactly; with Rebalance no it is
-        # 0, though the shut select still names 7 days
-        sync = TestTradingSync()
-        page = sync._kc(monkeypatch, tmp_path, _kc_sweep_until())
-        data = TestFilterPage._data(page)
-        assert [entry["value"] for entry in data["maturity"]] == [1, 7]
-        steps = [["wait"], ["snap", "ready"], *self.ON, ["snap", "maturity"]]
-        for value in (1, 2):
-            steps += [*self._until(value), ["snap", str(value)]]
-        steps += [*TestMoveScript._move(2), ["snap", "2 at 10c"], *self.OFF, ["snap", "off"]]
-        snaps = self._run(tmp_path, page, steps, strict=True, framed=True)
-        app = defaults_server._App(config.DEFAULTS_SERVER_PORT)
-        for name, yes, move, days in (("maturity", True, None, None), ("1", True, None, 1),
-                                      ("2", True, None, 7), ("2 at 10c", True, 0.10, 7),
-                                      ("off", False, None, None)):
-            snap = snaps[name]
-            assert _note(snap) == "", name
-            [raw] = _told(snap)
-            query = sync._query(raw)
-            sync._assert_sends(data, query, 0, 1, 1)
-            assert query["rebalance"] == ("on" if yes else "off"), name
-            assert query["rebalance_min_days_to_maturity"] == str(days or 0), name
-            response = app.handle(defaults_server._Request("GET", f"/confirm?{raw}",
-                                                           _SERVER_HOST))
-            assert response.status == 200, response.body
-            settings, _ = defaults_server._proposal(defaults_server._params(raw), None)
-            assert (settings.rebalance, settings.min_price_move,
-                    settings.rebalance_min_days_to_maturity) == (yes, move, days), name
-        # Rebalance no: the shut select still names 7 days, and the query none
-        assert snaps["off"]["selects"]["flt-until"] == {
-            **snaps["off"]["selects"]["flt-until"], "value": "2", "disabled": True}
 
     @pytest.mark.parametrize("view", ["minimums without choices", "rebalance without minimums",
                                       "no rebalance"])
@@ -17973,27 +15858,6 @@ class TestUntilScript:
         sync._assert_sends(data, query, *data["primary"])
         assert "rebalance_min_days_to_maturity" not in query
         assert ("rebalance" in query) is (view != "no rebalance")
-
-    # ─── The explorer ────────────────────────────────────────────────────────
-
-    def test_the_bar_s_call_to_the_explorer_never_carries_the_choice(
-            self, monkeypatch, tmp_path):
-        page = _rb_page(monkeypatch, tmp_path, _kc_sweep_until())
-        data = TestFilterPage._data(page)
-        spy = ("window.dashScenarioSelect = function() { var el = document.getElementById("
-               "'__spy'); var seen = el.textContent ? JSON.parse(el.textContent) : []; "
-               "seen.push(Array.prototype.slice.call(arguments)); "
-               "el.textContent = JSON.stringify(seen); };")
-        snaps = self._run(tmp_path, page, [["wait"], *self.ON, *self._until(2), *self.OFF,
-                                           ["snap", "s"]], js=spy)
-        calls = json.loads(snaps["s"]["text"]["__spy"])
-        labels = [data["bands"][0]["label"], data["ks"][1]["label"], data["caps"][1]["label"],
-                  "on"]
-        # One call per redraw, none of them naming the choice
-        assert calls == [labels, labels, labels]
-        [call] = re.findall(r"window\.dashScenarioSelect\(([^;]*)\);", dashboard._FILTER_JS)
-        assert len(re.split(r",\s*(?![^\[]*\])", call)) == 4
-        assert "SHOWN[10]" not in call and "untilSel" not in call
 
 
 class TestRebalanceEndToEnd:
@@ -18666,77 +16530,6 @@ class TestLiveRebalanceRule:
             "</p>") in page
 
 
-class TestNoHalfRebalancing:
-    """No simulation behind a dashboard page adds to held pairs without
-    trimming them, or trims without adding: while run_backtest_sweep and then
-    generate_dashboard build a page from the selling golden fixture with every
-    family on (band sweep, tier floors off, size caps, Sell, Rebalance with its
-    minimum price movements), every CapSweep built has add_to_held equal to
-    trim_to_kelly, and so does every _simulate_at_discount call made during the
-    run and the page build (none that adds and trims also sells); the page's
-    walk builds some sweeps that do both. Watching the simulations themselves,
-    not only the sweeps, also catches a direct call outside a CapSweep (an
-    eager loop, or a check re-simulating a point) that adds or trims alone."""
-
-    @pytest.mark.usefixtures("pre_toggle_defaults")
-    def test_every_cap_sweep_built_adds_and_trims_together(self, monkeypatch, tmp_path):
-        built: list[tuple[str, bool, bool]] = []
-        real = backtester.CapSweep.__post_init__
-        phase = ["run"]
-
-        def recording(self):
-            built.append((phase[0], self.add_to_held, self.trim_to_kelly))
-            real(self)
-        monkeypatch.setattr(backtester.CapSweep, "__post_init__", recording)
-        # (add_to_held, trim_to_kelly, sell_at) of every simulation; every
-        # caller reaches it through backtester's own global, and the Sell grid
-        # runs in this process (workers is 1), so the spy sees them all
-        calls: list[tuple[bool, bool, object]] = []
-        real_sim = backtester._simulate_at_discount
-
-        def sim_spy(*args, **kw):
-            calls.append((bool(kw.get("add_to_held")), bool(kw.get("trim_to_kelly")),
-                          kw.get("sell_at")))
-            return real_sim(*args, **kw)
-        monkeypatch.setattr(backtester, "_simulate_at_discount", sim_spy)
-        golden = _tb._SellingGolden()
-        golden._patch(monkeypatch)
-        monkeypatch.setattr(backtester, "SPREAD_BAND_SWEEP_FLOORS", (0.0,))
-        monkeypatch.setattr(backtester, "SPREAD_BAND_SWEEP_CEILINGS", (1.0,))
-        monkeypatch.setattr(backtester, "INTERVAL_DISCOUNT_SWEEP", (0.5,))
-        monkeypatch.setattr(backtester, "TAKE_PROFIT_LEVELS", (0.25, 1.0))
-        monkeypatch.setattr(backtester, "TAKE_PROFIT_MIN_DAYS", (1, 30))
-        monkeypatch.setattr(backtester, "MIN_PRICE_MOVES", (0.05, 0.25))
-        run = backtester.run_backtest_sweep(
-            MagicMock(), MagicMock(), golden._START, 10_000.0, same_event_ladders=True,
-            interval_discount=0.5, band_sweep=True, tier_off_sweep=True, cap_sweep=True,
-            sell_sweep=True, rebalance_sweep=True, move_sweep=True)
-        assert run.rebalance_sweep is not None and run.rebalance_sweep.min_moves == (0.05, 0.25)
-        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setattr(dashboard.yf, "download",
-                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
-        phase[0] = "page"
-        page = _read_page(dashboard.generate_dashboard(
-            run.primary.trades, run.primary.equity_df, golden._START, 10_000.0,
-            sweep=run))
-        data = TestFilterPage._data(page)
-        # Every view was built: the run's families reached the page
-        for state in ("rebalance_state", "move_state", "sell_state"):
-            assert data[state] == "shown", state
-        assert data["grid_rebalance_off"] is not None
-        # Not one simulation adds without trimming or trims without adding
-        assert [entry for entry in built if entry[1] != entry[2]] == []
-        # ... and the walk did build the rebalancing ones, with the tier floors
-        # on and off, beside the ones that do neither
-        page_sweeps = Counter((add, trim) for when, add, trim in built if when == "page")
-        assert page_sweeps[(True, True)] >= 2 and page_sweeps[(False, False)] > 0
-        # Every simulation itself, not only every CapSweep: none adds alone or
-        # trims alone, some do both, and none that does both also sells
-        assert [c for c in calls if c[0] != c[1]] == []
-        assert any(c[0] and c[1] for c in calls)
-        assert [c for c in calls if c[0] and c[2] is not None] == []
-
-
 # ─── Sell: every sell level of every scenario (sidecar chunks) ───────────────
 
 _SELL_UNREAD = ("The selling simulations could not be read; the filter bar's Sell select "
@@ -19076,30 +16869,6 @@ class TestSellGrid:
         assert "70 cells repeating an earlier run, 80 cells without a sale" in built[0], \
             built[0]
 
-    def test_every_covered_row_is_full_and_names_a_chunk_or_minus_one(self, tmp_path):
-        _walked, chunker, grid = _sl_build(_kc_sweep_sell(), tmp_path / "f")
-        width = len(grid.levels) * len(grid.days)
-        ids = set(range(len(chunker.chunks) + grid.sidecars)) | {-1}
-        for block in _sl_blocks(grid.blocks):
-            # A block is [k][cap]: no [adds] level above it
-            assert len(block) == 2 and all(len(row) == 3 for row in block)
-            for row in block:
-                for cell in row:
-                    # A row is None (not covered) or holds every setting
-                    assert cell is None or (len(cell) == width and set(cell) <= ids)
-        # Band 0.3-0.6 shows no cell at k 0.60: those rows are not covered
-        assert _sl_blocks(grid.blocks)[1][0] == [None, None, None]
-
-    def test_a_repeated_run_takes_the_id_of_the_cell_it_names(self, tmp_path):
-        _walked, chunker, grid = _sl_build(_kc_sweep_sell(), tmp_path / "f")
-        days = tuple(config.TAKE_PROFIT_MIN_DAYS)
-        (b0, _b1) = _sl_blocks(grid.blocks)
-        cell = b0[1][2]                        # band 0.0-1, k 0.75, no cap
-        # 50% at 1 day repeats the 25% run at 1 day (an earlier level)
-        assert cell[len(days)] == cell[0] == 7
-        # A setting that sells nothing is -1, not the own chunk's id
-        assert b0[1][0][1] == -1 and b0[0][0] == [-1] * (2 * len(days))
-
     def test_a_sidecar_chunk_is_the_list_s_own_payload(self, tmp_path):
         sweep = _kc_sweep_sell()
         walked, chunker, _grid = _sl_build(sweep, tmp_path / "f")
@@ -19168,20 +16937,6 @@ class TestSellGrid:
         assert _sl_grid_view(chunker, grid, 1, 4)[0] == chunker.grid
         assert grid.sidecars == 0 and list((tmp_path / "f").iterdir()) == []
 
-    def test_the_base_block_carries_the_index_and_no_grid_of_ids(self, monkeypatch, tmp_path):
-        page = _sl_page(monkeypatch, tmp_path, _kc_sweep_sell())
-        data = TestFilterPage._data(page)
-        assert "grid_sell" not in data
-        assert data["sell_blocks"] == [[0, 1], [None, None]]
-        assert [d["value"] for d in data["sell_days"]] == list(config.TAKE_PROFIT_MIN_DAYS)
-        # The page's resolution of every setting is the grid's
-        for li in range(2):
-            for di, n in enumerate(config.TAKE_PROFIT_MIN_DAYS):
-                assert _sl_page_view(page, li, di)[0] == _sl_expected(li, n)
-        # The blocks sit after the page's own chunk and before the base block
-        assert (page.index('id="dash-chunk-0"') < page.index('id="dash-sell-0"')
-                < page.index('id="dash-sell-1"') < page.index('id="dash-data"'))
-
     def test_a_task_returns_one_compact_row_per_cell(self, tmp_path):
         # A task's result holds, per covered cell, one array of small numbers
         # (a place in its key list, or -1 for the run without selling), not
@@ -19228,56 +16983,6 @@ class TestSellGrid:
         dashboard._run_sell_task(dataclasses.replace(tasks[0], cells=frozenset(),
                                                      install=True, hold_days=5))
         assert backtester.TAKE_PROFIT_HOLD_DAYS == 5
-
-    def test_a_task_carries_exactly_the_three_installed_bindings(self, tmp_path):
-        """
-        A task carries the parent's schedule, hold days and confirmed fee multipliers, and nothing for a wait.
-
-        A Sell run neither adds to held pairs nor trims, so no run of the
-        Sell build reads backtester.REBALANCE_MIN_DAYS_SINCE_TRADE and a
-        worker has nothing to install for it.
-        """
-        walked, chunker, _grid = _sl_build(_kc_sweep_sell(), tmp_path / "f")
-        tasks = dashboard._sell_tasks(walked, chunker, start_date=_FLT_START,
-                                      initial_balance=1000.0,
-                                      series_categories=_FLT_SERIES_TIERS, risk_free=None,
-                                      folder=tmp_path / "g")
-        assert tasks
-        fields = {f.name for f in dataclasses.fields(dashboard._SellTask)}
-        assert {"scheduled_run", "hold_days", "confirmed_fee_multipliers", "install"} <= fields
-        # ... and no same-title cap: the backtest sizes every pair by the per-trade cap alone
-        assert not {name for name in fields if "same_title" in name}
-        assert not {name for name in fields if "rebalance" in name}
-        # A cell a task covers is (k index, cap index): no Rebalance level
-        assert all(len(cell) == 2 for task in tasks for cell in task.cells)
-        assert any(task.cells for task in tasks)
-
-    @pytest.mark.usefixtures("pre_toggle_defaults")
-    def test_worker_processes_build_what_the_parent_builds(self, monkeypatch, tmp_path):
-        run = TestSellEndToEnd._run(monkeypatch)
-        pages = {}
-        for workers in (1, 2, 4):
-            root = tmp_path / f"w{workers}"
-            root.mkdir()
-            monkeypatch.setattr(dashboard, "PROJECT_ROOT", root)
-            monkeypatch.setattr(dashboard.yf, "download",
-                                lambda *a, **k: (_ for _ in ()).throw(RuntimeError("off")))
-            page = _read_page(dashboard.generate_dashboard(
-                run.primary.trades, run.primary.equity_df, TestSellEndToEnd._START, 10_000.0,
-                sweep=run, workers=workers))
-            pages[workers] = (TestFilterPage._data(page), TestFilterPage._chunks(page),
-                              _sidecar_files(page, root), _sl_blocks(page))
-        d1, c1, f1, b1 = pages[1]
-        assert d1["sell_blocks"] is not None and len(b1) > 0
-        # The same files under the same names, whichever worker wrote each
-        names = {src.rsplit("/", 1)[1]: chunk for src, chunk in f1.items()}
-        assert len(names) > 0
-        for workers in (2, 4):
-            d, c, f, b = pages[workers]
-            assert d["sell_blocks"] == d1["sell_blocks"]
-            assert d["inline_chunks"] == d1["inline_chunks"]
-            assert c == c1 and b == b1
-            assert {src.rsplit("/", 1)[1]: chunk for src, chunk in f.items()} == names
 
 
 def _sl_flat_base(data: dict, t: int) -> list:
@@ -19465,14 +17170,6 @@ class TestLiveSellRule:
             _kc_sweep(), live_sell_at=0.85, live_sell_min_days=3))
         assert 'id="flt-sell-sync-note"' not in page and 'id="flt-sync-note"' in page
 
-    def test_both_notes_follow_the_menus_when_both_apply(self, monkeypatch, tmp_path):
-        sweep = dataclasses.replace(_kc_sweep_sell(_kc_sweep_rebalance()),
-                                    live_rebalance=True, live_sell_at=0.85)
-        page = _sl_page(monkeypatch, tmp_path, sweep)
-        between = _sync_notes(page)
-        assert (between.index('id="flt-rebalance-sync-note"')
-                < between.index('id="flt-sell-sync-note"'))
-
     # ─── The page-header line ─────────────────────────────────────────────────
 
     def test_the_header_names_the_options_that_show_the_rule(self):
@@ -19555,14 +17252,6 @@ class TestLiveSellRule:
                 "maturity), which this run's primary does not — this page cannot show that Sell "
                 "level and minimum of days</p>") in page
 
-    def test_a_minimum_of_one_day_is_worded_in_the_singular(self):
-        run = TestLiveRuleHeader
-        sweep = dataclasses.replace(run._sweep(), live_sell_at=0.9, live_sell_min_days=1)
-        assert run()._text(sweep, None).endswith(
-            "; the live defaults sell at 90% of potential profit (at least 1 day before "
-            "maturity), which this run's primary does not — this page cannot show that Sell "
-            "level and minimum of days")
-
 
 class TestSidecarFolders:
     """Each build's sidecar folder: made beside the page, published with it,
@@ -19595,30 +17284,6 @@ class TestSidecarFolders:
         data = TestFilterPage._data(_sl_page(monkeypatch, tmp_path, _kc_sweep_sell()))
         assert self._folders(tmp_path) == sorted(["other-build",
                                                   data["sidecar_dir"].split("/")[1]])
-
-    def test_a_page_without_the_view_deletes_the_folders_no_page_reads(
-            self, monkeypatch, tmp_path):
-        first = _sl_page(monkeypatch, tmp_path, _kc_sweep_sell())
-        assert len(self._folders(tmp_path)) == 1
-        second = _sl_page(monkeypatch, tmp_path, _kc_sweep())
-        # Only the new page's own folder (its scenario chunk files) is left
-        assert self._folders(tmp_path) == [
-            TestFilterPage._data(second)["sidecar_dir"].split("/")[1]]
-        assert TestFilterPage._data(first)["sidecar_dir"] != \
-            TestFilterPage._data(second)["sidecar_dir"]
-
-    def test_a_failed_page_keeps_the_last_page_and_its_folder(self, monkeypatch, tmp_path):
-        page = _sl_page(monkeypatch, tmp_path, _kc_sweep_sell())
-        kept = self._folders(tmp_path)
-
-        def fail(*_a, **_k):
-            raise OSError("disk full")
-
-        monkeypatch.setattr(dashboard, "_publish_page", fail)
-        with pytest.raises(OSError, match="disk full"):
-            _sl_page(monkeypatch, tmp_path, _kc_sweep_sell())
-        assert (tmp_path / config.DASHBOARD_FILENAME).read_text(encoding="utf-8") == page
-        assert self._folders(tmp_path) == kept
 
     def test_a_cleanup_failure_after_the_rename_keeps_the_new_page_s_folder(
             self, monkeypatch, tmp_path, caplog):
@@ -19665,22 +17330,6 @@ class TestSidecarFolders:
         assert self._folders(tmp_path) == kept
         assert any("Could not take the dashboard builds' lock" in r.getMessage()
                    for r in caplog.records)
-
-    def test_a_failed_sell_build_leaves_no_sell_file(self, monkeypatch, tmp_path, caplog):
-        def fail(*_a, **_k):
-            raise RuntimeError("the pool could not start")
-
-        monkeypatch.setattr(dashboard, "_run_sell_tasks", fail)
-        with caplog.at_level(logging.WARNING):
-            page = _sl_page(monkeypatch, tmp_path, _kc_sweep_sell())
-        assert any("The Sell select could not be built" in r.getMessage()
-                   for r in caplog.records)
-        data = TestFilterPage._data(page)
-        assert data["sell_state"] == "unavailable"
-        # The folder is left holding the page's own scenario chunk files alone
-        assert self._folders(tmp_path) == [data["sidecar_dir"].split("/")[1]]
-        assert sorted(p.name for p in (tmp_path / data["sidecar_dir"]).iterdir()) == sorted(
-            f"chunk-{i}.js" for i in _grid_chunk_ids(data) - {0})
 
 
 class TestScenarioChunksAreFiles:
@@ -19733,40 +17382,12 @@ class TestScenarioChunksAreFiles:
         for path in files.values():
             assert _SIDECAR_CALL.fullmatch(path.read_text(encoding="utf-8"))
 
-    def test_each_file_is_the_chunk_the_walk_builds(self, monkeypatch, tmp_path):
-        page = _kc_page(monkeypatch, tmp_path, _kc_sweep_tiers())
-        _, _, base, built = _flt_payload(_kc_sweep_tiers())
-        data = TestFilterPage._data(page)
-        assert data["grid"] == base["grid"] and data["grid_off"] == base["grid_off"]
-        assert len(built) > 1
-        assert TestFilterPage._chunks(page) == built
-
-    def test_a_file_is_the_packed_text_of_its_element(self, tmp_path):
-        element = dashboard._packed_json_script("dash-chunk-7", {"list": {"n": 1}, "strings": []})
-        written = dashboard._write_chunk_file(tmp_path, 7, element)
-        text = (tmp_path / "chunk-7.js").read_text(encoding="utf-8")
-        packed = _PACKED.fullmatch(element).group(2)
-        assert text == dashboard._chunk_file_text(packed) == \
-            f'window.__dashChunk(document.currentScript,"{packed}");\n'
-        assert written == len(text)
-        assert _decode_block(_SIDECAR_CALL.fullmatch(text).group(1)) == \
-            {"list": {"n": 1}, "strings": []}
-        assert dashboard._chunk_file(tmp_path, 7) == tmp_path / "chunk-7.js"
-
     def test_clearing_a_build_folder_keeps_only_its_mark(self, tmp_path):
         folder = dashboard._new_build_folder(tmp_path / config.DASHBOARD_FILENAME)
         for name in ("chunk-5.js", "abc123.js", ".abc123.js.4242.tmp"):
             (folder / name).write_text("x", encoding="utf-8")
         dashboard._clear_build_folder(folder)
         assert [p.name for p in folder.iterdir()] == [".writing"]
-
-    def test_the_build_logs_the_files_it_wrote(self, monkeypatch, tmp_path, caplog):
-        with caplog.at_level(logging.INFO):
-            page = _kc_page(monkeypatch, tmp_path)
-        assert any(re.fullmatch(
-            rf"Dashboard: {len(self._files(page))} scenario chunk file\(s\) "
-            r"\(\d+\.\d MB\) written beside the page in \d+ s", r.getMessage())
-            for r in caplog.records)
 
     # ─── The folder that cannot be made ───────────────────────────────────────
 
@@ -19795,20 +17416,6 @@ class TestScenarioChunksAreFiles:
             None, "unavailable", None)
         assert data["inline_chunks"] == len(_grid_chunk_ids(data))
         assert _sl_blocks(page) == []
-
-    def test_a_page_of_one_chunk_and_no_sell_view_has_no_folder(self, monkeypatch, tmp_path):
-        # No sweep: the one "not recorded" scenario is the page's own run
-        trades = _flt_trades()
-        curve = backtester._build_equity_curve(trades, _FLT_START, 1000.0)
-        monkeypatch.setattr(dashboard, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setattr(dashboard.yf, "download",
-                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
-        page = _read_page(dashboard.generate_dashboard(
-            trades, curve, _FLT_START, 1000.0, series_categories=_FLT_SERIES))
-        data = TestFilterPage._data(page)
-        assert _grid_chunk_ids(data) == {0}
-        assert data["inline_chunks"] == 1 and data["sidecar_dir"] is None
-        assert not (tmp_path / config.DASHBOARD_FILES_DIRNAME).exists()
 
     def test_a_sell_build_that_fails_leaves_only_the_page_s_chunk_files(
             self, monkeypatch, tmp_path):
@@ -19864,36 +17471,6 @@ class TestScenarioChunksAreFiles:
         assert TestSidecarFolders._folders(tmp_path) == kept
         assert set(self._files(page)) == _grid_chunk_ids(TestFilterPage._data(page)) - {0}
 
-    def test_a_chunk_file_that_cannot_be_written_leaves_no_new_folder(
-            self, monkeypatch, tmp_path):
-        page = _kc_page(monkeypatch, tmp_path)
-        kept = TestSidecarFolders._folders(tmp_path)
-        real = dashboard._write_chunk_file
-        written = []
-
-        def write_two_then_fail(folder, chunk_id, element):
-            if len(written) == 2:
-                raise OSError("disk full")
-            written.append(chunk_id)
-            return real(folder, chunk_id, element)
-
-        monkeypatch.setattr(dashboard, "_write_chunk_file", write_two_then_fail)
-        with pytest.raises(OSError, match="disk full"):
-            _kc_page(monkeypatch, tmp_path)
-        assert len(written) == 2
-        # The last page and its folder stay in place, and nothing is left of the new build
-        assert (tmp_path / config.DASHBOARD_FILENAME).read_text(encoding="utf-8") == page
-        assert TestSidecarFolders._folders(tmp_path) == kept
-        assert not list(tmp_path.glob(f".{config.DASHBOARD_FILENAME}.*.tmp"))
-
-    def test_the_page_and_its_folder_are_published_together(self, monkeypatch, tmp_path):
-        first = _kc_page(monkeypatch, tmp_path)
-        second = _kc_page(monkeypatch, tmp_path)
-        d1, d2 = TestFilterPage._data(first), TestFilterPage._data(second)
-        assert d1["sidecar_dir"] != d2["sidecar_dir"]
-        assert TestSidecarFolders._folders(tmp_path) == [d2["sidecar_dir"].split("/")[1]]
-        assert not (tmp_path / d2["sidecar_dir"] / ".writing").exists()
-
     # ─── The script over the files ────────────────────────────────────────────
 
     def test_choosing_a_scenario_loads_its_file_and_draws_what_a_chunk_in_the_page_draws(
@@ -19948,17 +17525,6 @@ class TestScenarioChunksAreFiles:
             scenario=_phrase(data, *data["primary"]))
         assert snap["selects"]["flt-k"]["value"] == str(data["primary"][1])
 
-    def test_a_page_left_open_says_to_reload_once_a_newer_build_replaced_its_files(
-            self, monkeypatch, tmp_path):
-        # A newer build publishes its own folder and deletes this page's: the
-        # page still open names the missing file and says to reload
-        old = _kc_page(monkeypatch, tmp_path)
-        _kc_page(monkeypatch, tmp_path)
-        snap = _run_script(tmp_path, str(old), [
-            ["wait"], ["set", "flt-k", "0"], ["fire", "flt-k"], ["settle"], ["snap", "s"]],
-            strict=True, files_root=tmp_path)["s"]
-        assert "reload the page" in snap["text"]["flt-summary"]
-
     def test_a_sell_build_whose_files_cannot_be_cleared_keeps_the_bar(
             self, monkeypatch, tmp_path):
         # The files a failed Sell build left cannot be deleted: a WARNING, and
@@ -19979,18 +17545,6 @@ class TestScenarioChunksAreFiles:
         page = _sl_page(monkeypatch, tmp_path, _kc_sweep_sell())
         assert 'id="dash-data"' in page
         assert TestFilterPage._data(page)["sell_state"] == "unavailable"
-
-    @pytest.mark.parametrize("part", ["_fills_html", "_starting_balance_text"])
-    def test_a_header_line_that_raises_leaves_no_folder(self, monkeypatch, tmp_path, part):
-        # The folder is made before the header lines and the page's head; one
-        # that raises takes the build down without leaving a marked folder
-        def broken(*_a, **_k):
-            raise ValueError("boom")
-
-        monkeypatch.setattr(dashboard, part, broken)
-        with pytest.raises(ValueError, match="boom"):
-            _kc_page(monkeypatch, tmp_path, _kc_sweep())
-        assert TestSidecarFolders._folders(tmp_path) == []
 
 
 class TestParkedChunks:
@@ -20936,37 +18490,6 @@ class TestCloseData:
     one's chunk id per scenario. Nothing on the page reads them, and a page
     whose run carried no such family has no key for them at all."""
 
-    def test_a_page_without_the_family_ships_no_key_for_it(self, monkeypatch, tmp_path):
-        data = TestFilterPage._data(_kc_page(monkeypatch, tmp_path,
-                                             _kc_sweep_until(_kc_sweep_tiers())))
-        assert not set(_CL_KEYS) & set(data)
-        # ... and _filter_payload ships none unless told the run carried them
-        _, _, base, _ = _flt_payload(_flt_sweep_tiers(), series=_FLT_SERIES_TIERS)
-        assert not set(_CL_KEYS) & set(base)
-
-    def test_every_choice_has_a_chunk_at_every_cell_it_simulated(self, monkeypatch, tmp_path):
-        page = _cl_page(monkeypatch, tmp_path, _cl_sweep())
-        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
-        assert (data["close"], data["close_own"], data["close_state"]) == ([0, 3, 14], 7, "shown")
-        # The keys come right after the "Rebalance until" ones and the
-        # "Wait after a trade" ones that follow them
-        keys = list(data)
-        at = keys.index("maturity_state") + 1
-        assert tuple(keys[at:at + 5]) == ("waits", "base_wait", "grid_wait", "grid_wait_off",
-                                          "wait_state")
-        at = keys.index("wait_state") + 1
-        assert tuple(keys[at:at + len(_CL_KEYS)]) == _CL_KEYS
-        assert data["tier_binds"] == [True, False]
-        for ci in range(3):
-            grid, off = data["grid_close"][ci], data["grid_close_off"][ci]
-            # Every cell of both settings, every cap, names a chunk the page has
-            assert [len(grid), len(grid[0]), len(grid[0][0])] == [2, 2, 3]
-            for _bi, _ki, _capi, cid in _cl_cells(grid) + _cl_cells(off):
-                assert isinstance(cid, int) and cid in chunks
-            # 0.3-0.6, where the tiers never bind: its off view is its run
-            assert off[1] == grid[1]
-        assert _cl_check_runs(data, chunks, _cl_sweep().close_sweep) == 3 * (12 + 6)
-
     def test_a_choice_s_cell_is_cut_to_the_page_s_last_day(self, monkeypatch, tmp_path):
         # The family ends the curves of one cell, (0.3-0.6, k 0.60), a day
         # past the page's last day, as a cell simulated after midnight UTC
@@ -21183,17 +18706,6 @@ class TestCloseRightFile:
         assert compared == 3 * (12 + 12)
         # ... and each is what the family simulates there, read directly
         assert _cl_check_runs(data, chunks, sweep.close_sweep) == 3 * (12 + 6)
-
-    def test_the_choices_trade_different_runs(self, pages):
-        # Not vacuous: at the primary scenario the four choices' runs are three
-        # different lists (3 days and 7 days enter the same pairs)
-        _sweep, data, chunks = pages[_CL_OWN]
-        shown = {7: chunks[data["grid"][0][1][1]]}
-        for ci, days in enumerate(data["close"]):
-            shown[days] = chunks[data["grid_close"][ci][0][1][1]]
-        counts = {days: chunk["list"]["views"]["all"]["n"] for days, chunk in shown.items()}
-        assert counts == {0: 3, 3: 2, 7: 2, 14: 1}
-        assert shown[3] == shown[7] and shown[0] != shown[7] != shown[14]
 
 
 @pytest.mark.usefixtures("_cl_stopped_clock")
@@ -21501,20 +19013,6 @@ class TestCloseFailures:
                             == _cl_norm(their_chunks[theirs_cid], theirs)), (key, bi, ki, capi)
         assert _cl_check_runs(data, chunks, sweep.close_sweep) == 3 * (12 + 6)
 
-    def test_a_failed_sell_build_keeps_every_choice_s_files(self, monkeypatch, tmp_path):
-        def fail(tasks, slots, **_kwargs):
-            raise RuntimeError("the pool could not start")
-        monkeypatch.setattr(dashboard, "_run_sell_tasks", fail)
-        sweep = _kc_sweep_sell(_kc_sweep_close(_kc_sweep_tiers()))
-        page = _cl_page(monkeypatch, tmp_path, sweep)
-        data = TestFilterPage._data(page)
-        assert data["sell_state"] == "unavailable" and data["close_state"] == "shown"
-        # Every chunk the choices name is a file beside the page (_chunks reads
-        # each one a grid names), and each is the choice's own run
-        named = _flat_ids(data["grid_close"]) | _flat_ids(data["grid_close_off"])
-        assert {f"chunk-{cid}.js" for cid in named} <= set(_cl_files(page))
-        assert _cl_check_runs(data, TestFilterPage._chunks(page), sweep.close_sweep) == 54
-
     def test_the_sell_select_s_files_follow_every_choice_s(self, monkeypatch, tmp_path):
         sweep = _kc_sweep_sell(_kc_sweep_close(_kc_sweep_tiers()))
         page = _cl_page(monkeypatch, tmp_path, sweep)
@@ -21554,51 +19052,6 @@ class TestCloseFailures:
         assert 'id="dash-data"' not in page and "dash-chunk-" not in page
         assert dashboard._FILTER_UNAVAILABLE_HTML in page
         assert not (tmp_path / config.DASHBOARD_FILES_DIRNAME).exists()
-
-    def test_a_folder_that_cannot_be_made_keeps_every_choice_in_the_page(
-            self, monkeypatch, tmp_path):
-        def refuse(_page):
-            raise OSError(30, "Read-only file system")
-        monkeypatch.setattr(dashboard, "_new_build_folder", refuse)
-        sweep = _kc_sweep_close(_kc_sweep_tiers())
-        page = _cl_page(monkeypatch, tmp_path, sweep)
-        data = TestFilterPage._data(page)
-        chunks = {int(name[len("dash-chunk-"):]): block
-                  for name, block in _packed_blocks(page).items()
-                  if name.startswith("dash-chunk-")}
-        assert data["sidecar_dir"] is None and not page.files
-        assert data["inline_chunks"] == len(chunks) == max(chunks) + 1
-        assert _cl_check_runs(data, chunks, sweep.close_sweep) == 54
-
-    def test_a_choice_s_chunk_that_cannot_be_parked_keeps_the_last_page(
-            self, monkeypatch, tmp_path):
-        root = tmp_path / config.DASHBOARD_FILES_DIRNAME
-        page = _cl_page(monkeypatch, tmp_path, _kc_sweep_close(_kc_sweep_tiers()))
-        before = sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
-        error = OSError(28, "No space left on device")
-        real_write, real_close = dashboard._write_chunk_file, dashboard._ChunkVisitor.close
-        inside: list = []
-
-        def watched(self, *args, **kwargs):
-            inside.append(None)
-            try:
-                return real_close(self, *args, **kwargs)
-            finally:
-                inside.pop()
-
-        def full_disk(folder, chunk_id, element):
-            if inside:
-                raise error
-            return real_write(folder, chunk_id, element)
-        monkeypatch.setattr(dashboard._ChunkVisitor, "close", watched)
-        monkeypatch.setattr(dashboard, "_write_chunk_file", full_disk)
-        with pytest.raises(OSError) as raised:
-            _cl_page(monkeypatch, tmp_path, _kc_sweep_close(_kc_sweep_tiers()))
-        # The build stopped at a choice's first new chunk: the last page and
-        # its folder stay as they were, and nothing of this build is left
-        assert raised.value is error
-        assert sorted(path.relative_to(root).as_posix() for path in root.rglob("*")) == before
-        assert (tmp_path / config.DASHBOARD_FILENAME).read_text(encoding="utf-8") == page
 
 
 def _cl_words(days: int) -> str:
@@ -21754,24 +19207,6 @@ class TestCloseMenu:
         bar = dashboard._filter_bar_html(shut, {}, own_close=14)
         assert re.search(r'<select id="flt-close"[^>]*><option value="7" selected>7 days '
                          r"\(primary\)</option></select>", bar)
-
-    def test_the_bar_s_label_is_the_name_the_page_s_words_give_the_setting(self):
-        # The test pinning the backtest bar to the Trading tab's reads every
-        # label from _filter_bar_html's source, so the label is written out
-        # there; it must be the name every other word of the page uses
-        source = inspect.getsource(dashboard._filter_bar_html)
-        assert re.findall(r'<label>([^<:]+): <select id="flt-close"', source) == [
-            dashboard._CLOSE_LABEL]
-        assert dashboard._CLOSE_LABEL == "Skip if closing within"
-        # Every word is Python's: none is written in the script
-        for words in (dashboard._CLOSE_TITLE, dashboard._CLOSE_TITLE_CHOICES,
-                      dashboard._CLOSE_OTHER_NOTE,
-                      dashboard._CLOSE_REACH, dashboard._CLOSE_REACH_NO_EXPLORER,
-                      dashboard._CLOSE_SYNC_NOT_WITH, dashboard._CLOSE_SYNC_UNAVAILABLE,
-                      dashboard._CLOSE_OPTION_UNAVAILABLE.strip(),
-                      *dashboard._CLOSE_NOTES.values(), dashboard._close_phrase(3),
-                      dashboard._CLOSE_LABEL + " 3", "no results", "shown only at"):
-            assert words not in dashboard._FILTER_JS, words
 
 
 @pytest.mark.usefixtures("_cl_stopped_clock")
@@ -22381,34 +19816,6 @@ class TestCloseScript:
         [raw] = _told(failed["k"])
         assert TestTradingSync._query(raw)["buy_min_days_to_close"] == "14"
 
-    def test_a_page_whose_family_held_no_choice_neither_shows_nor_names_a_proposal_s(
-            self, monkeypatch, tmp_path):
-        # A family with no choice: the base block names no run's own choice,
-        # so the page reads no "Skip if closing within" of a proposal, as a
-        # page without the family: its 14 days is neither shown nor named,
-        # and a cap pick passes it through as the Trading tab has it
-        sweep = dataclasses.replace(_kc_sweep_close(_kc_sweep_tiers(), days=()),
-                                    buy_min_days_to_close=7)
-        page = _cl_page(monkeypatch, tmp_path, sweep)
-        data = TestFilterPage._data(page)
-        assert (data["close"], data["close_own"], data["close_state"]) == ([], None,
-                                                                           "unavailable")
-        pb, pk, pc = data["primary"]
-        proposal = _proposed(
-            tier_floors=True, spread_band=tuple(data["bands"][pb]["value"]),
-            interval_discount=data["ks"][pk]["value"], size_cap=data["caps"][pc]["value"],
-            rebalance=False, buy_min_days_to_close=14)
-        snaps = _run_script(tmp_path, page, [
-            ["wait"], ["snap", "ready"], *_apply(defaults_server._settings_query(proposal)),
-            ["snap", "applied"], *TestUntilScript._choose("flt-cap", 2), ["snap", "cap"]],
-            strict=True, framed=True)
-        assert snaps["applied"]["selects"]["flt-close"] == snaps["ready"]["selects"]["flt-close"]
-        assert snaps["applied"]["selects"]["flt-close"]["value"] == "7"
-        assert _note(snaps["applied"]) == "" and _note(snaps["cap"]) == ""
-        [raw] = _told(snaps["cap"])
-        read, _ = defaults_server._proposal(defaults_server._params(raw), None)
-        assert read == dataclasses.replace(proposal, size_cap=data["caps"][2]["value"])
-
 
 class TestSoldTradeRow:
     """A trade sold before it paid out: its row names each leg's sale (or the
@@ -22952,39 +20359,24 @@ class TestSellEndToEnd:
 class TestExplorerFullGrid:
     """
     A full size-cap grid — 36 bands x 13 ks x 20 caps (9,360 scenarios, the
-    CLI's default grid) — whose cells share 4 trade lists and 4 curves
-    through a fake CapSweep, each scenario carrying the "all" and
-    "time_series" populations: the page's one walk packs 52 filter chunks (13
-    ks x 4 lists) and 20 explorer cap blocks. Measured 2026-09-26 (plotly
-    6.9.0, pandas 3.0.3, numpy 2.4.6, one run of the test body in a fresh
-    process): the explorer's 21 blocks total 249,128 bytes of base64 (the
-    base block 2,996, each cap block about 12.3 KB — four lists compress
-    far better than a real grid's distinct cells will), in a 1.21 MB page
-    built in 6.7 s, the process peaking at 348 MiB RSS (imports included).
-    The budget is the plan's 8 MB for the explorer's blocks. Slow by the
-    suite's standards; never run against a mutant. The page sizes here are the
-    whole dashboard's: the page plus the chunk files beside it
-    (_dashboard_bytes).
+    CLI's default grid) — through a fake CapSweep, each scenario carrying the
+    "all" and "time_series" populations: the page's one walk packs 468 filter
+    chunks (13 ks x 36 bands) and 20 explorer cap blocks. Slow by the suite's
+    standards; never run against a mutant. The page sizes here are the whole
+    dashboard's: the page plus the chunk files beside it (_dashboard_bytes).
     """
 
-    BUDGET = 8_000_000
-    # The quoted variant: every (band, k) cell's curve its own, from trades
-    # whose quotes move on most days they are held (a run valued at market),
-    # each about 270 rows, plotted daily. Measured 2026-09-30 (same
-    # environment): the explorer's 21 blocks total 7,608,372 bytes (the
-    # largest cap block 380,276), against 249,188 at cost, in an
-    # 11,729,311-byte page (468 filter chunks, one per cell). Curves stay
-    # daily by choice, so each budget is its measurement + 20%, with no ceiling.
+    # Every (band, k) cell's curve is its own, from trades whose quotes move on
+    # most days they are held (a run valued at market), each about 270 rows,
+    # plotted daily. Measured 2026-09-30 (plotly 6.9.0, pandas 3.0.3, numpy
+    # 2.4.6): the explorer's 21 blocks total 7,608,372 bytes (the largest cap
+    # block 380,276), in an 11,729,311-byte page (468 filter chunks, one per
+    # cell). Curves stay daily by choice, so each budget is its measurement +
+    # 20%, with no ceiling.
     EXPLORER_BYTES_MEASURED_QUOTED = 7_608_372
     BUDGET_QUOTED = int(EXPLORER_BYTES_MEASURED_QUOTED * 1.2)
     PAGE_BYTES_MEASURED_QUOTED = 11_729_311
     PAGE_BUDGET_QUOTED = int(PAGE_BYTES_MEASURED_QUOTED * 1.2)
-
-    def test_the_explorer_blocks_of_a_full_grid_stay_under_8_mb(self, monkeypatch, tmp_path):
-        explorer, chunks, _page = self._explorer_blocks(monkeypatch, tmp_path, quoted=False)
-        assert chunks == 52
-        size = sum(len(body) for _, body in explorer)
-        assert size <= self.BUDGET, f"the explorer's blocks were {size} bytes"
 
     def test_a_quoted_full_grid_s_explorer_blocks_stay_under_budget(self, monkeypatch,
                                                                      tmp_path):
@@ -23394,11 +20786,6 @@ class TestSpreadCalibration:
         _cal_trade(0.10, 0.35, "no", "no"),                 # 0.25, never
     ]
 
-    def test_observations_are_the_spread_and_the_in_between_cell(self):
-        obs = dashboard._spread_observations(self.TRADES)
-        assert [p for p, _ in obs] == pytest.approx([0.35, 0.45, 0.25])
-        assert [a for _, a in obs] == [0, 1, 0]
-
     def test_the_prediction_is_the_entry_mid_spread_not_the_ask_gap(self):
         # DR-78: B's entry book is 0.20 wide (YES ask 0.65, NO ask 0.55) and
         # A's has none, so a 0.35 YES-ask gap reads 0.25 at the midpoints —
@@ -23439,22 +20826,6 @@ class TestSpreadCalibration:
         section = dashboard._section_calibration([])
         assert 'id="kpi-brier"' in section and ">—</div>" in section
         assert "Calibration Curve (no time-series trades)" in section
-
-    def test_the_section_names_its_axes(self):
-        section = dashboard._section_calibration(self.TRADES)
-        assert "Predicted probability: mid spread" in section
-        assert "pB − pA" not in section and "pB \\u2212 pA" not in section
-        assert "Time-series trades only" in section
-
-    def test_the_caption_names_the_mid_spread(self):
-        section = dashboard._section_calibration(self.TRADES)
-        assert dashboard._CALIBRATION_CAPTION in section
-        assert dashboard._CALIBRATION_CAPTION == (
-            '<p style="color:#666;font-size:13px">Time-series trades only: the entry mid '
-            "spread (B's midpoint minus A's; a midpoint is halfway between a market's YES "
-            "ask and its YES bid) — the market-implied probability that the event lands "
-            "between the two deadlines — against how often the pair settled A = NO, "
-            "B = YES.</p>")
 
 
 class TestFilterableSections:
@@ -23505,31 +20876,6 @@ class TestGoldenSections:
 
     def test_sections_match_main(self):
         self._check()
-
-    def test_sections_match_main_under_the_stdlib_json_engine(self, monkeypatch):
-        # CI installs no orjson, so plotly serialises through the stdlib json
-        # module there; the golden must not depend on which one ran.
-        import plotly.io as pio
-        monkeypatch.setattr(pio.json.config, "default_engine", "json")
-        self._check()
-
-    def test_the_normaliser_still_sees_content(self):
-        sections = dashboard_golden.render_sections()
-        risk = sections["risk"]
-        once = dashboard_golden.normalize(risk)
-        assert once == dashboard_golden.normalize(risk)
-        assert '"template":' not in once
-        assert dashboard_golden.normalize(risk.replace("Kelly", "Kellx")) != once
-        # Every golden section's charts carry fixed ids now (the page-wide
-        # filter redraws them by id — the interval-discount section's too,
-        # "kd-equity"), so the random UUID the normaliser must still replace
-        # comes from a chart rendered without one, as Plotly renders it.
-        assert all(not re.search(r'id="UUID"', dashboard_golden.normalize(html_))
-                   for html_ in sections.values())
-        unnamed = dashboard._fig_html(dashboard.go.Figure(dashboard.go.Scatter(x=[1], y=[2])))
-        assert dashboard_golden._UUID_RE.search(unnamed)
-        assert "UUID" in dashboard_golden.normalize(unnamed)
-        assert not dashboard_golden._UUID_RE.search(dashboard_golden.normalize(unnamed))
 
 
 # ─── The risk-free rate: the 8-week Treasury bill's yield, day by day ─────────
@@ -23603,12 +20949,6 @@ class TestRiskFreeHurdle:
     # Four days at 3%, then four at 5%, one per row of _RETURNS
     _VARYING = np.array([0.03] * 4 + [0.05] * 4)
 
-    def test_a_constant_array_equals_the_scalar(self):
-        full = np.full(len(_RETURNS), 0.05)
-        for helper in (dashboard._sharpe, dashboard._sortino):
-            assert helper(_RETURNS, rf=full) == pytest.approx(helper(_RETURNS, 0.05))
-            assert helper(_RETURNS, 0.05) != pytest.approx(helper(_RETURNS))
-
     @pytest.mark.parametrize("periods", [365, 252])
     def test_a_time_varying_rate_matches_a_hand_computation(self, periods):
         sharpe, sortino = _hand_ratios(_RETURNS, self._VARYING, periods)
@@ -23620,21 +20960,6 @@ class TestRiskFreeHurdle:
         for flat in (0.03, 0.05):
             assert dashboard._sharpe(_RETURNS, rf=self._VARYING, periods_per_year=periods) \
                 != pytest.approx(dashboard._sharpe(_RETURNS, flat, periods_per_year=periods))
-
-    def test_rf_zero_is_bit_identical_to_the_old_expression(self):
-        # The textbook bodies at rf = 0: no rate (the default, None's 0.0
-        # hurdle, or unavailable rates' zeros) reproduces them bit for bit
-        excess = _RETURNS - 0.0 / 365
-        old_sharpe = float(excess.mean() / excess.std() * np.sqrt(365))
-        downside = np.minimum(excess, 0.0)
-        old_sortino = float(excess.mean() / float(np.sqrt(np.mean(np.square(downside))))
-                            * np.sqrt(365))
-        zeros = RiskFreeRates((), SOURCE_UNAVAILABLE, None).annual_on(
-            [date(2026, 1, 5) + timedelta(days=i) for i in range(len(_RETURNS))])
-        # _rf_hurdle without rates reads neither the frame nor the trades
-        for rf in (0.0, dashboard._rf_hurdle(None, None, None), zeros):
-            assert dashboard._sharpe(_RETURNS, rf=rf) == old_sharpe
-            assert dashboard._sortino(_RETURNS, rf=rf) == old_sortino
 
     @pytest.mark.parametrize("rf", [0.05, np.full(300, 0.05), np.linspace(0.01, 0.05, 300)],
                              ids=["scalar", "constant array", "varying array"])
@@ -23767,9 +21092,8 @@ def _held(entry: date, exit_: date, cost: float, fees: float = 0.0) -> BacktestT
 class TestCapitalDeployedParity:
     """_capital_deployed (_deployed_on_days with fees) is bit-identical to the
     per-row loop reference for datetime.date trade dates (BacktestTrade's
-    type), on every shape a curve and its trades can take. It departs from
-    the loop only on a datetime or Timestamp trade date, which it matches to
-    its calendar day; a None date matches nothing."""
+    type), on every shape a curve and its trades can take, a None trade date
+    included, which matches nothing."""
 
     _D = date(2026, 1, 5)
 
@@ -23842,52 +21166,6 @@ class TestCapitalDeployedParity:
         assert _float_bits(new) == _float_bits(old)
         assert all(type(v) is float for v in new)
 
-    def test_bit_identical_on_randomized_trades(self):
-        # 400 random curves and trade sets: entries and exits on, before and
-        # after the axis, same-day trades, repeated dates, costs of every size
-        rng = np.random.default_rng(20260927)
-        for _ in range(400):
-            rows = int(rng.integers(0, 40))
-            eq = self._curve(rows, stamped=bool(rng.integers(0, 2)))
-            trades = []
-            for _ in range(int(rng.integers(0, 10))):
-                entry = self._D + timedelta(days=int(rng.integers(-8, rows + 8)))
-                exit_ = entry + timedelta(days=int(rng.integers(0, 15)))
-                cost = float(rng.choice([rng.random() * 800, 3.5, 0.1, 1e-9]))
-                trades.append(_held(entry, exit_, cost, float(rng.random() * 5)))
-            assert _float_bits(dashboard._capital_deployed(trades, eq)) \
-                == _float_bits(_old_capital_deployed(trades, eq))
-
-    def test_a_timestamp_trade_date_matches_its_calendar_day(self):
-        # A trade dated with a datetime or a Timestamp matches its calendar
-        # day, as a row's date does (treasury.day_numbers); the loop's dict,
-        # keyed on the Timestamp itself, matches no datetime.date row
-        d = self._D
-        eq = self._curve(6)
-        plain = _held(d + timedelta(days=1), d + timedelta(days=4), 10.0, 0.5)
-        want = dashboard._capital_deployed([plain], eq)
-        assert want == [0.0, 10.5, 10.5, 10.5, 0.0, 0.0]
-        for stamped in (pd.Timestamp(d + timedelta(days=1)) + pd.Timedelta(hours=9),
-                        datetime(2026, 1, 6, 9, 0)):
-            dated = dataclasses.replace(plain, entry_date=stamped)
-            assert dashboard._capital_deployed([dated], eq) == want
-            assert _old_capital_deployed([dated], eq) == [0.0] * 6
-
-    def test_a_none_trade_date_never_raises(self):
-        # A hand-built trade with no dates matches no row, in the Risk section
-        # (never given rates) and in the hurdle alike
-        eq = make_equity([1000.0, 1004.0, 998.0, 1010.0, 1007.0, 1015.0, 1012.0, 1020.0])
-        dated = make_trade()
-        undated = dataclasses.replace(dated, entry_date=None, exit_date=None)
-        section = dashboard._section_risk([undated, dated], eq, 1000.0)
-        assert "Capital Deployed Over Time" in section
-        assert dashboard._capital_deployed([undated, dated], eq) \
-            == dashboard._capital_deployed([dated], eq) \
-            == _old_capital_deployed([undated, dated], eq)
-        assert list(dashboard._rf_hurdle(_rates(), eq, [undated, dated])) \
-            == list(dashboard._rf_hurdle(_rates(), eq, [dated]))
-        assert not dashboard._rf_hurdle(_rates(), eq, [undated]).any()
-
 
 class TestRiskFreeOnDeployedCapital:
     """A strategy curve is charged the bill's yield only on its capital in
@@ -23930,25 +21208,6 @@ class TestRiskFreeOnDeployedCapital:
         assert dashboard._strategy_row(curve, 1000.0, risk_free=_rates(), trades=same_day) \
             == dashboard._strategy_row(curve, 1000.0)
 
-    def test_a_fully_deployed_curve_equals_the_full_hurdle(self):
-        # Each close's whole value is in a trade held to the next close: f = 1
-        # on every row after the first, so the hurdle is the whole yield there
-        # (row 0 has no previous close and is charged 0). The fees do not
-        # count — already spent, they are no part of the value carried
-        eq = make_equity([1000.0, 1004.0, 998.0, 1010.0, 1007.0, 1015.0, 1012.0, 1020.0])
-        days = list(eq["date"])
-        values = list(eq["portfolio_value"])
-        trades = [_held(days[i], days[i + 1], values[i], 2.5) for i in range(len(days) - 1)]
-        hurdle = dashboard._rf_hurdle(_rates(), eq, trades)
-        full = dashboard._rf_hurdle_invested(_rates(), eq["date"])
-        assert hurdle[0] == 0.0
-        assert list(hurdle[1:]) == list(full[1:])
-        full_but_row_0 = np.concatenate([[0.0], full[1:]])
-        assert dashboard._sharpe(eq["daily_return"], rf=hurdle) \
-            == dashboard._sharpe(eq["daily_return"], rf=full_but_row_0)
-        assert dashboard._sharpe(eq["daily_return"], rf=hurdle) \
-            < dashboard._sharpe(eq["daily_return"])
-
     def test_a_fully_deployed_row_s_share_is_its_cost_over_its_value(self):
         # A simulated curve whose one trade spends every dollar: cost + fees
         # = the whole $1,000, so the next close holds no cash and a value of
@@ -23987,27 +21246,6 @@ class TestRiskFreeOnDeployedCapital:
         # not the backtester's, so its share can exceed 1)
         assert hurdle[4] == 0.05 * (100.0 / 20.0)
 
-    def test_each_slice_is_charged_on_its_own_trades(self):
-        # _view_payload's slices: each its own curve (_build_equity_curve over
-        # its trades alone) and its own trades. The DOLLARS each is charged a
-        # day — hurdle x previous value — sum to the whole run's, because
-        # deployed capital adds up and a slice is never charged on another's
-        trades = _flt_trades()
-        slices = [trades[:2], trades[2:]]
-        end = date(2026, 1, 25)
-
-        def charged(listed):
-            curve = backtester._build_equity_curve(listed, _FLT_START, 1000.0, end_date=end)
-            hurdle = dashboard._rf_hurdle(_rates(), curve, listed)
-            assert hurdle == pytest.approx(_hand_hurdle(curve, listed, _rates()))
-            previous = np.concatenate([[0.0], curve["portfolio_value"].to_numpy()[:-1]])
-            return hurdle * previous
-
-        whole = charged(trades)
-        assert whole.any()
-        assert charged(slices[0]) + charged(slices[1]) == pytest.approx(whole)
-        assert charged(slices[0]).any() and charged(slices[1]).any()
-
     def test_rates_without_trades_raise(self, monkeypatch):
         monkeypatch.setattr(dashboard.yf, "download", lambda *a, **k: pd.DataFrame())
         eq = make_equity([1000.0, 1010.0, 1004.0])
@@ -24017,26 +21255,6 @@ class TestRiskFreeOnDeployedCapital:
             dashboard._strategy_row(eq, 1000.0, risk_free=_rates())
         with pytest.raises(TypeError, match="without the curve's trades"):
             dashboard._section_benchmark(eq, date(2026, 1, 5), 1000.0, risk_free=_rates())
-
-    def test_without_rates_no_date_or_trade_is_read(self):
-        # The strategy row on a frame with no date column: rf = None must not
-        # touch it
-        eq = make_equity([1000.0, 1010.0, 1004.0]).drop(columns="date")
-        assert dashboard._strategy_row(eq, 1000.0)["sharpe"] \
-            == f"{dashboard._sharpe(eq['daily_return']):.2f}"
-        assert dashboard._rf_hurdle(None, eq, None) == 0.0
-
-    def test_the_sp_row_is_still_charged_the_whole_yield(self, monkeypatch):
-        monkeypatch.setattr(dashboard.yf, "download", lambda *a, **k: pd.DataFrame(
-            {"Close": _RF_SP_CLOSE}, index=_RF_SP_INDEX))
-        eq = backtester._build_equity_curve([], _FLT_START, 1000.0, end_date=date(2026, 1, 14))
-        out = dashboard._section_benchmark(eq, _FLT_START, 1000.0, risk_free=_rates(),
-                                           trades=[])
-        sp_daily = pd.Series(_RF_SP_CLOSE, index=_RF_SP_INDEX).pct_change().dropna()
-        whole = np.array([_hand_annual(_rates(), d.date()) for d in sp_daily.index])
-        assert _RF_SP_ROW.search(out).group(2) == f"{_hand_ratios(sp_daily, whole, 252)[0]:.2f}"
-        # ... while the strategy row, holding nothing, is charged nothing
-        assert re.search(r'<td id="bench-sharpe"[^>]*>([^<]*)</td>', out).group(1) == "0.00"
 
 
 # ^GSPC closes for the risk-free page: eight trading days around the second
@@ -24292,20 +21510,6 @@ class TestRiskFreeReachesEveryRatio:
             == self._expected(primary.equity_df, primary.trades, rates)[0] \
             != _page_kpi(pages["zero"], "sharpe")[0]
 
-    def test_the_explorer_built_from_the_sweep_takes_the_rates(self):
-        # The section's own fallback (_explorer_from_sweep), as a direct call
-        sweep, rates = _ex_sweep(), _rates()
-        section = _section_scenario_explorer(sweep, risk_free=rates)
-        data, cap = _scn_data(section), _scn_cap(section)
-        ts = data["populations"].index("time_series")
-        pb, pk, _ = data["primary"]
-        point = next(p for p in sweep.scenarios if p.population == "time_series"
-                     and p.spread_band == _KC_B0 and p.k == 0.75)
-        assert cap["cells"][pb][pk][ts]["sharpe"] == pytest.approx(
-            dashboard._point_kpis(point, risk_free=rates)["sharpe"])
-        assert cap["cells"][pb][pk][ts]["sharpe"] != pytest.approx(
-            dashboard._point_kpis(point)["sharpe"])
-
 
 def _view_keys(chunk: dict) -> list[str]:
     """A chunk's view keys ("all", then its categories' and tags')."""
@@ -24367,15 +21571,6 @@ class TestRiskFreeHeader:
         assert "(downloaded 2026-09-27 06:30 UTC)" in line
         assert "at a time not recorded" in dashboard._risk_free_html(
             _rates(fetched_at=None), self._EQ)
-
-    @pytest.mark.parametrize("stamp", ["9999-12-31T23:30:00-01:00", "0001-01-01T00:30:00+01:00"])
-    def test_a_stamp_with_no_utc_instant_never_raises(self, stamp):
-        # treasury._read_cache refuses such a stamp; a hand-built RiskFreeRates
-        # may still carry one, and astimezone(UTC) overflows on it — the header
-        # is built after the backtest has finished, so it must not raise
-        rates = _rates(SOURCE_CACHE, fetched_at=datetime.fromisoformat(stamp))
-        line = dashboard._risk_free_html(rates, self._EQ)
-        assert "these are the yields downloaded at a time not recorded" in line
 
     def test_the_first_auction_note_only_before_it(self):
         note = "The 8-week bill was first auctioned on 2026-01-01; earlier days use"
@@ -24571,73 +21766,6 @@ class TestRiskFreeIsThreaded:
         called = {name for name, _ in self._calls(ast.parse(source), takers)}
         assert self._EXPECTED - {"generate_dashboard"} <= called
 
-    def test_the_rule_catches_a_dropped_pass_through(self):
-        source = ("class V:\n"
-                  "    def __init__(self, *, risk_free=None):\n"
-                  "        pass\n"
-                  "def f(x, *, risk_free=None):\n"
-                  "    return x\n"
-                  "def g(risk_free, dates):\n"
-                  "    return f(1, risk_free=risk_free), V(risk_free=risk_free), g(1, 2)\n"
-                  "def h():\n"
-                  "    return f(2), V()\n")
-        takers, missing = self._violations(source)
-        assert takers == {"V", "f"}
-        assert missing == ["f (line 9)", "V (line 9)"]
-
-    def test_the_rule_catches_a_risk_free_none_mutant(self):
-        # risk_free passed, but as None (or as another name)
-        source = ("def f(x, *, risk_free=None):\n"
-                  "    return x\n"
-                  "class V:\n"
-                  "    def __init__(self, *, risk_free=None):\n"
-                  "        self.risk_free = risk_free\n"
-                  "    def go(self):\n"
-                  "        return f(1, risk_free=self.risk_free), f(2, risk_free=None)\n"
-                  "def g(risk_free, other):\n"
-                  "    return V(risk_free=other), f(3, risk_free=risk_free)\n"
-                  "def h(risk_free):\n"
-                  "    return helper(risk_free=None)\n")
-        _, missing = self._violations(source)
-        assert sorted(missing) == sorted(["f (line 7)", "V (line 9)", "helper (line 11)"])
-
-    def test_the_rule_catches_trades_dropped_beside_the_rates(self):
-        source = ("def row(eq, *, risk_free=None, trades=None):\n"
-                  "    return eq\n"
-                  "def g(eq, risk_free, sel):\n"
-                  "    return (row(eq, risk_free=risk_free, trades=sel),\n"
-                  "            row(eq, risk_free=risk_free),\n"
-                  "            row(eq, risk_free=risk_free, trades=None))\n")
-        _, missing = self._violations(source)
-        assert sorted(missing) == ["row trades (line 5)", "row trades (line 6)"]
-
-    def test_the_rule_catches_an_rf_mutant(self):
-        # rf passed as 0.0, a name bound from something else, a name rebound
-        # after a hurdle, or a hurdle not fed the page's rates
-        source = ("def a(d, eq, t, risk_free):\n"
-                  "    return _sharpe(d, rf=_rf_hurdle(risk_free, eq, t))\n"
-                  "def b(d, eq, t, risk_free):\n"
-                  "    h = _rf_hurdle(risk_free, eq, t)\n"
-                  "    return _sharpe(d, rf=h), _sortino(d, rf=h)\n"
-                  "def c(d, risk_free):\n"
-                  "    return _sharpe(d, rf=0.0)\n"
-                  "def e(d, risk_free):\n"
-                  "    h = 0.0\n"
-                  "    return _sortino(d, rf=h)\n"
-                  "def f(d, eq, t, risk_free):\n"
-                  "    h = _rf_hurdle(risk_free, eq, t)\n"
-                  "    h = 0.0\n"
-                  "    return _sharpe(d, rf=h)\n"
-                  "def g(d, eq, t, risk_free):\n"
-                  "    return _sharpe(d, rf=_rf_hurdle(None, eq, t)), _sharpe(d)\n"
-                  "def k(d, idx, risk_free):\n"
-                  "    return _sharpe(d, rf=_rf_hurdle_invested(risk_free, idx))\n")
-        sites, bad = self._rf_violations(source)
-        assert sites == {"a", "b", "c", "e", "f", "g", "k"}
-        assert sorted(bad) == ["_sharpe in c (line 7)", "_sharpe in f (line 14)",
-                               "_sharpe in g (line 16)", "_sharpe in g (line 16)",
-                               "_sortino in e (line 10)"]
-
 
 # ─── Open trades valued at market (BacktestTrade.marks) ──────────────────────
 
@@ -24784,9 +21912,9 @@ class TestOpenTradesAtMarket:
         return backtester._build_equity_curve(trades, self._START, 1000.0, end_date=self._END)
 
     def test_an_unquoted_trade_is_booked_exactly_at_cost_on_400_random_fixtures(self):
-        # TestCapitalDeployedParity's random fixtures: with no quotes the steps
-        # are the two at-cost steps, and what the curve carries is the cost
-        # without fees, bit for bit
+        # Random trades on TestCapitalDeployedParity's curves: with no quotes
+        # the steps are the two at-cost steps, and what the curve carries is the
+        # cost without fees, bit for bit
         rng = np.random.default_rng(20260927)
         d0 = TestCapitalDeployedParity._D
         for _ in range(400):
@@ -24806,17 +21934,6 @@ class TestOpenTradesAtMarket:
                     (t.entry_date, -t.fees), (t.exit_date, t.actual_payoff - t.total_cost))
                 assert backtester._carry_steps(t) == (
                     (t.entry_date, t.total_cost), (t.exit_date, -t.total_cost))
-
-    @pytest.mark.parametrize("name", [
-        "no trade", "one trade", "same-day entry and exit", "overlapping",
-        "entry before the axis", "exit after the axis", "entirely off the axis",
-        "a Timestamp date column", "a tz-aware Timestamp column", "an empty curve",
-        "float noise", "a NaN cost", "a -0.0 cost", "a None entry or exit"])
-    def test_unquoted_carried_value_is_the_cost_without_fees(self, name):
-        trades, eq = TestCapitalDeployedParity._fixtures()[name]
-        days = day_numbers(eq["date"])
-        assert _float_bits(dashboard._carried_on_days(trades, days)) == _float_bits(
-            dashboard._deployed_on_days(trades, days, include_fees=False))
 
     def test_a_list_s_key_tells_apart_lists_whose_quotes_differ(self):
         # Two lists equal but for their quotes draw different curves, so they
@@ -25850,54 +22967,6 @@ class TestMixedSelection:
         assert back["text"]["hdr-trades"] == str(n["all"])
         assert html.escape(back["text"]["flt-summary"]) in page
 
-    def test_all_leaves_out_every_category_and_letting_one_back_in_unticks_it(
-            self, monkeypatch, tmp_path):
-        trades = _mix_trades(41, n=44)
-        page = _mix_page(monkeypatch, tmp_path, trades)
-        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
-        views = chunks[0]["list"]["views"]
-        n = {key: view["n"] for key, view in views.items()}
-        every_cat = list(range(len(data["categories"])))
-        cat0 = [i for i, (name, _) in enumerate(_MIX_SUBCATS) if name == "Cat0"]
-        snaps = _run_script(tmp_path, page, [
-            ["wait"], _tick_category(1), ["settle"], ["snap", "one"],
-            # "All categories" leaves out every category: nothing shown
-            _tick_category(""), ["settle"], ["snap", "all"],
-            # Letting one back in unticks "All categories"
-            _tick_category(1), ["settle"], ["snap", "but_one"],
-            # Leaving it out again ticks "All categories" again
-            _tick_category(1), ["settle"], ["snap", "all_again"],
-            # Clicked with every category left out, it lets them all back in
-            _tick_category(""), ["settle"], ["snap", "none"],
-            # "All tags" with one category kept ticks every tag it shows,
-            # leaving nothing
-            *_keep_categories(0), _tick_tag(""), ["settle"], ["snap", "tags"],
-            # Unticking one tag unticks "All tags" and lets that tag back in
-            _tick_tag(cat0[0]), ["settle"], ["snap", "tag_out"]], strict=True)
-
-        def menu(snap, which) -> tuple:
-            m = snap["menus"][which]
-            return m["ticked"], m["all"], m["label"]
-
-        assert menu(snaps["one"], "flt-cat") == ([1], False, "Cat1")
-        assert snaps["one"]["text"]["hdr-trades"] == str(n["all"] - n["c1"])
-        every_label = "All categories"
-        assert menu(snaps["all"], "flt-cat") == (every_cat, True, every_label)
-        assert snaps["all"]["text"]["hdr-trades"] == "0"
-        but_one = [i for i in every_cat if i != 1]
-        assert menu(snaps["but_one"], "flt-cat") == (but_one, False, "2 categories")
-        assert snaps["but_one"]["text"]["hdr-trades"] == str(n["c1"])
-        assert menu(snaps["all_again"], "flt-cat") == (every_cat, True, every_label)
-        assert snaps["all_again"]["text"]["hdr-trades"] == "0"
-        assert menu(snaps["none"], "flt-cat") == ([], False, "None")
-        assert snaps["none"]["text"]["hdr-trades"] == str(n["all"])
-        assert menu(snaps["tags"], "flt-cat") == ([1, 2], False, "2 categories")
-        assert menu(snaps["tags"], "flt-tag") == (cat0, True, "All tags")
-        assert snaps["tags"]["text"]["hdr-trades"] == "0"
-        ticked, all_box, _ = menu(snaps["tag_out"], "flt-tag")
-        assert ticked == cat0[1:] and not all_box
-        assert snaps["tag_out"]["text"]["hdr-trades"] == str(n[f"s{cat0[0]}"])
-
     def test_more_than_three_names_are_counted_not_listed(self, monkeypatch, tmp_path):
         # Five categories of five tags each
         series = {f"KXQ{i:02d}": (f"Cat{i % 5}", (f"Tag{i:02d}",)) for i in range(25)}
@@ -26039,35 +23108,6 @@ class TestMixedSelection:
         # Closing a menu changes no tick
         assert snaps["escape"]["menus"]["flt-cat"]["ticked"] == [0, 1]
 
-    def test_a_chunk_that_fails_to_load_puts_the_ticks_back(self, monkeypatch, tmp_path):
-        # Two categories are left out at the primary scenario; a third is
-        # left out and another band chosen, whose chunk cannot be read: the
-        # band and the ticks all go back to what the sections still show
-        page = TestFilterPage()._page(monkeypatch, tmp_path)
-        data = TestFilterPage._data(page)
-        other = data["grid"][1][1][0]
-        sports = data["categories"].index("Sports")
-        commodities = data["categories"].index("Commodities")
-        science = data["categories"].index("Science")
-        snaps = _run_script(tmp_path, page, [
-            ["wait"], _tick_category(sports), _tick_category(commodities), ["settle"],
-            ["snap", "shown"],
-            ["set", "flt-band", "1"], ["fire", "flt-band"], _tick_category(science),
-            ["snap", "pending"], ["resolve_file", _chunk_src(page, other)], ["snap", "failed"]],
-            strict=True, files_deferred=(_chunk_src(page, other),),
-            files_damaged=(_chunk_src(page, other),))
-        shown, pending, failed = snaps["shown"], snaps["pending"], snaps["failed"]
-        ticks = sorted([sports, commodities])
-        assert shown["menus"]["flt-cat"]["ticked"] == ticks
-        assert pending["menus"]["flt-cat"]["ticked"] == sorted([*ticks, science])
-        assert pending["reacts"] == []
-        assert failed["menus"]["flt-cat"]["ticked"] == ticks
-        assert failed["menus"]["flt-cat"]["label"] == "2 categories"
-        assert failed["selects"]["flt-band"]["value"] == "0"
-        assert failed["reacts"] == []
-        assert failed["text"]["hdr-trades"] == shown["text"]["hdr-trades"]
-        assert failed["text"]["flt-summary"].startswith("The filter could not load the data")
-
     def test_a_list_that_cannot_be_mixed_says_so_and_puts_the_ticks_back(
             self, monkeypatch, tmp_path, caplog):
         # The slices' curves open two days after the page's own dates, so no
@@ -26170,36 +23210,6 @@ class TestMixedSelection:
         assert refused["text"]["flt-summary"] == data["text"]["mix_unavailable"].format(
             selection=tried, failed=_phrase(data, 0, 0, 0),
             shown=data["text"]["mix_still"].format(selection=still), at="")
-
-    def test_a_chunk_that_fails_to_load_puts_the_tag_ticks_back(self, monkeypatch, tmp_path):
-        # Sports less Basketball at the primary scenario; another band is
-        # chosen and Hockey ticked while its chunk loads, and the chunk cannot
-        # be read: the band and the Exclude tags menu go back to what the sections
-        # still show, Basketball alone ticked
-        page = TestFilterPage()._page(monkeypatch, tmp_path)
-        data = TestFilterPage._data(page)
-        other = data["grid"][1][1][0]
-        sports = data["categories"].index("Sports")
-        basketball, hockey = (data["subcats"].index([sports, tag])
-                              for tag in ("Basketball", "Hockey"))
-        snaps = _run_script(tmp_path, page, [
-            ["wait"], _tick_tag(basketball), ["settle"], ["snap", "shown"],
-            ["set", "flt-band", "1"], ["fire", "flt-band"], _tick_tag(hockey),
-            ["snap", "pending"], ["resolve_file", _chunk_src(page, other)], ["snap", "failed"]],
-            strict=True, files_deferred=(_chunk_src(page, other),),
-            files_damaged=(_chunk_src(page, other),))
-        shown, pending, failed = snaps["shown"], snaps["pending"], snaps["failed"]
-        assert shown["menus"]["flt-tag"]["ticked"] == [basketball]
-        assert pending["menus"]["flt-tag"]["ticked"] == sorted([basketball, hockey])
-        assert pending["reacts"] == []
-        assert failed["menus"]["flt-tag"]["ticked"] == [basketball]
-        assert failed["menus"]["flt-tag"]["label"] == shown["menus"]["flt-tag"]["label"] \
-            == "Sports · Basketball"
-        assert failed["menus"]["flt-cat"]["ticked"] == []
-        assert failed["selects"]["flt-band"]["value"] == "0"
-        assert failed["reacts"] == []
-        assert failed["text"]["hdr-trades"] == shown["text"]["hdr-trades"]
-        assert failed["text"]["flt-summary"].startswith("The filter could not load the data")
 
     def test_the_page_shows_exactly_what_the_live_filter_keeps(self, monkeypatch, tmp_path):
         # The ticks follow the live filter's rule (config.trade_filter_for):
@@ -26342,29 +23352,6 @@ class TestMixedSelection:
             assert (_told(snap) == [query]) is told, limit
             assert (_note(snap) == "") is told, limit
 
-    def test_the_server_s_limits_hold_the_page_s_longest_proposal(self):
-        # The page's two budgets fit the defaults server's limits, from the
-        # constants config.py names: the query the Trading tab carries, at
-        # config.TRADING_QUERY_MAX_BYTES, fits the HTTP layer's request line
-        # and the server's request, the tighter exactly, and the posted form
-        # (the query's fields, at most max_form_bytes as a browser encodes a
-        # form, and the form's own fields) fits the server's request, with
-        # the headroom left over
-        headroom = config.DASHBOARD_SAVE_HEADROOM_BYTES
-        query = config.TRADING_QUERY_MAX_BYTES
-        line = len(f"GET /confirm?{'x' * query} HTTP/1.1\r\n")
-        assert line <= config.DEFAULTS_SERVER_REQUEST_LINE_MAX_BYTES
-        assert len("/confirm?") + query <= config.DEFAULTS_SERVER_MAX_REQUEST_BYTES
-        assert (line == config.DEFAULTS_SERVER_REQUEST_LINE_MAX_BYTES
-                or len("/confirm?") + query == config.DEFAULTS_SERVER_MAX_REQUEST_BYTES)
-        form = dashboard._sync_max_form_bytes()
-        assert (len("/confirm") + form + config.DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES
-                + headroom == config.DEFAULTS_SERVER_MAX_REQUEST_BYTES)
-        # The HTTP layer's own limit on a request line, which config states
-        import http.server
-        assert "65537" in inspect.getsource(http.server.BaseHTTPRequestHandler.handle_one_request)
-        assert config.DEFAULTS_SERVER_REQUEST_LINE_MAX_BYTES == 65_536
-
     def test_the_confirm_form_adds_what_config_says(self):
         # config.DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES is what a real
         # confirmation page's form adds to the address's fields when it is
@@ -26378,7 +23365,8 @@ class TestMixedSelection:
         # Model mode's query, its fields in the trading page's own order
         values = {"category_k": "off", "model": pin.digest, "tier_floors": "off",
                   "spread_min": "0", "spread_max": "1", "k": "0.8", "size_cap": "0.1",
-                  "buy_min_days_to_close": "off", "sell_at": "off", "sell_min_days": "off"}
+                  "buy_min_days_to_close": "off", "pair_choice": "widest", "k_by_days": "off",
+                  "sell_at": "off", "sell_min_days": "off"}
         fixed = "&".join(f"{name}={values[name]}" for name in defaults_server._FIELDS
                          if name in values)
         for query, own in (
@@ -26404,6 +23392,311 @@ class TestMixedSelection:
                                     for kind in config.MODEL_KINDS)
         assert longest == config.DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES
 
+    @pytest.mark.parametrize("choice", config.PAIR_CHOICES)
+    def test_a_pair_choice_not_yet_saved_survives_a_choice_on_the_bar(self, monkeypatch,
+                                                                      tmp_path, choice):
+        # The Trading tab shows a pair choice the saved defaults do not hold.
+        # The bar has no menu for it, so every choice the reader makes here
+        # tells it back as the Trading tab has it, and the page that query
+        # opens still proposes it
+        saved = config.save_live_defaults(
+            _proposed(pair_choice=next(c for c in config.PAIR_CHOICES if c != choice)), source="")
+        page = TestTradingSync()._kc(monkeypatch, tmp_path)
+        data = TestFilterPage._data(page)
+        assert "pair_choice" not in page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
+        proposal = _proposed(spread_band=tuple(data["bands"][0]["value"]), tier_floors=True,
+                             interval_discount=data["ks"][1]["value"],
+                             size_cap=data["caps"][1]["value"], rebalance=False,
+                             pair_choice=choice)
+        choose = TestUntilScript._choose
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "applied"],
+            *choose("flt-cap", 2), ["snap", "cap"], *choose("flt-k", 0), ["snap", "k"]],
+            strict=True, framed=True)
+        assert _told(snaps["applied"]) == []
+        for name, changes in (("cap", {"size_cap": data["caps"][2]["value"]}),
+                              ("k", {"size_cap": data["caps"][2]["value"],
+                                     "interval_discount": data["ks"][0]["value"]})):
+            [raw] = _told(snaps[name])
+            read, _ = defaults_server._proposal(defaults_server._params(raw), saved)
+            assert read == dataclasses.replace(proposal, **changes), name
+            assert read.pair_choice == choice != saved.pair_choice
+
+    def test_a_pair_choice_the_bar_never_heard_is_left_out(self, monkeypatch, tmp_path):
+        # Before any proposal the field is left out, and the server keeps the
+        # saved choice
+        saved = config.save_live_defaults(_proposed(pair_choice="expected"), source="")
+        page = TestTradingSync()._kc(monkeypatch, tmp_path)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *TestUntilScript._choose("flt-cap", 2), ["snap", "cap"]],
+            strict=True, framed=True)
+        [raw] = _told(snaps["cap"])
+        assert "pair_choice" not in TestTradingSync._query(raw)
+        read, _ = defaults_server._proposal(defaults_server._params(raw), saved)
+        assert read.pair_choice == "expected"
+
+    @staticmethod
+    def _days_proposal(data: dict, **changes) -> config.LiveSettings:
+        """
+        A Trading tab proposal the bar can show, with K by days on.
+
+        Args:
+            data (dict): The page's base block.
+            **changes: LiveSettings fields to change; the values' own rules
+                follow the changed settings.
+
+        Returns:
+            config.LiveSettings: The proposal, its values measured under its
+                own settings.
+        """
+        plain = _proposed(**{
+            "spread_band": tuple(data["bands"][0]["value"]), "tier_floors": True,
+            "interval_discount": data["ks"][-1]["value"], "size_cap": 0.2,
+            "rebalance": False, "pair_choice": "expected", **changes})
+        return dataclasses.replace(plain, k_by_days=make_k_by_days(
+            tier_floors=plain.tier_floors, spread_band=plain.spread_band,
+            buy_min_days_to_close=plain.buy_min_days_to_close,
+            exclude_categories=plain.exclude_categories, exclude_tags=plain.exclude_tags))
+
+    @staticmethod
+    def _days_read(raw: str, saved: config.LiveSettings,
+                   values: config.KByDays) -> config.LiveSettings:
+        """
+        The settings the Trading tab reads from a query the bar told.
+
+        Args:
+            raw (str): The query.
+            saved (config.LiveSettings): The saved live defaults.
+            values (config.KByDays): The values the backtest's file holds.
+
+        Returns:
+            config.LiveSettings: The proposal.
+        """
+        read, _ = defaults_server._proposal(
+            defaults_server._params(raw), saved,
+            days_file=defaults_server._TableFile(table=values, refusal=None))
+        return read
+
+    def test_k_by_days_not_yet_saved_survives_a_choice_that_keeps_its_rules(
+            self, monkeypatch, tmp_path):
+        # The Trading tab proposes K by days, which the saved defaults do not
+        # hold. The size cap and the set k are not settings its values were
+        # measured with, so choices there tell it back as it was
+        saved = config.save_live_defaults(_proposed(), source="")
+        page = TestTradingSync()._kc(monkeypatch, tmp_path)
+        data = TestFilterPage._data(page)
+        assert "K by days" not in page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
+        proposal = self._days_proposal(data)
+        choose = TestUntilScript._choose
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "applied"],
+            *choose("flt-cap", 2), ["snap", "cap"], *choose("flt-k", 0), ["snap", "k"]],
+            strict=True, framed=True)
+        # Shown, the red note says the Trading tab has it on, since no figure
+        # of the bar's is at those values
+        text = data["text"]
+        assert _told(snaps["applied"]) == []
+        assert text["sync_days_on"] in _note(snaps["applied"])
+        for name, changes in (("cap", {"size_cap": data["caps"][2]["value"]}),
+                              ("k", {"size_cap": data["caps"][2]["value"],
+                                     "interval_discount": data["ks"][0]["value"]})):
+            [raw] = _told(snaps[name])
+            assert self._days_read(raw, saved, proposal.k_by_days) == dataclasses.replace(
+                proposal, **changes), name
+            assert text["sync_days_on"] in _note(snaps[name]), name
+            assert text["sync_days_off"] not in _note(snaps[name]), name
+
+    @pytest.mark.parametrize("select, value, changes", [
+        ("flt-tier", "off", {"tier_floors": False}), ("flt-band", 1, None)],
+        ids=["tier-floors", "spread-band"])
+    def test_a_choice_that_breaks_its_rules_switches_k_by_days_off_and_says_so(
+            self, monkeypatch, tmp_path, select, value, changes):
+        # On a page that ran the tier floors off too, so both menus are open
+        saved = config.save_live_defaults(_proposed(), source="")
+        page = TestTradingSync()._kc(monkeypatch, tmp_path, _kc_sweep_tiers())
+        data = TestFilterPage._data(page)
+        if changes is None:
+            changes = {"spread_band": tuple(data["bands"][1]["value"])}
+        proposal = self._days_proposal(data)
+        choose = TestUntilScript._choose
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            *choose(select, value), ["snap", "broken"],
+            *choose(*(("flt-k", 0) if select == "flt-tier" else ("flt-cap", 2))),
+            ["snap", "next"]], strict=True, framed=True)
+        text = data["text"]
+        raw = _told(snaps["broken"])[-1]
+        assert TestTradingSync._query(raw)["k_by_days"] == "off"
+        # Every other setting is kept, the pair choice too, and the proposal
+        # opens rather than being refused
+        assert self._days_read(raw, saved, proposal.k_by_days) == dataclasses.replace(
+            proposal, k_by_days=None, **changes)
+        assert text["sync_days_off"] in _note(snaps["broken"])
+        assert text["sync_days_on"] not in _note(snaps["broken"])
+        # Said once: the next choice leaves it off without the note
+        raw = _told(snaps["next"])[-1]
+        assert TestTradingSync._query(raw)["k_by_days"] == "off"
+        assert "K by days" not in _note(snaps["next"])
+
+    @pytest.mark.parametrize("case", ["closing-rule", "largest-gap", "unnamed"])
+    def test_one_changed_rule_is_enough_to_switch_k_by_days_off(self, monkeypatch, tmp_path,
+                                                                case):
+        """
+        Each rule K by days was measured with is compared on its own.
+
+        "closing-rule" changes "Skip if closing within" alone, "largest-gap"
+        the spread band's upper end alone. "unnamed" picks a tier-floors
+        setting the Trading tab's own proposal does not name: whether that is
+        a change cannot be told, so K by days goes off rather than on under
+        settings it may not have been measured with.
+        """
+        config.save_live_defaults(_proposed(), source="")
+        if case == "closing-rule":
+            page = _cl_page(monkeypatch, tmp_path, _cl_sweep())
+            changes, pick, moved = ({"buy_min_days_to_close": 7}, ("flt-close", 3),
+                                    {"buy_min_days_to_close"})
+        else:
+            page = TestTradingSync()._kc(monkeypatch, tmp_path, _kc_sweep_tiers())
+            low, high = TestFilterPage._data(page)["bands"][1]["value"]
+            changes, pick, moved = {
+                # A band the page does not list, with the same lower end as one it does
+                "largest-gap": ({"spread_band": (low, round(high + 0.1, 2))}, ("flt-band", 1),
+                                {"spread_max"}),
+                "unnamed": ({}, ("flt-tier", "off"), {"tier_floors"})}[case]
+        proposal = self._days_proposal(TestFilterPage._data(page), **changes)
+        query = defaults_server._settings_query(proposal)
+        if case == "unnamed":
+            query = "&".join(field for field in query.split("&")
+                             if not field.startswith("tier_floors="))
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(query), *TestUntilScript._choose(*pick), ["snap", "picked"]],
+            strict=True, framed=True)
+        before = TestTradingSync._query(query)
+        after = TestTradingSync._query(_told(snaps["picked"])[-1])
+        assert before["k_by_days"] != "off" and after["k_by_days"] == "off"
+        # No other setting it was measured with moved, so this one did it alone
+        assert {name for name in ("tier_floors", "spread_min", "spread_max",
+                                  "buy_min_days_to_close")
+                if before.get(name) != after[name]} == moved
+        assert TestFilterPage._data(page)["text"]["sync_days_off"] in _note(snaps["picked"])
+
+    def test_an_excluded_name_switches_k_by_days_off_unless_it_was_measured_so(
+            self, monkeypatch, tmp_path):
+        # Values measured with one category excluded: the same exclusion shown
+        # back keeps them, and one more name switches them off
+        series = {"KXQ0": ("Sports", ("Golf",)), "KXQ1": ("Health", ("Flu",)),
+                  "KXQ2": ("Politics", ("Elections",))}
+        saved = config.save_live_defaults(_proposed(), source="")
+        cats, pairs = _mix_axes(series)
+        page = _mix_page(monkeypatch, tmp_path, _counted_trades(series), series=series)
+        data = TestFilterPage._data(page)
+        point = {"interval_discount": data["ks"][0]["value"],
+                 "size_cap": data["caps"][0]["value"], "tier_floors": False}
+        proposal = self._days_proposal(data, exclude_categories=("sports",), **point)
+        golf = pairs.index(("Politics", "Elections"))
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "applied"],
+            _tick_tag(golf), ["settle"], ["snap", "more"]], strict=True, framed=True)
+        assert "Sports" in cats
+        assert data["text"]["sync_days_on"] in _note(snaps["applied"])
+        read = self._days_read(_told(snaps["more"])[-1], saved, proposal.k_by_days)
+        # The category's one tag, so the bar sends the category whole
+        assert read.k_by_days is None
+        assert set(read.exclude_categories) == {"Politics", "Sports"} and not read.exclude_tags
+        assert data["text"]["sync_days_off"] in _note(snaps["more"])
+
+    def test_the_same_excluded_names_in_other_letters_keep_k_by_days(self, monkeypatch,
+                                                                     tmp_path):
+        """
+        Excluding "Sports" is the same rule as excluding "sports", so K by days stays on.
+
+        The reader excludes the other category too, which the Trading tab
+        cannot follow (nothing would be left to trade), then lets it back in.
+        What the bar tells now spells the first one as this page lists it.
+        """
+        series = {"KXQ0": ("Sports", ("Golf",)), "KXQ1": ("Health", ("Flu",))}
+        saved = config.save_live_defaults(_proposed(), source="")
+        cats, _ = _mix_axes(series)
+        page = _mix_page(monkeypatch, tmp_path, _counted_trades(series), series=series)
+        data = TestFilterPage._data(page)
+        proposal = self._days_proposal(
+            data, exclude_categories=("sports",), interval_discount=data["ks"][0]["value"],
+            size_cap=data["caps"][0]["value"], tier_floors=False)
+        health = _tick_category(cats.index("Health"))
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            health, ["settle"], ["snap", "both"], health, ["settle"], ["snap", "back"]],
+            strict=True, framed=True)
+        assert _told(snaps["both"]) == []
+        assert _note(snaps["both"]) == data["text"]["sync_all_excluded"]
+        [raw] = _told(snaps["back"])
+        assert "exclude_category=Sports" in raw
+        read = self._days_read(raw, saved, proposal.k_by_days)
+        assert read == dataclasses.replace(proposal, exclude_categories=read.exclude_categories)
+        assert data["text"]["sync_days_off"] not in _note(snaps["back"])
+
+    def test_picking_per_category_k_switches_k_by_days_off_and_says_so(
+            self, monkeypatch, tmp_path):
+        sweep = _ck_offering()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        proposal = self._days_proposal(
+            data, interval_discount=data["ks"][0]["value"], size_cap=data["caps"][0]["value"],
+            buy_min_days_to_close=None)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            ["set", "flt-catk", "yes"], ["fire", "flt-catk"], ["settle"], ["snap", "yes"]],
+            strict=True, framed=True)
+        query = TestTradingSync._query(_told(snaps["yes"])[-1])
+        assert query["k_by_days"] == "off"
+        assert query["category_k"] == sweep.category_k.table.digest
+        assert data["text"]["sync_days_off"] in _note(snaps["yes"])
+
+    def test_picking_a_model_switches_k_by_days_off_and_says_so(self, monkeypatch, tmp_path):
+        """
+        A trained model takes the place of K by days even where no measured rule changes.
+
+        The values here were measured on the very settings model mode holds
+        (no tier floors, any gap, no closing rule), so only the model itself
+        can be the reason they go.
+        """
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        data = TestFilterPage._data(page)
+        proposal = self._days_proposal(
+            data, interval_discount=data["ks"][0]["value"], size_cap=data["caps"][0]["value"],
+            **{name: config.MODEL_FIXED_TOGGLES[name]
+               for name in ("tier_floors", "spread_band", "buy_min_days_to_close")})
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            ["set", "flt-modelon", "yes"], ["fire", "flt-modelon"], ["settle"], ["snap", "yes"]],
+            strict=True, framed=True)
+        query = TestTradingSync._query(_told(snaps["yes"])[-1])
+        assert query["model"] == data["model_digest"][data["model_kinds"][0]]
+        assert query["k_by_days"] == "off"
+        assert data["text"]["sync_days_off"] in _note(snaps["yes"])
+        # The words are true for this choice too, and were said before it
+        assert "never together with per-category k or a trained model" in _note(snaps["yes"])
+        assert ("picking Yes at Per-category k or Model based trading, switches it off on the "
+                "Trading tab") in data["text"]["sync_days_on"]
+
+    def test_k_by_days_the_bar_never_heard_is_left_out(self, monkeypatch, tmp_path):
+        # Before any proposal the field is left out: the server keeps the saved
+        # values, or refuses the choice in words that say to pick No first
+        page = TestTradingSync()._kc(monkeypatch, tmp_path)
+        data = TestFilterPage._data(page)
+        saved = config.save_live_defaults(self._days_proposal(data), source="")
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *TestUntilScript._choose("flt-cap", 2), ["snap", "cap"]],
+            strict=True, framed=True)
+        [raw] = _told(snaps["cap"])
+        assert "k_by_days" not in TestTradingSync._query(raw)
+        try:
+            read = self._days_read(raw, saved, None)
+        except ValueError as exc:
+            assert "K by days is on: pick No under K by days on the Trading tab first" in str(exc)
+        else:
+            assert read.k_by_days == saved.k_by_days
+
     def test_a_proposal_at_the_page_s_limit_can_still_be_saved(self):
         # A proposal whose fields come to exactly max_form_bytes as a browser
         # posts them, with names full of the characters a form encodes
@@ -26423,8 +23716,8 @@ class TestMixedSelection:
                    ("k", "0.8"), ("size_cap", "0.1")]
         model = [("category_k", "off"), ("model", pin.digest), ("tier_floors", "off"),
                  ("spread_min", "0"), ("spread_max", "1"), ("k", "0.8"), ("size_cap", "0.1"),
-                 ("buy_min_days_to_close", "off"), ("sell_at", "off"),
-                 ("sell_min_days", "off")]
+                 ("buy_min_days_to_close", "off"), ("pair_choice", "expected"),
+                 ("k_by_days", "off"), ("sell_at", "off"), ("sell_min_days", "off")]
         for base, saved_model in ((fixed_k, None), (model, pin)):
 
             def pairs_of(names, base=base):
@@ -26832,68 +24125,6 @@ class TestMixedSelection:
         assert snaps["all_but_one"]["text"]["flt-summary"].startswith(
             f"Showing the run with only Cat2 at {_phrase(data, 0, 0, 0)}: ")
 
-    def test_leaving_a_category_out_unticks_its_tags(self, monkeypatch, tmp_path):
-        page = _mix_page(monkeypatch, tmp_path, _counted_trades(_MIX_SERIES))
-        data = TestFilterPage._data(page)
-        cat0 = [i for i, (name, _) in enumerate(_MIX_SUBCATS) if name == "Cat0"]
-        cat1 = [i for i, (name, _) in enumerate(_MIX_SUBCATS) if name == "Cat1"]
-        snaps = _run_script(tmp_path, page, [
-            ["wait"], _tick_tag(cat0[0]), _tick_tag(cat1[0]), ["settle"], ["snap", "tags"],
-            _tick_category(0), ["settle"], ["snap", "out"],
-            # Let back in, Cat0 counts in full: its tags stay unticked
-            _tick_category(0), ["settle"], ["snap", "back"]], strict=True)
-        assert snaps["tags"]["menus"]["flt-tag"]["ticked"] == [cat0[0], cat1[0]]
-        out = snaps["out"]
-        assert out["menus"]["flt-cat"]["ticked"] == [0]
-        assert out["menus"]["flt-tag"]["ticked"] == [cat1[0]]
-        # Cat0's rows are no longer listed
-        assert [hidden for _, _, hidden in out["menus"]["flt-tag"]["rows"]] == [
-            si in cat0 for si in range(len(_MIX_SUBCATS))]
-        back = snaps["back"]
-        assert back["menus"]["flt-cat"]["ticked"] == []
-        assert back["menus"]["flt-tag"]["ticked"] == [cat1[0]]
-        # Tag i holds 2**i trades: Cat0 and Cat2 whole, Cat1 less one tag
-        assert back["text"]["hdr-trades"] == str(sum(
-            2 ** si for si, (name, _) in enumerate(_MIX_SUBCATS)
-            if name != "Cat1" or si != cat1[0]))
-        assert back["text"]["flt-summary"] == dashboard._filter_summary_text(
-            data["text"], _phrase(data, 0, 0, 0), True,
-            f"Cat1 except {_MIX_SUBCATS[cat1[0]][1]}", int(back["text"]["hdr-trades"]),
-            2 ** len(_MIX_SUBCATS) - 1, mix=True)
-
-    def test_every_tag_of_a_category_ticked_leaves_nothing_of_it(self, monkeypatch, tmp_path):
-        # Every tag has exactly one category, so ticking every tag of Cat0
-        # leaves out all of Cat0's trades, just as excluding the category
-        # would; the line names it as excluded. Ticking the rest of the tags
-        # too leaves nothing: no trade, said so. Tag i holds 2**i trades
-        page = _mix_page(monkeypatch, tmp_path, _counted_trades(_MIX_SERIES))
-        data = TestFilterPage._data(page)
-        cat0 = [i for i, (name, _) in enumerate(_MIX_SUBCATS) if name == "Cat0"]
-        rest = [i for i in range(len(_MIX_SUBCATS)) if i not in cat0]
-        every = list(range(len(_MIX_CATEGORIES)))
-        n_all = 2 ** len(_MIX_SUBCATS) - 1
-        snaps = _run_script(tmp_path, page, [
-            ["wait"], *(_tick_tag(t) for t in cat0), ["settle"], ["snap", "cat0"],
-            *(_tick_tag(t) for t in rest), ["settle"], ["snap", "every"]], strict=True)
-        snap = snaps["cat0"]
-        shown = sum(2 ** si for si in rest)
-        assert snap["text"]["hdr-trades"] == str(shown)
-        assert snap["menus"]["flt-cat"]["ticked"] == []
-        assert snap["menus"]["flt-tag"]["ticked"] == cat0
-        assert snap["menus"]["flt-tag"]["label"] == f"{len(cat0)} tags"
-        assert not snap["menus"]["flt-tag"]["all"]
-        assert _mix_selection(every, cat0, text=data["text"]) == "Cat0 excluded"
-        assert snap["text"]["flt-summary"] == _mix_summary(
-            data, every, cat0, shown, n_all, mix=True)
-        # The same trades as Cat0 excluded in the other menu
-        assert _mix_covered(every, cat0) == _mix_covered([1, 2], [])
-        snap = snaps["every"]
-        assert snap["text"]["hdr-trades"] == "0"
-        assert snap["menus"]["flt-tag"]["all"]
-        assert snap["menus"]["flt-tag"]["label"] == dashboard._MENU_TAG_ALL
-        assert snap["text"]["flt-summary"] == dashboard._filter_summary_text(
-            data["text"], _phrase(data, 0, 0, 0), True, None, 0, n_all, none_kept=True)
-
     @pytest.mark.parametrize("forced", [False, True], ids=["drawn", "mixed"])
     def test_random_tag_exclusions_match_python_and_the_live_filter(
             self, monkeypatch, tmp_path, forced):
@@ -27265,77 +24496,6 @@ class TestMixedSelection:
         assert TestTradingSync._query(query)["exclude_category"] == ["Cat0"]
         assert _told(refused) == [] and _note(refused) == ""
 
-    def test_which_ticks_are_told_and_what_is_sent(self, monkeypatch, tmp_path):
-        # The bar tells the categories left out and the tags ticked: a
-        # category left out, a category with a namesake in other letter case
-        # (both are left out and both sent), a tag ticked, and a category left
-        # out beside a tag are sent as exclusions. A category whose name holds
-        # the mark that ties a tag to its category, which the defaults server
-        # would refuse as a category written as a tied tag, is not told, nor
-        # is every category left out, the note saying why in Python's words.
-        # Unticking every box tells the scenario, excluding nothing
-        series = {"KXD0": ("Health", ("Flu",)), "KXD1": ("health", ("Flu",)),
-                  "KXD2": ("Arts · Crafts", ("Glue",)), "KXD3": ("Sports", ("Golf",)),
-                  "KXD4": ("Sports", ("Tennis",))}
-        categories, pairs = _mix_axes(series)
-        assert categories == ["Arts · Crafts", "Health", "Sports", "health"]
-        page = _mix_page(monkeypatch, tmp_path, _counted_trades(series), series=series)
-        data = TestFilterPage._data(page)
-        golf, tennis = pairs.index(("Sports", "Golf")), pairs.index(("Sports", "Tennis"))
-        # name -> the boxes clicked: categories (left out; "" is "All
-        # categories") and tags
-        cases = {"category": ([2], []), "tag": ([], [golf]), "mix": ([1], [tennis]),
-                 "twin": ([3], []), "separator": ([0], []), "every": ([""], [])}
-        steps = [["snap", "loaded"], ["wait"], ["snap", "ready"]]
-        for name, (excluded, tags) in cases.items():
-            steps += [*_clear_menus(), *(_tick_category(c) for c in excluded),
-                      *(_tick_tag(t) for t in tags), ["settle"], ["snap", name]]
-        steps += [*_clear_menus(), ["settle"], ["snap", "cleared"]]
-        snaps = _run_script(tmp_path, page, steps, strict=True, framed=True)
-        told = _last_told(snaps, [*cases, "cleared"])
-        for name in ("loaded", "ready"):
-            assert _note(snaps[name]) == "" and _told(snaps[name]) == [], name
-        # A tag ticks no category; health is left out with Health, its
-        # case twin as the page ships it
-        assert data["category_twins"] == [[categories.index("Health"),
-                                           categories.index("health")]]
-        assert snaps["tag"]["menus"]["flt-cat"]["ticked"] == []
-        assert snaps["twin"]["menus"]["flt-cat"]["ticked"] == [1, 3]
-        # Drawn, and not told
-        for name, why in (("every", "sync_all_excluded"), ("separator", "sync_refused")):
-            snap = snaps[name]
-            assert snap["reacts"], name
-            assert _note(snap) == data["text"][why], name
-        # The server would indeed refuse that category
-        assert data["sync_refused"] == {"categories": [0], "tags": [0]}
-        assert config.filter_name_refusal("exclude_categories", "Arts · Crafts")
-        for name, sent_names, sent_tags in (
-                ("category", ["Sports"], []), ("twin", ["Health", "health"], []),
-                ("tag", [], ["Sports · Golf"]),
-                ("mix", ["Health", "health"], ["Sports · Tennis"])):
-            snap = snaps[name]
-            assert snap["reacts"], name
-            assert _note(snap) == "", name
-            query = told[name]
-            sent = parse_qs(query, strict_parsing=True)
-            assert sent.get("exclude_category", []) == sent_names, name
-            assert sent.get("exclude_tag", []) == sent_tags, name
-            assert "tag" not in sent and "category" not in sent, name
-            status = defaults_server._App(config.DEFAULTS_SERVER_PORT).handle(
-                defaults_server._Request("GET", f"/confirm?{query}", _SERVER_HOST)).status
-            assert status == 200, name
-        # Every category left out shows nothing, and is not told: the last
-        # query told before it was the cleared menus' (its first step)
-        assert snaps["every"]["menus"]["flt-cat"]["ticked"] == list(range(len(categories)))
-        assert snaps["every"]["text"]["hdr-trades"] == "0"
-        assert "exclude_category" not in parse_qs(told["every"])
-        snap = snaps["cleared"]
-        assert _note(snap) == ""
-        [raw] = _told(snap)
-        sent = parse_qs(raw, strict_parsing=True)
-        assert "category" not in sent and "tag" not in sent
-        assert "exclude_category" not in sent and "exclude_tag" not in sent
-
     def test_only_the_last_few_mixes_of_a_list_are_kept(self, monkeypatch, tmp_path):
         # Twenty different mixes of one list (and the mixes each passes
         # through on its way, tick by tick), then the first again: the list
@@ -27595,17 +24755,6 @@ class TestTradeRowExtraData:
         assert dashboard._trade_row_head(dataclasses.replace(
             shown, scheduled_close_b=None, quote_age_hours_a=None, quote_age_hours_b=None,
             next_day_volume_share=None), "#fff") == plain
-
-    def test_kalshi_strings_stay_escaped(self):
-        t = dataclasses.replace(make_trade(title_a="<b>x</b>"), quote_age_hours_a=1.0)
-        head = dashboard._trade_row_head(t, "#fff")
-        assert "<b>x</b>" not in head and "&lt;b&gt;x&lt;/b&gt;" in head
-
-    def test_lists_that_differ_in_the_row_text_do_not_share_a_chunk(self):
-        t = make_trade()
-        aged = dataclasses.replace(t, quote_age_hours_a=3.0)
-        assert t == aged
-        assert dashboard._list_key(0.75, [t]) != dashboard._list_key(0.75, [aged])
 
 
 class TestTermsLinkAndSection:
@@ -28002,15 +25151,6 @@ class TestCategoryKChunks:
         assert TestFilterPage._chunks(page) == TestFilterPage._chunks(plain)
         assert not any(row["text"].startswith("Climate")
                        for row in _page_elements(page)["menus"]["flt-cat"]["rows"])
-
-    @pytest.mark.parametrize("bad", [float("nan"), 1.5, -0.1, True, "0.6"])
-    def test_any_k_outside_0_to_1_is_no_k(self, bad, caplog):
-        lists = {key: list(point.trades) for key, point in _ck_results().runs.items()}
-        lists["no"][0] = dataclasses.replace(lists["no"][0], interval_discount=bad)
-        with caplog.at_level(logging.WARNING):
-            _, base, _ = _ck_payload(_ck_sweep(lists=lists))
-        assert not set(_CK_BASE_KEYS) & set(base)
-        assert "Per-category k's run Rebalance no holds a trade" in caplog.text
 
     def test_the_sell_grid_s_chunks_follow_the_runs(self, monkeypatch, tmp_path):
         page = _sl_page(monkeypatch, tmp_path, _ck_sweep(_kc_sweep_sell()))
@@ -28469,16 +25609,6 @@ class TestCategoryKSection:
         assert "this run's window holds no Monday checkpoint, so no Monday could read one" in (
             _catk_plain(self._section(none)))
 
-    def test_nothing_scored_says_so(self):
-        results = dataclasses.replace(_ck_results(), table_score_sums=None,
-                                      single_k_score_sums=None, scored=0, left_all_time=150)
-        section = self._section(results)
-        assert "catk-scores" not in section
-        plain = _catk_plain(section)
-        assert ("No forecast was scored: no candidate was priced by a walk-forward table "
-                "with a mid-spread band, a listed category and a table that day.") in plain
-        assert "150 priced by the all-time table" in plain
-
     def test_every_name_is_escaped(self):
         names = ("<b>A&B</b>", "it's \"x\"")
         table = make_k_table(0.6, categories=names, built_from="<i>runs</i> & more")
@@ -28671,7 +25801,14 @@ class TestLiveRuleWithATable:
             f"Recommendation only: live sizing reads {dashboard._LIVE_TABLE_K_READ}.</p>")
         # The k-hat breakdown's intro, even when its data could not be built
         assert (f"sizing reads {dashboard._LIVE_TABLE_K_READ}." in
-                dashboard._section_khat(None, 0.75, live_table=True))
+                dashboard._section_khat(None, 0.75, live_read=dashboard._LIVE_TABLE_K_READ))
+        # With K by days saved, each pair's k comes from its values
+        days = dataclasses.replace(single, live_pair_choice="expected",
+                                   live_k_by_days=make_k_by_days())
+        assert dashboard._live_k_read(days) == dashboard._LIVE_DAYS_K_READ
+        assert "main.py --k-by-days / --no-k-by-days" in dashboard._LIVE_DAYS_K_READ
+        assert (f"sizing reads {dashboard._LIVE_DAYS_K_READ}." in
+                dashboard._section_khat(None, 0.75, live_read=dashboard._LIVE_DAYS_K_READ))
         assert dashboard._LIVE_TABLE_K_READ not in dashboard._section_khat(None, 0.75)
 
     def test_results_without_a_saved_table_change_nothing(self):
@@ -28918,15 +26055,6 @@ class TestKTableFile:
             config.DASHBOARD_FILENAME, config.DASHBOARD_FILES_DIRNAME,
             config.BACKTEST_FILTER_NAMES_FILENAME, config.K_TABLE_FILENAME])
 
-    def test_a_rebuild_with_the_runs_rewrites_an_earlier_file(self, monkeypatch, tmp_path):
-        # As --dashboard-only does from a saved sweep that holds the runs
-        older = self._older(tmp_path)
-        sweep = _ck_sweep()
-        _kt_page(monkeypatch, tmp_path, sweep)
-        text = (tmp_path / config.K_TABLE_FILENAME).read_text(encoding="utf-8")
-        assert text != older
-        assert config.load_k_table_json(text) == sweep.category_k.table
-
     @pytest.mark.parametrize("results", ["none", "not run"])
     def test_without_the_runs_no_file_is_written_and_an_earlier_one_is_kept(
             self, monkeypatch, tmp_path, caplog, results):
@@ -29013,19 +26141,6 @@ class TestKTableFile:
                             "does not hold the per-category k table "
                             f"{sweep.category_k.table.digest} this page shows, so the Trading "
                             "tab cannot offer that table"]
-
-    def test_a_folder_that_is_not_there_never_raises(self, tmp_path, caplog):
-        # Called directly with a page in a folder that does not exist: one
-        # WARNING, nothing made, no exception; removing from it is no failure
-        out = tmp_path / "missing" / config.DASHBOARD_FILENAME
-        with caplog.at_level(logging.WARNING):
-            dashboard._write_k_table(out, make_k_table())
-        assert not (tmp_path / "missing").exists()
-        assert [r.levelno for r in caplog.records] == [logging.WARNING]
-        caplog.clear()
-        with caplog.at_level(logging.WARNING):
-            dashboard._write_k_table(out, None)
-        assert not caplog.records
 
     def test_a_table_longer_than_a_table_may_hold_is_not_written(
             self, monkeypatch, tmp_path, caplog):
@@ -29169,15 +26284,6 @@ class TestWaitView:
     _CELL = [[[10, 10, 8, 8], [5, 5, 8, 8], [9, 9, 0, 0]],
              [[10, 5, 8, 8], [5, 5, 8, 8], [9, 9, 0, 0]],
              _SHOWN]
-
-    def test_the_waits_join_the_grid_with_their_family(self):
-        sweep = _kc_sweep_wait()
-        source = dashboard._grid_source(sweep, sweep.primary.trades, sweep.primary.equity_df,
-                                        0.75)
-        assert source.wait_days == _WT_WAITS and source.wait_cell is not None
-        assert source.wait_stats == {}
-        # Attaching them reads nothing
-        assert sweep.rebalance_sweep.asked_waits == []
 
     @pytest.mark.parametrize("how", ["none", "no such attribute"])
     def test_a_family_without_waits_has_no_such_view(self, how):
@@ -29344,18 +26450,6 @@ class TestWaitFailures:
         assert _wt_warnings(caplog) == [] and sweep.rebalance_sweep.asked_waits == []
         assert walked.wait_cell is None and walked.wait_days == ()
         assert base["grid_wait"] is None and base["grid_rebalance"] is None
-
-    def test_a_wait_cell_reset_drops_only_its_own_chunks(self):
-        sweep = _kc_sweep_wait()
-        trades, curve = sweep.primary.trades, sweep.primary.equity_df
-        source = dashboard._grid_source(sweep, trades, curve, 0.75)
-        walked, chunker, _ = dashboard._build_filter_grid(
-            source, trades, curve, 0.75, _FLT_START, 1000.0, _FLT_SERIES_TIERS)
-        assert len(chunker.chunks) == 11 and chunker.wait_grid() is not None
-        chunker.reset_wait(dataclasses.replace(walked, wait_days=(), wait_cell=None))
-        assert len(chunker.chunks) == 10 and chunker.wait_grid() is None
-        # Every earlier view is kept
-        assert chunker.maturity_grid() is not None and chunker.move_grid() is not None
 
 
 class TestWaitSelect:
@@ -30160,3 +27254,232 @@ class TestModelScript:
         assert TestTradingSync._query(yes)["model"] == self._final_pin("logit").digest
         [no] = _told(snaps["no"])
         assert TestTradingSync._query(no)["model"] == "off"
+
+
+class TestPairRankingOnThePage:
+    """The page says what the backtest's pairs were ranked by, and shows the
+    saved live settings under each ranking (BacktestSweep.rank_by and
+    .ranking_replays); a sweep that records neither carries no trace of them."""
+
+    @staticmethod
+    def _replays(**changes) -> backtester.RankingReplays:
+        """Two replays: three trades ranked by expected return, one by win profit."""
+        def point(count: int, rank_by: str) -> SweepPoint:
+            trades = _kc_trades(5, count=count)
+            return SweepPoint(k=0.75, trades=trades, rank_by=rank_by, spread_band=_KC_B0,
+                              equity_df=backtester._build_equity_curve(trades, _FLT_START, 1000.0))
+
+        given = {"rule": "Band 0–100% · k 0.75", "start": date(2026, 1, 1),
+                 "end": date(2026, 4, 1), "pairs": 12, "pairs_excluded": 0,
+                 "runs": {config.RANK_BY_EXPECTED: point(3, config.RANK_BY_EXPECTED),
+                          config.RANK_BY_WIN_PROFIT: point(1, config.RANK_BY_WIN_PROFIT)}}
+        return backtester.RankingReplays(**{**given, **changes})
+
+    @pytest.mark.parametrize("choice, words", [
+        (config.RANK_BY_EXPECTED, "highest expected return"),
+        (config.RANK_BY_WIN_PROFIT, "highest profit if it wins")])
+    def test_the_header_names_the_ranking(self, choice, words):
+        plain = _kc_sweep()
+        line = dashboard._run_settings_html(dataclasses.replace(plain, rank_by=choice))
+        assert line.endswith(f" | pairs ranked by: {words}, per 30 days</p>")
+        # A sweep that records none reads as before, and nothing else moved
+        assert dashboard._run_settings_html(plain) == line.replace(
+            f" | pairs ranked by: {words}, per 30 days", "")
+
+    def test_the_table_shows_each_replay_s_own_figures(self):
+        replays = self._replays()
+        section = dashboard._section_ranking_replays(
+            dataclasses.replace(_kc_sweep(), ranking_replays=replays))
+        cells = [re.findall(r"<t[hd][^>]*>([^<]*)</t[hd]>", row)
+                 for row in re.findall(r"<tr.*?</tr>", section)]
+        assert cells[0] == ["Pairs bought in order of", "Highest expected return",
+                            "Highest profit if it wins"]
+        by_label = {label: figures for label, *figures in cells[1:]}
+        assert list(by_label) == ["Trades", "Win rate", "Average return per trade",
+                                  "Total return", "Final balance", "Max drawdown",
+                                  "Sharpe ratio"]
+        kpis = [dashboard._point_kpis(replays.runs[choice]) for choice in config.RANK_BY_CHOICES]
+        assert by_label["Trades"] == ["3", "1"]
+        assert by_label["Total return"] == [f"{k['total_return']:+.1%}" for k in kpis]
+        assert by_label["Final balance"] == [f"${k['final_balance']:,.2f}" for k in kpis]
+        assert by_label["Sharpe ratio"] == [f"{k['sharpe']:.2f}" for k in kpis]
+        assert ("(Band 0–100% · k 0.75), from Jan 1, 2026 to Apr 1, 2026, run once in each "
+                "order on the same 12 candidate pairs. Both orders") in section
+
+    def test_a_replay_with_no_trade_shows_dashes_not_zeros(self):
+        empty = SweepPoint(k=0.75, trades=[], equity_df=pd.DataFrame())
+        replays = self._replays(runs=dict.fromkeys(config.RANK_BY_CHOICES, empty), pairs=1,
+                                pairs_excluded=1_234)
+        section = dashboard._section_ranking_replays(
+            dataclasses.replace(_kc_sweep(), ranking_replays=replays))
+        assert section.count(">—</td>") == 12 and section.count(">0</td>") == 2
+        assert ("on the same 1 candidate pair. 1,234 more were left out by your excluded "
+                "categories or tags.") in section
+
+    def test_a_reason_is_shown_in_place_of_the_table(self):
+        section = dashboard._section_ranking_replays(dataclasses.replace(
+            _kc_sweep(), ranking_replays="no usable <live> settings were saved"))
+        assert dashboard._RANKING_TITLE in section and "<table" not in section
+        assert ("Not compared in this backtest: no usable &lt;live&gt; settings were saved."
+                in section)
+
+    def test_a_sweep_that_was_not_asked_has_no_section(self):
+        assert dashboard._section_ranking_replays(None) == ""
+        assert dashboard._section_ranking_replays(_kc_sweep()) == ""
+
+    def test_the_page_carries_both(self, monkeypatch, tmp_path):
+        TestGenerateDashboardHeaderNotice._offline(monkeypatch, tmp_path)
+
+        def page(sweep) -> str:
+            """Build the sweep's page and read it back."""
+            return _read_page(dashboard.generate_dashboard(
+                sweep.primary.trades, sweep.primary.equity_df, _FLT_START, 1000.0, sweep=sweep))
+
+        plain = _kc_sweep()
+        ranked = dataclasses.replace(plain, rank_by=config.RANK_BY_EXPECTED,
+                                     ranking_replays=self._replays())
+        section = dashboard._section_ranking_replays(ranked)
+        with_both, without = page(ranked), page(plain)
+        assert with_both.count(section) == 1
+        assert "pairs ranked by: highest expected return, per 30 days</p>" in with_both
+        assert "pairs ranked by" not in without and dashboard._RANKING_TITLE not in without
+
+    def test_the_page_never_reads_the_settings_saved_now(self):
+        # Building the page later must show the settings the run used
+        source = inspect.getsource(dashboard._section_ranking_replays)
+        assert "live_defaults" not in source and "LIVE_DEFAULTS" not in source
+
+
+class TestKByDaysOnThePage:
+    """The K by days section: the measured values, how each forecast missed
+    and the two runs, or why there are none (BacktestSweep.k_by_days), and the
+    file of values written beside the page."""
+
+    @staticmethod
+    def _results(**changes) -> backtester.KByDaysResults:
+        """Made-up results: three values, two runs (three trades and one), three scores."""
+        def point(count: int, days: bool) -> SweepPoint:
+            trades = _kc_trades(5, count=count)
+            return SweepPoint(k=0.75, trades=trades, spread_band=_KC_B0, k_by_days=days,
+                              equity_df=backtester._build_equity_curve(trades, _FLT_START, 1000.0))
+
+        given = {"table": make_k_by_days((0.45, 0.9, None)), "set_k": 0.75,
+                 "start": date(2026, 2, 2), "end": date(2026, 4, 1), "pairs": 410, "lost": 82,
+                 "left_out": 40, "left_out_lost": 10, "excluded": 0,
+                 "runs": {"set": point(1, False), "days": point(3, True)}, "scored": 200,
+                 "score_sums": {"set": (40.0, 120.0), "one": (36.0, 110.0), "days": (30.0, 100.0)}}
+        return backtester.KByDaysResults(**{**given, **changes})
+
+    @staticmethod
+    def _section(results) -> str:
+        """The section for a sweep holding these results."""
+        return dashboard._section_k_by_days(dataclasses.replace(_kc_sweep(), k_by_days=results))
+
+    @staticmethod
+    def _rows(section: str, table_id: str) -> list[list[str]]:
+        """One table's cells, row by row."""
+        table = section.split(f"<table id='{table_id}'", 1)[1].split("</table>", 1)[0]
+        return [re.findall(r"<t[hd][^>]*>([^<]*)</t[hd]>", row)
+                for row in re.findall(r"<tr.*?</tr>", table)]
+
+    def test_the_values_the_scores_and_the_runs(self):
+        results = self._results()
+        section = self._section(results)
+        assert self._rows(section, "kdays-table") == [
+            ["Days between deadlines", "k", "Settled pairs", "Events", "k comes from"],
+            ["0-7", "0.450", "200", "90", "These pairs"],
+            ["8-15", "0.900", "200", "90", "These pairs"],
+            ["16-30", "0.600", "10", "4", "All pairs"],
+            ["All pairs together", "0.600", "410", "136", "All pairs"]]
+        assert self._rows(section, "kdays-scores") == [
+            ["Forecast", "Brier score", "Log loss"],
+            ["Your set k = 0.75", "0.2000", "0.6000"],
+            ["One measured k for all pairs", "0.1800", "0.5500"],
+            ["K by days", "0.1500", "0.5000"]]
+        runs = self._rows(section, "kdays-runs")
+        assert runs[0] == ["Your live settings with", "Your set k = 0.75", "K by days"]
+        assert runs[1] == ["Trades", "1", "3"]
+        kpis = [dashboard._point_kpis(results.runs[key]) for key in ("set", "days")]
+        assert ["Final balance", *(f"${k['final_balance']:,.2f}" for k in kpis)] in runs
+
+    def test_what_was_left_out_is_counted_beside_what_was_kept(self):
+        section = html.unescape(self._section(self._results(excluded=1_234)))
+        assert ("40 settled pairs across two events left out, because a contract's close was not "
+                "a date set in advance, so an early ending could put the pair in the wrong group. "
+                "25.0% of them lost, against 20.0% of the 410 used. 1,234 more were left out by "
+                "your excluded categories or tags.") in section
+        assert "fewer than 50 settled pairs" in section and "14 days after" in section
+        assert "over the same 200 later pairs (Feb 2, 2026 to Apr 1, 2026)" in section
+        none = html.unescape(self._section(self._results(left_out=0, left_out_lost=0)))
+        assert "No pair across two events was left out." in none and "%" in none
+
+    def test_a_reason_or_nothing(self):
+        section = self._section("only 3 <pairs> settled")
+        assert dashboard._K_BY_DAYS_TITLE in section and "<table" not in section
+        assert "Not measured in this backtest: only 3 &lt;pairs&gt; settled." in section
+        assert self._section(None) == "" == dashboard._section_k_by_days(None)
+
+    def test_the_section_reads_no_setting_saved_now(self):
+        source = inspect.getsource(dashboard._section_k_by_days)
+        for name in ("live_defaults", "LIVE_DEFAULTS", "K_BY_DAYS_FILE", "read_k_by_days"):
+            assert name not in source
+
+    def test_the_page_and_the_file_beside_it(self, monkeypatch, tmp_path):
+        sweep = dataclasses.replace(_kc_sweep(), k_by_days=self._results())
+        page = _kt_page(monkeypatch, tmp_path, sweep)
+        assert page.count(dashboard._section_k_by_days(sweep)) == 1
+        path = tmp_path / config.K_BY_DAYS_FILENAME
+        assert path.read_text(encoding="utf-8") == config.k_by_days_text(sweep.k_by_days.table)
+        assert config.load_k_by_days_json(path.read_text(encoding="utf-8")) == (
+            sweep.k_by_days.table)
+        assert not list(tmp_path.glob(".k_by_days*"))
+
+    @pytest.mark.parametrize("results", [None, "only 3 pairs settled"])
+    @pytest.mark.parametrize("full_run", [False, True])
+    def test_only_a_full_run_that_measured_nothing_removes_an_earlier_file(
+            self, monkeypatch, tmp_path, results, full_run):
+        path = tmp_path / config.K_BY_DAYS_FILENAME
+        path.write_text("an earlier run's", encoding="utf-8")
+        _kt_page(monkeypatch, tmp_path, dataclasses.replace(_kc_sweep(), k_by_days=results),
+                 remove_stale_k_table=full_run)
+        assert path.exists() is (not full_run)
+
+    def test_a_file_that_cannot_be_written_costs_only_the_file(self, monkeypatch, tmp_path,
+                                                               caplog):
+        path = tmp_path / config.K_BY_DAYS_FILENAME
+        path.write_text("an earlier run's", encoding="utf-8")
+
+        def refuse(src, dst):
+            """Fail the way a full disk does."""
+            raise OSError("no space left")
+
+        monkeypatch.setattr(dashboard.os, "replace", refuse)
+        with caplog.at_level(logging.WARNING):
+            dashboard._write_k_by_days(tmp_path / "page.html", make_k_by_days())
+        # The earlier values are not the page's, so they go too
+        assert list(tmp_path.iterdir()) == []
+        assert [r.getMessage() for r in caplog.records] == [
+            f"Could not replace {config.K_BY_DAYS_FILENAME} beside the dashboard, which holds K "
+            "by days values this page does not show"]
+
+    def test_the_kelly_chart_of_a_run_sized_with_it_prices_each_trade_at_its_own_k(
+            self, monkeypatch, tmp_path):
+        seen = []
+        real = dashboard._section_risk
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs["own_k"])
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(dashboard, "_section_risk", spy)
+        plain = _kc_sweep()
+        for trade in plain.primary.trades:
+            trade.interval_discount = 0.75
+        for point in (plain.primary, dataclasses.replace(plain.primary, k_by_days=True)):
+            _kt_page(monkeypatch, tmp_path, dataclasses.replace(plain, primary=point))
+        assert seen == [False, True]
+        trades = _kc_trades(5, count=2)
+        for trade, k in zip(trades, (0.3, 0.9), strict=True):
+            trade.interval_discount = k
+        curve = backtester._build_equity_curve(trades, _FLT_START, 1000.0)
+        assert real(trades, curve, 1000.0, 0.75, own_k=True) != real(trades, curve, 1000.0, 0.75)

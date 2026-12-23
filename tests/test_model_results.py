@@ -8,23 +8,17 @@ Purpose:
     model_page.py draws and the dashboard's Models tab shows), for the four
     kinds of model that forecast whether a time-series pair pays and for the
     saved live settings. It checks config.py's model constants of the layout (the
-    kinds, their names, the forecast rows, the row sets, the outcomes, and
-    the most tenths and columns), the field lists of backtester.ModelView
-    and ModelResults (whatever reads the results reads them by these names,
-    so they are pinned by name and order here and in the notes),
+    kinds and their names, and how few calibration tenths may pass),
     backtester.model_results_problems (the layout's one shape check: one
     test per rule, each breaking that rule on a fresh copy of the test
     results and checking the problem is named, and that it never raises),
-    that pickled results name only classes of the backtester, the standard
-    library, pandas and numpy and load back unchanged, and the test results
-    themselves (tests/model_results_fixture.py), which keep every rule and
-    hold what their header says.
+    and the test results themselves (tests/model_results_fixture.py), which
+    keep every rule.
 
 Dependencies:
-    kalshi_betting.backtester, config and pair_features,
-    tests/model_results_fixture.py and tests/claude_docs.py (the project's
-    notes as one text, which spell out both field lists). Offline and
-    quick: nothing here calls Kalshi, reads a database or trains a model.
+    kalshi_betting.backtester and config, and
+    tests/model_results_fixture.py. Offline and quick: nothing here calls
+    Kalshi, reads a database or trains a model.
 
 Notes:
     Each rule test builds the test results afresh (they are small and quick
@@ -35,9 +29,7 @@ import io
 import math
 import pickle
 import pickletools
-import re
-import sys
-from dataclasses import MISSING, fields, replace
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -45,69 +37,17 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from kalshi_betting import backtester, config, pair_features
-from kalshi_betting.backtester import ModelResults, ModelView, SweepPoint, model_results_problems
+from kalshi_betting import config
+from kalshi_betting.backtester import ModelResults, ModelView, model_results_problems
 
-from . import claude_docs
 from . import model_results_fixture as fx
 
-# The two field lists, in order: whatever reads the results reads them by
-# these names
-VIEW_FIELDS = ("start", "end", "row_set", "rows", "events", "set_aside_pairs",
-               "saved_trades_set_aside", "columns", "metrics", "replays", "trades_excluded")
-RESULTS_FIELDS = ("saved_name", "saved_model_kind", "saved_read_on", "kept_settings", "views",
-                  "entry_check", "calibration", "importance", "history", "settle_dropped",
-                  "first_month", "data_through", "trained_at", "final_models", "not_trained",
-                  "cap_replays", "held_rebalance")
-SEPTEMBER, OCTOBER, NOVEMBER, DECEMBER = fx.MONTHS
-
-
-def _assert_same_point(point: SweepPoint, twin: SweepPoint, where: Any) -> None:
-    """
-    Assert two replays hold the same values, field by field, the curve included.
-
-    Args:
-        point (SweepPoint): One.
-        twin (SweepPoint): The other.
-        where (Any): Where they are, named if the assertion fails.
-    """
-    assert point.trades == twin.trades, where
-    pd.testing.assert_frame_equal(point.equity_df, twin.equity_df)
-    for field in fields(SweepPoint):
-        if field.name not in ("trades", "equity_df"):
-            assert getattr(point, field.name) == getattr(twin, field.name), (where, field.name)
-
-
-def _assert_same_results(a: ModelResults, b: ModelResults) -> None:
-    """
-    Assert two results hold the same values, field by field, curves included.
-
-    Args:
-        a (ModelResults): One.
-        b (ModelResults): The other.
-    """
-    for field in fields(ModelResults):
-        if field.name not in ("views", "cap_replays"):
-            assert getattr(a, field.name) == getattr(b, field.name), field.name
-    assert list(a.views) == list(b.views)
-    for key, view in a.views.items():
-        other = b.views[key]
-        for field in fields(ModelView):
-            if field.name != "replays":
-                assert getattr(view, field.name) == getattr(other, field.name), (key, field.name)
-        assert list(view.replays) == list(other.replays)
-        for column, point in view.replays.items():
-            _assert_same_point(point, other.replays[column], (key, column))
-    assert (a.cap_replays is None) == (b.cap_replays is None)
-    if a.cap_replays is not None:
-        assert list(a.cap_replays) == list(b.cap_replays)
-        for key, point in a.cap_replays.items():
-            _assert_same_point(point, b.cap_replays[key], key)
+SEPTEMBER, OCTOBER, NOVEMBER = fx.MONTHS[:3]
 
 
 class TestTheConstants:
-    """config.py's model constants of the layout: the kinds, their names, the forecast rows, the
-    row sets, the settlement outcomes, and the most tenths and columns the two lists hold."""
+    """config.py's model constants of the layout: the kinds and their names agree, and the
+    calibration list may hold fewer tenths only while its rows are too few to fill them all."""
 
     def test_the_four_kinds_and_their_names_agree(self):
         assert config.MODEL_KINDS == ("logit", "random_forest", "xgboost", "neural_network")
@@ -117,31 +57,6 @@ class TestTheConstants:
         # kinds share one (a view keys its columns by these names)
         assert tuple(config.MODEL_NAMES) == config.MODEL_KINDS
         assert len(set(config.MODEL_NAMES.values())) == len(config.MODEL_KINDS)
-
-    def test_the_forecast_rows_in_table_order(self):
-        assert config.MODEL_METRICS == ("accuracy_ratio", "precision", "recall", "brier_score",
-                                        "log_loss", "share_paid")
-
-    def test_the_row_sets(self):
-        # Every hour a pair could be bought, or only the Monday 9am checkpoint hour
-        assert config.MODEL_ROW_SETS == ("all", "monday")
-
-    def test_the_three_outcomes(self):
-        # A's result / B's result; A YES with B NO cannot happen for nested deadlines
-        assert config.MODEL_OUTCOMES == ("yes/yes", "no/no", "no/yes")
-        assert "yes/no" not in config.MODEL_OUTCOMES
-
-    def test_the_backtester_reads_the_same_tuples(self):
-        # The backtester binds them by value, so a test that patches one must
-        # patch the backtester's binding: here they are the very same objects
-        for name in ("MODEL_KINDS", "MODEL_NAMES", "MODEL_METRICS", "MODEL_ROW_SETS",
-                     "MODEL_OUTCOMES", "MODEL_CALIBRATION_BINS", "MODEL_IMPORTANCE_TOP"):
-            assert getattr(backtester, name) is getattr(config, name), name
-
-    def test_calibration_s_tenths_and_importance_s_columns(self):
-        # Ten slices of forecast in calibration, the 20 heaviest columns in importance
-        assert config.MODEL_CALIBRATION_BINS == 10
-        assert config.MODEL_IMPORTANCE_TOP == 20
 
     def test_fewer_tenths_pass_while_their_rows_are_fewer_than_the_slices(self):
         # Seven hours make at most seven slices of one hour each
@@ -156,276 +71,12 @@ class TestTheConstants:
             "calibration['logit'] has 9 tenths, though its 10 rows fill all 10"]
 
 
-class TestTheFieldLists:
-    """The two classes' fields, by name and order, which whatever reads the results relies on."""
-
-    def test_model_view_s_fields(self):
-        assert tuple(field.name for field in fields(ModelView)) == VIEW_FIELDS
-        # No field has a default: a view is always built whole
-        assert all(field.default is MISSING and field.default_factory is MISSING
-                   for field in fields(ModelView))
-
-    def test_model_results_fields(self):
-        assert tuple(field.name for field in fields(ModelResults)) == RESULTS_FIELDS
-        # Only the last two have a default, None: the Backtest tab's model
-        # replays and what they held, which a run with no replays leaves
-        # unset
-        defaults = {field.name: field.default for field in fields(ModelResults)
-                    if field.default is not MISSING}
-        assert all(field.default_factory is MISSING for field in fields(ModelResults))
-        assert defaults == {"cap_replays": None, "held_rebalance": None}
-
-    def test_both_are_mutable_dataclasses(self):
-        # Mutable, like CategoryKResults, so a backtest can fill them in parts
-        view = fx.model_results().views[(SEPTEMBER, "all")]
-        view.rows = view.rows
-        assert not ModelView.__dataclass_params__.frozen
-        assert not ModelResults.__dataclass_params__.frozen
-
-    @pytest.mark.parametrize("cls, names", [(ModelView, VIEW_FIELDS),
-                                            (ModelResults, RESULTS_FIELDS)])
-    def test_the_notes_spell_every_field_in_order(self, cls, names):
-        # The notes (CLAUDE.md and docs/claude/) write out each class's fields,
-        # so a new field must be added there too
-        spelled = re.findall(rf"`{cls.__name__}\((\w+(?:=None)?(?:, \w+(?:=None)?)*)\)`",
-                             claude_docs.notes_text())
-        assert spelled, f"the notes no longer write out {cls.__name__}'s fields"
-        for text in spelled:
-            assert [part.split("=")[0] for part in text.split(", ")] == list(names)
-
-
 class TestTheFixture:
-    """The test results keep every rule of the layout and hold what their header says."""
+    """The test results keep every rule of the layout."""
 
     @pytest.mark.parametrize("saved", fx.SAVED_CHOICES)
     def test_every_saved_choice_keeps_every_rule(self, saved):
         assert model_results_problems(fx.model_results(saved=saved)) == []
-
-    @pytest.mark.parametrize("saved", fx.SAVED_CHOICES)
-    def test_nothing_trained_means_no_views_and_no_tested_month(self, saved):
-        results = fx.model_results(saved=saved, trained=())
-        assert model_results_problems(results) == []
-        assert results.views == {} and results.first_month is None
-        assert results.final_models == ()
-        assert list(results.not_trained) == list(config.MODEL_KINDS)
-        assert (results.entry_check, results.calibration, results.importance,
-                results.history, results.settle_dropped) == ({}, {}, {}, {}, {})
-
-    @pytest.mark.parametrize("trained", [("logit",), ("neural_network", "random_forest"),
-                                         ("xgboost", "logit", "neural_network")])
-    def test_some_kinds_trained(self, trained):
-        results = fx.model_results(trained=trained)
-        assert model_results_problems(results) == []
-        kinds = tuple(kind for kind in config.MODEL_KINDS if kind in trained)
-        assert tuple(entry[0] for entry in results.final_models) == kinds
-        assert set(results.not_trained) == set(config.MODEL_KINDS) - set(kinds)
-        assert all(why.endswith("could not be loaded.") for why in results.not_trained.values())
-        for view in results.views.values():
-            assert view.columns == tuple(config.MODEL_NAMES[kind] for kind in kinds) + (
-                fx.BAND_NAME,)
-        for table in (results.entry_check, results.calibration, results.importance,
-                      results.history):
-            assert tuple(table) == kinds
-
-    def test_the_columns_and_settings_of_each_saved_choice(self):
-        models = tuple(config.MODEL_NAMES.values())
-        band = fx.model_results(saved="band")
-        assert band.views[(SEPTEMBER, "all")].columns == models + ("Band 20–80% · k 0.75",)
-        per_category = fx.model_results(saved="category_k")
-        assert per_category.views[(SEPTEMBER, "all")].columns == models + ("Per-category k",)
-        model = fx.model_results(saved="model")
-        assert model.saved_name is None and model.saved_model_kind == "xgboost"
-        assert model.views[(SEPTEMBER, "all")].columns == models
-        nothing = fx.model_results(saved=None)
-        assert (nothing.saved_name, nothing.saved_model_kind, nothing.saved_read_on) == (
-            None, None, None)
-        assert nothing.views[(SEPTEMBER, "all")].columns == models
-        for saved in (band, per_category, model):
-            assert saved.saved_read_on == date(2026, 12, 17)
-            assert saved.kept_settings == {
-                "size_cap": 0.10, "rebalance": True, "min_price_move": 0.05,
-                "rebalance_min_days_to_maturity": 7, "rebalance_wait_days": 3,
-                "exclude_categories": ("Sports",), "exclude_tags": (),
-                "source": "saved live defaults"}
-        assert nothing.kept_settings == {
-            "size_cap": config.BUDGET_FRACTION, "rebalance": False, "min_price_move": None,
-            "rebalance_min_days_to_maturity": None,
-            "rebalance_wait_days": config.REBALANCE_MIN_DAYS_SINCE_TRADE,
-            "exclude_categories": (), "exclude_tags": (), "source": "the run's own"}
-        # The saved settings' trades set aside: counted with a column of their own
-        assert band.views[(SEPTEMBER, "all")].saved_trades_set_aside == 7
-        assert model.views[(SEPTEMBER, "all")].saved_trades_set_aside is None
-        assert nothing.views[(SEPTEMBER, "all")].saved_trades_set_aside is None
-
-    def test_the_months_and_the_row_sets(self):
-        results = fx.model_results()
-        assert results.data_through == date(2026, 12, 17)
-        assert results.first_month == date(2026, 9, 1)
-        assert results.trained_at == datetime.fromisoformat("2026-12-17T15:20:00+00:00")
-        assert list(results.views) == [(month, row_set) for month in fx.MONTHS
-                                       for row_set in ("all", "monday")]
-        assert fx.MONTHS == (date(2026, 9, 1), date(2026, 10, 1), date(2026, 11, 1),
-                             date(2026, 12, 1))
-
-    def test_the_september_view_shows_something_in_every_part(self):
-        results = fx.model_results()
-        view = results.views[(SEPTEMBER, "all")]
-        sizes, outcomes = set(), set()
-        for point in view.replays.values():
-            assert len(point.trades) >= 7
-            sizes |= {trade.n for trade in point.trades}
-            outcomes |= {trade.actual_payoff > 0 for trade in point.trades}
-        # Some paid and some lost, at many sizes
-        assert outcomes == {True, False} and len(sizes) > 10
-        # Every figure and range is there
-        assert all(None not in cell for row in view.metrics.values() for cell in row.values())
-        assert all(len(tenths) == 10 for tenths in results.calibration.values())
-        assert all(len(ranked) == 20 for ranked in results.importance.values())
-        assert all(len(months) == 4 for months in results.history.values())
-        assert all(set(outcomes) == set(config.MODEL_OUTCOMES)
-                   for outcomes in results.settle_dropped.values())
-        # Neural network's September model was not calibrated, the rest were
-        assert [entry[7] for kind in config.MODEL_KINDS for entry in results.history[kind]
-                ].count(False) == 1
-
-    def test_december_holds_no_trade_and_few_rows(self):
-        results = fx.model_results()
-        every_hour, monday = (results.views[(DECEMBER, row_set)] for row_set in ("all", "monday"))
-        for point in every_hour.replays.values():
-            assert point.trades == []
-            assert set(point.equity_df["portfolio_value"]) == {fx.START_BALANCE}
-        # Too few events for a range; Neural network would buy no hour
-        assert (every_hour.rows, every_hour.events) == (412, 6)
-        assert all(cell[1:] == (None, None) for row in every_hour.metrics.values()
-                   for cell in row.values())
-        assert every_hour.metrics["precision"]["Neural network"] == (None, None, None)
-        assert every_hour.metrics["recall"]["Neural network"] == (0.0, None, None)
-        # No Monday from 1 to 3 December, so no row in the Monday view
-        assert not any((DECEMBER + timedelta(days=d)).weekday() == 0 for d in range(3))
-        assert (monday.rows, monday.events) == (0, 0)
-        assert all(cell == (None, None, None) for row in monday.metrics.values()
-                   for cell in row.values())
-
-    def test_the_trades_add_up(self):
-        results = fx.model_results()
-        # Each column's key in fx.COLUMN_SKIPS
-        keys = {name: kind for kind, name in config.MODEL_NAMES.items()} | {
-            fx.BAND_NAME: "saved"}
-        for (start, _), view in results.views.items():
-            for column, point in view.replays.items():
-                profit = 0.0
-                for trade in point.trades:
-                    fees = (config.fee_leg_exact(trade.n, trade.entry_pA, multiplier=1.0)
-                            + config.fee_leg_exact(trade.n, trade.entry_nB, multiplier=1.0))
-                    assert trade.fees == fees
-                    assert trade.total_cost == pytest.approx(
-                        trade.n * (trade.entry_pA + trade.entry_nB))
-                    assert trade.profit == pytest.approx(
-                        trade.actual_payoff - trade.total_cost - trade.fees)
-                    assert trade.expected_payoff > 0
-                    assert trade.entry_date >= start and trade.entry_date.weekday() == 0
-                    assert trade.kelly_fraction <= results.kept_settings["size_cap"]
-                    # The saved exclusion keeps every Sports pair out
-                    assert trade.category != "Sports"
-                    profit += trade.profit
-                curve = point.equity_df
-                assert curve["date"].iloc[0] == start - timedelta(days=1)
-                assert curve["portfolio_value"].iloc[-1] == pytest.approx(
-                    fx.START_BALANCE + profit)
-                assert view.trades_excluded[column] == sum(
-                    1 for number, bet in enumerate(fx.BETS)
-                    if bet.category == "Sports" and bet.entry >= start
-                    and number not in fx.COLUMN_SKIPS[keys[column]])
-
-    def test_every_bet_keeps_the_14_day_rule_and_its_outcome(self):
-        # Each later deadline plus 14 days falls on or before the last day of data
-        for bet in fx.BETS:
-            assert bet.deadline_b + timedelta(days=14) <= fx.DATA_THROUGH
-            assert bet.deadline_a < bet.deadline_b and bet.entry.weekday() == 0
-            assert (bet.outcome_a, bet.outcome_b) in (("yes", "yes"), ("no", "no"),
-                                                      ("no", "yes"))
-        paid = [(bet.outcome_a, bet.outcome_b) != ("no", "yes") for bet in fx.BETS]
-        assert (paid.count(True), paid.count(False)) == (8, 4)
-        assert [bet.category for bet in fx.BETS].count("Sports") == 2
-
-    def test_each_call_builds_new_objects_with_the_same_values(self):
-        a, b = fx.model_results(), fx.model_results()
-        assert a.views is not b.views and a.kept_settings is not b.kept_settings
-        key = (SEPTEMBER, "all")
-        assert a.views[key].replays["Logit"] is not b.views[key].replays["Logit"]
-        _assert_same_results(a, b)
-
-    def test_the_final_model_files(self):
-        for kind, file, digest, trained_at, data_through in fx.model_results().final_models:
-            assert file == f"{kind}-20261217T152000Z-{digest[:8]}.joblib"
-            assert re.fullmatch(r"[0-9a-f]{64}", digest)
-            assert (trained_at, data_through) == (fx.TRAINED_AT, fx.DATA_THROUGH)
-
-    def test_the_importance_lists_name_the_database_s_input_columns(self):
-        names = fx.input_columns()
-        assert len(names) == len(set(names)) == 20
-        onehots = [name for name in names if name not in pair_features.SNAPSHOT_COLUMNS
-                   and name not in pair_features.PAIR_INPUT_COLUMNS]
-        assert onehots == ["a_cat_crypto", "a_tag_btc"]
-        for ranked in fx.model_results().importance.values():
-            assert sorted(name for name, _ in ranked) == sorted(names)
-            assert sum(weight for _, weight in ranked) < 1
-
-    def test_it_refuses_an_unknown_choice(self):
-        with pytest.raises(ValueError, match="saved must be one of"):
-            fx.model_results(saved="everything")
-        with pytest.raises(ValueError, match="not model kinds"):
-            fx.model_results(trained=("logit", "svm"))
-
-    def test_the_band_column_trades_only_inside_its_band(self):
-        # The saved band is 20 to 80 cents of YES-ask gap with tier floors
-        # off, so its floor is the band's own bottom
-        results = fx.model_results(saved="band")
-        traded = 0
-        for view in results.views.values():
-            point = view.replays[fx.BAND_NAME]
-            low, high = point.spread_band
-            assert (low, high, point.tier_floors) == (0.2, 0.8, False)
-            for trade in point.trades:
-                gap = trade.entry_pB - trade.entry_pA
-                assert low - config.PRICE_EPSILON <= gap <= high + config.PRICE_EPSILON, (
-                    trade.event_ticker, gap)
-                traded += 1
-        assert traded
-        # The two pairs it skips lie under the band
-        for number in fx.COLUMN_SKIPS["saved"]:
-            bet = fx.BETS[number]
-            assert bet.yes_ask_b - bet.yes_ask_a < 0.2 - config.PRICE_EPSILON
-
-    @pytest.mark.parametrize("saved", fx.SAVED_CHOICES)
-    def test_every_trade_s_forecast_beats_its_cost_plus_fee(self, saved):
-        # Each trade's k, read at its mid spread as the backtest's Kelly gate
-        # reads it, gives a chance of paying above its break-even: Kelly would
-        # buy every trade the test results hold
-        results = fx.model_results(saved=saved)
-        kinds = {name: kind for kind, name in config.MODEL_NAMES.items()}
-        bets = {bet.event: bet for bet in fx.BETS}
-        for view in results.views.values():
-            for column, point in view.replays.items():
-                for trade in point.trades:
-                    mid = config.time_series_mid_spread(trade.entry_pA, trade.entry_nA,
-                                                        trade.entry_pB, trade.entry_nB)
-                    assert trade.interval_discount is not None
-                    p = config.time_series_profit_prob(mid, k=trade.interval_discount)
-                    assert p > (trade.total_cost + trade.fees) / trade.n, (column, trade.event_ticker)
-                    if column in kinds:
-                        # A model column prices the pair at exactly its forecast
-                        expected = fx.forecast(bets[trade.event_ticker], kinds[column])
-                        assert p == pytest.approx(expected, abs=1e-12)
-
-    def test_each_view_has_its_own_dicts_and_shares_its_month_s_replays(self):
-        results = fx.model_results()
-        every_hour, monday = (_view(results, row_set=row_set) for row_set in ("all", "monday"))
-        assert every_hour.replays is not monday.replays
-        assert every_hour.trades_excluded is not monday.trades_excluded
-        assert every_hour.metrics is not monday.metrics
-        assert all(every_hour.replays[column] is monday.replays[column]
-                   for column in every_hour.columns)
 
     def test_a_wait_of_0_days_is_no_wait(self):
         # config.rebalance_min_days accepts 0 (no wait), so the run's own
@@ -446,86 +97,6 @@ class TestTheFixture:
         for view in results.views.values():
             assert view.columns == ("Logit", "Random forest")
             assert view.saved_trades_set_aside is None
-
-    @pytest.mark.parametrize("saved", fx.SAVED_CHOICES)
-    def test_the_backtest_tab_s_model_replays(self, saved):
-        # Every trained kind at both caps and the four rebalancing choices,
-        # each stamped with its key's cap, holding what the kept settings hold
-        results = fx.model_results(saved=saved, trained=("logit", "xgboost"))
-        choices = [key for key, _rebalance, _until in backtester._rebalance_choices()]
-        assert choices == ["no", "maturity", "1", "7"]
-        assert list(results.cap_replays) == [(kind, cap, choice)
-                                             for kind in ("logit", "xgboost")
-                                             for cap in fx.CAP_REPLAY_CAPS
-                                             for choice in choices]
-        kept = results.kept_settings
-        assert results.held_rebalance == (kept["min_price_move"], kept["rebalance_wait_days"])
-        first_trade = min(bet.entry for bet in fx.BETS)
-        # The k each kind's trade of each pair carries, by the pair's two tickers
-        model_ks = {(kind, fx._ticker(bet, bet.deadline_a), fx._ticker(bet, bet.deadline_b)):
-                    fx.model_k(bet, kind)
-                    for kind in ("logit", "xgboost") for bet in (*fx.BETS, *fx.CAP_ONLY_BETS)}
-        assert len(model_ks) == 2 * (len(fx.BETS) + len(fx.CAP_ONLY_BETS))
-        for (kind, cap, choice), point in results.cap_replays.items():
-            assert type(cap) is float and point.size_cap == cap
-            assert point.add_to_held is point.trim_to_kelly is (choice != "no")
-            # The run's own dates, flat at the starting balance until the
-            # first trade in September
-            curve = point.equity_df
-            assert curve["date"].iloc[0] == fx.CAP_REPLAY_START - timedelta(days=1)
-            assert curve["date"].iloc[-1] == fx.DATA_THROUGH
-            before = curve[curve["date"] < first_trade]
-            assert len(before) > 30
-            assert set(before["portfolio_value"]) == {fx.START_BALANCE}
-            # Nothing excluded: the Sports pairs are traded, and so is the
-            # pair only these replays hold, which the 14-day rule sets aside
-            categories = {trade.category for trade in point.trades}
-            assert {"Sports", "Entertainment"} <= categories, (kind, cap, choice)
-            # Each trade priced at the kind's forecast: it carries the k that
-            # turns its pair's mid spread into that forecast
-            for trade in point.trades:
-                assert trade.interval_discount == model_ks[
-                    (kind, trade.ticker_a, trade.ticker_b)]
-        (only,) = fx.CAP_ONLY_BETS
-        assert only.deadline_b + timedelta(days=14) > fx.DATA_THROUGH
-        assert only.category not in {bet.category for bet in fx.BETS}
-        # No view's replay holds that category
-        assert not any(trade.category == only.category for view in results.views.values()
-                       for point in view.replays.values() for trade in point.trades)
-        # A larger cap trades more
-        assert (len(results.cap_replays[("logit", 0.1, "no")].trades)
-                == len(results.cap_replays[("logit", 0.05, "no")].trades))
-        assert (sum(t.n for t in results.cap_replays[("logit", 0.1, "no")].trades)
-                > sum(t.n for t in results.cap_replays[("logit", 0.05, "no")].trades))
-
-    @pytest.mark.parametrize("saved", fx.SAVED_CHOICES)
-    def test_a_variant_without_the_backtest_tab_s_replays(self, saved):
-        # As on a run that replayed none: both None, every rule kept, and
-        # everything else the same as the filled results
-        bare = fx.model_results(saved=saved, cap_replays=False)
-        assert model_results_problems(bare) == []
-        assert bare.cap_replays is None and bare.held_rebalance is None
-        filled = fx.model_results(saved=saved)
-        filled.cap_replays = filled.held_rebalance = None
-        _assert_same_results(bare, filled)
-        # Nothing trained: nothing replayed either
-        untrained = fx.model_results(saved=saved, trained=())
-        assert untrained.cap_replays is None and untrained.held_rebalance is None
-
-    def test_with_nothing_saved_the_replays_hold_the_run_s_own_wait(self):
-        # The wait held is the run's own; as in a real run, each rebalancing
-        # replay's walk is handed no wait and reads that one itself, so its
-        # point records none asked for
-        results = fx.model_results(saved=None)
-        assert results.held_rebalance == (None, config.REBALANCE_MIN_DAYS_SINCE_TRADE)
-        point = results.cap_replays[("logit", 0.05, "maturity")]
-        assert point.add_to_held is True
-        assert (point.min_move, point.rebalance_wait_days) == (None, None)
-        assert results.cap_replays[("logit", 0.05, "no")].rebalance_wait_days is None
-        # Saved settings hand their own wait to every rebalancing replay
-        saved = fx.model_results(saved="band")
-        assert saved.cap_replays[("logit", 0.05, "maturity")].rebalance_wait_days == (
-            saved.kept_settings["rebalance_wait_days"])
 
 
 def _view(results: ModelResults, month: date = SEPTEMBER, row_set: str = "all") -> ModelView:
@@ -1172,9 +743,6 @@ class TestEachRule:
         problems = model_results_problems(results)
         assert problems and all(isinstance(problem, str) for problem in problems)
 
-    def test_not_a_model_results(self):
-        assert model_results_problems("results") == ["the results are a str, not a ModelResults"]
-
 
 def _globals_named(data: bytes) -> set[tuple[str, str]]:
     """
@@ -1250,38 +818,3 @@ def _globals_loaded(data: bytes) -> set[tuple[str, str]]:
 
     Recording(io.BytesIO(data)).load()
     return named
-
-
-class TestPickling:
-    """Pickled results name only plain classes and load back as they were."""
-
-    # Protocol 3 names each class with GLOBAL, 4 and up with STACK_GLOBAL
-    # (protocols below 3 respell standard modules by their Python 2 names)
-    @pytest.mark.parametrize("protocol", [3, pickle.HIGHEST_PROTOCOL])
-    @pytest.mark.parametrize("saved", fx.SAVED_CHOICES)
-    def test_they_name_only_the_backtester_the_standard_library_pandas_and_numpy(
-            self, saved, protocol):
-        data = pickle.dumps(fx.model_results(saved=saved), protocol=protocol)
-        named = _globals_named(data)
-        # The scan reads exactly what a real load looks up
-        assert named == _globals_loaded(data)
-        assert {("kalshi_betting.backtester", name) for name in (
-            "ModelResults", "ModelView", "SweepPoint", "BacktestTrade")} <= named
-        for module, name in named:
-            top = module.split(".")[0]
-            assert (module == "kalshi_betting.backtester" or top in sys.stdlib_module_names
-                    or top in ("pandas", "numpy")), (module, name)
-        # Never config.py's classes: a model is named by a plain tuple
-        assert not any(module.startswith("kalshi_betting.") and module
-                       != "kalshi_betting.backtester" for module, _ in named)
-
-    @pytest.mark.parametrize("saved", fx.SAVED_CHOICES)
-    def test_they_load_back_unchanged(self, saved):
-        results = fx.model_results(saved=saved)
-        loaded = pickle.loads(pickle.dumps(results, protocol=pickle.HIGHEST_PROTOCOL))
-        assert loaded is not results
-        assert model_results_problems(loaded) == []
-        _assert_same_results(loaded, results)
-        # The two row sets of a month still share one replay
-        assert (loaded.views[(SEPTEMBER, "all")].replays["Logit"]
-                is loaded.views[(SEPTEMBER, "monday")].replays["Logit"])

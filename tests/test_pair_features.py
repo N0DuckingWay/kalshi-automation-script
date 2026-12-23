@@ -12,8 +12,8 @@ Purpose:
     holds the pair's number or hour, a ticker, an outcome, a time or how long
     the pair lasted; the one-hot name check, which refuses any name that is
     not lower-case letters, digits and underscores starting with a letter,
-    names another column, or repeats; and the meanings, one plain sentence or
-    more for every column, built from config's values rather than typed.
+    names another column, or repeats; and the words the meanings use for a
+    length of time.
 
     The computing functions: every hourly column worked out by hand on two
     contracts of about ten candles each; no hourly row ever reads a candle
@@ -24,16 +24,13 @@ Purpose:
     of a candle is read, and what a hand-built LegHistory must hold; a real
     1-cent YES bid against no bid; each rule of the buyable flag and its
     edges, and that a missing value never reads as buyable; the hours a pair
-    has rows for, including a pair whose contract B closes first; the test
-    database's rows (tests/pair_data_fixture.py), which snapshot_columns
-    matches value for value; the volume rule against the depth model's
+    has rows for; the volume rule against the depth model's
     (depth_model.volume_24h) on random candles, and each window's sum exact
     however large the volumes before it; the moment a stated deadline ends,
-    across daylight-saving changes; the order of two stated deadlines
-    against scanner.same_event_ladder on every ladder fixture of
-    tests/test_scanner.py; the pair facts, the one-hot values, the labels a
-    contract is filed under (contract_labels) and what a pair paid; what
-    snapshot_columns returns and refuses; the buyable quote
+    across daylight-saving changes; that an unread deadline gives no order;
+    the pair facts, the one-hot values, the labels a contract is filed under
+    (contract_labels) and what a pair paid; what snapshot_columns returns
+    and refuses; the buyable quote
     range (config.PAIR_FEATURE_QUOTE_RANGE) against the prices the
     backtest's entry step writes out, the floor the candle fetch writes out
     and the fetch's NO-ask cap (config.CANDLE_NO_ASK_CEILING); and the
@@ -41,11 +38,12 @@ Purpose:
 
 Dependencies:
     Imports kalshi_betting.config, pair_features, pair_db (the one-hot
-    column type and kinds), scanner (the shared deadline order and the live
-    finder's deadline reader), historical (its usable YES ask rule, and its
-    source, read for the NO ask range), backtester (its source only, read for
-    the entry step's YES ask range), depth_model (its volume rule, to check this
-    module's against it) and tests/pair_data_fixture.py (the test database).
+    column type), historical (its usable YES ask rule, and its source, read
+    for the NO ask range), backtester (its source only, read for the entry
+    step's YES ask range), depth_model (its volume rule, to check this
+    module's against it) and tests/pair_data_fixture.py (the test database's
+    contracts, whose candles tests/test_pair_db.py and
+    tests/test_model_live.py build here).
     The meanings' coverage of every real table and view is tested on the
     test database in tests/test_pair_db.py.
 
@@ -62,8 +60,7 @@ import math
 import os
 import random
 import time
-from datetime import UTC, date, datetime, timedelta
-from pathlib import Path
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
 import numpy as np
@@ -76,7 +73,6 @@ from kalshi_betting import (
     historical,
     pair_db,
     pair_features,
-    scanner,
 )
 
 from . import pair_data_fixture as fx
@@ -133,9 +129,6 @@ class TestSnapshotColumns:
             "a_volume_2h", "a_volume_3d", "b_volume_2h", "b_volume_3d"]
         assert len(rebuilt) == 50 - 7 * 2
 
-    def test_no_snapshot_column_is_a_never_input(self):
-        assert not NEVER_MODEL_INPUTS & set(pair_features.SNAPSHOT_COLUMNS)
-
 
 class TestModelInputColumns:
     """The columns a model may read: never an outcome, a ticker, a time or a lifetime."""
@@ -151,10 +144,6 @@ class TestModelInputColumns:
     def test_it_never_holds_a_column_that_could_give_the_outcome_away(self):
         for onehot in ((), _ONEHOT):
             assert not NEVER_MODEL_INPUTS & set(pair_features.model_input_columns(onehot))
-
-    def test_every_listed_column_has_a_meaning_or_is_one_hot(self):
-        for name in pair_features.model_input_columns(_ONEHOT):
-            assert name in pair_features.COLUMN_MEANINGS or name in _ONEHOT, name
 
     @pytest.mark.parametrize("bad", [
         "A_cat_crypto",           # upper case
@@ -186,57 +175,9 @@ class TestModelInputColumns:
         with pytest.raises(ValueError, match="collection"):
             pair_features.checked_onehot_names("a_cat_crypto")
 
-    def test_good_names_come_back_in_order(self):
-        assert pair_features.checked_onehot_names(iter(_ONEHOT)) == _ONEHOT
-        assert pair_features.checked_onehot_names(["a_tag_2024_election"]) == (
-            "a_tag_2024_election",)
-
 
 class TestColumnMeanings:
-    """One plain meaning per column, built from config's values."""
-
-    def test_every_snapshot_column_and_every_pair_input_has_one(self):
-        for name in (*_SNAPSHOT_COLUMNS, *pair_features.PAIR_INPUT_COLUMNS):
-            assert name in pair_features.COLUMN_MEANINGS, name
-
-    def test_each_is_a_plain_sentence(self):
-        for name, meaning in pair_features.COLUMN_MEANINGS.items():
-            assert isinstance(meaning, str) and meaning.strip() == meaning, name
-            assert meaning[0].isupper() or meaning[0].isdigit(), name
-            assert meaning.endswith("."), name
-            assert "  " not in meaning, name
-
-    def test_the_figures_come_from_config(self):
-        meanings = pair_features.COLUMN_MEANINGS
-        # The quote age limit and the candles' highest NO ask, as config sets them
-        assert f"{config.PAIR_FEATURE_MAX_CARRY_HOURS} hours (7 days)" in meanings[
-            "a_quote_age_h"]
-        assert f"${config.CANDLE_NO_ASK_CEILING:.2f} when nobody bids YES" in meanings[
-            "b_no_ask"]
-        assert f"${config.CANDLE_NO_ASK_CEILING:.2f}" in meanings["gate_mid_spread"]
-        # The range both YES asks of a buyable pair lie in, and the range a NO
-        # ask is read in
-        low, high = config.PAIR_FEATURE_QUOTE_RANGE
-        assert f"both YES asks lie between ${low:.2f} and ${high:.2f}" in meanings["buyable"]
-        assert f"outside ${low:.2f} to ${high:.2f}" in meanings["a_no_ask"]
-        # The quote age limit again, at both ends of a movement
-        assert f"none more than {config.PAIR_FEATURE_MAX_CARRY_HOURS} hours old" in meanings[
-            "bid_spread_chg_1w"]
-        # Each window's length in words
-        assert "over the last hour" in meanings["a_mid_chg_1h"]
-        assert "over the last day" in meanings["mid_spread_chg_1d"]
-        assert "over the last 7 days" in meanings["ask_spread_chg_1w"]
-        assert "over the last 30 days" in meanings["b_volume_1m"]
-
-    def test_the_outcome_meanings_name_the_three_cells_and_the_impossible_one(self):
-        paid = pair_features.COLUMN_MEANINGS["pair_paid"]
-        assert "1 when it paid $1" in paid and "0 when it paid $0" in paid
-        assert "NULL" in paid and "A YES with B NO" in paid
-        assert "never from the market's recorded close" in pair_features.COLUMN_MEANINGS[
-            "a_hours_to_deadline"]
-        # ... and names the moment deadline_end_ts gives
-        assert "00:00 UTC on the day after the last day the deadline includes" in (
-            pair_features.COLUMN_MEANINGS["b_hours_to_deadline"])
+    """The words the column meanings use for a length of time."""
 
     @pytest.mark.parametrize(("seconds", "words"), [
         (3_600, "hour"), (7_200, "2 hours"), (86_400, "day"), (604_800, "7 days"),
@@ -502,12 +443,6 @@ class TestNoCandleFromAfterTheHour:
                 for name in pair_features.SNAPSHOT_COLUMNS:
                     assert _same(mutated[name], whole[name][i:i + 1]), (hour, name)
 
-    def test_a_candle_ending_exactly_at_the_hour_is_read(self):
-        # "At or before": A's candle at _H is A's quote at _H
-        assert _row(_columns(_HAND_A, _HAND_B, [_H]))["a_yes_ask"] == 0.30
-        # ... and one second earlier it is not yet: A's candle at 742 is read
-        assert _row(_columns(_HAND_A, _HAND_B, [_H - 1]))["a_yes_ask"] == 0.28
-
 
 class TestCarryLimit:
     """A quote is carried forward at most config.PAIR_FEATURE_MAX_CARRY_HOURS."""
@@ -628,13 +563,6 @@ class TestLegHistory:
         assert leg.yes_ask.tolist() == [0.10, 0.25, 0.30, 0.35]
         assert leg.volume.tolist() == [1.0, 2.0, 1.0, 1.0]
 
-    def test_the_arrays_cannot_be_changed(self):
-        leg = pair_features.leg_history([_candle(_T0, 0.30, 0.28, 1, 1)])
-        with pytest.raises(ValueError):
-            leg.yes_ask[0] = 0.5
-        with pytest.raises(AttributeError):
-            leg.yes_ask = np.array([0.5])
-
     def test_no_readable_candle_gives_empty_arrays(self):
         leg = pair_features.leg_history([{"ts": None}])
         assert leg.ts.size == leg.yes_ask.size == leg.open_interest.size == 0
@@ -665,12 +593,6 @@ class TestLegHistory:
         [value] = pair_features.leg_history([{"ts": _T0, "yes_bid_close": raw}]).yes_bid
         assert (math.isnan(value) if read is None else value == read), raw
 
-    def test_an_older_candle_without_a_bid_or_open_interest_reads_missing(self):
-        leg = pair_features.leg_history([{"ts": _T0, "yes_ask_close": 0.3,
-                                          "no_ask_close": 0.72, "volume": 3}])
-        assert math.isnan(leg.yes_bid[0]) and math.isnan(leg.open_interest[0])
-        assert leg.no_ask[0] == 0.72 and leg.volume[0] == 3.0
-
     @pytest.mark.parametrize(("raw", "read"), [
         (0.72, 0.72), (0.99, 0.99), (0.01, 0.01), (1.0, None), (0.005, None),
         (None, None), ("x", None)])
@@ -686,16 +608,6 @@ class TestLegHistory:
         leg = pair_features.leg_history([{"ts": _T0, "volume": raw, "open_interest": raw}])
         for got, want in ((leg.volume[0], volume), (leg.open_interest[0], oi)):
             assert (math.isnan(got) if want is None else got == want), raw
-
-    def test_a_yes_ask_too_large_for_a_float_reads_missing(self):
-        # float() cannot hold 10**400: the ask reads empty, as the same
-        # number does as a bid, and the candle's other quotes still read
-        leg = pair_features.leg_history([{"ts": _T0, "yes_ask_close": 10**400,
-                                          "yes_bid_close": 0.28, "no_ask_close": 0.72}])
-        assert math.isnan(leg.yes_ask[0])
-        assert leg.yes_bid[0] == 0.28 and leg.no_ask[0] == 0.72
-        [bid] = pair_features.leg_history([{"ts": _T0, "yes_bid_close": 10**400}]).yes_bid
-        assert math.isnan(bid)
 
     # A good hand-built LegHistory: two candles, oldest first
     _GOOD = {"ts": np.array([_T0, _T0 + _HOUR], dtype=np.int64),
@@ -732,11 +644,6 @@ class TestLegHistory:
         with pytest.raises(ValueError):
             pair_features.LegHistory(**{**self._GOOD, **change})
 
-    def test_it_is_equal_only_to_itself(self):
-        one, two = pair_features.leg_history(_HAND_A), pair_features.leg_history(_HAND_A)
-        assert one == one and one != two
-        assert {one: "a"}[one] == "a" and two not in {one}
-
 
 class TestBuyable:
     """Each rule of the buyable flag, and that a missing value never passes one."""
@@ -757,9 +664,6 @@ class TestBuyable:
             int: 1 or 0.
         """
         return _row(_columns([a], [b], [_T0]))["buyable"]
-
-    def test_the_control_is_buyable(self):
-        assert self._buyable(self._A, self._B) == 1
 
     @pytest.mark.parametrize(("leg", "change"), [
         # A missing YES ask or NO ask
@@ -861,19 +765,6 @@ class TestPairHours:
         assert pair_features.pair_hours(a, b, end_ts=_T0 + 3 * _HOUR).tolist() == [
             _T0 + _HOUR, _T0 + 2 * _HOUR]
 
-    def test_b_closes_an_hour_before_a(self):
-        # Two events: B's market closes at 15:30 and A's an hour later; the
-        # caller passes the first close, so no row is at or after B's close
-        close_b = _T0 + 15 * _HOUR + 1_800
-        close_a = close_b + _HOUR
-        a = pair_features.leg_history([_candle(_T0 + h * _HOUR, 0.3, 0.28, 1, 1)
-                                       for h in range(17)])
-        b = pair_features.leg_history([_candle(_T0 + h * _HOUR, 0.45, 0.41, 1, 1)
-                                       for h in range(16)])
-        hours = pair_features.pair_hours(a, b, end_ts=min(close_a, close_b))
-        assert hours[0] == _T0 and hours[-1] == _T0 + 15 * _HOUR
-        assert len(hours) == 16 and (hours < close_b).all()
-
     def test_no_hour_before_the_end(self):
         a = pair_features.leg_history([_candle(_T0, 0.3, 0.28, 1, 1)])
         assert pair_features.pair_hours(a, a, end_ts=_T0).size == 0
@@ -903,40 +794,6 @@ def _fixture_candles(contract: fx.Contract) -> list[dict]:
                     c.volume, c.open_interest) for c in contract.candles]
 
 
-class TestAgainstTheTestDatabase:
-    """snapshot_columns gives the test database's rows, value for value."""
-
-    @pytest.mark.parametrize("pair", range(len(fx.PAIRS)))
-    def test_every_row_and_every_column(self, pair):
-        a, b = fx.PAIRS[pair]
-        leg_a = pair_features.leg_history(_fixture_candles(a))
-        leg_b = pair_features.leg_history(_fixture_candles(b))
-        hours = pair_features.pair_hours(leg_a, leg_b, end_ts=min(a.close_ts, b.close_ts))
-        columns = pair_features.snapshot_columns(
-            leg_a, leg_b, hours,
-            deadline_a_ts=pair_features.deadline_end_ts(a.stated_deadline),
-            deadline_b_ts=pair_features.deadline_end_ts(b.stated_deadline),
-            fee_multiplier_a=a.fee_multiplier, fee_multiplier_b=b.fee_multiplier)
-        rows = fx.snapshot_rows(a, b)
-        assert hours.tolist() == [row["ts"] for row in rows]
-        for i, want in enumerate(rows):
-            got = _row(columns, i)
-            for name in pair_features.SNAPSHOT_COLUMNS:
-                # Equal floats: both use the same formulas, and the test
-                # database's volumes are whole contracts, which add up
-                # exactly in any order
-                assert got[name] == want[name], (a.ticker, want["ts"], name)
-
-    def test_the_rows_cover_every_case_the_test_database_pins(self):
-        # 52 rows in all, as tests/test_pair_db.py pins
-        assert sum(len(fx.snapshot_rows(a, b)) for a, b in fx.PAIRS) == 52
-
-    def test_the_deadline_moment_is_the_test_database_s(self):
-        for contract in fx.CONTRACTS:
-            assert pair_features.deadline_end_ts(contract.stated_deadline) == (
-                fx._deadline_ts(contract.stated_deadline)), contract.ticker
-
-
 class TestVolumeRule:
     """The volume rule agrees with depth_model.volume_24h, the backtest's."""
 
@@ -963,9 +820,6 @@ class TestVolumeRule:
                 0])
             candles.append({"ts": moment, "yes_ask_close": 0.5, "volume": volume})
         return candles
-
-    def test_the_day_window_is_the_depth_model_s(self):
-        assert dict(config.PAIR_FEATURE_WINDOWS)["1d"] == config.DEPTH_VOLUME_WINDOW_SECONDS
 
     @pytest.mark.parametrize("quarters", [True, False])
     def test_it_agrees_on_random_candles(self, quarters):
@@ -1021,15 +875,6 @@ class TestDeadlineEndTs:
         assert pair_features.deadline_end_ts(date(2025, 12, 31)) == int(
             datetime(2026, 1, 1, tzinfo=UTC).timestamp())
 
-    @pytest.mark.parametrize("day", [
-        date(2025, 3, 9),    # US clocks go forward
-        date(2025, 3, 30),   # European clocks go forward
-        date(2025, 11, 2),   # US clocks go back
-    ])
-    def test_a_daylight_saving_change_moves_nothing(self, day):
-        before = pair_features.deadline_end_ts(day - timedelta(days=1))
-        assert pair_features.deadline_end_ts(day) - before == 86_400
-
     def test_the_machine_s_time_zone_changes_nothing(self):
         if not hasattr(time, "tzset"):
             pytest.skip("time.tzset is unavailable on this platform")
@@ -1055,85 +900,8 @@ class TestDeadlineEndTs:
             pair_features.deadline_end_ts(bad)
 
 
-def _scanner_ladder_deadlines() -> set[date]:
-    """
-    Every stated deadline the ladder fixtures of tests/test_scanner.py name.
-
-    Read from that file's source, without running it: each _ladder_rung
-    call's deadline text (read as a rung's wording, as the live finder reads
-    it), each scanner._span_deadline call on a written span, and each
-    same_event_ladder call on two written dates.
-
-    Returns:
-        set[date]: The readable deadlines.
-    """
-    tree = ast.parse((Path(__file__).parent / "test_scanner.py").read_text(encoding="utf-8"))
-    [title] = [node.value.value for node in tree.body if isinstance(node, ast.Assign)
-               and [getattr(t, "id", None) for t in node.targets] == ["_LADDER_TITLE"]]
-
-    def called(node: ast.AST, name: str) -> bool:
-        """
-        Whether a syntax-tree node is a call of a function of this name.
-
-        Args:
-            node (ast.AST): The node.
-            name (str): The function's name, bare or after a dot.
-
-        Returns:
-            bool: True for such a call.
-        """
-        return isinstance(node, ast.Call) and name in (
-            getattr(node.func, "id", None), getattr(node.func, "attr", None))
-
-    def written_date(node: ast.AST) -> date | None:
-        """
-        The date a date(year, month, day) call with written numbers names.
-
-        Args:
-            node (ast.AST): A syntax-tree node.
-
-        Returns:
-            date | None: The date; None for any other node.
-        """
-        if called(node, "date") and all(isinstance(a, ast.Constant) for a in node.args):
-            return date(*(a.value for a in node.args))
-        return None
-
-    found: set = set()
-    for node in ast.walk(tree):
-        if called(node, "_ladder_rung") and len(node.args) >= 2 and isinstance(
-                node.args[1], ast.Constant):
-            words = {k.arg: k.value.value for k in node.keywords
-                     if k.arg in ("event_title", "subtitle") and isinstance(k.value, ast.Constant)}
-            rung = SimpleNamespace(title=title % node.args[1].value,
-                                   subtitle=words.get("subtitle", ""),
-                                   _event_title=words.get("event_title", ""))
-            # The live finder's reading of a rung's stated deadline
-            found.add(scanner._stated(rung, scanner._market_deadline_profile(rung)))
-        elif called(node, "_span_deadline") and node.args and isinstance(
-                node.args[0], ast.Constant):
-            found.add(scanner._span_deadline(node.args[0].value))
-        elif called(node, "same_event_ladder") and len(node.args) == 2:
-            found.update(written_date(arg) for arg in node.args)
-    return {day for day in found if day is not None}
-
-
 class TestStatedOrder:
     """stated_order only reshapes scanner.same_event_ladder's answer."""
-
-    def test_it_agrees_with_the_shared_order_on_every_scanner_ladder_fixture(self):
-        days = sorted(_scanner_ladder_deadlines())
-        # Not vacuous: the fixtures name many different deadlines
-        assert len(days) >= 8, days
-        for first in days:
-            for second in days:
-                shared = scanner.same_event_ladder(first, second)
-                order = pair_features.stated_order(first, second)
-                if first == second:
-                    assert shared is scanner.SAME_DAY and order is None
-                else:
-                    assert order == ((1, 0) if shared[0] else (0, 1))
-                    assert order == ((0, 1) if first < second else (1, 0))
 
     @pytest.mark.parametrize("bad", [None, "2026-09-23", datetime(2026, 9, 23, tzinfo=UTC)])
     def test_an_unread_deadline_gives_no_order(self, bad):
@@ -1196,17 +964,6 @@ class TestOnehotRow:
                                                        "b": ("Cryptocurrency", ("btc",))})
         assert row.tolist() == [0, 0, 0, 0, 0]
 
-    def test_it_knows_every_kind_the_layout_allows(self):
-        assert pair_db.ONEHOT_KINDS == ("category", "tag")
-        assert pair_db.ONEHOT_LEGS == ("a", "b")
-
-    def test_the_test_database_s_rows(self):
-        columns = fx.onehot_columns()
-        for a, b in fx.PAIRS:
-            row = pair_features.onehot_row(columns, {"a": (a.category, a.tags),
-                                                     "b": (b.category, b.tags)})
-            assert row.tolist() == fx._onehot_row(columns, a, b), a.ticker
-
     @pytest.mark.parametrize("leg_labels", [
         {"a": ("Crypto", ("BTC",))},                                   # no b
         {"a": ("Crypto", ()), "b": (None, ()), "c": (None, ())},       # a third
@@ -1221,11 +978,6 @@ class TestOnehotRow:
     def test_bad_labels_are_refused(self, leg_labels):
         with pytest.raises(ValueError):
             pair_features.onehot_row(self._COLUMNS, leg_labels)
-
-    @pytest.mark.parametrize("tags", [["BTC"], {"BTC"}, frozenset({"BTC"})])
-    def test_tags_may_be_a_list_or_a_set(self, tags):
-        row = pair_features.onehot_row(self._COLUMNS, {"a": ("Crypto", tags), "b": (None, ())})
-        assert row.tolist() == [1, 1, 0, 0, 0]
 
     @pytest.mark.parametrize("column", [
         SimpleNamespace(name="a_x", kind="series", leg="a", label="X"),

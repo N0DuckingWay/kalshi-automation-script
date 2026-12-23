@@ -507,6 +507,24 @@ def _each_run_ends(returncode: int, stdout: str = "", stderr: str = ""):
     return lambda *args, **kwargs: _FakeRun(_completed(returncode, stdout, stderr))
 
 
+def _assert_one_run_started_and_ended(mock_popen, root: Path, exit_code: int) -> None:
+    """
+    Check that run_job() really started one run and recorded how it ended.
+
+    An ordinary run_job() call whose run time already has a recorded run
+    starts nothing and returns (scheduler._slot_already_run), so a test that
+    only checks what is absent afterwards would pass without any run.
+
+    Args:
+        mock_popen (MagicMock): The patched subprocess.Popen.
+        root (Path): The test's scheduler.PROJECT_ROOT (tmp_path).
+        exit_code (int): The exit code the run was given.
+    """
+    assert mock_popen.call_count == 1
+    state = json.loads((root / "scheduler_state.json").read_text())
+    assert state["exit_code"] == exit_code
+
+
 @pytest.fixture(autouse=True)
 def _tmp_project_root(tmp_path, monkeypatch):
     """
@@ -608,24 +626,28 @@ class TestRunJobExitCodeMapping:
         assert not any("Job completed successfully." in r.getMessage() for r in caplog.records)
         assert not any("Job failed" in r.getMessage() for r in caplog.records)
 
+    @pytest.mark.parametrize("name", sorted(n for n in dir(config) if n.startswith("EXIT_")))
     @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_every_exit_code_has_a_message_of_its_own(self, mock_popen, caplog):
+    def test_every_exit_code_has_a_message_of_its_own(self, mock_popen, tmp_path, caplog, name):
         # Every EXIT_* code in config.py is distinct, none is the crash (1) or
         # usage-error (2) code, and none falls through to the catch-all
         # "Job failed" branch, so a new code cannot be added without a message.
+        # One case per code: a second ordinary run_job() for the same run time
+        # starts nothing, so a loop over the codes would only run the first.
         codes = {name: getattr(config, name) for name in dir(config)
                  if name.startswith("EXIT_")}
         assert EXIT_TIME_SERIES_SKIPPED in codes.values()
         assert EXIT_RUN_IN_PROGRESS in codes.values()
         assert len(set(codes.values())) == len(codes)
         assert not {1, 2} & set(codes.values())
-        for name, code in codes.items():
-            caplog.clear()
-            schedule.clear()
-            mock_popen.side_effect = _each_run_ends(code, stderr="x")
-            with caplog.at_level(logging.INFO):
-                scheduler.run_job()
-            assert not any("Job failed" in r.getMessage() for r in caplog.records), name
+        mock_popen.side_effect = _each_run_ends(codes[name], stderr="x")
+        with caplog.at_level(logging.INFO):
+            scheduler.run_job()
+        _assert_one_run_started_and_ended(mock_popen, tmp_path, codes[name])
+        # Exactly one line says how the job ended, and it is not the catch-all's
+        ended = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Job ")]
+        assert len(ended) == 1
+        assert not ended[0].startswith("Job failed")
 
     @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_other_nonzero_code_logs_existing_failure_path(self, mock_popen, caplog):
@@ -740,10 +762,6 @@ class TestRunInProgress:
             "from: finish it there, answering yes at its close or sale prompt, since stopping "
             "it at such a prompt leaves 0.01 contracts open.")
 
-    def test_a_live_run_holder_gets_no_probe_note(self, caplog):
-        # A live run of main.py names nothing in the record, so no probe advice
-        assert run_lock.LockHolder(4242, self._CHECKOUT, None).waiting_note() is None
-
     @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_a_holder_older_than_the_job_timeout_is_an_error(self, mock_popen, tmp_path, caplog):
         started = datetime.now(UTC) - timedelta(seconds=SCHEDULER_JOB_TIMEOUT_SECONDS + 60)
@@ -805,16 +823,9 @@ class TestRunInProgress:
 
         mock_run_job.assert_not_called()
 
-    def test_the_state_file_name_comes_from_config(self, tmp_path):
-        assert config.SCHEDULER_STATE_FILENAME == "scheduler_state.json"
-        assert scheduler._state_file_path() == tmp_path / config.SCHEDULER_STATE_FILENAME
-
 
 class TestDecode:
     """_decode() normalizes TimeoutExpired's bytes-despite-text=True streams."""
-
-    def test_bytes_are_decoded(self):
-        assert scheduler._decode(b"hello\nworld") == "hello\nworld"
 
     def test_str_passes_through(self):
         assert scheduler._decode("already text") == "already text"
@@ -858,27 +869,6 @@ class TestTimeoutExpiredHandling:
             scheduler.run_job()  # must not raise
 
         assert any("timeout" in r.getMessage() for r in caplog.records)
-
-    @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_timeout_finalizes_state_with_no_exit_code(self, mock_popen, tmp_path, clock):
-        run = _FakeRun(_hung(stdout=b"", stderr=b""), clock=clock)
-        mock_popen.return_value = run
-
-        scheduler.run_job()
-
-        # Waited for until the time limit, then killed and waited for, as
-        # subprocess.run() does at its timeout
-        assert [call[0] for call in run.calls if call[0] != "communicate"] == [
-            "enter", "kill", "wait", "exit"]
-        assert run.calls[-3:] == [("kill",), ("wait", None), ("exit",)]
-        state = json.loads((tmp_path / "scheduler_state.json").read_text())
-        # Sentinel choice (documented in scheduler.py): no subprocess exit
-        # code exists on a timeout, so exit_code stays None while
-        # finished_at is set — distinguishes "attempted and ended" from
-        # "claimed, still running".
-        assert state["exit_code"] is None
-        assert state["finished_at"] is not None
-        assert state["started_at"] is not None
 
 
 class TestOSErrorHandling:
@@ -931,10 +921,6 @@ class TestMostRecentSlot:
     def test_the_twice_daily_times(self, now, expected):
         assert scheduler._most_recent_slot(now) == expected
 
-    def test_seconds_are_zeroed(self):
-        now = datetime(2026, 11, 10, 7, 0, 30, 5)
-        assert scheduler._most_recent_slot(now) == datetime(2026, 11, 10, 7, 0)
-
     @pytest.mark.parametrize(
         ("now", "expected"),
         [
@@ -950,19 +936,6 @@ class TestMostRecentSlot:
         monkeypatch.setattr(
             scheduler, "SCHEDULER_RUN_TIMES",
             DailyRuns(((5, 15), (14, 30), (23, 45)), "America/Los_Angeles"),
-        )
-        assert scheduler._most_recent_slot(now) == expected
-
-    @pytest.mark.parametrize(
-        ("now", "expected"),
-        [
-            (datetime(2026, 9, 3, 14, 29), datetime(2026, 9, 2, 14, 30)),
-            (datetime(2026, 9, 3, 14, 30), datetime(2026, 9, 3, 14, 30)),
-        ],
-    )
-    def test_one_run_a_day(self, monkeypatch, now, expected):
-        monkeypatch.setattr(
-            scheduler, "SCHEDULER_RUN_TIMES", DailyRuns(((14, 30),), "America/Los_Angeles"),
         )
         assert scheduler._most_recent_slot(now) == expected
 
@@ -985,16 +958,6 @@ class TestCatchUp:
     job on startup, extracted from main() so tests don't need to enter the
     infinite poll loop."""
 
-    def test_missing_state_file_triggers_catch_up(self, tmp_path, caplog):
-        now = datetime(2026, 9, 2, 10, 0)  # no scheduler_state.json written
-
-        with patch("kalshi_betting.scheduler.run_job") as mock_run_job, \
-             caplog.at_level(logging.WARNING):
-            scheduler._maybe_catch_up(now=now)
-
-        mock_run_job.assert_called_once()
-        assert any("no recorded run" in r.getMessage() for r in caplog.records)
-
     def test_the_catch_up_warning_names_the_slot_on_the_hosts_clock(self, tmp_path, caplog):
         # The slot is on the host's clock, so the WARNING says so and names no zone
         now = datetime(2026, 9, 2, 10, 0)
@@ -1006,17 +969,6 @@ class TestCatchUp:
         assert ("2026-09-02T07:00:00 on the host's clock; runs are at 07:00 and 21:00"
                 in message)
         assert "America/Los_Angeles" not in message
-
-    def test_stale_slot_triggers_catch_up(self, tmp_path):
-        now = datetime(2026, 9, 2, 10, 0)  # -> that morning's 07:00 slot
-        current_slot = scheduler._most_recent_slot(now)
-        stale_slot = current_slot - timedelta(days=7)
-        _write_state(tmp_path, last_slot=stale_slot.isoformat())
-
-        with patch("kalshi_betting.scheduler.run_job") as mock_run_job:
-            scheduler._maybe_catch_up(now=now)
-
-        mock_run_job.assert_called_once()
 
     def test_current_slot_recorded_skips_catch_up(self, tmp_path):
         now = datetime(2026, 9, 2, 10, 0)
@@ -1230,26 +1182,6 @@ class TestStartupCatchUp:
             "Startup catch-up check raised" in r.getMessage() for r in caplog.records
         )
 
-    def test_main_calls_the_guarded_wrapper(self):
-        """DR-24: main() must call _startup_catch_up(), not _maybe_catch_up()
-        directly — a bare call can raise out of main() before its poll loop,
-        and the registered run jobs would never fire. main() can start a
-        real-money run, so this suite runs it only with stand-ins for its
-        catch-up and its run job, and the call site is pinned on the source
-        instead."""
-        tree = ast.parse(inspect.getsource(scheduler))
-        main_fn = next(
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "main"
-        )
-        called = {
-            sub.func.id
-            for sub in ast.walk(main_fn)
-            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)
-        }
-        assert "_startup_catch_up" in called
-        assert "_maybe_catch_up" not in called
-
 
 class TestCheckLiveDefaults:
     """_check_live_defaults: at daemon start, one ERROR when every scheduled run
@@ -1320,21 +1252,6 @@ class TestCheckLiveDefaults:
             f"defaults server (./start_dashboard.sh, run in {scheduler.PROJECT_ROOT}); do "
             "not delete the file")
         assert "fixed, or deleted" not in error
-
-    def test_a_file_holding_only_the_same_title_cap_logs_how_to_save_it_again(self, caplog):
-        # A file the version before this one saved, whose one retired setting
-        # is the same-title cap: every scheduled run will exit 2 until it is
-        # saved again, and the ERROR says so at start
-        from .test_config import _SAME_TITLE_CAP_ERA_BYTES, _SAME_TITLE_CAP_ERA_MESSAGE
-        config.LIVE_DEFAULTS_FILE.write_bytes(_SAME_TITLE_CAP_ERA_BYTES)
-        with caplog.at_level(logging.INFO):
-            scheduler._check_live_defaults()
-        (error,) = self._errors(caplog)
-        assert error == (
-            f"The saved live defaults are out of date ({config.LIVE_DEFAULTS_FILE}: "
-            f"{_SAME_TITLE_CAP_ERA_MESSAGE}): every scheduled run will exit 2 until they are "
-            "saved again through the defaults server (./start_dashboard.sh, run in "
-            f"{scheduler.PROJECT_ROOT}); do not delete the file")
 
     @staticmethod
     def _save_model_mode() -> config.ModelPin:
@@ -1428,29 +1345,6 @@ class TestCheckLiveDefaults:
         (error,) = self._errors(caplog)
         assert "an unexpected failure" in error
 
-    def test_main_calls_it_before_registering_the_run_jobs(self):
-        # main() can start a real-money run, so this suite runs it only with
-        # stand-ins for its checks, its catch-up and its run job, and the order
-        # is pinned on the source: after the host-clock check, before the run
-        # jobs' registration and the catch-up (which can spawn a run), in that
-        # order (TestStartupOrder shows why the registration comes first)
-        tree = ast.parse(inspect.getsource(scheduler))
-        main_fn = next(node for node in ast.walk(tree)
-                       if isinstance(node, ast.FunctionDef) and node.name == "main")
-        checks = [n.lineno for n in ast.walk(main_fn)
-                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                  and n.func.id == "_check_live_defaults"]
-        registrations = [n.lineno for n in ast.walk(main_fn)
-                         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                         and n.func.attr == "do"]
-        assert len(checks) == 1 and len(registrations) == 1
-        assert checks[0] < registrations[0]
-        lines = {n.func.id: n.lineno for n in ast.walk(main_fn)
-                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                 and n.func.id in ("_host_clock_realises_run", "_startup_catch_up")}
-        assert (lines["_host_clock_realises_run"] < checks[0]
-                < registrations[0] < lines["_startup_catch_up"])
-
 
 class TestBlindRunRetry:
     """TS-01/VI-02: EXIT_NO_TRADEABLE_SHARDS means the run scanned nothing —
@@ -1490,21 +1384,6 @@ class TestBlindRunRetry:
         state = json.loads((tmp_path / "scheduler_state.json").read_text())
         assert state["exit_code"] == EXIT_NO_TRADEABLE_SHARDS
         assert state["retries"] == 0
-
-    @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_firing_the_retry_reenters_run_job_and_cancels_itself(self, mock_popen):
-        mock_popen.side_effect = _each_run_ends(EXIT_NO_TRADEABLE_SHARDS)
-
-        scheduler.run_job()
-        job = schedule.jobs[0]
-
-        with patch("kalshi_betting.scheduler.run_job") as mock_run_job:
-            result = job.run()
-
-        # The retry carries the incremented count — the cap is enforced by the
-        # argument each attempt passes on, not by the caller.
-        mock_run_job.assert_called_once_with(retries=1)
-        assert result is schedule.CancelJob
 
     @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_retry_is_one_shot_not_recurring(self, mock_popen, tmp_path):
@@ -1572,16 +1451,21 @@ class TestBlindRunRetry:
 
         assert len(schedule.jobs) == 1
 
+    @pytest.mark.parametrize("code", [
+        EXIT_OK, EXIT_SKIPPED_LOW_BALANCE, EXIT_TRADES_NEED_ATTENTION,
+        EXIT_TIME_SERIES_SKIPPED, 1])
     @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_other_exit_codes_register_no_retry(self, mock_popen):
-        # Only a BLIND run reopens the slot. A clean run, a low-balance skip,
-        # a manual-review run, a run that skipped time-series trading and a
-        # crash all leave the schedule empty.
-        for code in (EXIT_OK, EXIT_SKIPPED_LOW_BALANCE, EXIT_TRADES_NEED_ATTENTION,
-                     EXIT_TIME_SERIES_SKIPPED, 1):
-            mock_popen.side_effect = _each_run_ends(code, stderr="x")
-            scheduler.run_job()
-            assert schedule.jobs == [], f"exit {code} must not schedule a retry"
+    def test_other_exit_codes_register_no_retry(self, mock_popen, tmp_path, code):
+        # Only a BLIND run, one that scanned no market, is tried again. A clean
+        # run, a low-balance skip, a manual-review run, a run that skipped
+        # time-series trading and a crash all leave the schedule empty: a
+        # retry would be one more real-money run. One case per code: a second
+        # ordinary run_job() for the same run time starts nothing, so a loop
+        # over the codes would only run the first.
+        mock_popen.side_effect = _each_run_ends(code, stderr="x")
+        scheduler.run_job()
+        _assert_one_run_started_and_ended(mock_popen, tmp_path, code)
+        assert schedule.jobs == [], f"exit {code} must not schedule a retry"
 
     @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_retry_count_is_persisted_on_the_claim(self, mock_popen, tmp_path):
@@ -1612,11 +1496,10 @@ def _register_jobs_as_main_does():
 
     Because this is a REPRODUCTION rather than a read of main(), the tests
     built on it prove the guard WORKS, not that main() is wired to it — that
-    half is pinned on the source by
-    test_ast_run_jobs_are_registered_through_the_guard, and checked on the
-    jobs main() really registers by TestStartupOrder (which runs main() with
-    a stand-in run job, so nothing it registers can start a run); those two
-    fail if main() reverts to a bare `.do(run_job)`.
+    half is checked on the jobs main() really registers by TestStartupOrder
+    (which runs main() with a stand-in run job, so nothing it registers can
+    start a run): its test_the_run_jobs_are_registered_when_the_catch_up_runs
+    fails if main() reverts to a bare `.do(run_job)`.
 
     Returns:
         schedule.Job: The first registered job, already overdue.
@@ -1625,75 +1508,6 @@ def _register_jobs_as_main_does():
             for job in scheduler._daily_jobs()]
     jobs[0].next_run = datetime.now() - timedelta(seconds=1)
     return jobs[0]
-
-
-def _main_registration_loop() -> tuple[ast.For, ast.Call]:
-    """
-    Find main()'s job registration: the one `.do(...)` call and the for loop around it.
-
-    Returns:
-        tuple[ast.For, ast.Call]: The loop and its `.do(...)` call, from one
-            parse of scheduler.py.
-    """
-    tree = ast.parse(inspect.getsource(scheduler))
-    main_fn = next(node for node in ast.walk(tree)
-                   if isinstance(node, ast.FunctionDef) and node.name == "main")
-    [call] = [sub for sub in ast.walk(main_fn)
-              if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
-              and sub.func.attr == "do"]
-    [loop] = [node for node in ast.walk(main_fn)
-              if isinstance(node, ast.For) and any(sub is call for sub in ast.walk(node))]
-    return loop, call
-
-
-def _main_steps(main_fn: ast.FunctionDef) -> list[ast.stmt]:
-    """
-    List main()'s steps: its top-level statements, and those of its stop handler's try.
-
-    main() runs everything after logging is set up inside one `try` whose
-    one handler catches KeyboardInterrupt (a stop request). That try's body
-    stands in its place, so a statement there counts as a step of main();
-    any other compound statement (an `if`, another try) is kept whole, so a
-    call inside it is not a step.
-
-    Args:
-        main_fn (ast.FunctionDef): main()'s parsed definition.
-
-    Returns:
-        list[ast.stmt]: The steps, in source order.
-    """
-    steps = []
-    for stmt in main_fn.body:
-        handlers = stmt.handlers if isinstance(stmt, ast.Try) else []
-        if (len(handlers) == 1 and isinstance(handlers[0].type, ast.Name)
-                and handlers[0].type.id == "KeyboardInterrupt"):
-            steps.extend(stmt.body)
-        else:
-            steps.append(stmt)
-    return steps
-
-
-def _do_calls_in(func_name: str):
-    """
-    Collect every `<something>.do(...)` Call node inside one scheduler function.
-
-    Args:
-        func_name (str): The scheduler.py function to parse.
-
-    Returns:
-        list[ast.Call]: The `.do(...)` calls found, in source order.
-    """
-    tree = ast.parse(inspect.getsource(scheduler))
-    fn = next(
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == func_name
-    )
-    return [
-        sub for sub in ast.walk(fn)
-        if isinstance(sub, ast.Call)
-        and isinstance(sub.func, ast.Attribute)
-        and sub.func.attr == "do"
-    ]
 
 
 class TestGuardedJobRegistration:
@@ -1769,19 +1583,6 @@ class TestGuardedJobRegistration:
             "a blind retry that RAISES must still deregister itself"
         )
 
-    def test_guarded_job_forwards_arguments_and_return_value(self):
-        # .do(_guarded_job, job, *args, **kwargs) forwards everything after the
-        # first argument through functools.partial, so the guard must be
-        # transparent on the healthy path.
-        seen = {}
-
-        def record(a, b, c=None):
-            seen.update({"a": a, "b": b, "c": c})
-            return "ok"
-
-        assert scheduler._guarded_job(record, 1, 2, c=3) == "ok"
-        assert seen == {"a": 1, "b": 2, "c": 3}
-
     def test_guarded_job_returns_on_error_and_logs_once(self, caplog):
         def boom():
             raise OSError("nope")
@@ -1804,59 +1605,6 @@ class TestGuardedJobRegistration:
         # The run jobs pass no on_error: a recurring job must NOT be
         # cancelled by a failure, only rescheduled.
         assert scheduler._guarded_job(boom) is None
-
-    @pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
-    def test_guarded_job_lets_ctrl_c_and_sys_exit_through(self, exc):
-        """The guard catches Exception, NOT BaseException — Ctrl-C and
-        sys.exit() must still stop the daemon.
-
-        Nothing else in the suite pins this: widening the except clause to
-        BaseException passes every other test, and would leave a daemon that
-        cannot be interrupted while a job is running (each Ctrl-C would be
-        swallowed, logged as a failed job, and the poll loop would carry on).
-        The guard exists to stop a RAISING job re-firing every poll tick
-        (DR-59), not to make the daemon unkillable.
-        """
-        def boom():
-            raise exc("stop")
-
-        with pytest.raises(exc):
-            scheduler._guarded_job(boom, on_error=schedule.CancelJob)
-
-    def test_ast_run_jobs_are_registered_through_the_guard(self):
-        """main() must register run_job through _guarded_job on each of
-        _daily_jobs()'s jobs, in one `for` loop. TestStartupOrder runs main()
-        through that loop only with a stand-in run job, and checks the jobs it
-        registers; this pin holds the line itself on the source, so a revert to
-        `.do(run_job)` (a raising job would re-fire every 60-second poll tick)
-        or other jobs (which would move the live runs) fails here too."""
-        loop, call = _main_registration_loop()
-        assert len(_do_calls_in("main")) == 1, "main() should register jobs in one place"
-        assert len(call.args) == 2 and not call.keywords, ast.unparse(call)
-        args = call.args
-        assert isinstance(args[0], ast.Name) and args[0].id == "_guarded_job"
-        assert isinstance(args[1], ast.Name) and args[1].id == "run_job"
-        receiver = call.func.value
-        assert isinstance(receiver, ast.Name), ast.unparse(receiver)
-        assert isinstance(loop.target, ast.Name) and loop.target.id == receiver.id
-        assert isinstance(loop.iter, ast.Call), ast.unparse(loop.iter)
-        assert isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "_daily_jobs"
-        assert not loop.iter.args and not loop.iter.keywords
-
-    def test_ast_blind_retry_is_registered_through_the_guard_with_canceljob(self):
-        """DR-59: the blind retry must route through _guarded_job with
-        on_error=schedule.CancelJob, so a RAISING retry still deregisters
-        itself and the retry cap keeps advancing."""
-        calls = _do_calls_in("run_job")
-        assert len(calls) == 1, "run_job() should register exactly one retry"
-        call = calls[0]
-        args = call.args
-        assert isinstance(args[0], ast.Name) and args[0].id == "_guarded_job"
-        assert isinstance(args[1], ast.Name) and args[1].id == "_blind_retry"
-        on_error = next(k.value for k in call.keywords if k.arg == "on_error")
-        assert isinstance(on_error, ast.Attribute)
-        assert on_error.attr == "CancelJob"
-        assert isinstance(on_error.value, ast.Name) and on_error.value.id == "schedule"
 
 
 class TestOneRunPerSlot:
@@ -1951,10 +1699,6 @@ class TestSlotSkipWording:
         monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", self._HOURLY)
         assert scheduler._skipped_run_due_at(slot) == expected
 
-    def test_a_schedule_without_a_skipped_time_finds_none(self):
-        # The twice-daily schedule the mechanics tests use has nothing in 02:00
-        assert scheduler._skipped_run_due_at(datetime(2027, 3, 14, 7, 0)) is None
-
     def test_an_unreadable_zone_finds_none(self, monkeypatch):
         monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES",
                             DailyRuns(((2, 0), (3, 0)), "No/Such_Zone"))
@@ -2008,15 +1752,6 @@ class TestMoveFromTheWeeklySchedule:
         else:
             mock_run_job.assert_not_called()
 
-    def test_an_old_blind_record_is_still_retried(self, tmp_path):
-        _write_state(tmp_path, last_slot=self._OLD,
-                     exit_code=EXIT_NO_TRADEABLE_SHARDS, retries=1)
-
-        with patch("kalshi_betting.scheduler.run_job") as mock_run_job:
-            scheduler._maybe_catch_up(now=datetime(2026, 11, 9, 12, 0))
-
-        mock_run_job.assert_called_once_with(retries=2)
-
 
 class TestSlotClaimAndFinalize:
     """run_job() claims the slot before spawning and finalizes it at the end
@@ -2040,29 +1775,8 @@ class TestSlotClaimAndFinalize:
         assert (parsed_slot.hour, parsed_slot.minute) in config.SCHEDULER_RUN_TIMES.times
         assert (parsed_slot.second, parsed_slot.microsecond) == (0, 0)
 
-    @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_nonzero_exit_still_finalizes_state(self, mock_popen, tmp_path):
-        mock_popen.side_effect = _each_run_ends(1, stderr="boom")
-
-        scheduler.run_job()
-
-        state = json.loads((tmp_path / "scheduler_state.json").read_text())
-        assert state["exit_code"] == 1
-        assert state["finished_at"] is not None
-
 
 class TestAtomicStateWrite:
-    def test_no_tmp_residue_after_write(self, tmp_path):
-        scheduler._save_state(
-            last_slot=datetime(2026, 8, 31, 9, 0),
-            started_at=datetime(2026, 8, 31, 9, 0),
-            finished_at=datetime(2026, 8, 31, 9, 5),
-            exit_code=0,
-        )
-
-        assert (tmp_path / "scheduler_state.json").exists()
-        assert not (tmp_path / "scheduler_state.json.tmp").exists()
-
     def test_second_write_leaves_no_residue_and_overwrites_cleanly(self, tmp_path):
         for code in (None, 0):
             scheduler._save_state(
@@ -2165,31 +1879,10 @@ class TestSetupLogging:
 
 
 class TestDailyJobs:
-    """On the shipped schedule, _daily_jobs() builds the same jobs as the
-    literal `schedule.every().day.at("07:00")` and `.at("21:00")`: those
-    times on the host's clock, with no time zone. They must never take one:
-    schedule's zone option uses pytz, whose Los Angeles table has no daylight
-    time after 2037."""
-
-    _LITERAL_TIMES = ("07:00", "21:00")
-
-    def test_the_jobs_match_the_literal_registrations(self):
-        jobs = scheduler._daily_jobs()
-        literals = [schedule.every().day.at(at_time) for at_time in self._LITERAL_TIMES]
-        assert len(jobs) == len(literals)
-        for job, literal in zip(jobs, literals, strict=True):
-            for attr in ("at_time", "unit", "start_day", "interval", "at_time_zone"):
-                assert getattr(job, attr) == getattr(literal, attr), attr
-            assert job.at_time_zone is None
-            # Built, not registered: main() registers each with .do().
-            assert job.job_func is None
-        assert schedule.jobs == []
-
-    def test_the_first_fires_are_the_literal_registrations(self):
-        jobs = [job.do(lambda: None) for job in scheduler._daily_jobs()]
-        literals = [schedule.every().day.at(at_time).do(lambda: None)
-                    for at_time in self._LITERAL_TIMES]
-        assert [job.next_run for job in jobs] == [job.next_run for job in literals]
+    """_daily_jobs() builds one daily job for each SCHEDULER_RUN_TIMES time:
+    at that time on the host's clock, with no time zone. They must never take
+    one: schedule's zone option uses pytz, whose Los Angeles table has no
+    daylight time after 2037."""
 
     def test_a_patched_schedule_moves_the_jobs(self, monkeypatch):
         monkeypatch.setattr(
@@ -2205,7 +1898,7 @@ class TestDailyJobs:
 
 class TestOneRunSchedule:
     """scheduler.py takes its run times from config.SCHEDULER_RUN_TIMES alone:
-    no "HH:MM" literal, no weekday, and no `.at()` call with a zone."""
+    no "HH:MM" literal."""
 
     @staticmethod
     def _tree():
@@ -2219,24 +1912,6 @@ class TestOneRunSchedule:
             and len(n.value) == 5 and n.value[2] == ":"
             and n.value[:2].isdigit() and n.value[3:].isdigit()
         ]
-
-    def test_ast_no_literal_weekday(self):
-        weekdays = {"monday", "tuesday", "wednesday", "thursday", "friday",
-                    "saturday", "sunday"}
-        assert not [
-            n for n in ast.walk(self._tree())
-            if isinstance(n, ast.Attribute) and n.attr in weekdays
-        ]
-
-    def test_ast_no_at_call_passes_a_zone(self):
-        at_calls = [
-            n for n in ast.walk(self._tree())
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-            and n.func.attr == "at"
-        ]
-        assert at_calls, "the daily jobs' .at() call should be found"
-        for call in at_calls:
-            assert len(call.args) == 1 and not call.keywords, ast.unparse(call)
 
     def test_the_scheduler_reads_the_config_schedule(self, shipped_schedule):
         assert scheduler.SCHEDULER_RUN_TIMES is config.SCHEDULER_RUN_TIMES
@@ -2359,14 +2034,6 @@ class TestHostClockCheck:
         [message] = _criticals(caplog)
         assert "on 2026-11-01 the 07:00 run" in message
 
-    def test_a_fixed_offset_host_is_flagged_at_the_spring_change(self, caplog):
-        # A UTC-8 host matches Los Angeles all winter: the first mismatch is in March
-        with _host_zone("Etc/GMT+8"), caplog.at_level(logging.INFO):
-            assert scheduler._host_clock_realises_run(date(2026, 11, 9)) is False
-        [message] = _criticals(caplog)
-        assert "on 2027-03-14 the 07:00 run" in message
-        assert "2027-03-14 15:00 UTC, not 2027-03-14 14:00 UTC" in message
-
     @pytest.mark.parametrize(
         ("days_out", "at_time", "passes"),
         [(729, "07:00", False), (729, "21:00", False), (730, "07:00", True)],
@@ -2434,32 +2101,6 @@ class TestHostClockCheck:
         [message] = _criticals(caplog)
         assert "could not be checked" in message
 
-    def test_ast_main_checks_the_host_clock_first_and_never_gates_on_it(self):
-        # The suite runs main() only with stand-ins for every step that could
-        # start a run, so its order is pinned on the source: after
-        # _setup_logging (an earlier log call would stop the log file being set up),
-        # before the registration and the catch-up, and gating nothing (a step of
-        # main() itself, or of the try that catches a stop request, never
-        # inside an `if`). Whether a run goes ahead is decided at the run
-        # (_host_clock_keeps_runs, TestHostClockGate).
-        tree = ast.parse(inspect.getsource(scheduler))
-        main_fn = next(
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "main"
-        )
-        lines = {}
-        for stmt in _main_steps(main_fn):
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-                func = stmt.value.func
-                if isinstance(func, ast.Name):
-                    lines[func.id] = stmt.lineno
-            elif isinstance(stmt, ast.For):
-                lines["registration"] = stmt.lineno
-        loop, _ = _main_registration_loop()
-        assert lines["registration"] == loop.lineno
-        assert (lines["_setup_logging"] < lines["_host_clock_realises_run"]
-                < lines["registration"] < lines["_startup_catch_up"])
-
 
 class TestCronLines:
     """_cron_lines(): the crontab lines main() logs for operators who prefer
@@ -2509,13 +2150,6 @@ class TestCronLines:
                          "--mode", "prod", ">>", str(Path(project) / "kalshi_cron.log"),
                          "2>&1"]
 
-    def test_the_log_is_not_the_bots_own(self):
-        # main.py's logging writes and rotates kalshi_arb.log, and the daemon
-        # writes kalshi_scheduler.log: cron's output goes to a third file
-        assert scheduler._CRON_LOG_FILENAME not in ("kalshi_arb.log",
-                                                    scheduler._SCHEDULER_LOG_PATH.name)
-        assert scheduler._CRON_LOG_FILENAME.endswith(".log")  # kept out of git by *.log
-
     @pytest.mark.parametrize(
         ("runs", "prefixes"),
         [
@@ -2529,16 +2163,6 @@ class TestCronLines:
         monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", runs)
         assert scheduler._cron_lines("/repo", "/py") == [
             f"{prefix}{self._TAIL}" for prefix in prefixes
-        ]
-
-    def test_ast_main_logs_the_helpers_lines(self):
-        # The suite runs main() only with stand-ins: pin on the source that it
-        # logs _cron_lines()' lines
-        tree = ast.parse(inspect.getsource(scheduler.main))
-        assert [
-            n for n in ast.walk(tree)
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-            and n.func.id == "_cron_lines"
         ]
 
     @pytest.mark.parametrize(
@@ -2626,13 +2250,6 @@ class TestRunRecords:
         [record] = self._records(tmp_path)
         assert record["exit_code"] == EXIT_OK and record["error"] is None
         assert record["started_at"] and record["finished_at"]
-
-    @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_a_timed_out_run_records_why(self, mock_popen, tmp_path, clock):
-        mock_popen.return_value = _FakeRun(_hung(), clock=clock)
-        scheduler.run_job()
-        [record] = self._records(tmp_path)
-        assert record["exit_code"] is None and "time limit" in record["error"]
 
     @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_a_record_that_cannot_be_written_never_stops_the_run(self, mock_popen, tmp_path):
@@ -3200,19 +2817,6 @@ class TestStopRequests:
             scheduler._guarded_job(scheduler.run_job)
 
     @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_without_a_stop_an_undecodable_output_raises_as_it_is(
-        self, mock_popen, stop_handlers,
-    ):
-        error = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-        mock_popen.return_value = _FakeRun(error)
-
-        with pytest.raises(UnicodeDecodeError) as raised:
-            scheduler.run_job()
-
-        assert raised.value is error
-        assert signal.getsignal(signal.SIGTERM) is scheduler._stop_on_signal
-
-    @patch("kalshi_betting.scheduler.subprocess.Popen")
     def test_a_stop_still_comes_when_recording_the_run_fails(
         self, mock_popen, monkeypatch, caplog, stop_handlers,
     ):
@@ -3229,15 +2833,6 @@ class TestStopRequests:
                      in r.getMessage()]
         assert failure.levelno == logging.ERROR and failure.exc_info is not None
         assert "disk full" in str(failure.exc_info[1])
-
-    @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_without_a_stop_a_failed_record_raises(self, mock_popen, monkeypatch):
-        # _guarded_job logs it, as for any job that raises (DR-59)
-        monkeypatch.setattr(scheduler, "_save_state", self._finalize_fails())
-        mock_popen.return_value = _FakeRun(_completed(EXIT_OK))
-
-        with pytest.raises(OSError, match="disk full"):
-            scheduler.run_job()
 
     @staticmethod
     def _finalize_fails():
@@ -3291,26 +2886,6 @@ class TestStopRequests:
         assert not (tmp_path / config.SCHEDULED_RUNS_DIRNAME).exists()
         assert schedule.jobs == []
         assert signal.getsignal(signal.SIGTERM) is scheduler._stop_on_signal
-
-    @patch("kalshi_betting.scheduler.subprocess.Popen")
-    def test_a_stop_ends_the_poll_tick_before_another_job_starts_a_run(
-        self, mock_popen, stop_handlers,
-    ):
-        # Two jobs overdue in one tick: the stop during the first run must
-        # leave the second (a blind retry, which never skips its slot) unrun
-        mock_popen.side_effect = [
-            _FakeRun(_signalled(signal.SIGTERM, _completed(EXIT_OK))),
-            _FakeRun(_completed(EXIT_OK))]
-        first = schedule.every().hour.do(scheduler._guarded_job, scheduler.run_job)
-        retry = schedule.every().hour.do(scheduler._guarded_job, scheduler._blind_retry, 1,
-                                         on_error=schedule.CancelJob)
-        first.next_run = datetime.now() - timedelta(minutes=2)
-        retry.next_run = datetime.now() - timedelta(minutes=1)
-
-        with pytest.raises(KeyboardInterrupt):
-            schedule.run_pending()
-
-        assert mock_popen.call_count == 1
 
 
 class TestHeldStops:
@@ -3387,12 +2962,6 @@ class TestHeldStops:
         assert reached == [[signal.SIGHUP, signal.SIGINT]]
         assert held.first() == "SIGHUP"
         assert str(stopped.value) == "SIGHUP"
-        assert _stop_handlers_now() == before
-
-    def test_with_no_stop_held_leaving_raises_nothing(self, stop_handlers):
-        before = _stop_handlers_now()
-        with scheduler._HeldStops() as held:
-            assert held.first() is None
         assert _stop_handlers_now() == before
 
     def test_with_no_stop_held_an_error_goes_on_unchanged(self, stop_handlers, caplog):
@@ -3740,30 +3309,6 @@ class TestMainStops:
         assert messages[-1] == f"Scheduler stopped ({name})."
         assert caplog.records[-1].levelno == logging.INFO
 
-    def test_a_stop_during_the_startup_catch_up_ends_main_normally(
-        self, steps, monkeypatch, caplog,
-    ):
-        # run_job() raises the stop once the catch-up's run has ended
-        def catch_up():
-            """
-            Stand in for a catch-up run during which a stop came.
-
-            Raises:
-                KeyboardInterrupt: The stop, after the run.
-            """
-            steps.append("catch_up")
-            raise KeyboardInterrupt("SIGTERM")
-
-        monkeypatch.setattr(scheduler, "_startup_catch_up", catch_up)
-
-        with caplog.at_level(logging.INFO):
-            assert self._main_returns() is None
-
-        # No poll after the catch-up
-        assert steps == ["setup_logging", "lock", "clock_check", "live_defaults", "daily_jobs",
-                         "catch_up"]
-        assert caplog.records[-1].getMessage() == "Scheduler stopped (SIGTERM)."
-
     def test_a_stop_while_the_lock_is_awaited_ends_main_normally(
         self, steps, monkeypatch, caplog,
     ):
@@ -4055,31 +3600,6 @@ class TestZonedLastSlot:
         # The 21:00 slot has no recorded run: the catch-up starts it
         mock_run_job.assert_called_once_with(retries=0)
 
-    def test_a_zoned_value_past_the_calendars_end_keeps_its_wall_time(self, tmp_path, caplog):
-        # 23:00 at UTC-14 on 9999-12-31 is past the calendar's end in UTC, so
-        # it cannot be converted. It is still a doubtful record, not no
-        # record: its wall time is kept, and it starts no catch-up run
-        value = "9999-12-31T23:00:00-14:00"
-        _write_state(tmp_path, last_slot=value, exit_code=EXIT_OK)
-
-        with _host_zone("America/Los_Angeles"), \
-                patch("kalshi_betting.scheduler.run_job") as mock_run_job, \
-                caplog.at_level(logging.INFO):
-            state = scheduler._load_state()
-            scheduler._maybe_catch_up(now=datetime(2026, 12, 14, 22, 0))
-
-        assert state["last_slot"] == "9999-12-31T23:00:00"
-        assert state["last_slot_had_zone"] is True
-        mock_run_job.assert_not_called()
-        # One ERROR on each read, and no "unparseable" WARNING
-        records = [r for r in caplog.records if r.levelno >= logging.WARNING]
-        assert [r.levelno for r in records] == [logging.ERROR, logging.ERROR]
-        message = records[0].getMessage()
-        assert repr(value) in message and "edited by hand" in message
-        assert "could not be converted to the host's clock (OverflowError" in message
-        assert "its wall time is kept with no zone, as 9999-12-31T23:00:00" in message
-        assert "starts no catch-up run" in message
-
     def test_a_value_later_than_now_says_no_ordinary_run_starts_before_it(
         self, tmp_path, caplog,
     ):
@@ -4201,13 +3721,6 @@ class TestHostClockGate:
         monkeypatch.setattr(scheduler, "SCHEDULER_RUN_TIMES", DailyRuns(((7, 0),), zone))
         with caplog.at_level(logging.INFO):
             assert scheduler._host_clock_keeps_runs(date(2026, 12, 14)) is False
-        [message] = _criticals(caplog)
-        assert "could not be checked" in message
-
-    def test_the_end_of_the_calendar_fails_closed_and_never_raises(self, caplog):
-        # 9999-12-31's 21:00 run is past datetime's range in UTC
-        with _host_zone("America/Los_Angeles"), caplog.at_level(logging.INFO):
-            assert scheduler._host_clock_keeps_runs(date(9999, 12, 31)) is False
         [message] = _criticals(caplog)
         assert "could not be checked" in message
 

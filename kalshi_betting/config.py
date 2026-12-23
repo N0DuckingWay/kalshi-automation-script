@@ -325,12 +325,34 @@ SPREAD_BAND_SWEEP_CEILINGS    = (0.50, 0.60, 0.70, 0.80, 0.90, 1.00)
 # never config's.
 HELD_PAIR_CLOSE_GAP_SECONDS = 60 * 60
 
+# How many calendar days a paid-out contract may have closed from the deadline
+# its wording states and still be read as having run to that deadline: one
+# (a close is read in UTC, so a deadline's last evening in America is the next
+# day there). A held contract whose partner on another event has paid out
+# counts the days between their two deadlines from the closes only then: a
+# partner that closed earlier or later no longer says how far apart they were.
+# scanner.held_pair_gap_days is its one reader.
+PAID_OUT_CLOSE_MAX_DAYS = 1
+
 # Maximum number of calendar days allowed between the deadlines of the two legs
 # in a time-series pair. The wider the gap, the more of the market-implied
 # in-between probability (the later market's price minus the earlier one's) is
 # genuine rather than mispricing; past 30 days there is too much room for the event to
 # land between the deadlines for the trade to dispute the market's number.
 MAX_DEADLINE_GAP_DAYS         = 30
+
+# The three groups of days between a pair's two deadlines, as inclusive
+# (first, last) day counts, that K by days measures one k for each of
+# (KByDays) and the backtest's k report counts its candidates in
+# (backtester._interval_calibration). The edges come from the constants above,
+# so no group straddles the two price tiers, and together the groups cover
+# every pair the bot can buy. The shorter tier is split at 7 days because the
+# measured k differs within it
+DEADLINE_GAP_GROUPS: tuple[tuple[int, int], ...] = (
+    (0, 7),
+    (8, SHORT_DEADLINE_GAP_DAYS),
+    (SHORT_DEADLINE_GAP_DAYS + 1, MAX_DEADLINE_GAP_DAYS),
+)
 
 # Whether the LIVE time-series finder may pair two rungs of ONE event's
 # cumulative deadline LADDER (DR-73; the backtester mirrors it in DR-73c).
@@ -469,8 +491,8 @@ MAX_DEADLINE_GAP_DAYS         = 30
 # the same stated deadlines, so a ladder-enabled backtest measures the strategy
 # a ladder-enabled live run would trade — with one caveat: they pick the rung
 # differently (live: the largest pB - pA per group, before Kelly; backtest:
-# the Kelly-passing candidate with the largest entry_monthly_ratio whose
-# ladder is free, Monday by Monday). So the two paths can replay
+# the Kelly-passing candidate that ranks highest, by the run's ranking
+# (RANK_BY_CHOICES), whose ladder is free, Monday by Monday). So the two paths can replay
 # DIFFERENT rungs of the same ladder (on the 2026-09-22 snapshot, with the tier
 # floors on and no band, the live funnel narrows 87 eligible ladder candidates
 # to 24 emitted, so that contest decides 63 of them). backtest.py's
@@ -555,6 +577,24 @@ TIME_SERIES_INTERVAL_PROB_DISCOUNT = 0.80
 # total); the market fetch and candlestick fetch happen once regardless.
 INTERVAL_DISCOUNT_SWEEP = (0.40, 0.45, 0.50, 0.55, 0.60, 0.65,
                            0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00)
+
+# What a backtest can rank a Monday's candidate pairs by, best first, while the
+# cash and the ladders last (backtest.py --rank-by), and the choice a run makes
+# when it is told nothing:
+#   - RANK_BY_EXPECTED: what the pair is expected to earn on the money it puts
+#     at risk, per 30 days (expected_monthly_return);
+#   - RANK_BY_WIN_PROFIT: what the pair earns if it wins, on what its contracts
+#     cost, per 30 days, which leaves out how likely it is to win.
+# The choice is handed to every simulation as an argument, never read from here
+# by one: the page's Rebalance, Sell and "Skip if closing within" menus are
+# simulated in processes of their own, which would not see a changed global.
+RANK_BY_EXPECTED   = "expected"
+RANK_BY_WIN_PROFIT = "win-profit"
+RANK_BY_CHOICES    = (RANK_BY_EXPECTED, RANK_BY_WIN_PROFIT)
+RANK_BY_DEFAULT    = RANK_BY_EXPECTED
+# What a log line and the pages call each one
+RANK_BY_LABELS     = {RANK_BY_EXPECTED: "highest expected return",
+                      RANK_BY_WIN_PROFIT: "highest profit if it wins"}
 
 # The sell levels the backtest dashboard's Sell select offers, beside "no
 # selling": sell a whole position once its realized profit (what selling it at
@@ -671,10 +711,11 @@ KELLY_TRIM_MAX_BID_DROP = 0.20
 
 # ── Live trading toggles ──────────────────────────────────────────────────────
 #
-# Fifteen live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
+# Seventeen live toggles (TIME_SERIES_TIER_FLOORS, TIME_SERIES_SPREAD_BAND,
 # TRADE_EXCLUDE_CATEGORIES, TRADE_EXCLUDE_TAGS, REBALANCE, MIN_PRICE_MOVE,
 # REBALANCE_MIN_DAYS_TO_MATURITY, SELL_AT, SELL_MIN_DAYS,
-# BUY_MIN_DAYS_TO_CLOSE, CATEGORY_K and MODEL below; k and BUDGET_FRACTION above;
+# BUY_MIN_DAYS_TO_CLOSE, CATEGORY_K, MODEL, PAIR_CHOICE and K_BY_DAYS below; k
+# and BUDGET_FRACTION above;
 # REBALANCE_MIN_DAYS_SINCE_TRADE, the wait after a trade, above).
 # They are NOT the live defaults: a live run starts only from the saved ones
 # (LIVE_DEFAULTS_FILE, below) and never falls back to these. k and
@@ -907,11 +948,13 @@ CATEGORY_K_MIN_TABLE_CANDIDATES = 100
 # until, the size cap and the wait after a trade stay free (the pages hold the
 # last two at their saved values, which still apply); the run's k is kept but
 # unused while the mode is on (each pair is sized, added to and trimmed at its
-# own k from the table)
+# own k from the table). K by days is off, since a pair's k comes from one
+# table at a time
 CATEGORY_K_FIXED_TOGGLES = {
     "tier_floors": False, "spread_band": (0.0, 1.0),
     "exclude_categories": None, "exclude_tags": None, "min_price_move": None,
     "sell_at": None, "sell_min_days": None, "buy_min_days_to_close": None,
+    "k_by_days": None,
 }
 # config.py's own value of the toggle, read only by live_settings() (tests and
 # direct library calls): off. Live runs read the saved live defaults. Setting
@@ -924,6 +967,25 @@ CATEGORY_K: "KTable | None" = None
 # mode trades real money once saved. Setting it also needs the toggles model
 # mode holds fixed at MODEL_FIXED_TOGGLES' values
 MODEL: "ModelPin | None" = None
+# "Pair choice": which of one question's pairs a live run prices from their
+# order books, and the order it buys the pairs it sized in, best first, while
+# the cash and the ladders last:
+#   - PAIR_CHOICE_WIDEST: only the question's widest pair (the tradeable one
+#     with the largest gap between its two YES asks), bought in order of what
+#     each earns if it wins, on what its contracts cost, per 30 days;
+#   - PAIR_CHOICE_EXPECTED: every tradeable pair of the question, bought in
+#     order of what each is expected to earn on the money it puts at risk, per
+#     30 days (expected_monthly_return, which a backtest ranks by too).
+# Either way a run buys at most one pair on a question and one on an event
+PAIR_CHOICE_WIDEST   = "widest"
+PAIR_CHOICE_EXPECTED = "expected"
+PAIR_CHOICES         = (PAIR_CHOICE_WIDEST, PAIR_CHOICE_EXPECTED)
+# What the Trading tab and the log lines call each one
+PAIR_CHOICE_LABELS   = {PAIR_CHOICE_WIDEST: "Widest gap",
+                        PAIR_CHOICE_EXPECTED: "Highest expected return"}
+# config.py's own value of the toggle, read only by live_settings() (tests and
+# direct library calls). Live runs read the saved live defaults
+PAIR_CHOICE = PAIR_CHOICE_WIDEST
 # The format tag a k table's JSON carries (k_table_to_json); a table with any
 # other tag is refused
 K_TABLE_FORMAT = "k-table-v1"
@@ -940,10 +1002,37 @@ K_TABLE_MAX_BYTES = 32_768
 # of any other length is refused as no digest at all
 K_TABLE_DIGEST_HEX_DIGITS = 16
 
+# ── K by days ─────────────────────────────────────────────────────────────────
+# K by days is a table the backtest measures (KByDays): one k for each group of
+# days between a pair's two deadlines (DEADLINE_GAP_GROUPS), measured on pairs
+# that fit the saved live rules. While it is on, pair_interval_discount reads a
+# pair's k from it in place of the run's one k.
+# The fewest settled pairs a group needs to use its own measured k; a group
+# with fewer, or with no pair that lost yet, uses the k of all pairs together
+K_BY_DAYS_MIN_GROUP_PAIRS = 50
+# How many pairs must have settled before the backtest's day-by-day values
+# begin: no day before that has a k, so nothing is bought with K by days on
+K_BY_DAYS_MIN_PAIRS = 100
+# The days after a pair's later deadline before its result counts, as the
+# trained models wait (MODEL_LABEL_SETTLE_DAYS says why): an event that
+# happened settles at once, and one that did not only after its deadline
+K_BY_DAYS_SETTLE_DAYS = 14
+# Its name on every page, menu and log line
+K_BY_DAYS_LABEL = "K by days"
+# config.py's own value of the toggle, read only by live_settings() (tests and
+# direct library calls): off. Live runs read the saved live defaults
+K_BY_DAYS: "KByDays | None" = None
+# The format tag a K by days table's JSON carries (k_by_days_to_json)
+K_BY_DAYS_FORMAT = "k-by-days-v1"
+# The longest K by days table read, as JSON text, in bytes: its rules can name
+# hundreds of excluded tags. KByDays refuses a longer one
+K_BY_DAYS_MAX_BYTES = 32_768
+
 # ── Saved live defaults ───────────────────────────────────────────────────────
 
-# The live defaults every live run starts from: one JSON record of the fifteen
+# The live defaults every live run starts from: one JSON record of the seventeen
 # live toggles (any of _OPTIONAL_TOGGLES may be left out, and then reads as off,
+# pair_choice as PAIR_CHOICE_WIDEST,
 # except buy_min_days_to_close, which then reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT,
 # 7 days, and rebalance_wait_days, which then reads as REBALANCE_WAIT_DAYS_DEFAULT,
 # 7 days: _UNSAVED_TOGGLE_VALUES),
@@ -967,7 +1056,8 @@ LIVE_DEFAULTS_FORMAT = "live-defaults-v1"
 # The largest saved file read; its record is well under 1 KB with a short
 # category/tag filter, tens of KB with hundreds of excluded tags, and under
 # 40 KB with a per-category k table of K_TABLE_MAX_BYTES (which excludes
-# nothing: CATEGORY_K_FIXED_TOGGLES); a model pin adds about 150 bytes.
+# nothing: CATEGORY_K_FIXED_TOGGLES); a model pin adds about 150 bytes, and
+# K by days about 1 KB plus the excluded names a second time (its rules).
 LIVE_DEFAULTS_MAX_BYTES = 65_536
 
 # LiveSettings.origin for toggles built from this module's constants.
@@ -1220,12 +1310,22 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # A rebuild refuses a file with any other tag; change it whenever the line's
 # keys, the pickled inputs' keys or the fields of the classes pickled in them
 # (BacktestSweep and the lazy families it holds) change, so an older file is
-# refused rather than misread. v13 adds BacktestSweep.live_model, the saved
+# refused rather than misread. v14 adds what the pairs were ranked by
+# (rank_by on BacktestSweep, SweepPoint, ModelResults and each lazy family)
+# and BacktestSweep.ranking_replays, the saved live settings under each
+# ranking (backtester.RankingReplays, or why there is none); and
+# BacktestSweep.k_by_days (backtester.KByDaysResults, or why there is none)
+# with what goes with it: SweepPoint.k_by_days, BacktestTrade.lone_gap_days
+# and ModelView.not_measured; and live_pair_choice and live_k_by_days, the
+# saved live defaults' two settings, as recorded. A v13 file's
+# sweep lacks them, and its lazy families would simulate under this code's
+# default ranking beside results made under the old one, so it is refused.
+# (v13 added BacktestSweep.live_model, the saved
 # live defaults' model pin (model mode) as a plain (kind, file, digest)
 # tuple, or None with model mode off, and BacktestSweep.models, the models'
 # results (backtester.ModelResults, None unless the run was handed a
 # training run); a v12 file's sweep lacks both, so it is refused and the
-# next build simulates again. (v12 added
+# next build simulates again. v12 added
 # BacktestTrade.settled_ts, the exact
 # moment (Unix seconds) a trade's later market paid out; the walk pays the
 # trade out, and frees its two markets, at the first checkpoint at or after
@@ -1243,7 +1343,7 @@ BACKTEST_SWEEP_FILENAME = "backtest_sweep.pkl.gz"
 # v10: the backtest rebalances held pairs every day, so the entries and
 # quotes it saves hold daily checkpoints, backtester.LegQuotes'
 # checkpoint_days, and the sweep the waits after a trade.)
-BACKTEST_SWEEP_FORMAT = "backtest-sweep-v13"
+BACKTEST_SWEEP_FORMAT = "backtest-sweep-v14"
 
 # The most bytes a rebuild reads for the saved sweep file's first line (the
 # JSON one): the real line is a few hundred bytes, so a file that runs past
@@ -1439,6 +1539,16 @@ K_TABLE_FILENAME = "k_table.json"
 # can point it elsewhere (tests/conftest.py points it at each test's tmp_path)
 K_TABLE_FILE = PROJECT_ROOT / K_TABLE_FILENAME
 
+# The backtest's latest K by days values, written beside the backtest page in
+# PROJECT_ROOT as their compact JSON (k_by_days_text), only when the backtest
+# measured them and ran its comparison with the set k. A full backtest run that
+# measured none removes an earlier run's file; a --dashboard-only rebuild never
+# removes it. No live run and no backtest reads it
+K_BY_DAYS_FILENAME = "k_by_days.json"
+# Where that file is looked for. Read at call time through this module's
+# global, so tests can point it elsewhere (tests/conftest.py)
+K_BY_DAYS_FILE = PROJECT_ROOT / K_BY_DAYS_FILENAME
+
 # The pair database: one SQLite file in PROJECT_ROOT that holds settled
 # potential time-series pairs (one question at two deadlines), with one row
 # for each pair for each whole UTC hour both of its contracts were open.
@@ -1625,7 +1735,8 @@ MODEL_OUTCOMES: tuple[str, ...] = ("yes/yes", "no/no", "no/yes")
 MODEL_PROBABILITY_BOUNDS: tuple[float, float] = (0.001, 0.999)
 # What model mode holds fixed, whatever was saved: tier floors off, the spread
 # band 0-100%, no selling at a level (and so no minimum of days for it), no
-# "Skip if closing within" and no per-category k (the model replaces k).
+# "Skip if closing within", no per-category k and no K by days (the model
+# replaces k).
 # LiveSettings refuses a model with any other value here, naming each. The
 # size cap, the four rebalance settings (Rebalance, Min. price movement,
 # Rebalance until, Wait after a trade) and both exclusions stay the run's own;
@@ -1633,6 +1744,7 @@ MODEL_PROBABILITY_BOUNDS: tuple[float, float] = (0.001, 0.999)
 MODEL_FIXED_TOGGLES = {
     "tier_floors": False, "spread_band": (0.0, 1.0), "sell_at": None,
     "sell_min_days": None, "buy_min_days_to_close": None, "category_k": None,
+    "k_by_days": None,
 }
 # A trained model file's bare name: "<kind>-<when it was trained, in UTC, as
 # YYYYMMDDTHHMMSSZ>-<the first 8 hex digits of the file's SHA-256>.joblib",
@@ -3919,7 +4031,7 @@ def fee_per_pair_approx(price_a: float, price_b: float, *,
         backtester._simulate_at_discount and dashboard._kelly_fraction; DR-62);
       - in the return trades are ranked by (TradeSpec.profit_ratio and its
         30-day form, select_portfolio's ranking key; the backtest's
-        profit_ratio_entry);
+        profit_ratio_entry, or the money at risk in expected_monthly_return);
       - in the Kelly trim's value of a held pair at its best bids, live
         (seller._trim_one) and in the backtest (backtester._kelly_trim).
 
@@ -3999,6 +4111,49 @@ def fee_leg_exact(n: int, p: float, *, multiplier: float = 1.0) -> float:
     # (e.g. 0.07*100*0.25*100 = 175.00000000000003) cannot bump an exact
     # cent amount up an extra cent — Kalshi charges ceil of the TRUE value.
     return math.ceil(round(rate * n * p * (1.0 - p) * 100, 6)) / 100
+
+
+def expected_monthly_return(profit_prob: float, price_sum: float, fee: float,
+                            days_to_close: int) -> float:
+    """
+    Return what a pair is expected to earn on the money it puts at risk, per 30 days.
+
+    A pair of contracts pays $1 when it wins and nothing when it loses, so a
+    pair bought many times over would pay back profit_prob dollars each on
+    average, for price_sum + fee dollars put in. The expected return is that
+    average payout over the money in, less 1; the monthly figure scales it to
+    30 days, so a pair that pays out sooner can beat a wider one that pays out
+    later:
+
+        (profit_prob / (price_sum + fee) - 1) * 30 / days to close
+
+    It is the score a backtest ranks a Monday's candidates by when it ranks by
+    expected return (RANK_BY_EXPECTED, in backtester._simulate_at_discount),
+    and a live run its sized trades at the "Highest expected return" pair
+    choice (PAIR_CHOICE_EXPECTED: strategy.compute_trade works it out and
+    strategy.select_portfolio ranks by it), so the two order pairs alike.
+    It is above zero exactly when Kelly's share of the balance,
+    before any cap, is above zero: with b = (1 - price_sum - fee) /
+    (price_sum + fee), that share is above zero when profit_prob * (b + 1) is
+    above 1, and b + 1 is 1 / (price_sum + fee).
+
+    Args:
+        profit_prob (float): The chance the pair pays, the one it is sized
+            with (time_series_profit_prob at the pair's k). Range: [0, 1].
+        price_sum (float): What the two contracts cost together, in dollars.
+            Above 0.
+        fee (float): The fees per pair of contracts, in dollars, by the
+            estimate the sizers use (fee_per_pair_approx, at each contract's
+            own fee multiplier).
+        days_to_close (int): Whole days until the later contract closes;
+            fewer than 1 counts as 1.
+
+    Returns:
+        float: The expected return per 30 days, as a share of the money at
+            risk (0.06 is 6%); below zero for a pair expected to lose.
+    """
+    expected_return = profit_prob / (price_sum + fee) - 1.0
+    return expected_return * 30.0 / max(1, days_to_close)
 
 
 def kelly_budget(bankroll: float, fraction: float, cash: float | None = None) -> float:
@@ -5070,7 +5225,38 @@ def read_k_table_file() -> KTable | None:
             load_k_table_json refuses. The message starts with the file's
             path.
     """
-    path = K_TABLE_FILE
+    data = _read_table_bytes(K_TABLE_FILE, K_TABLE_MAX_BYTES, "the k table's text",
+                             "K_TABLE_MAX_BYTES")
+    if data is None:
+        return None
+    try:
+        # A UnicodeDecodeError is a ValueError too
+        return load_k_table_json(data.decode("utf-8"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{K_TABLE_FILE}: {exc}") from exc
+
+
+def _read_table_bytes(path: Path, most: int, text: str, limit_name: str) -> bytes | None:
+    """
+    Read one small table file the backtest wrote, or None when nothing is at the path.
+
+    The reading read_k_table_file's description promises, shared by every such
+    file: opened without waiting, only a regular file (a link to one is
+    followed), and never more than one byte past the limit.
+
+    Args:
+        path (Path): The file.
+        most (int): The most bytes it may hold.
+        text (str): What the file holds, for the refusal of a longer one.
+        limit_name (str): The limit's constant, for the same refusal.
+
+    Returns:
+        bytes | None: The file's bytes; None when nothing is at the path.
+
+    Raises:
+        ValueError: Something is at the path but cannot be used, or is over
+            the limit. The message starts with the path.
+    """
     try:
         # O_NONBLOCK: a FIFO at the path opens at once instead of waiting for a
         # writer, and is refused below; a regular file reads as usual
@@ -5091,7 +5277,7 @@ def read_k_table_file() -> KTable | None:
         with os.fdopen(fd, "rb") as handle:
             # The file object now owns the descriptor and closes it
             fd = None
-            data = handle.read(K_TABLE_MAX_BYTES + 1)
+            data = handle.read(most + 1)
     except OSError as exc:
         raise ValueError(f"{path}: cannot be read ({exc})") from exc
     finally:
@@ -5099,14 +5285,538 @@ def read_k_table_file() -> KTable | None:
             os.close(fd)
     # Checked on the bytes, before decoding: a file cut off in the middle of a
     # character must be refused for its length, not for its spelling
-    if len(data) > K_TABLE_MAX_BYTES:
-        raise ValueError(f"{path}: the k table's text is over the {K_TABLE_MAX_BYTES}-byte "
-                         "limit (K_TABLE_MAX_BYTES)")
+    if len(data) > most:
+        raise ValueError(f"{path}: {text} is over the {most}-byte limit ({limit_name})")
+    return data
+
+
+# ── K by days: the table and its rules ────────────────────────────────────────
+
+# Where a group's k comes from (KDaysGroup.source): the group's own measured k,
+# or the k of all pairs together
+_K_DAYS_SOURCES = ("own", "all")
+
+
+def gap_group_label(days: tuple[int, int]) -> str:
+    """
+    Write a group of days between two deadlines the one way every page and log line does.
+
+    Args:
+        days (tuple[int, int]): The group's first and last day count (DEADLINE_GAP_GROUPS).
+
+    Returns:
+        str: E.g. "0-7 days".
+    """
+    return f"{days[0]}-{days[1]} days"
+
+
+@dataclass(frozen=True)
+class KDaysGroup:
+    """
+    One measured k of a K by days table: a group of days, or all pairs together.
+
+    Checked and normalised on construction, so equal ones compare and hash
+    alike however their numbers were given. How a group's k follows from its
+    pairs is checked by KByDays, which knows the fewest pairs a group needs.
+
+    Attributes:
+        pairs (int): How many settled pairs it was measured on, 0 or more.
+        events (int): How many events those pairs came from: 1 to `pairs`, or
+            0 with no pairs. Few events behind many pairs means the pairs
+            tend to win or lose together, so the k is less certain.
+        measured (float | None): The measured k before the 0-1 limit: the
+            share of the pairs that lost, divided by their average mid
+            spread. None exactly when there are no pairs.
+        k (float): The k used, above 0 and at most 1.
+        source (str): "own" (its own measured k) or "all" (the k of all pairs
+            together).
+
+    Raises:
+        ValueError: If a field breaks a rule above, naming it.
+    """
+    pairs: int
+    events: int
+    measured: float | None
+    k: float
+    source: str
+
+    def __post_init__(self) -> None:
+        """
+        Check every field and normalise it in place (the object is frozen).
+
+        Raises:
+            ValueError: If a field breaks a rule of the class's description.
+        """
+        for name in ("pairs", "events"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, numbers.Integral) or value < 0:
+                raise ValueError(f"{name} must be a whole number, 0 or more, got {value!r}")
+            object.__setattr__(self, name, int(value))
+        if not min(1, self.pairs) <= self.events <= self.pairs:
+            raise ValueError(f"events must be from 1 to the {self.pairs} pairs, or 0 with none, "
+                             f"got {self.events}")
+        if (self.measured is None) != (self.pairs == 0):
+            raise ValueError("measured must be None exactly when there are no pairs, got pairs "
+                             f"{self.pairs} with measured {self.measured!r}")
+        if self.measured is not None:
+            object.__setattr__(self, "measured", _table_number(self.measured, "measured"))
+        object.__setattr__(self, "k", _table_number(self.k, "k", at_most=1.0))
+        if self.k <= 0.0:
+            # At a k of 0 every pair would be priced as one that cannot lose
+            raise ValueError(f"k must be above 0, got {self.k!r}")
+        if not isinstance(self.source, str) or self.source not in _K_DAYS_SOURCES:
+            raise ValueError(f"source must be one of {', '.join(_K_DAYS_SOURCES)}, "
+                             f"got {self.source!r}")
+        if self.source == "own" and (not self.measured or self.k != min(1.0, self.measured)):
+            raise ValueError("an own k must be the measured one held at 1 at most, "
+                             f"got k {self.k!r} with measured {self.measured!r}")
+
+
+@dataclass(frozen=True)
+class KDaysRules:
+    """
+    The rules the pairs behind a K by days table fit: which pairs could be bought.
+
+    A k holds only for the kind of pair it was measured on, so LiveSettings
+    refuses the table under any other value of the first five, which are
+    LiveSettings toggles of the same names. The sixth is a constant of this
+    file, checked only when a table is saved, so that changing it stops no
+    scheduled run. The size cap, rebalancing and the run's own k move no pair
+    in or out, so they are not rules here.
+
+    Attributes:
+        tier_floors (bool): Whether the smallest gaps by days apart applied.
+        spread_band (tuple[float, float]): The smallest and largest gap.
+        buy_min_days_to_close (int | None): "Skip if closing within"; None is off.
+        exclude_categories (tuple[str, ...] | None): Categories left out.
+        exclude_tags (tuple[str, ...] | None): Tags left out.
+        same_event_ladders (bool): Whether two deadlines on one event could
+            pair (TIME_SERIES_SAME_EVENT_LADDERS).
+
+    Raises:
+        ValueError: If a value is not one LiveSettings takes.
+    """
+    tier_floors: bool
+    spread_band: tuple[float, float]
+    buy_min_days_to_close: int | None
+    exclude_categories: tuple[str, ...] | None
+    exclude_tags: tuple[str, ...] | None
+    same_event_ladders: bool
+
+    def __post_init__(self) -> None:
+        """
+        Check the values as LiveSettings checks a run's, and store them as it does.
+
+        Raises:
+            ValueError: If LiveSettings refuses one, or same_event_ladders is not a bool.
+        """
+        # The settings' own checks and normal forms, so a rule and the setting
+        # it is compared with are always written the same way; k and the cap
+        # are no rules here, so any valid pair of them does
+        checked = LiveSettings(interval_discount=1.0, size_cap=1.0,
+                               **{name: getattr(self, name) for name in _K_DAYS_RULE_TOGGLES})
+        for name in _K_DAYS_RULE_TOGGLES:
+            object.__setattr__(self, name, getattr(checked, name))
+        if type(self.same_event_ladders) is not bool:
+            raise ValueError("same_event_ladders must be True or False, "
+                             f"got {self.same_event_ladders!r}")
+
+    def broken_by(self, other: "LiveSettings") -> list[str]:
+        """
+        Name every rule some live settings do not share with these.
+
+        Args:
+            other (LiveSettings): The settings compared: a run's, or ones a
+                page proposes.
+
+        Returns:
+            list[str]: One phrase per difference, e.g. "spread band 0.2-0.8,
+                not 0-1" (the rule's value, then the settings'); empty when
+                every pair the settings could buy is of the measured kind.
+                Excluded names count as the same in any order and any case,
+                as the filter reads them.
+        """
+        out = []
+        for name in _K_DAYS_RULE_TOGGLES:
+            mine, theirs = getattr(self, name), getattr(other, name)
+            if name in ("exclude_categories", "exclude_tags"):
+                same = _folded_names(mine) == _folded_names(theirs)
+            else:
+                same = mine == theirs
+            if not same:
+                label = next(label for label, field_name, _ in _LIVE_SETTING_FIELDS
+                             if field_name == name)
+                out.append(f"{label} {live_setting_text(name, mine)}, "
+                           f"not {live_setting_text(name, theirs)}")
+        return out
+
+
+# The live toggles that decide which pairs can be bought, in the order KDaysRules
+# holds them
+_K_DAYS_RULE_TOGGLES = ("tier_floors", "spread_band", "buy_min_days_to_close",
+                        "exclude_categories", "exclude_tags")
+
+
+def _folded_names(names: tuple[str, ...] | None) -> frozenset[str]:
+    """
+    The excluded names as the trade filter compares them: in any order, ignoring case.
+
+    Args:
+        names (tuple[str, ...] | None): Excluded categories or tags; None for none.
+
+    Returns:
+        frozenset[str]: The names, case-folded.
+    """
+    return frozenset(name.casefold() for name in names or ())
+
+
+class KByDaysTooLarge(ValueError):
+    """
+    KByDays' refusal of a table whose compact JSON (k_by_days_text) is over K_BY_DAYS_MAX_BYTES.
+
+    The table keeps the name of every category and tag its rules exclude, so
+    hundreds of long names pass the limit. KByDays checks the size last and
+    raises this for that rule alone, so the backtest can say that such values
+    were not measured and go on, and still stop on a table built wrong.
+    """
+
+
+@dataclass(frozen=True, repr=False)
+class KByDays:
+    """
+    K by days: one k for each group of days between a pair's two deadlines, measured by the backtest.
+
+    The backtest builds it (backtester._k_by_days_table) from settled pairs
+    that fit the saved live rules, and pair_interval_discount reads a pair's k
+    from it. Every rule below is checked on construction, so a table that
+    exists is a sound one: a damaged file is refused when it is read.
+
+    Attributes:
+        groups (tuple[KDaysGroup, ...]): One per DEADLINE_GAP_GROUPS, in its
+            order. A group uses its own k with at least min_pairs pairs and
+            one that lost; otherwise the k of all pairs.
+        overall (KDaysGroup): All pairs together, always "own": at least one
+            of them lost. Its pairs are the groups' added up.
+        min_pairs (int): The fewest pairs a group needed for its own k when
+            the table was built (K_BY_DAYS_MIN_GROUP_PAIRS then).
+        rules (KDaysRules): The rules the pairs were found under.
+        built_from (str): One printable line saying which pairs it was built from.
+
+    Raises:
+        KByDaysTooLarge: If every other rule holds but its compact JSON
+            (k_by_days_text) is over K_BY_DAYS_MAX_BYTES (a ValueError).
+        ValueError: If a rule above does not hold.
+    """
+    groups: tuple[KDaysGroup, ...]
+    overall: KDaysGroup
+    min_pairs: int
+    rules: KDaysRules
+    built_from: str
+
+    def __post_init__(self) -> None:
+        """
+        Check the whole table (the object is frozen).
+
+        Raises:
+            KByDaysTooLarge: If every other rule holds but the compact JSON is
+                over K_BY_DAYS_MAX_BYTES (a ValueError).
+            ValueError: If a rule of the class's description does not hold.
+        """
+        overall = self.overall
+        if not isinstance(overall, KDaysGroup) or overall.source != "own":
+            raise ValueError("overall must be measured on pairs of which at least one lost, "
+                             f"got {overall!r}")
+        if (isinstance(self.min_pairs, bool) or not isinstance(self.min_pairs, numbers.Integral)
+                or self.min_pairs < 1):
+            raise ValueError(f"min_pairs must be a whole number, 1 or more, got {self.min_pairs!r}")
+        object.__setattr__(self, "min_pairs", int(self.min_pairs))
+        groups = self.groups
+        if (not isinstance(groups, (tuple, list)) or len(groups) != len(DEADLINE_GAP_GROUPS)
+                or not all(isinstance(group, KDaysGroup) for group in groups)):
+            raise ValueError(f"groups must hold {len(DEADLINE_GAP_GROUPS)} groups, got {groups!r}")
+        object.__setattr__(self, "groups", tuple(groups))
+        for days, group in zip(DEADLINE_GAP_GROUPS, self.groups, strict=True):
+            own = group.pairs >= self.min_pairs and bool(group.measured)
+            if group.source != ("own" if own else "all"):
+                raise ValueError(f"{gap_group_label(days)}: a group of {group.pairs} pairs with "
+                                 f"measured {group.measured!r} (at least {self.min_pairs} pairs "
+                                 "and one that lost use their own k) must be "
+                                 f"{'own' if own else 'all'}, got {group.source!r}")
+            if not own and group.k != overall.k:
+                raise ValueError(f"{gap_group_label(days)}: its k must be the k of all pairs "
+                                 f"{overall.k!r}, got {group.k!r}")
+        if sum(group.pairs for group in self.groups) != overall.pairs:
+            raise ValueError(f"the groups' pairs must add up to the {overall.pairs} pairs of all")
+        if not (max(group.events for group in self.groups) <= overall.events
+                <= sum(group.events for group in self.groups)):
+            raise ValueError(f"the {overall.events} events of all pairs do not fit the groups'")
+        if not isinstance(self.rules, KDaysRules):
+            raise ValueError(f"rules must be the rules it was measured under, got {self.rules!r}")
+        if not isinstance(self.built_from, str) or not self.built_from.strip() \
+                or not self.built_from.isprintable():
+            raise ValueError(f"built_from must be one printable line, got {self.built_from!r}")
+        # The size last, once the table is known to be sound
+        size = len(k_by_days_text(self))
+        if size > K_BY_DAYS_MAX_BYTES:
+            raise KByDaysTooLarge(f"the K by days table's JSON is {size} bytes, over the "
+                                  f"{K_BY_DAYS_MAX_BYTES}-byte limit (K_BY_DAYS_MAX_BYTES)")
+
+    def __repr__(self) -> str:
+        """
+        Write the table as its name and three values, for log lines and error messages.
+
+        Returns:
+            str: E.g. "KByDays(0123456789abcdef, 0-7 days 0.450, ...)".
+        """
+        return f"KByDays({self.digest}, {k_by_days_values_text(self)})"
+
+    def lookup(self, gap_days: int | None) -> KDaysGroup | None:
+        """
+        The group a pair's days between deadlines fall in.
+
+        Args:
+            gap_days (int | None): Whole days between the pair's two
+                deadlines (scanner.known_gap_days); None when they cannot be read.
+
+        Returns:
+            KDaysGroup | None: The group; None for days that cannot be read
+                (None, or anything but an int), below 0, or above every group.
+        """
+        if type(gap_days) is not int:
+            return None
+        return next((group for (first, last), group
+                     in zip(DEADLINE_GAP_GROUPS, self.groups, strict=True)
+                     if first <= gap_days <= last), None)
+
+    @property
+    def smallest_k(self) -> float:
+        """
+        The smallest k any pair can be given: the one that allows the largest bet.
+
+        Returns:
+            float: Above 0, at most 1.
+        """
+        return min(group.k for group in self.groups)
+
+    @property
+    def digest(self) -> str:
+        """
+        A short name for exactly this table: the start of the SHA-256 of its compact JSON.
+
+        Returns:
+            str: K_TABLE_DIGEST_HEX_DIGITS lower-case hex digits.
+        """
+        return hashlib.sha256(
+            k_by_days_text(self).encode("ascii")).hexdigest()[:K_TABLE_DIGEST_HEX_DIGITS]
+
+
+def k_by_days_values_text(table: KByDays) -> str:
+    """
+    Write a K by days table's three values on one line, for log lines, messages and menus.
+
+    Args:
+        table (KByDays): The table.
+
+    Returns:
+        str: E.g. "0-7 days 0.450, 8-15 days 0.900, 16-30 days 0.900": three
+            decimals, so a k that is nearly 1 does not read as 1.
+    """
+    return ", ".join(f"{gap_group_label(days)} {group.k:.3f}"
+                     for days, group in zip(DEADLINE_GAP_GROUPS, table.groups, strict=True))
+
+
+# The keys of a K by days table's JSON object, of one group in it and of its
+# rules; k_by_days_from_json takes exactly these. A group also names its days,
+# so a table measured in other groups is refused rather than misread
+_K_BY_DAYS_KEYS = ("format", "built_from", "min_pairs", "rules", "all", "groups")
+_K_DAYS_GROUP_KEYS = ("pairs", "events", "measured", "k", "source")
+_K_DAYS_RULE_KEYS = (*_K_DAYS_RULE_TOGGLES, "same_event_ladders")
+
+
+def k_by_days_to_json(table: KByDays) -> dict:
+    """
+    A K by days table as a plain JSON object, which k_by_days_from_json reads back.
+
+    Args:
+        table (KByDays): The table.
+
+    Returns:
+        dict: Its format tag, what it was built from, the fewest pairs, the
+            rules, the k of all pairs and the groups with their days.
+    """
+    def group_json(group: KDaysGroup) -> dict:
+        """
+        One measured k as a JSON object.
+
+        Args:
+            group (KDaysGroup): The group, or all pairs together.
+
+        Returns:
+            dict: Its five values.
+        """
+        return {name: getattr(group, name) for name in _K_DAYS_GROUP_KEYS}
+
+    return {
+        "format": K_BY_DAYS_FORMAT,
+        "built_from": table.built_from,
+        "min_pairs": table.min_pairs,
+        # JSON has no tuples
+        "rules": {name: list(value) if isinstance(value, tuple) else value
+                  for name in _K_DAYS_RULE_KEYS
+                  for value in (getattr(table.rules, name),)},
+        "all": group_json(table.overall),
+        "groups": [{"days": list(days), **group_json(group)}
+                   for days, group in zip(DEADLINE_GAP_GROUPS, table.groups, strict=True)],
+    }
+
+
+def k_by_days_text(table: KByDays) -> str:
+    """
+    A K by days table's one compact JSON text: what its file holds and its digest is taken of.
+
+    Args:
+        table (KByDays): The table.
+
+    Returns:
+        str: ASCII JSON with sorted keys and no spaces.
+    """
+    return json.dumps(k_by_days_to_json(table), sort_keys=True, separators=(",", ":"),
+                      allow_nan=False)
+
+
+def _k_days_group_from_json(value, where: str) -> KDaysGroup:
+    """
+    Read one measured k of a K by days table from its JSON object.
+
+    Args:
+        value: The object, without a group's "days".
+        where (str): Which one it is, for the message.
+
+    Returns:
+        KDaysGroup: The group.
+
+    Raises:
+        ValueError: If a key is missing, unknown or of the wrong kind, or
+            KDaysGroup refuses it. The message starts with `where`.
+    """
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be an object, got {_json_kind(value)}")
+    _exact_keys(value, _K_DAYS_GROUP_KEYS, where)
+    # type() refuses a JSON true or false, which Python counts as a number
+    for name in ("pairs", "events"):
+        if type(value[name]) is not int:
+            raise ValueError(f'{where}: "{name}" must be a whole number, got {value[name]!r}')
+    for name in ("measured", "k"):
+        if type(value[name]) not in (int, float) and not (name == "measured"
+                                                          and value[name] is None):
+            raise ValueError(f'{where}: "{name}" must be a number, got {value[name]!r}')
+    try:
+        return KDaysGroup(**value)
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+
+
+def k_by_days_from_json(obj) -> KByDays:
+    """
+    Read a K by days table from its JSON object, refusing anything k_by_days_to_json would not write.
+
+    Args:
+        obj: What json.loads gave.
+
+    Returns:
+        KByDays: The table.
+
+    Raises:
+        ValueError: If it is not an object of exactly the right keys and
+            kinds, its format or its groups' days are not this version's, or
+            a value breaks a rule of KByDays, KDaysGroup or KDaysRules.
+    """
+    if not isinstance(obj, dict):
+        raise ValueError(f"a K by days table must be an object, got {_json_kind(obj)}")
+    _exact_keys(obj, _K_BY_DAYS_KEYS, "the K by days table")
+    if obj["format"] != K_BY_DAYS_FORMAT:
+        raise ValueError(f'the K by days table\'s "format" must be {K_BY_DAYS_FORMAT!r}, '
+                         f'got {obj["format"]!r}')
+    if type(obj["min_pairs"]) is not int:
+        raise ValueError('the K by days table\'s "min_pairs" must be a whole number, '
+                         f'got {obj["min_pairs"]!r}')
+    rules, groups = obj["rules"], obj["groups"]
+    if not isinstance(rules, dict):
+        raise ValueError(f'the K by days table\'s "rules" must be an object, '
+                         f'got {_json_kind(rules)}')
+    _exact_keys(rules, _K_DAYS_RULE_KEYS, 'the K by days table\'s "rules"')
+    if not isinstance(groups, list) or len(groups) != len(DEADLINE_GAP_GROUPS):
+        raise ValueError(f'the K by days table\'s "groups" must be a list of '
+                         f"{len(DEADLINE_GAP_GROUPS)}, got {_json_kind(groups)}")
+    read = []
+    for days, group in zip(DEADLINE_GAP_GROUPS, groups, strict=True):
+        where = gap_group_label(days)
+        if not isinstance(group, dict) or group.get("days") != list(days):
+            raise ValueError(f'the K by days table\'s "groups" must be those of '
+                             f"{', '.join(map(gap_group_label, DEADLINE_GAP_GROUPS))}, "
+                             f"in that order; {where} is missing or not in its place")
+        read.append(_k_days_group_from_json(
+            {name: value for name, value in group.items() if name != "days"}, where))
+    return KByDays(groups=tuple(read), overall=_k_days_group_from_json(obj["all"], "all pairs"),
+                   min_pairs=obj["min_pairs"], rules=KDaysRules(**rules),
+                   built_from=obj["built_from"])
+
+
+def load_k_by_days_json(text: str) -> KByDays:
+    """
+    Read a K by days table from JSON text, as strictly as load_k_table_json reads the other table.
+
+    Args:
+        text (str): The JSON text.
+
+    Returns:
+        KByDays: The table.
+
+    Raises:
+        ValueError: If the text is not one, is over K_BY_DAYS_MAX_BYTES, is
+            not JSON, gives a key twice, holds NaN or Infinity, or is
+            anything k_by_days_from_json refuses.
+    """
+    if not isinstance(text, str):
+        raise ValueError(f"a K by days table must be given as JSON text, got {type(text).__name__}")
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"the K by days table's text is not valid Unicode ({exc})") from exc
+    if size > K_BY_DAYS_MAX_BYTES:
+        raise ValueError(f"the K by days table's text is {size} bytes, over the "
+                         f"{K_BY_DAYS_MAX_BYTES}-byte limit (K_BY_DAYS_MAX_BYTES)")
+    try:
+        obj = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_no_table_constant)
+    except RecursionError as exc:
+        raise ValueError("the K by days table's text is nested too deeply to read") from exc
+    return k_by_days_from_json(obj)
+
+
+def read_k_by_days_file() -> KByDays | None:
+    """
+    Read the backtest's latest K by days values (K_BY_DAYS_FILE), or None when there are none.
+
+    The backtest page writes them beside itself (dashboard._write_k_by_days).
+    Read as strictly as the per-category k table's file (read_k_table_file).
+
+    Returns:
+        KByDays | None: The table; None when nothing is at the path.
+
+    Raises:
+        ValueError: Something is at the path but cannot be used
+            (_read_table_bytes), or load_k_by_days_json refuses it. The
+            message starts with the file's path.
+    """
+    data = _read_table_bytes(K_BY_DAYS_FILE, K_BY_DAYS_MAX_BYTES, "the K by days table's text",
+                             "K_BY_DAYS_MAX_BYTES")
+    if data is None:
+        return None
     try:
         # A UnicodeDecodeError is a ValueError too
-        return load_k_table_json(data.decode("utf-8"))
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise ValueError(f"{path}: {exc}") from exc
+        return load_k_by_days_json(data.decode("utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{K_BY_DAYS_FILE}: {exc}") from exc
 
 
 # ── Model mode: the pinned model and its chance of paying ─────────────────────
@@ -5979,7 +6689,8 @@ class LiveSettings:
             (default) is off. While it is on, the toggles in
             CATEGORY_K_FIXED_TOGGLES must hold their values there (tier
             floors off, band 0-1, nothing excluded, no minimum price
-            movement, no selling, "Skip if closing within" off), and any
+            movement, no selling, "Skip if closing within" off, K by days
+            off), and any
             other value is refused, naming each; Rebalance, Rebalance until,
             the size cap and the wait after a trade stay free, and k is kept
             but unused while it is on (each pair is sized, added to and
@@ -5991,12 +6702,34 @@ class LiveSettings:
             (default) is off. While it is on, the toggles in
             MODEL_FIXED_TOGGLES must hold their values there (tier floors
             off, band 0-1, no selling, "Skip if closing within" off,
-            per-category k off), and any other value is refused, naming
-            each; the size cap, the four rebalance settings and both
+            per-category k and K by days off), and any other value is
+            refused, naming each; the size cap, the four rebalance settings and both
             exclusions stay free, and k is kept but unused. Anything but a
             ModelPin or None is refused. A saved file that leaves it out
             reads it as off. Every run mode takes model mode, real-money
             runs included.
+        pair_choice (str): "Pair choice", one of PAIR_CHOICES. "widest"
+            (PAIR_CHOICE_WIDEST, the default): the time-series finder keeps
+            each question's widest tradeable pair alone, and the picker
+            buys in order of profit if it wins. "expected"
+            (PAIR_CHOICE_EXPECTED): the finder keeps every tradeable pair
+            of a question, and the picker buys in order of expected monthly
+            return (expected_monthly_return). It moves purchases only: no
+            sale and no trim reads it. Only K by days needs one value of it
+            ("expected"). A saved file that leaves it out reads it as
+            "widest".
+        k_by_days (KByDays | None): K by days: a table of one measured k for
+            each group of days between a pair's two deadlines, which each
+            time-series pair is sized, added to and trimmed at in place of k
+            (pair_interval_discount); None (default) is off. It is refused
+            beside per-category k or a model (one source of a pair's k at a
+            time: each holds it off), without pair_choice "expected" (the
+            widest pair of a question is often one its long group's k
+            refuses), and under other values of the settings its pairs were
+            measured with (KDaysRules.broken_by); every other toggle stays
+            free, and k is kept but unused. A pair whose days cannot be read,
+            or are above every group, has no k: it is not bought, added to or
+            trimmed. A saved file that leaves it out reads it as off.
         origin (str): Where these toggles' defaults were read: the saved defaults
             file with when (and from what) it was saved, or LIVE_DEFAULTS_FROM_CONFIG
             for toggles built from this module's constants (the default).
@@ -6009,7 +6742,8 @@ class LiveSettings:
             (_check_category_names); if a tied tag has a blank half or
             names "any" as its tag (_check_tied_tags); or if per-category k
             or model mode is on while a toggle it holds fixed has another
-            value.
+            value (K by days on is one); or if K by days is on with the
+            widest gap, or under rules it was not measured with.
     """
     tier_floors: bool
     spread_band: tuple[float, float]
@@ -6026,6 +6760,8 @@ class LiveSettings:
     buy_min_days_to_close: int | None = None
     category_k: KTable | None = None
     model: ModelPin | None = None
+    pair_choice: str = PAIR_CHOICE_WIDEST
+    k_by_days: KByDays | None = None
     origin: str = field(default=LIVE_DEFAULTS_FROM_CONFIG, compare=False)
 
     def __post_init__(self) -> None:
@@ -6145,6 +6881,25 @@ class LiveSettings:
                 raise ValueError("model mode needs " + ", ".join(
                     f"{n} {v!r}" for n, v in MODEL_FIXED_TOGGLES.items())
                     + f"; got {', '.join(wrong)}")
+        # isinstance first: a JSON list or object is refused here by name
+        if not isinstance(self.pair_choice, str) or self.pair_choice not in PAIR_CHOICES:
+            raise ValueError(f"pair_choice must be {' or '.join(map(repr, PAIR_CHOICES))}, "
+                             f"got {self.pair_choice!r}")
+        if self.k_by_days is not None:
+            # type() refuses a test double built to pass for a table
+            if type(self.k_by_days) is not KByDays:
+                raise ValueError("k_by_days must be a K by days table or None, "
+                                 f"got {self.k_by_days!r}")
+            # Beside per-category k or a model it is refused above: both hold it off
+            if self.pair_choice != PAIR_CHOICE_EXPECTED:
+                raise ValueError(f"K by days needs pair_choice {PAIR_CHOICE_EXPECTED!r}, "
+                                 f"got {self.pair_choice!r}")
+            # A measured k holds only for the kind of pair it was measured on
+            # (read after the checks above, so each value is in its normal form)
+            broken = self.k_by_days.rules.broken_by(self)
+            if broken:
+                raise ValueError("K by days was measured under other rules: "
+                                 + "; ".join(broken))
         # One printable line: no newline, control, zero-width or text-direction
         # character, so it prints on one log line and cannot pass for other
         # text. Printable is not HTML-safe: a web page must still escape it
@@ -6153,13 +6908,14 @@ class LiveSettings:
             raise ValueError(f"origin must be a printable description, got {self.origin!r}")
 
 
-# The fifteen toggles by field name: every LiveSettings field except origin
+# The seventeen toggles by field name: every LiveSettings field except origin,
+# the one that is not compared
 LIVE_TOGGLE_FIELDS = tuple(f.name for f in fields(LiveSettings) if f.compare)
 
 
 def live_toggle_values(toggles: LiveSettings) -> dict:
     """
-    Each live toggle's value in a form JSON can hold: a k table as k_table_to_json, a model pin as model_pin_to_json, a tuple as a list.
+    Each live toggle's value in a form JSON can hold: a table of k or a model pin as its own JSON object, a tuple as a list.
 
     save_live_defaults writes these into live_defaults.json, and the defaults
     server hashes them (defaults_server._fingerprint) to tell whether the saved
@@ -6176,6 +6932,7 @@ def live_toggle_values(toggles: LiveSettings) -> dict:
         dict: Every name in LIVE_TOGGLE_FIELDS, in that order, mapped to its
             value: the per-category k table (category_k) as k_table_to_json's
             object, the model pin (model) as model_pin_to_json's object, the
+            K by days table (k_by_days) as k_by_days_to_json's object, the
             spread band and any excluded names as lists, and every other
             value as LiveSettings holds it.
     """
@@ -6186,6 +6943,8 @@ def live_toggle_values(toggles: LiveSettings) -> dict:
             value = k_table_to_json(value)
         elif isinstance(value, ModelPin):
             value = model_pin_to_json(value)
+        elif isinstance(value, KByDays):
+            value = k_by_days_to_json(value)
         elif isinstance(value, tuple):
             # JSON has no tuples
             value = list(value)
@@ -6194,14 +6953,17 @@ def live_toggle_values(toggles: LiveSettings) -> dict:
 
 
 # Toggles a saved file may leave out. A missing one reads as its LiveSettings
-# default (all off, whatever config.py ships), since nobody confirmed a value
-# for it in that file, except a toggle in _UNSAVED_TOGGLE_VALUES.
+# default (all off, or for pair_choice the widest gap, whatever config.py
+# ships), since nobody confirmed a value for it in that file, except a toggle
+# in _UNSAVED_TOGGLE_VALUES.
 # save_live_defaults leaves one out while it is at its default, except those.
-# So a file saved with per-category k off (category_k), or with model mode off
-# (model), holds no key for it
+# So a file saved with per-category k off (category_k), with model mode off
+# (model), at the widest gap (pair_choice) or with K by days off (k_by_days)
+# holds no key for it
 _OPTIONAL_TOGGLES = ("rebalance", "min_price_move", "rebalance_min_days_to_maturity",
                      "rebalance_wait_days", "sell_at", "sell_min_days",
-                     "buy_min_days_to_close", "category_k", "model")
+                     "buy_min_days_to_close", "category_k", "model", "pair_choice",
+                     "k_by_days")
 # The optional toggles a file that leaves them out reads as something other
 # than off, and what each then reads as: "Skip if closing within" and "Wait
 # after a trade" each read as 7 days in a file saved before the setting
@@ -6405,7 +7167,7 @@ class _RetiredSettings(ValueError):
 
 def live_settings() -> LiveSettings:
     """
-    Return config.py's own fifteen toggle constants as LiveSettings, validated.
+    Return config.py's own seventeen toggle constants as LiveSettings, validated.
 
     Read at call time, so a test that monkeypatches a constant here takes
     effect. It is NOT the live defaults: a live run starts only from the saved
@@ -6416,15 +7178,16 @@ def live_settings() -> LiveSettings:
     k (CATEGORY_K) ships off; a table set there needs the toggles it holds
     fixed (CATEGORY_K_FIXED_TOGGLES) set to match, or LiveSettings refuses it.
     Model mode (MODEL) ships off too, and a pin set there needs the toggles
-    MODEL_FIXED_TOGGLES holds fixed set to match.
+    MODEL_FIXED_TOGGLES holds fixed set to match. So does K by days
+    (K_BY_DAYS), whose table needs the settings it was measured with.
 
     Returns:
         LiveSettings: Built from this module's toggle constants; its origin is
             LIVE_DEFAULTS_FROM_CONFIG.
 
     Raises:
-        ValueError: If any constant is out of range, or CATEGORY_K or MODEL
-            is set while a toggle it holds fixed has another value.
+        ValueError: If any constant is out of range, or CATEGORY_K, MODEL or
+            K_BY_DAYS is set while a toggle it needs at one value has another.
     """
     return LiveSettings(
         tier_floors=TIME_SERIES_TIER_FLOORS,
@@ -6442,6 +7205,8 @@ def live_settings() -> LiveSettings:
         buy_min_days_to_close=BUY_MIN_DAYS_TO_CLOSE,
         category_k=CATEGORY_K,
         model=MODEL,
+        pair_choice=PAIR_CHOICE,
+        k_by_days=K_BY_DAYS,
     )
 
 
@@ -6564,9 +7329,10 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     """
     Turn a saved file's "settings" object into LiveSettings, or refuse it.
 
-    Checks what LiveSettings cannot see in JSON: exactly the fifteen toggle
+    Checks what LiveSettings cannot see in JSON: exactly the seventeen toggle
     names (a toggle in _OPTIONAL_TOGGLES may be left out, and then takes its
-    LiveSettings default, off, except buy_min_days_to_close and
+    LiveSettings default (off, or for pair_choice the widest gap), except
+    buy_min_days_to_close and
     rebalance_wait_days, which a file saved before each existed leaves out
     and which then read as BUY_MIN_DAYS_TO_CLOSE_DEFAULT and
     REBALANCE_WAIT_DAYS_DEFAULT, 7 days each: _UNSAVED_TOGGLE_VALUES), a spread
@@ -6576,10 +7342,12 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     (refused here so the error names the field), and printable filter names.
     A per-category k table (category_k, a JSON object; null or left out is
     off) is read through k_table_from_json, which checks its shape and KTable
-    its values, and a model pin (model, a JSON object; null or left out is
+    its values, a model pin (model, a JSON object; null or left out is
     off) through model_pin_from_obj, which checks its shape and ModelPin its
-    values. LiveSettings then validates every value, the toggles a table or a
-    model holds fixed included.
+    values, and a K by days table (k_by_days, a JSON object; null or left out
+    is off) through k_by_days_from_json, which checks its shape and KByDays
+    its values. LiveSettings then validates every value, the toggles a table
+    or a model holds fixed included.
 
     Args:
         raw: The file's "settings" value, as json.loads returned it.
@@ -6595,8 +7363,10 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     required = set(LIVE_TOGGLE_FIELDS) - set(_OPTIONAL_TOGGLES)
     if not isinstance(raw, dict) or not required <= set(raw) <= set(LIVE_TOGGLE_FIELDS):
         # The optional toggles a missing key does not read as off, by name
-        exceptions = [f"{name}, which reads as {value}"
-                      for name, value in _UNSAVED_TOGGLE_VALUES.items()]
+        missing = {name: _UNSAVED_TOGGLE_VALUES.get(name, _TOGGLE_DEFAULTS[name])
+                   for name in _OPTIONAL_TOGGLES}
+        exceptions = [f"{name}, which reads as {value}" for name, value in missing.items()
+                      if value is not None and value is not False]
         exceptions = ", and ".join([", ".join(exceptions[:-1]), exceptions[-1]]
                                    if len(exceptions) > 1 else exceptions)
         raise ValueError(f'"settings" must hold exactly {", ".join(LIVE_TOGGLE_FIELDS)} '
@@ -6631,6 +7401,12 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
             raw = {**raw, "model": model_pin_from_obj(raw["model"])}
         except ValueError as exc:
             raise ValueError(f'"model": {exc}') from exc
+    # The three values of K by days, with the rules they were measured under
+    if raw.get("k_by_days") is not None:
+        try:
+            raw = {**raw, "k_by_days": k_by_days_from_json(raw["k_by_days"])}
+        except ValueError as exc:
+            raise ValueError(f'"k_by_days": {exc}') from exc
     # A toggle left out by a file saved before it existed reads as the value
     # chosen for such files, not as off
     unsaved = {name: value for name, value in _UNSAVED_TOGGLE_VALUES.items()
@@ -6809,13 +7585,14 @@ def _retired_proposal(raw: dict, origin: str
             key of the new category/tag filter that no version saved beside a
             retired filter key (_RETIRED_FILTER_COMPANIONS: exclude_categories
             or exclude_tags beside categories, exclude_tags beside tags), or a
-            per-category k table (category_k) or a model pin (model), which
+            per-category k table (category_k), a model pin (model) or a K by
+            days table (k_by_days), which
             no version saved beside any retired setting, so it says two
-            things at once (a null category_k is per-category k off, and a
-            null model is model mode off, each read as any saved file reads
-            it).
+            things at once (a null one of the three is that choice off, read
+            as any saved file reads it).
     """
-    # No version that saved a retired setting had per-category k or model mode
+    # No version that saved a retired setting had per-category k, model mode,
+    # Pair choice or K by days
     if raw.get("category_k") is not None:
         raise ValueError("it also holds a per-category k table (category_k), which no "
                          "version saved beside "
@@ -6823,6 +7600,12 @@ def _retired_proposal(raw: dict, origin: str
     if raw.get("model") is not None:
         raise ValueError("it also holds a model pin (model), which no version saved beside "
                          f"{', '.join(name for name in _RETIRED_TOGGLES if name in raw)}")
+    if "pair_choice" in raw:
+        raise ValueError("it also holds pair_choice, which no version saved beside "
+                         f"{', '.join(name for name in _RETIRED_TOGGLES if name in raw)}")
+    if raw.get("k_by_days") is not None:
+        raise ValueError("it also holds a K by days table (k_by_days), which no version saved "
+                         f"beside {', '.join(n for n in _RETIRED_TOGGLES if n in raw)}")
     toggles = {name: value for name, value in raw.items() if name not in _RETIRED_TOGGLES}
     # Two filters at once cannot be read as one: a retired filter key beside
     # a new filter key no version ever saved with it has no reading
@@ -7072,7 +7855,7 @@ def read_saved_live_defaults() -> LiveSettings | None:
     - "format": LIVE_DEFAULTS_FORMAT;
     - "saved_at": UTC, e.g. 2026-09-27T21:05:13Z;
     - "source": a note (live_defaults_source's rules);
-    - "settings": the fifteen toggles by LiveSettings field name. tier_floors is
+    - "settings": the seventeen toggles by LiveSettings field name. tier_floors is
       true/false, spread_band is [floor, ceiling], interval_discount and
       size_cap are numbers (the cap as a fraction),
       exclude_categories is null (none excluded) or a list of names,
@@ -7089,7 +7872,10 @@ def read_saved_live_defaults() -> LiveSettings | None:
       (BUY_MIN_DAYS_TO_CLOSE_DEFAULT). category_k is a per-category k table
       (k_table_to_json's object), or null or left out for off. model is a
       model pin (model_pin_to_json's object: {"kind", "file", "digest"}),
-      or null or left out for off.
+      or null or left out for off. pair_choice is one of PAIR_CHOICES'
+      words; left out it reads as "widest" (PAIR_CHOICE_WIDEST). k_by_days is
+      a K by days table (k_by_days_to_json's object), or null or left out for
+      off.
 
     Refused on top of that: a repeated key, NaN or Infinity, a file over
     LIVE_DEFAULTS_MAX_BYTES, any value LiveSettings rejects, and anything at
@@ -7254,7 +8040,10 @@ def _staged_live_defaults(settings: LiveSettings, source: str) -> tuple[str, Liv
     and must read back equal to settings: LiveSettings takes some values the
     file's rules refuse (a name that is not printable, a filter too long for
     LIVE_DEFAULTS_MAX_BYTES), and such a file must never replace the one in
-    place.
+    place. K by days is also refused when its values were measured with
+    TIME_SERIES_SAME_EVENT_LADDERS set the other way: this one rule is a
+    constant of this file, so it is checked only here, and a change of it
+    stops no scheduled run.
 
     Args:
         settings (LiveSettings): The defaults to save.
@@ -7265,16 +8054,24 @@ def _staged_live_defaults(settings: LiveSettings, source: str) -> tuple[str, Liv
             back as (equal to settings; their origin names the file).
 
     Raises:
-        LiveDefaultsError: source is refused, or settings would make a file
-            read_saved_live_defaults refuses or reads differently.
+        LiveDefaultsError: source is refused, settings would make a file
+            read_saved_live_defaults refuses or reads differently, or K by
+            days was measured with TIME_SERIES_SAME_EVENT_LADDERS set the
+            other way.
     """
     path = LIVE_DEFAULTS_FILE
     try:
         source = live_defaults_source(source)
     except ValueError as exc:
         raise LiveDefaultsError(f"{path}: not saved: {exc}") from exc
-    # JSON has no tuples or tables: the band, any names and a per-category k
-    # table in the form the file holds them
+    days = settings.k_by_days
+    if days is not None and days.rules.same_event_ladders != TIME_SERIES_SAME_EVENT_LADDERS:
+        was, now = (("on", "off") if days.rules.same_event_ladders else ("off", "on"))
+        raise LiveDefaultsError(
+            f"{path}: not saved: K by days was measured with pairs within one event {was}, "
+            f"and they are {now} now (config.TIME_SERIES_SAME_EVENT_LADDERS)")
+    # JSON has no tuples or tables: the band, any names and any table of k in
+    # the form the file holds them
     values = live_toggle_values(settings)
     # An optional toggle is written only when it differs from its default; a
     # read gives a missing one back as that default (_OPTIONAL_TOGGLES). A key
@@ -7337,25 +8134,30 @@ def save_live_defaults(settings: LiveSettings, *, source: str) -> LiveSettings:
     this process id, flushed, and renamed over the file, so a reader at the
     same moment sees the old file or the new one, never part of one. The
     directory is flushed too, so the rename survives a power cut. The file is
-    then read back from disk and must equal settings (the fifteen toggles;
+    then read back from disk and must equal settings (the seventeen toggles;
     origin is not compared). A toggle in _OPTIONAL_TOGGLES is written only
     when it is not at its default, except one in _UNSAVED_TOGGLE_VALUES
     (buy_min_days_to_close, always written, as null for off, since a file
     that leaves it out reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT, 7 days; and
     rebalance_wait_days, always written); if the text ever left that null
     out, the check of the text above would read it back as 7 and refuse the
-    save. So a file with the other seven optional toggles off holds the six
-    required toggles, rebalance_wait_days and buy_min_days_to_close, and one
-    saved with per-category k off holds no category_k key, as one saved
-    with model mode off holds no model key. Only the fifteen
+    save. So a file with the other nine optional toggles at their defaults
+    holds the six required toggles, rebalance_wait_days and
+    buy_min_days_to_close, and one saved with per-category k off holds no
+    category_k key, as one saved with model mode off holds no model key,
+    one saved at the widest gap no pair_choice key and one saved with K by
+    days off no k_by_days key. Only the seventeen
     toggles' names are written, never one of _RETIRED_TOGGLES, so a save
     replaces a file an older version saved with one every live run reads.
-    The version before model mode reads a file saved with it off as this
-    one does, and refuses one that holds a pin (model is an extra key
-    there); so does the version before per-category k, for a table
-    (category_k); versions older still refuse the always-written
-    rebalance_wait_days as an extra key, and those from before same-title
-    pairs were removed also require same_title_size_cap.
+    The version before Pair choice and K by days reads a file saved at the
+    widest gap with K by days off as this one does, and refuses one that names
+    the other choice or holds a K by days table (pair_choice and k_by_days are
+    extra keys there). The version before model mode likewise reads a
+    file saved with both at their defaults and refuses one that holds a pin
+    (model is an extra key there), and so does the version before
+    per-category k, for a table (category_k). Versions older still refuse the
+    always-written rebalance_wait_days as an extra key, and those from before
+    same-title pairs were removed also require same_title_size_cap.
 
     Args:
         settings (LiveSettings): The new defaults.
@@ -7561,7 +8363,7 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
         reverse. A pair whose own k cannot afford one contract pair can
         pass enrichment, and the sizer then skips it; for a new pair, one
         line names its k and where that k came from (strategy.compute_trade,
-        through strategy._log_no_size: "No size fits '<title>' this run at
+        through strategy._log_no_size: "No size fits <pair> this run at
         k ..."), a line a run with per-category k off never logs. And the
         sizer's search (strategy._solve_marginal_size)
         runs over the longer range: on a book whose sizes that pass every
@@ -7577,7 +8379,10 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
         k its model score gives it (model_interval_discount), which is
         always above 0 but has no smallest value known before the pairs are
         scored, so the bound reads k as 0 and the run's cap alone bounds
-        the share (f* < 1 for every pair, as above).
+        the share (f* < 1 for every pair, as above). With K by days on
+        (settings.k_by_days) it reads the smallest of the table's k values
+        (KByDays.smallest_k), for the same reason and with the same three
+        effects as per-category k's smallest.
     any other type (anything but the exact string "time_series"): 0. The
         bot trades time-series pairs only, so no other type is ever sized
         (pair_size_cap caps one at 0 too).
@@ -7600,14 +8405,15 @@ def max_kelly_fraction(pair_type: str, settings: LiveSettings) -> float:
         # The bot trades time-series pairs only: no other type is ever sized
         return 0.0
     # The lowest k any pair of the run is sized at: the run's own, with
-    # per-category k on the smallest its table gives any pair, and in model
+    # per-category k or K by days on the smallest its table gives any pair, and in model
     # mode 0, since a model's k is above 0 but its smallest value is not
     # known before the pairs are scored
     if settings.model is not None:
         k = 0.0
     else:
-        k = (settings.interval_discount if settings.category_k is None
-             else settings.category_k.smallest_k)
+        # LiveSettings lets at most one of the two tables be on
+        table = settings.k_by_days if settings.category_k is None else settings.category_k
+        k = settings.interval_discount if table is None else table.smallest_k
     return min(pair_size_cap(pair_type, settings.size_cap), round(1.0 - k, 12))
 
 
@@ -7867,12 +8673,17 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
 
 
 def pair_interval_discount(settings: LiveSettings, category: str | None,
-                           mid_spread: float | None, model_p=None) -> float | None:
+                           mid_spread: float | None, model_p=None, *,
+                           gap_days: int | None) -> float | None:
     """
     Return the k one time-series pair is sized and trimmed at under the run's settings; None if none.
 
-    The run's k (settings.interval_discount) while per-category k and model
-    mode are off. With per-category k on, the k the run's table gives the
+    The run's k (settings.interval_discount) while per-category k, K by days
+    and model mode are off, whatever the days between the deadlines. With K
+    by days on (settings.k_by_days), the k of the group those days fall in
+    (KByDays.lookup): the group's own, or that of all pairs together; None
+    when the days cannot be read or are above every group. With
+    per-category k on, the k the run's table gives the
     pair's category in the band of its mid spread (KTable.lookup): the
     cell's own k-hat, its band's k, or the overall k; None when the pair has
     no category or no usable mid spread. In model mode (settings.model), the
@@ -7920,12 +8731,20 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
             and in the backtest only a model replay's forecast for the pair
             that day), or None when the pair has no score. Must be None
             while model mode is off.
+        gap_days (int | None): The whole days between the pair's two
+            deadlines, counted as scanner.pair_gap_days counts a pair to buy
+            (scanner.known_gap_days and held_pair_gap_days; in the backtest,
+            the days _find_entry recorded), or None when they cannot be
+            read. Only K by days reads them: with it off they are not looked
+            at, so None changes no k. It has no default, so every caller
+            says what the days are, or that there are none to give.
 
     Returns:
         float | None: The k: in [0, 1] as the run's k (in (0, 1]) or a
             table's cell; in model mode above 0 with no upper limit. None
             with per-category k on and no category or no band for the pair,
-            and in model mode with no score or no usable mid spread.
+            with K by days on and days it has no group for, and in model
+            mode with no score or no usable mid spread.
 
     Raises:
         ValueError: If model_p is not None while model mode is off: a score
@@ -7937,10 +8756,15 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
     if model_p is not None:
         raise ValueError(f"a model's chance (model_p {model_p!r}) was given while model "
                          "mode is off")
-    if settings.category_k is None:
+    if settings.category_k is not None:
+        cell = settings.category_k.lookup(category, mid_spread)
+        return None if cell is None else cell.k
+    if settings.k_by_days is None:
+        # The run's one k, before the days are looked at: with K by days off,
+        # days that cannot be read change nothing
         return settings.interval_discount
-    cell = settings.category_k.lookup(category, mid_spread)
-    return None if cell is None else cell.k
+    group = settings.k_by_days.lookup(gap_days)
+    return None if group is None else group.k
 
 
 def model_chance_text(model_p, mid_spread) -> str | None:
@@ -7973,10 +8797,30 @@ def model_chance_text(model_p, mid_spread) -> str | None:
     return f"p {1.0 - k * mid_spread:.3f} (k {k:.2f} at mid spread {mid_spread:.3f})"
 
 
-def pair_k_text(settings: LiveSettings, category: str | None,
-                mid_spread: float | None, model_p=None) -> str | None:
+def no_days_group_text(gap_days: int | None) -> str:
     """
-    Word the k per-category k or model mode gives a pair, and where that k came from, for a log line.
+    Say why the days between a pair's deadlines give it no k while K by days is on, for a log line.
+
+    The one wording, for a pair not bought or added to (strategy._no_k_text)
+    and a held one not trimmed (seller._trim_one).
+
+    Args:
+        gap_days (int | None): The days KByDays.lookup found no group for;
+            None when they cannot be read.
+
+    Returns:
+        str: E.g. "45 days between its deadlines, more than K by days covers".
+    """
+    if gap_days is None:
+        return "the days between its deadlines cannot be read"
+    return f"{gap_days} days between its deadlines, more than {K_BY_DAYS_LABEL} covers"
+
+
+def pair_k_text(settings: LiveSettings, category: str | None,
+                mid_spread: float | None, model_p=None, *,
+                gap_days: int | None) -> str | None:
+    """
+    Word the k per-category k, K by days or model mode gives a pair, and its source, for a log line.
 
     The one wording of a pair's k and its source, so the lines that name it
     never word it differently: the sizer's line for a new pair no size fits
@@ -7995,6 +8839,8 @@ def pair_k_text(settings: LiveSettings, category: str | None,
         for a category whose cell holds too few candidates or one the table
         has no row for;
       - the overall k: every candidate, for a band that holds none.
+    With K by days on it names the group of days the pair falls in, whose k
+    is the group's own or that of all pairs together.
 
     Args:
         settings (LiveSettings): The run's toggles.
@@ -8003,16 +8849,22 @@ def pair_k_text(settings: LiveSettings, category: str | None,
             (time_series_mid_spread); None when it has none.
         model_p: In model mode, the model's chance the pair pays, as handed
             to pair_interval_discount; None when the pair has no score.
+        gap_days (int | None): The days between the pair's deadlines, as
+            handed to pair_interval_discount; None when they cannot be read.
+            Only K by days' words read them. No default, as there.
 
     Returns:
         str | None: With per-category k on, e.g. "k 0.62 ('Politics' in
             band 0.2-0.4: the cell's own k)", the k to two decimals; None
             when the table gives the pair no k (pair_interval_discount's
-            None). In model mode, e.g. "model Logit 1a2b3c4d: p 0.830 (k
+            None). With K by days on, e.g. "k 0.620 (0-7 days between
+            deadlines: the group's own k)", the k to three decimals (one
+            that is nearly 1 must not read as 1), and None for no k likewise. In
+            model mode, e.g. "model Logit 1a2b3c4d: p 0.830 (k
             1.42 at mid spread 0.120)" (model_chance_text's words), or
             "model Logit 1a2b3c4d: no score" when model_p is None, or "...:
             no usable score (p ... at mid spread ...)" when the score or the
-            mid spread gives no k. None while both are off, so a line of a
+            mid spread gives no k. None while all three are off, so a line of a
             run at its one k names no k and no source.
     """
     if settings.model is not None:
@@ -8025,6 +8877,14 @@ def pair_k_text(settings: LiveSettings, category: str | None,
         if chance is None:
             return f"{label}: no usable score (p {model_p!r} at mid spread {mid_spread!r})"
         return f"{label}: {chance}"
+    if settings.k_by_days is not None:
+        group = settings.k_by_days.lookup(gap_days)
+        if group is None:
+            return None
+        days = next(days for days in DEADLINE_GAP_GROUPS if days[0] <= gap_days <= days[1])
+        source = ("the group's own k" if group.source == "own"
+                  else "the k of all pairs, as the group has too few or none that lost")
+        return f"k {group.k:.3f} ({gap_group_label(days)} between deadlines: {source})"
     if settings.category_k is None:
         return None
     table = settings.category_k
@@ -8050,7 +8910,7 @@ def pair_k_text(settings: LiveSettings, category: str | None,
 def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
                          yes_ask_b: float, no_ask_b: float, *,
                          settings: LiveSettings, category: str | None,
-                         model_p) -> float | None:
+                         model_p, gap_days: int | None) -> float | None:
     """
     Return held_pair_win_prob at the pair's own k, read at these four asks' mid spread.
 
@@ -8067,8 +8927,9 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     there. In model mode the k is the one at which the forecast is the
     model's chance model_p, so it returns that chance (held within
     MODEL_PROBABILITY_BOUNDS, to float rounding), or None when the pair has
-    no score. model_p has no default, so every caller says what score, if
-    any, it trims at.
+    no score. model_p and gap_days have no default, so every caller says
+    what score, if any, it trims at, and how far apart the pair's deadlines
+    are.
 
     Args:
         pair_type (str): The pair's type.
@@ -8083,6 +8944,10 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
             trim's ModelScore.p, once quotes_held passed; a backtest model
             replay's trim, that day's forecast for the pair), or None when
             the pair has no score. Always None while model mode is off.
+        gap_days (int | None): The days between the pair's deadlines, handed
+            on to pair_interval_discount (a live trim's from
+            scanner.held_pair_gap_days, the backtest's from the trade's own
+            deadline_gap_days); None when they cannot be read.
 
     Returns:
         float | None: The chance, in [0, 1]; None when the pair has no k
@@ -8099,7 +8964,7 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     if not all(math.isfinite(quote) for quote in (yes_ask_a, no_ask_a, yes_ask_b, no_ask_b)):
         return None
     spread = time_series_mid_spread(yes_ask_a, no_ask_a, yes_ask_b, no_ask_b)
-    k = pair_interval_discount(settings, category, spread, model_p=model_p)
+    k = pair_interval_discount(settings, category, spread, model_p=model_p, gap_days=gap_days)
     return None if k is None else held_pair_win_prob(
         pair_type, yes_ask_a, no_ask_a, yes_ask_b, no_ask_b, k)
 
@@ -8699,6 +9564,24 @@ def _k_table_text(table: KTable | None) -> str:
             f"k {table.smallest_k:.2f}-{table.largest_k:.2f})")
 
 
+def _k_by_days_text(table: KByDays | None) -> str:
+    """
+    Name the K by days setting on the "Live settings:" line: off, or its name and three values.
+
+    Args:
+        table (KByDays | None): LiveSettings.k_by_days: the table, or None for off.
+
+    Returns:
+        str: "off" for None, else e.g. "on (values 3f9a1c2b5d6e7f80, 0-7 days
+            0.450, 8-15 days 0.900, 16-30 days 0.900)". The digits name the
+            whole table (KByDays.digest), so two measured on other pairs or
+            under other rules print differently even at the same three values.
+    """
+    if table is None:
+        return "off"
+    return f"on (values {table.digest}, {k_by_days_values_text(table)})"
+
+
 def _model_text(pin: ModelPin | None) -> str:
     """
     Name the model mode setting on the "Live settings:" line: off, or the pinned model in short.
@@ -8740,8 +9623,8 @@ def _rebalance_wait_text(days: int) -> str:
 # (label, field, renderer), each exact where a short form would print two
 # values alike. Each renderer words the value alone (live_setting_text words
 # the defaults server's menu choices with it); the note the k row carries
-# while per-category k or model mode is on (_k_unused) is added by the two
-# callers.
+# while per-category k, K by days or model mode is on (_k_unused) is added by
+# the two callers.
 _LIVE_SETTING_FIELDS = (
     ("tier floors", "tier_floors", lambda v: "on" if v else "off"),
     ("spread band", "spread_band", _band_text),
@@ -8759,6 +9642,8 @@ _LIVE_SETTING_FIELDS = (
      lambda v: "off" if v is None else f"{v} days"),
     ("per-category k", "category_k", _k_table_text),
     ("model", "model", _model_text),
+    ("pair choice", "pair_choice", PAIR_CHOICE_LABELS.__getitem__),
+    (K_BY_DAYS_LABEL, "k_by_days", _k_by_days_text),
 )
 
 # What the "Live settings:" line and the comparison of two sets of defaults
@@ -8769,6 +9654,8 @@ _K_UNUSED = "(unused: per-category k on)"
 # The same note while model mode is on: every pair's k then comes from its
 # model score (model_interval_discount)
 _K_UNUSED_MODEL = "(unused: model mode on)"
+# The same note while K by days is on: every pair's k then comes from its three values
+_K_UNUSED_DAYS = f"(unused: {K_BY_DAYS_LABEL} on)"
 
 
 def _k_unused(side: LiveSettings) -> str | None:
@@ -8780,13 +9667,15 @@ def _k_unused(side: LiveSettings) -> str | None:
 
     Returns:
         str | None: _K_UNUSED_MODEL in model mode, _K_UNUSED with per-category
-            k on (the two never hold together: model mode holds per-category
-            k off), None otherwise.
+            k on, _K_UNUSED_DAYS with K by days on (no two of them hold
+            together), None otherwise.
     """
     if side.model is not None:
         return _K_UNUSED_MODEL
     if side.category_k is not None:
         return _K_UNUSED
+    if side.k_by_days is not None:
+        return _K_UNUSED_DAYS
     return None
 
 
@@ -8894,7 +9783,8 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
     k is on, the k field ends with " (unused: per-category k on)" (_K_UNUSED),
     after any mark: every pair's k then comes from the table; in model mode
     it ends with " (unused: model mode on)" (_K_UNUSED_MODEL), as every
-    pair's k then comes from its model score.
+    pair's k then comes from its model score, and with K by days on with
+    " (unused: K by days on)" (_K_UNUSED_DAYS).
 
     Args:
         settings (LiveSettings): The run's toggles.
@@ -8906,7 +9796,8 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
             100% (no cap) | exclude categories none | exclude tags none |
             rebalance yes | min price movement any | rebalance until maturity |
             wait after a trade 7 days | sell at off | min days to maturity any |
-            skip if closing within off | per-category k off | model off",
+            skip if closing within off | per-category k off | model off |
+            pair choice Widest gap | K by days off",
             with " (default: X)" after each field that differs from reference's
             when reference is the saved live defaults (its origin is anything
             but LIVE_DEFAULTS_FROM_CONFIG), " (config: X)" when it was built
@@ -8924,7 +9815,7 @@ def describe_live_settings(settings: LiveSettings, reference: LiveSettings | Non
         note = _k_unused(settings)
         if name == "interval_discount" and note is not None:
             # The run's k stays in the settings, but each pair's k comes from
-            # the table or the model's score
+            # a table or the model's score
             text += f" {note}"
         parts.append(text)
     return " | ".join(parts)
@@ -8939,8 +9830,10 @@ def live_settings_changes(current: LiveSettings | None,
     line's order and words (_LIVE_SETTING_FIELDS), and, like that line's marks,
     a toggle changes when its RAW value differs. As on that line, the k row's
     value on a side with per-category k on ends with " (unused: per-category
-    k on)" (_K_UNUSED), and on a side in model mode with " (unused: model
-    mode on)" (_K_UNUSED_MODEL); whether the row changes still reads k alone.
+    k on)" (_K_UNUSED), on a side in model mode with " (unused: model
+    mode on)" (_K_UNUSED_MODEL), and on a side with K by days on with
+    " (unused: K by days on)" (_K_UNUSED_DAYS); whether the row changes still
+    reads k alone.
 
     Args:
         current (LiveSettings | None): The saved defaults, or None when none are saved.
@@ -8954,7 +9847,7 @@ def live_settings_changes(current: LiveSettings | None,
 
     def words(side: LiveSettings, name: str, render: Callable) -> str:
         """
-        Word one side's value of one toggle, with the k row's note while per-category k or model mode is on.
+        Word one side's value of one toggle, with the k row's note while that k is not used.
 
         Args:
             side (LiveSettings): That side's settings (current or proposed).
@@ -8968,7 +9861,7 @@ def live_settings_changes(current: LiveSettings | None,
         note = _k_unused(side)
         if name == "interval_discount" and note is not None:
             # The side's k stays in its settings, but each pair's k comes
-            # from the table or the model's score
+            # from a table or the model's score
             text += f" {note}"
         return text
 
@@ -8989,14 +9882,14 @@ def live_setting_text(field: str, value: object) -> str:
     The defaults server's trading page words its menus' choices with it, so a
     choice reads exactly as the table under the menus shows it once chosen.
     It words the value alone: the note the line and the table add after the
-    k row while per-category k or model mode is on (_k_unused) belongs to the
+    k row while that k is not used (_k_unused) belongs to the
     settings, not to a value of k.
 
     Args:
         field (str): A LiveSettings toggle's name (one of LIVE_TOGGLE_FIELDS).
         value (object): A value of that toggle, as LiveSettings holds it (None
             for an unset minimum, sell level or days limit, or for per-category
-            k or model mode off).
+            k, K by days or model mode off).
 
     Returns:
         str: The words, e.g. "0-0.5" for a spread band, "10%" for a size cap,
@@ -9038,7 +9931,7 @@ def live_setting_label(field: str) -> str:
 
 def live_settings_argv(settings: LiveSettings) -> list[str]:
     """
-    Spell a run's settings as main.py's toggle flags, all fifteen toggles.
+    Spell a run's settings as main.py's toggle flags, all seventeen toggles.
 
     A program that starts main.py with these flags gets a run that trades
     exactly these settings, whatever the saved live defaults say:
@@ -9057,8 +9950,13 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     its wait after a trade (--rebalance-wait-days=7, always written: the wait
     has no "off"), the sell level and its minimum (--sell-at=85 / --no-sell,
     --sell-min-days=7 / --no-sell-min-days), "Skip if closing within"
-    (--buy-min-days-to-close=7 / --no-buy-min-days-to-close) and per-category
-    k: its table as one argument, --category-k= followed by the table's
+    (--buy-min-days-to-close=7 / --no-buy-min-days-to-close), "Pair choice"
+    (--pair-choice=widest or --pair-choice=expected, always written), K by
+    days: its exact values as one argument, --k-by-days= followed by the
+    table's compact JSON (k_by_days_text, at most K_BY_DAYS_MAX_BYTES, which
+    main.py reads back through load_k_by_days_json as an equal table), or
+    --no-k-by-days; and
+    per-category k: its table as one argument, --category-k= followed by its
     compact JSON (k_table_text, at most K_TABLE_MAX_BYTES, which main.py reads
     back through load_k_table_json as an equal table), or --no-category-k.
     With a table, the run sizes, adds to and trims each pair at its own k
@@ -9077,9 +9975,9 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
             switch, --spread-min, --spread-max, --interval-discount,
             --size-cap, the rebalance switch, its minimum, its days to
             maturity and its wait after a trade, the two sell flags, the
-            skip-if-closing-within flag, the excluded-category flags and the
-            excluded-tag flags, then the per-category k flag and the model
-            flag.
+            skip-if-closing-within flag, the pair-choice flag, the K by days
+            flag, the excluded-category flags and the excluded-tag flags, then
+            the per-category k flag and the model flag.
     """
     argv = ["--tier-floors" if settings.tier_floors else "--no-tier-floors",
             f"--spread-min={settings.spread_band[0]!r}",
@@ -9102,6 +10000,10 @@ def live_settings_argv(settings: LiveSettings) -> list[str]:
     argv += ([f"--buy-min-days-to-close={settings.buy_min_days_to_close}"]
              if settings.buy_min_days_to_close is not None
              else ["--no-buy-min-days-to-close"])
+    argv.append(f"--pair-choice={settings.pair_choice}")
+    # The table as one argument, its compact JSON on one line
+    argv += ([f"--k-by-days={k_by_days_text(settings.k_by_days)}"]
+             if settings.k_by_days is not None else ["--no-k-by-days"])
     argv += ([f"--exclude-category={name}" for name in settings.exclude_categories]
              if settings.exclude_categories is not None else ["--no-exclude-category"])
     argv += ([f"--exclude-tag={name}" for name in settings.exclude_tags]
@@ -9138,7 +10040,8 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
           sizes. With per-category k on, that bound reads the smallest k the
           table gives any pair (KTable.smallest_k) instead of the run's own,
           so it is 0 only when every k the table gives is 1, and the
-          sentence says that instead of naming the run's own k.
+          sentence says that instead of naming the run's own k. K by days'
+          table (KByDays.smallest_k) is read and named the same way.
 
     Rebalancing (rebalance) adds no sentence. Kelly sizes an add-on on the
     held pair's whole position, which stays within max_kelly_fraction of the
@@ -9198,6 +10101,9 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
             # every k the table gives is 1: the sentence names the table
             out.append("every k in the per-category k table is 1.00: time-series Kelly "
                        "cannot be positive, so no time-series trade can size")
+        elif settings.k_by_days is not None:
+            out.append("every k in the K by days table is 1.00: time-series Kelly "
+                       "cannot be positive, so no time-series trade can size")
         else:
             out.append(f"k = {settings.interval_discount!r}: time-series Kelly cannot be "
                        "positive, so no time-series trade can size")
@@ -9208,81 +10114,112 @@ def live_rule_warnings(settings: LiveSettings) -> list[str]:
 _K_RISES_NAMED = 3
 
 
-def _k_cell_rises(current: LiveSettings,
-                  proposed: LiveSettings) -> list[tuple[int, str | None, float, float]]:
+def _k_cell_rises(current: LiveSettings, proposed: LiveSettings) -> list[tuple]:
     """
-    List every cell (one category in one band of mid spread) whose k rises.
+    List every kind of held pair whose k rises from one side's settings to the other's.
 
-    For rebalance_change_warnings when either side has per-category k on. In
-    each of the CATEGORY_K_BAND_COUNT bands it takes every category either
-    side's table names, plus one category neither names (which a table gives
-    its band's k), and reads on each side the k a held pair there is trimmed
-    at (pair_interval_discount, which a live Kelly trim reads through
-    held_pair_kelly_prob), at the mid spread in the middle of the band, so a
-    side with the mode off reads its single k. A pair with no category is
-    left to the caller.
+    For rebalance_change_warnings when either side reads a pair's k from a
+    table. A per-category k table splits pairs by category and band of mid
+    spread, K by days by the days between their deadlines, so a cell here is
+    one of each that either side splits by. The categories are those either
+    side's table names, plus one neither names (which a table gives its
+    band's k); the bands the CATEGORY_K_BAND_COUNT ones; the groups of days
+    DEADLINE_GAP_GROUPS. In each it reads, on both sides, the k a held pair
+    there is trimmed at (pair_interval_discount, which a live Kelly trim
+    reads through held_pair_kelly_prob), at the mid spread in the middle of
+    the band and the first day of the group, so a side with no table reads
+    its single k. A pair one side gives no k is left to the caller.
 
     Args:
         current (LiveSettings): The settings in force.
         proposed (LiveSettings): The run's settings, or what a save would write.
 
     Returns:
-        list[tuple[int, str | None, float, float]]: (band, category, k before,
-            k after) for each cell whose k is higher after, the category None
-            for the one neither table names; the largest rise first, then by
-            band, then by name (the unnamed category last).
+        list[tuple]: (days, band, category, k before, k after) for each cell
+            whose k is higher after: days is the group (first, last) or None
+            when neither side reads days; band None when neither side has a
+            per-category k table; category None for the one neither table
+            names. The largest rise first, then by band, by name (the
+            unnamed category last) and by days.
     """
-    names = sorted({name for side in (current, proposed) if side.category_k is not None
-                    for name, _ in side.category_k.cells})
+    sides = (current, proposed)
+    tables = [side.category_k for side in sides if side.category_k is not None]
+    names = sorted({name for table in tables for name, _ in table.cells})
+    bands = range(CATEGORY_K_BAND_COUNT) if tables else (None,)
+    groups = (DEADLINE_GAP_GROUPS if any(side.k_by_days is not None for side in sides)
+              else (None,))
     rises = []
-    for band in range(CATEGORY_K_BAND_COUNT):
+    for band in bands:
         # The middle of the band, far from either edge
-        mid_spread = (band + 0.5) * CATEGORY_K_BAND_WIDTH
+        mid_spread = None if band is None else (band + 0.5) * CATEGORY_K_BAND_WIDTH
         for name in [*names, None]:
             # A table refuses a blank name, so "" is a category neither table
             # names and reads the band's own k
             category = "" if name is None else name
-            before = pair_interval_discount(current, category, mid_spread)
-            after = pair_interval_discount(proposed, category, mid_spread)
-            if before is not None and after is not None and after > before:
-                rises.append((band, name, before, after))
-    rises.sort(key=lambda rise: (rise[2] - rise[3], rise[0], rise[1] is None, rise[1] or ""))
+            for days in groups:
+                # Every day of a group has one k. No days when neither side
+                # reads them: a k by category and band, and the run's k, are
+                # the same however far apart a pair's deadlines are
+                gap_days = None if days is None else days[0]
+                before = pair_interval_discount(current, category, mid_spread, gap_days=gap_days)
+                after = pair_interval_discount(proposed, category, mid_spread, gap_days=gap_days)
+                if before is not None and after is not None and after > before:
+                    rises.append((days, band, name, before, after))
+    rises.sort(key=lambda rise: (rise[3] - rise[4], rise[1] or 0, rise[2] is None, rise[2] or "",
+                                 rise[0] or ()))
     return rises
 
 
-def _k_rises_text(rises: list[tuple[int, str | None, float, float]]) -> str:
+def _k_rises_text(rises: list[tuple]) -> str:
     """
     Word the cells whose k rises, for the sell warning: up to _K_RISES_NAMED and a count.
 
     Each k is written to two decimals, as the "Live settings:" line writes a
-    table's range, unless the two of one cell would then print alike; both
-    are then written exactly (_exact_number).
+    per-category k table's range, or to three where K by days is read, as
+    that line writes its values, unless the two of one cell would then print
+    alike; both are then written exactly (_exact_number).
 
     Args:
-        rises (list[tuple[int, str | None, float, float]]): _k_cell_rises'
-            list, not empty.
+        rises (list[tuple]): _k_cell_rises' list, not empty.
 
     Returns:
         str: E.g. "k rises in 4 cells of a category and a band of mid spread
             ('Politics' in band 0.2-0.4 from 0.30 to 0.80, 'Sports' in band
             0-0.2 from 0.75 to 0.80, any other category in band 0-0.2 from
             0.75 to 0.80 and 1 more), which lowers a time-series pair's
-            chance of paying in those cells".
+            chance of paying in those cells"; with K by days on either side
+            and no per-category k table, "k rises by the days between a
+            pair's deadlines (0-7 days from 0.450 to 0.800), which lowers
+            those time-series pairs' chance of paying".
     """
+    # Neither side has a per-category k table: the groups of days alone
+    only_days = rises[0][1] is None
     named = []
-    for band, name, before, after in rises[:_K_RISES_NAMED]:
-        old, new = f"{before:.2f}", f"{after:.2f}"
+    for days, band, name, before, after in rises[:_K_RISES_NAMED]:
+        places = 2 if days is None else 3
+        old, new = f"{before:.{places}f}", f"{after:.{places}f}"
         if old == new:
             old, new = _exact_number(before), _exact_number(after)
-        # A name is quoted, so one holding "and" or a comma still reads as one name
-        who = "any other category" if name is None else repr(name)
-        named.append(f"{who} in {_k_band_text(band)} from {old} to {new}")
+        if only_days:
+            where = gap_group_label(days)
+        else:
+            # A name is quoted, so one holding "and" or a comma still reads as one name
+            who = "any other category" if name is None else repr(name)
+            where = f"{who} in {_k_band_text(band)}"
+            if days is not None:
+                where += f" at {gap_group_label(days)}"
+        named.append(f"{where} from {old} to {new}")
     if len(rises) > _K_RISES_NAMED:
         named.append(f"{len(rises) - _K_RISES_NAMED} more")
     listed = named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"
+    if only_days:
+        return (f"k rises by the days between a pair's deadlines ({listed}), which lowers "
+                "those time-series pairs' chance of paying")
+    kinds = ("a category and a band of mid spread" if rises[0][0] is None
+             else "a category, a band of mid spread and a group of days between deadlines")
     cells, where = (("1 cell", "that cell") if len(rises) == 1
                     else (f"{len(rises)} cells", "those cells"))
-    return (f"k rises in {cells} of a category and a band of mid spread ({listed}), which "
+    return (f"k rises in {cells} of {kinds} ({listed}), which "
             f"lowers a time-series pair's chance of paying in {where}")
 
 
@@ -9309,19 +10246,24 @@ def rebalance_change_warnings(current: LiveSettings,
 
     A live Kelly trim reads the k a held pair is trimmed at
     (pair_interval_discount, in seller._trim_one through
-    held_pair_kelly_prob): the run's own k while per-category k is off, so
+    held_pair_kelly_prob): the run's own k while per-category k and K by
+    days are off, so
     a higher one is named only when neither side has a table. With
-    per-category k on either side, the k a held pair is trimmed at is
+    either on for either side, the k a held pair is trimmed at is
     compared cell by cell instead (_k_cell_rises): every category either
-    table names and one neither names, in each band of mid spread, a side
-    with the mode off reading its single k there. A held pair whose series
-    Kalshi's category listing lacks is never trimmed with the mode on and is
-    trimmed at the single k with it off, so turning the mode off is named
+    table names and one neither names, in each band of mid spread, and each
+    group of days between deadlines, a side
+    with both off reading its single k there. A held pair whose series
+    Kalshi's category listing lacks is never trimmed with per-category k on
+    and can be with it off, so turning it off is named
     for those pairs whatever the cells hold: this function cannot see which
-    pairs are held. An identical table never warns by itself, at any single
-    k: with the mode on, the run's own k is kept but unused (a lower cap or
+    pairs are held. Turning K by days off is named the same way for the
+    pairs it gives no k: those whose days between deadlines cannot be read
+    or are over the last group. An identical table never warns by itself, at
+    any single
+    k: with one on, the run's own k is kept but unused (a lower cap or
     a shorter wait beside it is still named, since both still apply). The
-    cells and the pairs with no category each hold commas of their own, so
+    cells and the pairs with no k before each hold commas of their own, so
     each follows the changes before it after ", and ".
 
     In model mode a held pair is trimmed at the pinned model's chance of
@@ -9330,10 +10272,11 @@ def rebalance_change_warnings(current: LiveSettings,
     nothing to a model. Instead, one sentence of its own names the move:
     turning model mode on (the next run trims each held pair to the model's
     chance, which can sell part or all of the pairs bought at the fixed k,
-    or at per-category k when the current settings hold a table, and lone
+    or at per-category k or K by days when the current settings have it on,
+    and lone
     legs are no longer trimmed), turning it off (held pairs are trimmed at
-    k again, or at their category's k when the proposed settings hold a
-    table, which can sell positions the model sized), or a change of model
+    k again, or at the k the proposed settings' table gives each,
+    which can sell positions the model sized), or a change of model
     (every held pair is re-priced at the new model's chance). A lower cap or
     a shorter wait is still named in the first sentence, as both still
     apply.
@@ -9367,17 +10310,21 @@ def rebalance_change_warnings(current: LiveSettings,
         # chance there, so no k or table is compared
         if current.model is None:
             # The k the held pairs were sized at: the run's one k, or its table's
-            bought = "the fixed k" if current.category_k is None else "per-category k"
+            bought = ("per-category k" if current.category_k is not None
+                      else K_BY_DAYS_LABEL if current.k_by_days is not None
+                      else "the fixed k")
             model_changes.append(
                 "with Rebalance yes, turning model mode on makes the next run trim each held "
                 "pair to the model's chance of paying, which can sell part or all of the pairs "
                 f"bought at {bought}; lone legs (the later market of a pair whose earlier "
                 "market has paid out) are no longer trimmed")
         elif proposed.model is None:
-            # The k the held pairs are trimmed at next: the run's one k, or the
-            # cell the proposed table gives each pair's category
-            at = ("k again" if proposed.category_k is None
-                  else "the k the per-category k table gives its category")
+            # The k the held pairs are trimmed at next: the run's one k, or
+            # the one the proposed table gives each pair
+            at = ("the k the per-category k table gives its category"
+                  if proposed.category_k is not None
+                  else "the k K by days gives the days between its deadlines"
+                  if proposed.k_by_days is not None else "k again")
             model_changes.append(
                 f"with Rebalance yes, turning model mode off trims each held pair at {at}, "
                 "which can sell positions the model sized")
@@ -9385,7 +10332,8 @@ def rebalance_change_warnings(current: LiveSettings,
             model_changes.append(
                 "with Rebalance yes, a change of model re-prices every held pair at the new "
                 "model's chance of paying, which can sell part or all of them")
-    elif current.category_k is None and proposed.category_k is None:
+    elif all(side.category_k is None and side.k_by_days is None
+             for side in (current, proposed)):
         # The run's own k, which every live Kelly trim reads while neither side
         # has a table (pair_interval_discount)
         if proposed.interval_discount > current.interval_discount:
@@ -9398,16 +10346,22 @@ def rebalance_change_warnings(current: LiveSettings,
         rises = _k_cell_rises(current, proposed)
         if rises:
             table_changes.append(_k_rises_text(rises))
-        # A pair with no category: pair_interval_discount gives it no k on a
-        # side with a table (so it is never trimmed there) and the run's k on
-        # a side without, so only a move to a side without one is named (any
-        # band reads alike)
-        mid_spread = 0.5 * CATEGORY_K_BAND_WIDTH
-        if (pair_interval_discount(current, None, mid_spread) is None
-                and pair_interval_discount(proposed, None, mid_spread) is not None):
+        # A pair with no category has no k on a side with a per-category k
+        # table, so it is never trimmed there, and one whose days K by days
+        # has no group for has none on a side with K by days: only a move that
+        # turns that table off can give it one
+        if current.category_k is not None and proposed.category_k is None:
+            at = (f"k {_exact_number(proposed.interval_discount)}" if proposed.k_by_days is None
+                  else "the k K by days gives the days between their deadlines")
             table_changes.append("pairs whose series Kalshi's category listing lacks, never "
-                                 "trimmed with per-category k on, can be trimmed at k "
-                                 f"{_exact_number(proposed.interval_discount)}")
+                                 f"trimmed with per-category k on, can be trimmed at {at}")
+        if current.k_by_days is not None and proposed.k_by_days is None:
+            at = (f"k {_exact_number(proposed.interval_discount)}" if proposed.category_k is None
+                  else "the k the per-category k table gives their category")
+            table_changes.append(
+                "pairs whose days between deadlines cannot be read or are over "
+                f"{DEADLINE_GAP_GROUPS[-1][1]}, and lone legs whose partner closed away from "
+                f"its deadline, never trimmed with {K_BY_DAYS_LABEL} on, can be trimmed at {at}")
     # The wait after a trade applies with a table as without one
     if proposed.rebalance_wait_days < current.rebalance_wait_days:
         changes.append("the wait after a trade goes from "
@@ -9416,7 +10370,7 @@ def rebalance_change_warnings(current: LiveSettings,
                        "can be sold down sooner after its last trade")
     if not changes and not table_changes:
         return model_changes
-    # Each table change holds commas of its own: a comma before its "and"
+    # Each table change can hold commas of its own: a comma before its "and"
     # marks where it starts
     parts = ([" and ".join(changes)] if changes else []) + table_changes
     named = ", and ".join(parts)

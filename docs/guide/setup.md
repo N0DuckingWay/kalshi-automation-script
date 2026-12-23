@@ -86,6 +86,9 @@ falls back to `kalshi_private_key.pem` when it's absent.
                                     run without them removes it, a `--dashboard-only` rebuild never
                                     does, so it can leave an earlier run's file beside a page that
                                     shows another table or none; no live run reads it)
+  k_by_days.json                  ← K by days' measured values, written beside the page (gitignored;
+                                    a full run that measures none removes it; the Trading tab offers
+                                    them, and no live run reads it)
   backtest_sweep.pkl.gz           ← What the last full backtest run handed the dashboard
                                     (gitignored; replaced by every run): `--dashboard-only`
                                     rebuilds the page from it

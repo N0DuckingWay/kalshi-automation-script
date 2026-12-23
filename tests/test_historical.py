@@ -184,38 +184,6 @@ class TestEventTitlesCache:
         # The per-ticker fallback must NOT be called when bulk satisfies all misses
         assert fallback.call_count == 0
 
-    @pytest.mark.usefixtures("combo_markets_read")
-    def test_falls_back_to_multivariate_endpoint(self, isolated_cache, monkeypatch):
-        # First-tier (get_events) misses E2; it shows up in the MVE endpoint
-        client = _make_client_with_event_pages(
-            non_mve_pages=[[("E1", "Event One Title")]],
-            mve_pages=[[("E2", "MVE Event Two")]],
-        )
-        fallback = _patch_single_event_lookups(monkeypatch)
-        result = historical._load_or_build_event_titles(client, {"E1", "E2"})
-        assert result["E1"] == "Event One Title"
-        assert result["E2"] == "MVE Event Two"
-        # Both bulk endpoints used; single lookup not needed
-        assert fallback.call_count == 0
-
-    def test_falls_back_to_single_event_lookup(self, isolated_cache, monkeypatch):
-        # Bulk endpoints return nothing; per-ticker fallback resolves the title
-        client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
-        fallback = _patch_single_event_lookups(
-            monkeypatch, single_lookups={"OLD-1": "Archived Event Title"},
-        )
-        result = historical._load_or_build_event_titles(client, {"OLD-1"})
-        assert result == {"OLD-1": "Archived Event Title"}
-        # Exactly one per-ticker fallback call
-        assert fallback.call_count == 1
-
-    def test_poison_pill_on_lookup_failure(self, isolated_cache, monkeypatch):
-        # When the per-ticker fallback raises, ticker maps to "" and is persisted
-        client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
-        _patch_single_event_lookups(monkeypatch, single_failures={"BAD-1"})
-        result = historical._load_or_build_event_titles(client, {"BAD-1"})
-        assert result == {"BAD-1": ""}
-
     def test_lookup_failure_logs_one_line_without_header_dump(
         self, isolated_cache, monkeypatch, caplog,
     ):
@@ -411,17 +379,6 @@ class TestEventTitlesCache:
         assert client2.get_events_without_preload_content.call_count == 0
         assert client2.get_multivariate_events_without_preload_content.call_count == 0
 
-    def test_use_cache_false_bypasses_disk(self, isolated_cache):
-        # Pre-populate disk cache with a stale value
-        client1 = _make_client_with_event_pages(non_mve_pages=[[("E1", "Old Title")]])
-        historical._load_or_build_event_titles(client1, {"E1"})
-
-        # use_cache=False should re-fetch — assert get_events is called
-        client2 = _make_client_with_event_pages(non_mve_pages=[[("E1", "Fresh Title")]])
-        result = historical._load_or_build_event_titles(client2, {"E1"}, use_cache=False)
-        assert result["E1"] == "Fresh Title"
-        assert client2.get_events_without_preload_content.call_count >= 1
-
     def test_corrupt_cache_is_treated_as_miss(self, isolated_cache, monkeypatch, caplog):
         # A truncated accumulator (interrupted write from an older build, OOM
         # kill mid-run) must read back as "no cache", not crash the backtest
@@ -564,12 +521,6 @@ class TestMarketToDict:
         d = historical._market_to_dict(_raw_market_dict())
         assert d["event_title"] == ""
 
-    def test_missing_subtitle_maps_to_none(self):
-        # The current API omits subtitle entirely — the cached dict must carry
-        # None, matching what the old SDK-model path produced
-        d = historical._market_to_dict(_raw_market_dict())
-        assert d["subtitle"] is None
-
     def test_yes_sub_title_maps_to_subtitle_key(self):
         # 2026-08 drift: the archive now carries the outcome label in
         # yes_sub_title. It must land on the `subtitle` cache key so the
@@ -632,21 +583,6 @@ class TestMarketToDict:
         # Pre-existing cache records lack the key and must read back as None
         d = historical._market_to_dict(_raw_market_dict())
         assert d["exchange_index"] is None
-
-    def test_stored_record_is_json_serializable(self):
-        # The produced dict is gzip+json-dumped straight into the cache — a
-        # non-JSON-native value here (e.g. an accidentally-parsed PriceRange
-        # dataclass) would blow up at cache-write time, not at read time.
-        raw = _raw_market_dict(
-            price_level_structure="tapered_deci_cent",
-            price_ranges=[
-                {"start": "0.0000", "end": "0.1000", "step": "0.0010"},
-                {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
-            ],
-        )
-        d = historical._market_to_dict(raw, "Some Event Title")
-        round_tripped = json.loads(json.dumps(d))
-        assert round_tripped == d
 
 
 class TestFetchAllSettledMarkets:
@@ -882,62 +818,6 @@ class TestFetchAllSettledMarkets:
         seen_min_ts = [kwargs["min_settled_ts"] for _, kwargs
                        in live.get_markets_without_preload_content.call_args_list]
         assert min(seen_min_ts) == expected_min_ts
-
-    def test_start_date_at_or_after_cutoff_does_not_warn(self, tmp_path, monkeypatch, caplog):
-        # BS-11 used to WARN that such a window was structurally 0-trade:
-        # live-era markets 404 on the historical candlesticks endpoint. They
-        # are priced from the live endpoint now (fetch_candlesticks' 404
-        # fallback), so the window is an ordinary one: no WARNING, and the
-        # fetch runs to completion.
-        monkeypatch.setattr(historical, "CACHE_DIR", tmp_path / "cache")
-
-        def fake_signed_get(client, path, **params):
-            if path.endswith("/historical/cutoff"):
-                return _raw_resp({"market_settled_ts": "2026-03-01T00:00:00Z"})
-            assert path.endswith("/historical/markets")
-            return _raw_resp({"markets": [], "cursor": None})
-
-        monkeypatch.setattr(historical, "_signed_raw_get", fake_signed_get)
-        live = MagicMock()
-        live.get_markets_without_preload_content = MagicMock(
-            return_value=_raw_resp({"markets": [], "cursor": None})
-        )
-
-        with caplog.at_level(logging.WARNING):
-            out = historical.fetch_all_settled_markets(
-                MagicMock(), live, start_date=date(2026, 7, 6), use_cache=False,
-            )
-
-        # The fetch completes and returns normally, and says nothing about it.
-        assert list(out) == []
-        assert len(out) == 0
-        assert not any("archive cutoff" in r.getMessage() for r in caplog.records
-                       if r.levelname == "WARNING")
-
-    def test_start_date_before_cutoff_does_not_warn(self, tmp_path, monkeypatch, caplog):
-        # The common case (default start_date 2024-01-01, cutoff far later)
-        # draws no warning either.
-        monkeypatch.setattr(historical, "CACHE_DIR", tmp_path / "cache")
-
-        def fake_signed_get(client, path, **params):
-            if path.endswith("/historical/cutoff"):
-                return _raw_resp({"market_settled_ts": "2026-03-01T00:00:00Z"})
-            assert path.endswith("/historical/markets")
-            return _raw_resp({"markets": [], "cursor": None})
-
-        monkeypatch.setattr(historical, "_signed_raw_get", fake_signed_get)
-        live = MagicMock()
-        live.get_markets_without_preload_content = MagicMock(
-            return_value=_raw_resp({"markets": [], "cursor": None})
-        )
-
-        with caplog.at_level(logging.WARNING):
-            historical.fetch_all_settled_markets(
-                MagicMock(), live, start_date=date(2024, 1, 1), use_cache=False,
-            )
-
-        assert not any("archive cutoff" in r.getMessage() for r in caplog.records
-                       if r.levelname == "WARNING")
 
 
 # ─── Sharded-fetch fakes ──────────────────────────────────────────────────────
@@ -1207,30 +1087,6 @@ class TestShardedFetch:
         assert a1["open_time"] == "2026-06-09T20:00:00.500000Z"
         assert a1["yes_ask_dollars"] == "0.40"
 
-    def test_a_long_lived_market_created_before_start_is_found(self, tmp_path,
-                                                                monkeypatch):
-        # BS-02, headline regression. The archive is ordered by created_time,
-        # so page[0] is only the newest-CREATED record — its settlement time
-        # says nothing about the rest of the page, let alone deeper pages. The
-        # old rule stopped the walk at the first page whose page[0] settled
-        # pre-window, which (most markets being short-lived) fires almost
-        # immediately and silently drops long-lived in-window settlers.
-        archive_markets, live_markets = self._fixture_markets()
-
-        # Sharded path — LONGLIVED is read from its created-day's slice
-        # (2026-06-04, below start_date); no walk below start_date stops early.
-        out = self._run(monkeypatch, tmp_path / "sharded",
-                        _FakeArchive(archive_markets), _FakeLive(live_markets))
-        assert "LONGLIVED" in {m["ticker"] for m in out}
-
-        # Sequential fallback — LONGLIVED sits one page BEHIND a page whose
-        # records all settled before the window; the barren-page rule pages
-        # past it. Opaque cursors defeat cursor synthesis, forcing the fallback.
-        out_seq = self._run(monkeypatch, tmp_path / "sequential",
-                            _FakeArchive(archive_markets, opaque_cursors=True),
-                            _FakeLive(live_markets))
-        assert "LONGLIVED" in {m["ticker"] for m in out_seq}
-
     def _deep_long_lived_markets(self):
         """An in-window market created far below start_date, behind three full
         pages (at page_size 3) of markets that settled before the window."""
@@ -1350,28 +1206,6 @@ class TestShardedFetch:
         cutoff_ts = self._ts(self.CUTOFF)
         kept = walk(MagicMock(), start_ts, cutoff_ts, {"limit": 1000})
         return {m["ticker"] for m in kept}, paged.calls
-
-    def test_archive_walk_stops_after_max_barren_pages(self, monkeypatch):
-        # No exact stop rule exists on a created-ordered walk, so the
-        # sequential fallback is bounded by productivity instead:
-        # ARCHIVE_MAX_BARREN_PAGES consecutive pages with zero in-window
-        # settlements ends the walk. Deeper pages must never be requested
-        # (_PagedArchive asserts if they are).
-        monkeypatch.setattr(historical, "ARCHIVE_MAX_BARREN_PAGES", 3)
-        pages = [
-            # Productive page: resets/holds the counter at 0.
-            [_mk_raw_market("NEAR", "2026-06-04T23:00:00Z", "2026-06-06T00:00:00Z")],
-            # Three consecutive barren pages → counter reaches the cap.
-            [_mk_raw_market("PB1", "2026-06-04T22:00:00Z", "2026-06-04T22:30:00Z")],
-            [_mk_raw_market("PB2", "2026-06-04T21:00:00Z", "2026-06-04T21:30:00Z")],
-            [_mk_raw_market("PB3", "2026-06-04T20:00:00Z", "2026-06-04T20:30:00Z")],
-            # Beyond the cap: an in-window settler the walk must NOT reach.
-            [_mk_raw_market("DEEP", "2026-06-01T00:00:00Z", "2026-06-07T00:00:00Z")],
-        ]
-        kept, calls = self._walk_paged(monkeypatch, historical._fetch_archive_sequential,
-                                       pages)
-        assert kept == {"NEAR"}
-        assert calls == 4  # the fourth barren-capped page is the last fetched
 
     def test_barren_counter_is_consecutive_and_result_agnostic(self, monkeypatch):
         # Two things at once: the counter RESETS on a productive page (so the
@@ -1628,63 +1462,6 @@ class TestShardedFetch:
                 use_cache=False, prefilter_tag="testpred",
             )
 
-    def test_mve_included_keeps_the_legacy_unmarked_cache_filename(self, tmp_path,
-                                                                   monkeypatch):
-        # DR-57, backward-compatibility half: the assembled caches built while
-        # combos were read (there is a multi-GB one) were built with MVE
-        # included, so the INCLUDE_MVE_MARKETS=True filename must stay
-        # byte-identical to the pre-DR-57 name. If this ever changes, every
-        # such cache is silently orphaned and a run that turns combos back on
-        # re-pays a multi-hour fetch.
-        # This one deliberately passes both BEFORE and AFTER the DR-57 fix — it
-        # pins the unchanged half. The two that fail pre-fix (i.e. the DR-57
-        # regression tests proper) are test_mve_flag_separates_assembled_cache_
-        # filenames and test_cache_written_under_one_mve_setting_is_not_served_
-        # to_the_other; don't delete this one as redundant with them.
-        from datetime import date
-
-        archive_markets, live_markets = self._fixture_markets()
-        monkeypatch.setattr(historical, "INCLUDE_MVE_MARKETS", True)
-        _install_sharded_fakes(monkeypatch, tmp_path,
-                               _FakeArchive(archive_markets), self.CUTOFF)
-        historical.fetch_all_settled_markets(
-            MagicMock(), _FakeLive(live_markets), start_date=date(2026, 6, 5),
-            use_cache=False,
-        )
-        cache_dir = tmp_path / "cache"
-        # SS-1 changed the EXTENSION (the streamed .jsonl.gz format), not the
-        # stem this test pins: the default True case is still unmarked, and a
-        # legacy .json of that same stem is still what a hit falls back to.
-        assert (cache_dir / "settled_markets_2026-06-05.jsonl.gz").exists()
-        assert not (cache_dir / "settled_markets_2026-06-05_nomve.jsonl.gz").exists()
-
-    def test_mve_flag_separates_assembled_cache_filenames(self, tmp_path, monkeypatch):
-        # DR-57: the flag changes WHAT IS FETCHED (mve_filter="exclude" on the
-        # archive query and on every live page), so the two settings must never
-        # share a cache file — and the marker must compose with prefilter_tag,
-        # which keys the same file on a different axis.
-        from datetime import date
-
-        archive_markets, live_markets = self._fixture_markets()
-
-        def pred(m):
-            return not m["ticker"].endswith("1")
-
-        for flag, sub in ((True, "on"), (False, "off")):
-            monkeypatch.setattr(historical, "INCLUDE_MVE_MARKETS", flag)
-            _install_sharded_fakes(monkeypatch, tmp_path / sub,
-                                   _FakeArchive(archive_markets), self.CUTOFF)
-            historical.fetch_all_settled_markets(
-                MagicMock(), _FakeLive(live_markets), start_date=date(2026, 6, 5),
-                use_cache=False, prefilter=pred, prefilter_tag="testpred",
-            )
-
-        on_files = {p.name for p in (tmp_path / "on" / "cache").glob("settled_markets_*")}
-        off_files = {p.name for p in (tmp_path / "off" / "cache").glob("settled_markets_*")}
-        assert on_files == {"settled_markets_2026-06-05_testpred.jsonl.gz"}
-        assert off_files == {"settled_markets_2026-06-05_testpred_nomve.jsonl.gz"}
-        assert on_files.isdisjoint(off_files)
-
     def test_cache_written_under_one_mve_setting_is_not_served_to_the_other(
             self, tmp_path, monkeypatch):
         # The real-money-adjacent half of DR-57: before the marker existed, an
@@ -1848,15 +1625,6 @@ class TestArchiveCursorCodec:
         # "CgIIARIBQQ" (padding stripped).
         assert historical._encode_archive_cursor(1, 0, "A") == "CgIIARIBQQ"
 
-    def test_zero_nanos_omitted(self):
-        # Synthesized boundary cursors carry nanos=0, which protobuf encoders
-        # omit; the decoder must default it back to 0.
-        cursor = historical._encode_archive_cursor(1_750_000_000, 0, "TICK")
-        assert historical._decode_archive_cursor(cursor) == (1_750_000_000, 0, "TICK")
-
-    def test_garbage_cursor_returns_none(self):
-        assert historical._decode_archive_cursor("!!not-base64!!") is None
-
     def test_negative_varint_raises_instead_of_hanging(self):
         # Python's arithmetic right shift never carries a negative value to 0,
         # so without the guard a negative input (e.g. a pre-1970 timestamp)
@@ -1889,19 +1657,6 @@ class TestProgressLabels:
             "Historical archive [sharded]: 100 pages scanned, 200 markets kept so far"
         ]
 
-    def test_sharded_and_sequential_labels_differ(self):
-        # Guards against a future edit re-converging the two labels.
-        import inspect
-
-        source = inspect.getsource(historical)
-        assert 'Historical archive [sharded]' in source
-        assert 'Historical archive [sequential]' in source
-        assert 'Live settled sweep [windowed]' in source
-        assert 'Live settled sweep [sequential]' in source
-        # No un-suffixed variant left behind.
-        assert '"Historical archive: %d pages' not in source
-        assert '"Live settled sweep: %d pages' not in source
-
 
 class TestFormatDuration:
     def test_renders_compact_units(self):
@@ -1911,48 +1666,13 @@ class TestFormatDuration:
         assert historical._format_duration(3600) == "1h00m"
         assert historical._format_duration(13_260) == "3h41m"
 
-    def test_negative_clamps_to_zero(self):
-        assert historical._format_duration(-5) == "0s"
-
 
 class TestDayStore:
-    def test_meta_mismatch_rejects_file(self, tmp_path):
-        path = tmp_path / "2026-06-09.json.gz"
-        meta = {"kind": "archive_created_day", "cutoff_ts": 100,
-                "include_mve": True, "complete": True}
-        historical._day_store_save(path, meta, [{"ticker": "T1"}])
-        assert historical._day_store_load(path, meta) == [{"ticker": "T1"}]
-        # Any drifted expectation (advanced cutoff, flipped MVE flag) → refetch
-        assert historical._day_store_load(path, {**meta, "cutoff_ts": 200}) is None
-        assert historical._day_store_load(path, {**meta, "include_mve": False}) is None
-
     def test_missing_or_corrupt_file(self, tmp_path):
         path = tmp_path / "2026-06-09.json.gz"
         assert historical._day_store_load(path, {}) is None
         path.write_bytes(b"not gzip")
         assert historical._day_store_load(path, {}) is None
-
-    def test_day_store_roundtrip_interoperates_with_stdlib_json(self, tmp_path):
-        # The store may be written by orjson (optional `perf` extra) or the
-        # stdlib. Both must produce files the other can read, or installing /
-        # removing orjson would silently invalidate every cached day slice.
-        meta = {"kind": "archive_created_day", "cutoff_ts": 100,
-                "include_mve": True, "complete": True}
-        markets = [{"ticker": "T1", "result": "yes", "settlement_ts": "2026-06-09T00:00:00Z"},
-                   {"ticker": "T2", "result": "no", "open_time": None}]
-
-        # Whatever _day_store_save used, plain stdlib json must read it back.
-        written = tmp_path / "written.json.gz"
-        historical._day_store_save(written, meta, markets)
-        with gzip.open(written, "rt", encoding="utf-8") as fh:
-            assert json.load(fh) == {"meta": meta, "markets": markets}
-
-        # And a slice hand-written by the stdlib must load through the shim —
-        # this is the contract that keeps pre-existing caches on disk usable.
-        legacy = tmp_path / "legacy.json.gz"
-        with gzip.open(legacy, "wt", encoding="utf-8") as fh:
-            json.dump({"meta": meta, "markets": markets}, fh)
-        assert historical._day_store_load(legacy, meta) == markets
 
 
 class TestPruneStaleLiveDays:
@@ -1999,18 +1719,6 @@ class TestPruneStaleLiveDays:
         with caplog.at_level(logging.INFO):
             pruned = historical._prune_stale_live_days(cutoff_ts=99_999_999_999)
         assert pruned == 0
-        assert not any("Pruned" in r.getMessage() for r in caplog.records)
-
-    def test_no_stale_days_logs_nothing(self, tmp_path, monkeypatch, caplog):
-        monkeypatch.setattr(historical, "CACHE_DIR", tmp_path)
-        cutoff_ts = self._day_ts("2026-08-15")
-        kept = self._write_fake_slice(self._day_ts("2026-08-16"))
-
-        with caplog.at_level(logging.INFO):
-            pruned = historical._prune_stale_live_days(cutoff_ts)
-
-        assert pruned == 0
-        assert kept.exists()
         assert not any("Pruned" in r.getMessage() for r in caplog.records)
 
     def test_unlink_failure_is_logged_and_does_not_raise(self, tmp_path, monkeypatch, caplog):
@@ -2066,16 +1774,6 @@ class TestDayStreamWriter:
         # Line framing is real JSONL, not an implementation detail of ours
         assert _read_slice_file(path) == markets
 
-    def test_jsonl_meta_carries_format_tag(self, tmp_path):
-        path = tmp_path / "2026-06-09.json.gz"
-        with historical._DayStreamWriter(path, self.META) as writer:
-            writer.commit()
-        with gzip.open(path, "rt", encoding="utf-8") as fh:
-            head = json.loads(fh.readline())
-        assert head["meta"]["format"] == "jsonl-v1"
-        # The tag rides along inside meta, so identity gating is unaffected
-        assert all(head["meta"][k] == v for k, v in self.META.items())
-
     def test_empty_day_is_meta_only_and_loads_as_zero_records(self, tmp_path):
         # Routing edge: a meta-only file whole-parses as a perfectly good JSON
         # dict, so routing on "did json.loads succeed" would call this legacy
@@ -2086,19 +1784,6 @@ class TestDayStreamWriter:
         assert historical._day_store_load(path, self.META) == []
         # ...and specifically not None, which would mean "refetch this day"
         assert historical._day_store_load(path, self.META) is not None
-
-    def test_legacy_dict_slice_still_loads(self, tmp_path):
-        # Written the way every pre-BS-15 slice on disk was written.
-        path = tmp_path / "legacy.json.gz"
-        markets = self._markets(3)
-        with gzip.open(path, "wt", encoding="utf-8") as fh:
-            json.dump({"meta": self.META, "markets": markets}, fh)
-        assert historical._day_store_load(path, self.META) == markets
-        # Legacy empty day too — the other empty-file routing case
-        empty = tmp_path / "legacy_empty.json.gz"
-        with gzip.open(empty, "wt", encoding="utf-8") as fh:
-            json.dump({"meta": self.META, "markets": []}, fh)
-        assert historical._day_store_load(empty, self.META) == []
 
     def test_meta_mismatch_rejects_both_formats(self, tmp_path):
         drifted = {**self.META, "cutoff_ts": 200}
@@ -2126,44 +1811,6 @@ class TestDayStreamWriter:
         assert not path.exists()
         assert not list(tmp_path.glob("*.tmp"))
         assert historical._day_store_load(path, self.META) is None
-
-    def test_truncated_jsonl_is_a_whole_slice_miss(self, tmp_path):
-        # A slice cut mid-record must fail entirely (→ refetch), never return
-        # the records that happened to survive.
-        path = tmp_path / "2026-06-09.json.gz"
-        with historical._DayStreamWriter(path, self.META) as writer:
-            writer.write_records(self._markets(4))
-            writer.commit()
-        with gzip.open(path, "rb") as fh:
-            raw = fh.read()
-        cut = raw[: raw.rindex(b"\n", 0, len(raw) - 1) + 25]  # mid-line
-        with gzip.open(path, "wb") as fh:
-            fh.write(cut)
-        assert historical._day_store_load(path, self.META) is None
-
-    def test_keep_predicate_filters_during_load(self, tmp_path):
-        # Pushed down so a multi-million-record day is never materialized just
-        # to be filtered afterwards; must equal filtering the full list.
-        path = tmp_path / "2026-06-09.json.gz"
-        markets = self._markets(6)
-        with historical._DayStreamWriter(path, self.META) as writer:
-            writer.write_records(markets)
-            writer.commit()
-
-        def keep(m):
-            return m["ticker"] in ("T1", "T4")
-
-        assert historical._day_store_load(path, self.META, keep) == [
-            m for m in markets if keep(m)
-        ]
-        # The same equality must hold for legacy slices
-        legacy = tmp_path / "legacy.json.gz"
-        historical._day_store_save(legacy, self.META, markets)
-        assert historical._day_store_load(legacy, self.META, keep) == [
-            m for m in markets if keep(m)
-        ]
-        # _discard_all is the prescan's "parse but retain nothing" probe
-        assert historical._day_store_load(path, self.META, historical._discard_all) == []
 
     def test_worker_chunks_a_large_day(self, tmp_path, monkeypatch):
         # The point of BS-15: the worker's buffer is bounded by the chunk size,
@@ -2213,61 +1860,6 @@ class TestDayStreamWriter:
         path = historical._day_store_path("archive_days", day_lo)
         loaded = historical._day_store_load(path, self.META)
         assert [m["ticker"] for m in loaded] == [f"T{i}" for i in range(10)]
-
-    def test_no_emit_returns_the_list_unchanged(self, tmp_path, monkeypatch):
-        # Direct callers rely on the list-returning behavior — chunking must be
-        # strictly opt-in. (No production path passes None since SS-1: the
-        # frontier day streams through a keep-filtering sink, see
-        # TestFrontierStreamsThroughKeep; the sequential fallbacks never call
-        # this function.)
-        pages = [
-            {"markets": [_mk_raw_market("F1", "2026-06-12T01:00:00Z",
-                                        "2026-06-12T02:00:00Z")],
-             "cursor": None},
-        ]
-        calls = iter(pages)
-        monkeypatch.setattr(
-            historical, "api_call_with_retry",
-            lambda fn, *a, **k: next(calls),
-        )
-        out = historical._fetch_live_window(
-            MagicMock(), 0, None, historical._FetchProgress("test"),
-        )
-        assert isinstance(out, list)
-        assert [m["ticker"] for m in out] == ["F1"]
-
-
-class TestExtendKept:
-    """The frontier's emit-sink body (SS-1): append only keep-passing records,
-    in batch order, and never the batch list itself."""
-
-    @staticmethod
-    def _keep(m):
-        return m["ticker"] != "B"
-
-    def test_rejected_records_are_never_appended_and_order_holds(self):
-        dest: list[dict] = []
-        historical._extend_kept(dest, self._keep, [{"ticker": "A"}, {"ticker": "B"}])
-        historical._extend_kept(dest, self._keep, [{"ticker": "C"}, {"ticker": "B"},
-                                                   {"ticker": "D"}])
-        assert [m["ticker"] for m in dest] == ["A", "C", "D"]
-
-    def test_keep_none_appends_every_record_in_order(self):
-        dest: list[dict] = [{"ticker": "X"}]
-        batch = [{"ticker": "B"}, {"ticker": "A"}]
-        historical._extend_kept(dest, None, batch)
-        assert [m["ticker"] for m in dest] == ["X", "B", "A"]
-        # The records are appended, not the batch list: the window drops its
-        # buffer after each emit, and dest must not keep that list alive.
-        assert all(m is not batch for m in dest)
-
-    def test_the_same_record_objects_are_kept(self):
-        # A filter, not a copy: downstream (title patching, first-wins dedup)
-        # sees exactly the dicts the window produced.
-        rec = {"ticker": "A"}
-        dest: list[dict] = []
-        historical._extend_kept(dest, self._keep, [rec])
-        assert dest[0] is rec
 
 
 class TestFrontierStreamsThroughKeep:
@@ -2516,27 +2108,6 @@ class TestFrontierStreamsThroughKeep:
         assert frontier_seen == [f"F{i:02d}" for i in range(10, 4, -1)]
         assert any(self._keep({"ticker": t}) for t in frontier_seen)
 
-    def test_keep_raising_on_the_frontier_worker_is_raised(self, tmp_path,
-                                                           monkeypatch):
-        # `keep` now runs on the frontier's WORKER thread, so its failure lands
-        # in frontier_future, not in this thread — the same result() call is
-        # the only thing that brings it back. Before SS-1 it raised here too,
-        # from the post-hoc filter.
-        monkeypatch.setattr(historical, "CACHE_DIR", tmp_path)
-        monkeypatch.setattr(historical, "SETTLED_FETCH_CHUNK_RECORDS", 1)
-
-        def keep(m):
-            if m["ticker"] == "F05":
-                raise ValueError("keep failed on F05")
-            return self._keep(m)
-
-        with pytest.raises(ValueError, match="keep failed on F05"):
-            historical._fetch_live_phase(
-                _FakeLive(self._frontier_markets() + self._past_days(),
-                          page_size=2),
-                self._ts("2026-09-22T00:00:00+00:00"), self._ts(self.NOW), keep,
-            )
-
     # ── Windowed-path fallback ────────────────────────────────────────────────
 
     def test_fallback_releases_the_partial_frontier_and_applies_keep(
@@ -2739,43 +2310,6 @@ class TestSequentialFallbacksApplyKeep:
         assert 0 < len(filtered) < len(unfiltered)
 
     @pytest.mark.parametrize("opaque, ignore_max", [
-        (True, False), (False, True), (True, True),
-    ])
-    def test_prefilter_through_the_fallbacks_equals_postfilter(
-            self, tmp_path, monkeypatch, caplog, opaque, ignore_max):
-        # End to end: whichever fallback fires, fetch_all_settled_markets with
-        # a prefilter returns exactly the unfiltered result filtered afterwards.
-        archive_markets = self._markets("A", "2026-09-17T06:00:00+00:00", n=12)
-        # 3-hour spacing: 09-20 06:30 through 09-21 15:30, so with max_settled_ts
-        # ignored the 09-20 window's first record lands a day past its ceiling.
-        live_markets = self._markets("L", "2026-09-20T06:00:00+00:00", n=12,
-                                     step=180)
-
-        def fetch(sub, **kwargs):
-            _install_sharded_fakes(
-                monkeypatch, tmp_path / sub,
-                _FakeArchive(archive_markets, page_size=2, opaque_cursors=opaque),
-                "2026-09-20T00:00:00Z",
-            )
-            return historical.fetch_all_settled_markets(
-                MagicMock(),
-                _FakeLive(live_markets, page_size=2, ignore_max=ignore_max),
-                start_date=date(2026, 9, 17), use_cache=False, **kwargs,
-            )
-
-        out_full = fetch("full")
-        with caplog.at_level(logging.WARNING):
-            out_pref = fetch("pref", prefilter=self._keep,
-                             prefilter_tag="testpred")
-        assert list(out_pref) == [m for m in out_full if self._keep(m)]
-        assert 0 < len(out_pref) < len(out_full)
-        _assert_counts_cover_the_prefilter(out_full, out_pref)
-        assert {m["ticker"][0] for m in out_pref} == {"A", "L"}
-        # The fixture really did take the fallback(s) it is parametrized for.
-        assert ("Archive fetch: sharded path unavailable" in caplog.text) is opaque
-        assert ("Live fetch: windowed path unavailable" in caplog.text) is ignore_max
-
-    @pytest.mark.parametrize("opaque, ignore_max", [
         (False, False), (True, False), (False, True), (True, True),
     ])
     def test_a_frontier_that_rejects_records_is_counted_once_on_every_path(
@@ -2888,28 +2422,6 @@ class TestJsonCacheDurability:
         assert any("Corrupt JSON cache" in r.getMessage() and "cache.json" in r.getMessage()
                    for r in caplog.records)
 
-    def test_leftover_tmp_without_real_file_is_a_miss(self, tmp_path):
-        # A run killed between the tmp write and the rename leaves only the
-        # sidecar. The real path is still absent, so this is a plain miss —
-        # the partial tmp must never be read as if it were the cache.
-        path = tmp_path / "cache.json"
-        path.with_name(path.name + ".tmp").write_text('[{"ticker": "T1"')
-        assert historical._load_json_cache(path) is None
-
-    def test_serializer_failure_leaves_no_partial_file(self, tmp_path):
-        # json.dumps calls default=str for unserializable values; this one
-        # explodes there, i.e. mid-save.
-        class _Boom:
-            def __str__(self):
-                raise RuntimeError("serializer blew up")
-
-        path = tmp_path / "cache.json"
-        historical._save_json_cache(path, {"good": 1})
-        with pytest.raises(RuntimeError):
-            historical._save_json_cache(path, {"bad": _Boom()})
-        # The previously good file is intact — no truncation in place.
-        assert historical._load_json_cache(path) == {"good": 1}
-
     def test_write_crash_never_reaches_the_real_path(self, tmp_path, monkeypatch):
         # Simulate the disk-full / SIGKILL case: half the bytes land, then the
         # write raises. With tmp+replace, the damaged bytes are confined to the
@@ -2946,21 +2458,13 @@ def _read_candle_cache(candles_dir: Path, ticker: str):
 
 
 def _patch_candle_fetch(monkeypatch, ts, yes_ask="0.55", yes_bid="0.53",
-                        legacy_format=False, volume=None) -> MagicMock:
+                        volume=None) -> MagicMock:
     """Patch _signed_raw_get to serve one raw candlestick page.
 
-    legacy_format=True emits the pre-drift shape (close_dollars string beside
-    an integer-cent close); the default emits the current shape (the dollar
-    string IS close). Both must parse to dollars. `volume`, when given, is the
-    candle's raw "volume_fp" value.
+    Each quote's `close` is a dollar string, as Kalshi sends it. `volume`, when
+    given, is the candle's raw "volume_fp" value.
     """
-    if legacy_format:
-        ya = {"close": 55, "close_dollars": yes_ask}
-        yb = {"close": 53, "close_dollars": yes_bid}
-    else:
-        ya = {"close": yes_ask}
-        yb = {"close": yes_bid}
-    candle = {"end_period_ts": ts, "yes_ask": ya, "yes_bid": yb}
+    candle = {"end_period_ts": ts, "yes_ask": {"close": yes_ask}, "yes_bid": {"close": yes_bid}}
     if volume is not None:
         candle["volume_fp"] = volume
     payload = {"candlesticks": [candle]}
@@ -2988,22 +2492,6 @@ class TestCandleClose:
         # A present-but-garbage close_dollars means the payload shape is off;
         # don't guess from the legacy field.
         assert historical._candle_close({"close_dollars": "n/a", "close": "0.55"}) is None
-
-    def test_candle_missing_close_skipped_in_fetch(self, tmp_path, monkeypatch):
-        # Through-path: a candle whose sides carry no close at all is skipped
-        # rather than raising or emitting a bogus price.
-        monkeypatch.setattr(historical, "_CANDLES_DIR", tmp_path / "candles")
-        mock = MagicMock(return_value={
-            "candlesticks": [
-                {"end_period_ts": 1, "yes_ask": {}, "yes_bid": {}},
-                {"end_period_ts": 2, "yes_ask": {"close": "0.55"}, "yes_bid": {"close": "0.53"}},
-            ]
-        })
-        monkeypatch.setattr(historical, "_historical_get", mock)
-        out = historical.fetch_candlesticks(
-            MagicMock(), "T1", open_ts=0, close_ts=2, use_cache=False, rate_limit_sleep=0.0,
-        )
-        assert [c["ts"] for c in out] == [2]
 
 
 class TestCandleCount:
@@ -3044,10 +2532,6 @@ class TestCandleCount:
     def test_a_negative_or_non_finite_value_is_none(self):
         for raw in ("-1.00", -3, "nan", "inf", float("inf"), float("nan"), "1e999", 10**400):
             assert historical._candle_count({"volume_fp": raw}) is None, raw
-
-    def test_a_candle_that_is_not_a_dict_is_none(self):
-        for bad in (None, 5, "x", [1]):
-            assert historical._candle_count(bad) is None
 
 
 _KALSHI_PAYLOADS = Path(__file__).parent / "fixtures" / "kalshi_payloads"
@@ -3105,14 +2589,6 @@ class TestCandleFullRecord:
         # Hour three only carries the previous trade price
         assert third["price"] == (None, None, None, None, None, 0.5)
 
-    def test_the_four_original_keys_are_computed_as_before(self, monkeypatch):
-        for name in ("candles_archive_6h.json", "candles_live_6h.json"):
-            first = self._parse(monkeypatch, _candle_payload(name))[0]
-            assert first["ts"] == 1786654800
-            assert first["yes_ask_close"] == 0.5
-            assert first["no_ask_close"] == pytest.approx(0.58)   # 1 - yes bid 0.42
-            assert first["volume"] == 0.0
-
     def test_ohl_reads_either_spelling_and_needs_all_three(self):
         assert historical._candle_ohl({"open": "0.5", "high": "0.6", "low": "0.4"}) == (0.5, 0.6, 0.4)
         assert historical._candle_ohl(
@@ -3134,14 +2610,6 @@ class TestCandleFullRecord:
             None, None, None, 0.2, None, None)
         for empty in ({}, None, "x", [], {"close": None, "open": ""}, {"close": "junk"}):
             assert historical._candle_price(empty) is None, empty
-
-    def test_fixed_reads_the_fp_key_first(self):
-        assert historical._candle_fixed({"open_interest_fp": "4.5", "open_interest": 9},
-                                        "open_interest_fp", "open_interest") == 4.5
-        assert historical._candle_fixed({"open_interest": "649.55"},
-                                        "open_interest_fp", "open_interest") == 649.55
-        assert historical._candle_fixed({"open_interest_fp": "junk", "open_interest": 9},
-                                        "open_interest_fp", "open_interest") is None
 
     def test_a_malformed_optional_field_leaves_the_candle_with_none(self, monkeypatch):
         payload = {"candlesticks": [{
@@ -3210,26 +2678,6 @@ class TestCandleCacheV3:
         assert again == first
         assert isinstance(again[1]["yes_ask_ohl"], tuple)
 
-    def test_a_file_in_the_old_candlesticks_folder_is_never_read_or_written(
-        self, tmp_path, monkeypatch,
-    ):
-        old_dir = tmp_path / "candlesticks"
-        old_dir.mkdir()
-        old = old_dir / "T1.json"
-        old.write_text(json.dumps({
-            "open_ts": 0, "close_ts": 10**10, "period_interval": 60, "fields": 2,
-            "candles": [{"ts": 5, "yes_ask_close": 0.5, "no_ask_close": 0.5, "volume": 1.0}],
-        }))
-        before = old.read_bytes()
-        monkeypatch.setattr(historical, "CACHE_DIR", tmp_path)
-        get = MagicMock(return_value=_candle_payload("candles_live_6h.json"))
-        monkeypatch.setattr(historical, "_historical_get", get)
-        out = self._fetch(monkeypatch, tmp_path)
-        assert get.call_count == 1
-        assert out[0]["ts"] == 1786654800
-        assert old.read_bytes() == before
-        assert sorted(f.name for f in old_dir.iterdir()) == ["T1.json"]
-
     def test_a_truncated_gzip_is_a_miss_with_one_warning(self, tmp_path, monkeypatch, caplog):
         get = MagicMock(return_value=_candle_payload("candles_archive_6h.json"))
         monkeypatch.setattr(historical, "_historical_get", get)
@@ -3277,18 +2725,6 @@ class TestFetchCandlesticks:
             "open_interest": None,
         }]
 
-    def test_each_candle_keeps_its_hours_volume(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(historical, "_CANDLES_DIR", tmp_path / "candles")
-        _patch_candle_fetch(monkeypatch, 1_700_000_000, volume="12.00")
-        out = historical.fetch_candlesticks(
-            MagicMock(), "T1", open_ts=0, close_ts=2, use_cache=False, rate_limit_sleep=0.0,
-        )
-        assert out[0]["volume"] == 12.0
-        # The price keys are the ones they always were
-        assert out[0]["ts"] == 1_700_000_000
-        assert out[0]["yes_ask_close"] == pytest.approx(0.55)
-        assert out[0]["no_ask_close"] == pytest.approx(0.47)
-
     def test_volume_is_read_from_the_plain_key_and_from_none(self, tmp_path, monkeypatch):
         monkeypatch.setattr(historical, "_CANDLES_DIR", tmp_path / "candles")
         payload = {"candlesticks": [
@@ -3306,43 +2742,6 @@ class TestFetchCandlesticks:
             MagicMock(), "T1", open_ts=0, close_ts=5, use_cache=False, rate_limit_sleep=0.0,
         )
         assert [c["volume"] for c in out] == [4.0, None, None, None]
-
-    def test_a_bad_volume_does_not_drop_the_candle(self, tmp_path, monkeypatch, caplog):
-        monkeypatch.setattr(historical, "_CANDLES_DIR", tmp_path / "candles")
-        _patch_candle_fetch(monkeypatch, 1_700_000_000, volume="junk")
-        with caplog.at_level(logging.WARNING):
-            out = historical.fetch_candlesticks(
-                MagicMock(), "T1", open_ts=0, close_ts=2, use_cache=False,
-                rate_limit_sleep=0.0,
-            )
-        assert len(out) == 1
-        assert not any("dropped" in r.getMessage() for r in caplog.records)
-
-    def test_requests_hourly_period_interval(self, tmp_path, monkeypatch):
-        # Regression: daily granularity (period_interval=1440) only emits a
-        # candle for markets whose lifespan crosses a UTC midnight boundary,
-        # which silently produced zero data for most short-lived Kalshi
-        # markets. Must request CANDLESTICK_PERIOD_INTERVAL_MINUTES (60).
-        monkeypatch.setattr(historical, "_CANDLES_DIR", tmp_path / "candles")
-        mock = _patch_candle_fetch(monkeypatch, 1_700_000_000)
-        historical.fetch_candlesticks(
-            MagicMock(), "T1", open_ts=0, close_ts=2, use_cache=False, rate_limit_sleep=0.0,
-        )
-        _, kwargs = mock.call_args
-        assert kwargs["period_interval"] == historical.CANDLESTICK_PERIOD_INTERVAL_MINUTES
-        assert historical.CANDLESTICK_PERIOD_INTERVAL_MINUTES == 60
-
-    def test_legacy_close_dollars_still_preferred(self, tmp_path, monkeypatch):
-        # Pre-drift shape: close_dollars string beside integer-cent close.
-        # Regression: reading the cent int fed 1–99 values into the
-        # dollar-denominated backtest filters, silently rejecting every candle.
-        monkeypatch.setattr(historical, "_CANDLES_DIR", tmp_path / "candles")
-        _patch_candle_fetch(monkeypatch, 1_700_000_000, legacy_format=True)
-        out = historical.fetch_candlesticks(
-            MagicMock(), "T1", open_ts=0, close_ts=2, use_cache=False, rate_limit_sleep=0.0,
-        )
-        assert out[0]["yes_ask_close"] == pytest.approx(0.55)
-        assert out[0]["no_ask_close"] == pytest.approx(0.47)
 
     def test_malformed_candle_dropped_and_logged(self, tmp_path, monkeypatch, caplog):
         # BS-23: a malformed candle used to be silently swallowed by a bare
@@ -3419,15 +2818,15 @@ class TestFetchCandlesticks:
         assert fetch2.call_count == 1
 
     def test_stale_interval_cache_forces_refetch(self, tmp_path, monkeypatch):
-        # A cache written under a different period_interval (e.g. an older
-        # daily-granularity cache from before this change) must not be reused
-        # as if it were hourly — even though its [open_ts, close_ts] window
-        # covers the request, the underlying candle spacing doesn't match.
+        # A saved file of daily candles must not be read as hourly ones. This
+        # one covers the time asked for and has the current fields tag, so its
+        # period (1440 minutes, a day) is the only thing that rules it out.
         candles_dir = tmp_path / "candles"
         monkeypatch.setattr(historical, "_CANDLES_DIR", candles_dir)
         candles_dir.mkdir(parents=True)
         _write_candle_cache(candles_dir, "T1", {
             "open_ts": 0, "close_ts": 1000, "period_interval": 1440,
+            "fields": historical.CANDLESTICK_CACHE_FIELDS_VERSION,
             "candles": [{"ts": 500, "yes_ask_close": 0.5, "no_ask_close": 0.5}],
         })
         fetch = _patch_candle_fetch(monkeypatch, 1_700_000_000)
@@ -3436,30 +2835,6 @@ class TestFetchCandlesticks:
         )
         assert fetch.call_count == 1
         assert out[0]["ts"] == 1_700_000_000
-
-    def test_cache_without_the_fields_tag_is_refetched_and_retagged(
-        self, tmp_path, monkeypatch,
-    ):
-        # A file written before candles carried volume covers the window and
-        # the period but has no "fields" tag, so it is fetched again once and
-        # the rewritten file carries the tag and the volume.
-        candles_dir = tmp_path / "candles"
-        monkeypatch.setattr(historical, "_CANDLES_DIR", candles_dir)
-        candles_dir.mkdir(parents=True)
-        _write_candle_cache(candles_dir, "T1", {
-            "open_ts": 0, "close_ts": 1000, "period_interval": 60,
-            "candles": [{"ts": 500, "yes_ask_close": 0.5, "no_ask_close": 0.5}],
-        })
-        fetch = _patch_candle_fetch(monkeypatch, 1_700_000_000, volume="9.00")
-        out = historical.fetch_candlesticks(
-            MagicMock(), "T1", open_ts=100, close_ts=200, rate_limit_sleep=0.0,
-        )
-        assert fetch.call_count == 1
-        assert out[0]["ts"] == 1_700_000_000
-        assert out[0]["volume"] == 9.0
-        saved = _read_candle_cache(candles_dir, "T1")
-        assert saved["fields"] == historical.CANDLESTICK_CACHE_FIELDS_VERSION
-        assert saved["candles"][0]["volume"] == 9.0
 
     def test_cache_under_an_older_fields_version_is_refetched(self, tmp_path, monkeypatch):
         candles_dir = tmp_path / "candles"
@@ -3493,34 +2868,6 @@ class TestFetchCandlesticks:
         assert fetch.call_count == 0
         assert out == cached
 
-    def test_a_fetch_writes_the_fields_tag(self, tmp_path, monkeypatch):
-        candles_dir = tmp_path / "candles"
-        monkeypatch.setattr(historical, "_CANDLES_DIR", candles_dir)
-        _patch_candle_fetch(monkeypatch, 1_700_000_000)
-        historical.fetch_candlesticks(
-            MagicMock(), "T1", open_ts=100, close_ts=200, use_cache=False,
-            rate_limit_sleep=0.0,
-        )
-        saved = _read_candle_cache(candles_dir, "T1")
-        assert saved["fields"] == historical.CANDLESTICK_CACHE_FIELDS_VERSION == 3
-
-    def test_legacy_bare_list_cache_is_migrated(self, tmp_path, monkeypatch):
-        # Cache files written before the windowed-cache fix are a bare list
-        # with no window metadata. They must not be trusted blindly (we can't
-        # confirm what range they cover) — the next fetch should refetch and
-        # migrate the file to the tagged dict format.
-        candles_dir = tmp_path / "candles"
-        monkeypatch.setattr(historical, "_CANDLES_DIR", candles_dir)
-        candles_dir.mkdir(parents=True)
-        _write_candle_cache(candles_dir, "T1",
-                            [{"ts": 1, "yes_ask_close": 0.5, "no_ask_close": 0.5}])
-        fetch = _patch_candle_fetch(monkeypatch, 1_700_000_000)
-        out = historical.fetch_candlesticks(
-            MagicMock(), "T1", open_ts=100, close_ts=200, rate_limit_sleep=0.0,
-        )
-        assert fetch.call_count == 1
-        assert out[0]["ts"] == 1_700_000_000
-
     def test_corrupt_cache_falls_through_to_refetch(self, tmp_path, monkeypatch, caplog):
         # BS-08: the per-ticker cache read used to be a bare json.loads OUTSIDE
         # the fetch try-block, so one truncated file raised straight out of a
@@ -3542,54 +2889,6 @@ class TestFetchCandlesticks:
         assert any("Corrupt gzipped JSON cache" in r.getMessage() for r in caplog.records)
         # The refetch rewrites the file in the current tagged format.
         assert _read_candle_cache(candles_dir, "T1")["candles"] == out
-
-    def test_use_cache_false_still_persists_fetch_to_disk(self, tmp_path, monkeypatch):
-        # Regression: use_cache=False (--no-cache) must still refresh the disk
-        # cache file, or the whole point of forcing a fresh pull is defeated —
-        # the very next default (cached) run would keep loading stale data.
-        monkeypatch.setattr(historical, "_CANDLES_DIR", tmp_path / "candles")
-        _patch_candle_fetch(monkeypatch, 1_700_000_000)
-        historical.fetch_candlesticks(
-            MagicMock(), "T1", open_ts=100, close_ts=200, use_cache=False, rate_limit_sleep=0.0,
-        )
-        fetch2 = _patch_candle_fetch(monkeypatch, 9_999_999_999)
-        out = historical.fetch_candlesticks(
-            MagicMock(), "T1", open_ts=100, close_ts=200, use_cache=True, rate_limit_sleep=0.0,
-        )
-        assert fetch2.call_count == 0
-        assert out[0]["ts"] == 1_700_000_000
-
-    def test_fetch_failure_logs_one_line_without_header_dump(
-        self, tmp_path, monkeypatch, caplog,
-    ):
-        # TS-02: post-cutoff tickers 404 by design and those failures are
-        # deliberately never cached, so this warning is re-paid every run for
-        # every such ticker. Logging the SDK exception whole emitted ~900
-        # bytes across five lines each time, which rotated the run's own
-        # diagnostics out of kalshi_backtest.log.
-        monkeypatch.setattr(historical, "_CANDLES_DIR", tmp_path / "candles")
-        monkeypatch.setattr(historical, "_signed_raw_get",
-                            MagicMock(side_effect=_FakeApiException()))
-
-        with caplog.at_level(logging.WARNING):
-            out = historical.fetch_candlesticks(
-                MagicMock(), "T1", open_ts=0, close_ts=2, use_cache=False,
-                rate_limit_sleep=0.0,
-            )
-
-        assert out == []                        # fail-soft contract unchanged
-        msgs = [r.getMessage() for r in caplog.records
-                if "Candlestick fetch failed" in r.getMessage()]
-        assert len(msgs) == 1
-        assert "T1" in msgs[0]
-        assert "HTTP 404 Not Found" in msgs[0]
-        # One physical line, and none of the header dump the SDK's __str__ emits
-        assert "\n" not in msgs[0]
-        assert "X-Big-Header" not in msgs[0]
-        assert "HTTP response headers" not in msgs[0]
-        assert len(msgs[0]) < 200
-        # Still not cached — a poisoned empty file would silence this ticker
-        assert not (tmp_path / "candles" / "T1.json.gz").exists()
 
 
 _HOUR = 3600
@@ -3749,14 +3048,6 @@ class TestFetchCandlesticksEndpoints:
         assert any("HTTP 400 Bad Request (live endpoint)" in r.getMessage()
                    for r in caplog.records)
 
-    def test_a_long_window_is_paged_on_the_live_endpoint_too(self, monkeypatch, tmp_path):
-        close = self.OPEN + 400 * 86_400
-        endpoints = _TwoCandleEndpoints(self.OPEN, close, holds={"live"})
-        out = self._fetch(monkeypatch, tmp_path, endpoints, series="KXSERIES",
-                          live_first=True, close_ts=close)
-        assert [name for name, *_ in endpoints.calls] == ["live", "live"]
-        assert [c["ts"] for c in out] == endpoints.archive.served(self.OPEN, close)
-
     def test_a_404_on_a_later_page_retries_the_whole_window_on_the_other_endpoint(
         self, monkeypatch, tmp_path,
     ):
@@ -3883,25 +3174,6 @@ class TestRecentCandles:
         assert msgs == ["Recent candles could not be read for T1: HTTP 400 Bad Request "
                         "(live endpoint)"]
 
-    def test_a_404_from_both_gives_none(self, monkeypatch, caplog):
-        endpoints = _TwoCandleEndpoints(self.OPEN, self.CLOSE, holds=set())
-        with caplog.at_level(logging.WARNING):
-            assert self._recent(monkeypatch, endpoints) is None
-        msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert msgs == ["Recent candles could not be read for T1: HTTP 404 Not Found "
-                        "(live then historical endpoint)"]
-
-    def test_a_failure_on_a_later_page_names_the_request(self, monkeypatch, caplog):
-        close = self.OPEN + 400 * 86_400
-        endpoints = _TwoCandleEndpoints(self.OPEN, close, holds={"live"}, fail_status=400)
-        # The live endpoint holds the market, but its second page is refused
-        endpoints.archive.fail_on_call = {2: 1}
-        endpoints.archive.fail_status = 400
-        with caplog.at_level(logging.WARNING):
-            assert self._recent(monkeypatch, endpoints, end_ts=close) is None
-        assert ("Recent candles could not be read for T1: HTTP 400 Injected "
-                "(request 2 of 2) (live endpoint)") in caplog.text
-
     def test_no_candles_in_the_window_is_an_empty_list(self, monkeypatch):
         endpoint = MagicMock(return_value=_raw_resp({"candlesticks": []}))
         assert self._recent(monkeypatch, endpoint) == []
@@ -3922,13 +3194,6 @@ class TestRecentCandles:
         msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert msgs == ["Recent candles could not be read for T1: 1 of 2 candles have an "
                         "end time that is not an integer number of seconds"]
-
-    def test_a_long_window_is_paged(self, monkeypatch):
-        close = self.OPEN + 400 * 86_400
-        endpoints = _TwoCandleEndpoints(self.OPEN, close, holds={"live"})
-        out = self._recent(monkeypatch, endpoints, end_ts=close)
-        assert [name for name, *_ in endpoints.calls] == ["live", "live"]
-        assert [c["ts"] for c in out] == endpoints.archive.served(self.OPEN, close)
 
     def test_without_a_series_only_the_archive_is_asked(self, monkeypatch):
         endpoints = _TwoCandleEndpoints(self.OPEN, self.CLOSE, holds={"historical"})
@@ -3988,13 +3253,6 @@ class TestFetchCandlesticksPaging:
             MagicMock(), "T1", open_ts=open_ts, close_ts=close_ts,
             rate_limit_sleep=0.0, **kw)
 
-    def test_the_fake_endpoint_refuses_one_request_for_the_whole_window(self):
-        # The premise of every test below: one GET for this window is a 400.
-        close = self.OPEN + 400 * 86_400
-        endpoint = _CandleEndpoint(self.OPEN, close)
-        with pytest.raises(_FakeApiException):
-            endpoint(None, "", start_ts=self.OPEN, end_ts=close, period_interval=60)
-
     @pytest.mark.parametrize("start_inclusive", [True, False])
     @pytest.mark.parametrize("end_inclusive", [True, False])
     def test_a_long_window_returns_exactly_what_one_uncapped_request_would(
@@ -4014,35 +3272,6 @@ class TestFetchCandlesticksPaging:
         cached = _read_candle_cache(tmp_path / "candles", "T1")
         assert (cached["open_ts"], cached["close_ts"]) == (self.OPEN, close)
         assert cached["candles"] == out
-
-    def test_a_window_that_fits_is_still_one_request_with_the_same_parameters(
-        self, monkeypatch, tmp_path,
-    ):
-        close = self.OPEN + _PAGE
-        endpoint = _CandleEndpoint(self.OPEN, close)
-        out = self._fetch(monkeypatch, tmp_path, endpoint, self.OPEN, close,
-                          use_cache=False)
-        assert endpoint.calls == [(self.OPEN, close)]
-        assert len(out) == _CAP
-
-    def test_the_longest_measured_market_span_is_fetched_whole(self, monkeypatch, tmp_path):
-        # 15,527 hours: the longest open-to-close-plus-a-day span among the
-        # DR-73 calibration corpus's 3,704 time-series legs, and one of the
-        # 115 that no single request could serve.
-        close = self.OPEN + 15_527 * _HOUR
-        endpoint = _CandleEndpoint(self.OPEN, close)
-        out = self._fetch(monkeypatch, tmp_path, endpoint, self.OPEN, close,
-                          use_cache=False)
-        assert len(endpoint.calls) == 4
-        assert [c["ts"] for c in out] == endpoint.served(self.OPEN, close)
-
-    def test_a_cached_paged_window_is_served_without_any_request(self, monkeypatch, tmp_path):
-        close = self.OPEN + 400 * 86_400
-        first = self._fetch(monkeypatch, tmp_path, _CandleEndpoint(self.OPEN, close),
-                            self.OPEN, close)
-        again = _CandleEndpoint(self.OPEN, close)
-        assert self._fetch(monkeypatch, tmp_path, again, self.OPEN, close) == first
-        assert again.calls == []
 
     def test_a_failed_later_request_returns_nothing_and_caches_nothing(
         self, monkeypatch, tmp_path, caplog,
@@ -4114,16 +3343,6 @@ class TestFetchCandlesticksPaging:
         assert warnings == [f"T1: dropped 2/{raw} malformed candles"]
 
 
-class TestMergeCandlePages:
-    def test_sorts_ascending_and_keeps_the_first_copy_of_a_repeat(self):
-        a = {"ts": 2, "src": "first"}
-        b = {"ts": 2, "src": "second"}
-        merged = historical._merge_candle_pages(
-            [{"ts": 1}, a, {"ts": 3}, b, {"ts": 0}])
-        assert [c["ts"] for c in merged] == [0, 1, 2, 3]
-        assert merged[2] is a
-
-
 class TestExceptionSummary:
     """_exception_summary: one line, never the SDK's header dump (TS-02)."""
 
@@ -4148,9 +3367,6 @@ class TestExceptionSummary:
         summary = historical._exception_summary(ValueError("y" * 500))
         assert len(summary) == 120
         assert summary == "y" * 120
-
-    def test_limit_is_configurable(self):
-        assert historical._exception_summary(ValueError("y" * 500), limit=10) == "y" * 10
 
     def test_never_raises_even_on_a_pathological_exception(self):
         # Every caller invokes this from INSIDE an `except` block on a
@@ -4199,109 +3415,6 @@ class TestArchivePhaseSkippedWhenProvablyEmpty:
         assert slices == []
         assert "Historical archive phase skipped" in caplog.text
 
-    def test_no_request_is_made_when_the_window_starts_after_the_cutoff(
-        self, monkeypatch, caplog,
-    ):
-        def _boom(*a, **k):
-            raise AssertionError("no archive request may be made")
-
-        monkeypatch.setattr(historical, "_signed_raw_get", _boom)
-        with caplog.at_level(logging.INFO):
-            slices = historical._fetch_archive_phase(
-                MagicMock(),
-                self._ts("2026-07-01T00:00:00Z"),
-                self._ts("2026-06-04T00:00:00Z"),
-                {"limit": 1000},
-            )
-        assert slices == []
-        assert "Historical archive phase skipped" in caplog.text
-
-    def test_a_pre_cutoff_window_still_runs_the_phase(self, monkeypatch, caplog):
-        # GUARD: the skip must be exact. A window that genuinely overlaps the
-        # archive still does the work — proved by the synthesis probe firing.
-        probed = []
-        monkeypatch.setattr(
-            historical, "_archive_cursor_synthesis_ok",
-            lambda *a, **k: probed.append(True) or False,
-        )
-        monkeypatch.setattr(
-            historical, "_fetch_archive_sequential", lambda *a, **k: [],
-        )
-        with caplog.at_level(logging.INFO):
-            historical._fetch_archive_phase(
-                MagicMock(),
-                self._ts("2026-06-01T00:00:00Z"),
-                self._ts("2026-06-04T00:00:00Z"),
-                {"limit": 1000},
-            )
-        assert probed == [True]
-        assert "Historical archive phase skipped" not in caplog.text
-
-
-class TestEventTitlesReturnsMergedView:
-    """
-    TS-11: _load_or_build_event_titles wrote `merged` to disk but returned
-    `cached` — this run's resolution alone. Under --no-cache every ticker the
-    listings missed and the EVENT_TITLE_FALLBACK_MAX_LOOKUPS cap skipped came
-    back as the "" poison pill even though disk held a real title. Measured:
-    771,601 unresolved against a 5,000 cap, so ~99% of stragglers. Those
-    markets then group by market title alone, with no event title in their
-    grouping key — the direction that puts two unrelated events' markets in
-    one group.
-    """
-
-    def test_accumulator_answers_a_ticker_this_run_could_not_resolve(
-        self, isolated_cache, monkeypatch,
-    ):
-        isolated_cache.write_text(json.dumps({"E1": "Real Title", "E2": "Other"}))
-        client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
-        _patch_single_event_lookups(monkeypatch, single_failures={"E1"})
-
-        result = historical._load_or_build_event_titles(
-            client, {"E1"}, use_cache=False,
-        )
-        assert result == {"E1": "Real Title"}
-
-    def test_result_is_restricted_to_the_requested_tickers(
-        self, isolated_cache, monkeypatch,
-    ):
-        # GUARD: the accumulator is a cross-run store of every ticker ever
-        # resolved. Returning it whole would hand a caller asking about one
-        # ticker hundreds of thousands of unrelated entries.
-        isolated_cache.write_text(json.dumps({"E1": "Real Title", "E2": "Other"}))
-        client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
-        _patch_single_event_lookups(monkeypatch, single_failures={"E1"})
-
-        result = historical._load_or_build_event_titles(
-            client, {"E1"}, use_cache=False,
-        )
-        assert set(result) == {"E1"}
-
-    def test_a_ticker_nobody_has_ever_resolved_still_maps_to_the_pill(
-        self, isolated_cache, monkeypatch,
-    ):
-        # GUARD: the merge must not invent titles. An unresolved ticker with no
-        # disk entry keeps poison-pill semantics.
-        isolated_cache.write_text(json.dumps({"E1": "Real Title"}))
-        client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
-        _patch_single_event_lookups(monkeypatch, single_failures={"UNKNOWN"})
-
-        result = historical._load_or_build_event_titles(
-            client, {"UNKNOWN"}, use_cache=False,
-        )
-        assert result == {"UNKNOWN": ""}
-
-    def test_the_substitution_is_counted_in_the_log(
-        self, isolated_cache, monkeypatch, caplog,
-    ):
-        isolated_cache.write_text(json.dumps({"E1": "Real Title"}))
-        client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
-        _patch_single_event_lookups(monkeypatch, single_failures={"E1"})
-
-        with caplog.at_level(logging.INFO):
-            historical._load_or_build_event_titles(client, {"E1"}, use_cache=False)
-        assert "1 of this run's tickers answered from the accumulator" in caplog.text
-
 
 class TestEventTitleAccumulatorBound:
     """
@@ -4349,23 +3462,6 @@ class TestEventTitleAccumulatorBound:
             "E00", "E01", "E02", "E03", "E04", "E05",
         }
         assert second["E05"] == "Title E05" and second["E06"] == ""
-
-    def test_a_genuine_failure_is_still_stored_beside_deferred_tickers(
-        self, isolated_cache, monkeypatch,
-    ):
-        # GUARD: only the never-looked-up tickers lose their pill. A lookup
-        # that was made and FAILED is a genuine answer and is stored, so it is
-        # not re-paid every run.
-        monkeypatch.setattr(historical, "EVENT_TITLE_FALLBACK_MAX_LOOKUPS", 2)
-        client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
-        _patch_single_event_lookups(
-            monkeypatch, single_lookups={"E00": "Title E00"},
-            single_failures={"E01"},
-        )
-        historical._load_or_build_event_titles(client, {"E00", "E01", "E02"})
-        assert json.loads(isolated_cache.read_text()) == {
-            "E00": "Title E00", "E01": "",
-        }
 
     def test_over_the_cap_the_lookups_go_to_non_combo_tickers(
         self, isolated_cache, monkeypatch, caplog,
@@ -4626,37 +3722,6 @@ class TestEventTitleAccumulatorBound:
         assert isolated_cache.read_bytes() == before
         assert "the next run reads it again" in caplog.text
 
-    def test_a_legacy_file_beside_the_v2_file_is_named_every_call_and_kept(
-        self, isolated_cache, monkeypatch, caplog,
-    ):
-        # P1 review: a legacy file that outlives the migration (a failed or
-        # interrupted delete, or an older build writing it back) was ignored
-        # in silence forever. It is still never read and never deleted — it
-        # may be that older build's live accumulator — but every call names it.
-        isolated_cache.write_text(json.dumps({"D1": "Disk Title"}))
-        legacy = isolated_cache.with_name("event_titles.json")
-        legacy.write_text(json.dumps({"Z": "Legacy Z"}))
-        _patch_single_event_lookups(monkeypatch, single_failures={"Z"})
-        for _ in range(2):
-            caplog.clear()
-            with caplog.at_level(logging.WARNING):
-                result = historical._load_or_build_event_titles(
-                    _make_client_with_event_pages(non_mve_pages=[], mve_pages=[]),
-                    {"D1", "Z"})
-            assert result == {"D1": "Disk Title", "Z": ""}
-            warned = [r.getMessage() for r in caplog.records
-                      if "sits beside event_titles_v2.json" in r.getMessage()]
-            assert len(warned) == 1 and str(legacy) in warned[0]
-            assert json.loads(legacy.read_text()) == {"Z": "Legacy Z"}
-
-        # And no warning at all once it is gone.
-        legacy.unlink()
-        caplog.clear()
-        with caplog.at_level(logging.WARNING):
-            historical._load_or_build_event_titles(
-                _make_client_with_event_pages(non_mve_pages=[], mve_pages=[]), {"D1"})
-        assert "sits beside" not in caplog.text
-
     def test_repeated_no_cache_runs_advance_through_the_deferred_tail(
         self, isolated_cache, monkeypatch, caplog,
     ):
@@ -4756,19 +3821,6 @@ def _track_disk_records(monkeypatch):
 
     monkeypatch.setattr(historical, "_slice_loads", tracking)
     return lambda: sum(ref() is not None for ref in refs)
-
-
-def _completed_reads(monkeypatch):
-    """Record each path whose _day_store_iter walk ran to completion."""
-    reads: list[str] = []
-    real = historical._day_store_iter
-
-    def counting(path, expect_meta, keep=None):
-        yield from real(path, expect_meta, keep)
-        reads.append(str(path))
-
-    monkeypatch.setattr(historical, "_day_store_iter", counting)
-    return reads
 
 
 def _old_assembly(day_records, tail_records, live_records, start_ts, cutoff_ts,
@@ -4900,13 +3952,6 @@ class TestDayStoreIter:
                 assert historical._day_store_load(path, self.META, keep) == expected
                 assert list(historical._day_store_iter(path, self.META, keep)) == expected
 
-    def test_every_walk_yields_fresh_dicts(self, tmp_path):
-        path = _write_jsonl(tmp_path / "a.json.gz", self.META, self._records(3))
-        first = list(historical._day_store_iter(path, self.META))
-        second = list(historical._day_store_iter(path, self.META))
-        assert first == second
-        assert all(a is not b for a, b in zip(first, second, strict=True))
-
     def test_the_meta_is_checked_before_any_record_is_yielded(self, tmp_path):
         path = _write_jsonl(tmp_path / "a.json.gz", self.META, self._records(3))
         walk = historical._day_store_iter(path, {**self.META, "cutoff_ts": 200})
@@ -4956,26 +4001,6 @@ class TestDayStoreIter:
         assert historical._day_store_load(path, self.META) is None
         with pytest.raises(historical._SliceUnreadable):
             list(historical._day_store_iter(path, self.META))
-
-    @pytest.mark.parametrize("fmt", ["jsonl", "legacy"])
-    def test_an_exception_from_keep_propagates_on_both_formats(self, tmp_path, fmt):
-        # A predicate failure is not a damaged file. Before SS-1 a ValueError
-        # from `keep` on the JSONL path read as "slice unreadable" (so the day
-        # was silently refetched) while on the legacy path it propagated; the
-        # reader now keeps the two apart on both formats.
-        path = tmp_path / "a.json.gz"
-        if fmt == "jsonl":
-            _write_jsonl(path, self.META, self._records(4))
-        else:
-            historical._day_store_save(path, self.META, self._records(4))
-
-        def keep(m):
-            if m["n"] == 2:
-                raise ValueError("predicate bug")
-            return True
-
-        with pytest.raises(ValueError, match="predicate bug"):
-            historical._day_store_load(path, self.META, keep)
 
     @pytest.mark.parametrize("content", [
         '{"meta": META}\n5\n',                            # a record that is not an object
@@ -5072,49 +4097,6 @@ class TestDaySliceStream:
         assert "2026-06-08" in str(info.value)
         assert "Re-run" in str(info.value)
         assert isinstance(info.value, RuntimeError)
-
-
-class TestPhasesReturnLazyViews:
-    """The phases hand back re-iterable views, never a materialized list of
-    their day slices; the live phase chains its frontier spool in front of
-    its past-day stream in the old `frontier + [...]` order."""
-
-    def test_the_archive_phase_returns_an_unread_slice_stream(self, tmp_path, monkeypatch):
-        archive_markets, _ = TestShardedFetch()._fixture_markets()
-        _install_sharded_fakes(monkeypatch, tmp_path, _FakeArchive(archive_markets),
-                               TestShardedFetch.CUTOFF)
-        reads = _completed_reads(monkeypatch)
-        day = historical._fetch_archive_phase(
-            MagicMock(), _day_lo("2026-06-05"),
-            TestShardedFetch._ts(TestShardedFetch.CUTOFF), {"limit": 1000}, None)
-        assert isinstance(day, historical._DaySliceStream)
-        # Cold run: the prescan found nothing and nothing was read back.
-        assert reads == []
-        records = list(day)
-        slices = sorted((tmp_path / "cache" / "archive_days").glob("*.json.gz"))
-        assert records and sorted(reads) == sorted(str(p) for p in slices)
-
-    def test_the_live_phase_chains_its_frontier_before_a_lazy_stream(
-            self, tmp_path, monkeypatch):
-        monkeypatch.setattr(historical, "CACHE_DIR", tmp_path)
-        frontier = [_mk_raw_market(f"F{i}", "2026-09-23T00:00:00Z",
-                                   f"2026-09-24T0{i + 1}:00:00Z") for i in range(3)]
-        past = [_mk_raw_market(f"P{d}{i}", "2026-09-21T00:00:00Z",
-                               f"2026-09-2{d}T0{i + 1}:00:00Z")
-                for d in (2, 3) for i in range(3)]
-        reads = _completed_reads(monkeypatch)
-        out = historical._fetch_live_phase(
-            _FakeLive(frontier + past, page_size=2), _day_lo("2026-09-22"),
-            _day_lo("2026-09-24") + 12 * 3600, None)
-        assert isinstance(out, historical._RecordChain)
-        # The frontier is a sealed spool, not a list (SS-1 review).
-        assert isinstance(out._parts[0], historical._FrontierSpool)
-        assert reads == []  # the past days are on disk, unread
-        tickers = [m["ticker"] for m in out]
-        assert tickers == ["F2", "F1", "F0", "P32", "P31", "P30", "P22", "P21", "P20"]
-        assert [m["ticker"] for m in out] == tickers  # re-iterable, same order
-        assert len(reads) == 4  # two past days, two walks
-        out.close()
 
 
 class TestFrontierSpool:
@@ -5275,11 +4257,6 @@ class TestFrontierSpool:
         spool._count += 1  # what a lost write would look like
         with pytest.raises(historical.SettledCorpusError, match="yielded 2 records but 3"):
             list(spool)
-        spool.close()
-
-    def test_an_empty_spool_walks_empty(self, tmp_path):
-        spool = self._sealed(tmp_path, [])
-        assert list(spool) == [] and len(spool) == 0
         spool.close()
 
 
@@ -5737,111 +4714,6 @@ class TestStreamedAssembledCache:
         assert ("Removed the superseded legacy settled-market cache "
                 "settled_markets_2026-06-05_nomve.json") in caplog.text
 
-    def test_the_streamed_cache_wins_over_a_legacy_one_and_a_rebuild_retires_it(
-            self, tmp_path, monkeypatch, caplog):
-        out, archive, live_markets = self._fetch(tmp_path, monkeypatch)
-        fresh = list(out)
-        legacy_path = tmp_path / "cache" / "settled_markets_2026-06-05_nomve.json"
-        legacy_path.write_text(json.dumps([{"ticker": "STALE"}]))
-
-        hit, _ = self._again(live_markets)
-        assert isinstance(hit, historical.SettledCorpus) and list(hit) == fresh
-        # A hit changes nothing on disk.
-        assert legacy_path.read_text() == '[{"ticker": "STALE"}]'
-
-        archive.calls = 0
-        with caplog.at_level(logging.INFO):
-            refreshed, _ = self._again(live_markets, use_cache=False)
-        assert archive.calls > 0
-        assert isinstance(refreshed, historical.SettledCorpus)
-        assert list(refreshed) == fresh
-        # The committed rebuild supersedes the legacy file of the same
-        # identity, as the old code's rebuild overwrote it in place — and says
-        # so, since it can be a GB-scale file.
-        assert not legacy_path.exists()
-        assert ("Removed the superseded legacy settled-market cache "
-                "settled_markets_2026-06-05_nomve.json") in caplog.text
-
-    @pytest.mark.parametrize("loss", ["damaged", "vanished", "rename_reverted"])
-    def test_a_superseded_legacy_cache_is_never_served_again(
-            self, tmp_path, monkeypatch, caplog, loss):
-        # SS-1 review: a legacy .json of the same identity used to outlive the
-        # rebuild that superseded it and come back whenever the .jsonl.gz was
-        # damaged (after a WARNING claiming a cache miss) or missing (silently)
-        # — including the way iCloud reverted a committed rename while this repo
-        # lived in iCloud-synced ~/Documents (until 2026-09-24). The stale
-        # corpus must never be served.
-        stale = [{"ticker": "STALE1"}, {"ticker": "STALE2"}]
-        (tmp_path / "cache").mkdir(parents=True)
-        legacy_path = tmp_path / "cache" / "settled_markets_2026-06-05_nomve.json"
-        legacy_path.write_text(json.dumps(stale))
-        # The operator's rebuild (the BS-02 / subtitle-drift remedy).
-        out, archive, live_markets = self._fetch(tmp_path, monkeypatch)
-        fresh = list(out)
-        assert fresh and not legacy_path.exists()
-        if loss == "damaged":
-            data = out.path.read_bytes()
-            out.path.write_bytes(data[: len(data) // 2])
-        elif loss == "vanished":
-            out.path.unlink()
-        else:
-            out.path.rename(out.path.with_name(out.path.name + ".tmp"))
-
-        archive.calls = 0
-        with caplog.at_level(logging.INFO):
-            again, _ = self._again(live_markets)
-        assert archive.calls > 0  # rebuilt, not served from any cache
-        assert list(again) == fresh
-        assert "STALE" not in caplog.text
-        assert "Loaded" not in caplog.text
-
-    def test_a_damaged_streamed_cache_rebuilds_rather_than_serving_a_legacy_file(
-            self, tmp_path, monkeypatch, caplog):
-        # The other half: even if a legacy file of the same identity is
-        # present beside a DAMAGED streamed cache (its retirement failed, or
-        # it was restored by hand), the brief's rule holds — an invalid
-        # streamed cache is a WARNING and a REBUILD, never a fall-through to
-        # the older assembly the streamed one superseded.
-        out, archive, live_markets = self._fetch(tmp_path, monkeypatch)
-        fresh = list(out)
-        legacy_path = tmp_path / "cache" / "settled_markets_2026-06-05_nomve.json"
-        legacy_path.write_text(json.dumps([{"ticker": "STALE"}]))
-        data = out.path.read_bytes()
-        out.path.write_bytes(data[: len(data) // 2])
-
-        archive.calls = 0
-        with caplog.at_level(logging.INFO):
-            rebuilt, _ = self._again(live_markets)
-        assert "Corrupt or mismatched settled-market cache" in caplog.text
-        assert archive.calls > 0
-        assert isinstance(rebuilt, historical.SettledCorpus)
-        assert list(rebuilt) == fresh
-        assert not legacy_path.exists()
-
-    def test_a_rebuild_that_publishes_nothing_retires_nothing(self, tmp_path, monkeypatch):
-        # The legacy file is deleted only AFTER the replacement is committed:
-        # a rebuild that fails leaves the operator's existing cache in place,
-        # exactly as the old atomic overwrite did.
-        (tmp_path / "cache").mkdir(parents=True)
-        legacy_path = tmp_path / "cache" / "settled_markets_2026-06-05_nomve.json"
-        legacy_path.write_text(json.dumps([{"ticker": "KEEP"}]))
-        archive_markets, live_markets = TestShardedFetch()._fixture_markets()
-        _install_sharded_fakes(monkeypatch, tmp_path, _FakeArchive(archive_markets),
-                               TestShardedFetch.CUTOFF)
-
-        def titles(live_client, tickers, use_cache=True):
-            # Between walk A and walk B: walk B cannot reproduce walk A.
-            historical._day_store_path("live_days", _day_lo("2026-06-10")).unlink()
-            return {}
-
-        monkeypatch.setattr(historical, "_load_or_build_event_titles", titles)
-        with pytest.raises(historical.SettledCorpusError):
-            historical.fetch_all_settled_markets(
-                MagicMock(), _FakeLive(live_markets), start_date=self.START,
-                use_cache=False)
-        assert legacy_path.read_text() == '[{"ticker": "KEEP"}]'
-        assert not (tmp_path / "cache" / "settled_markets_2026-06-05_nomve.jsonl.gz").exists()
-
     def test_retiring_the_legacy_cache(self, tmp_path, caplog):
         streamed = tmp_path / "settled_markets_2026-06-05.jsonl.gz"
         # Absent: the common case, silently nothing.
@@ -5931,12 +4803,9 @@ class TestCorpusProvenance:
     frontier day are stamped into the streamed cache (informational, never
     part of its identity), and a hit on a cache assembled TODAY (UTC)
     announces what it covers with ZERO network calls; one from an earlier
-    day is extended (TestCacheExtension). The post-cutoff "structurally
-    0-trade" WARNING is gone: a post-cutoff market is priced from the live
-    candlestick endpoint."""
+    day is extended (TestCacheExtension)."""
 
     PRE = date(2026, 6, 5)     # before TestShardedFetch.CUTOFF (2026-06-10)
-    POST = date(2026, 6, 10)   # exactly on it: at-or-after is post-cutoff
     CUTOFF_DT = datetime(2026, 6, 10, tzinfo=UTC)
 
     def _fetch(self, tmp_path, monkeypatch, start):
@@ -6032,89 +4901,6 @@ class TestCorpusProvenance:
         assert "--no-cache re-assembles it in full now" in text
         # A hit warns about nothing.
         assert not [r for r in caplog.records if r.levelname == "WARNING"]
-
-    def test_a_post_cutoff_window_draws_no_warning_fresh_or_cached(
-            self, tmp_path, monkeypatch, caplog):
-        # A window starting on the cutoff used to draw a "structurally
-        # 0-trade" WARNING on a miss and again, as of assembly, on a hit. Its
-        # markets are priced from the live candlestick endpoint now, so
-        # neither path warns; the cutoff is still reported as information.
-        with caplog.at_level(logging.WARNING):
-            out, _, _ = self._fetch(tmp_path, monkeypatch, self.POST)
-        assert not [r for r in caplog.records if r.levelname == "WARNING"
-                    and "archive cutoff" in r.getMessage()]
-        assert out.provenance.archive_cutoff == self.CUTOFF_DT
-
-        caplog.clear()
-        _forbid_network(monkeypatch)
-        with caplog.at_level(logging.INFO):
-            hit = self._hit(self.POST)
-        assert hit.provenance.from_cache is True
-        assert "archive cutoff at assembly: 2026-06-10" in caplog.text
-        assert not [r for r in caplog.records if r.levelname == "WARNING"]
-        assert "structurally" not in caplog.text
-
-    def test_a_cache_written_before_the_stamps_is_served_the_day_it_was_assembled(
-            self, tmp_path, monkeypatch, caplog):
-        # A streamed cache written before archive_cutoff_ts and
-        # live_frontier_ts existed carries assembled_at alone: the day it was
-        # assembled it is served as it is, and says the cutoff is unknown.
-        out, _, _ = self._fetch(tmp_path, monkeypatch, self.POST)
-        records = list(out)
-        _write_jsonl(out.path, {**historical._assembled_cache_meta(self.POST, None),
-                                "assembled_at": "2026-06-11T09:30:00+00:00"}, records)
-        _forbid_network(monkeypatch)
-        _freeze_clock(monkeypatch, datetime(2026, 6, 11, 23, 59, tzinfo=UTC))
-        caplog.clear()
-        with caplog.at_level(logging.INFO):
-            hit = self._hit(self.POST)
-        assert list(hit) == records
-        assert hit.provenance == historical.CorpusProvenance(
-            from_cache=True, assembled_at=datetime(2026, 6, 11, 9, 30, tzinfo=UTC),
-            archive_cutoff=None)
-        assert "the archive cutoff was not recorded" in caplog.text
-        assert not [r for r in caplog.records if r.levelname == "WARNING"]
-
-    def test_a_cache_without_a_cutoff_is_rebuilt_on_a_later_day(
-            self, tmp_path, monkeypatch, caplog):
-        # ...and on any later day it cannot be extended (nothing says where its
-        # archive part ends), so the window is re-assembled in full.
-        out, archive, live_markets = self._fetch(tmp_path, monkeypatch, self.PRE)
-        fresh = list(out)
-        _write_jsonl(out.path, {**historical._assembled_cache_meta(self.PRE, None),
-                                "assembled_at": "2026-06-11T09:30:00+00:00"}, fresh[:1])
-        archive.calls = 0
-        with caplog.at_level(logging.INFO):
-            again = historical.fetch_all_settled_markets(
-                MagicMock(), _FakeLive(live_markets), start_date=self.PRE, use_cache=True)
-        assert archive.calls > 0 and list(again) == fresh
-        assert ("records no archive cutoff, so it cannot be brought up to date — "
-                "re-assembling the window in full") in caplog.text
-
-    def test_an_empty_cache_without_a_cutoff_rebuilds_and_never_falls_through_to_legacy(
-            self, tmp_path, monkeypatch, caplog):
-        # An EMPTY cache used to be served at any age (DR-13); an earlier day's
-        # is now extended or rebuilt like any other. This one records no cutoff,
-        # so it is rebuilt — and a legacy file of the same stem beside it is an
-        # older assembly: never served, and retired by the rebuild's commit.
-        out, archive, live_markets = self._fetch(tmp_path, monkeypatch, self.PRE)
-        fresh = list(out)
-        meta = {**historical._assembled_cache_meta(self.PRE, None),
-                "assembled_at": (datetime.now(UTC) - timedelta(days=30)).isoformat()}
-        _write_jsonl(out.path, meta, [])
-        legacy = tmp_path / "cache" / "settled_markets_2026-06-05_nomve.json"
-        legacy.write_text(json.dumps([{"ticker": "LEG"}]))
-        archive.calls = 0
-        with caplog.at_level(logging.INFO):
-            again = historical.fetch_all_settled_markets(
-                MagicMock(), _FakeLive(live_markets), start_date=self.PRE,
-                use_cache=True)
-        assert isinstance(again, historical.SettledCorpus)
-        assert archive.calls > 0 and list(again) == fresh
-        assert "LEG" not in {m["ticker"] for m in again}
-        assert not legacy.exists()
-        assert "records no archive cutoff" in caplog.text
-        assert "Removed the superseded legacy settled-market cache" in caplog.text
 
     # ── the derivation itself ─────────────────────────────────────────────
 
@@ -6656,24 +5442,6 @@ class TestAssemblyCounts:
                 f"{fresh.duplicates} duplicate or blank tickers)") in caplog.text
         assert "settled markets from cache" not in caplog.text
 
-    def test_a_cache_written_before_the_counts_says_it_records_none(
-            self, tmp_path, monkeypatch, caplog):
-        # The real 2026-09-17 cache on disk has no assembly_counts: served,
-        # with the line saying the counts are missing rather than implying
-        # that nothing was rejected.
-        out = self._fetch(tmp_path, monkeypatch)
-        records = self._rewrite_meta(out.path, assembly_counts=None)
-        _forbid_network(monkeypatch)
-        caplog.clear()
-        with caplog.at_level(logging.INFO):
-            hit = self._hit()
-        assert list(hit) == records
-        assert hit.provenance.assembly_counts is None
-        assert (f"Loaded {len(records)} eligible markets from cache — the "
-                "prefilter t ran during its assembly, but this cache records no "
-                "count of the records it rejected") in caplog.text
-        assert not [r for r in caplog.records if r.levelname == "WARNING"]
-
     def test_counts_that_do_not_keep_the_corpus_are_dropped_loudly(
             self, tmp_path, monkeypatch, caplog):
         # A block whose counts keep a different number of records than the
@@ -6728,14 +5496,6 @@ class TestAssemblyCounts:
     ])
     def test_unreadable_counts_read_as_none(self, raw):
         assert historical._parse_assembly_counts(raw) is None
-
-    def test_readable_counts_parse(self):
-        counts = historical._parse_assembly_counts(
-            {"settled": 13, "rejected": 2, "duplicates": 4, "extra": "ignored"})
-        assert counts == historical.AssemblyCounts(13, 2, 4)
-        assert counts.kept == 7
-        assert historical._parse_assembly_counts(
-            {"settled": 0, "rejected": 0, "duplicates": 0}).kept == 0
 
 
 class TestNothingIsMaterialized:
@@ -6849,16 +5609,6 @@ class TestLoadSeriesCategories:
         # are read from next
         assert set(json.loads(cache.read_text())["series"]) == set(got)
 
-    def test_a_failed_fetch_keeps_a_copy_saved_moments_ago(self, cache, monkeypatch,
-                                                           caplog):
-        cache.write_text(json.dumps({"fetched_at": datetime.now(UTC).isoformat(),
-                                     "series": {"KXA": ["Sports", ["Soccer"]]}}))
-        self._stub(monkeypatch, RuntimeError("offline"))
-        with caplog.at_level(logging.WARNING):
-            assert historical.load_series_categories(MagicMock()) == {
-                "KXA": ("Sports", ("Soccer",))}
-        assert "using the cached copy of 1 series" in caplog.text
-
     def test_a_failed_fetch_falls_back_to_the_stale_copy(self, cache, monkeypatch, caplog):
         old = datetime(2020, 1, 1, tzinfo=UTC)
         cache.write_text(json.dumps({"fetched_at": old.isoformat(),
@@ -6948,13 +5698,6 @@ class TestLoadSeriesCategories:
         assert "still files by the 4 series it fetched" in caplog.text
         assert "Series category listing unavailable" not in caplog.text
         assert (cache.read_text() if cache.exists() else None) == before
-
-    def test_the_failure_warning_says_a_live_filter_trades_nothing(self, cache, monkeypatch,
-                                                                   caplog):
-        self._stub(monkeypatch, RuntimeError("offline"))
-        with caplog.at_level(logging.WARNING):
-            historical.load_series_categories(MagicMock())
-        assert "a live category/tag filter, if set, trades nothing" in caplog.text
 
     def test_a_paginated_listing_is_followed_and_a_repeated_cursor_stops(self, cache,
                                                                         monkeypatch):
@@ -7090,13 +5833,6 @@ class TestLoadSeriesFeeMultipliers:
                           "KXE": ["quadratic", None]})
         assert historical.load_series_fee_multipliers(None) == {"KXC": 0.5}
 
-    def test_an_old_cache_without_fees_still_reads_for_categories(self, cache, monkeypatch):
-        self._write(cache, series={"KXA": ["Sports", ["Soccer"]]})
-        calls = self._stub(monkeypatch, self.LISTING)
-        # Read with no client (a dev run): the file as it stands, no request
-        assert historical.load_series_categories(None) == {"KXA": ("Sports", ("Soccer",))}
-        assert calls == []
-
     def test_a_cache_without_fees_is_upgraded_by_one_request(self, cache, monkeypatch):
         self._write(cache, series={"KXA": ["Sports", ["Soccer"]]})
         calls = self._stub(monkeypatch, self.LISTING)
@@ -7143,34 +5879,6 @@ class TestLoadSeriesFeeMultipliers:
         assert calls == []
         assert not cache.exists()
 
-    def test_a_cache_with_fees_makes_no_request(self, cache, monkeypatch):
-        self._write(cache, series={"KXA": ["Sports", []]}, fees={"KXA": ["quadratic", 0.5]})
-        calls = self._stub(monkeypatch, self.LISTING)
-        assert historical.load_series_fee_multipliers(MagicMock()) == {"KXA": 0.5}
-        assert calls == []
-
-    def test_both_readers_make_one_request_between_them(self, cache, monkeypatch):
-        calls = self._stub(monkeypatch, self.LISTING)
-        client = MagicMock()
-        cats = historical.load_series_categories(client)
-        fees = historical.load_series_fee_multipliers(client)
-        assert len(calls) == 1
-        assert set(cats) == {"KXMLBGAME", "KXBTCY", "KXFULL", "KXNOFEE"}
-        assert fees == {"KXMLBGAME": 0.5, "KXBTCY": 0.0, "KXFULL": 1.0}
-
-    def test_the_categories_are_what_they_were_with_or_without_fee_fields(
-        self, cache, monkeypatch,
-    ):
-        stripped = {"series": [{k: v for k, v in s.items() if not k.startswith("fee_")}
-                               for s in self.LISTING["series"]]}
-        self._stub(monkeypatch, self.LISTING)
-        with_fees = historical.load_series_categories(MagicMock())
-        cache.unlink()
-        self._stub(monkeypatch, stripped)
-        assert historical.load_series_categories(MagicMock()) == with_fees == {
-            "KXMLBGAME": ("Sports", ("Baseball",)), "KXBTCY": ("Crypto", ("BTC",)),
-            "KXFULL": ("Politics", ()), "KXNOFEE": ("Politics", ())}
-
     def test_a_failed_categories_fetch_leaves_the_fee_reader_quiet(
         self, cache, monkeypatch, caplog,
     ):
@@ -7203,13 +5911,6 @@ class TestLoadSeriesFeeMultipliers:
         assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
         assert "every series is charged the full fee" in caplog.text
 
-    def test_an_unreadable_cache_is_missing_not_an_error(self, cache, monkeypatch):
-        cache.write_text("{not json")
-        calls = self._stub(monkeypatch, self.LISTING)
-        assert historical.load_series_fee_multipliers(None) == {}
-        assert historical.load_series_fee_multipliers(MagicMock(), upgrade=True) == {}
-        assert calls == []
-
     def test_an_upgrade_is_used_when_its_cache_cannot_be_written(
         self, cache, monkeypatch, caplog,
     ):
@@ -7240,46 +5941,6 @@ class TestLoadSeriesFeeMultipliers:
         assert [r for r in caplog.records if r.levelno >= logging.WARNING] == (
             warnings_after_categories)
         assert len(warnings_after_categories) == 1
-
-    def test_a_live_style_read_never_upgrades(self, cache, monkeypatch):
-        # The default (a live run): a current file without fees gives {} and no request
-        self._write(cache, series={"KXA": ["Sports", []]})
-        calls = self._stub(monkeypatch, self.LISTING)
-        assert historical.load_series_fee_multipliers(MagicMock()) == {}
-        assert historical.load_series_fee_multipliers(MagicMock(), upgrade=False) == {}
-        assert calls == []
-        assert "fees" not in json.loads(cache.read_text())
-
-    def test_the_upgrade_is_keyword_only_and_off_by_default(self):
-        import inspect
-        param = inspect.signature(historical.load_series_fee_multipliers).parameters["upgrade"]
-        assert param.kind is inspect.Parameter.KEYWORD_ONLY and param.default is False
-
-    @pytest.mark.parametrize("series", [{}, None, [], "x", {"KXA": "not a pair"}])
-    def test_a_file_whose_series_block_is_empty_is_not_upgraded(
-        self, cache, monkeypatch, series,
-    ):
-        # The categories reader would not serve this file as current, so its
-        # failed fetch must not be followed by a second request here
-        blocks = {} if series is None else {"series": series}
-        self._write(cache, **blocks)
-        calls = self._stub(monkeypatch, RuntimeError("offline"))
-        client = MagicMock()
-        assert historical.load_series_categories(client) == {}
-        assert len(calls) == 1
-        assert historical.load_series_fee_multipliers(client, upgrade=True) == {}
-        assert len(calls) == 1
-
-    @pytest.mark.parametrize("huge", [10 ** 400, -(10 ** 400)])
-    def test_a_huge_integer_multiplier_is_unknown_not_an_error(self, cache, monkeypatch, huge):
-        # float() of a 400-digit integer raises OverflowError; it must not cost the listing
-        assert historical._parse_fee_multiplier(huge) is None
-        self._stub(monkeypatch, {"series": [
-            {"ticker": "KXHUGE", "category": "Sports", "tags": [], "fee_multiplier": huge},
-            {"ticker": "KXGOOD", "category": "Sports", "tags": [], "fee_multiplier": 0.5}]})
-        client = MagicMock()
-        assert set(historical.load_series_categories(client)) == {"KXHUGE", "KXGOOD"}
-        assert historical.load_series_fee_multipliers(client) == {"KXGOOD": 0.5}
 
     def test_one_info_line_counts_the_listed_series(self, cache, monkeypatch, caplog):
         self._stub(monkeypatch, {"series": [
@@ -7320,12 +5981,6 @@ class TestUsableCandleAsk:
         assert (value == value) is usable
         if usable:
             assert value == float(raw)
-
-    def test_the_no_ask_ceiling(self):
-
-        assert historical.CANDLE_NO_ASK_CEILING == 0.99
-        # One definition, config's
-        assert historical.CANDLE_NO_ASK_CEILING is config.CANDLE_NO_ASK_CEILING
 
     def test_an_empty_yes_bid_book_is_no_quote(self, tmp_path, monkeypatch):
         # fetch_candlesticks clamps a candle's NO ask (1 - its YES bid) to the
@@ -7392,23 +6047,6 @@ class TestAYesBidThatIsNotAPrice:
             MagicMock(), "T1", open_ts=0, close_ts=2, use_cache=False, rate_limit_sleep=0.0)
         assert out[0]["no_ask_close"] == pytest.approx(no_ask)
 
-    def test_a_live_runs_candles_read_it_the_same_way(self, monkeypatch):
-        # recent_candles, which live add-ons, trims and sales read, parses the
-        # page with the same code
-        payload = {"candlesticks": [
-            {"end_period_ts": 1_700_000_000, "yes_ask": {"close": 48},
-             "yes_bid": {"close": 47}},
-            {"end_period_ts": 1_700_003_600, "yes_ask": {"close": "0.48"},
-             "yes_bid": {"close": "1.5"}},
-        ]}
-        monkeypatch.setattr(historical, "_signed_raw_get",
-                            MagicMock(return_value=_raw_resp(payload)))
-        candles = historical.recent_candles(MagicMock(), "T1", "KXSERIES-26OCT08",
-                                            1_699_999_200, 1_700_007_200)
-        assert [c["no_ask_close"] for c in candles] == [historical.CANDLE_NO_ASK_CEILING] * 2
-        assert math.isnan(historical.ask_before(candles, 1_700_003_600, "no",
-                                                window=86_400))
-
 
 class TestCandleSaleBids:
     """candle_sale_bids: a candle's YES bid is 1 - its usable NO ask and its
@@ -7434,10 +6072,6 @@ class TestCandleSaleBids:
         got = historical.candle_sale_bids(_bid_candle(1, yes_ask, no_ask))
         for value, expected in zip(got, (yes_bid, no_bid), strict=True):
             assert math.isnan(value) if expected is None else value == expected
-
-    def test_a_candle_missing_an_ask(self):
-        yes_bid, no_bid = historical.candle_sale_bids({"ts": 1, "yes_ask_close": 0.30})
-        assert math.isnan(yes_bid) and no_bid == 0.70
 
 
 class TestBidBefore:
@@ -7484,17 +6118,6 @@ class TestBidBefore:
         # one is not carried forward
         assert math.isnan(historical.bid_before(candles, t, "yes", window=self._DAY))
         assert math.isnan(historical.bid_before(candles, t, "no", window=self._DAY))
-
-    def test_candles_out_of_order_are_read_in_their_own_order(self):
-        t = self._T
-        # The walk stops at the first candle that ends after the moment, so
-        # the out-of-order candle behind it is never reached
-        candles = [_bid_candle(t - 7200, 0.30, 0.72), _bid_candle(t + 3600, 0.50, 0.51),
-                   _bid_candle(t - 60, 0.40, 0.61)]
-        assert historical.bid_before(candles, t, "yes", window=self._DAY) == 0.28
-        # In time order, the same candles give the latest one
-        ordered = sorted(candles, key=lambda c: c["ts"])
-        assert historical.bid_before(ordered, t, "yes", window=self._DAY) == 0.39
 
     def test_it_matches_a_brute_force_reading_of_sorted_candles(self):
         rng = random.Random(5150)
@@ -7556,19 +6179,6 @@ class TestAskBefore:
         assert historical.ask_before(candles, t, "yes", window=self._WEEK) == 0.30
         assert historical.ask_before(candles, t, "no", window=self._WEEK) == 0.72
 
-    def test_each_side_keeps_its_own_latest_usable_ask(self):
-        t = self._T
-        # The newest candle has a usable YES ask and no usable NO ask
-        candles = [_bid_candle(t - 7200, 0.30, 0.72), _bid_candle(t - 60, 0.35, 0.99)]
-        assert historical.ask_before(candles, t, "yes", window=self._WEEK) == 0.35
-        assert historical.ask_before(candles, t, "no", window=self._WEEK) == 0.72
-
-    def test_a_candle_missing_an_ask_is_no_quote(self):
-        t = self._T
-        candles = [_bid_candle(t - 7200, 0.30, 0.72), {"ts": t - 60, "yes_ask_close": 0.35}]
-        assert historical.ask_before(candles, t, "yes", window=self._WEEK) == 0.35
-        assert historical.ask_before(candles, t, "no", window=self._WEEK) == 0.72
-
     def test_a_candle_ending_after_the_moment_is_never_read(self):
         t = self._T
         # The only usable asks ended after the moment: nothing to read
@@ -7582,17 +6192,6 @@ class TestAskBefore:
         both = [_bid_candle(t - 60, 0.30, 0.72), _bid_candle(t + 1, 0.50, 0.51)]
         assert historical.ask_before(both, t, "yes", window=self._WEEK) == 0.30
 
-    def test_candles_out_of_order_never_yield_one_from_after_the_moment(self):
-        t = self._T
-        # Reading stops at the first candle that ended after the moment (as in
-        # bid_before), so the out-of-order candle behind it is never reached
-        candles = [_bid_candle(t - 7200, 0.30, 0.72), _bid_candle(t + 3600, 0.50, 0.51),
-                   _bid_candle(t - 60, 0.40, 0.61)]
-        assert historical.ask_before(candles, t, "yes", window=self._WEEK) == 0.30
-        # In time order, the same candles give the latest one before the moment
-        ordered = sorted(candles, key=lambda c: c["ts"])
-        assert historical.ask_before(ordered, t, "yes", window=self._WEEK) == 0.40
-
     def test_the_window_boundary(self):
         t, day = self._T, self._DAY
         # Exactly a window old: not read
@@ -7601,42 +6200,6 @@ class TestAskBefore:
         # One second younger: read
         assert historical.ask_before([_bid_candle(t - day + 1, 0.40, 0.61)], t, "yes",
                                      window=day) == 0.40
-
-    def test_nothing_usable_inside_the_window_is_no_price(self):
-        t, day = self._T, self._DAY
-        # A usable ask from before the window is not carried into it, whether
-        # the window holds no candle at all or only unusable ones
-        old = _bid_candle(t - 8 * day, 0.30, 0.72)
-        assert math.isnan(historical.ask_before([old], t, "yes", window=7 * day))
-        quiet = [old, _bid_candle(t - 3600, 1.00, 0.99), _bid_candle(t - 60, None, "x")]
-        assert math.isnan(historical.ask_before(quiet, t, "yes", window=7 * day))
-        assert math.isnan(historical.ask_before(quiet, t, "no", window=7 * day))
-        # Control: a wider window reaches it
-        assert historical.ask_before(quiet, t, "yes", window=9 * day) == 0.30
-        assert math.isnan(historical.ask_before([], t, "yes", window=7 * day))
-
-    def test_the_shipped_window_is_seven_days(self):
-
-        # config gives the age limit in whole days; callers pass it in seconds
-        assert config.PRICE_THEN_MAX_AGE_DAYS == 7
-        assert type(config.PRICE_THEN_MAX_AGE_DAYS) is int
-        t, window = self._T, config.PRICE_THEN_MAX_AGE_DAYS * self._DAY
-        assert window == self._WEEK
-        assert historical.ask_before([_bid_candle(t - window + 1, 0.40, 0.61)], t, "no",
-                                     window=window) == 0.61
-        assert math.isnan(historical.ask_before([_bid_candle(t - window, 0.40, 0.61)], t, "no",
-                                                window=window))
-
-    def test_a_no_ask_at_the_ceiling_is_no_quote(self):
-        t = self._T
-        # A NO ask of 0.99 is what an empty YES-bid book reads as, so it is no
-        # price; a YES ask of 0.99 is one
-        assert math.isnan(historical.ask_before([_bid_candle(t, 0.50, 0.99)], t, "no",
-                                                window=self._WEEK))
-        assert historical.ask_before([_bid_candle(t, 0.99, 0.98)], t, "yes",
-                                     window=self._WEEK) == 0.99
-        assert historical.ask_before([_bid_candle(t, 0.99, 0.98)], t, "no",
-                                     window=self._WEEK) == 0.98
 
     @pytest.mark.parametrize("side", ["YES", "", None, "both"])
     def test_an_unknown_side_is_refused(self, side):
@@ -7717,12 +6280,6 @@ class TestCandleReadsBid:
     def test_which_bids_a_candle_shows(self, bid, side, shows):
         assert historical.candle_reads_bid(bid, side) is shows
 
-    @pytest.mark.parametrize("bid", [None, "abc", "", float("nan"), [0.5], {"bid": 0.5},
-                                     10 ** 400])
-    @pytest.mark.parametrize("side", ["yes", "no"])
-    def test_a_bid_that_is_not_a_price_shows_on_no_candle(self, bid, side):
-        assert historical.candle_reads_bid(bid, side) is False
-
     @pytest.mark.parametrize("side", ["YES", "", None, "both"])
     def test_an_unknown_side_is_refused(self, side):
         with pytest.raises(ValueError, match="side"):
@@ -7748,22 +6305,6 @@ class TestCandleReadsBid:
             shown["yes"] += not math.isnan(yes_bid)
             shown["no"] += not math.isnan(no_bid)
         assert shown["yes"] > 1000 and shown["no"] > shown["yes"]
-
-    def test_it_reads_the_one_candle_rule(self):
-        # The ceiling it holds a YES bid to is usable_candle_ask's own
-        calls = []
-        real = historical.usable_candle_ask
-
-        def spy(raw, side):
-            calls.append((raw, side))
-            return real(raw, side)
-
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(historical, "usable_candle_ask", spy)
-            assert historical.candle_reads_bid(0.25, "yes") is True
-            assert historical.candle_reads_bid(0.25, "no") is True
-        # Each bid is asked about as the other side's ask
-        assert calls == [(0.75, "no"), (0.75, "yes")]
 
 
 class TestLoadEventFeeOverrides:

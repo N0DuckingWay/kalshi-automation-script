@@ -51,10 +51,14 @@ eda_dashboard.html
 # shows (config.K_TABLE_FILENAME), written beside the page when the backtest
 # ran that option's four runs: specific to one build
 /k_table.json
-# The temporary files those two are written to before each is renamed into
+# The backtest's K by days values (config.K_BY_DAYS_FILENAME), written beside the
+# page when the backtest measured them: specific to one build
+/k_by_days.json
+# The temporary files those three are written to before each is renamed into
 # place (one per process); a build stopped part way can leave one behind
 /.backtest_filter_names.json.*.tmp
 /.k_table.json.*.tmp
+/.k_by_days.json.*.tmp
 # The Models page (config.MODEL_PAGE_FILENAME), which model_page.build_model_page
 # writes from the models' results, and the temporary file it is written to
 # before it is renamed into place (".model_dashboard.html.<process id>.tmp"); a
