@@ -6826,19 +6826,45 @@ class TestPerCategoryKToggle:
     def test_the_k_rule_reads_the_run_s_k_while_off(self):
         settings = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
         for category, spread in (("Politics", 0.25), (None, None), ("Economics", 0.0)):
-            assert config.pair_interval_discount(settings, category, spread) == 0.6
+            assert config.pair_interval_discount(settings, category, spread, gap_days=None) == 0.6
 
     def test_the_k_rule_reads_the_table_while_on(self):
         settings = _yes_settings(_varied_table())
-        assert config.pair_interval_discount(settings, "Politics", 0.25) == 0.3
-        assert config.pair_interval_discount(settings, "Politics", 0.1) == 0.5
-        assert config.pair_interval_discount(settings, "Politics", 0.7) == 1.0
-        assert config.pair_interval_discount(settings, "Economics", 0.25) == 0.6
-        assert config.pair_interval_discount(settings, "Sports", 0.95) == 0.65
+        assert config.pair_interval_discount(settings, "Politics", 0.25, gap_days=None) == 0.3
+        assert config.pair_interval_discount(settings, "Politics", 0.1, gap_days=None) == 0.5
+        assert config.pair_interval_discount(settings, "Politics", 0.7, gap_days=None) == 1.0
+        assert config.pair_interval_discount(settings, "Economics", 0.25, gap_days=None) == 0.6
+        assert config.pair_interval_discount(settings, "Sports", 0.95, gap_days=None) == 0.65
         # No category, or no usable mid spread: no k, so nothing is sized or trimmed
-        assert config.pair_interval_discount(settings, None, 0.25) is None
-        assert config.pair_interval_discount(settings, "Politics", 0.0) is None
-        assert config.pair_interval_discount(settings, "Politics", None) is None
+        assert config.pair_interval_discount(settings, None, 0.25, gap_days=None) is None
+        assert config.pair_interval_discount(settings, "Politics", 0.0, gap_days=None) is None
+        assert config.pair_interval_discount(settings, "Politics", None, gap_days=None) is None
+
+    @pytest.mark.parametrize("gap_days", [0, 7, 8, 30, 31, None])
+    def test_the_days_between_the_deadlines_change_no_k(self, gap_days):
+        # The run's k, a table's and a model's are each read without them, so
+        # days that cannot be read change nothing
+        for settings, category, model_p in (
+                (config.LIVE_DEFAULTS_SEED, None, None),
+                (_yes_settings(_varied_table()), "Politics", None),
+                (_model_settings(), None, 0.8)):
+            for read in (config.pair_interval_discount, config.pair_k_text):
+                assert read(settings, category, 0.25, model_p=model_p, gap_days=gap_days) == (
+                    read(settings, category, 0.25, model_p=model_p, gap_days=4))
+            assert config.held_pair_kelly_prob(
+                "time_series", *self._BAND_1, settings=settings, category=category,
+                model_p=model_p, gap_days=gap_days) == config.held_pair_kelly_prob(
+                "time_series", *self._BAND_1, settings=settings, category=category,
+                model_p=model_p, gap_days=4)
+
+    def test_a_caller_that_leaves_the_days_out_is_an_error(self):
+        # They have no default, so no caller can read a k without naming them
+        for read in (config.pair_interval_discount, config.pair_k_text):
+            with pytest.raises(TypeError, match="gap_days"):
+                read(config.LIVE_DEFAULTS_SEED, None, 0.25)
+        with pytest.raises(TypeError, match="gap_days"):
+            config.held_pair_kelly_prob("time_series", *self._BAND_1, model_p=None,
+                                        settings=config.LIVE_DEFAULTS_SEED, category=None)
 
     # Four asks whose mid spread is 0.25 (band 0.2-0.4) and four whose is 0.45
     # (band 0.4-0.6): A's midpoint 0.30, B's 0.55 or 0.75
@@ -6850,7 +6876,7 @@ class TestPerCategoryKToggle:
         assert config.time_series_mid_spread(*self._BAND_2) == pytest.approx(0.45)
         off = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
         assert config.held_pair_kelly_prob("time_series", *self._BAND_1, settings=off,
-                                           category="Politics", model_p=None) == (
+                                           category="Politics", model_p=None, gap_days=None) == (
             config.held_pair_win_prob("time_series", *self._BAND_1, 0.6))
         on = _yes_settings(_varied_table())
         # The band the k comes from is the band of these same four asks
@@ -6859,16 +6885,16 @@ class TestPerCategoryKToggle:
                                   (self._BAND_1, "Economics", 0.6),
                                   (self._BAND_2, "Sports", 0.7)):
             assert config.held_pair_kelly_prob("time_series", *asks, settings=on,
-                                               category=category, model_p=None) == (
+                                               category=category, model_p=None, gap_days=None) == (
                 config.held_pair_win_prob("time_series", *asks, k)), (asks, category)
         # No category: no k, so no chance; nor for a pair the model cannot read
         assert config.held_pair_kelly_prob("time_series", *self._BAND_1, settings=on,
-                                           category=None, model_p=None) is None
+                                           category=None, model_p=None, gap_days=None) is None
         assert config.held_pair_kelly_prob("same_title", *self._BAND_1, settings=on,
-                                           category="Politics", model_p=None) is None
+                                           category="Politics", model_p=None, gap_days=None) is None
         assert config.held_pair_kelly_prob("time_series", 0.30, 0.60, 0.55, 0.45,
                                            settings=on, category="Politics",
-                                           model_p=None) is None
+                                           model_p=None, gap_days=None) is None
 
     @pytest.mark.parametrize("pair_type, asks", [
         # A pair of another type, at quotes a time-series pair could read
@@ -6888,20 +6914,21 @@ class TestPerCategoryKToggle:
         off = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
         for category in ("Politics", None):
             assert config.held_pair_kelly_prob(pair_type, *asks, settings=off,
-                                               category=category, model_p=None) == (
+                                               category=category, model_p=None, gap_days=None) == (
                 config.held_pair_win_prob(pair_type, *asks, 0.6)), (pair_type, asks)
         # With it on, a pair it turns away reads as no chance, never a crash
         if pair_type != "time_series" or not all(map(math.isfinite, asks)):
             assert config.held_pair_kelly_prob(pair_type, *asks,
                                                settings=_yes_settings(_varied_table()),
-                                               category="Politics", model_p=None) is None
+                                               category="Politics", model_p=None,
+                                               gap_days=None) is None
 
     def test_a_k_of_zero_from_a_cell_reads_as_a_sure_pay(self):
         # A cell may measure no in-between mass at all; the run's k never is 0
         zero = make_k_table(0.0)
         assert config.held_pair_kelly_prob("time_series", *self._BAND_1,
                                            settings=_yes_settings(zero),
-                                           category="Politics", model_p=None) == 1.0
+                                           category="Politics", model_p=None, gap_days=None) == 1.0
 
     def test_the_toggle_values_are_what_json_can_hold(self):
         table = _varied_table()
@@ -6959,9 +6986,9 @@ class TestPairKText:
                           "holds no candidates)"),
     ])
     def test_each_source_is_worded_with_the_k_the_rule_reads(self, category, mid_spread, text):
-        assert config.pair_k_text(self._ON, category, mid_spread) == text
+        assert config.pair_k_text(self._ON, category, mid_spread, gap_days=None) == text
         # The k it names is the one the pair is sized and trimmed at
-        k = config.pair_interval_discount(self._ON, category, mid_spread)
+        k = config.pair_interval_discount(self._ON, category, mid_spread, gap_days=None)
         assert text.startswith(f"k {k:.2f} (")
 
     def test_a_categorys_own_cell_outranks_a_band_with_no_candidates(self):
@@ -6972,9 +6999,9 @@ class TestPairKText:
                  ("Sports", _VARIED_SPORTS))
         settings = _yes_settings(_varied_table(cells=cells))
         assert settings.category_k.bands[4].source == "overall"
-        assert config.pair_k_text(settings, "Politics", 0.95) == (
+        assert config.pair_k_text(settings, "Politics", 0.95, gap_days=None) == (
             "k 0.30 ('Politics' in band 0.8-1: the cell's own k)")
-        assert config.pair_k_text(settings, "Economics", 0.95) == (
+        assert config.pair_k_text(settings, "Economics", 0.95, gap_days=None) == (
             "k 0.65 ('Economics' in band 0.8-1: the overall k, as the band holds no "
             "candidates)")
 
@@ -6984,10 +7011,10 @@ class TestPairKText:
         cells = (("Pop Culture's", (_own(40, 0.617),) * config.CATEGORY_K_BAND_COUNT),
                  ("Politics", (_own(40, 0.0),) * config.CATEGORY_K_BAND_COUNT))
         settings = _yes_settings(_varied_table(cells=cells))
-        assert config.pair_k_text(settings, "Pop Culture's", 0.25) == (
+        assert config.pair_k_text(settings, "Pop Culture's", 0.25, gap_days=None) == (
             "k 0.62 (\"Pop Culture's\" in band 0.2-0.4: the cell's own k)")
         # A k of 0 (a sure win) is a k, never no k
-        assert config.pair_k_text(settings, "Politics", 0.25) == (
+        assert config.pair_k_text(settings, "Politics", 0.25, gap_days=None) == (
             "k 0.00 ('Politics' in band 0.2-0.4: the cell's own k)")
 
     @pytest.mark.parametrize("category, mid_spread", [
@@ -6997,15 +7024,15 @@ class TestPairKText:
         ("Politics", None), ("Politics", 0.0), ("Politics", -0.1),
     ])
     def test_no_k_is_no_text(self, category, mid_spread):
-        assert config.pair_interval_discount(self._ON, category, mid_spread) is None
-        assert config.pair_k_text(self._ON, category, mid_spread) is None
+        assert config.pair_interval_discount(self._ON, category, mid_spread, gap_days=None) is None
+        assert config.pair_k_text(self._ON, category, mid_spread, gap_days=None) is None
 
     def test_with_per_category_k_off_there_is_no_text(self):
         # The run's one k is no source to name: a run with the mode off names
         # no k in its lines, whatever the pair's category or mid spread
         off = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
         for category, mid_spread in (("Politics", 0.25), ("Economics", 0.95), (None, None)):
-            assert config.pair_k_text(off, category, mid_spread) is None
+            assert config.pair_k_text(off, category, mid_spread, gap_days=None) is None
 
 
 class TestPerCategoryKSavedFile:
@@ -7392,13 +7419,14 @@ class TestModelIntervalDiscount:
         # stopping the run's other pairs
         assert config.model_interval_discount(p, mid) is None
         on = _model_settings()
-        assert config.pair_interval_discount(on, None, mid, model_p=p) is None
+        assert config.pair_interval_discount(on, None, mid, model_p=p, gap_days=None) is None
         if p != 0.8:
             # A trim reads the mid spread of its own four asks: the score alone decides
             assert config.held_pair_kelly_prob("time_series", 0.40, 0.60, 0.70, 0.35,
-                                               settings=on, category=None, model_p=p) is None
+                                               settings=on, category=None, model_p=p,
+                                               gap_days=None) is None
         assert config.model_chance_text(p, mid) is None
-        assert config.pair_k_text(on, None, mid, model_p=p).startswith(
+        assert config.pair_k_text(on, None, mid, model_p=p, gap_days=None).startswith(
             "model XGBoost 1a2b3c4d: no usable score (p ")
 
 
@@ -7559,25 +7587,27 @@ class TestModelModeToggle:
     def test_the_k_rule_reads_the_model_s_chance(self):
         on = _model_settings(interval_discount=0.6)
         for p, mid in ((0.83, 0.12), (0.4, 0.5), (0.999, 0.3)):
-            k = config.pair_interval_discount(on, "Politics", mid, model_p=p)
+            k = config.pair_interval_discount(on, "Politics", mid, model_p=p, gap_days=None)
             assert k == config.model_interval_discount(p, mid)
             assert config.time_series_profit_prob(mid, k) == pytest.approx(p, abs=1e-12)
         # No score, or no usable mid spread: no k, so nothing is sized or trimmed
-        assert config.pair_interval_discount(on, "Politics", 0.2) is None
-        assert config.pair_interval_discount(on, "Politics", None, model_p=0.8) is None
-        assert config.pair_interval_discount(on, "Politics", 0.0, model_p=0.8) is None
+        assert config.pair_interval_discount(on, "Politics", 0.2, gap_days=None) is None
+        assert config.pair_interval_discount(on, "Politics", None, model_p=0.8,
+                                             gap_days=None) is None
+        assert config.pair_interval_discount(on, "Politics", 0.0, model_p=0.8,
+                                             gap_days=None) is None
         # The run's k is never read in model mode
-        assert config.pair_interval_discount(on, None, 0.2, model_p=0.8) != 0.6
+        assert config.pair_interval_discount(on, None, 0.2, model_p=0.8, gap_days=None) != 0.6
 
     def test_a_score_with_model_mode_off_is_refused(self):
         off = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
         with pytest.raises(ValueError, match="while model mode is off"):
-            config.pair_interval_discount(off, None, 0.2, model_p=0.8)
+            config.pair_interval_discount(off, None, 0.2, model_p=0.8, gap_days=None)
         with pytest.raises(ValueError, match="while model mode is off"):
             config.held_pair_kelly_prob("time_series", 0.30, 0.70, 0.55, 0.45, settings=off,
-                                        category=None, model_p=0.8)
+                                        category=None, model_p=0.8, gap_days=None)
         # A None score is the static run's own k, as always
-        assert config.pair_interval_discount(off, None, 0.2, model_p=None) == 0.6
+        assert config.pair_interval_discount(off, None, 0.2, model_p=None, gap_days=None) == 0.6
 
     def test_the_k_bound_reads_k_zero_so_the_cap_alone_bounds(self):
         for cap in (0.05, 0.35, 1.0):
@@ -7595,56 +7625,60 @@ class TestModelModeToggle:
     def test_a_trim_s_chance_is_the_model_s_held_within_its_bounds(self, p):
         on = _model_settings()
         chance = config.held_pair_kelly_prob("time_series", *self._ASKS, settings=on,
-                                             category=None, model_p=p)
+                                             category=None, model_p=p, gap_days=None)
         low, high = config.MODEL_PROBABILITY_BOUNDS
         assert chance == pytest.approx(min(high, max(low, p)), abs=1e-12)
 
     def test_a_held_pair_with_no_score_or_another_type_has_no_chance(self):
         on = _model_settings()
         assert config.held_pair_kelly_prob("time_series", *self._ASKS, settings=on,
-                                           category=None, model_p=None) is None
+                                           category=None, model_p=None, gap_days=None) is None
         assert config.held_pair_kelly_prob("same_title", *self._ASKS, settings=on,
-                                           category=None, model_p=0.8) is None
+                                           category=None, model_p=0.8, gap_days=None) is None
         # A crossed book is no chance, whatever the model says
         assert config.held_pair_kelly_prob("time_series", 0.30, 0.60, 0.55, 0.45,
-                                           settings=on, category=None, model_p=0.8) is None
+                                           settings=on, category=None, model_p=0.8,
+                                           gap_days=None) is None
         for bad in (True, np.float64(0.8), "0.8", math.nan):
             assert config.held_pair_kelly_prob("time_series", *self._ASKS, settings=on,
-                                               category=None, model_p=bad) is None
+                                               category=None, model_p=bad, gap_days=None) is None
 
     def test_held_pair_kelly_prob_needs_its_score_named(self):
         with pytest.raises(TypeError, match="model_p"):
             config.held_pair_kelly_prob("time_series", *self._ASKS,
-                                        settings=config.LIVE_DEFAULTS_SEED, category=None)
+                                        settings=config.LIVE_DEFAULTS_SEED, category=None,
+                                        gap_days=None)
 
     def test_the_k_text_names_the_model_and_its_chance(self):
         on = _model_settings()
-        assert config.pair_k_text(on, None, 0.12, model_p=0.83) == (
+        assert config.pair_k_text(on, None, 0.12, model_p=0.83, gap_days=None) == (
             "model XGBoost 1a2b3c4d: p 0.830 (k 1.42 at mid spread 0.120)")
-        assert config.pair_k_text(on, "Politics", 0.12) == "model XGBoost 1a2b3c4d: no score"
+        assert config.pair_k_text(on, "Politics", 0.12,
+                                  gap_days=None) == "model XGBoost 1a2b3c4d: no score"
         # The bound a score is held to reads as it is, not rounded up to a certainty
-        assert config.pair_k_text(on, None, 0.12, model_p=1.5) == (
+        assert config.pair_k_text(on, None, 0.12, model_p=1.5, gap_days=None) == (
             "model XGBoost 1a2b3c4d: p 0.999 (k 0.01 at mid spread 0.120)")
         # ... and so does a mid spread under a cent
-        assert config.pair_k_text(on, None, 0.003, model_p=0.999) == (
+        assert config.pair_k_text(on, None, 0.003, model_p=0.999, gap_days=None) == (
             "model XGBoost 1a2b3c4d: p 0.999 (k 0.33 at mid spread 0.003)")
-        assert config.pair_k_text(on, None, 0.0, model_p=0.8) == (
+        assert config.pair_k_text(on, None, 0.0, model_p=0.8, gap_days=None) == (
             "model XGBoost 1a2b3c4d: no usable score (p 0.8 at mid spread 0.0)")
-        assert config.pair_k_text(on, None, 0.3, model_p=True) == (
+        assert config.pair_k_text(on, None, 0.3, model_p=True, gap_days=None) == (
             "model XGBoost 1a2b3c4d: no usable score (p True at mid spread 0.3)")
         logit = _model_settings(_pin(kind="logit",
                                      file="logit-20261216T093000Z-1a2b3c4d.joblib"))
-        assert config.pair_k_text(logit, None, 0.12, model_p=0.83).startswith(
+        assert config.pair_k_text(logit, None, 0.12, model_p=0.83, gap_days=None).startswith(
             "model Logit 1a2b3c4d: p 0.830")
         # The chance's words are model_chance_text's, the one wording a refused
         # add-on's line ends with too
-        assert config.pair_k_text(on, None, 0.12, model_p=0.83) == (
+        assert config.pair_k_text(on, None, 0.12, model_p=0.83, gap_days=None) == (
             "model XGBoost 1a2b3c4d: " + config.model_chance_text(0.83, 0.12))
         assert config.model_chance_text(None, 0.12) is None
         assert config.model_chance_text(0.83, 0.0) is None
         # The k it names is the one the pair is sized and trimmed at
-        k = config.pair_interval_discount(on, None, 0.12, model_p=0.83)
-        assert f"(k {k:.2f} at mid spread" in config.pair_k_text(on, None, 0.12, model_p=0.83)
+        k = config.pair_interval_discount(on, None, 0.12, model_p=0.83, gap_days=None)
+        assert f"(k {k:.2f} at mid spread" in config.pair_k_text(on, None, 0.12, model_p=0.83,
+                                                                 gap_days=None)
 
     def test_the_toggle_values_and_the_flags_carry_the_pin(self):
         on = _model_settings(interval_discount=0.6, rebalance=True)

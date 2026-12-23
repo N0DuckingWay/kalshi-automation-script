@@ -5217,7 +5217,7 @@ class TestLiveSettingsReachEverySite:
         assert (main_spec.pair.category, main_spec.interval_discount) == ("Politics", 0.5)
         for spec in (ts, main_spec):
             assert spec.interval_discount == config.pair_interval_discount(
-                settings, spec.pair.category, spec.pair.mid_spread)
+                settings, spec.pair.category, spec.pair.mid_spread, gap_days=None)
         assert ts.kelly_p == pytest.approx(1 - 0.6 * 0.30)
         assert main_spec.kelly_p == pytest.approx(1 - 0.5 * 0.45)
         # So the TS pair's Kelly fraction sits between 0.25 and the 35% cap,

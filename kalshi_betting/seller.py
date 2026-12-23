@@ -142,6 +142,7 @@ from .scanner import (
     display_title,
     get_fill_times,
     get_settlements,
+    held_pair_gap_days,
     held_pair_kind,
     held_pairs,
     held_positions_bid_value,
@@ -1435,7 +1436,7 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
         not_trimming("its two markets cannot be shown to be a time-series pair held this "
                      "way round, so its chance of paying cannot be read")
         return None, None
-    pair_type, market_a, market_b = kind
+    pair_type, market_a, market_b, stated_days = kind
     if partner is not None and (pair_type != "time_series" or market_b.ticker != lone_ticker):
         # The forecast for what is left is the later market's chance of paying once
         # the earlier one has paid $0; no other lone leg has one. held_pair_kind
@@ -1575,6 +1576,11 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
                 " now), so the model's score does not fit them")
             return None, None
         model_p = score.p
+    # Cross-module: the days between its two deadlines, counted as when buying
+    # (None when they cannot be read, a lone leg's when its partner closed away
+    # from its deadline), which the pair's k is read with
+    gap_days = held_pair_gap_days(market_a, market_b, stated_days,
+                                  paid_out=None if partner is None else market_a)
     # Cross-module: the chance the pair pays at its own k, as a new trade of it
     # would be sized (each ask is 1 minus the other side's best bid; a paid-out
     # partner's are its settlement price): the run's k, with per-category k on
@@ -1582,7 +1588,8 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
     # mode the k at which the forecast is the model's chance
     win_prob = held_pair_kelly_prob(pair_type, 1.0 - no_bid_a, 1.0 - yes_bid_a,
                                     1.0 - no_bid_b, 1.0 - yes_bid_b,
-                                    settings=settings, category=category, model_p=model_p)
+                                    settings=settings, category=category, model_p=model_p,
+                                    gap_days=gap_days)
     if win_prob is None:
         if settings.model is not None:
             not_trimming(f"its chance of paying cannot be read from the model's score (p "
@@ -1623,7 +1630,8 @@ def _trim_one(pair: HeldPair, reads: _Reads, fills: FillTimes | None, *,
     # the k that gives it; None with both off, when the line names no k. The mid
     # spread is that of the four quotes the chance was read from
     k_text = pair_k_text(settings, category, time_series_mid_spread(
-        1.0 - no_bid_a, 1.0 - yes_bid_a, 1.0 - no_bid_b, 1.0 - yes_bid_b), model_p=model_p)
+        1.0 - no_bid_a, 1.0 - yes_bid_a, 1.0 - no_bid_b, 1.0 - yes_bid_b), model_p=model_p,
+        gap_days=gap_days)
     at_k = "" if k_text is None else f" at {k_text}"
     head = (f"Kelly trim check: {text} ({_KIND_WORDS.get(pair_type, pair_type)}), "
             f"{held_words}, {waited}, {move_text}pays {win_prob:.1%}{at_k}, "

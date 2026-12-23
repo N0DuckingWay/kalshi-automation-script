@@ -8756,7 +8756,7 @@ def _kelly_trim(position: list[BacktestTrade], day: date, portfolio_value: float
     win_prob = held_pair_kelly_prob(first.pair_type, 1.0 - no_bid_a, 1.0 - yes_bid_a,
                                     1.0 - no_bid_b, 1.0 - yes_bid_b,
                                     settings=settings, category=first.kalshi_category,
-                                    model_p=model_p)
+                                    model_p=model_p, gap_days=first.deadline_gap_days)
     if win_prob is None:
         return _NO_TRIM, None
     # The best bid of the side each leg holds (scanner.leg_sides), and what
@@ -16963,7 +16963,7 @@ def _simulate_at_discount(
                 continue
             pair_k = (None if monday_settings is None else
                       pair_interval_discount(monday_settings, kalshi_category, spread,
-                                             model_p=model_p))
+                                             model_p=model_p, gap_days=entry["gap_days"]))
             if pair_k is None:
                 # No table that day, or no category or band, or in a model
                 # replay a forecast or mid spread that gives no k: not bought
@@ -19735,7 +19735,7 @@ def _category_k_results(
                                                         replace(base, category_k=day_table))
         # The one rule a pair's k is read by; with a band and a category, the
         # table always gives one (KTable.lookup)
-        k = pair_interval_discount(known[1], filed_under, o.implied)
+        k = pair_interval_discount(known[1], filed_under, o.implied, gap_days=o.gap_days)
         groups.setdefault(k, []).append(o)
         scored.append(o)
     results.scored = len(scored)
@@ -21765,12 +21765,34 @@ def _market_event_tickers(entries: list[dict]) -> dict[str, str]:
     return event_tickers
 
 
+def _pair_gap_days(entries: list[dict]) -> dict[frozenset, int]:
+    """
+    Map each pair of the entries to the days the backtest counts between its two deadlines.
+
+    A scored pair's k can depend on those days, and the backtest and live
+    runs count them one way: two rungs of one event by their wording, two
+    events by their scheduled closes (_find_entry's "gap_days"). The pair
+    database counts every pair by its wording, so its own count is not read.
+    A pair is named by its two tickers in no order, since the database orders
+    a pair by its stated deadlines and the backtest by its markets' closes.
+
+    Args:
+        entries (list[dict]): Prepared entry records.
+
+    Returns:
+        dict[frozenset, int]: {market A's ticker, market B's ticker} -> days.
+    """
+    return {frozenset((rec["entry"]["mA"]["ticker"], rec["entry"]["mB"]["ticker"])):
+            rec["entry"]["gap_days"] for rec in entries}
+
+
 def _saved_forecasts(
     rows: Any,
     settings: LiveSettings,
     month_tables: Sequence[tuple[int, KTable]] | None,
     event_tickers: Mapping[str, str],
     *,
+    gap_days: Mapping[frozenset, int],
     series_categories: Mapping | None,
 ) -> np.ndarray | None:
     """
@@ -21806,6 +21828,9 @@ def _saved_forecasts(
             first at or before every row's hour; None at one k.
         event_tickers (Mapping[str, str]): Market ticker -> its event
             ticker (_market_event_tickers).
+        gap_days (Mapping[frozenset, int]): Each pair's two market tickers ->
+            the days between its deadlines as the backtest counts them
+            (_pair_gap_days). A pair it lacks has no days to give the k rule.
         series_categories (Mapping | None): Kalshi's /series listing.
 
     Returns:
@@ -21839,15 +21864,19 @@ def _saved_forecasts(
                             "(%r), so this run keeps no model results", int(rows.ts[place]),
                             ticker_a, ticker_b, spread)
             return None
+        # The days the backtest counts between the pair's deadlines, never the
+        # pair database's own count, which reads two events by their wording
+        days = gap_days.get(frozenset(rows.tickers[int(rows.pair[place])]))
         if month_of is None:
             # At one k: the saved k, by the one rule (which reads no category then)
-            k = pair_interval_discount(settings, None, spread)
+            k = pair_interval_discount(settings, None, spread, gap_days=days)
         else:
             month = int(month_of[place])
             if month not in month_settings:
                 month_settings[month] = replace(settings, category_k=month_tables[month][1])
             k = pair_interval_discount(month_settings[month],
-                                       categories[int(rows.pair[place])], spread)
+                                       categories[int(rows.pair[place])], spread,
+                                       gap_days=days)
             if k is None:
                 # No listed category: the band's k, every category together
                 k = month_tables[month][1].bands[band].k
@@ -21889,6 +21918,7 @@ def _model_views(
     replays: _ModelReplays,
     event_tickers: Mapping[str, str],
     *,
+    gap_days: Mapping[frozenset, int],
     series_categories: Mapping | None,
 ) -> dict[tuple[date, str], ModelView] | None:
     """
@@ -21922,6 +21952,9 @@ def _model_views(
         event_tickers (Mapping[str, str]): Market ticker -> its event
             ticker (_market_event_tickers), for the saved settings'
             per-category k.
+        gap_days (Mapping[frozenset, int]): Each pair's two market tickers ->
+            the days between its deadlines (_pair_gap_days), which the saved
+            settings' k is read with.
         series_categories (Mapping | None): Kalshi's /series listing.
 
     Returns:
@@ -21985,7 +22018,7 @@ def _model_views(
         if saved.name is not None:
             # The saved settings' forecast on the same hours
             saved_p = _saved_forecasts(base, saved.settings, month_tables, event_tickers,
-                                       series_categories=series_categories)
+                                       gap_days=gap_days, series_categories=series_categories)
             if saved_p is None:
                 return None
             forecasts[saved.name] = saved_p
@@ -22131,6 +22164,7 @@ def _model_results(
                 # saved forecast files each pair by market A's event ticker,
                 # which the entries hold
                 views = _model_views(model_run, replayed, _market_event_tickers(entries),
+                                     gap_days=_pair_gap_days(entries),
                                      series_categories=series_categories)
             except (model_lab.ModelLabError, sqlite3.Error) as exc:
                 # A missing file or one of another format (ModelLabError), or

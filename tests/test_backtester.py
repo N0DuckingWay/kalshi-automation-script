@@ -33960,7 +33960,8 @@ class TestModelResults:
             "band's k, their pair's series having no category in Kalshi's listing"
             for count in (6, 4)]
 
-    def test_the_saved_forecast_reads_a_candle_whose_a_has_no_bid_as_the_kelly_gate(self):
+    def test_the_saved_forecast_reads_a_candle_whose_a_has_no_bid_as_the_kelly_gate(
+            self, monkeypatch):
         # A with no YES bid: its NO ask as the candles store it (0.99). The
         # saved settings' forecast on that hour is the Kelly gate's on the
         # same candle, never one from the midpoint a missing bid leaves out
@@ -33977,7 +33978,25 @@ class TestModelResults:
         assert trade.entry_nA == 0.99
         rows = _scored([("QA", "QB", _hour(_LADDER_M1, 17), 0.5, 0, 0.58, "EVA-1",
                          (0.03, 0.99, 0.50, 0.52))])
-        (p,) = backtester._saved_forecasts(rows, saved, None, {}, series_categories=None)
+        days = backtester._pair_gap_days([record])
+        assert days == {frozenset(("QA", "QB")): trade.deadline_gap_days} == {
+            frozenset(("QA", "QB")): 10}
+        read, real = [], backtester.pair_interval_discount
+
+        def recording(*args, **kwargs):
+            """The k rule, recording the days it was handed."""
+            read.append(kwargs["gap_days"])
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(backtester, "pair_interval_discount", recording)
+        (p,) = backtester._saved_forecasts(rows, saved, None, {}, gap_days=days,
+                                           series_categories=None)
+        # Read with the days the backtest counted for the pair; a pair the
+        # entries do not hold has none to give
+        assert read == [10]
+        assert backtester._saved_forecasts(rows, saved, None, {}, gap_days={},
+                                           series_categories=None) == [p]
+        assert read == [10, None]
         assert p == _priced_at(trade)
         # Not the forecast at the strict midpoint (a bid of 0, a NO ask of 1)
         assert p != time_series_profit_prob(time_series_mid_spread(0.03, 1.0, 0.50, 0.52),

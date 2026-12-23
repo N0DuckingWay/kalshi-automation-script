@@ -9937,12 +9937,12 @@ class TestHeldPairKind:
         if ladders:
             [pair] = pairs
             assert pair.stated_gap_days == 19
-            assert _kind_of(pair) == ("time_series", pair.market_a, pair.market_b)
+            assert _kind_of(pair) == ("time_series", pair.market_a, pair.market_b, 19)
         else:
             # The switch decides what may be bought; this reads what is held
             assert pairs == []
         kind = scanner.held_pair_kind(yes_market=early, no_market=late)
-        assert kind == ("time_series", early, late)
+        assert kind == ("time_series", early, late, 19)
         assert kind[1] is early and kind[2] is late
         # YES on the later deadline is not the trade
         assert scanner.held_pair_kind(yes_market=late, no_market=early) is None
@@ -9963,7 +9963,7 @@ class TestHeldPairKind:
         assert (pair.market_a, pair.market_b) == (early, late)
         if close_a is None:
             early.close_time = None
-        assert scanner.held_pair_kind(early, late) == ("time_series", early, late)
+        assert scanner.held_pair_kind(early, late) == ("time_series", early, late, 19)
         assert scanner.held_pair_kind(late, early) is None
 
     def test_a_ladder_wider_than_the_gap_cap_still_reads(self, monkeypatch):
@@ -9972,7 +9972,7 @@ class TestHeldPairKind:
         early, late = self._rungs(late="by June 30, 2026",
                                   close_b=datetime(2026, 6, 30, tzinfo=UTC))
         assert self._ts([early, late], monkeypatch) == []
-        assert scanner.held_pair_kind(early, late) == ("time_series", early, late)
+        assert scanner.held_pair_kind(early, late) == ("time_series", early, late, 121)
 
     @pytest.mark.parametrize("early, late, event, event_title", [
         # Year-less wording states no calendar day to order the rungs by
@@ -10001,7 +10001,7 @@ class TestHeldPairKind:
                       self._rungs("by October 1, 2026", "by October 21, 2026",
                                   event_title="Starship flights")):
             [pair] = self._ts(rungs, monkeypatch)
-            assert _kind_of(pair) == ("time_series", *rungs)
+            assert _kind_of(pair) == ("time_series", *rungs, pair.stated_gap_days)
 
     def test_snapshot_rungs_of_one_event_are_no_pair(self, monkeypatch):
         one = _mock_market(ticker="S1", event_ticker="KXSNAP-1",
@@ -10024,7 +10024,7 @@ class TestHeldPairKind:
         [pair] = self._ts([late, early], monkeypatch)
         assert pair.stated_gap_days is None and pair.pair_type == "time_series"
         kind = _kind_of(pair)
-        assert kind == ("time_series", early, late)
+        assert kind == ("time_series", early, late, None)
         assert kind[1] is pair.market_a and kind[2] is pair.market_b
         # YES on the later deadline is not the trade
         assert scanner.held_pair_kind(yes_market=late, no_market=early) is None
@@ -10034,7 +10034,7 @@ class TestHeldPairKind:
         # it, but it is still the pair held
         early, late = _ts_pair_markets(gap_days=45, pA=0.70, pB=0.30)
         assert self._ts([early, late], monkeypatch) == []
-        assert scanner.held_pair_kind(early, late) == ("time_series", early, late)
+        assert scanner.held_pair_kind(early, late) == ("time_series", early, late, None)
         assert scanner.held_pair_kind(late, early) is None
 
     def test_year_less_deadlines_closing_days_apart_read_on_the_close_order(self,
@@ -10046,7 +10046,7 @@ class TestHeldPairKind:
         assert scanner._stated(early, scanner._market_deadline_profile(early)) is None
         assert scanner._stated(late, scanner._market_deadline_profile(late)) is None
         [pair] = self._ts([early, late], monkeypatch)
-        assert _kind_of(pair) == ("time_series", early, late)
+        assert _kind_of(pair) == ("time_series", early, late, pair.stated_gap_days)
         assert scanner.held_pair_kind(late, early) is None
 
     def test_dated_deadlines_that_agree_with_the_closes_read_even_minutes_apart(self,
@@ -10059,7 +10059,7 @@ class TestHeldPairKind:
                       datetime(2026, 3, 20, 12, 30, tzinfo=UTC), yes_ask=0.60)
         assert not scanner._closes_apart(early, late)
         [pair] = self._ts([early, late], monkeypatch)
-        assert _kind_of(pair) == ("time_series", early, late)
+        assert _kind_of(pair) == ("time_series", early, late, pair.stated_gap_days)
         assert scanner.held_pair_kind(late, early) is None
 
     def test_equal_closes_across_events_give_no_order(self, monkeypatch):
@@ -10075,7 +10075,7 @@ class TestHeldPairKind:
         # Control: one second between the closes and the pair reads
         late.close_time = close + timedelta(seconds=1)
         [pair] = self._ts([early, late], monkeypatch)
-        assert _kind_of(pair) == ("time_series", early, late)
+        assert _kind_of(pair) == ("time_series", early, late, pair.stated_gap_days)
 
     @pytest.mark.parametrize("wording_a, wording_b", [
         ("by December 2026", "by December 31, 2026"),
@@ -10144,7 +10144,7 @@ class TestHeldPairKind:
         assert (pair.market_a, pair.market_b) == (a, b)
         assert [m for m in caplog.messages if m.startswith(_STATED_UNREAD)] == [
             _STATED_UNREAD_LINE + "1"]
-        assert _kind_of(pair) == (("time_series", a, b) if reads else None)
+        assert _kind_of(pair) == (("time_series", a, b, None) if reads else None)
         assert scanner.held_pair_kind(b, a) is None
 
     @pytest.mark.parametrize("bound", [60, 7_200])
@@ -10163,7 +10163,7 @@ class TestHeldPairKind:
             # The finder forms the pair at every gap, A the first to close
             [pair] = self._ts([a, b], monkeypatch)
             assert (pair.market_a, pair.market_b) == (a, b)
-            return _kind_of(pair), ("time_series", a, b)
+            return _kind_of(pair), ("time_series", a, b, None)
 
         # Patching config's copy moves nothing: scanner's hour still decides
         monkeypatch.setattr(config, "HELD_PAIR_CLOSE_GAP_SECONDS", bound)
@@ -10201,7 +10201,7 @@ class TestHeldPairKind:
         [pair] = self._ts([dated, respelled], monkeypatch)
         assert (pair.pair_type, pair.market_a, pair.market_b) == (
             "time_series", dated, respelled)
-        assert _kind_of(pair) == (("time_series", dated, respelled) if reads else None)
+        assert _kind_of(pair) == (("time_series", dated, respelled, None) if reads else None)
         assert scanner.held_pair_kind(respelled, dated) is None
         # Spelled alike, inside the bound they have the shape of the
         # same-title pair they may have been bought as: identically worded,
@@ -10228,7 +10228,7 @@ class TestHeldPairKind:
         a = _cross("X-A", "KXAA-1", wording_a, datetime(2026, 3, 1, tzinfo=UTC))
         b = _cross("X-B", "KXBB-1", wording_b, datetime(2026, 3, 9, tzinfo=UTC), yes_ask=0.60)
         # Control: with both closes readable the pair reads
-        assert scanner.held_pair_kind(a, b) == ("time_series", a, b)
+        assert scanner.held_pair_kind(a, b) == ("time_series", a, b, None)
         a.close_time, b.close_time = close_a, close_b
         assert scanner.held_pair_kind(a, b) is None
         assert scanner.held_pair_kind(b, a) is None
@@ -10236,7 +10236,7 @@ class TestHeldPairKind:
     def test_two_naive_closes_compare_as_the_finder_compares_them(self):
         a = _cross("X-A", "KXAA-1", "by March 1", datetime(2026, 3, 1))
         b = _cross("X-B", "KXBB-1", "by March 9", datetime(2026, 3, 9), yes_ask=0.60)
-        assert scanner.held_pair_kind(a, b) == ("time_series", a, b)
+        assert scanner.held_pair_kind(a, b) == ("time_series", a, b, None)
 
     @pytest.mark.parametrize("event_a, event_b", [
         ("", "KXBB-1"), ("KXAA-1", ""), (None, "KXBB-1"), ("KXAA-1", None)])
@@ -10249,7 +10249,7 @@ class TestHeldPairKind:
         a = _cross("X-A", "KXAA-1", wording_a, datetime(2026, 3, 1, tzinfo=UTC))
         b = _cross("X-B", "KXBB-1", wording_b, datetime(2026, 3, 9, tzinfo=UTC), yes_ask=0.60)
         # Control: with both events named the pair reads
-        assert scanner.held_pair_kind(a, b) == ("time_series", a, b)
+        assert scanner.held_pair_kind(a, b) == ("time_series", a, b, None)
         a.event_ticker, b.event_ticker = event_a, event_b
         if isinstance(event_a, str) and isinstance(event_b, str):
             # The finder refuses the pair (it used to form it): a blank event
@@ -10303,7 +10303,7 @@ class TestHeldPairKind:
         # Control: one strike at the two deadlines is the pair
         same = strike("KXBTC-B-80", "KXBTCB-1", 9, "$80,000 or above", 0.60)
         [pair] = self._ts([low, same], monkeypatch)
-        assert _kind_of(pair) == ("time_series", low, same)
+        assert _kind_of(pair) == ("time_series", low, same, pair.stated_gap_days)
 
     # ── every shape an account can hold ─────────────────────────────────────
 
@@ -10368,7 +10368,7 @@ class TestHeldPairKind:
                                     close_time=closes[1])
                 [pair] = self._ts(rng.sample([early, late], 2), monkeypatch)
                 assert pair.stated_gap_days == (day_b - day_a).days
-                assert _kind_of(pair) == ("time_series", early, late)
+                assert _kind_of(pair) == ("time_series", early, late, pair.stated_gap_days)
                 assert scanner.held_pair_kind(late, early) is None
                 assert not scanner._identical_wording(early, late)
                 seen["ladder"] += 1
@@ -10400,7 +10400,8 @@ class TestHeldPairKind:
             [pair] = pairs
             assert (pair.market_a, pair.market_b) == (first, second)
             expected = dated or gap > bound
-            assert _kind_of(pair) == (("time_series", first, second) if expected else None)
+            assert _kind_of(pair) == (("time_series", first, second, pair.stated_gap_days)
+                                       if expected else None)
             assert scanner.held_pair_kind(second, first) is None
             seen["cross_read" if expected else "cross_refused"] += 1
         assert seen["same_title"] == seen["ladder"] == 80
@@ -10620,6 +10621,90 @@ class TestCrossEventStatedDeadlines:
 def _named(ticker: str) -> SimpleNamespace:
     """A market with just a ticker, as HeldPair.matches reads one."""
     return SimpleNamespace(ticker=ticker)
+
+
+class TestHeldPairDays:
+    """The days between a held pair's two deadlines: counted as when the pair
+    was bought, or None when they cannot be read."""
+
+    @staticmethod
+    def _days(a, b, *, paid_out=None):
+        """held_pair_gap_days for a held pair (or a lone leg and its paid-out
+        partner), from held_pair_kind's own answer."""
+        kind, market_a, market_b, stated = scanner.held_pair_kind(a, b)
+        assert (kind, market_a, market_b) == ("time_series", a, b)
+        return scanner.held_pair_gap_days(a, b, stated, paid_out=paid_out)
+
+    @staticmethod
+    def _two_events(*, closed=None, year=", 2026"):
+        """Two events' markets, nine days apart by their closes; the earlier
+        one closed at `closed` when given."""
+        a = _cross("X-A", "KXAA-1", f"by March 1{year}",
+                   datetime(2026, 3, 1, 15, tzinfo=UTC) if closed is None else closed)
+        b = _cross("X-B", "KXBB-1", f"by March 10{year}", datetime(2026, 3, 10, 15, tzinfo=UTC),
+                   yes_ask=0.60)
+        return a, b
+
+    def test_two_events_count_their_closes_as_when_buying(self):
+        a, b = self._two_events()
+        assert self._days(a, b) == 9 == scanner.deadline_gap_days(a, b)
+        # Whole 24-hour days, as pair_gap_days counts a pair to buy
+        b.close_time = datetime(2026, 3, 10, 14, tzinfo=UTC)
+        assert self._days(a, b) == 8
+
+    @pytest.mark.parametrize("ladders", [True, False])
+    def test_one_event_counts_its_stated_days(self, monkeypatch, ladders):
+        early, late = TestHeldPairKind._rungs()
+        # Both rungs closing at one moment changes nothing
+        early.close_time = late.close_time = datetime(2026, 3, 20, tzinfo=UTC)
+        monkeypatch.setattr(scanner, "TIME_SERIES_SAME_EVENT_LADDERS", ladders)
+        assert self._days(early, late) == 19
+        # Nor does a rung that has paid out, whenever it closed
+        early.close_time = datetime(2026, 2, 3, tzinfo=UTC)
+        assert self._days(early, late, paid_out=early) == 19
+
+    @pytest.mark.parametrize("closed, days", [
+        (datetime(2026, 3, 1, 15, tzinfo=UTC), 9),
+        # A day either side of the deadline its wording states still counts
+        (datetime(2026, 3, 2, 4, 59, tzinfo=UTC), 8),
+        (datetime(2026, 2, 28, 0, 0, tzinfo=UTC), 10),
+        # Two days early (the event happened, or the market was closed): the
+        # closes no longer say how far apart the deadlines are
+        (datetime(2026, 2, 27, 23, 59, tzinfo=UTC), None),
+        (datetime(2026, 1, 5, tzinfo=UTC), None),
+        (datetime(2026, 3, 3, tzinfo=UTC), None),
+    ])
+    def test_a_paid_out_partner_must_have_closed_at_its_deadline(self, closed, days):
+        a, b = self._two_events(closed=closed)
+        assert self._days(a, b, paid_out=a) == days
+        # With both still open the closes are read as they are
+        assert self._days(a, b) == (b.close_time - closed).days
+
+    def test_a_paid_out_partner_whose_wording_cannot_be_read_gives_no_days(self):
+        # "by March 1" names no year, so its close cannot be checked
+        a, b = self._two_events(year="")
+        assert self._days(a, b) == 9
+        assert self._days(a, b, paid_out=a) is None
+
+    def test_days_that_cannot_be_read_are_none(self):
+        a, b = self._two_events()
+        for close in (None, "2026-03-01", datetime(2026, 3, 1), MagicMock()):
+            a.close_time = close
+            assert scanner.held_pair_gap_days(a, b, None) is None
+            assert scanner.held_pair_gap_days(a, b, None, paid_out=a) is None
+            pair = CandidatePair(market_a=a, market_b=b, pA=0.2, pB=0.6, nA=0.8, nB=0.4,
+                                 tradeable=True, canonical_title="x", pair_type="time_series")
+            assert scanner.known_gap_days(pair) is None
+            # A ladder's stated days are read without its closes
+            pair.stated_gap_days = 12
+            assert scanner.known_gap_days(pair) == 12 == scanner.pair_gap_days(pair)
+        assert scanner.known_gap_days(MagicMock()) is None
+
+    def test_a_pair_to_buy_counts_as_pair_gap_days(self, monkeypatch):
+        a, b = self._two_events()
+        [pair] = find_time_series_pairs(MagicMock(), held_tickers=set(), markets=[a, b],
+                                        settings=_live(tier_floors=False))
+        assert scanner.known_gap_days(pair) == 9 == scanner.pair_gap_days(pair)
 
 
 class TestHeldPairMatches:

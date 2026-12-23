@@ -50,7 +50,9 @@ Dependencies:
     definition of the close-time test held_pair_kind applies to two held
     markets whose stated deadline cannot be read.
     pair_gap_days() is the single reader of that gap for everything
-    downstream of pair formation, and pair_mid_spread() the single reader of
+    downstream of pair formation (known_gap_days gives the same count, or
+    None when it cannot be read, for the k a pair is sized at, and
+    held_pair_gap_days for a pair the account holds), and pair_mid_spread() the single reader of
     the mid spread on a time-series pair (the later market's midpoint minus
     the earlier one's, config.time_series_mid_spread), which enrichment writes
     from the two books and the backtest's _candidate_pair from candle quotes,
@@ -199,6 +201,7 @@ from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
+from types import SimpleNamespace
 from typing import Any
 
 from ._http import api_call_with_retry, api_error_summary, fetch_json_page
@@ -222,6 +225,7 @@ from .config import (
     MVE_MAX_EMPTY_PAGES,
     MVE_SERIES_FAMILY_PREFIX,
     ORDERS_PAGE_SIZE,
+    PAID_OUT_CLOSE_MAX_DAYS,
     PAIR_CHOICE_EXPECTED,
     PAIR_CHOICE_LABELS,
     POSITION_PAGE_SIZE,
@@ -1564,6 +1568,33 @@ def pair_gap_days(pair: Any) -> int:
     if type(stated) is int:
         return stated
     return deadline_gap_days(pair.market_a, pair.market_b)
+
+
+def known_gap_days(pair: Any) -> int | None:
+    """
+    Return the days between a pair's two deadlines (pair_gap_days); None when they cannot be read.
+
+    What a pair's k is read with (config.pair_interval_discount's gap_days):
+    strategy.pair_k reads it for a pair to buy or add to, and
+    held_pair_gap_days for a pair the account holds, so the two count the
+    days one way. A pair the finder formed always has them; None is a close
+    time that is missing or no datetime, or one with a time zone beside one
+    without, on a pair with no stated days. It never raises, so days that
+    cannot be read reach the k rule as "not known".
+
+    Args:
+        pair (Any): A CandidatePair, or anything standing in for one.
+
+    Returns:
+        int | None: The whole days, 0 or more; None when they cannot be read.
+    """
+    try:
+        gap = pair_gap_days(pair)
+    except (AttributeError, TypeError):
+        # A close time that is missing, or two that cannot be subtracted
+        return None
+    # By exact type, as pair_gap_days reads the stated days
+    return gap if type(gap) is int else None
 
 
 def pair_mid_spread(pair: Any) -> float | None:
@@ -4663,7 +4694,7 @@ def _stated(market: Any, profile: tuple) -> date | None:
                            getattr(market, "subtitle", "") or "")
 
 
-def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any] | None:
+def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any, int | None] | None:
     """
     Read whether two held markets are a time-series pair, and which is market A.
 
@@ -4712,10 +4743,14 @@ def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any] | No
             paid-out partner).
 
     Returns:
-        tuple[str, Any, Any] | None: (pair type, market A, market B), the type
-            always "time_series"; None when the two cannot be shown to be a
-            time-series pair held that way round, and for two identically
-            worded markets.
+        tuple[str, Any, Any, int | None] | None: (pair type, market A, market
+            B, stated days), the type always "time_series". The stated days
+            are the days between the two deadlines the wording states for
+            two rungs of one event, as the finder writes them on a pair to
+            buy (CandidatePair.stated_gap_days), and None for two events,
+            whose days are counted from their closes (held_pair_gap_days).
+            None when the two cannot be shown to be a time-series pair held
+            that way round, and for two identically worded markets.
     """
     by_side = {"yes": yes_market, "no": no_market}
     # Both event tickers must be known
@@ -4746,7 +4781,7 @@ def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any] | No
         # One event's rungs are ordered on their stated deadlines alone (DR-73)
         if ladder is None or ladder is SAME_DAY or ladder[0]:
             return None
-        return "time_series", market_a, market_b
+        return "time_series", market_a, market_b, ladder[1]
     # Across events: stated days that both read must differ, A's the earlier
     if ladder is SAME_DAY or (ladder is not None and ladder[0]):
         return None
@@ -4761,7 +4796,53 @@ def held_pair_kind(yes_market: Any, no_market: Any) -> tuple[str, Any, Any] | No
             or (close_a.utcoffset() is None) != (close_b.utcoffset() is None)
             or not close_a < close_b):
         return None
-    return "time_series", market_a, market_b
+    return "time_series", market_a, market_b, None
+
+
+def held_pair_gap_days(market_a: Any, market_b: Any, stated_days: int | None, *,
+                       paid_out: Any = None) -> int | None:
+    """
+    Return the days between a held pair's two deadlines, or None when they cannot be read.
+
+    Counted exactly as when a pair is bought (pair_gap_days, through
+    known_gap_days): two rungs of one event by the days their wording states,
+    two events by their closing times. seller._trim_one reads it for a pair
+    held_pair_kind has just read, and hands it to the one rule for a pair's k
+    (config.held_pair_kelly_prob).
+
+    A lone leg's partner has paid out, and a contract can close before its
+    deadline (when the event happens first, say). Its closing time then says
+    nothing about how far apart the two deadlines are, so for two events the
+    closes count only when the partner closed within
+    config.PAID_OUT_CLOSE_MAX_DAYS calendar days (read in UTC) of the
+    deadline its wording states; otherwise, or when that wording names no
+    single day, the days are not known. For two rungs of one event the
+    stated days are enough.
+
+    Args:
+        market_a (Any): Market A, the earlier deadline (for a lone leg, the
+            paid-out partner), from held_pair_kind.
+        market_b (Any): Market B, the later deadline, from held_pair_kind.
+        stated_days (int | None): held_pair_kind's fourth item: the stated
+            days for two rungs of one event, None for two events.
+        paid_out (Any): Keyword-only. The partner that has paid out, for a
+            lone leg; None (the default) while both markets are open.
+
+    Returns:
+        int | None: The whole days, 0 or more; None when they cannot be read.
+    """
+    if stated_days is None and paid_out is not None:
+        closed = getattr(paid_out, "close_time", None)
+        # The deadline its wording states, read as the finder reads a rung's
+        deadline = _stated(paid_out, _market_deadline_profile(paid_out))
+        if not isinstance(closed, datetime) or deadline is None:
+            return None
+        closed_on = (closed if closed.utcoffset() is None else closed.astimezone(UTC)).date()
+        if abs((closed_on - deadline).days) > PAID_OUT_CLOSE_MAX_DAYS:
+            return None
+    # The one count of a pair's days, handed what it reads of a pair
+    return known_gap_days(SimpleNamespace(market_a=market_a, market_b=market_b,
+                                          stated_gap_days=stated_days))
 
 
 def _shard_index(m: dict) -> int:

@@ -325,6 +325,15 @@ SPREAD_BAND_SWEEP_CEILINGS    = (0.50, 0.60, 0.70, 0.80, 0.90, 1.00)
 # never config's.
 HELD_PAIR_CLOSE_GAP_SECONDS = 60 * 60
 
+# How many calendar days a paid-out contract may have closed from the deadline
+# its wording states and still be read as having run to that deadline: one
+# (a close is read in UTC, so a deadline's last evening in America is the next
+# day there). A held contract whose partner on another event has paid out
+# counts the days between their two deadlines from the closes only then: a
+# partner that closed earlier or later no longer says how far apart they were.
+# scanner.held_pair_gap_days is its one reader.
+PAID_OUT_CLOSE_MAX_DAYS = 1
+
 # Maximum number of calendar days allowed between the deadlines of the two legs
 # in a time-series pair. The wider the gap, the more of the market-implied
 # in-between probability (the later market's price minus the earlier one's) is
@@ -7982,7 +7991,8 @@ def held_pair_win_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
 
 
 def pair_interval_discount(settings: LiveSettings, category: str | None,
-                           mid_spread: float | None, model_p=None) -> float | None:
+                           mid_spread: float | None, model_p=None, *,
+                           gap_days: int | None) -> float | None:
     """
     Return the k one time-series pair is sized and trimmed at under the run's settings; None if none.
 
@@ -8035,6 +8045,13 @@ def pair_interval_discount(settings: LiveSettings, category: str | None,
             and in the backtest only a model replay's forecast for the pair
             that day), or None when the pair has no score. Must be None
             while model mode is off.
+        gap_days (int | None): The whole days between the pair's two
+            deadlines, counted as scanner.pair_gap_days counts a pair to buy
+            (scanner.known_gap_days and held_pair_gap_days; in the backtest,
+            the days _find_entry recorded), or None when they cannot be
+            read. The run's k, a table's and a model's are each read without
+            them, so None changes no k. It has no default, so every caller
+            says what the days are, or that there are none to give.
 
     Returns:
         float | None: The k: in [0, 1] as the run's k (in (0, 1]) or a
@@ -8089,7 +8106,8 @@ def model_chance_text(model_p, mid_spread) -> str | None:
 
 
 def pair_k_text(settings: LiveSettings, category: str | None,
-                mid_spread: float | None, model_p=None) -> str | None:
+                mid_spread: float | None, model_p=None, *,
+                gap_days: int | None) -> str | None:
     """
     Word the k per-category k or model mode gives a pair, and where that k came from, for a log line.
 
@@ -8118,6 +8136,9 @@ def pair_k_text(settings: LiveSettings, category: str | None,
             (time_series_mid_spread); None when it has none.
         model_p: In model mode, the model's chance the pair pays, as handed
             to pair_interval_discount; None when the pair has no score.
+        gap_days (int | None): The days between the pair's deadlines, as
+            handed to pair_interval_discount; None when they cannot be read.
+            No wording here depends on them. No default, as there.
 
     Returns:
         str | None: With per-category k on, e.g. "k 0.62 ('Politics' in
@@ -8165,7 +8186,7 @@ def pair_k_text(settings: LiveSettings, category: str | None,
 def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
                          yes_ask_b: float, no_ask_b: float, *,
                          settings: LiveSettings, category: str | None,
-                         model_p) -> float | None:
+                         model_p, gap_days: int | None) -> float | None:
     """
     Return held_pair_win_prob at the pair's own k, read at these four asks' mid spread.
 
@@ -8182,8 +8203,9 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     there. In model mode the k is the one at which the forecast is the
     model's chance model_p, so it returns that chance (held within
     MODEL_PROBABILITY_BOUNDS, to float rounding), or None when the pair has
-    no score. model_p has no default, so every caller says what score, if
-    any, it trims at.
+    no score. model_p and gap_days have no default, so every caller says
+    what score, if any, it trims at, and how far apart the pair's deadlines
+    are.
 
     Args:
         pair_type (str): The pair's type.
@@ -8198,6 +8220,10 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
             trim's ModelScore.p, once quotes_held passed; a backtest model
             replay's trim, that day's forecast for the pair), or None when
             the pair has no score. Always None while model mode is off.
+        gap_days (int | None): The days between the pair's deadlines, handed
+            on to pair_interval_discount (a live trim's from
+            scanner.held_pair_gap_days, the backtest's from the trade's own
+            deadline_gap_days); None when they cannot be read.
 
     Returns:
         float | None: The chance, in [0, 1]; None when the pair has no k
@@ -8214,7 +8240,7 @@ def held_pair_kelly_prob(pair_type: str, yes_ask_a: float, no_ask_a: float,
     if not all(math.isfinite(quote) for quote in (yes_ask_a, no_ask_a, yes_ask_b, no_ask_b)):
         return None
     spread = time_series_mid_spread(yes_ask_a, no_ask_a, yes_ask_b, no_ask_b)
-    k = pair_interval_discount(settings, category, spread, model_p=model_p)
+    k = pair_interval_discount(settings, category, spread, model_p=model_p, gap_days=gap_days)
     return None if k is None else held_pair_win_prob(
         pair_type, yes_ask_a, no_ask_a, yes_ask_b, no_ask_b, k)
 
@@ -9360,8 +9386,10 @@ def _k_cell_rises(current: LiveSettings,
             # A table refuses a blank name, so "" is a category neither table
             # names and reads the band's own k
             category = "" if name is None else name
-            before = pair_interval_discount(current, category, mid_spread)
-            after = pair_interval_discount(proposed, category, mid_spread)
+            # No days: a k read by category and band, and the run's k, are
+            # the same however far apart a pair's deadlines are
+            before = pair_interval_discount(current, category, mid_spread, gap_days=None)
+            after = pair_interval_discount(proposed, category, mid_spread, gap_days=None)
             if before is not None and after is not None and after > before:
                 rises.append((band, name, before, after))
     rises.sort(key=lambda rise: (rise[2] - rise[3], rise[0], rise[1] is None, rise[1] or ""))
@@ -9521,8 +9549,9 @@ def rebalance_change_warnings(current: LiveSettings,
         # a side without, so only a move to a side without one is named (any
         # band reads alike)
         mid_spread = 0.5 * CATEGORY_K_BAND_WIDTH
-        if (pair_interval_discount(current, None, mid_spread) is None
-                and pair_interval_discount(proposed, None, mid_spread) is not None):
+        if (pair_interval_discount(current, None, mid_spread, gap_days=None) is None
+                and pair_interval_discount(proposed, None, mid_spread,
+                                           gap_days=None) is not None):
             table_changes.append("pairs whose series Kalshi's category listing lacks, never "
                                  "trimmed with per-category k on, can be trimmed at k "
                                  f"{_exact_number(proposed.interval_discount)}")

@@ -965,8 +965,10 @@ def _log_model_scores(score_report, portfolio: list, settings: LiveSettings) -> 
         else:
             outcome = "picked to buy"
             bought += 1
-        # The chance and the k that gives it, in the words the sizer's lines use
-        chance = pair_k_text(settings, None, scored.live_mid_spread, model_p=scored.p)
+        # The chance and the k that gives it, in the words the sizer's lines
+        # use; a model's chance is read without the days between the deadlines
+        chance = pair_k_text(settings, None, scored.live_mid_spread, model_p=scored.p,
+                             gap_days=None)
         logging.info(
             "Model score %s/%s: %s; the model's row has mid spread %.3f, quotes %.1f and "
             "%.1f hours old, moved at most %.1f cents since: %s",

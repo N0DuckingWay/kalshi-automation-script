@@ -2040,9 +2040,10 @@ def _pair_k_problems(source: str) -> list[str]:
     _holds_kelly_share to _evaluate_size, and _evaluate_size to the
     forecast, _kelly_p_at(pair, k). pair_k reads the one rule for a pair's k,
     pair_interval_discount(settings, getattr(pair, "category", None),
-    pair_mid_spread(pair), model_p=getattr(pair, "model_p", None)), at the
-    pair's own category, mid spread and model score, and _kelly_p prices at
-    its k too. The module
+    pair_mid_spread(pair), model_p=getattr(pair, "model_p", None),
+    gap_days=known_gap_days(pair)), at the pair's own category, mid spread,
+    model score and days between its deadlines, and _kelly_p prices at its k
+    too. The module
     reads no run's k (settings.interval_discount): the one interval_discount
     it reads is the spec's, in _spec_at_count, the k the spec was sized at.
 
@@ -2106,9 +2107,10 @@ def _pair_k_problems(source: str) -> list[str]:
         problems.append("_evaluate_size does not forecast at its k")
     if unparsed(_def_named(source, "pair_k"), "pair_interval_discount") != [
             "pair_interval_discount(settings, getattr(pair, 'category', None), "
-            "pair_mid_spread(pair), model_p=getattr(pair, 'model_p', None))"]:
+            "pair_mid_spread(pair), model_p=getattr(pair, 'model_p', None), "
+            "gap_days=known_gap_days(pair))"]:
         problems.append("pair_k does not read the one rule at the pair's category, "
-                        "mid spread and model score")
+                        "mid spread, model score and days between its deadlines")
     kelly_p = _def_named(source, "_kelly_p")
     if (unparsed(kelly_p, "pair_k") != ["pair_k(pair, settings)"] or binds_k(kelly_p) != 1
             or unparsed(kelly_p, "_kelly_p_at") != ["_kelly_p_at(pair, k)"]):
@@ -3395,6 +3397,44 @@ class TestTimeSeriesKellyParity:
         assert not [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Attribute)
                     and n.attr == "interval_discount" and ast.unparse(n.value) == "settings"]
 
+    def test_ast_every_reader_of_a_k_names_the_pair_s_days(self):
+        # The rule for a pair's k, and the two functions that read it for a
+        # trim and for a log line, take the days between the pair's deadlines
+        # with no default, so a caller that forgets them is an error. This
+        # checks what each caller in the bot names, so none can pass None
+        # where the days are known
+        expected = {
+            ("strategy", "pair_k"): ["known_gap_days(pair)"],
+            ("strategy", "_no_k_text"): ["known_gap_days(pair)"],
+            ("strategy", "_log_no_size"): ["known_gap_days(pair)"],
+            ("seller", "_trim_one"): ["gap_days", "gap_days"],
+            ("backtester", "_kelly_trim"): ["first.deadline_gap_days"],
+            ("backtester", "_simulate_at_discount"): ["entry['gap_days']"],
+            ("backtester", "_category_k_results"): ["o.gap_days"],
+            ("backtester", "_saved_forecasts"): ["days", "days"],
+            ("config", "held_pair_kelly_prob"): ["gap_days"],
+            # A k by category and band, a model's chance: neither reads them
+            ("config", "_k_cell_rises"): ["None", "None"],
+            ("config", "rebalance_change_warnings"): ["None", "None"],
+            ("main", "_log_model_scores"): ["None"],
+        }
+        readers = ("pair_interval_discount", "held_pair_kelly_prob", "pair_k_text")
+        found: dict = {}
+        for path in sorted(Path(config.__file__).parent.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for func in tree.body:
+                calls = [n for n in ast.walk(func) if isinstance(n, ast.Call)
+                         and (n.func.attr if isinstance(n.func, ast.Attribute)
+                              else getattr(n.func, "id", None)) in readers]
+                for call in sorted(calls, key=lambda n: (n.lineno, n.col_offset)):
+                    named = [ast.unparse(kw.value) for kw in call.keywords
+                             if kw.arg == "gap_days"]
+                    found.setdefault((path.stem, func.name), []).extend(named or ["missing"])
+        assert found == expected
+        for reader in readers:
+            spec = inspect.signature(getattr(config, reader)).parameters["gap_days"]
+            assert spec.kind is spec.KEYWORD_ONLY and spec.default is spec.empty
+
     def test_ast_the_own_k_check_catches_its_mutants(self):
         # The check above, run on changed copies of strategy.py: each change
         # sizes some pair, or prices some spec, at a k other than its own
@@ -3405,7 +3445,8 @@ class TestTimeSeriesKellyParity:
         read = "    k = pair_k(pair, settings)\n    if k is None:\n"
         rule = ('    return pair_interval_discount(settings, getattr(pair, "category", None),\n'
                 '                                  pair_mid_spread(pair), '
-                'model_p=getattr(pair, "model_p", None))\n')
+                'model_p=getattr(pair, "model_p", None),\n'
+                '                                  gap_days=known_gap_days(pair))\n')
         step = ("        sized = _evaluate_size(pair, levels, mid, portfolio_value_cents, "
                 "settings,\n                               k=k, cash_cents=cash_cents)\n")
         check = "settings, k=k, cash_cents=cash_cents),"
@@ -3440,6 +3481,8 @@ class TestTimeSeriesKellyParity:
                 rule, rule.replace('model_p=getattr(pair, "model_p", None)', "model_p=None")),
             "a rule read with no model score at all": source.replace(
                 rule, rule.replace(', model_p=getattr(pair, "model_p", None)', "")),
+            "a rule read at no days": source.replace(
+                rule, rule.replace("gap_days=known_gap_days(pair)", "gap_days=None")),
             "a size checked at the run's k": source.replace(
                 step, step.replace("k=k,", f"k={run_k},")),
             "the refusal check at the run's k": source.replace(
@@ -3487,7 +3530,7 @@ class TestTimeSeriesKellyParity:
 
         assert bound("pair_k") == [
             "None if monday_settings is None else pair_interval_discount(monday_settings, "
-            "kalshi_category, spread, model_p=model_p)"]
+            "kalshi_category, spread, model_p=model_p, gap_days=entry['gap_days'])"]
         assert bound("monday_settings") == ["settings_on(entry_date)"]
         # ... and in a model replay at the model's forecast for the pair that
         # day, read through the replay's one lookup (None with no model)
@@ -5999,7 +6042,7 @@ class TestTimeSeriesKellyParity:
         # replay (None in every other run)
         assert [(kw.arg, ast.unparse(kw.value)) for kw in forecast.keywords] == [
             ("settings", "settings"), ("category", "first.kalshi_category"),
-            ("model_p", "model_p")]
+            ("model_p", "model_p"), ("gap_days", "first.deadline_gap_days")]
         unpacked = [node for node in ast.walk(trim_rule) if isinstance(node, ast.Assign)
                     and ast.unparse(node.value) == "bids"]
         assert [ast.unparse(node.targets[0]) for node in unpacked] == [
@@ -10000,12 +10043,14 @@ class TestModelModeSizing:
                 assert compute_trade(pair, _MATRIX_VALUE_CENTS, settings=_model_on(1.0),
                                      cash_cents=cash) is None
             # The one line names the model and the chance it gave the pair
-            text = config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=p)
+            text = config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=p,
+                                      gap_days=None)
             assert text.startswith(f"model Logit 1a2b3c4d: p {max(p, 0.001):.3f} (k ")
             assert [r.getMessage() for r in caplog.records] == [
                 f"No size fits 'matrix pair' (MX-A / MX-B) this run at {text}"]
         pair = dataclasses.replace(_matrix_pair("bookless", "new"), model_p=0.10)
-        assert config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=0.10) == (
+        assert config.pair_k_text(_model_on(1.0), None, pair.mid_spread, model_p=0.10,
+                                  gap_days=None) == (
             "model Logit 1a2b3c4d: p 0.100 (k 1.12 at mid spread 0.800)")
 
     @pytest.mark.parametrize("score", [None, True, math.nan, math.inf, "0.8",
@@ -10424,7 +10469,7 @@ def _no_size_problems() -> list[str]:
                     if spec is not None:
                         problems.append(f"{where}: sized {spec.x}")
                     if kind == "new" and mode == "on":
-                        text = config.pair_k_text(on, pair.category, pair.mid_spread)
+                        text = config.pair_k_text(on, pair.category, pair.mid_spread, gap_days=None)
                         want = [(level, f"No size fits {scanner.pair_full_name(pair)} this run "
                                         f"at {text}")]
                         if text != _NO_SIZE_K_TEXT:
@@ -10544,13 +10589,15 @@ class TestNoSizeLine:
             """The line with the mode off too, naming the run's k."""
             if strategy.pair_held(pair) is not None:
                 return
-            text = config.pair_k_text(settings, pair.category, strategy.pair_mid_spread(pair))
+            text = config.pair_k_text(settings, pair.category, strategy.pair_mid_spread(pair),
+                                      gap_days=None)
             logging.log(level, "No size fits %s this run at %s", scanner.pair_full_name(pair),
                         text or f"k {strategy.pair_k(pair, settings):.2f}")
 
         def for_an_add_on_too(pair, settings, *, level):
             """The line for an add-on as well as its own line."""
-            text = config.pair_k_text(settings, pair.category, strategy.pair_mid_spread(pair))
+            text = config.pair_k_text(settings, pair.category, strategy.pair_mid_spread(pair),
+                                      gap_days=None)
             if text is not None:
                 logging.log(level, "No size fits %s this run at %s",
                             scanner.pair_full_name(pair), text)
@@ -10565,7 +10612,7 @@ class TestNoSizeLine:
                 "pair_k", lambda pair, settings: settings.interval_discount),
             "the line fires with the mode off": ("_log_no_size", fires_with_the_mode_off),
             "the line names the run's k": (
-                "pair_k_text", lambda settings, category, mid_spread, model_p=None: (
+                "pair_k_text", lambda settings, category, mid_spread, model_p=None, *, gap_days: (
                     None if settings.category_k is None
                     else f"k {settings.interval_discount:.2f} ({category!r})")),
             "an add-on gets the line too": ("_log_no_size", for_an_add_on_too),
@@ -10578,9 +10625,10 @@ class TestNoSizeLine:
                 assert _no_size_problems(), name
 
     def test_ast_the_line_reads_the_k_where_the_sizer_does(self):
-        # The line names the k pair_k reads, from the same four inputs (the
-        # run's settings, the pair's category, its mid spread and its model
-        # score), in the one wording a live trim's line uses too
+        # The line names the k pair_k reads, from the same five inputs (the
+        # run's settings, the pair's category, its mid spread, its model
+        # score and the days between its deadlines), in the one wording a
+        # live trim's line uses too
         source = inspect.getsource(strategy)
         [named] = _calls_to(_def_named(source, "_log_no_size"), "pair_k_text")
         [rule] = _calls_to(_def_named(source, "pair_k"), "pair_interval_discount")
@@ -10589,6 +10637,7 @@ class TestNoSizeLine:
             "settings", "getattr(pair, 'category', None)", "pair_mid_spread(pair)"]
         assert [(kw.arg, ast.unparse(kw.value)) for kw in named.keywords] == [
             (kw.arg, ast.unparse(kw.value)) for kw in rule.keywords] == [
-            ("model_p", "getattr(pair, 'model_p', None)")]
+            ("model_p", "getattr(pair, 'model_p', None)"),
+            ("gap_days", "known_gap_days(pair)")]
         assert strategy.pair_k_text is config.pair_k_text
         assert seller.pair_k_text is config.pair_k_text

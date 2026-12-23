@@ -95,6 +95,7 @@ from .config import (
 )
 from .scanner import (
     CandidatePair,
+    known_gap_days,
     leg_fee_multipliers,
     leg_prices,
     leg_sides,
@@ -208,8 +209,9 @@ def pair_k(pair: CandidatePair, settings: LiveSettings) -> float | None:
     Return the k (the time-series model's discount) a pair is sized at; None when it has none.
 
     config.pair_interval_discount at the pair's category
-    (CandidatePair.category), mid spread (scanner.pair_mid_spread) and model
-    score (CandidatePair.model_p): the run's k while per-category k and
+    (CandidatePair.category), mid spread (scanner.pair_mid_spread), model
+    score (CandidatePair.model_p) and days between its deadlines
+    (scanner.known_gap_days): the run's k while per-category k and
     model mode are off; with per-category k on, the k the run's table gives
     the pair's category in the band of its mid spread; in model mode, the k
     at which the forecast equals the pinned model's chance that the pair
@@ -221,7 +223,8 @@ def pair_k(pair: CandidatePair, settings: LiveSettings) -> float | None:
     pair, and prices every size it checks, and the spec it returns, at it.
 
     Args:
-        pair (CandidatePair): Supplies category, mid_spread and model_p.
+        pair (CandidatePair): Supplies category, mid_spread, model_p and the
+            days between its deadlines.
         settings (LiveSettings): The run's toggles.
 
     Returns:
@@ -235,7 +238,8 @@ def pair_k(pair: CandidatePair, settings: LiveSettings) -> float | None:
     # config.held_pair_kelly_prob) and the sell warnings read too, so the
     # sizer, the trims and the warnings never read a pair's k differently
     return pair_interval_discount(settings, getattr(pair, "category", None),
-                                  pair_mid_spread(pair), model_p=getattr(pair, "model_p", None))
+                                  pair_mid_spread(pair), model_p=getattr(pair, "model_p", None),
+                                  gap_days=known_gap_days(pair))
 
 
 def _kelly_p(pair: CandidatePair, settings: LiveSettings) -> float | None:
@@ -730,7 +734,7 @@ def _no_k_text(pair: CandidatePair, settings: LiveSettings) -> str:
         # Cross-module: the one wording of a pair's model score, as a live
         # trim's line words it
         return pair_k_text(settings, getattr(pair, "category", None), pair_mid_spread(pair),
-                           model_p=getattr(pair, "model_p", None))
+                           model_p=getattr(pair, "model_p", None), gap_days=known_gap_days(pair))
     category = getattr(pair, "category", None)
     named = repr(category) if isinstance(category, str) else "none"
     # Read by type, as compute_trade reads it; never None here (see above),
@@ -856,7 +860,7 @@ def _log_no_size(pair: CandidatePair, settings: LiveSettings, *, level: int) -> 
     # (in model mode, from the pair's score); None while per-category k and
     # model mode are off, when no line is logged
     text = pair_k_text(settings, getattr(pair, "category", None), pair_mid_spread(pair),
-                       model_p=getattr(pair, "model_p", None))
+                       model_p=getattr(pair, "model_p", None), gap_days=known_gap_days(pair))
     if text is not None:
         logging.log(level, "No size fits %s this run at %s", pair_full_name(pair), text)
 
