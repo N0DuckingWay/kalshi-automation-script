@@ -91,13 +91,15 @@ Notes:
     - Rows. Training, calibration, the test hours and the scores read only
       the hours in which a pair could be bought (buyable = 1): the model is
       only ever asked about pairs the bot could buy. A month's model learns
-      from a fixed-rate sample of its pairs' buyable hours: an hour is kept
-      when row_draw(ticker A, ticker B, hour) is below min(1,
+      from a sample of its pairs' buyable hours, and the same database
+      always gives a month the same rows. With config.MODEL_ROW_WEIGHTS at
+      "hour" the sample has one fixed rate: an hour is kept when
+      row_draw(ticker A, ticker B, hour) is below min(1,
       config.MODEL_TRAIN_MAX_ROWS / the month's buyable hours), so a pair
-      gives hours in proportion to its life, and the same database always
-      gives a month the same rows. Rows after contract A's stated
-      deadline has passed, while A's market is still open, are kept: a live
-      run sees the same rows for a pair the finder still lists.
+      gives hours in proportion to its life. The other choices keep some
+      hours more often than others (Row weights, below). Rows after contract
+      A's stated deadline has passed, while A's market is still open, are
+      kept: a live run sees the same rows for a pair the finder still lists.
     - Row weights. config.MODEL_ROW_WEIGHTS says how much each training row
       counts. "hour" (the default) counts every row the same and passes the
       libraries no weights at all, since even weights of 1 can change a
@@ -106,6 +108,7 @@ Notes:
       higher chance (_choose_rows, by the same draw), and passes the weights
       to the model, to its calibration and to the neural network's column
       importance. Filling empty values and scaling columns stay unweighted.
+      The neural network takes weights only from scikit-learn 1.7 on.
     - Columns. Each month's model reads the database's model input columns
       (its meta table's list, every value from candles at or before the
       hour), less each one-hot column (one Kalshi category or tag on one
@@ -196,7 +199,7 @@ _BUYABLE_COLUMN = "buyable"
 # The label a final model's key is made under, in place of a month
 _FINAL_LABEL = "final"
 # The one choice of config.MODEL_ROW_WEIGHT_CHOICES that weights nothing: every
-# training row counts the same, as in every model trained before the choice existed
+# training row counts the same
 _EVERY_ROW_ALIKE = config.MODEL_ROW_WEIGHT_CHOICES[0]
 # The start of scikit-learn's warning that the frozen model takes no weights.
 # It has already learned, so only the calibration needs them
@@ -1466,7 +1469,8 @@ class _TrainingSet:
             back; None when every row counts the same ("hour").
         multiplier (float | None): What a row's raw weight is multiplied by
             to give its chance of being kept (_keep_multiplier); None with
-            "hour", and infinite when every row was kept.
+            "hour", and infinite when that keeps every row. With
+            "pair_capped" it decides only the rows kept back to calibrate.
         leaf_size (int | None): The random forest's smallest leaf for this
             model, with "pair_leaf" only.
     """
@@ -1612,7 +1616,8 @@ class _RowChoice:
             the pair before the cutoff, oldest first: True for a row kept.
         weights (np.ndarray): float64: each kept row's weight, pair by pair
             and oldest first, before it is scaled to average 1.
-        multiplier (float): _keep_multiplier's number for the month.
+        multiplier (float): _keep_multiplier's number for the month, which
+            "pair_capped" uses only for the rows kept back to calibrate.
         leaf_size (int | None): The random forest's smallest leaf, with
             "pair_leaf" only.
     """
@@ -1835,7 +1840,7 @@ def _weighting_field(training: _TrainingSet, constants: _Constants) -> dict:
 
     Returns:
         dict: {"row_weights": _weighting_facts' values}; empty with "hour",
-            so such a file holds exactly what it always has.
+            so such a file has no such field.
     """
     facts = _weighting_facts(training, constants)
     return {"row_weights": facts} if facts else {}
@@ -1850,14 +1855,21 @@ def _weighting_text(training: _TrainingSet, constants: _Constants) -> str:
         constants (_Constants): The run's constants.
 
     Returns:
-        str: e.g. "row weights hour", or "row weights pair_leaf (keep
-            multiplier 812.5, smallest leaf 140)".
+        str: e.g. "row weights hour", "row weights pair_leaf (keep
+            multiplier 812.5, smallest leaf 140)", or "row weights
+            pair_capped (rows learned from kept with a chance of 16 /
+            planned hours, rows calibrated on: keep multiplier 812.5)".
     """
     text = f"row weights {constants.row_weights}"
     if training.weights is None:
         return text
     parts = ["every row kept" if math.isinf(training.multiplier)
              else f"keep multiplier {training.multiplier:.6g}"]
+    if constants.row_weights == "pair_capped":
+        # The cap alone decides the rows learned from; the multiplier the others
+        calibrated_on = [f"rows calibrated on: {parts[0]}"] if training.calibrated else []
+        parts = [f"rows learned from kept with a chance of {constants.pair_row_cap} / planned "
+                 "hours", *calibrated_on]
     if training.leaf_size is not None:
         parts.append(f"smallest leaf {training.leaf_size}")
     return f"{text} ({', '.join(parts)})"
@@ -1870,7 +1882,7 @@ def _model_key(kind: str, label: str, training: _TrainingSet, constants: _Consta
 
     When rows do not all count the same it also covers the weighting's name,
     its two numbers, the month's leaf size and every row's weight. With
-    "hour" nothing is added, so those keys are the ones every earlier run made.
+    "hour" nothing is added.
 
     Args:
         kind (str): The model's kind.
@@ -3557,10 +3569,10 @@ def train(db_file: Path | str, out_dir: Path | str, *, log_file: Path | str) -> 
     Its log lines (logger "kalshi_betting.model_lab", plain text) go to
     log_file too while it runs: the start (the database, its last day of
     data and the tested months), one line for each tested month and kind
-    (trained or reused, its pairs, event groups and rows, whether it was
-    calibrated, the rows forecast and the seconds), each final model, and
-    the finish (seconds, peak memory and the manifest's path) or the failure
-    with its traceback.
+    (trained or reused, its pairs, event groups and rows, how the rows were
+    weighted, whether it was calibrated, the rows forecast and the
+    seconds), each final model, and the finish (seconds, peak memory and
+    the manifest's path) or the failure with its traceback.
 
     Args:
         db_file (Path | str): The pair database (config.PAIR_DATA_FILE for a real run).

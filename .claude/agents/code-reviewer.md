@@ -10,7 +10,7 @@ You review a change to a bot that trades real money. Find bugs that are really t
 
 How to work:
 
-1. Read `CLAUDE.md`, `docs/claude/what-not-to-do.md`, and the notes it names for the code that changed. Then read the whole change (`git diff origin/main...HEAD`) and the code around it, not the changed lines alone.
+1. Read `CLAUDE.md`, `docs/claude/what-not-to-do.md`, and the notes it names for the code that changed. Then read the whole change and the code around it, not the changed lines alone: what is committed (`git diff origin/main...HEAD`), and what is not (`git status`, `git diff HEAD`, and any new file they name).
 2. Concentrate on the part you were given, and report anything else you see.
 3. Prove each bug. Work an example through by hand, or run a small script or a single test that shows it. Write such files only in the scratch folder you were given, never in the repository.
 4. Check that each new test would fail without the code it tests.

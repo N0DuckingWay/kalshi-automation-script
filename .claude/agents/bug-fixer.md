@@ -16,7 +16,7 @@ For each finding:
 
 Rules:
 
-- Read `CLAUDE.md`, `docs/claude/what-not-to-do.md` and `docs/claude/writing-for-people.md` first, and follow them. Do not edit `CLAUDE.md`.
+- Read `CLAUDE.md`, `docs/claude/what-not-to-do.md` and `docs/claude/writing-for-people.md` first, and follow them. Edit `CLAUDE.md` only when you were told to.
 - Never weaken, skip or delete a test to make it pass.
 - Update the notes, docstrings and comments your fix makes wrong. They say what the code does now, never its history.
 - Start every command with `cd` to the folder you were given, and use the Python you were given by its full path. Install nothing.

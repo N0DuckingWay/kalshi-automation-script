@@ -9,8 +9,11 @@ Purpose:
     checks each rule on a few made-up hours worked out by hand (which pairs
     are bought, how the choices are compared, who wins, the cash replay),
     checks that the script buys the pairs a backtest buys on the same small
-    markets, and runs the whole test once on the made-up pair database of
-    tests/model_lab_fixture.py.
+    markets, and runs the whole test on the made-up pair database of
+    tests/model_lab_fixture.py, once as its models answer and once with
+    forecasts changed so that a version wins. Both runs are worked out again
+    here: the hours and their facts in SQL, every run's purchases hour by
+    hour, every score from the saved purchases, and the report's tables.
 
 Dependencies:
     The script, loaded from its path (scripts/ is not a package);
@@ -31,11 +34,14 @@ import importlib.util
 import json
 import math
 import pathlib
+import re
 import shutil
 import sqlite3
+import types
 from collections import defaultdict
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
@@ -43,7 +49,8 @@ import pytest
 from kalshi_betting import backtester, config, model_lab, pair_db, pair_features
 
 from . import test_backtester as backtests
-from .model_lab_fixture import DATA_THROUGH, write_model_lab_fixture
+from .conftest import make_k_by_days
+from .model_lab_fixture import write_model_lab_fixture
 from .test_model_lab import _SMALL
 
 _SCRIPT = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "model_weight_test.py"
@@ -107,6 +114,20 @@ def test_it_refuses_the_code_of_another_folder(monkeypatch, tmp_path):
         script.refuse_other_code()
 
 
+@pytest.mark.parametrize("older", [False, True])
+def test_the_code_of_another_folder_is_refused_before_anything_is_made(monkeypatch, tmp_path,
+                                                                       capsys, older):
+    """Even code too old to name the test's folder."""
+    monkeypatch.setattr(config, "MODEL_WEIGHT_TEST_DIR", tmp_path / "test")
+    if older:
+        monkeypatch.delattr(config, "MODEL_WEIGHT_TEST_DIR")
+    monkeypatch.setattr(script.kalshi_betting, "__file__",
+                        str(tmp_path / "kalshi_betting" / "__init__.py"))
+    assert script.main(["--db", "none.sqlite", "--settings", "none.json"]) == 1
+    assert capsys.readouterr().out.startswith("Stopped: the bot's code was loaded from ")
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_the_choices_are_the_training_s_own():
     assert tuple(script.LABELS) == config.MODEL_ROW_WEIGHT_CHOICES
     assert {script.TODAY, *script.CONTENDERS, *script.REPORTED} == set(script.LABELS)
@@ -151,6 +172,72 @@ def test_the_settings_are_read_without_their_model(tmp_path):
     assert (record["size_cap"], record["excluded_tags"], record["k_in_use"]) == (
         0.15, ["Sports · Basketball"], "one k")
     assert path.read_bytes() == before
+
+
+def test_the_log_line_says_how_each_choice_keeps_its_rows():
+    """c is named for the rows it decides, and E's rows learned from by its cap."""
+    def line(choice: str, multiplier: float | None, calibrated: bool = True) -> str:
+        """The line for three rows learned from and two kept back, without its start."""
+        training = types.SimpleNamespace(
+            multiplier=multiplier, rate=0.25, leaf_size=None, calibrated=calibrated,
+            why_uncalibrated="too few events", paid=np.ones(5),
+            held=np.array([False, False, False, calibrated, calibrated]))
+        settings = types.SimpleNamespace(
+            pair_row_cap=16, params={script.DECIDER: {"min_samples_leaf": 5}})
+        return script.training_line(date(2026, 3, 1), choice, training, settings, 0).partition(
+            ": ")[2]
+
+    assert line("hour", None) == ("3 rows learned from, 2 calibrated on, no c (each row kept "
+                                  "with a chance of 0.2500), leaf size 5")
+    assert line("pair_planned", 45.5) == (
+        "3 rows learned from, 2 calibrated on, c 45.5000, leaf size 5")
+    assert line("pair_leaf", math.inf) == (
+        "3 rows learned from, 2 calibrated on, no c (every row kept), leaf size 5")
+    capped = "rows learned from (each kept with a chance of 16 / its pair's planned hours)"
+    assert line("pair_capped", 45.5) == (
+        f"3 {capped}, 2 calibrated on, c 45.5000 for those alone, leaf size 5")
+    assert line("pair_capped", math.inf) == (
+        f"3 {capped}, 2 calibrated on, no c (every row kept) for those alone, leaf size 5")
+    assert line("pair_capped", 45.5, calibrated=False) == (
+        f"5 {capped}, 0 calibrated on, no c, leaf size 5; NOT calibrated: too few events")
+
+
+def test_a_month_s_key_changes_with_everything_its_forecasts_depend_on(monkeypatch, tmp_path):
+    """And with nothing else: a version's wording in the report leaves it alone."""
+    base, march = model_lab._constants_now(), date(2026, 3, 1)
+
+    def key() -> str:
+        """March's key as things stand."""
+        return script.month_key(march, "digest", base)
+
+    keys = [key(), script.month_key(date(2026, 4, 1), "digest", base),
+            script.month_key(march, "other", base),
+            script.month_key(march, "digest", replace(base, pair_row_cap=5))]
+    for owner, name, value in (
+            (script, "SEED_COUNT", 4), (script, "DECIDER", "logit"),
+            (script, "CONTENDERS", script.CONTENDERS[::-1]),
+            (script, "REPORTED", script.REPORTED[::-1]),
+            (script, "LABELS", dict(reversed(script.LABELS.items()))),
+            (script, "PRICE_COLUMNS", script.PRICE_COLUMNS[::-1]),
+            (config, "installed_model_libraries", lambda: {"numpy": "0"}),
+            *((script, code, key) for code in ("seeds_of", "run_hours", "forecast_month"))):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, value)
+            keys.append(key())
+    package = pathlib.Path(script.kalshi_betting.__file__).parent
+    names = ("config", "model_lab", "model_live", "pair_db", "pair_features")
+    for name in names:
+        shutil.copy(package / f"{name}.py", tmp_path)
+    monkeypatch.setattr(script.kalshi_betting, "__file__", str(tmp_path / "__init__.py"))
+    assert key() == keys[0]
+    for name in names:
+        held = (tmp_path / f"{name}.py").read_bytes()
+        (tmp_path / f"{name}.py").write_bytes(held + b"# changed")
+        keys.append(key())
+        (tmp_path / f"{name}.py").write_bytes(held)
+    assert len(set(keys)) == len(keys)
+    monkeypatch.setattr(script, "LABELS", dict.fromkeys(script.LABELS, "Other words"))
+    assert key() == keys[0]
 
 
 # ── Which hours the rules allow ───────────────────────────────────────────────
@@ -218,7 +305,6 @@ def test_the_rules_need_a_gap_and_time_before_the_close():
 
 
 def test_model_rules_keep_the_exclusions_and_drop_k_by_days():
-    from .conftest import make_k_by_days
     saved = replace(_OPEN, exclude_categories=("Sports",), tier_floors=True,
                     k_by_days=make_k_by_days(exclude_categories=("Sports",)))
     wide = script.model_rules(saved)
@@ -227,7 +313,6 @@ def test_model_rules_keep_the_exclusions_and_drop_k_by_days():
 
 
 def test_each_hour_s_own_k_gives_its_chance():
-    from .conftest import make_k_by_days
     rows = _rows((0, 0, 0, 500, 1), (1, 1, 0, 500, 1), (2, 2, 0, 500, 1), mid=(0.2, 0.3, 0.4))
     gaps = np.array([5, 5, 31])
     names = ["Politics", None, "Politics"]
@@ -509,14 +594,18 @@ def test_among_several_the_simplest_wins_unless_one_beats_them_all(monkeypatch):
 
 def test_the_k_check_scores_every_choice_on_the_same_purchases():
     rows = _rows((0, 0, 0, 1, 1), (1, 1, 0, 1, 0), (2, 2, 0, 1, 1))
-    test = _test(rows, {"hour": [0.5] * 3, "pair_leaf": [0.8] * 3},
-                 {"hour": [0], "pair_leaf": [1]})
+    chances = {"hour": [0.5] * 3, "pair_leaf": [0.8] * 3}
+    test = _test(rows, chances, {"hour": [0], "pair_leaf": [1]})
     told = script.score_k(test)
     wide = told[script.K_WIDE]
     assert wide["purchases"] == 3 and wide["share_paid"] == pytest.approx(2 / 3)
     assert wide["gains"]["pair_leaf"].value == pytest.approx(
         (2 * math.log(0.8 / 0.5) + math.log(0.2 / 0.5)) / 3)
     assert wide["gains"]["pair_planned"].value == 0
+    # The two that are only reported are scored too, and widen nobody else's range
+    moved = script.score_k(_test(rows, {**chances, "pair_event": [0.9, 0.2, 0.3]}))[script.K_WIDE]
+    assert moved["gains"]["pair_event"].low is not None
+    assert moved["gains"]["pair_leaf"] == wide["gains"]["pair_leaf"]
     # A k that buys nothing is reported as nothing, not as a failure
     assert told[script.K_SAVED]["purchases"] == 0
     assert script.as_plain(told)[script.K_SAVED]["profit"]["value"] is None
@@ -555,6 +644,32 @@ def test_the_replay_never_spends_more_than_the_cash():
 
 # ── The whole test, on the made-up database ───────────────────────────────────
 
+# Changes to the made-up database that make every fact the script reads matter:
+# the gap between the mid prices is half the one between the asks, and the data
+# ends 14 days after one pair's later deadline and too soon for April's last ones
+_CHANGES = ("UPDATE snapshots SET gate_mid_spread = gate_mid_spread / 2",
+            "UPDATE meta SET value = '2026-05-10' WHERE key = 'data_through'")
+# The saved settings: rules narrower than model mode's, and K by days, with a k
+# for each number of days (3, 4 and 6) between a made-up pair's two deadlines
+_GAP_GROUPS = ((0, 3), (4, 5), (6, config.MAX_DEADLINE_GAP_DAYS))
+_KS = (0.3, 0.6, 1.0)
+_RULES = {"tier_floors": False, "spread_band": (0.03, 0.12), "buy_min_days_to_close": 3,
+          "exclude_categories": ("Economics",)}
+_SIZE_CAP = 0.35
+_FOREST = "random_forest"
+# The purchases won_run asks of a winner in every seed: one on each of the ten
+# events, so every version has too few without the first hour's
+_FEWEST = 10
+
+
+def _patch_whole(patcher: pytest.MonkeyPatch, folder: pathlib.Path) -> None:
+    """Patch in the small training settings, K by days' groups, the last month and the folder."""
+    for name, value in {**_SMALL, "DEADLINE_GAP_GROUPS": _GAP_GROUPS}.items():
+        patcher.setattr(config, name, value)
+    patcher.setattr(config, "MODEL_WEIGHT_TEST_DIR", folder)
+    patcher.setattr(script, "LAST_MONTH", date(2026, 4, 1))
+
+
 @pytest.fixture(scope="module")
 def whole_run(tmp_path_factory) -> dict:
     """
@@ -563,34 +678,130 @@ def whole_run(tmp_path_factory) -> dict:
     Returns:
         dict: "folder" (what it wrote), "source" and "settings" (the two
             files it read), "before" (their bytes' SHA-256 beforehand),
-            "code" (its exit code) and "home" (the folder above them all).
+            "code" (its exit code), "home" (the folder above them all) and
+            "fewest" (the purchases a winner needs in every seed).
     """
     home = tmp_path_factory.mktemp("weights")
+    source = write_model_lab_fixture(home / "source.sqlite")
+    conn = sqlite3.connect(source)
+    with conn:
+        for change in _CHANGES:
+            conn.execute(change)
+    conn.close()
+    files = {"source": source, "settings": home / "live_defaults.json"}
     with pytest.MonkeyPatch.context() as patcher:
-        for name, value in _SMALL.items():
-            patcher.setattr(config, name, value)
-        patcher.setattr(config, "LIVE_DEFAULTS_FILE", home / "live_defaults.json")
-        patcher.setattr(config, "MODEL_WEIGHT_TEST_DIR", home / "test")
-        patcher.setattr(script, "LAST_MONTH", date(2026, 4, 1))
+        _patch_whole(patcher, home / "test")
+        patcher.setattr(config, "LIVE_DEFAULTS_FILE", files["settings"])
         config.save_live_defaults(replace(
-            config.live_settings(), size_cap=0.35, exclude_categories=("Economics",)), source="")
-        source = write_model_lab_fixture(home / "source.sqlite")
-        files = {"source": source, "settings": home / "live_defaults.json"}
+            config.live_settings(), size_cap=_SIZE_CAP, pair_choice=config.PAIR_CHOICE_EXPECTED,
+            k_by_days=make_k_by_days(_KS, **_RULES), **_RULES), source="")
         before = {name: hashlib.sha256(path.read_bytes()).hexdigest()
                   for name, path in files.items()}
         code = script.main(["--db", str(source), "--settings", str(files["settings"]),
                             "--workers", "1"])
-    return {**files, "folder": home / "test", "before": before, "code": code, "home": home}
+    return {**files, "folder": home / "test", "before": before, "code": code, "home": home,
+            "fewest": script.MIN_PURCHASES}
+
+
+@pytest.fixture(scope="module")
+def won_run(whole_run, tmp_path_factory) -> dict:
+    """
+    Run it again on the same months with some kept forecasts changed, so that a version wins.
+
+    Each random forest forecasts a little above the price today. E gives what
+    happened a clearly larger chance than today does, B half as much larger,
+    and F a smaller one. The logit model's E is clearly worse than its today.
+
+    Returns:
+        dict: As whole_run's.
+    """
+    folder = tmp_path_factory.mktemp("won") / "test"
+    shutil.copytree(whole_run["folder"], folder)
+    paid = {(hour.pair, hour.ts): hour.paid for hour in _hours(whole_run["source"])}
+    for month, file in enumerate(sorted((folder / "forecasts").iterdir())):
+        with np.load(file) as held:
+            kept = {name: held[name] for name in held.files}
+        won = np.array([paid[key] for key in zip(kept["pair"].tolist(), kept["ts"].tolist(),
+                                                 strict=True)], dtype=bool)
+        for seed in range(5):
+            rng = np.random.default_rng((month, seed))
+            today = np.minimum(kept["column|break_even"] + rng.uniform(0.01, 0.06, len(won)), 0.99)
+            # The chance it gives what happened, and how much a version moves its log
+            right = np.where(won, today, 1 - today)
+            step = np.minimum(rng.uniform(0.05, 0.15, len(won)), -np.log(right) / 2)
+            for kind, choice, part in (
+                    (_FOREST, "hour", 0), (_FOREST, "pair_capped", 1), (_FOREST, "pair_leaf", -1),
+                    (_FOREST, "pair_planned", 0.5), ("logit", "hour", 0),
+                    ("logit", "pair_capped", -1)):
+                if kind == _FOREST or seed == 0:
+                    told = right * np.exp(part * step)
+                    kept[f"forecast|{kind}|{choice}|{seed}"] = np.where(won, told, 1 - told)
+        np.savez(file, **kept)
+    with pytest.MonkeyPatch.context() as patcher:
+        _patch_whole(patcher, folder)
+        patcher.setattr(script, "MIN_PURCHASES", _FEWEST)
+        code = script.main(["--db", str(folder / "pair_data.sqlite"), "--settings",
+                            str(whole_run["settings"]), "--workers", "1"])
+    return {**whole_run, "folder": folder, "code": code, "fewest": _FEWEST}
+
+
+@pytest.fixture(params=["whole_run", "won_run"])
+def either_run(request) -> dict:
+    """whole_run, then won_run."""
+    return request.getfixturevalue(request.param)
 
 
 @pytest.fixture
 def small_run(whole_run, monkeypatch) -> dict:
     """whole_run, with the small settings and its folder patched in for one test."""
-    for name, value in _SMALL.items():
-        monkeypatch.setattr(config, name, value)
-    monkeypatch.setattr(config, "MODEL_WEIGHT_TEST_DIR", whole_run["folder"])
-    monkeypatch.setattr(script, "LAST_MONTH", date(2026, 4, 1))
+    _patch_whole(monkeypatch, whole_run["folder"])
     return whole_run
+
+
+def _hours(path: pathlib.Path) -> list[types.SimpleNamespace]:
+    """
+    Every hour of March and April a live run could buy a test pair at, worked out in SQL.
+
+    Args:
+        path (pathlib.Path): The pair database.
+
+    Returns:
+        list[types.SimpleNamespace]: The hours, by pair and then by time,
+            each with script.Rows' facts, both contracts' names, the days
+            between the deadlines, when contract A is taken to close and
+            whether the saved settings leave the pair out. The event is
+            named by its group's first event.
+    """
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    found = conn.execute("""
+WITH listed AS (SELECT *, row_number() OVER (ORDER BY ticker_a, ticker_b) - 1 AS pair
+                FROM pairs WHERE impossible = 0)
+SELECT p.pair, p.ticker_a AS a, p.ticker_b AS b, s.ts, s.ask_spread AS gap,
+  s.gate_mid_spread AS mid, s.cost, s.fee, s.break_even,
+  max(1, (strftime('%s', cb.stated_deadline, '+1 day') - s.ts) / 86400) AS days,
+  ca.resolved_yes OR NOT cb.resolved_yes AS paid,
+  max(ca.settlement_ts, cb.settlement_ts) AS known_ts, p.gap_days,
+  strftime('%s', ca.stated_deadline) + 0 AS closes, ca.event_ticker AS event,
+  'Economics' IN (ca.category, cb.category) AS excluded
+FROM listed AS p JOIN contracts AS ca ON ca.ticker = p.ticker_a
+  JOIN contracts AS cb ON cb.ticker = p.ticker_b JOIN snapshots AS s ON s.pair_id = p.pair_id
+WHERE s.buyable = 1 AND date(cb.stated_deadline, '+14 days') <= '2026-05-10'
+  AND s.ts >= strftime('%s', '2026-03-01') + 0 AND s.ts < strftime('%s', '2026-05-01') + 0
+ORDER BY p.pair, s.ts""").fetchall()
+    # Events that share a pair, put together
+    group: dict[str, set[str]] = {}
+    for a, b in conn.execute("""
+SELECT DISTINCT ca.event_ticker, cb.event_ticker FROM pairs AS p
+  JOIN contracts AS ca ON ca.ticker = p.ticker_a JOIN contracts AS cb ON cb.ticker = p.ticker_b
+WHERE p.impossible = 0"""):
+        together = group.get(a, {a}) | group.get(b, {b})
+        group.update(dict.fromkeys(together, together))
+    conn.close()
+    # Live runs start on every hour of the Pacific day but midnight
+    pacific = ZoneInfo("America/Los_Angeles")
+    return [types.SimpleNamespace(**{**dict(row), "event": min(group[row["event"]])})
+            for row in found if datetime.fromtimestamp(row["ts"], pacific).hour]
 
 
 def _purchases(folder: pathlib.Path) -> list[dict]:
@@ -599,6 +810,11 @@ def _purchases(folder: pathlib.Path) -> list[dict]:
         rows = list(csv.DictReader(handle))
     numbers = ("seed", "ts", "gap", "cost", "fee", "break_even", "days", "known_ts", "paid")
     return [{**row, **{name: float(row[name]) for name in numbers}} for row in rows]
+
+
+def _saved(folder: pathlib.Path) -> dict:
+    """The scores as saved: every purchase's, and the rest's under "without_first_hour"."""
+    return json.loads((folder / script.SCORES_NAME).read_text(encoding="utf-8"))
 
 
 def test_it_finishes_and_writes_only_to_its_own_folder(whole_run):
@@ -613,9 +829,9 @@ def test_it_finishes_and_writes_only_to_its_own_folder(whole_run):
         "source.sqlite", "live_defaults.json", "test"}
     for name, digest in whole_run["before"].items():
         assert hashlib.sha256(whole_run[name].read_bytes()).hexdigest() == digest
-    facts = json.loads((folder / "scores.json").read_text())["facts"]
+    facts = _saved(folder)["facts"]
     assert facts["Database SHA-256"] == whole_run["before"]["source"]
-    assert facts["Last day of data"] == DATA_THROUGH.isoformat()
+    assert facts["Last day of data"] == "2026-05-10"
 
 
 def test_the_log_shows_what_each_month_learned_from_before_any_score(whole_run):
@@ -626,27 +842,60 @@ def test_the_log_shows_what_each_month_learned_from_before_any_score(whole_run):
         for label in script.LABELS.values():
             [line] = [line for line in training.splitlines() if f"{month}  {label}: " in line]
             assert "rows learned from" in line and "leaf size" in line
-            assert "no c" in line if label == "A. Today" else " c" in line
+            # Only today's rows are kept at one rate for all
+            assert bool(re.search(r", (c [\d,.]+|no c \(every row kept\))( for those alone)?, ",
+                                  line)) == (label != "A. Today")
+            assert ("no c (each row kept with a chance of " in line) == (label == "A. Today")
         assert f"{month}  " in training and "more than 1.5 votes" in training
 
 
-def test_the_report_says_where_it_starts_and_names_no_setting(whole_run):
-    folder = whole_run["folder"]
+def test_the_report_says_where_it_starts_and_names_no_setting(either_run):
+    folder = either_run["folder"]
     report = (folder / "report.md").read_text(encoding="utf-8")
-    assert report.startswith("# Which training rows should count more?\n\n**No version beat")
+    assert report.startswith("# Which training rows should count more?\n\n**")
     assert "January 2026 had too few settled events to learn from, so the test starts in " \
            "March 2026." in report
     for private in ("Economics", "size cap", "size_cap", "gap_limits", "excluded"):
         assert private not in report
         assert private not in (folder / "scores.json").read_text(encoding="utf-8")
         assert private not in (folder / "test.log").read_text(encoding="utf-8")
-    assert json.loads((folder / "settings.json").read_text())["size_cap"] == 0.35
+    assert json.loads((folder / "settings.json").read_text())["size_cap"] == _SIZE_CAP
+
+
+def test_the_hours_and_every_fact_of_them_are_the_database_s(small_run):
+    """Each hour a run could buy a test pair at, with its facts, as SQL alone gives them."""
+    path = small_run["source"]
+    conn = pair_db.open_read_only(path)
+    db = model_lab._read_database(conn, path)
+    conn.close()
+    rows, chances = script.load_forecasts(
+        sorted((small_run["folder"] / "forecasts").iterdir()), db)
+    order, hours = np.lexsort((rows.ts, rows.pair)), _hours(path)
+    for name in ("pair", "ts", "gap", "mid", "cost", "fee", "break_even", "days", "paid",
+                 "known_ts"):
+        assert getattr(rows, name)[order].tolist() == [getattr(hour, name) for hour in hours], name
+    assert [db.groups[event] for event in rows.event[order]] == [hour.event for hour in hours]
+    # March begins with the hours left of 28 February in Pacific time
+    assert hours and min(rows.ts) == datetime(2026, 3, 1, tzinfo=UTC).timestamp()
+    assert all(np.all((told >= 0.001) & (told <= 0.999)) for told in chances.values())
+    # Another seed gives other forecasts, and the larger leaf only another forest
+    for choice in ("hour", "pair_planned", "pair_capped", "pair_leaf"):
+        assert len({chances[(_FOREST, choice, seed)].tobytes() for seed in range(5)}) == 5
+    for kind in ("logit", "xgboost", "neural_network"):
+        assert chances[(kind, "pair_leaf", 0)] is chances[(kind, "pair_planned", 0)]
 
 
 def test_every_purchase_follows_the_rules(whole_run):
     rows = _purchases(whole_run["folder"])
     models = [row for row in rows if row["picked_by"] in script.LABELS]
     assert {row["model"] for row in models} == set(config.MODEL_KINDS)
+    # The excluded category's contracts are never bought, though the test's hours hold some
+    conn = sqlite3.connect(whole_run["source"])
+    excluded = {ticker for ticker, in conn.execute(
+        "SELECT ticker FROM contracts WHERE category = 'Economics'")}
+    conn.close()
+    assert excluded & {hour.a for hour in _hours(whole_run["source"])}
+    assert not excluded & {row[leg] for row in rows for leg in ("contract_a", "contract_b")}
     runs = defaultdict(list)
     for row in models:
         # The chance it was picked at beats the price with fees, held to the bounds
@@ -654,8 +903,6 @@ def test_every_purchase_follows_the_rules(whole_run):
         assert 0.001 <= chance <= 0.999 and chance > row["break_even"] and row["gap"] > 0
         assert float(row["monthly_return"]) == config.expected_monthly_return(
             chance, row["cost"], row["fee"], int(row["days"]))
-        # The excluded category's events are never bought
-        assert "ECON" not in row["contract_a"] and "ECON" not in row["contract_b"]
         runs[(row["model"], row["picked_by"], row["seed"])].append(row)
     for bought in runs.values():
         free = {}
@@ -666,41 +913,382 @@ def test_every_purchase_follows_the_rules(whole_run):
     assert {row["ts"] for row in rows} <= hours
 
 
-def test_the_scores_can_be_worked_out_again_from_the_purchase_table(whole_run):
-    """The main score, its range and its p-value, from the two saved tables alone."""
-    folder = whole_run["folder"]
-    rows = [row for row in _purchases(folder) if row["model"] == "random_forest"]
-    with open(folder / "events.csv", encoding="utf-8", newline="") as handle:
-        place = {row["event"]: int(row["place"]) for row in csv.DictReader(handle)}
-    size = len(place)
+def test_walking_the_hours_one_by_one_buys_the_same_pairs(either_run):
+    """Every run's purchases and the k's, picked again from the kept forecasts and SQL's facts."""
+    hours = sorted(_hours(either_run["source"]), key=lambda hour: (hour.ts, hour.pair))
+    told: dict[str, dict] = {}
+    for file in sorted((either_run["folder"] / "forecasts").iterdir()):
+        with np.load(file) as held:
+            keys = list(zip(held["pair"].tolist(), held["ts"].tolist(), strict=True))
+            for name in held.files:
+                if name.startswith("forecast|"):
+                    told.setdefault(name, {}).update(zip(keys, held[name].tolist(), strict=True))
+
+    def walk(chance, saved: bool = False) -> list[tuple]:
+        """What is bought at these chances, under model mode's rules or the saved ones."""
+        bought, free, at = [], {}, 0
+        while at < len(hours):
+            now, best = hours[at].ts, {}
+            while at < len(hours) and hours[at].ts == now:
+                hour, at = hours[at], at + 1
+                p = chance(hour)
+                if (hour.excluded or p is None or p <= hour.break_even or hour.gap <= 0
+                        or free.get(hour.event, 0) > now):
+                    continue
+                low, high = _RULES["spread_band"]
+                if saved and not (low <= hour.gap <= high and hour.closes - now
+                                  >= _RULES["buy_min_days_to_close"] * 86_400):
+                    continue
+                score = config.expected_monthly_return(p, hour.cost, hour.fee, hour.days)
+                rank = (-score, -hour.gap, hour.pair)
+                best[hour.event] = min(best.get(hour.event, (rank, hour)), (rank, hour),
+                                       key=lambda one: one[0])
+            for _, hour in sorted(best.values(), key=lambda one: one[0]):
+                bought.append((hour.ts, hour.a, hour.b))
+                free[hour.event] = hour.known_ts
+        return bought
+
+    def by_k(hour) -> float | None:
+        """The chance the saved k for the pair's days gives it."""
+        return next((1 - k * hour.mid for (first, last), k in zip(
+            _GAP_GROUPS, _KS, strict=True) if first <= hour.gap_days <= last), None)
+
+    wanted = {}
+    for kind in config.MODEL_KINDS:
+        for choice in script.LABELS:
+            for seed in script.seeds_of(kind, choice):
+                source = "pair_planned" if (kind != _FOREST and choice == "pair_leaf") else choice
+                chances = told[f"forecast|{kind}|{source}|{seed}"]
+                wanted[(kind, choice, seed + 1)] = walk(
+                    lambda hour, chances=chances: min(max(chances[(hour.pair, hour.ts)], 0.001),
+                                                      0.999))
+    for seed in range(1, 6):
+        wanted[(_FOREST, script.K_WIDE, seed)] = walk(by_k)
+        wanted[(_FOREST, script.K_SAVED, seed)] = walk(by_k, saved=True)
+    bought = defaultdict(list)
+    for row in _purchases(either_run["folder"]):
+        bought[(row["model"], row["picked_by"], row["seed"])].append(
+            (row["ts"], row["contract_a"], row["contract_b"]))
+    assert bought == {run: places for run, places in wanted.items() if places}
+    # The saved rules buy something, and not what any gap would
+    assert [] != wanted[(_FOREST, script.K_SAVED, 1)] != wanted[(_FOREST, script.K_WIDE, 1)]
+
+
+def _scored_again(rows: list[dict], place: dict[str, int], fewest: int) -> dict:
+    """
+    Work out every score again from the saved purchases, by its written definition.
+
+    Args:
+        rows (list[dict]): The purchases to score (_purchases' rows).
+        place (dict[str, int]): Event -> its place in the list the draws are made from.
+        fewest (int): The purchases a winner needs in every seed.
+
+    Returns:
+        dict: What scores.json should hold for them, NaN for no number.
+    """
+    size, contenders = len(place), ("pair_planned", "pair_leaf", "pair_capped")
     times = np.random.default_rng(config.MODEL_SEED).multinomial(size, [1 / size] * size, 2_000)
+    runs = defaultdict(list)
+    for row in rows:
+        runs[(row["model"], row["picked_by"], row["seed"])].append(row)
+
+    def seeds(kind: str, choice: str) -> range:
+        """The seeds a choice was trained with."""
+        return range(1, 6 if kind == _FOREST and choice in ("hour", *contenders) else 2)
 
     def loss(row: dict, choice: str) -> float:
         """A choice's log loss on one purchase."""
         chance = float(row[f"p_{choice}"])
         return -math.log(chance if row["paid"] else 1 - chance)
 
-    scores, drawn = {}, {}
-    for choice in script.CONTENDERS:
-        values, moved = [], []
-        for seed in range(1, 6):
-            for side in ("hour", choice):
-                bought = [row for row in rows if (row["picked_by"], row["seed"]) == (side, seed)]
-                gains = np.array([loss(row, "hour") - loss(row, choice) for row in bought])
-                weights = times[:, [place[row["event"]] for row in bought]]
-                values.append(gains.mean())
-                moved.append(weights @ gains / weights.sum(axis=1))
-        scores[choice], drawn[choice] = np.mean(values), np.mean(moved, axis=0)
-    errors = {choice: drawn[choice].std(ddof=1) for choice in scores}
-    far = np.max([abs(drawn[choice] - scores[choice]) / errors[choice] for choice in scores],
-                 axis=0)
-    reach = np.quantile(far, 0.9)
-    told = json.loads((folder / "scores.json").read_text())["scores"]["random_forest"]["gains"]
-    for choice, score in scores.items():
-        assert told[choice]["value"] == pytest.approx(score)
-        assert told[choice]["low"] == pytest.approx(score - reach * errors[choice])
-        assert told[choice]["high"] == pytest.approx(score + reach * errors[choice])
-        assert told[choice]["p"] == pytest.approx(np.mean(far >= abs(score) / errors[choice]))
+    def gain(base: str, choice: str):
+        """How much smaller a choice's log loss is than another's, on one purchase."""
+        return lambda row: loss(row, base) - loss(row, choice)
+
+    def profit(row: dict) -> float:
+        """What a dollar in one purchase earned after fees."""
+        return row["paid"] / row["break_even"] - 1
+
+    def mean(bought: list[dict], value) -> tuple:
+        """A value's average over some purchases, and over the same ones in every draw."""
+        if not bought:
+            return math.nan, np.full(2_000, math.nan)
+        values = np.array([value(row) for row in bought])
+        weights = times[:, [place[row["event"]] for row in bought]]
+        with np.errstate(invalid="ignore"):
+            return values.mean(), weights @ values / weights.sum(axis=1)
+
+    def average(parts: list[tuple]) -> tuple:
+        """Several scores averaged, draw by draw."""
+        return np.mean([one for one, _ in parts]), np.mean([drawn for _, drawn in parts], axis=0)
+
+    def score(kind: str, base: str, choice: str) -> tuple:
+        """A choice against another, on what each bought."""
+        return average([mean(runs[(kind, side, seed)], gain(base, choice))
+                        for seed in min(seeds(kind, base), seeds(kind, choice), key=len)
+                        for side in (base, choice)])
+
+    def joint(scores: dict) -> dict:
+        """Ranges that hold for all these scores together nine times in ten."""
+        errors = {name: drawn.std(ddof=1) for name, (_, drawn) in scores.items()}
+        usable = [name for name, error in errors.items() if error > 0]
+        told = {name: {"value": value, "low": None, "high": None, "p": None}
+                for name, (value, _) in scores.items()}
+        if usable:
+            far = np.max([abs(scores[name][1] - scores[name][0]) / errors[name]
+                          for name in usable], axis=0)
+            for name in usable:
+                value, reach = scores[name][0], np.quantile(far, 0.9) * errors[name]
+                told[name].update(low=value - reach, high=value + reach,
+                                  p=np.mean(far >= abs(value) / errors[name]))
+        return told
+
+    def alone(value: float, drawn: np.ndarray) -> dict:
+        """One score with the middle 90% of its draws."""
+        low, high = np.percentile(drawn, [5, 95]) if np.isfinite(drawn).all() else (None, None)
+        return {"value": value, "low": low, "high": high, "p": None}
+
+    def families(told) -> dict:
+        """Scores by choice, those that can win and the two others judged apart."""
+        return {**joint({choice: told(choice) for choice in contenders}),
+                **joint({choice: told(choice) for choice in ("pair_event_root", "pair_event")})}
+
+    def figures(bought: list[dict], choice: str) -> dict:
+        """One seed's own figures."""
+        def usual(value) -> float | None:
+            """An average, or None with no purchase."""
+            return mean(bought, value)[0] if bought else None
+
+        return {"purchases": len(bought), "events": len({row["event"] for row in bought}),
+                "share_paid": usual(lambda row: row["paid"]),
+                "average_forecast": usual(lambda row: float(row[f"p_{choice}"])),
+                "profit_per_dollar": usual(profit),
+                "log_loss": usual(lambda row: loss(row, choice))}
+
+    scores = {}
+    for kind in config.MODEL_KINDS:
+        earned = {(choice, seed): mean(runs[(kind, choice, seed)], profit)
+                  for choice in script.LABELS for seed in seeds(kind, choice)}
+        scores[kind] = {
+            "gains": families(lambda choice, kind=kind: score(kind, "hour", choice)),
+            "profits": {choice: alone(*average([earned[(choice, seed)]
+                                                for seed in seeds(kind, choice)]))
+                        for choice in script.LABELS},
+            "profit_gains": {choice: alone(*average([
+                tuple(one - other for one, other in zip(
+                    earned[(choice, seed)], earned[("hour", seed)], strict=True))
+                for seed in seeds(kind, choice)])) for choice in script.LABELS
+                             if choice != "hour"},
+            "seeds": {choice: [figures(runs[(kind, choice, seed)], choice)
+                               for seed in seeds(kind, choice)] for choice in script.LABELS}}
+
+    checks = {}
+    for name in ("k, any gap", "k, saved rules"):
+        bought = runs[(_FOREST, name, 1)]
+        checks[name] = {
+            "purchases": len(bought),
+            "share_paid": np.mean([row["paid"] for row in bought]) if bought else None,
+            "profit": alone(*mean(bought, profit)),
+            "gains": families(lambda choice, name=name: average([
+                mean(runs[(_FOREST, name, seed)], gain("hour", choice))
+                for seed in seeds(_FOREST, choice)]))}
+
+    def account(bought: list[dict], choice: str) -> float:
+        """$10,000 followed through one seed's purchases."""
+        cash, held = 10_000.0, []
+        for row in bought:
+            cash += sum(payout for known, _, payout in held if known <= row["ts"])
+            held = [one for one in held if one[0] > row["ts"]]
+            price, chance = row["break_even"], float(row[f"p_{choice}"])
+            share = min(_SIZE_CAP, (chance - price) / (1 - price))
+            spend = min(cash, share * (cash + sum(cost for _, cost, _ in held)))
+            contracts = math.floor(spend / price + 1e-9)
+            cash -= contracts * price
+            held.append((row["known_ts"], contracts * price, contracts * row["paid"]))
+        return cash + sum(payout for _, _, payout in held)
+
+    deciding, reasons, passed = scores[_FOREST], {}, []
+    for choice in contenders:
+        bought = min(one["purchases"] for side in ("hour", choice)
+                     for one in deciding["seeds"][side])
+        told, earned = deciding["gains"][choice], deciding["profit_gains"][choice]
+        if bought < fewest:
+            reasons[choice] = (f"cannot win: one seed has only {bought} purchases on one side, "
+                               f"fewer than {fewest}")
+        elif told["low"] is None or told["low"] <= 0:
+            reasons[choice] = ("clearly worse than today" if told["low"] is not None
+                               and told["high"] < 0 else "not clearly better than today")
+        elif earned["high"] is not None and earned["high"] < 0:
+            reasons[choice] = "better forecasts, but clearly less profit per dollar"
+        else:
+            reasons[choice] = "passed: clearly better than today"
+            passed.append(choice)
+    between, winner = {}, passed[0] if passed else None
+    if len(passed) > 1:
+        # Each couple once, then turned round
+        told = joint({(one, other): score(_FOREST, other, one)
+                      for at, one in enumerate(passed) for other in passed[at + 1:]})
+        for (one, other), way in told.items():
+            between[f"{one} over {other}"] = way
+            between[f"{other} over {one}"] = {"value": -way["value"], "low": -way["high"],
+                                              "high": -way["low"], "p": way["p"]}
+        winner = next((one for one in passed if all(
+            between[f"{one} over {other}"]["low"] > 0 for other in passed if other != one)), winner)
+    return {"verdict": {"winner": winner, "reasons": reasons, "between": between},
+            "scores": scores, "k_checks": checks,
+            "cash": {choice: [account(runs[(_FOREST, choice, seed)], choice)
+                              for seed in seeds(_FOREST, choice)] for choice in script.LABELS}}
+
+
+def _assert_same(told: object, wanted: object, where: str = "") -> None:
+    """Two sets of scores hold the same names and, but for rounding, the same numbers."""
+    if isinstance(wanted, dict):
+        assert set(told) == set(wanted), where
+        for name, part in wanted.items():
+            _assert_same(told[name], part, f"{where}/{name}")
+    elif isinstance(wanted, list):
+        assert len(told) == len(wanted), where
+        for at, part in enumerate(wanted):
+            _assert_same(told[at], part, f"{where}/{at}")
+    elif isinstance(wanted, float) and math.isnan(wanted):
+        assert told is None, where
+    else:
+        assert told == (pytest.approx(wanted, rel=1e-7, abs=1e-9)
+                        if isinstance(wanted, float) else wanted), where
+
+
+def test_the_scores_can_be_worked_out_again_from_the_purchase_table(either_run):
+    """Every score, range, p-value, k check, cash replay and answer, with the first hour and without."""
+    folder = either_run["folder"]
+    rows, saved = _purchases(folder), _saved(folder)
+    with open(folder / "events.csv", encoding="utf-8", newline="") as handle:
+        place = {row["event"]: int(row["place"]) for row in csv.DictReader(handle)}
+    # Every event a run could buy a pair on, whether one did or not
+    hours = _hours(either_run["source"])
+    assert list(place) == sorted({hour.event for hour in hours if not hour.excluded})
+    first = min(hour.ts for hour in hours)
+    rest = [row for row in rows if row["ts"] != first]
+    assert len(rest) < len(rows)
+    names = ("verdict", "scores", "k_checks", "cash")
+    _assert_same({name: saved[name] for name in names},
+                 _scored_again(rows, place, either_run["fewest"]))
+    _assert_same(saved["without_first_hour"], _scored_again(rest, place, either_run["fewest"]))
+
+
+def test_a_clear_winner_is_named_with_its_warning_and_the_first_hour_s_part(won_run):
+    folder = won_run["folder"]
+    saved, report = _saved(folder), (folder / "report.md").read_text(encoding="utf-8")
+    assert won_run["code"] == 0
+    assert saved["verdict"]["winner"] == "pair_capped"
+    assert saved["verdict"]["reasons"] == {
+        "pair_planned": "passed: clearly better than today",
+        "pair_leaf": "clearly worse than today",
+        "pair_capped": "passed: clearly better than today"}
+    assert saved["without_first_hour"]["verdict"]["winner"] is None
+    top, rest = report.split("\n## Without the first hour\n")
+    assert "\n**E. Per pair, capped (`pair_capped`) beat today's.**\n" in top
+    assert "No version beat" not in report
+    assert ("\n**Careful:** the Logit model's forecasts are clearly worse with it. "
+            "Don't trade that model with it.\n") in top
+    # What changes without the first hour is said with its reasons
+    assert "The answer would be different: A. Today. Why:\n" in rest
+    for part, verdict in ((top, saved["verdict"]), (rest, saved["without_first_hour"]["verdict"])):
+        for choice, reason in verdict["reasons"].items():
+            assert f"\n- **{script.LABELS[choice]}:** {reason}.\n" in part
+    assert "\n- **E. Per pair, capped against B. Per pair:** +0." in top
+
+
+def test_no_winner_is_said_with_what_the_test_cannot_see(whole_run):
+    report = (whole_run["folder"] / "report.md").read_text(encoding="utf-8")
+    assert report.startswith(
+        "# Which training rows should count more?\n\n**No version beat today's. Keep every row "
+        "counting the same (`hour`).** This test can only see large gains, so a small real one "
+        "would usually look like this too.\n")
+    assert "The answer would be the same.\n" in report and "Careful" not in report
+
+
+def test_the_report_explains_its_versions_and_columns(whole_run):
+    report = (whole_run["folder"] / "report.md").read_text(encoding="utf-8")
+    words = report.split("\n## What the words mean\n")[1].split("\n## ")[0]
+    for label in script.LABELS.values():
+        assert f"\n| {label} | " in words
+    for word in ("Score against today", "Range of the score", "p-value", "Forecast − result",
+                 "Profit per $1", "Range of the profit", "Seed", "Cash replay"):
+        assert f"\n- **{word}:** " in words
+    for word in (script.K_WIDE, script.K_SAVED):
+        assert f"\n- **{word}:** " in report
+    # No table has two columns, or the facts two rows, of one name
+    lines = report.splitlines()
+    for header, after in zip(lines, lines[1:], strict=False):
+        if after.startswith("| ---"):
+            names = [name.strip() for name in header.strip("|").split("|")]
+            assert len(set(names)) == len(names), header
+    assert report.lower().count("\n| python |") == 1
+
+
+def test_the_report_shows_the_saved_scores_in_both_parts(either_run):
+    """The same tables for every purchase and for the rest, each cell a saved number."""
+    saved = _saved(either_run["folder"])
+    report = (either_run["folder"] / "report.md").read_text(encoding="utf-8")
+    whole, rest = report.split("\n## Without the first hour\n")
+    rest, checks = rest.split("\n## A check on what your own k would buy\n")
+
+    def cells(text: str, heading: str) -> list[list[str]]:
+        """The rows of the tables under one heading, without their headers."""
+        lines = text.split(f"\n### {heading}\n")[1].split("\n#")[0].splitlines()
+        return [line[2:-2].split(" | ") for line, after in zip(lines, [*lines[1:], ""], strict=True)
+                if line.startswith("| ") and "---" not in line + after]
+
+    def shown(value: float | None, form: str) -> str:
+        """A number as the report writes it, or a dash."""
+        return "–" if value is None else format(value, form)
+
+    def span(told: dict | None, form: str) -> str:
+        """A range as the report writes it, or a dash."""
+        return "–" if told is None or told["low"] is None else (
+            f"{told['low']:{form}} to {told['high']:{form}}")
+
+    def usual(seeds: list[dict], name: str) -> float | None:
+        """A figure's average over the seeds, or None when one has none."""
+        values = [one[name] for one in seeds]
+        return None if None in values else sum(values) / len(values)
+
+    for text, part in ((whole, saved), (rest, saved["without_first_hour"])):
+        for kind in config.MODEL_KINDS:
+            decides, scores, lines = kind == _FOREST, part["scores"][kind], []
+            for choice, label in script.LABELS.items():
+                gain, seeds = scores["gains"].get(choice), scores["seeds"][choice]
+                paid, told = usual(seeds, "share_paid"), usual(seeds, "average_forecast")
+                profit = scores["profits"][choice]
+                lines.append([
+                    label, shown(gain and gain["value"], "+.4f"), span(gain, "+.4f"),
+                    shown(gain["p"], ".3f") if choice in script.CONTENDERS else "–",
+                    f"{usual(seeds, 'purchases'):,.0f}", shown(paid, ".1%"),
+                    shown(None if told is None else 100 * (told - paid), "+.1f"),
+                    shown(profit["value"], "+.1%"), span(profit, "+.1%")])
+            if decides:
+                lines += [[script.LABELS[choice], shown(told["value"], "+.1%"), span(told, "+.1%")]
+                          for choice, told in scores["profit_gains"].items()]
+            assert cells(text, config.MODEL_NAMES[kind] + (
+                ", which decides" if decides else ", only reported")) == lines
+        assert cells(text, "Random forest, each seed") == [
+            [script.LABELS[choice], str(seed), str(one["purchases"]), str(one["events"]),
+             shown(one["share_paid"], ".1%"), shown(one["average_forecast"], ".1%"),
+             shown(one["profit_per_dollar"], "+.1%"), shown(one["log_loss"], ".4f")]
+            for choice, seeds in part["scores"][_FOREST]["seeds"].items()
+            for seed, one in enumerate(seeds, 1)]
+        assert cells(text, "Random forest, cash replay") == [
+            [script.LABELS[choice], *(f"${value:,.0f}" for value in (
+                sum(ends) / len(ends), min(ends), max(ends)))]
+            for choice, ends in part["cash"].items()]
+    for title, part in (("", saved), (", without the first hour", saved["without_first_hour"])):
+        for name, told in part["k_checks"].items():
+            line = [name + title, str(told["purchases"]), shown(told["share_paid"], ".1%"),
+                    *(f"{shown(one['value'], form)} ({span(one, form)})" for one, form in (
+                        (told["profit"], "+.1%"), *((told["gains"][choice], "+.4f")
+                                                    for choice in script.LABELS
+                                                    if choice != "hour")))]
+            assert f"\n| {' | '.join(line)} |\n" in checks
 
 
 def test_today_s_first_seed_is_the_bot_s_own_training(small_run, tmp_path):
@@ -748,26 +1336,38 @@ def test_a_stopped_run_carries_on_and_a_changed_one_starts_again(small_run, tmp_
     assert script.main(command) == 0 and trained == []
     for name in ("purchases.csv", "scores.json", "report.md"):
         assert (folder / name).read_bytes() == (small_run["folder"] / name).read_bytes()
-    # A month whose file is damaged, then every month once a setting changes
-    (folder / "forecasts" / "2026-04.npz").write_bytes(b"cut short")
+    # A month whose file was cut in half, then every month once a setting changes
+    april = folder / "forecasts" / "2026-04.npz"
+    whole = april.read_bytes()
+    april.write_bytes(whole[:len(whole) // 2])
     assert script.main(command) == 0 and trained == [date(2026, 4, 1)]
     trained.clear()
     monkeypatch.setattr(config, "MODEL_PAIR_ROW_CAP", 5)
     assert script.main(command) == 0 and trained == [date(2026, 3, 1), date(2026, 4, 1)]
+    # Nor is anything else that is not a month's file read as one
+    april.write_bytes(b"cut short")
+    assert script.kept_lines(april, "any") is None
 
 
 def test_a_month_that_cannot_be_trained_stops_the_test(small_run, tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(config, "MODEL_WEIGHT_TEST_DIR", tmp_path / "test")
+    """And no earlier run's answer is left standing beside it; what can be used again stays."""
+    folder = tmp_path / "test"
+    shutil.copytree(small_run["folder"], folder)
+    monkeypatch.setattr(config, "MODEL_WEIGHT_TEST_DIR", folder)
 
     def refuse(*args, **kwargs):
         """A month whose rows all have one outcome."""
         raise model_lab._Untrainable("every one of its rows is of a pair that paid")
 
     monkeypatch.setattr(model_lab, "_training_set", refuse)
+    # Another setting, so every month has to be trained again
+    monkeypatch.setattr(config, "MODEL_PAIR_ROW_CAP", 5)
     assert script.main(["--db", str(small_run["source"]), "--settings",
                         str(small_run["settings"]), "--workers", "1"]) == 1
     assert "Stopped: March 2026, A. Today: every one of its rows" in capsys.readouterr().out
-    assert not (tmp_path / "test" / "report.md").exists()
+    assert {path.name for path in folder.iterdir()} == {
+        "pair_data.sqlite", "forecasts", "settings.json", "test.log"}
+    assert len(list((folder / "forecasts").iterdir())) == 2
 
 
 def test_a_database_or_settings_it_cannot_read_stop_it(small_run, tmp_path, monkeypatch, capsys):
@@ -779,20 +1379,3 @@ def test_a_database_or_settings_it_cannot_read_stop_it(small_run, tmp_path, monk
     bad.write_text("{}")
     assert script.main(["--db", str(small_run["source"]), "--settings", str(bad)]) == 1
     assert "Stopped: " in capsys.readouterr().out
-
-
-def test_days_run_to_the_end_of_the_later_deadline(small_run):
-    """Never to the recorded close, which can give the result away."""
-    path = small_run["source"]
-    conn = pair_db.open_read_only(path)
-    db = model_lab._read_database(conn, path)
-    conn.close()
-    rows, chances = script.load_forecasts(
-        sorted((small_run["folder"] / "forecasts").iterdir()), db)
-    for at in range(0, len(rows.ts), 97):
-        ends = date.fromordinal(int(db.deadline_b[rows.pair[at]])) + timedelta(days=1)
-        left = datetime(ends.year, ends.month, ends.day, tzinfo=UTC).timestamp() - rows.ts[at]
-        assert rows.days[at] == max(1, left // 86_400)
-    assert all(np.all((told >= 0.001) & (told <= 0.999)) for told in chances.values())
-    for kind in ("logit", "xgboost", "neural_network"):
-        assert chances[(kind, "pair_leaf", 0)] is chances[(kind, "pair_planned", 0)]

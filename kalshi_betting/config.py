@@ -1854,11 +1854,12 @@ MODEL_LABEL_SETTLE_DAYS = 14
 # the whole month, min(1, this / the month's rows), so every row counts the
 # same and a pair gives rows in proportion to the hours it could be bought.
 # With any other choice a row that counts more is kept more often, and the
-# rates still add up to this many rows
+# rates still add up to this many rows, except for the rows "pair_capped"
+# learns from: MODEL_PAIR_ROW_CAP alone sets how many of those are kept
 MODEL_TRAIN_MAX_ROWS = 200_000
 # How much each training row (one hour one pair could be bought) counts:
 #   hour: every row the same, so a pair open for months outweighs many short
-#     ones. This is how every model so far was trained
+#     ones
 #   pair_planned: 1 / the pair's planned hours, so each pair has about one
 #     vote. Planned hours run from the pair's first hourly row to the end of
 #     contract A's stated deadline. They are known on the first day; the hours
@@ -1872,7 +1873,9 @@ MODEL_TRAIN_MAX_ROWS = 200_000
 #     calibrate the model stay as pair_planned has them
 #   pair_leaf: pair_planned, with a larger smallest leaf for the random forest
 #     (model_lab._leaf_size), so one leaf is not filled by one pair's hours
-# Any value but "hour" gives every model a new key, so each is trained again.
+# Any value but "hour" gives every model a new key, so each is trained again,
+# and needs scikit-learn 1.7 or later: before that its neural network takes no
+# weights. pyproject.toml allows 1.6, since "hour" passes none.
 # scripts/model_weight_test.py compares them on past purchases
 MODEL_ROW_WEIGHT_CHOICES: tuple[str, ...] = (
     "hour", "pair_planned", "pair_event_root", "pair_event", "pair_capped", "pair_leaf")

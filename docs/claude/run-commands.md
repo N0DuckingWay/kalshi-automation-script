@@ -647,8 +647,8 @@ python3 -m kalshi_betting.model_lab --db pair_data.sqlite --out models
 # kept forecasts, every purchase (purchases.csv), the scores and the report (report.md).
 # settings.json there names your own settings: keep it and purchases.csv out of anything public.
 # No request to Kalshi, no order, and no saved model or setting changes. A stopped run carries
-# on with the months it had not finished. Exits 0 when it finished, whatever the answer, and 1
-# when it could not
+# on with the months it had not finished; the last run's purchases, scores and report are removed
+# when a new run starts. Exits 0 when it finished, whatever the answer, and 1 when it could not
 caffeinate -ims nice -n 10 python3 -m scripts.model_weight_test --db pair_data.sqlite --settings live_defaults.json
 
 # Print, for each kind, the newest final model file in models/ that passes the model check

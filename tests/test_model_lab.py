@@ -85,8 +85,8 @@ _SMALL = {
     "MODEL_BOOTSTRAP_RESAMPLES": 40,
     "MODEL_PERMUTATION_ROWS": 400,
     "MODEL_PERMUTATION_REPEATS": 2,
-    # Every row counts the same, whatever config.py ships, so each test here that
-    # does not choose a weighting tests how models have always been trained
+    # Every row counts the same, whatever config.py ships, in each test here that
+    # does not choose a weighting
     "MODEL_ROW_WEIGHTS": "hour",
     "MODEL_WEIGHT_MIN_LIFE_HOURS": 24,
     "MODEL_PAIR_ROW_CAP": 16,
@@ -287,11 +287,14 @@ def _three_pairs(facts, *, groups=(0, 0, 0), first_days=(0, 0, 0), deadlines=(10
     return cut, pair, np.concatenate(hours).astype(np.int64)
 
 
-def _key_as_first_written(kind, label, training, constants, versions) -> str:
-    """The key every model had before rows could count differently, worked out on its own."""
+def _key_of_even_rows(kind, label, training, constants, versions) -> str:
+    """The key of a model whose rows all count the same, its rows' digest included, worked out here."""
+    rows = hashlib.sha256(json.dumps(list(training.plan.columns)).encode())
+    for part in (training.inputs, training.paid, training.held):
+        rows.update(part.tobytes())
     digest = hashlib.sha256()
     for part in (kind, label, json.dumps(constants.params[kind], sort_keys=True),
-                 str(constants.seed), training.digest, json.dumps(versions, sort_keys=True),
+                 str(constants.seed), rows.hexdigest(), json.dumps(versions, sort_keys=True),
                  "model-file-v1"):
         digest.update(part.encode() + b"\x00")
     return digest.hexdigest()
@@ -307,8 +310,8 @@ def test_every_row_counts_the_same_unless_the_setting_says_otherwise():
                            "pair_leaf")
 
 
-def test_hour_keeps_the_keys_every_earlier_run_made(base_db, base_run, facts):
-    """With "hour" each month's key is the old formula's, on rows that carry no weights."""
+def test_hour_adds_nothing_to_a_month_s_key(base_db, base_run, facts):
+    """With "hour" each month's key covers its rows and settings alone, and no weighting."""
     constants = model_lab._constants_now()
     assert constants.row_weights == "hour"
     versions = config.installed_model_libraries()
@@ -322,14 +325,14 @@ def test_hour_keeps_the_keys_every_earlier_run_made(base_db, base_run, facts):
             assert (training.weights, training.multiplier, training.leaf_size) == (None,) * 3
             for kind in config.MODEL_KINDS:
                 label = month.strftime("%Y-%m")
-                assert kept[(kind, label)] == _key_as_first_written(
+                assert kept[(kind, label)] == _key_of_even_rows(
                     kind, label, training, constants, versions)
     finally:
         conn.close()
 
 
 def test_hour_passes_no_weights_and_adds_no_field(month_sets, base_run, monkeypatch):
-    """With "hour" no fit or importance is handed a weight, and a file holds nothing new."""
+    """With "hour" no fit or importance is handed a weight, and no file names a weighting."""
     import joblib
     seen = _recorded_fits(month_sets["hour"], monkeypatch)
     assert seen == [{}]
@@ -436,7 +439,8 @@ def test_a_weight_uses_nothing_learned_later(base_db, facts, tmp_path, choice):
 @pytest.mark.parametrize("choice", ["pair_planned", "pair_event_root", "pair_event"])
 def test_a_pairs_expected_total_is_the_same_with_and_without_the_row_limit(base_db, facts,
                                                                            choice):
-    """Averaged over every draw, a pair's kept weights add up to its raw weights."""
+    """Averaged over every draw, a pair's kept weights add up to its raw weights, and the
+    month keeps as many rows as the limit allows, those kept back to calibrate included."""
     constants = _weighted_constants(choice, max_rows=15_000)
     conn = pair_db.open_read_only(base_db)
     try:
@@ -450,12 +454,13 @@ def test_a_pairs_expected_total_is_the_same_with_and_without_the_row_limit(base_
         hours = {int(i): model_lab._pair_hours(conn, int(facts.pair_id[i]), _ts(plan.cutoff))
                  for i in plan.pairs}
         # Every row of a turn gets the same draw, and the turns' draws are spread evenly
-        turns, totals = 60, np.zeros(len(plan.pairs))
+        turns, totals, kept_rows = 60, np.zeros(len(plan.pairs)), 0.0
         for turn in range(turns):
             draws = {i: (ts, np.full(len(ts), (turn + 0.5) / turns)) for i, ts in hours.items()}
             choice_made = model_lab._choose_rows(conn, facts, plan, constants, draws)
             assert not math.isinf(choice_made.multiplier)
             kept = np.array([int(choice_made.kept[int(i)].sum()) for i in plan.pairs])
+            kept_rows += kept.sum() / turns
             owner = np.repeat(np.arange(len(plan.pairs)), kept)
             totals += np.bincount(owner, weights=choice_made.weights,
                                   minlength=len(plan.pairs)) / turns
@@ -464,6 +469,7 @@ def test_a_pairs_expected_total_is_the_same_with_and_without_the_row_limit(base_
             everything.weights, np.r_[0, np.cumsum(rows)[:-1]]))
         assert (np.abs(totals - raw) <= raw / (2 * turns * smallest) + 1e-9).all()
         assert abs(totals.sum() - raw.sum()) < 0.01 * raw.sum()
+        assert kept_rows == pytest.approx(constants.max_rows, rel=0.01)
     finally:
         conn.close()
 
@@ -575,11 +581,14 @@ def test_only_the_random_forest_gets_the_larger_leaf(month_sets):
     ("logit", "model__sample_weight"), ("random_forest", "model__sample_weight"),
     ("neural_network", "model__sample_weight"), ("xgboost", "sample_weight")])
 def test_the_model_learns_with_its_rows_weights(month_sets, monkeypatch, kind, keyword):
-    """Each kind is handed the weights of exactly the rows it learns from, once."""
+    """Each kind is handed the weights of exactly the rows it learns from, calibrated or not."""
     training = month_sets["pair_planned"]
-    seen = _recorded_fits(training, monkeypatch, kind)
-    assert [list(keywords) for keywords in seen] == [[keyword]]
-    np.testing.assert_array_equal(seen[0][keyword], training.weights[~training.held])
+    everything = replace(training, calibrated=False, held=np.zeros(len(training.held), dtype=bool))
+    for rows, weights in ((training, training.weights[~training.held]),
+                          (everything, training.weights)):
+        seen = _recorded_fits(rows, monkeypatch, kind)
+        assert [list(keywords) for keywords in seen] == [[keyword]]
+        np.testing.assert_array_equal(seen[0][keyword], weights)
 
 
 def test_every_kind_is_changed_by_the_weights_and_warns_of_nothing_new(month_sets):
@@ -709,13 +718,20 @@ def test_a_weighted_run_is_recorded_loads_live_and_is_undone_by_the_setting(
     run = model_lab.train(base_db, out, log_file=tmp_path / "lab.log")
     assert all(months == base_run.tested_months for months in run.months_trained.values())
     assert "row weights pair_leaf (keep multiplier" in (tmp_path / "lab.log").read_text()
+    named = {"choice": "pair_leaf", "min_life_hours": 24, "pair_row_cap": 4}
+    # Every month's own file, which the run before the setting changed did not write
+    before = {path.name for path in base_run.out_dir.rglob("*.joblib")}
+    months = [path for path in (out / config.MODEL_WALK_FORWARD_DIRNAME).glob("*.joblib")
+              if path.name not in before]
+    assert len(months) == len(config.MODEL_KINDS) * len(run.tested_months)
+    for path in months:
+        weighting = joblib.load(path)["row_weights"]
+        assert weighting.pop("leaf_size") >= 5 and weighting == named
     for kind, file, digest, *_ in run.final_models:
         held = joblib.load(out / file)
         assert held["format"] == config.MODEL_FILE_FORMAT
         weighting = held["row_weights"]
-        assert weighting["leaf_size"] > 5
-        assert {**weighting, "leaf_size": 0} == {
-            "choice": "pair_leaf", "min_life_hours": 24, "pair_row_cap": 4, "leaf_size": 0}
+        assert weighting.pop("leaf_size") > 5 and weighting == named
         # The live loader ignores the field: it reads only the names it knows
         pin = config.ModelPin(kind=kind, file=file, digest=digest)
         assert model_live.load_pinned_model(pin).pin == pin
@@ -725,6 +741,24 @@ def test_a_weighted_run_is_recorded_loads_live_and_is_undone_by_the_setting(
     assert all(months == base_run.tested_months for months in back.months_reused.values())
     assert back.history == base_run.history and back.entry_check == base_run.entry_check
     assert "row weights hour" in (tmp_path / "back.log").read_text()
+
+
+def test_the_log_says_how_each_choice_keeps_its_rows(month_sets):
+    """The keep multiplier is named for the rows it decides, and "pair_capped"'s rows by its cap."""
+    def text(choice: str, **changes) -> str:
+        """The log's words for August's rows, some of their facts changed."""
+        return model_lab._weighting_text(replace(month_sets[choice], **changes),
+                                         _weighted_constants(choice))
+
+    assert text("hour") == "row weights hour"
+    assert text("pair_planned") == "row weights pair_planned (every row kept)"
+    assert text("pair_leaf", multiplier=812.5, leaf_size=140) == (
+        "row weights pair_leaf (keep multiplier 812.5, smallest leaf 140)")
+    capped = "row weights pair_capped (rows learned from kept with a chance of 16 / planned hours"
+    assert text("pair_capped", multiplier=812.5) == (
+        f"{capped}, rows calibrated on: keep multiplier 812.5)")
+    assert text("pair_capped") == f"{capped}, rows calibrated on: every row kept)"
+    assert text("pair_capped", calibrated=False) == f"{capped})"
 
 
 @pytest.mark.parametrize("name, value", [

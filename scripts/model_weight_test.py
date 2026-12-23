@@ -34,12 +34,13 @@ Dependencies:
 Notes:
     - The folder it writes to is ignored by git. settings.json there names
       the user's own settings, and purchases.csv lists every purchase: keep
-      both out of anything public. report.md holds scores only.
+      both out of anything public. report.md holds the scores and says which
+      kind of k is in use (one k, K by days or a k for each category), never
+      its values or any other setting.
     - Each tested month's forecasts are kept, so a run that was stopped
       carries on with the months it had not finished, and changing only how
       purchases are scored needs no new training.
-    - The random forest decides, since it has been the best of the four
-      models; the other three are reported.
+    - The random forest decides; the other three models are only reported.
 """
 import argparse
 import contextlib
@@ -55,6 +56,7 @@ import os
 import sqlite3
 import sys
 import time
+import zipfile
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -67,7 +69,7 @@ import kalshi_betting
 from kalshi_betting import config, model_lab, pair_db, pair_features
 
 # ── The test's own numbers ────────────────────────────────────────────────────
-# The months tested. December 2026 had almost no test rows when this was planned
+# The first and last months tested. December 2026 has too few finished pairs to test on
 FIRST_MONTH = date(2026, 1, 1)
 LAST_MONTH = date(2026, 11, 1)
 # How many times the deciding model is trained for each choice that can win,
@@ -95,6 +97,16 @@ TODAY = "hour"
 LABELS = {"hour": "A. Today", "pair_planned": "B. Per pair",
           "pair_event_root": "C. Between pair and event", "pair_event": "D. Per event",
           "pair_capped": "E. Per pair, capped", "pair_leaf": "F. Per pair, larger leaf"}
+# What each choice means, for the report's reader ({cap} is config.MODEL_PAIR_ROW_CAP)
+MEANINGS = {
+    "hour": "Every hour the same, so a pair open for months has far more say than one open for "
+            "days",
+    "pair_planned": "Each pair has about one vote, spread over the hours it was planned to be open",
+    "pair_event_root": "As B, then partly shared with the other pairs on the same event",
+    "pair_event": "As B, then shared equally with the other pairs on the same event",
+    "pair_capped": "Only about {cap} hours are learned from, picked at random, of a pair that "
+                   "could be bought all its planned life. Each counts the same",
+    "pair_leaf": "As B, and the random forest sorts the hours into larger groups"}
 # The choices that can win, simplest first: when several pass and none beats
 # all the others, the simplest is taken
 CONTENDERS = ("pair_planned", "pair_leaf", "pair_capped")
@@ -348,6 +360,7 @@ def month_key(month: date, database_digest: str, base: "model_lab._Constants") -
     for code in (seeds_of, run_hours, forecast_month):
         digest.update(inspect.getsource(code).encode())
     facts = [month.isoformat(), database_digest, repr(base), SEED_COUNT, CONTENDERS, REPORTED,
+             DECIDER, list(LABELS), PRICE_COLUMNS,
              # The versions of the libraries that train the models
              sorted(config.installed_model_libraries().items())]
     digest.update(json.dumps(facts, default=list).encode())
@@ -524,7 +537,9 @@ def training_line(month: date, choice: str, training: "model_lab._TrainingSet",
     Returns:
         str: One plain line: the rows learned from and calibrated on, c (what
             a row's weight is multiplied by to give its chance of being
-            kept), and the random forest's smallest leaf.
+            kept), and the random forest's smallest leaf. For "pair_capped",
+            c is for the rows calibrated on alone, and the line gives the
+            chance each row learned from was kept with.
     """
     if training.multiplier is None:
         c = f"no c (each row kept with a chance of {training.rate:.4f})"
@@ -532,9 +547,15 @@ def training_line(month: date, choice: str, training: "model_lab._TrainingSet",
         c = "no c (every row kept)"
     else:
         c = f"c {training.multiplier:,.4f}"
+    learned = "rows learned from"
+    if choice == "pair_capped":
+        # The cap alone decides which rows it learns from
+        learned += (f" (each kept with a chance of {settings.pair_row_cap} / its pair's planned "
+                    "hours)")
+        c = f"{c} for those alone" if training.calibrated else "no c"
     leaf = training.leaf_size or settings.params[DECIDER]["min_samples_leaf"]
     held = int(training.held.sum())
-    return (f"{month:%Y-%m}  {LABELS[choice]}: {len(training.paid) - held:,} rows learned from, "
+    return (f"{month:%Y-%m}  {LABELS[choice]}: {len(training.paid) - held:,} {learned}, "
             f"{held:,} calibrated on, {c}, leaf size {leaf}"
             + ("" if training.calibrated else f"; NOT calibrated: {training.why_uncalibrated}")
             + (f"; warnings from the libraries: {warned}" if warned else ""))
@@ -611,7 +632,7 @@ def kept_lines(file: Path, key: str) -> list[str] | None:
     try:
         with np.load(file) as held:
             return [str(line) for line in held["lines"]] if str(held["key"]) == key else None
-    except (OSError, ValueError, KeyError, EOFError):
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
         return None
 
 
@@ -1301,7 +1322,10 @@ def score_k(test: Test) -> dict[str, dict]:
     Compare the choices on the purchases the user's own k would have made.
 
     Every choice is judged on the same purchases here, and none of them
-    picked them. It is a check only and never decides the winner.
+    picked them. As in score_kind, the choices that can win share one set of
+    ranges and the two that are only reported share another; those two are
+    trained once, so each is compared with today's first seed. It is a check
+    only and never decides the winner.
 
     Args:
         test (Test): The test.
@@ -1312,13 +1336,16 @@ def score_k(test: Test) -> dict[str, dict]:
     """
     told = {}
     for name, places in test.k_bought.items():
-        gains = joint_ranges([average([test.gain(DECIDER, TODAY, choice, number, places)
-                                       for number in seeds_of(DECIDER, choice)])
-                              for choice in CONTENDERS])
+        gains: dict[str, Range] = {}
+        for family in (CONTENDERS, REPORTED):
+            gains.update(zip(family, joint_ranges([
+                average([test.gain(DECIDER, TODAY, choice, number, places)
+                         for number in seeds_of(DECIDER, choice)])
+                for choice in family]), strict=True))
         told[name] = {"purchases": len(places),
                       "share_paid": float(test.rows.paid[places].mean()) if len(places) else None,
                       "profit": plain_range(test.profit_of(places)),
-                      "gains": dict(zip(CONTENDERS, gains, strict=True))}
+                      "gains": gains}
     return told
 
 
@@ -1358,6 +1385,50 @@ def replay(rows: Rows, chance: np.ndarray, places: np.ndarray, size_cap: float) 
             heapq.heappush(held, (int(rows.known_ts[place]), contracts * price,
                                   float(contracts * int(rows.paid[place]))))
     return cash + sum(payout for _, _, payout in held)
+
+
+# ── The answer and every figure behind it ─────────────────────────────────────
+
+@dataclass(frozen=True)
+class Results:
+    """
+    The answer and every figure behind it, for one set of purchases.
+
+    Attributes:
+        verdict (Verdict): The answer.
+        scores (dict[str, Scores]): Kind of model -> its scores, the deciding
+            one first.
+        k_checks (dict[str, dict]): score_k's answer.
+        cash (dict[str, list[float]]): Choice -> each seed's final account in
+            the cash replay, in dollars.
+    """
+    verdict: Verdict
+    scores: dict[str, Scores]
+    k_checks: dict[str, dict]
+    cash: dict[str, list[float]]
+
+
+def all_results(test: Test, size_cap: float) -> Results:
+    """
+    Work out everything the report shows for one set of purchases.
+
+    It is asked twice: for every purchase, and for those left without the
+    first hour, so the two are always judged by the same figures.
+
+    Args:
+        test (Test): The test.
+        size_cap (float): The saved size cap, for the cash replay.
+
+    Returns:
+        Results: The answer and its figures.
+    """
+    scores = {kind: score_kind(test, kind) for kind in (DECIDER, *(
+        kind for kind in config.MODEL_KINDS if kind != DECIDER))}
+    cash = {choice: [replay(test.rows, test.chances[run], test.bought[run], size_cap)
+                     for run in ((DECIDER, choice, number)
+                                 for number in seeds_of(DECIDER, choice))] for choice in LABELS}
+    return Results(verdict=pick_winner(test, scores[DECIDER]), scores=scores,
+                   k_checks=score_k(test), cash=cash)
 
 
 # ── What is written ───────────────────────────────────────────────────────────
@@ -1420,12 +1491,13 @@ def as_plain(value: object) -> object:
     Turn the test's own objects into what JSON can hold.
 
     Args:
-        value (object): A Range, Scores or Verdict, or a dict or list of such.
+        value (object): A Range, Scores, Verdict or Results, or a dict or list
+            of such.
 
     Returns:
         object: The same as dicts, lists, numbers and text; NaN becomes None.
     """
-    if isinstance(value, (Range, Scores, Verdict)):
+    if isinstance(value, (Range, Scores, Verdict, Results)):
         return {name: as_plain(part) for name, part in vars(value).items()}
     if isinstance(value, dict):
         return {" over ".join(key) if isinstance(key, tuple) else str(key): as_plain(part)
@@ -1504,26 +1576,107 @@ def scores_table(scores: Scores) -> list[str]:
             "–" if told is None else f"{(told - paid) * 100:+.1f}",
             shown(scores.profits[choice].value, "+.1%"),
             shown_range(scores.profits[choice], "+.1%")])
-    return table(["Version", "Score against today", "90% range", "p-value", "Purchases", "Paid",
-                  "Forecast − result, points", "Profit per $1", "90% range "], lines)
+    return table(["Version", "Score against today", "Range of the score", "p-value", "Purchases",
+                  "Paid", "Forecast − result, points", "Profit per $1", "Range of the profit"],
+                 lines)
 
 
-def report_text(*, verdict: Verdict, whole: dict[str, Scores], rest: dict[str, Scores],
-                rest_verdict: Verdict, first_hour: int, k_checks: dict[str, dict],
-                k_rest: dict[str, dict], cash: dict[str, list[float]], months: Sequence[date],
+def verdict_lines(verdict: Verdict) -> list[str]:
+    """
+    List why each choice passed or not, and how the ones that passed compare.
+
+    Args:
+        verdict (Verdict): The answer.
+
+    Returns:
+        list[str]: A Markdown list's lines, with an empty one after it.
+    """
+    return [*(f"- **{LABELS[choice]}:** {reason}." for choice, reason in verdict.reasons.items()),
+            *(f"- **{LABELS[one]} against {LABELS[other]}:** {told.value:+.4f} "
+              f"({shown_range(told, '+.4f')})." for (one, other), told in verdict.between.items()),
+            ""]
+
+
+def meaning_lines() -> list[str]:
+    """
+    Explain the report's versions and columns to a reader who does not code.
+
+    Returns:
+        list[str]: Markdown lines.
+    """
+    level = f"{RANGE_LEVEL:.0%}"
+    return [
+        "## What the words mean", "",
+        "A model learns from past hours at which a pair could be bought: its training rows. The "
+        "versions differ in how much each of those hours counts:", "",
+        *table(["Version", "How much an hour counts"],
+               ([LABELS[choice], meaning.format(cap=config.MODEL_PAIR_ROW_CAP)]
+                for choice, meaning in MEANINGS.items())),
+        "- **Score against today:** how much smaller the forecasts' errors were than today's (log "
+        "loss), on what each side would have bought. Above 0 is better.",
+        f"- **Range of the score:** how far the score could move with other events. It is widened "
+        f"to hold for all the versions compared together {level} of the time. A version passes "
+        "only if all of it is above 0.",
+        "- **p-value:** how often luck alone would give a score this far from 0, allowing for the "
+        f"{len(CONTENDERS)} versions that can win.",
+        "- **Forecast − result:** how far the average forecast was above (+) or below (−) the "
+        "share of pairs that paid.",
+        "- **Profit per $1:** the average profit on each dollar spent, after fees.",
+        f"- **Range of the profit:** the middle {level} of the profits found by drawing the events "
+        "again at random. It is for one version alone, so it is not widened as the score's range "
+        "is. The range of the difference from today's profit is made the same way.",
+        "- **Seed:** the number that starts a model's random choices. Another seed gives slightly "
+        f"different forecasts, so A, B, E and F are trained with {SEED_COUNT} and their figures "
+        "are averages. C and D are only reported and cannot win: they are trained once, and "
+        "compared with today's first seed. The other three models are trained once for every "
+        "version.",
+        f"- **Cash replay:** each run starts with ${START_CASH:,.0f} and follows its own "
+        "purchases. It has no rebalancing and assumes enough contracts were for sale, so it will "
+        "not match the backtest page. It never decides.", ""]
+
+
+def results_lines(results: Results) -> list[str]:
+    """
+    Lay out every table for one set of purchases.
+
+    Args:
+        results (Results): The figures.
+
+    Returns:
+        list[str]: Markdown lines.
+    """
+    name, decides = config.MODEL_NAMES[DECIDER], results.scores[DECIDER]
+    lines = [f"### {name}, which decides", "", *scores_table(decides)]
+    lines += table(["Version", "Profit per $1 less today's", "Range of the difference"], (
+        [LABELS[choice], shown(told.value, "+.1%"), shown_range(told, "+.1%")]
+        for choice, told in decides.profit_gains.items()))
+    lines += [f"### {name}, each seed", ""] + table(
+        ["Version", "Seed", "Purchases", "Events", "Paid", "Average forecast", "Profit per $1",
+         "Log loss"],
+        ([LABELS[choice], str(number), f"{one['purchases']:,}", f"{one['events']:,}",
+          shown(one["share_paid"], ".1%"), shown(one["average_forecast"], ".1%"),
+          shown(one["profit_per_dollar"], "+.1%"), shown(one["log_loss"], ".4f")]
+         for choice, seeds in decides.seeds.items() for number, one in enumerate(seeds, 1)))
+    lines += [f"### {name}, cash replay", ""] + table(
+        ["Version", "Average end", "Lowest seed", "Highest seed"], (
+            [LABELS[choice], *(f"${value:,.0f}" for value in (np.mean(ends), min(ends), max(ends)))]
+            for choice, ends in results.cash.items()))
+    for kind, scores in results.scores.items():
+        if kind != DECIDER:
+            lines += [f"### {config.MODEL_NAMES[kind]}, only reported", "", *scores_table(scores)]
+    return lines + ["The larger groups change only the random forest, so F is the same as B for "
+                    "the other three models.", ""]
+
+
+def report_text(*, whole: Results, rest: Results, first_hour: int, months: Sequence[date],
                 facts: dict, k_name: str) -> str:
     """
     Write the report: the answer first, then the figures behind it.
 
     Args:
-        verdict (Verdict): The answer.
-        whole (dict[str, Scores]): Kind of model -> its scores on every purchase.
-        rest (dict[str, Scores]): The same without the first hour's purchases.
-        rest_verdict (Verdict): What the answer would be without them.
+        whole (Results): The answer and figures on every purchase.
+        rest (Results): What they would be without the first hour's purchases.
         first_hour (int): That hour, in Unix seconds.
-        k_checks (dict[str, dict]): score_k's answer.
-        k_rest (dict[str, dict]): The same without the first hour's purchases.
-        cash (dict[str, list[float]]): Choice -> each seed's final account.
         months (Sequence[date]): The months tested.
         facts (dict): What the test ran on: names and values.
         k_name (str): The kind of k the user's settings use.
@@ -1531,74 +1684,50 @@ def report_text(*, verdict: Verdict, whole: dict[str, Scores], rest: dict[str, S
     Returns:
         str: Markdown.
     """
+    winner = whole.verdict.winner
     lines = ["# Which training rows should count more?", ""]
-    if verdict.winner is None:
-        lines += ["**No version beat today's. Keep every row counting the same (`hour`).**", ""]
+    if winner is None:
+        lines += ["**No version beat today's. Keep every row counting the same (`hour`).** This "
+                  "test can only see large gains, so a small real one would usually look like "
+                  "this too.", ""]
     else:
-        lines += [f"**{LABELS[verdict.winner]} (`{verdict.winner}`) beat today's.**", ""]
+        lines += [f"**{LABELS[winner]} (`{winner}`) beat today's.**", ""]
         lines += [f"**Careful:** the {config.MODEL_NAMES[kind]} model's forecasts are clearly "
-                  "worse with it. Don't trade that model with it.\n" for kind in whole
-                  if kind != DECIDER and whole[kind].gains[verdict.winner].worse]
-    lines += [f"- **{LABELS[choice]}:** {reason}." for choice, reason in verdict.reasons.items()]
-    lines += [f"- **{LABELS[one]} against {LABELS[other]}:** {told.value:+.4f} "
-              f"({shown_range(told, '+.4f')})." for (one, other), told in verdict.between.items()]
-    lines += ["", f"Tested on {months[0]:%B %Y} to {months[-1]:%B %Y}."]
+                  "worse with it. Don't trade that model with it.\n"
+                  for kind, scores in whole.scores.items()
+                  if kind != DECIDER and scores.gains[winner].worse]
+    lines += [*verdict_lines(whole.verdict), f"Tested on {months[0]:%B %Y} to {months[-1]:%B %Y}."]
     if months[0] > FIRST_MONTH:
         lines += [f"{FIRST_MONTH:%B %Y} had too few settled events to learn from, so the test "
                   f"starts in {months[0]:%B %Y}."]
-    lines += ["", f"## {config.MODEL_NAMES[DECIDER]}, which decides", "",
-              *scores_table(whole[DECIDER]),
-              "- **Score against today:** how much smaller the forecasts' errors were than "
-              "today's (log loss), on what each side would have bought. Above 0 is better.",
-              "- **90% range:** how far that could move with other events. A version passes only "
-              "if all of it is above 0.",
-              "- **p-value:** how often luck alone would give a score this far from 0, allowing "
-              "for the three versions compared.",
-              f"- Each version's figures are averages over its {SEED_COUNT} seeds. C and D are "
-              "only reported and cannot win: they were trained once, and are compared with "
-              "today's first seed.", ""]
-    lines += table(["Version", "Profit per $1 less today's", "90% range"], (
-        [LABELS[choice], shown(told.value, "+.1%"), shown_range(told, "+.1%")]
-        for choice, told in whole[DECIDER].profit_gains.items()))
-    lines += ["### Each seed", ""] + table(
-        ["Version", "Seed", "Purchases", "Events", "Paid", "Average forecast", "Profit per $1",
-         "Log loss"],
-        ([LABELS[choice], str(number), f"{one['purchases']:,}", f"{one['events']:,}",
-          shown(one["share_paid"], ".1%"), shown(one["average_forecast"], ".1%"),
-          shown(one["profit_per_dollar"], "+.1%"), shown(one["log_loss"], ".4f")]
-         for choice, seeds in whole[DECIDER].seeds.items() for number, one in enumerate(seeds, 1)))
-    lines += ["## The other three models", ""]
-    for kind in whole:
-        if kind != DECIDER:
-            lines += [f"### {config.MODEL_NAMES[kind]}", "", *scores_table(whole[kind])]
-    lines += ["A larger leaf changes only the random forest, so F is the same as B here.", "",
+    lines += ["", *meaning_lines(), "## Every purchase", "", *results_lines(whole),
               "## Without the first hour", "",
               f"At {datetime.fromtimestamp(first_hour, UTC):%Y-%m-%d %H:%M} UTC every event "
               "already running could buy at once. These figures leave out the purchases made "
               "then. The answer would be "
-              + ("the same." if rest_verdict.winner == verdict.winner else
-                 f"different: {LABELS[rest_verdict.winner or TODAY]}."), ""]
-    for kind, scores in rest.items():
-        lines += [f"### {config.MODEL_NAMES[kind]} ", "", *scores_table(scores)]
-    lines += ["## A check on what your own k would buy", "",
-              f"This never decides. The purchases are picked with {k_name}, so every version is "
-              "scored on the same ones. If k was measured on these same months, its profit here "
-              "is not a fair test.", ""]
-    for title, checks in (("", k_checks), (", without the first hour", k_rest)):
+              + ("the same." if rest.verdict.winner == winner else
+                 f"different: {LABELS[rest.verdict.winner or TODAY]}. Why:"), ""]
+    if rest.verdict.winner != winner:
+        lines += verdict_lines(rest.verdict)
+    others = [choice for choice in LABELS if choice != TODAY]
+    lines += [*results_lines(rest), "## A check on what your own k would buy", "",
+              "k is how much of the market's chance of losing the bot believes when it trades "
+              f"without a model. You use {k_name}. Here it picks the purchases, so every version "
+              "is scored on the same ones. This never decides. If k was measured on these same "
+              "months, its profit here is not a fair test.", "",
+              f"- **{K_WIDE}:** what it would buy at any price gap between the two contracts, as a "
+              "run with a model may.",
+              f"- **{K_SAVED}:** what it would buy within the limits you have saved.",
+              "- Under each version is its score against today on those purchases. The ranges, in "
+              "brackets, are made as above.", ""]
+    for title, results in (("", whole), (", without the first hour", rest)):
         lines += table(["Purchases picked by", "Purchases", "Paid", "Profit per $1",
-                        *(LABELS[choice] for choice in CONTENDERS)], (
+                        *(LABELS[choice] for choice in others)], (
             [name + title, f"{one['purchases']:,}", shown(one["share_paid"], ".1%"),
              f"{shown(one['profit'].value, '+.1%')} ({shown_range(one['profit'], '+.1%')})",
              *(f"{shown(one['gains'][choice].value, '+.4f')} "
-               f"({shown_range(one['gains'][choice], '+.4f')})" for choice in CONTENDERS)]
-            for name, one in checks.items()))
-    lines += ["## A simple cash replay", "",
-              f"Each run starts with ${START_CASH:,.0f}. It has no rebalancing and assumes enough "
-              "contracts were for sale, so it will not match the backtest page. It never decides.",
-              ""]
-    lines += table(["Version", "Average end", "Lowest seed", "Highest seed"], (
-        [LABELS[choice], *(f"${value:,.0f}" for value in (np.mean(ends), min(ends), max(ends)))]
-        for choice, ends in cash.items()))
+               f"({shown_range(one['gains'][choice], '+.4f')})" for choice in others)]
+            for name, one in results.k_checks.items()))
     lines += ["## What it ran on", ""] + table(["Fact", "Value"], (
         [name, str(value)] for name, value in facts.items()))
     return "\n".join(lines)
@@ -1623,10 +1752,14 @@ def run_test(source: Path, settings: Path, workers: int = WORKERS) -> Verdict:
     """
     folder = config.MODEL_WEIGHT_TEST_DIR
     saved = read_settings(settings)
-    (folder / SETTINGS_NAME).write_text(json.dumps(settings_record(saved), indent=2) + "\n",
-                                        encoding="utf-8")
     logger.info("Copying the pair database")
     path, digest = copy_database(source, folder)
+    # An earlier run's results go before anything new is written, so a run that
+    # stops never leaves them beside another run's purchases or settings
+    for name in (PURCHASES_NAME, EVENTS_NAME, SCORES_NAME, REPORT_NAME):
+        (folder / name).unlink(missing_ok=True)
+    (folder / SETTINGS_NAME).write_text(json.dumps(settings_record(saved), indent=2) + "\n",
+                                        encoding="utf-8")
     conn, db = database_facts(path)
     # Training's settings as config.py has them, checked by training itself
     base = model_lab._constants_now()
@@ -1634,7 +1767,7 @@ def run_test(source: Path, settings: Path, workers: int = WORKERS) -> Verdict:
     # The versions of the libraries that train the models
     versions = config.installed_model_libraries()
     facts = {"Last day of data": db.data_through.isoformat(), "Pairs": f"{len(db.pair_id):,}",
-             "Database SHA-256": digest, "Python": sys.version.split()[0], **versions}
+             "Database SHA-256": digest, **versions}
     logger.info("Data through %s, SHA-256 %s; %s", db.data_through, digest,
                 ", ".join(f"{name} {version}" for name, version in versions.items()))
     logger.info("Testing %s to %s, %d at a time", f"{months[0]:%Y-%m}", f"{months[-1]:%Y-%m}",
@@ -1664,24 +1797,15 @@ def run_test(source: Path, settings: Path, workers: int = WORKERS) -> Verdict:
     logger.info("Scoring %s hours on %s events", f"{int(allowed.sum()):,}",
                 f"{len(test.events.numbers):,}")
     first_hour = int(rows.ts.min())
-    later = test.without(first_hour)
-    whole, rest = ({kind: score_kind(one, kind) for kind in (DECIDER, *(
-        kind for kind in config.MODEL_KINDS if kind != DECIDER))} for one in (test, later))
-    verdict, rest_verdict = pick_winner(test, whole[DECIDER]), pick_winner(later, rest[DECIDER])
-    k_checks, k_rest = score_k(test), score_k(later)
-    cash = {choice: [replay(rows, chances[run], test.bought[run], saved.size_cap)
-                     for run in ((DECIDER, choice, number)
-                                 for number in seeds_of(DECIDER, choice))] for choice in LABELS}
+    whole, rest = (all_results(one, saved.size_cap) for one in (test, test.without(first_hour)))
     (folder / SCORES_NAME).write_text(json.dumps(as_plain({
-        "verdict": verdict, "scores": whole, "k_checks": k_checks, "cash": cash,
-        "without_first_hour": {"verdict": rest_verdict, "scores": rest, "k_checks": k_rest},
+        **vars(whole), "without_first_hour": rest,
         "months": [month.isoformat() for month in months], "facts": facts}), indent=2) + "\n",
         encoding="utf-8")
     (folder / REPORT_NAME).write_text(report_text(
-        verdict=verdict, whole=whole, rest=rest, rest_verdict=rest_verdict,
-        first_hour=first_hour, k_checks=k_checks, k_rest=k_rest, cash=cash, months=months,
-        facts=facts, k_name=which_k(saved)), encoding="utf-8")
-    return verdict
+        whole=whole, rest=rest, first_hour=first_hour, months=months, facts=facts,
+        k_name=which_k(saved)), encoding="utf-8")
+    return whole.verdict
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1705,6 +1829,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=WORKERS,
                         help=f"months trained at once (default {WORKERS}); the answer is the same")
     args = parser.parse_args(argv)
+    try:
+        # Before anything is made: the folder below belongs to the code that was loaded
+        refuse_other_code()
+    except WeightTestError as exc:
+        print(f"Stopped: {exc}")
+        return 1
     folder = config.MODEL_WEIGHT_TEST_DIR
     folder.mkdir(parents=True, exist_ok=True)
     handlers = [logging.StreamHandler(sys.stdout),
@@ -1714,7 +1844,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
-        refuse_other_code()
         verdict = run_test(args.db, args.settings, args.workers)
     except (WeightTestError, pair_db.PairDataError, model_lab.ModelLabError,
             config.LiveDefaultsError) as exc:
