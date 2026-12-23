@@ -13908,6 +13908,22 @@ class TestResultFile:
                 "UNDETERMINED fill state — manual review required (see trade log)."
                 ) in result["warnings"]
 
+    def test_a_failed_unwind_alone_needs_attention(self, monkeypatch, tmp_path, caplog):
+        # The second contract was not bought and selling back the first failed,
+        # so the account holds half a pair. No pair has an unknown outcome:
+        # the failed unwind by itself must make the run exit 20, the code that
+        # tells the scheduler a person has to look at the account.
+        seen, result, records = self._run(monkeypatch, tmp_path, caplog, status="rollback_failed")
+        assert seen["code"] == result["exit_code"] == EXIT_TRADES_NEED_ATTENTION
+        assert result["message"] == (
+            "Submitted 0 of 1 order pair(s) successfully. 0 rolled back, "
+            "1 rollback failure(s), 0 unknown fill state(s).")
+        self._logged_once(records, result["message"], logging.INFO)
+        assert result["trades"] == [self._trade("rollback_failed")]
+        assert ("CRITICAL: 1 pair(s) may have ORPHANED positions and 0 pair(s) have an "
+                "UNDETERMINED fill state — manual review required (see trade log)."
+                ) in result["warnings"]
+
     def test_a_pair_stopped_before_its_first_order_is_recorded_as_sending_nothing(
             self, monkeypatch, tmp_path, caplog):
         # The run began sending (submission_started), but the trader stopped
