@@ -9215,7 +9215,7 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
 
     @staticmethod
     def _raw(doc: str) -> str:
-        """A document of the repo root; "CLAUDE.md" is the notes as a whole, the
+        """A document of the repo; "CLAUDE.md" is the notes as a whole, the
         root file and every file under docs/claude/."""
         if doc == "CLAUDE.md":
             return claude_docs.notes_text()
@@ -9228,9 +9228,12 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         return cls._raw(doc).splitlines()
 
     @classmethod
-    def _readme_section(cls, heading: str) -> str:
-        """One section of README.md, from its heading to the next heading of its level."""
-        return "\n".join(cls._lines("README.md")).split(heading, 1)[1].split("\n### ", 1)[0]
+    def _guide_section(cls, heading: str) -> str:
+        """One section of the guide's live-trading page (docs/guide/live-trading.md,
+        which holds the live steps the short README.md leaves out), from its
+        heading to the next heading of its level."""
+        return ("\n".join(cls._lines("docs/guide/live-trading.md"))
+                .split(heading, 1)[1].split("\n### ", 1)[0])
 
     @staticmethod
     def _source_text(obj) -> str:
@@ -9260,7 +9263,7 @@ class TestLiveRebalanceTextsSayWhatARunDoes:
         rows = config.live_settings_changes(step_one, config.LIVE_DEFAULTS_SEED)
         changed = sum(1 for *_, change in rows if change)
         assert f"the page shows {changed} of {len(rows)} settings change" in steps
-        section = self._readme_section("### Turn on live rebalancing")
+        section = self._guide_section("### Turn on live rebalancing")
         assert f"the page shows {changed} of {len(rows)} settings change" in section
         # The add-on lines step (3) names, as seller logs them
         assert '"Add-on check: %s' in self._source_text(seller_mod._add_on_one)

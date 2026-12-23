@@ -242,7 +242,7 @@ class TestReadAccount:
             live_portfolio._cash({"balance_breakdown": [{"exchange_index": 0}]})
 
     @pytest.mark.parametrize("reply, value", [
-        ({"portfolio_value": 7850}, D("78.50")),
+        ({"portfolio_value": 6418}, D("64.18")),
         ({"portfolio_value_dollars": "78.5099", "portfolio_value": 1}, D("78.50")),
         ({}, None),
         ({"portfolio_value": -5}, None),
@@ -274,7 +274,7 @@ class TestReadAccount:
         # reached the account, and two credits that did not (no money moved)
         kalshi.rows["/portfolio/credit_history"] = [
             {"credit_id": "c4", "type": "interest", "status": "applied",
-             "amount_dollars": "1.5600", "reason": "Interest for October 2026",
+             "amount_dollars": "2.4000", "reason": "Interest for October 2026",
              "created_time": _iso(T0 + timedelta(days=9))},
             {"credit_id": "c3", "type": "incentive", "status": "pending",
              "amount_dollars": "5.0000", "reason": "A reward on its way",
@@ -283,12 +283,12 @@ class TestReadAccount:
              "amount_dollars": "3.0000", "reason": "A reward that failed",
              "created_time": _iso(T0 + timedelta(days=7))},
             {"credit_id": "c1", "type": "incentive", "status": "applied",
-             "amount_dollars": "20.0000", "reason": "UXR Survey", "created_time": _iso(T0)},
+             "amount_dollars": "25.0000", "reason": "Promotional reward", "created_time": _iso(T0)},
         ]
         account = live_portfolio.read_account(object())
         assert account.credits == (
-            Credit(T0, D("20.0000"), "incentive", "UXR Survey"),
-            Credit(T0 + timedelta(days=9), D("1.5600"), "interest", "Interest for October 2026"))
+            Credit(T0, D("25.0000"), "incentive", "Promotional reward"),
+            Credit(T0 + timedelta(days=9), D("2.4000"), "interest", "Interest for October 2026"))
         assert ("/portfolio/credit_history",
                 {"cursor": None, "limit": config.LIVE_CREDITS_PAGE_SIZE}) in kalshi.calls
 
@@ -1074,13 +1074,13 @@ class TestMatchBotFills:
 
 class TestTradeLogToOwners:
     @pytest.mark.parametrize("written_in, read_in", [
-        ("America/Los_Angeles", "America/Phoenix"),   # the computer moved after the run
-        ("America/Phoenix", "America/Los_Angeles"),   # the run happened away from home
+        ("America/Los_Angeles", "America/Denver"),    # the computer moved after the run
+        ("America/Denver", "America/Los_Angeles"),    # the run happened in another zone
         ("Asia/Tokyo", "UTC"),
     ])
     def test_a_time_zone_change_keeps_every_purchase_matched(self, log_paths, monkeypatch,
                                                              written_in, read_in):
-        # Pacific standard time (UTC-8) is an hour from Arizona's (UTC-7): read
+        # Pacific standard time (UTC-8) is an hour from Mountain standard time (UTC-7): read
         # in the computer's own zone, this run's orders would fall outside its window
         at = datetime(2026, 11, 23, 6, 5, 59, tzinfo=UTC)
         with _host_zone(written_in):
@@ -1911,7 +1911,7 @@ class TestHistory:
         # return count it as money the account earned (a deposit counts in neither)
         ledger = _ledger([_fill("m", "M", T0, True, 10, "0.30")])
         read_at = _utc(2026, 10, 1, 12)
-        credit = Credit(_utc(2026, 9, 29, 10), D("20.00"), "incentive", "UXR Survey")
+        credit = Credit(_utc(2026, 9, 29, 10), D("20.00"), "incentive", "Promotional reward")
         account = _after(D(100), ledger, credits=[credit], read_at=read_at)
         history = live_portfolio.build_history(account, ledger, Marks({}, {}, read_at), _crypto,
                                                START)
@@ -2590,7 +2590,7 @@ class TestBuildLiveView:
             {"type": "incentive", "status": "pending", "amount_dollars": "5.0000",
              "reason": "A reward on its way", "created_time": _iso(T0 + timedelta(days=2))},
             {"type": "incentive", "status": "applied", "amount_dollars": "20.0000",
-             "reason": "UXR Survey", "created_time": _iso(T0 + timedelta(days=1))},
+             "reason": "Promotional reward", "created_time": _iso(T0 + timedelta(days=1))},
             {"type": "interest", "status": "applied", "amount_dollars": "0.7300",
              "reason": "Interest for September 2026",
              "created_time": _iso(T0 - timedelta(days=1))},
@@ -2605,7 +2605,7 @@ class TestBuildLiveView:
         assert view.warnings == ()
         assert (view.cash_check.matched, view.cash_check.checked) == (1, 1)
         assert view.credits == (
-            Credit(T0 + timedelta(days=1), D("20.0000"), "incentive", "UXR Survey"),)
+            Credit(T0 + timedelta(days=1), D("20.0000"), "incentive", "Promotional reward"),)
         # The history starts from the cash before the pair, and the reward is
         # no flow: it counts in the profit
         assert view.history.cash[0] == pytest.approx(100.005)

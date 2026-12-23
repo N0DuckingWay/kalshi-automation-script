@@ -584,11 +584,11 @@ class TestReadAccountBalance:
         assert _positions_value_cents({"portfolio_value": 0}) == 0
 
     @pytest.mark.parametrize("dollars, cents", [
-        ("78.5099", 7850),   # floored, never rounded up to 7851
+        ("64.1899", 6418),   # floored, never rounded up to 6419
         ("0", 0),
         ("0.0000", 0),
         (0, 0),              # a falsy answer is still an answer
-        ("132.4521", 13245),
+        ("150.3271", 15032),
     ])
     def test_the_dollar_string_wins_by_presence(self, dollars, cents):
         # The integer field beside it is ignored whenever the dollar key is present
@@ -598,7 +598,7 @@ class TestReadAccountBalance:
     @pytest.mark.parametrize("dollars", [
         "", None, "garbage", "-1.00", "-0.01", True, False, "NaN", "sNaN",
         "Infinity", "-Infinity", "1e999999", "-1e999999", float("inf"),
-        float("nan"), [7850], {"v": "78.50"},
+        float("nan"), [6418], {"v": "64.18"},
         "1e400", 1e308,            # finite, but beyond the bound
         "1e999990",                # far beyond it: no million-digit integer is built
         "90071992547409.93",       # one cent above 2**53 cents
@@ -640,12 +640,12 @@ class TestReadAccountBalance:
         {},
         {"portfolio_value": None},
         {"portfolio_value": "397.96"},   # a string where integer cents belong
-        {"portfolio_value": "7850"},
-        {"portfolio_value": 7850.0},
+        {"portfolio_value": "6418"},
+        {"portfolio_value": 6418.0},
         {"portfolio_value": True},       # an int subclass, not one cent
         {"portfolio_value": False},
         {"portfolio_value": -1},
-        {"portfolio_value": [7850]},
+        {"portfolio_value": [6418]},
         {"portfolio_value": {}},
     ])
     def test_an_unreadable_integer_field_is_none(self, payload):

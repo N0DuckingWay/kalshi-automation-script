@@ -3062,20 +3062,20 @@ class TestStartingBalanceHeader:
     backtest.py names it — the account's value when the run started, or
     --balance — and is the amount alone on a call that names nothing."""
 
-    _SOURCE = ("the account's value at 2026-10-02 21:30 UTC: cash $116.15 + open "
-               "positions $95.27")
+    _SOURCE = ("the account's value at 2026-10-02 21:30 UTC: cash $300.40 + open "
+               "positions $180.25")
 
     def test_the_source_is_printed_beside_the_amount(self, monkeypatch, tmp_path):
         page = TestRunSettingsHeader._page(monkeypatch, tmp_path, balance_source=self._SOURCE)
         assert ("Starting balance: $1,000.00 (the account's value at 2026-10-02 "
-                "21:30 UTC: cash $116.15 + open positions $95.27) &nbsp;|&nbsp;") in page
+                "21:30 UTC: cash $300.40 + open positions $180.25) &nbsp;|&nbsp;") in page
         # On the Period line, above every section
         assert (page.index("Period:") < page.index("Starting balance:")
                 < page.index("Trades found:") < page.index("Portfolio Performance"))
 
     @pytest.mark.parametrize("source", [None, "", MagicMock(), 7])
     def test_anything_but_a_note_shows_the_amount_alone(self, source):
-        assert dashboard._starting_balance_text(211.42, source) == "$211.42"
+        assert dashboard._starting_balance_text(480.65, source) == "$480.65"
 
 
 class TestCorpusProvenanceHeader:

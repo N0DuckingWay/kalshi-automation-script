@@ -283,10 +283,10 @@ def cli(monkeypatch, tmp_path):
     monkeypatch.setattr(backtest, "build_historical_client", lambda: calls["hist_client"])
     calls["live_client"] = MagicMock()
     monkeypatch.setattr(backtest, "build_prod_live_client", lambda: calls["live_client"])
-    # The account read a run given no --balance makes, never a real one: $116.15
-    # of cash and $95.27 of open positions, so such a run starts from $211.42.
+    # The account read a run given no --balance makes, never a real one: $300.40
+    # of cash and $180.25 of open positions, so such a run starts from $480.65.
     # Every client it is handed is recorded
-    calls["account"] = AccountBalance({0: 11_615, 1: 0}, 9_527)
+    calls["account"] = AccountBalance({0: 30_040, 1: 0}, 18_025)
     calls["balance_reads"] = []
 
     def _fake_balance_read(client):
@@ -1506,7 +1506,7 @@ class TestDashboardHandoff:
         assert args[0] is result.primary.trades
         assert args[1] is result.primary.equity_df
         assert args[2] == date.fromisoformat("2024-01-01")
-        assert args[3] == pytest.approx(211.42)
+        assert args[3] == pytest.approx(480.65)
         # ...and the sweep travels whole rather than unpacked
         assert kwargs["sweep"] is result
         # The k the plotted trades were SIZED at — read back off the point, not
@@ -2728,8 +2728,8 @@ class TestStartingBalance:
     run: an amount nobody chose would size every simulated trade for some
     other account."""
 
-    SOURCE = ("the account's value at 2026-10-02 21:30 UTC: cash $116.15 + open "
-              "positions $95.27")
+    SOURCE = ("the account's value at 2026-10-02 21:30 UTC: cash $300.40 + open "
+              "positions $180.25")
 
     @pytest.fixture(autouse=True)
     def _frozen_now(self, monkeypatch):
@@ -2741,16 +2741,16 @@ class TestStartingBalance:
         # One read, through the production client the fetch uses
         assert cli["balance_reads"] == [cli["live_client"]]
         assert cli["sweep_kwargs"]["live_client"] is cli["live_client"]
-        # The cash on every shard plus the open positions: $116.15 + $95.27
-        assert cli["sweep_kwargs"]["initial_balance"] == pytest.approx(211.42)
+        # The cash on every shard plus the open positions: $300.40 + $180.25
+        assert cli["sweep_kwargs"]["initial_balance"] == pytest.approx(480.65)
         args, kwargs = cli["dashboard"]
-        assert args[3] == pytest.approx(211.42)
+        assert args[3] == pytest.approx(480.65)
         assert kwargs["balance_source"] == self.SOURCE
         # The log names the amount and its source, then the config echo carries it
         messages = [r.getMessage() for r in caplog.records]
-        at = messages.index(f"Starting balance: $211.42 ({self.SOURCE})")
+        at = messages.index(f"Starting balance: $480.65 ({self.SOURCE})")
         assert messages[at + 1].startswith(
-            "Backtest config: start=2024-01-01 | balance=$211.42 | ")
+            "Backtest config: start=2024-01-01 | balance=$480.65 | ")
 
     def test_cash_on_every_shard_counts(self, cli, monkeypatch):
         cli["account"] = AccountBalance({0: 10_000, 1: 5_050, 2: 1}, 0)
@@ -2763,18 +2763,18 @@ class TestStartingBalance:
     def test_with_no_readable_positions_value_it_starts_from_the_cash(
             self, cli, monkeypatch, caplog):
         # As a live run does: the cash alone, and a WARNING saying so
-        cli["account"] = AccountBalance({0: 11_615}, None)
+        cli["account"] = AccountBalance({0: 30_040}, None)
         with caplog.at_level(logging.INFO):
             _run(monkeypatch)
-        assert cli["sweep_kwargs"]["initial_balance"] == pytest.approx(116.15)
+        assert cli["sweep_kwargs"]["initial_balance"] == pytest.approx(300.40)
         source = ("the account's cash at 2026-10-02 21:30 UTC; its open positions' "
                   "value could not be read")
         assert cli["dashboard"][1]["balance_source"] == source
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert ("Kalshi's balance reply carried no readable portfolio_value — the "
-                "backtest starts from the account's cash alone ($116.15), as if no "
+                "backtest starts from the account's cash alone ($300.40), as if no "
                 "position were held") in warnings
-        assert f"Starting balance: $116.15 ({source})" in caplog.text
+        assert f"Starting balance: $300.40 ({source})" in caplog.text
 
     def test_the_balance_flag_skips_the_read(self, cli, monkeypatch, caplog):
         with caplog.at_level(logging.INFO):
