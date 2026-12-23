@@ -18690,7 +18690,7 @@ class TestNoHalfRebalancing:
         monkeypatch.setattr(backtester.CapSweep, "__post_init__", recording)
         # (add_to_held, trim_to_kelly, sell_at) of every simulation; every
         # caller reaches it through backtester's own global, and the Sell grid
-        # runs in this process (sell_workers is 1), so the spy sees them all
+        # runs in this process (workers is 1), so the spy sees them all
         calls: list[tuple[bool, bool, object]] = []
         real_sim = backtester._simulate_at_discount
 
@@ -18921,7 +18921,7 @@ def _sl_build(sweep: BacktestSweep, folder: Path, *, workers: int = 1) -> tuple:
     grid = dashboard._build_sell_grid(walked, chunker, start_date=_FLT_START,
                                       initial_balance=1000.0,
                                       series_categories=_FLT_SERIES_TIERS, risk_free=None,
-                                      folder=folder, workers=workers)
+                                      folder=folder, slots=dashboard.WorkerSlots(workers))
     return walked, chunker, grid
 
 
@@ -19145,8 +19145,9 @@ class TestSellGrid:
         with caplog.at_level(logging.WARNING):
             _walked, chunker, grid = _sl_build(sweep, tmp_path / "f")
         warnings_ = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert warnings_ == ["The Sell select's simulations at spread band 0.3-0.6 failed; "
-                             "selling is not shown there"]
+        # The band's only cells are at k = 0.75, so one task failed
+        assert warnings_ == ["The Sell select's simulations at spread band 0.3-0.6 at k = 0.75 "
+                             "failed; selling is not shown at that band"]
         assert grid.index == [[0, None], [None, None]] and len(grid.blocks) == 1
         for li in range(2):
             for di, n in enumerate(config.TAKE_PROFIT_MIN_DAYS):
@@ -19255,7 +19256,7 @@ class TestSellGrid:
     def test_worker_processes_build_what_the_parent_builds(self, monkeypatch, tmp_path):
         run = TestSellEndToEnd._run(monkeypatch)
         pages = {}
-        for workers in (1, 2):
+        for workers in (1, 2, 4):
             root = tmp_path / f"w{workers}"
             root.mkdir()
             monkeypatch.setattr(dashboard, "PROJECT_ROOT", root)
@@ -19263,18 +19264,20 @@ class TestSellGrid:
                                 lambda *a, **k: (_ for _ in ()).throw(RuntimeError("off")))
             page = _read_page(dashboard.generate_dashboard(
                 run.primary.trades, run.primary.equity_df, TestSellEndToEnd._START, 10_000.0,
-                sweep=run, sell_workers=workers))
+                sweep=run, workers=workers))
             pages[workers] = (TestFilterPage._data(page), TestFilterPage._chunks(page),
                               _sidecar_files(page, root), _sl_blocks(page))
-        (d1, c1, f1, _b1), (d2, c2, f2, _b2) = pages[1], pages[2]
-        assert d1["sell_blocks"] == d2["sell_blocks"] and d1["sell_blocks"] is not None
-        assert d1["inline_chunks"] == d2["inline_chunks"]
-        assert c1 == c2
-        assert pages[1][3] == pages[2][3] and len(pages[1][3]) > 0
+        d1, c1, f1, b1 = pages[1]
+        assert d1["sell_blocks"] is not None and len(b1) > 0
         # The same files under the same names, whichever worker wrote each
         names = {src.rsplit("/", 1)[1]: chunk for src, chunk in f1.items()}
-        assert names == {src.rsplit("/", 1)[1]: chunk for src, chunk in f2.items()}
         assert len(names) > 0
+        for workers in (2, 4):
+            d, c, f, b = pages[workers]
+            assert d["sell_blocks"] == d1["sell_blocks"]
+            assert d["inline_chunks"] == d1["inline_chunks"]
+            assert c == c1 and b == b1
+            assert {src.rsplit("/", 1)[1]: chunk for src, chunk in f.items()} == names
 
 
 def _sl_flat_base(data: dict, t: int) -> list:
@@ -19809,7 +19812,7 @@ class TestScenarioChunksAreFiles:
 
     def test_a_sell_build_that_fails_leaves_only_the_page_s_chunk_files(
             self, monkeypatch, tmp_path):
-        def fail(tasks, workers):
+        def fail(tasks, slots, **_kwargs):
             # A task that wrote a file and then the pool failed
             (tasks[0].out_dir / "chunk-9.js").write_text("x", encoding="utf-8")
             (tasks[0].out_dir / "left-over.js").write_text("x", encoding="utf-8")
@@ -19960,7 +19963,7 @@ class TestScenarioChunksAreFiles:
             self, monkeypatch, tmp_path):
         # The files a failed Sell build left cannot be deleted: a WARNING, and
         # the bar is still built (only the Sell select is lost)
-        def fail(tasks, workers):
+        def fail(tasks, slots, **_kwargs):
             (tasks[0].out_dir / "left-over.js").write_text("x", encoding="utf-8")
             raise RuntimeError("the pool could not start")
 
@@ -21499,7 +21502,7 @@ class TestCloseFailures:
         assert _cl_check_runs(data, chunks, sweep.close_sweep) == 3 * (12 + 6)
 
     def test_a_failed_sell_build_keeps_every_choice_s_files(self, monkeypatch, tmp_path):
-        def fail(tasks, workers):
+        def fail(tasks, slots, **_kwargs):
             raise RuntimeError("the pool could not start")
         monkeypatch.setattr(dashboard, "_run_sell_tasks", fail)
         sweep = _kc_sweep_sell(_kc_sweep_close(_kc_sweep_tiers()))

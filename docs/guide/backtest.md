@@ -37,7 +37,8 @@ python3 -m kalshi_betting.backtest --no-wait-sweep           # keep "Rebalance" 
 python3 -m kalshi_betting.backtest --no-close-sweep          # skip the other "Skip if closing within" choices (every one of config.BUY_MIN_DAYS_TO_CLOSE_CHOICES but the run's own: the pairs each would buy, found during the run, and each scenario at it, simulated only when a report reads it; the backtest page's "Skip if closing within" menu shows them)
 python3 -m kalshi_betting.backtest --no-category-k-sweep     # skip the per-category k option (DR-81; docs/claude/known-gotchas/per-category-k.md). By default the run builds a table of k for each Kalshi category in each band of mid spread from its own candidates (found with the tier floors off, spread band 0-1 and "Skip if closing within" off, each filed under its category by the /series listing; with no listing, one WARNING and no table) and, when config.CATEGORY_K_MIN_TABLE_CANDIDATES (100) of them have settled before its last Monday, simulates four runs during the run (Rebalance no, and Rebalance yes until maturity, 1 day and 7 days before it) at the saved live defaults' size cap and, for the three that rebalance, their wait after a trade (the run's own without them), each Monday at a table built only from the candidates settled before it (the table of every candidate until 100 have), and scores the table's forecast against the run's single k (Brier score and log loss). One INFO line gives the results, kept in the saved run as BacktestSweep.category_k; the backtest page's Per-category k Table section shows the table, its counts and its forecast scores, its filter bar's Per-category k menu shows the four runs' results at Yes (on a page that can show every value they held), and when the four runs exist the build that writes the page also writes the table beside it as k_table.json, which the Trading tab offers and no live run reads. Skipping it saves those four simulations and, when no other family found the entries under those rules, one more entry pass; the page then has no such section, and the run removes an earlier run's k_table.json
 python3 -m kalshi_betting.backtest --no-sell-sweep           # skip the dashboard's Sell and Min. days to maturity selects (their simulations run only while the dashboard is built, so this makes that step much faster and leaves both selects disabled)
-python3 -m kalshi_betting.backtest --sell-workers 4          # simulate the Sell select in 4 worker processes (default: one less than the CPU count, at most 8; 1 runs them in the main process)
+python3 -m kalshi_betting.backtest --workers 4               # simulate the dashboard's Rebalance, "Skip if closing within" and Sell menus in 4 worker processes (default: what this machine's cores and memory allow, at most 8, and the log says what limited it; 1 runs them in the main process; the page is the same at any count; --sell-workers is its old name)
+python3 -m kalshi_betting.backtest --dashboard-only --no-resume  # rebuild the page from the last run, simulating every menu again even if an earlier build of it stopped partway (without --no-resume, --dashboard-only goes on from where that build stopped)
 python3 -m kalshi_betting.backtest --no-pair-data            # skip rebuilding the pair database (pair_data.sqlite), which every full run otherwise does before its sweep
 python3 -m kalshi_betting.backtest --no-models               # skip training the four models (and the replays of them that the Models page draws), which every full run otherwise does after the pair database's step and before its sweep
 python3 -m kalshi_betting.backtest --pair-data-only          # rebuild the pair database, then the Pairs page, and stop: no account read, no backtest, no backtest page, no Data page, no Models page (exit 0 when written, 1 when not; --no-cache and --no-pair-page are the only other flags it uses, and the others are still checked for a valid value, then ignored)
@@ -63,7 +64,7 @@ rebuild takes as long as the run's own dashboard step; `--no-sell-sweep`, `--no-
 whose table the page's Per-category k Table section shows; the run simulated their four runs
 already, so no size-cap flag narrows them, and since a rebuild never removes `k_table.json`, an
 earlier one is left beside the page, while a rebuild whose saved run holds the four runs writes
-it again); and `--sell-workers` applies. The flags that shape a run (`--start-date`, `--balance`, `--no-cache`,
+it again); and `--workers` applies. The flags that shape a run (`--start-date`, `--balance`, `--no-cache`,
 `--max-horizon-days`, `--interval-discount`, `--no-sweep`, the ladder flags, `--spread-min`,
 `--spread-max`, `--no-band-sweep`, the scheduled-close, stale-quote, volume-cap and "Skip if closing
 within" flags, `--no-pair-data`, `--pair-data-only` and `--no-models`) are refused with it; it never trains the models,
@@ -465,9 +466,8 @@ nothing during the run.
 `BacktestSweep.sell_sweep` (a `backtester.SellSweep`) holds the same entries,
 and the dashboard reads every level and minimum of days of every scenario the
 bar shows with Rebalance no (band, Tier floors
-choice, `k` and size cap) after its walk, in worker processes: `--sell-workers N`, by default one
-less than the CPU count and at most 8 (`config.DASHBOARD_SELL_MAX_WORKERS`); 1
-runs them in the main process. It simulates only the settings that differ
+choice, `k` and size cap) after its walk, in worker processes (`--workers N`,
+under "Worker processes" below). It simulates only the settings that differ
 (`SellSweep.sold_grid`): a setting at which no position of a scenario's run
 would have sold — its level never reached, or reached only nearer to maturity
 than the minimum — is that run itself and shows the run's own data, and a
@@ -496,6 +496,40 @@ book its `cap_free_from` if larger) sharing one simulation. The build's closing
 log line gives its real time, the simulations it ran, the ones it shared across
 caps, the settings that repeated an earlier run, those that sold nothing, and
 the files' total size. `--no-sell-sweep` skips all of it.
+
+#### Worker processes
+
+Most of a dashboard build is spent simulating three groups of menus: Rebalance
+(with Min. price movement, "Rebalance until" and Wait after a trade), the other
+"Skip if closing within" choices, and Sell. They are simulated in several
+worker processes at once, one cell (a Tier floors setting, a spread band and a
+`k`) at a time each, while the main process simulates the size caps. The page
+and its files come out the same, byte for byte, whatever the number of workers.
+
+`--workers N` sets the number, also with `--dashboard-only`. By default it is
+the smallest of the CPU count less 2, 8, and how many 1 GB workers fit in the
+memory left after 4 GB for the system and 3.5 GB for the backtest itself (8 on
+a 12-core Mac with 16 GB); the log says which of them limited it. `--workers 1`
+runs everything in the main process. The log names each finished cell, the time
+so far and an estimate of what is left.
+
+A worker that crashes costs nothing the first time: its cell runs again, alone,
+at the end. A second crash costs only the menu it was working on and those
+built from it, as a simulation that fails does. When no worker can be used, or
+the code on disk changed since the run started, the main process does the rest,
+but for any step that already ended a worker: that step would most likely end
+the whole build, so the page goes without it, as it would for that one cell.
+
+**Taking up a build that stopped.** Each finished cell is kept in
+`backtest_dashboard_files/.kept-<run>-<code>/` until the page is written. If the
+build stops (a crash, Ctrl-C, a restart of the Mac), run
+`python3 -m kalshi_betting.backtest --dashboard-only`: it simulates only the
+cells that were not finished, with the same T-bill rates, and ends in the same
+page. The size caps, which the main process simulates, are done again. A folder
+belongs to one saved run and one version of the code, so after a new full run,
+or a change to any module, a build starts again. `--no-resume` starts again on
+purpose, and `--workers 1` keeps nothing. The folder can hold many gigabytes; it
+is deleted once the page is in place.
 
 #### Rebalancing held pairs
 
@@ -800,7 +834,7 @@ Both are read-only and place no orders. `capture-closes` saves every open market
 python3 -m kalshi_betting.eda [--workers N]
 ```
 
-Rebuilds `eda_dashboard.html` (in the repo root, gitignored; the live dashboard's Data tab) from `backtest_cache/` without a backtest, and prints its path. Every backtest, and every `--dashboard-only` rebuild, also rebuilds it at its end, after the backtest page, with that run's k figures (`--no-eda` skips that; a failure there is one WARNING and changes neither the run's exit code nor the backtest page). The first build, or one after many new day files, reads each cached day file once and can take several minutes (about 10 on a full cache); later builds take seconds, and the log says how many files it is reading and how far it has got. If the worker processes have not finished after `config.EDA_BUILD_DEADLINE_SECONDS` (an hour) they are stopped and the files left are read by the next build. A worker spawned from a backtest also imports the backtest's own modules (pandas, plotly and the rest), about 145 MiB each, and a backtest starts at most 4 of them (`config.EDA_MAX_WORKERS`, and never more than its `--sell-workers` count). The page describes everything the cache holds: an inventory of the cache folder; the market universe (markets settled per week by Kalshi category, share settled Yes, lifetimes, settlement lag, tick regimes and shards, with a Non-combo / Combo / All switch, Non-combo by default); price calibration (how a market's price 1 h, 24 h and 7 d before close compares with how it settled, by Yes ask or midpoint, with a Brier score by category; a price counts only where the Yes ask and Yes bid were at most 10c apart, a missing bid counting as 0, so one-sided quotes are left out); the deadline wording census, ladders per month and the k view (mid spread against how often the event fell in between, and k̂ with its 95% interval by gap band and category); data quality (how many records lack a subtitle, an event title or an open time); and a Terms dictionary. The first build reads every day file in the cache, once, and saves a small summary of each under `backtest_cache/eda_days/`; later builds read only the day files that are new or changed. It makes no request to Kalshi, and shows the k figures the last backtest saved (or says none has). `--workers` (default: one less than this machine's CPU count, at most `config.EDA_MAX_WORKERS`) sets how many processes count day files. A step that fails is logged to `kalshi_eda.log` and named at the top of the page, which is still written. The page loads Plotly from the same pinned copy as the dashboard. Reporting only: nothing in trading, sizing or the backtest reads it.
+Rebuilds `eda_dashboard.html` (in the repo root, gitignored; the live dashboard's Data tab) from `backtest_cache/` without a backtest, and prints its path. Every backtest, and every `--dashboard-only` rebuild, also rebuilds it at its end, after the backtest page, with that run's k figures (`--no-eda` skips that; a failure there is one WARNING and changes neither the run's exit code nor the backtest page). The first build, or one after many new day files, reads each cached day file once and can take several minutes (about 10 on a full cache); later builds take seconds, and the log says how many files it is reading and how far it has got. If the worker processes have not finished after `config.EDA_BUILD_DEADLINE_SECONDS` (an hour) they are stopped and the files left are read by the next build. A worker spawned from a backtest also imports the backtest's own modules (pandas, plotly and the rest), about 145 MiB each, and a backtest starts at most 4 of them (`config.EDA_MAX_WORKERS`, and never more than its `--workers` count). The page describes everything the cache holds: an inventory of the cache folder; the market universe (markets settled per week by Kalshi category, share settled Yes, lifetimes, settlement lag, tick regimes and shards, with a Non-combo / Combo / All switch, Non-combo by default); price calibration (how a market's price 1 h, 24 h and 7 d before close compares with how it settled, by Yes ask or midpoint, with a Brier score by category; a price counts only where the Yes ask and Yes bid were at most 10c apart, a missing bid counting as 0, so one-sided quotes are left out); the deadline wording census, ladders per month and the k view (mid spread against how often the event fell in between, and k̂ with its 95% interval by gap band and category); data quality (how many records lack a subtitle, an event title or an open time); and a Terms dictionary. The first build reads every day file in the cache, once, and saves a small summary of each under `backtest_cache/eda_days/`; later builds read only the day files that are new or changed. It makes no request to Kalshi, and shows the k figures the last backtest saved (or says none has). `--workers` (default: one less than this machine's CPU count, at most `config.EDA_MAX_WORKERS`) sets how many processes count day files. A step that fails is logged to `kalshi_eda.log` and named at the top of the page, which is still written. The page loads Plotly from the same pinned copy as the dashboard. Reporting only: nothing in trading, sizing or the backtest reads it.
 
 ### Pairs page
 
