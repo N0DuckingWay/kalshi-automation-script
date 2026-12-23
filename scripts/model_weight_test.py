@@ -1737,9 +1737,10 @@ def report_text(*, whole: Results, rest: Results, first_hour: int, months: Seque
               f"without a model. You use {k_name}. Here it picks the purchases, so every version "
               "is scored on the same ones. This never decides. If k was measured on these same "
               "months, its profit here is not a fair test.", "",
-              f"- **{K_WIDE}:** what it would buy at any price gap between the two contracts, as a "
-              "run with a model may.",
-              f"- **{K_SAVED}:** what it would buy within the limits you have saved.",
+              f"- **{K_WIDE}:** what it would buy at any price gap between the two contracts and "
+              "however soon they close, as a run with a model may.",
+              f"- **{K_SAVED}:** the same, but within your saved limits on that gap and on how soon "
+              "they close.",
               "- Under each version is its score against today on those purchases. The ranges, in "
               "brackets, are made as above.", ""]
     for title, results in (("", whole), (", without the first hour", rest)):

@@ -65,6 +65,8 @@ _START = int(datetime(2026, 6, 1, tzinfo=UTC).timestamp())
 _HOUR = 3_600
 
 
+# How far two forecasts of one model may differ through rounding alone
+_ROUNDING = 1e-6
 # Settings that refuse nothing: any gap, no closing limit, nothing excluded
 # (K by days also needs the "Highest expected return" pair choice)
 _OPEN = config.LiveSettings(tier_floors=False, spread_band=(0.0, 1.0), interval_discount=0.5,
@@ -1436,34 +1438,53 @@ def test_the_report_shows_the_saved_scores_in_both_parts(either_run):
             assert f"\n| {' | '.join(line)} |\n" in checks
 
 
-@pytest.mark.parametrize("choice", script.LABELS)
-def test_each_version_s_first_seed_is_the_bot_s_own_training(small_run, tmp_path, monkeypatch,
-                                                             choice):
-    """With seed 1, a version gives exactly the forecasts the bot's own training keeps with its
-    way of counting rows, and no other version's random forest gives the same."""
+@pytest.mark.parametrize("choice, seed", [
+    *((choice, 0) for choice in script.LABELS),
+    # Each later seed once, for a version trained with all five
+    ("hour", 1), ("pair_planned", 2), ("pair_capped", 3), ("pair_leaf", 4)])
+def test_each_version_and_seed_is_the_bot_s_own_training(small_run, tmp_path, monkeypatch,
+                                                         choice, seed):
+    """A version gives the forecasts the bot's own training keeps with its way of counting rows
+    and its seed, and no other version's or seed's random forest gives the same."""
     models = tmp_path / "models"
     monkeypatch.setattr(config, "MODEL_ROW_WEIGHTS", choice)
+    monkeypatch.setattr(config, "MODEL_SEED", config.MODEL_SEED + seed)
     model_lab.train(small_run["source"], models, log_file=tmp_path / "log")
     conn = pair_db.open_read_only(small_run["source"])
     db = model_lab._read_database(conn, small_run["source"])
     conn.close()
-    with np.load(small_run["folder"] / "forecasts" / "2026-04.npz") as held:
-        month = {name: held[name] for name in held.files}
-    assert len(month["ts"]) > 200
+    # In March every row is kept, so their weights differ; in April the row limit decides
+    files = sorted((small_run["folder"] / "forecasts").glob("*.npz"))
+    assert [file.stem for file in files] == ["2026-03", "2026-04"]
+    months = []
+    for file in files:
+        with np.load(file) as held:
+            months.append({name: held[name] for name in held.files})
+        assert len(months[-1]["ts"]) > 200
     kept = sqlite3.connect(f"{(models / config.MODEL_PREDICTIONS_FILENAME).as_uri()}?mode=ro",
                            uri=True)
-    for kind in config.MODEL_KINDS:
+    # Only the random forest is trained with the later seeds
+    for kind in config.MODEL_KINDS if seed == 0 else (_FOREST,):
         told = {(a, b, ts): p for a, b, ts, p in kept.execute(
             "SELECT ticker_a, ticker_b, ts, p FROM forecasts WHERE kind = ?", (kind,))}
         # A larger leaf changes only the random forest, so F's others are B's
         source = "pair_planned" if (kind != _FOREST and choice == "pair_leaf") else choice
-        mine = month[f"forecast|{kind}|{source}|0"]
-        for pair, ts, p in zip(month["pair"].tolist(), month["ts"].tolist(), mine, strict=True):
-            assert told[(db.ticker_a[pair], db.ticker_b[pair], ts)] == p
+        for month in months:
+            # The two ask the model about different numbers of rows at once, and on some
+            # processors that changes how a forecast's last digits are rounded
+            np.testing.assert_allclose(
+                month[f"forecast|{kind}|{source}|{seed}"],
+                [told[(db.ticker_a[pair], db.ticker_b[pair], ts)]
+                 for pair, ts in zip(month["pair"].tolist(), month["ts"].tolist(), strict=True)],
+                rtol=0, atol=_ROUNDING)
     kept.close()
-    assert not any(np.array_equal(month[f"forecast|{_FOREST}|{choice}|0"],
-                                  month[f"forecast|{_FOREST}|{other}|0"])
-                   for other in script.LABELS if other != choice)
+    # Every other forest is further away than rounding could take it
+    mine = f"forecast|{_FOREST}|{choice}|{seed}"
+    others = [name for name in months[-1]
+              if name.startswith(f"forecast|{_FOREST}|") and name != mine]
+    assert len(others) == 21
+    assert all(np.abs(months[-1][mine] - months[-1][other]).max() > 1_000 * _ROUNDING
+               for other in others)
 
 
 def test_a_stopped_run_carries_on_and_a_changed_one_starts_again(small_run, tmp_path,
