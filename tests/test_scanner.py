@@ -7148,11 +7148,11 @@ def _fills_client(*pages) -> MagicMock:
 
 # Three markets' fills, newest first as the listing sends them
 _LIVE_FILLS = [
-    _fill_row("KXGTATRAILER-26NOVE", "2026-10-06T16:26:31.482913Z"),
-    _fill_row("KXGTATRAILER-26DEC", "2026-10-06T16:26:30.120000Z"),
+    _fill_row("KXEXAMPLE-26NOV", "2026-10-06T16:26:31.482913Z"),
+    _fill_row("KXEXAMPLE-26DEC", "2026-10-06T16:26:30.120000Z"),
     _fill_row("KXSTAR-14-MAR20", "2026-10-01T09:00:05Z"),
-    _fill_row("KXGTATRAILER-26NOVE", "2026-09-28T09:26:12.5Z"),
-    _fill_row("KXGTATRAILER-26DEC", "2026-09-28T09:26:11Z"),
+    _fill_row("KXEXAMPLE-26NOV", "2026-09-28T09:26:12.5Z"),
+    _fill_row("KXEXAMPLE-26DEC", "2026-09-28T09:26:11Z"),
 ]
 
 
@@ -7167,8 +7167,8 @@ class TestGetFillTimes:
             got = scanner.get_fill_times(client)
         assert got == scanner.FillTimes(
             latest={
-                "KXGTATRAILER-26NOVE": datetime(2026, 10, 6, 16, 26, 31, 482913, tzinfo=UTC),
-                "KXGTATRAILER-26DEC": datetime(2026, 10, 6, 16, 26, 30, 120000, tzinfo=UTC),
+                "KXEXAMPLE-26NOV": datetime(2026, 10, 6, 16, 26, 31, 482913, tzinfo=UTC),
+                "KXEXAMPLE-26DEC": datetime(2026, 10, 6, 16, 26, 30, 120000, tzinfo=UTC),
                 "KXSTAR-14-MAR20": datetime(2026, 10, 1, 9, 0, 5, tzinfo=UTC)},
             oldest=datetime(2026, 9, 28, 9, 26, 11, tzinfo=UTC))
         # Times carry their zone, so a caller can take the calendar day
@@ -7212,7 +7212,7 @@ class TestGetFillTimes:
                                _fills_page(_LIVE_FILLS[4:], cursor=""))
         with caplog.at_level(logging.INFO):
             got = scanner.get_fill_times(client)
-        assert set(got.latest) == {"KXGTATRAILER-26NOVE", "KXGTATRAILER-26DEC",
+        assert set(got.latest) == {"KXEXAMPLE-26NOV", "KXEXAMPLE-26DEC",
                                    "KXSTAR-14-MAR20"}
         # The oldest fill sits on the last page
         assert got.oldest == datetime(2026, 9, 28, 9, 26, 11, tzinfo=UTC)
@@ -7370,7 +7370,7 @@ class TestGetFillTimes:
         client = _fills_client(_fills_page(_LIVE_FILLS[:1], cursor="C1"),
                                _fills_page(_LIVE_FILLS[1:2], cursor=None))
         got = scanner.get_fill_times(client)
-        assert set(got.latest) == {"KXGTATRAILER-26NOVE", "KXGTATRAILER-26DEC"}
+        assert set(got.latest) == {"KXEXAMPLE-26NOV", "KXEXAMPLE-26DEC"}
 
     def test_a_failed_page_gives_none_in_one_line(self, caplog):
         client = MagicMock()
