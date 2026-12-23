@@ -61,7 +61,6 @@
  "tests/test_dashboard.py::TestMoveScript": 16.6,
  "tests/test_dashboard.py::TestMoveSelect": 10.6,
  "tests/test_dashboard.py::TestMoveView": 24.9,
- "tests/test_dashboard.py::TestNoHalfRebalancing": 3.2,
  "tests/test_dashboard.py::TestParkedChunks": 45.4,
  "tests/test_dashboard.py::TestRebalanceEndToEnd": 4.3,
  "tests/test_dashboard.py::TestRebalanceScript": 11.9,

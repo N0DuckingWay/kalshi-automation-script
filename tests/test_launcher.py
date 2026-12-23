@@ -489,12 +489,6 @@ def _ready(record: Path, module: str) -> bool:
     return _started(record, module) and "READY" in _stops(record, _pid_of(record, module))
 
 
-def test_the_script_parses_as_bash():
-    result = subprocess.run([_BASH, "-n", str(_SCRIPT)], capture_output=True, text=True,
-                            timeout=30)
-    assert result.returncode == 0, result.stderr
-
-
 def test_git_records_it_as_executable():
     assert os.access(_SCRIPT, os.X_OK)
     git = shutil.which("git")

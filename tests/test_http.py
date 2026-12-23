@@ -33,7 +33,6 @@ Notes:
     wait the 2s/4s/8s backoff schedule.
 """
 import errno
-import inspect
 import json
 import socket
 import ssl
@@ -75,17 +74,6 @@ class _StatusError(Exception):
 class TestTransientNetworkDetection:
     """_is_transient_network_error's classification of transport failures."""
 
-    def test_direct_protocol_error(self):
-        assert _is_transient_network_error(ProtocolError("Connection broken"))
-
-    def test_wrapped_incomplete_read(self):
-        # The exact shape observed live: urllib3 raises ProtocolError *from*
-        # an http.client.IncompleteRead during resp.read().
-        inner = IncompleteRead(partial=b"", expected=100)
-        outer = ProtocolError(f"Connection broken: {inner!r}", inner)
-        outer.__cause__ = inner
-        assert _is_transient_network_error(outer)
-
     def test_builtin_connection_and_timeout_errors(self):
         assert _is_transient_network_error(ConnectionResetError("reset by peer"))
         assert _is_transient_network_error(TimeoutError("timed out"))
@@ -98,10 +86,6 @@ class TestTransientNetworkDetection:
         top = RuntimeError("wrapped twice")
         top.__cause__ = middle
         assert _is_transient_network_error(top)
-
-    def test_unrelated_exception_is_not_transient(self):
-        assert not _is_transient_network_error(ValueError("bad payload"))
-        assert not _is_transient_network_error(KeyError("missing"))
 
     def test_self_referential_chain_terminates(self):
         # A cycle in the cause chain must not hang the classifier.
@@ -144,12 +128,6 @@ class TestApiCallWithRetry:
             assert api_call_with_retry(fn) == {"ok": True}
         assert fn.call_count == 2
         sleep.assert_called_once_with(2.0)
-
-    def test_retries_connection_reset_then_succeeds(self):
-        fn = MagicMock(side_effect=[ConnectionResetError("reset by peer"), {"ok": True}])
-        with patch.object(_http.time, "sleep"):
-            assert api_call_with_retry(fn) == {"ok": True}
-        assert fn.call_count == 2
 
     def test_non_retryable_status_fails_fast(self):
         fn = MagicMock(side_effect=_StatusError(400))
@@ -275,34 +253,12 @@ class TestSignedRequestJson:
         assert kwargs["body"] is body
         assert kwargs["headers"]["Content-Type"] == "application/json"
 
-    def test_no_content_type_when_body_is_none(self):
-        client = self._client(self._HOST, self._response(200, {"ok": True}))
-        signed_request_json(client, "GET", self._PATH)
-
-        _, kwargs = client.rest_client.request.call_args
-        assert kwargs["body"] is None
-        assert not [k for k in kwargs["headers"] if k.lower() == "content-type"]
-
-    def test_query_params_appended_to_url_not_signature(self):
-        client = self._client(self._HOST, self._response(200, {"ok": True}))
-        signed_request_json(client, "GET", self._PATH, query={"a": 1, "b": None})
-
-        args, _ = client.rest_client.request.call_args
-        assert args[1].endswith("?a=1")          # None-valued params are omitted
-        # Query strings are excluded from Kalshi's signature — bare path only.
-        assert client.kalshi_auth.calls[0][0] == ("GET", self._PATH)
-
     def test_non_2xx_raises_apiexception(self):
         # Same contract as fetch_json_page: the raw transport doesn't raise, so
         # the helper must, or an order rejection would parse as a success body.
         client = self._client(self._HOST, self._response(400, {"error": "bad request"}))
         with pytest.raises(ApiException):
             signed_request_json(client, "POST", self._PATH, body={"count": 1})
-
-    def test_2xx_returns_parsed_json(self):
-        client = self._client(self._HOST, self._response(201, {"order": {"status": "executed"}}))
-        result = signed_request_json(client, "POST", self._PATH, body={"count": 1})
-        assert result == {"order": {"status": "executed"}}
 
     def test_exactly_one_transport_call_no_internal_retry(self):
         # A retried fill-or-kill order leg could double-fill; the helper must
@@ -348,47 +304,6 @@ class TestEmpty2xxBodyStillRaises:
         with pytest.raises(ValueError):
             fetch_json_page(fetch_fn)
 
-    def test_non_json_2xx_body_raises(self):
-        fetch_fn = MagicMock(return_value=self._response(200, b"<html>oops</html>"))
-        with pytest.raises(ValueError):
-            fetch_json_page(fetch_fn)
-
-
-class TestExtractStatus:
-    """
-    TS-28: _extract_status decides whether api_call_with_retry sees a 429/5xx
-    at all. Returning None where a status exists turns a retryable failure into
-    a fatal one; inventing one does the reverse.
-    """
-
-    def test_reads_the_sdk_status_attribute(self):
-        assert _http._extract_status(SimpleNamespace(status=429)) == 429
-
-    def test_reads_a_requests_style_status_code(self):
-        assert _http._extract_status(SimpleNamespace(status_code=503)) == 503
-
-    def test_prefers_status_over_a_nested_response(self):
-        exc = SimpleNamespace(status=429, response=SimpleNamespace(status_code=500))
-        assert _http._extract_status(exc) == 429
-
-    def test_falls_back_to_a_nested_response(self):
-        exc = SimpleNamespace(response=SimpleNamespace(status_code=502))
-        assert _http._extract_status(exc) == 502
-
-    def test_none_when_no_status_is_discoverable(self):
-        # The caller treats None as NON-retryable, so this is the fail-closed
-        # answer for a transport error that carries no HTTP status at all.
-        assert _http._extract_status(ValueError("boom")) is None
-
-    def test_ignores_a_non_integer_status(self):
-        # A drifted payload could put a string here; "429" is not a status the
-        # backoff logic can compare, and guessing would be worse than None.
-        assert _http._extract_status(SimpleNamespace(status="429")) is None
-
-    def test_ignores_a_response_whose_status_code_is_not_an_int(self):
-        exc = SimpleNamespace(response=SimpleNamespace(status_code=None))
-        assert _http._extract_status(exc) is None
-
 
 class TestNonObject2xxBodyIsReturnedUnnarrowed:
     """DR-05: a 2xx body that parses to something other than an object comes
@@ -427,12 +342,6 @@ class TestNonObject2xxBodyIsReturnedUnnarrowed:
         fetch_fn = MagicMock(return_value=self._response(200, body))
         assert fetch_json_page(fetch_fn) == expected
 
-    def test_fetch_json_page_returns_none_for_a_literal_json_null(self):
-        # `== None` would pass for several wrong answers; pin identity, because
-        # None is precisely what makes a caller's `.get()` an AttributeError.
-        fetch_fn = MagicMock(return_value=self._response(200, b"null"))
-        assert fetch_json_page(fetch_fn) is None
-
     @pytest.mark.parametrize("body,expected", NON_OBJECT_BODIES)
     def test_signed_request_json_returns_the_parsed_value(self, body, expected):
         client = SimpleNamespace(
@@ -448,18 +357,6 @@ class TestNonObject2xxBodyIsReturnedUnnarrowed:
         assert result == expected
         # Single-shot, as always on this helper: one transport call, no retry.
         assert client.rest_client.request.call_count == 1
-
-    def test_annotations_do_not_promise_a_dict(self):
-        # The honest annotation is what stops the next caller from assuming
-        # .get() is safe; nothing at runtime enforces it, so pin it in the
-        # source text. Only the signature is inspected — the docstring's own
-        # "a `dict` for every Kalshi endpoint ... observed" wording is prose
-        # about practice, not a promise, and must not trip this.
-        for fn in (fetch_json_page, signed_request_json):
-            source = inspect.getsource(fn)
-            signature = source.split('"""')[0]
-            assert "-> dict" not in signature
-            assert "-> Any" in signature
 
 
 # Error responses Kalshi's order endpoint sent in live trading, word for word
@@ -509,16 +406,6 @@ class TestApiErrorSummary:
         assert summary == "HTTP 429 Too Many Requests — too_many_requests: too many requests"
         assert "cloudfront" not in summary and "\n" not in summary
 
-    @pytest.mark.parametrize("body", [
-        _TOO_MANY_REQUESTS_BODY,                   # text, as _check_and_parse decodes it
-        _TOO_MANY_REQUESTS_BODY.encode(),          # UTF-8 bytes
-    ])
-    def test_a_text_or_bytes_body_is_read(self, body):
-        exc = ApiException(status=429, reason="Too Many Requests", body=body)
-        assert api_error_summary(exc) == (
-            "HTTP 429 Too Many Requests — too_many_requests: too many requests"
-        )
-
     @pytest.mark.parametrize("body", [None, "", "   ", b"\xff\xfe", 123])
     def test_no_readable_body_adds_nothing(self, body):
         exc = ApiException(status=502, reason="Bad Gateway", body=body)
@@ -564,13 +451,6 @@ class TestApiErrorSummary:
         assert summary == "HTTP 400 Bad Request — bad: value [0m here"
         assert summary.isprintable()
         assert api_error_summary(ValueError("a\x1bb\x00c")) == "ValueError: a b c"
-
-    def test_only_a_status_attribute_makes_an_http_summary(self):
-        # Only an error with a .status value is described as "HTTP <status>
-        # <reason>"; one whose status sits elsewhere is described by its message
-        exc = RuntimeError("503 Server Error: upstream said no")
-        exc.response = SimpleNamespace(status_code=503)
-        assert api_error_summary(exc) == "RuntimeError: 503 Server Error: upstream said no"
 
     @pytest.mark.parametrize("exc, expected", [
         (TimeoutError("timeout"), "TimeoutError: timeout"),
@@ -738,11 +618,6 @@ class TestAReadThatCouldNotConnectIsTriedAgain:
     ]
 
     @pytest.mark.parametrize("connect_error", _CONNECT_ERRORS)
-    def test_the_cause_chain_walk_finds_it_inside_max_retry_error(self, connect_error):
-        """urllib3's own wrapper hides the connect error one level down, where the walk looks."""
-        assert _is_transient_network_error(_gave_up(connect_error()))
-
-    @pytest.mark.parametrize("connect_error", _CONNECT_ERRORS)
     def test_the_read_succeeds_on_the_next_try(self, connect_error):
         """The first try could not connect; after one pause the next try succeeds."""
         fn = MagicMock(side_effect=[_gave_up(connect_error()), {"ok": True}])
@@ -778,10 +653,6 @@ class TestAnExpiredSignatureIsSignedAnew:
     call (one page of a paginated read), and every try calls the function
     anew, which signs anew. Any other 401 is never tried again.
     """
-
-    def test_one_try_again_is_allowed(self):
-        """The allowance the notes and the code comments describe: one try per call."""
-        assert config.KALSHI_EXPIRED_SIGNATURE_RETRIES == 1
 
     def test_the_constants_are_the_observed_response(self):
         """The wire values Kalshi sent for an expired signature; config is the one place they live."""

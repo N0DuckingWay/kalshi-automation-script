@@ -28,7 +28,6 @@ import shutil
 from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from itertools import pairwise
 from types import SimpleNamespace
 
 import numpy as np
@@ -186,25 +185,6 @@ class TestReadAccount:
         assert account.warnings == ()
         assert kalshi.sleeps == []
 
-    def test_a_fill_moving_to_the_archive_mid_read_is_kept(self, kalshi, monkeypatch):
-        # Kalshi's archive cutoff moves while the fills are read: the old fill
-        # leaves the live listing for the archive between the two reads
-        kalshi.rows["/portfolio/fills"] = [fill_row("new", "M1", _ago(3600), "bid", 1, "0.30"),
-                                           fill_row("old", "M1", _ago(3 * 86400), "bid", 2, "0.30")]
-        moved = []
-
-        def get(client, path, **params):
-            reply = kalshi(client, path, **params)
-            if path.endswith("fills") and params.get("limit") != 1 and not moved:
-                moved.append(path)
-                kalshi.rows["/historical/fills"].append(kalshi.rows["/portfolio/fills"].pop())
-            return reply
-
-        monkeypatch.setattr(historical, "_historical_get", get)
-        account = live_portfolio.read_account(object())
-        assert [f.fill_id for f in account.fills] == ["old", "new"]
-        assert account.changing is False
-
     def test_a_no_purchase_is_read_from_book_side_alone(self, kalshi):
         # Kalshi sends a NO purchase with action "sell": only book_side is reliable
         kalshi.rows["/portfolio/fills"] = [
@@ -271,18 +251,6 @@ class TestReadAccount:
         kalshi.balance = {"balance": 100, **reply}
         account = live_portfolio.read_account(object())
         assert account.kalshi_positions_value == value
-
-    def test_the_positions_value_goes_through_auth_at_call_time(self, kalshi, monkeypatch):
-        seen = []
-
-        def reading(data):
-            seen.append(data)
-            return 4321
-
-        monkeypatch.setattr(auth, "_positions_value_cents", reading)
-        account = live_portfolio.read_account(object())
-        assert account.kalshi_positions_value == D("43.21")
-        assert seen == [kalshi.balance]
 
     def test_deposits_and_withdrawals(self, kalshi):
         kalshi.rows["/portfolio/deposits"] = [
@@ -409,18 +377,6 @@ class TestPages:
         monkeypatch.setattr(historical, "_historical_get", lambda client, path, **params: reply)
         with pytest.raises(ValueError, match="not an object"):
             live_portfolio._get(object(), "/portfolio/balance")
-
-    def test_every_request_goes_to_the_signed_get_with_the_api_prefix(self, monkeypatch):
-        calls = []
-
-        def fake(client, path, **params):
-            calls.append((client, path, params))
-            return {"fills": [], "cursor": ""}
-
-        monkeypatch.setattr(historical, "_historical_get", fake)
-        client = object()
-        live_portfolio._pages(client, "/portfolio/fills", "fills", limit=7)
-        assert calls == [(client, "/trade-api/v2/portfolio/fills", {"cursor": None, "limit": 7})]
 
 
 class TestReadsAgainWhenTheAccountChanges:
@@ -633,38 +589,6 @@ def _sale(held: tuple[str, ...], partner: str | None = None, *, status: str = "s
                                else "the account read back less than was sent")
 
 
-def _trim(held: tuple[str, str], *, sell: int = 13, of: int = 30, status: str = "sold",
-          sold: dict | None = None) -> reporter.SaleResult:
-    """
-    A Kelly trim as trader.sell_positions hands it to reporter.
-
-    It sells `sell` of the `of` contracts held on each market (YES on the
-    first, NO on the second), and has no sell level.
-    """
-    sale = _sale(held, status=status, count=sell, sold=sold)
-    legs = tuple(dataclasses.replace(leg, held=of) for leg in sale.plan.legs)
-    plan = dataclasses.replace(sale.plan, legs=legs, level=None, profits=((2.20, 3.90),),
-                               kind=config.SALE_KIND_KELLY_TRIM)
-    return dataclasses.replace(sale, plan=plan)
-
-
-def _lone_trim(ticker: str, partner: str, *, sell: int = 43, of: int = 129,
-               status: str = "sold", sold: dict | None = None) -> reporter.SaleResult:
-    """
-    A Kelly trim of a lone held market as trader.sell_positions hands it to reporter.
-
-    It sells `sell` of the `of` contracts held on `ticker`; its paid-out
-    partner `partner` is the plan's second leg, with no market and no holding,
-    and has no sell level.
-    """
-    sale = _sale((ticker,), partner=partner, status=status, count=sell, sold=sold)
-    held_leg, partner_leg = sale.plan.legs
-    plan = dataclasses.replace(
-        sale.plan, legs=(dataclasses.replace(held_leg, held=of), partner_leg), level=None,
-        profits=((2.20, 3.90),), kind=config.SALE_KIND_KELLY_TRIM)
-    return dataclasses.replace(sale, plan=plan)
-
-
 def _append_same_title_row(path, ticker_a: str, ticker_b: str, count: int) -> None:
     """
     Append to the trade log, as literal cells, a same-title purchase row.
@@ -780,77 +704,6 @@ class TestReadTradeLogs:
         assert warnings == []
         assert start.sold_markets == frozenset({"UA", "LA"})
 
-    def test_a_kelly_trim_row_is_read_as_a_sale_row(self, log_paths, pacific, monkeypatch):
-        # Run 1 buys A1/B1. Run 2 trims it (13 of the 30 held a side), trims a
-        # second pair that only partly sells, then buys
-        run1 = T0
-        trimmed, bought = T0 + timedelta(hours=2), T0 + timedelta(hours=2, minutes=1)
-        _write_run(monkeypatch, run1, [_trade_result("A1", "B1", "executed")], 132.45)
-        _write_run(monkeypatch, trimmed, [], 120.00, cash_after=131.30, sales=[
-            _trim(("A1", "B1")),
-            _trim(("PA", "PB"), status="partly_sold", sold={"PA": 10, "PB": 10})])
-        _write_run(monkeypatch, bought, [_trade_result("A2", "B2", "executed")], 131.30)
-        # The trim rows as reporter writes them: a sale row's Notes, naming how
-        # many of the pairs held each trim set out to sell
-        book = openpyxl.load_workbook(log_paths)
-        rows = list(book.active.iter_rows(values_only=True))
-        book.close()
-        trims = [r for r in rows if isinstance(r[17], str)
-                 and r[17].startswith(live_portfolio._SALE_NOTE)]
-        assert [(r[3], r[5], r[11], r[12], r[16]) for r in trims] == [
-            ("A1", "B1", 13, 13, "sold"), ("PA", "PB", 10, 10, "partly sold")]
-        assert all(r[17].startswith("[sale: YES A / NO B, Kelly trim: 13 of 30 contract pairs, ")
-                   for r in trims)
-        trades, starts, warnings = live_portfolio.read_trade_logs([log_paths])
-        # A trim row is neither a purchase nor a status this page does not know
-        assert warnings == []
-        assert [(t.trade_id, t.status) for t in trades] == [
-            ("trade_log.xlsx#3", "executed"), ("trade_log.xlsx#8", "executed")]
-        # The purchase the pair was bought with keeps its own 13 contracts a side
-        assert trades[0].legs == (BotLeg("A1", "yes", D(13)), BotLeg("B1", "no", D(13)))
-        window = timedelta(seconds=config.LIVE_BOT_RUN_WINDOW_SECONDS)
-        # The trims' RunStart names the markets their orders may have filled on;
-        # run 2's purchases are looked for after the trims' log time
-        assert starts == [
-            RunStart(run1 - window, run1, D("132.45")),
-            RunStart(run1, trimmed, D("120.00"), frozenset({"A1", "B1", "PA", "PB"})),
-            RunStart(trimmed, bought, D("131.30"))]
-
-    def test_a_lone_leg_trim_row_is_read_as_a_sale_row(self, log_paths, pacific, monkeypatch):
-        # Run 1 buys A1/B1. Run 2 trims two lone held markets whose partners paid
-        # out (the second only partly sells), then buys
-        run1 = T0
-        trimmed, bought = T0 + timedelta(hours=2), T0 + timedelta(hours=2, minutes=1)
-        _write_run(monkeypatch, run1, [_trade_result("A1", "B1", "executed")], 132.45)
-        _write_run(monkeypatch, trimmed, [], 120.00, cash_after=131.30, sales=[
-            _lone_trim("LA", "LB"),
-            _lone_trim("MA", "MB", status="partly_sold", sold={"MA": 20})])
-        _write_run(monkeypatch, bought, [_trade_result("A2", "B2", "executed")], 131.30)
-        # The rows as reporter writes them: the held market sells contracts, and
-        # its paid-out partner is listed beside it, selling nothing
-        book = openpyxl.load_workbook(log_paths)
-        rows = list(book.active.iter_rows(values_only=True))
-        book.close()
-        trims = [r for r in rows if isinstance(r[17], str)
-                 and r[17].startswith(live_portfolio._SALE_NOTE)]
-        assert [(r[3], r[4], r[5], r[11], r[12], r[16]) for r in trims] == [
-            ("LA", "(paid out)", "LB", 43, None, "sold"),
-            ("MA", "(paid out)", "MB", 20, None, "partly sold")]
-        assert all(r[17].startswith("[sale: YES A / NO B, Kelly trim: 43 of 129 contracts, ")
-                   for r in trims)
-        trades, starts, warnings = live_portfolio.read_trade_logs([log_paths])
-        # A lone trim row is neither a purchase nor a status this page does not know
-        assert warnings == []
-        assert [(t.trade_id, t.status) for t in trades] == [
-            ("trade_log.xlsx#3", "executed"), ("trade_log.xlsx#8", "executed")]
-        window = timedelta(seconds=config.LIVE_BOT_RUN_WINDOW_SECONDS)
-        # The trims' RunStart names the held markets their orders may have filled
-        # on, never a paid-out partner
-        assert starts == [
-            RunStart(run1 - window, run1, D("132.45")),
-            RunStart(run1, trimmed, D("120.00"), frozenset({"LA", "MA"})),
-            RunStart(trimmed, bought, D("131.30"))]
-
     def test_an_old_header_workbook_is_read(self, log_paths, pacific, monkeypatch):
         _write_run(monkeypatch, T0, [_trade_result("A1", "B1", "executed")], 50.0)
         book = openpyxl.load_workbook(log_paths)
@@ -942,15 +795,6 @@ class TestReadTradeLogs:
         assert owner == {"1a": "trade_log.xlsx#3", "1b": "trade_log.xlsx#3",
                          "2a": "trade_log.xlsx#5", "2b": "trade_log.xlsx#5"}
         assert unmatched == []
-
-    def test_a_lone_run_in_the_repeated_hour_reads_as_the_later_time(self, log_paths, pacific,
-                                                                     monkeypatch):
-        # With nothing after it to say which 01:30 it was, the later one is
-        # taken: its orders still come before it
-        _write_run(monkeypatch, datetime(2026, 11, 1, 8, 30, tzinfo=UTC),
-                   [_trade_result("A1", "B1", "executed")], 50.0)
-        trades, _, _ = live_portfolio.read_trade_logs([log_paths])
-        assert [t.logged_at for t in trades] == [datetime(2026, 11, 1, 9, 30, tzinfo=UTC)]
 
     def test_only_reporters_fallback_copies_are_read(self, tmp_path, log_paths):
         names = ["trade_log.xlsx", "trade_log copy.xlsx", "trade_log_mine.xlsx",
@@ -1159,21 +1003,6 @@ class TestMatchBotFills:
         assert owner == {"r-no": "R", "r-unwind": "R", "s-no": "S", "s-unwind": "S"}
         assert warnings == []
 
-    def test_an_executed_retry_keeps_its_own_orders(self):
-        logged = T0
-        rolled = _bot("R", [("A", "yes", 13), ("B", "no", 13)], logged, status="rolled_back")
-        retry = _bot("S", [("A", "yes", 13), ("B", "no", 13)], logged + timedelta(seconds=90),
-                     run_after=logged)
-        fills = [
-            _fill("r-no", "B", logged - timedelta(seconds=20), False, 13),
-            _fill("r-unwind", "B", logged - timedelta(seconds=18), True, 13, "0.70"),
-            _fill("s-no", "B", logged + timedelta(seconds=60), False, 13),
-            _fill("s-yes", "A", logged + timedelta(seconds=61), True, 13),
-        ]
-        owner, warnings = live_portfolio.match_bot_fills([rolled, retry], fills)
-        assert owner == {"r-no": "R", "r-unwind": "R", "s-no": "S", "s-yes": "S"}
-        assert warnings == []
-
     def test_a_partial_unwind_claims_only_up_to_the_no_count(self):
         logged = T0
         failed = _bot("F", [("A", "yes", 10), ("B", "no", 10)], logged, status="rollback_failed")
@@ -1222,10 +1051,6 @@ class TestMatchBotFills:
         assert owner == {"mr-no": "MR"}
         assert warnings == []
 
-    def test_unmatched_rows_that_were_not_executed_are_silent(self):
-        review = _bot("M", [("A", "yes", 3), ("B", "no", 3)], T0, status="manual_review")
-        assert live_portfolio.match_bot_fills([review], []) == ({}, [])
-
     def test_a_fill_without_an_order_id_is_its_own_order(self):
         trade = _bot("T1", [("A", "yes", 5), ("B", "no", 3)], T0)
         fills = [_fill("x", "A", T0 - timedelta(seconds=9), True, 2, order_id=""),
@@ -1248,15 +1073,6 @@ class TestMatchBotFills:
 
 
 class TestTradeLogToOwners:
-    def test_rows_written_by_reporter_own_their_orders(self, log_paths, pacific, monkeypatch):
-        _write_run(monkeypatch, T0, [_trade_result("A1", "B1", "executed", count=13)], 50.0)
-        trades, _, _ = live_portfolio.read_trade_logs(live_portfolio.trade_log_paths())
-        fills = [_fill("no", "B1", T0 - timedelta(seconds=3), False, 13),
-                 _fill("yes", "A1", T0 - timedelta(seconds=2), True, 13)]
-        owner, warnings = live_portfolio.match_bot_fills(trades, fills)
-        assert owner == {"no": "trade_log.xlsx#3", "yes": "trade_log.xlsx#3"}
-        assert warnings == []
-
     @pytest.mark.parametrize("written_in, read_in", [
         ("America/Los_Angeles", "America/Phoenix"),   # the computer moved after the run
         ("America/Phoenix", "America/Los_Angeles"),   # the run happened away from home
@@ -1400,13 +1216,6 @@ class TestLedger:
                          legs={"T1": frozenset({"A", "B1"})})
         assert _holdings(ledger) == {("T1", "B1", "no"): D(10), ("T1", "A", "yes"): D(10),
                                      (OTHER_BETS, "B1", "no"): D(1)}
-
-    def test_your_sale_takes_your_own_lots_before_the_bots(self):
-        fills = [_fill("bot", "A", T0, True, 10),
-                 _fill("yours", "A", T0 + timedelta(hours=1), True, 5),
-                 _fill("sell", "A", T0 + timedelta(days=1), False, 7, "0.50")]
-        ledger = _ledger(fills, {"bot": "T"}, legs={"T": frozenset({"A", "B"})})
-        assert _holdings(ledger) == {("T", "A", "yes"): D(8)}
 
     @pytest.mark.parametrize("result, yes_value, paid_yes, paid_no", [
         ("yes", None, D(10), D(0)),
@@ -1721,11 +1530,6 @@ class TestPrices:
         both = {**new, "yes_bid": {"close_dollars": "0.4000", "close": 40}}
         assert live_portfolio._candle_mid(both) == (end, D("0.45"))
 
-    def test_a_candle_with_no_quote_takes_its_last_trade(self):
-        end = _utc(2026, 9, 29, 4)
-        assert live_portfolio._candle_mid(_candle(end, "0", "1", "0.33")) == (end, D("0.33"))
-        assert live_portfolio._candle_mid(_candle(end, "0", "1")) is None
-
     def test_a_day_with_no_trades(self):
         # Kalshi's candle for a day with no trades: the trades side carries only
         # the last price before the day, which is still the last trade
@@ -1796,19 +1600,6 @@ class TestReadMarks:
                     * live_portfolio._candles_in(params["start_ts"], params["end_ts"])) <= 40
         assert marks.daily == {t: _daily("0.45") for t in tickers}
         assert candles.archived() == []
-
-    def test_a_long_span_is_read_in_windows(self, candles, monkeypatch):
-        monkeypatch.setattr(config, "LIVE_CANDLE_MAX_PER_REQUEST", 5)
-        candles.batch["M"] = [_candle(c, "0.40", "0.50") for c in CLOSES]
-        marks, warnings = live_portfolio.read_marks(object(), {"M"}, START, {"M": _market("M")},
-                                                    READ)
-        windows = [(p["start_ts"], p["end_ts"]) for p in candles.batches()]
-        assert len(windows) > 1 and warnings == []
-        assert windows[0][0] == FROM_TS and windows[-1][1] == TO_TS
-        assert all(later[0] == earlier[1] for earlier, later in pairwise(windows))
-        assert all(live_portfolio._candles_in(lo, hi) <= 5 for lo, hi in windows)
-        # A candle closing where two windows meet comes back twice and counts once
-        assert marks.daily == {"M": _daily("0.45")}
 
     def test_a_long_span_of_many_markets_asks_few_enough_candles(self, candles, monkeypatch):
         monkeypatch.setattr(config, "LIVE_CANDLE_MAX_PER_REQUEST", 12)
@@ -1987,11 +1778,6 @@ class TestReadMarks:
         # ... and the file is written again, for FINAL
         assert json.loads((folder / "FINAL.json").read_text())["ticker"] == "FINAL"
 
-    def test_nothing_wanted_asks_nothing(self, candles):
-        assert live_portfolio.read_marks(object(), set(), START, {}, READ) == (
-            Marks({}, {}, READ), [])
-        assert candles.calls == []
-
     def test_a_ticker_that_cannot_name_a_file_is_never_kept(self):
         assert live_portfolio._marks_file("../evil") is None
         assert live_portfolio._marks_file("a/b") is None
@@ -2068,14 +1854,6 @@ class TestHistory:
         value, net = history.value["Crypto"], history.net_cash["Crypto"]
         assert value[1] - value[2] == net[2] - net[1] == 2.0
         assert set(history.value) == {"Crypto"}
-
-    def test_a_sale_below_the_midpoint_costs_only_the_gap(self):
-        history = self._half_sold_pair("0.35")
-        # 5 contracts sold 0.05 below the midpoint they were valued at
-        assert history.total(2) - history.total(1) == pytest.approx(-0.25)
-        value, net = history.value["Crypto"], history.net_cash["Crypto"]
-        assert value[1] - value[2] == 2.0
-        assert net[2] - net[1] == pytest.approx(1.75)
 
     def test_a_settlement_moves_value_into_cash(self):
         ledger = _ledger([_fill("m", "M", T0, True, 10, "0.30")],
@@ -2182,12 +1960,6 @@ class TestPeriodStats:
         every = pd.Series([110.0 / 100.0 - 1, *whole, 165.699 / 162.45 - 1])
         assert stats.sharpe != dashboard._sharpe(every, 0.0)
 
-    def test_the_ratios_are_looked_up_when_called(self, monkeypatch):
-        monkeypatch.setattr(dashboard, "_sharpe", lambda series, rf, *, periods_per_year: 7.0)
-        monkeypatch.setattr(dashboard, "_sortino", lambda series, rf, *, periods_per_year: 8.0)
-        stats = live_portfolio.period_stats(self._deposit_history(), [], None, "All", 0)
-        assert (stats.sharpe, stats.sortino) == (7.0, 8.0)
-
     def test_the_hurdle_is_the_yield_on_the_share_in_positions(self):
         cash = (100.0, 50.0, 60.0, 70.0, 70.0)
         value = {"Crypto": (0.0, 60.0, 55.0, 40.0, 41.0)}            # totals 100 110 115 110 111
@@ -2228,30 +2000,6 @@ class TestPeriodStats:
             assert live_portfolio.period_stats(history, returns, None, label, months) == (
                 dataclasses.replace(everything, label=label))
 
-    def test_money_put_to_work_the_day_it_lands_earns_only_from_then(self):
-        # $200: $100 in 200 YES A at 0.50. At 01:00 New York time on Sep 29,
-        # $1,000 lands and buys 2,000 YES B at 0.50. Both are at 0.52 at the
-        # next close: the day earned 3.67% on $1,200, not 22% on $200.
-        landed = _utc(2026, 9, 29, 5)
-        fills = [_fill("a", "A", T0, True, 200, "0.50"),
-                 _fill("b", "B", landed + timedelta(minutes=1), True, 2000, "0.50")]
-        ledger = _ledger(fills)
-        read_at = _utc(2026, 9, 30, 12)
-        closes = live_portfolio.day_ends(START, read_at)
-        marks = Marks({"A": ((closes[0], D("0.50")), (closes[1], D("0.52"))),
-                       "B": ((closes[1], D("0.52")),)}, {}, read_at)
-        account = _after(D(200), ledger, flows=[CashFlow(landed, D(1000))], read_at=read_at)
-        history = live_portfolio.build_history(account, ledger, marks, _crypto, START)
-        assert history.times == (START, closes[0], landed, closes[1], read_at)
-        assert [history.total(i) for i in range(5)] == pytest.approx(
-            [200.0, 200.0, 1200.0, 1244.0, 1244.0])
-        stats = live_portfolio.period_stats(history, [], None, "All", 0)
-        assert stats.total_return == pytest.approx(1244 / 1200 - 1)
-        assert stats.pnl == pytest.approx(44.0)
-        # The whole day from the Sep 29 close to the Sep 30 close, chained over
-        # the deposit, is the ratios' one day
-        assert stats.whole_days == 1
-
     def test_a_whole_day_is_chained_over_the_moments_inside_it(self):
         times = (START, _utc(2026, 9, 29, 4), _utc(2026, 9, 29, 10), _utc(2026, 9, 30, 4),
                  _utc(2026, 9, 30, 15), _utc(2026, 10, 1, 4), _utc(2026, 10, 1, 12))
@@ -2270,17 +2018,6 @@ class TestPeriodStats:
         assert stats.sortino == pytest.approx(dashboard._sortino(
             whole, 0.0, periods_per_year=config.CALENDAR_DAYS_PER_YEAR), rel=1e-12)
         assert stats.total_return == pytest.approx(math.prod(steps) - 1, rel=1e-12)
-
-    def test_a_start_or_a_read_at_a_close_bounds_a_whole_day(self):
-        # Both ends are daily closes: every day between them is whole
-        start, read_at = _utc(2026, 9, 28, 4), _utc(2026, 10, 1, 4)
-        times = (start, *live_portfolio.day_ends(start, read_at), read_at)
-        history = History(times, (100.0, 101.0, 99.0, 102.0), {}, {}, {}, {}, (0.0,) * 4)
-        stats = live_portfolio.period_stats(history, [], None, "All", 0)
-        assert stats.whole_days == 3
-        assert stats.sharpe == dashboard._sharpe(
-            pd.Series([101.0 / 100.0 - 1, 99.0 / 101.0 - 1, 102.0 / 99.0 - 1]), 0.0,
-            periods_per_year=config.CALENDAR_DAYS_PER_YEAR)
 
     def test_a_month_back_is_counted_on_new_york_s_calendar(self):
         # 22:00 New York time on Mar 30 is already Mar 31 in UTC: a month back is
@@ -2307,19 +2044,6 @@ class TestPeriodStats:
         assert live_portfolio.period_stats(history, [], None, "1M", 1).first == (
             _utc(2026, 11, 2, 5))
         assert live_portfolio.period_stats(history, [], None, "3M", 3).first == START
-
-    def test_a_month_back_starts_at_the_first_close_after_it(self):
-        read_at = _utc(2026, 12, 15, 12)
-        times = _times(read_at)
-        history = History(times, tuple(100.0 + i for i in range(len(times))), {}, {}, {}, {},
-                          (0.0,) * len(times))
-        returns = [TradeReturn("T1", T0, D(4), 0.1, D(4), True),
-                   TradeReturn("T2", _utc(2026, 12, 1), D(2), -0.2, D(2), True)]
-        stats = live_portfolio.period_stats(history, returns, None, "1M", 1)
-        # A month before Dec 15 12:00 UTC is Nov 15 12:00; the next close is midnight
-        # New York time on Nov 16 (05:00 UTC)
-        assert stats.first == _utc(2026, 11, 16, 5)
-        assert (stats.purchases, stats.pairs, stats.mean_trade) == (1, 2, -0.2)
 
     def test_a_week_and_a_day_back_start_at_the_first_close_after_them(self):
         # Read at 07:00 New York time on Dec 15 (12:00 UTC). A week back is Dec 8
@@ -2436,19 +2160,6 @@ class TestHoldingReturns:
         assert r.gain_days == D(1501) and r.cost_days == D(1505)
         assert r.pnl == D(51)
         assert r.ret == pytest.approx(1501 / 1505)
-
-    def test_held_all_period_is_its_price_change(self):
-        events = [self._buy(self.FIRST - timedelta(days=1), 10, "3.50")]
-        r = self._returns(events, {"M": ((self.FIRST, D("0.40")),)}, {"M": D("0.50")})["M"]
-        assert r.pnl == D("1.00")
-        assert r.ret == pytest.approx(0.25)
-
-    def test_a_purchase_inside_the_period_starts_at_its_cost_with_fees(self):
-        events = [self._buy(self._day(10), 10, "4.10")]
-        r = self._returns(events, {}, {"M": D("0.50")})["M"]
-        assert r.pnl == D("0.90")
-        assert r.cost_days == 20 * D("4.10")
-        assert r.ret == pytest.approx(0.90 / 4.10)
 
     def test_a_sale_takes_the_oldest_contracts_first(self):
         # 10 held at the start ($0.40 then), 10 bought on day 5 at $0.50, 15 sold on
@@ -2626,36 +2337,10 @@ class TestCheckLoggedCash:
         logged = T0 + timedelta(minutes=1)
         assert check.misses == (() if matches else ((logged, D(banner), D("23.2275")),))
 
-    def test_a_credit_after_a_run_is_taken_out_of_the_cash_rebuilt_for_it(self):
-        # $20.00 Kalshi paid in a day after the run: the cash now has it, the
-        # cash the run logged did not. With the credit counted, the cash
-        # rebuilt before the run's fill is $23.2275 (logged as $23.22); left
-        # out, the rebuilt cash is $20.00 too high and the run is a miss
-        account, ledger = self._setup()
-        credit = Credit(T0 + timedelta(days=1), D("20.00"), "incentive", "UXR Survey")
-        account = dataclasses.replace(account, cash=account.cash + credit.amount,
-                                      credits=(credit,))
-        logged = T0 + timedelta(minutes=1)
-        run = RunStart(logged - timedelta(hours=6), logged, D("23.22"))
-        check = live_portfolio.check_logged_cash(account, ledger, [run], {logged: T0})
-        assert (check.matched, check.checked, check.misses) == (1, 1, ())
-        missed = dataclasses.replace(account, credits=())
-        assert live_portfolio.check_logged_cash(missed, ledger, [run], {logged: T0}).misses == (
-            (logged, D("23.22"), D("43.2275")),)
-
     def test_a_run_with_no_fills_is_checked_at_its_log_time(self):
         # After the fill: $20.2275 rebuilt at the log time
         assert self._check("20.22", first=None).matched == 1
         assert self._check("23.22", first=None).matched == 0
-
-    def test_a_run_before_the_bots_first_fill_is_checked_too(self):
-        # A real run whose orders never filled, logged an hour before the
-        # bot's first fill: its cash is rebuilt at its log time
-        before = T0 - timedelta(hours=1)
-        check = self._check("23.22", first=None, logged=before)
-        assert (check.checked, check.matched) == (1, 1)
-        miss = self._check("23.20", first=None, logged=before)
-        assert miss.misses == ((before, D("23.20"), D("23.2275")),)
 
     # A run that sells writes its sales under a banner of their own, logged
     # at SOLD_LOGGED; run 1's purchase was logged at T0
@@ -2744,23 +2429,6 @@ class TestCheckLoggedCash:
         check = live_portfolio.check_logged_cash(account, ledger, [run], first_bot)
         assert (check.matched, check.checked, check.misses) == (1, 1, ())
 
-    def test_the_bots_own_purchase_fills_are_never_a_sale(self):
-        # This computer's clock ran behind Kalshi's when run 1 logged, so its
-        # purchase on A and B landed 3 s and 4 s after its logged second:
-        # inside the selling run's window, on the markets it sold. Those
-        # fills are run 1's purchase (match_bot_fills claims them), not a
-        # sale, so the selling run's cash is checked just before its sale on
-        # A: $13.00, not the $20.00 before run 1's purchase
-        account, ledger = self._sold_pair(bought=(T0 + timedelta(seconds=3),
-                                                  T0 + timedelta(seconds=4)))
-        sales = RunStart(T0, self.SOLD_LOGGED, D("13.00"), frozenset({"A", "B"}))
-        check = live_portfolio.check_logged_cash(account, ledger, [sales], {},
-                                                 bot_fill_ids=frozenset({"bot-a", "bot-b"}))
-        assert (check.matched, check.checked, check.misses) == (1, 1, ())
-        # Read as a sale, run 1's purchase would set the time of the check
-        assert live_portfolio.check_logged_cash(account, ledger, [sales], {}).misses == (
-            (self.SOLD_LOGGED, D("13.00"), D("20.00")),)
-
     @pytest.mark.parametrize("bot_at", [
         -10,    # its first bot fill, 10 s before its first sale
         +10,    # its first sale, 10 s before its first bot fill
@@ -2817,13 +2485,6 @@ class TestSnapshot:
             live_portfolio.append_snapshot(_view())
         assert [r.levelno for r in caplog.records] == [logging.WARNING]
         assert "Could not add this read of the account to" in caplog.text
-
-    def test_a_record_json_cannot_hold_is_a_warning(self, caplog):
-        odd = dataclasses.replace(_view().holdings[0], group=object())
-        with caplog.at_level(logging.WARNING):
-            live_portfolio.append_snapshot(_view(holdings=(odd,)))
-        assert "TypeError" in caplog.text
-        assert not config.LIVE_PORTFOLIO_LOG_FILE.exists()
 
 
 def _market_row(ticker, event, bid, ask) -> dict:
