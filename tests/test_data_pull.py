@@ -292,6 +292,34 @@ class TestAReplyThatHoldsTooLittle:
         assert _pull() == 0
         assert len(_read_slice_file(_day_file("2026-06-09"))) == 10
 
+    def test_markets_of_the_next_day_in_the_file_do_not_count(self, evening, monkeypatch):
+        # The Mac sleeps past midnight after a pull read the clock, so the
+        # download it started for 9 June also brings markets of the 10th
+        evening.clock["now"] = datetime(2026, 6, 9, 23, 45, tzinfo=UTC)
+        real = historical.save_open_day
+
+        def asleep(client, now_ts):
+            evening.clock["now"] = datetime(2026, 6, 10, 5, 0, tzinfo=UTC)
+            return real(client, now_ts)
+
+        with monkeypatch.context() as m:
+            m.setattr(historical, "save_open_day", asleep)
+            assert _pull() == 0
+        assert len(_read_slice_file(_open_file("2026-06-09"))) == 15
+        evening.clock["now"] = datetime(2026, 6, 10, 6, 5, tzinfo=UTC)
+        assert _pull() == 0
+        assert len(_read_slice_file(_day_file("2026-06-09"))) == 12
+
+    def test_a_backtest_uses_a_short_download_of_today_as_it_came(self, kalshi):
+        kalshi.clock["now"] = datetime(2026, 6, 10, 8, 30, tzinfo=UTC)
+        assert _pull() == 0
+        assert len(_read_slice_file(_open_file("2026-06-10"))) == 5
+        kalshi.clock["now"], kalshi.cut_to = NOW, 0
+        records = historical._fetch_live_phase(
+            kalshi, _day_lo("2026-06-10"), int(NOW.timestamp()), use_open_day=True)
+        assert list(records) == []
+        historical._close_records(records)
+
     def test_what_a_backtest_saves_for_itself_is_not_held_against_anything(self, evening):
         evening.cut_to = 0
         records = historical._fetch_live_phase(

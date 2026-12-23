@@ -4655,13 +4655,17 @@ def _refuse_a_short_download(day_lo: int, count: int) -> None:
 
     Raises:
         RuntimeError: If that is less than config.DATA_PULL_MIN_KEPT_SHARE of
-            the markets in the day's open-day file. No such file, or one that
-            cannot be used, refuses nothing.
+            the day's markets in its open-day file. No such file, or one that
+            cannot be read to its end, refuses nothing.
     """
+    day_end = day_lo + _DAY_SECONDS
     try:
-        # Read to the end, one market at a time, so a damaged file is no measure
-        held = sum(1 for _ in _day_store_iter(_day_store_path("open_day", day_lo),
-                                              _open_day_meta(day_lo)))
+        # Read to the end, one market at a time, so a damaged file is no measure.
+        # A download still running at midnight, as when the computer slept, also
+        # brings markets of the next day: those do not count
+        held = sum(1 for record in _day_store_iter(_day_store_path("open_day", day_lo),
+                                                   _open_day_meta(day_lo))
+                   if (_iso_epoch(record.get("settlement_ts")) or 0) < day_end)
     except _SliceUnreadable:
         return
     if count < DATA_PULL_MIN_KEPT_SHARE * held:

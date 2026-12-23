@@ -6497,6 +6497,22 @@ class TestOpenDayFile:
         self._reply_differs(void, caplog)
         assert ticker not in {m["ticker"] for m in _read_slice_file(self.path)}
 
+    def test_a_saved_market_left_without_a_settlement_time_means_a_full_download(self, caplog):
+        def lose_the_time(live):
+            [market] = [m for m in live._all if m["ticker"] == "M0301"]
+            live._all.remove(market)
+            real = live.get_markets_without_preload_content
+
+            def reply(**kw):
+                page = json.loads(real(**kw).data)
+                return _raw_resp({**page, "markets": [dict(market, settlement_ts=None),
+                                                      *page["markets"]]})
+
+            live.get_markets_without_preload_content = reply
+
+        self._reply_differs(lose_the_time, caplog)
+        assert "M0301 no longer has" in caplog.text
+
     def test_a_market_that_never_had_a_yes_or_no_changes_nothing(self):
         # Most replies hold some of these: only one the file holds is a mismatch
         voided = _mk_raw_market("VOID", "2026-06-01T00:00:00Z", f"{self.DAY}T09:30:00Z", result="")
