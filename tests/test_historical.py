@@ -7165,6 +7165,319 @@ class TestCacheExtension:
             for r in caplog.records)
 
 
+class TestBacktestReadsTheOpenDay:
+    """A backtest takes today's settled markets from the open-day file a data
+    pull keeps, and downloads only those settled since. The corpus must be
+    exactly the one it would have downloaded without the file: the same
+    markets, in the same order, with the same counts."""
+
+    BASE = TestCacheExtension()
+    START, T1 = BASE.START, BASE.T1
+    DAY = "2026-06-13"
+    PULLED = datetime(2026, 6, 13, 9, tzinfo=UTC)
+    NOW = datetime(2026, 6, 13, 10, tzinfo=UTC)
+    CUT = datetime(2026, 6, 13, 8, tzinfo=UTC)
+
+    def _install(self, monkeypatch, tmp_path, *, cache="cache", exclusive=False, page_size=3):
+        """TestCacheExtension's fakes over a Kalshi that lists late, with a
+        market every half hour of today, one settled exactly at the cut and
+        one listed 15 minutes after the pull and 20 after it settled."""
+        calls = self.BASE._install(monkeypatch, tmp_path, cache=cache)
+        monkeypatch.setattr(historical, "SETTLED_FETCH_CHUNK_RECORDS", 2)
+        _archive, live = self.BASE._markets()
+        live = live + [
+            _mk_raw_market(f"T{hour:02d}{minute:02d}", f"{self.DAY}T00:00:00Z",
+                           f"{self.DAY}T{hour:02d}:{minute:02d}:05Z")
+            for hour in range(24) for minute in (10, 40)] + [
+            _mk_raw_market("CUT", f"{self.DAY}T00:00:00Z", f"{self.DAY}T08:00:00Z"),
+            _mk_raw_market("LATE", f"{self.DAY}T00:00:00Z", f"{self.DAY}T08:55:00Z")]
+        calls["live"] = _ListedLive(live, calls["clock"], exclusive=exclusive,
+                                    page_size=page_size,
+                                    listed={"LATE": f"{self.DAY}T09:15:00Z"})
+        return calls
+
+    def _pull(self, calls, when=None):
+        calls["clock"]["now"] = when or self.PULLED
+        return historical.save_open_day(calls["live"], int((when or self.PULLED).timestamp()))
+
+    def _fetch(self, calls, when=None, *, use_cache=True, **kw):
+        calls["clock"]["now"] = when or self.NOW
+        calls["live"].asked.clear()
+        return self.BASE._fetch(calls, use_cache=use_cache, **kw)
+
+    def _without_the_file(self, monkeypatch, tmp_path, when=None, *, exclusive=False, **kw):
+        """The corpus a full assembly downloads, in a folder of its own."""
+        calls = self._install(monkeypatch, tmp_path, cache="without", exclusive=exclusive)
+        corpus = self._fetch(calls, when, use_cache=False, **kw)
+        assert (_day_lo(self.DAY), None) in calls["live"].asked
+        return corpus
+
+    def _asked_today(self, calls):
+        return [asked for asked in calls["live"].asked if asked[1] is None]
+
+    SINCE_CUT = (int(CUT.timestamp()) - config.DATA_PULL_SEARCH_MARGIN_SECONDS, None)
+
+    @staticmethod
+    def _filter(m):
+        """Drops saved markets (T0110, CUT's neighbour T0740) and downloaded ones."""
+        return m["ticker"] not in ("T0110", "T0740", "CUT", "T0840", "T0910", "L5")
+
+    # ── the same corpus with and without the file ─────────────────────────
+
+    @pytest.mark.parametrize("exclusive", [False, True])
+    @pytest.mark.parametrize("filtered", [False, True])
+    def test_a_full_assembly_is_the_same_with_the_file(
+            self, tmp_path, monkeypatch, exclusive, filtered):
+        kw = {"prefilter": self._filter, "prefilter_tag": "t"} if filtered else {}
+        calls = self._install(monkeypatch, tmp_path, exclusive=exclusive)
+        self._pull(calls)
+        got = self._fetch(calls, **kw)
+        records, counts = list(got), got.provenance.assembly_counts
+        assert self._asked_today(calls) == [self.SINCE_CUT]
+        want = self._without_the_file(monkeypatch, tmp_path, exclusive=exclusive, **kw)
+        assert records == list(want)
+        assert counts == want.provenance.assembly_counts and counts is not None
+        tickers = {m["ticker"] for m in records}
+        assert {"LATE", "T0940", "T0010"} <= tickers and "T1010" not in tickers
+        assert ("CUT" in tickers) is not filtered
+
+    @pytest.mark.parametrize("exclusive", [False, True])
+    def test_an_extension_is_the_same_with_the_file(self, tmp_path, monkeypatch, exclusive):
+        kw = {"prefilter": self._filter, "prefilter_tag": "t"}
+        calls = self._install(monkeypatch, tmp_path, exclusive=exclusive)
+        self._fetch(calls, self.T1, **kw)
+        self._pull(calls)
+        got = self._fetch(calls, **kw)
+        records = list(got)
+        assert got.provenance.full_assembly_at == self.T1
+        assert self._asked_today(calls) == [self.SINCE_CUT]
+        assert records == list(self._without_the_file(
+            monkeypatch, tmp_path, exclusive=exclusive, **kw))
+
+    def test_the_counts_logged_are_the_same_with_the_file(self, tmp_path, monkeypatch, caplog):
+        kw = {"prefilter": self._filter, "prefilter_tag": "t"}
+
+        def live_line():
+            [line] = [m for m in caplog.messages if m.startswith("Live endpoint:")]
+            caplog.clear()
+            return line
+
+        with caplog.at_level(logging.INFO):
+            calls = self._install(monkeypatch, tmp_path)
+            self._pull(calls)
+            self._fetch(calls, **kw)
+            with_file = live_line()
+            self._without_the_file(monkeypatch, tmp_path, **kw)
+            assert with_file == live_line()
+
+    def test_no_market_is_counted_twice_across_a_day_of_pulls(self, tmp_path, monkeypatch):
+        calls = self._install(monkeypatch, tmp_path)
+        for hour, minute in ((0, 0), (0, 5), (1, 5), (2, 5), (3, 5), (6, 5), (7, 5), (9, 30)):
+            self._pull(calls, datetime(2026, 6, 13, hour, minute, tzinfo=UTC))
+        records = list(self._fetch(calls))
+        assert len({m["ticker"] for m in records}) == len(records)
+        assert records == list(self._without_the_file(monkeypatch, tmp_path))
+
+    # ── a file that cannot be used ────────────────────────────────────────
+
+    @pytest.mark.parametrize("damage", ["cut short", "combo setting", "yesterday's"])
+    def test_a_file_that_cannot_be_used_means_today_is_downloaded(
+            self, tmp_path, monkeypatch, damage):
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        path = historical._day_store_path("open_day", _day_lo(self.DAY))
+        header, records = TestCacheExtension._meta_of(path), _read_slice_file(path)
+        if damage == "cut short":
+            path.write_bytes(path.read_bytes()[:-30])
+        elif damage == "combo setting":
+            _write_jsonl(path, {**header, "include_mve": not header["include_mve"]}, records)
+        else:
+            _write_jsonl(path, {**header, "day": "2026-06-12"}, records)
+        got = self._fetch(calls)
+        records, counts = list(got), got.provenance.assembly_counts
+        assert self._asked_today(calls) == [(_day_lo(self.DAY), None)]
+        want = self._without_the_file(monkeypatch, tmp_path)
+        assert records == list(want) and counts == want.provenance.assembly_counts
+
+    def test_a_reply_that_does_not_fit_the_file_means_today_is_downloaded(
+            self, tmp_path, monkeypatch):
+        def gone(calls):
+            calls["live"]._all = [m for m in calls["live"]._all if m["ticker"] != "T0810"]
+            return calls
+
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        got = self._fetch(gone(calls))
+        records, counts = list(got), got.provenance.assembly_counts
+        assert self._asked_today(calls) == [self.SINCE_CUT, (_day_lo(self.DAY), None)]
+        calls = gone(self._install(monkeypatch, tmp_path, cache="without"))
+        want = self._fetch(calls)
+        assert records == list(want) and counts == want.provenance.assembly_counts
+
+    def test_the_one_by_one_fallback_ignores_the_file(self, tmp_path, monkeypatch):
+        # Kalshi stops honouring the end of a window, which a past day's shows
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        calls["live"].ignore_max = True
+        got = self._fetch(calls)
+        records, counts = list(got), got.provenance.assembly_counts
+        calls = self._install(monkeypatch, tmp_path, cache="without")
+        calls["live"].ignore_max = True
+        want = self._fetch(calls, use_cache=False)
+        assert records == list(want) and counts == want.provenance.assembly_counts
+        assert {"T0010", "LATE", "T0940"} <= {m["ticker"] for m in records}
+
+    def test_no_cache_never_reads_the_file(self, tmp_path, monkeypatch):
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+
+        def never(*args, **kwargs):
+            raise AssertionError("--no-cache read the open-day file")
+
+        monkeypatch.setattr(historical, "_read_open_day", never)
+        got = list(self._fetch(calls, use_cache=False))
+        assert self._asked_today(calls) == [(_day_lo(self.DAY), None)]
+        assert got == list(self._without_the_file(monkeypatch, tmp_path))
+
+    # ── a pull at the same moment ─────────────────────────────────────────
+
+    @pytest.mark.parametrize("moment", ["while the file is read", "while Kalshi is asked"])
+    def test_a_pull_replacing_the_file_meanwhile_changes_nothing(
+            self, tmp_path, monkeypatch, moment):
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        path = historical._day_store_path("open_day", _day_lo(self.DAY))
+        swapped = []
+
+        def swap():
+            if not swapped:
+                swapped.append(path.name)
+                other = path.with_name("other")
+                other.write_bytes(b"another pull's file")
+                os.replace(other, path)
+
+        if moment == "while the file is read":
+            real_extend = historical._extend_kept
+            seen = []
+
+            def extend(*args):
+                seen.append(1)
+                if len(seen) == 3:
+                    swap()
+                return real_extend(*args)
+
+            monkeypatch.setattr(historical, "_extend_kept", extend)
+        else:
+            real_since = historical._fetch_since_cut
+
+            def since(*args):
+                swap()
+                return real_since(*args)
+
+            monkeypatch.setattr(historical, "_fetch_since_cut", since)
+        records = list(self._fetch(calls))
+        assert swapped and self._asked_today(calls) == [self.SINCE_CUT]
+        assert records == list(self._without_the_file(monkeypatch, tmp_path))
+
+    def test_a_pull_newer_than_the_runs_own_clock_reading_is_used(self, tmp_path, monkeypatch):
+        # A backtest reads the clock once, then can spend an hour on older
+        # days before it reaches today: a pull made meanwhile is still good.
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        calls["clock"]["now"] = self.NOW
+        early = int(datetime(2026, 6, 13, 8, 30, tzinfo=UTC).timestamp())
+        calls["live"].asked.clear()
+        out = historical._fetch_live_phase(calls["live"], _day_lo(self.DAY), early,
+                                           use_open_day=True)
+        assert calls["live"].asked == [self.SINCE_CUT]
+        assert "LATE" in {m["ticker"] for m in out}
+        historical._close_records(out)
+
+    @pytest.mark.parametrize("outcome", ["done", "a past day fails", "today fails", "fallback"])
+    def test_no_private_copy_is_left_open(self, tmp_path, monkeypatch, outcome):
+        calls = self._install(monkeypatch, tmp_path)
+        self._pull(calls)
+        spools = []
+        real_init = historical._FrontierSpool.__init__
+
+        def recording(spool, directory):
+            real_init(spool, directory)
+            spools.append(spool)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("no answer")
+
+        monkeypatch.setattr(historical._FrontierSpool, "__init__", recording)
+        if outcome == "a past day fails":
+            monkeypatch.setattr(historical, "_fetch_and_store_live_window", broken)
+        elif outcome == "today fails":
+            monkeypatch.setattr(historical, "_fetch_since_cut", broken)
+        elif outcome == "fallback":
+            calls["live"].ignore_max = True
+        try:
+            self._fetch(calls)
+        except RuntimeError as exc:
+            assert "fails" in outcome and "no answer" in str(exc)
+        assert spools and all(spool._closed for spool in spools)
+
+    # ── bringing today's corpus up to the minute ──────────────────────────
+
+    def test_a_second_run_the_same_day_keeps_the_first_version(self, tmp_path, monkeypatch):
+        calls = self._install(monkeypatch, tmp_path)
+        first = list(self._fetch(calls))
+        later = datetime(2026, 6, 13, 15, tzinfo=UTC)
+        self._pull(calls, later)
+        calls["clock"]["now"] = later + timedelta(minutes=5)
+        _forbid_network(monkeypatch)
+        again = historical.fetch_all_settled_markets(
+            _NoNetwork(), _NoNetwork(), start_date=self.START, use_cache=True)
+        assert list(again) == first
+
+    @pytest.mark.parametrize("stamped", [True, False], ids=["frontier stamp", "older cache"])
+    @pytest.mark.parametrize("pulled", [True, False], ids=["with the file", "without it"])
+    def test_latest_brings_todays_corpus_up_to_the_minute(
+            self, tmp_path, monkeypatch, caplog, stamped, pulled):
+        calls = self._install(monkeypatch, tmp_path)
+        first = self._fetch(calls)
+        path, before = first.path, list(first)
+        if not stamped:
+            meta = {k: v for k, v in TestCacheExtension._meta_of(path).items()
+                    if k != "live_frontier_ts"}
+            _write_jsonl(path, meta, before)
+        later = datetime(2026, 6, 13, 15, 30, tzinfo=UTC)
+        if pulled:
+            self._pull(calls, later - timedelta(minutes=30))
+        with caplog.at_level(logging.INFO):
+            got = self._fetch(calls, later, latest=True)
+        records = list(got)
+        assert "T1510" in {m["ticker"] for m in records} - {m["ticker"] for m in before}
+        assert got.provenance.assembled_at == later and got.provenance.stale is False
+        assert len(self._asked_today(calls)) == 1
+        assert "which the complete day replaces" not in caplog.text
+        assert records == list(self._without_the_file(monkeypatch, tmp_path, later))
+
+    @pytest.mark.parametrize("failure", ["cutoff", "download"])
+    def test_latest_that_fails_serves_the_version_on_hand(
+            self, tmp_path, monkeypatch, caplog, failure):
+        calls = self._install(monkeypatch, tmp_path)
+        first = list(self._fetch(calls))
+        if failure == "cutoff":
+            calls["cutoff_iso"]["iso"] = None
+        else:
+            calls["live"].get_markets_without_preload_content = MagicMock(
+                side_effect=RuntimeError("no answer"))
+        with caplog.at_level(logging.INFO):
+            got = self._fetch(calls, datetime(2026, 6, 13, 15, tzinfo=UTC), latest=True)
+        assert list(got) == first and got.provenance.stale is True
+        [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert "serving it as assembled at 2026-06-13 10:00 UTC" in warning
+
+    def test_latest_with_no_cache_is_refused(self, tmp_path, monkeypatch):
+        calls = self._install(monkeypatch, tmp_path)
+        with pytest.raises(ValueError, match="latest"):
+            self._fetch(calls, use_cache=False, latest=True)
+
+
 class TestAssemblyCounts:
     """M9 of the 2026-09-24 7-day-run review: the fetch's count lines counted
     only prefilter SURVIVORS while calling them settled markets, and nothing

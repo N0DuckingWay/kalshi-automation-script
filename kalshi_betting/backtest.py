@@ -5,8 +5,8 @@ Last edited by: Zachary Hoffman
 
 Purpose:
     Command-line entry point for the Kalshi backtester. Parses CLI
-    arguments (--start-date, --balance, --no-cache, --max-horizon-days,
-    --interval-discount, --no-sweep, --same-event-ladders /
+    arguments (--start-date, --balance, --no-cache, --latest-data,
+    --max-horizon-days, --interval-discount, --no-sweep, --same-event-ladders /
     --no-same-event-ladders, --scheduled-close / --no-scheduled-close,
     --stale-quote-hours / --no-stale-quote-check,
     --max-volume-share / --no-volume-cap,
@@ -434,7 +434,7 @@ Notes:
     --workers. It never trains a model or reads the forecasts file: the
     Models page is drawn from the saved sweep's own model results. The flags
     that shape a
-    run (_RUN_ONLY_FLAGS: --start-date, --balance, --no-cache,
+    run (_RUN_ONLY_FLAGS: --start-date, --balance, --no-cache, --latest-data,
     --max-horizon-days, --interval-discount, --no-sweep, the ladder flags,
     the scheduled-close, stale-quote, volume-cap and "Skip if closing
     within" flags, --rank-by, --spread-min/--spread-max, --no-band-sweep,
@@ -760,10 +760,9 @@ def _log_corpus_provenance(sweep: BacktestSweep) -> None:
     through today, so a cached corpus is at most a few hours old (assembled
     earlier the same UTC day) — and this line says which it was (DR-13).
     Logged on every run, "not recorded" included — absence must never be the
-    only signal (DR-66). A cache from an earlier day that could not be
-    brought up to date (CorpusProvenance.stale: the cutoff read or the
-    extension failed, each with its WARNING) is named as that, never as
-    today's. The archive cutoff is information only: a market
+    only signal (DR-66). A cache that could not be brought up to date
+    (CorpusProvenance.stale: the cutoff read or the extension failed, each
+    with its WARNING) is named as an earlier version. The archive cutoff is information only: a market
     settled after it is priced from Kalshi's live candlestick endpoint.
 
     Args:
@@ -787,7 +786,7 @@ def _log_corpus_provenance(sweep: BacktestSweep) -> None:
         assembled += (f" (extended day by day since a full assembly of "
                       f"{provenance.full_assembly_at:%Y-%m-%d %H:%M} UTC)")
     if provenance.stale:
-        source = ("served as an earlier day's cache: it could not be brought up to "
+        source = ("served as an earlier version: it could not be brought up to "
                   "date this run (see the WARNING above); --no-cache re-assembles it "
                   "in full")
     elif provenance.from_cache:
@@ -883,7 +882,7 @@ def _pairs_to_keep(out: Path) -> tuple[int | None, int | None]:
 
 
 def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[str, Any],
-                       use_cache: bool) -> PairDataSummary | None:
+                       use_cache: bool, latest_data: bool = False) -> PairDataSummary | None:
     """
     Rebuild the pair database (config.PAIR_DATA_FILE), never stopping the run.
 
@@ -929,6 +928,8 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
             settled markets together again in full and fetches their
             candles again, so the database is never built from a cache the
             run was told not to read.
+        latest_data (bool): Keyword-only. The run's own --latest-data choice,
+            handed to potential_pairs unchanged.
 
     Returns:
         pair_db.PairDataSummary | None: What was written. Returns None if the
@@ -960,7 +961,8 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
         # The writer reads only what it is handed, so the list comes first:
         # every potential pair, with its markets' candles already in the
         # candle cache, so the build itself never asks Kalshi
-        listed = potential_pairs(hist_client, live_client, use_cache=use_cache)
+        listed = potential_pairs(hist_client, live_client, use_cache=use_cache,
+                                 latest_data=latest_data)
         reason = _unbuildable_reason(listed)
         if reason is not None:
             logging.warning("Pair database not rebuilt: %s; the old database, if any, is "
@@ -1001,7 +1003,7 @@ def _refresh_pair_data(hist_client, live_client, *, series_categories: Mapping[s
     return summary
 
 
-def _pair_data_only(*, use_cache: bool, pairs_page: bool) -> None:
+def _pair_data_only(*, use_cache: bool, pairs_page: bool, latest_data: bool = False) -> None:
     """
     Rebuild the pair database, then the Pairs page, and stop (--pair-data-only).
 
@@ -1018,6 +1020,7 @@ def _pair_data_only(*, use_cache: bool, pairs_page: bool) -> None:
     Args:
         use_cache (bool): Keyword-only. False with --no-cache.
         pairs_page (bool): Keyword-only. False with --no-pair-page.
+        latest_data (bool): Keyword-only. True with --latest-data.
 
     Raises:
         SystemExit: With a message (exit 1) when the database was not
@@ -1038,7 +1041,7 @@ def _pair_data_only(*, use_cache: bool, pairs_page: bool) -> None:
     # run reads them, since the list reads that file for each contract's fee
     load_series_fee_multipliers(live_client, upgrade=True)
     if _refresh_pair_data(hist_client, live_client, series_categories=series_categories,
-                          use_cache=use_cache) is None:
+                          use_cache=use_cache, latest_data=latest_data) is None:
         raise SystemExit("backtest: the pair database was not rebuilt; kalshi_backtest.log "
                          "says why")
     if pairs_page:
@@ -1227,6 +1230,7 @@ _DASHBOARD_INPUT_KEYS = frozenset({
 # together cover the parser).
 _RUN_ONLY_FLAGS = (
     ("start_date", "--start-date"), ("balance", "--balance"), ("no_cache", "--no-cache"),
+    ("latest_data", "--latest-data"),
     ("max_horizon_days", "--max-horizon-days"), ("interval_discount", "--interval-discount"),
     ("no_sweep", "--no-sweep"),
     ("same_event_ladders", "--same-event-ladders / --no-same-event-ladders"),
@@ -2167,6 +2171,13 @@ def _build_parser() -> argparse.ArgumentParser:
              "again in full and their candles fetched again)",
     )
     parser.add_argument(
+        "--latest-data", action="store_true",
+        help="Bring the settled markets up to the minute, for the backtest and the pair "
+             "database. Without it, a second run on one UTC day uses the market list the "
+             "first run put together. If the update fails, the log says so and the list on "
+             "hand is used. Cannot be used with --no-cache, which downloads everything again",
+    )
+    parser.add_argument(
         "--max-horizon-days", type=int, default=None, metavar="DAYS",
         help="Only enter trades where the later-closing leg closes within DAYS "
              "of the simulated entry checkpoint (default: no limit)",
@@ -2464,7 +2475,8 @@ def _build_parser() -> argparse.ArgumentParser:
              "no backtest, no saved inputs and no backtest or Data page. Exits 0 when the "
              "database was written and 1 when it was not (kalshi_backtest.log says why). "
              f"It always covers every market settled since {PAIR_DATA_START_DATE}; "
-             "--no-cache and --no-pair-page are the only other flags it uses (the others, "
+             "--no-cache, --latest-data and --no-pair-page are the only other flags it uses "
+             "(the others, "
              "--no-model-page and --no-eda among them, are still checked for a valid value, "
              "then ignored)",
     )
@@ -2591,6 +2603,9 @@ def main() -> None:
         return
     if args.accept_changed_simulator:
         parser.error("--accept-changed-simulator applies only with --dashboard-only")
+    if args.latest_data and args.no_cache:
+        parser.error("--latest-data cannot be used with --no-cache, which downloads "
+                     "everything again")
     # Every return is measured against the starting balance, so it must be a
     # real amount above 0 (float() also reads "nan" and "inf")
     if args.balance is not None and not (math.isfinite(args.balance) and args.balance > 0):
@@ -2670,7 +2685,8 @@ def main() -> None:
     if args.pair_data_only:
         # Rebuild the pair database and stop: nothing below runs (exit 1,
         # with a message, when it was not rebuilt)
-        _pair_data_only(use_cache=not args.no_cache, pairs_page=not args.no_pair_page)
+        _pair_data_only(use_cache=not args.no_cache, pairs_page=not args.no_pair_page,
+                        latest_data=args.latest_data)
         return
     # The simulator's code as this run imported it, for the saved sweep's
     # stamp; a failure saves no sweep file, never stops the run
@@ -2682,6 +2698,8 @@ def main() -> None:
                         "saves no inputs for --dashboard-only", api_error_summary(e))
 
     use_cache = not args.no_cache
+    cache_echo = ("off" if not use_cache else
+                  "on, brought up to the minute (--latest-data)" if args.latest_data else "on")
 
     # Resolve --interval-discount's "no override" sentinel the same way
     # run_backtest_sweep does, purely so the echo lands BEFORE a multi-hour
@@ -2825,7 +2843,7 @@ def main() -> None:
         "| k=%.3f | stale quotes=%s | volume cap=%s | ladders=%s | spread band=%g-%g "
         "| skip if closing within=%s | band sweep=%s | cap sweep=%s "
         "| sell sweep=%s | rebalance sweep=%s | live rule=%s | rank by=%s | fills=%s",
-        start_date, start.dollars, "on" if use_cache else "off", scheduled_echo,
+        start_date, start.dollars, cache_echo, scheduled_echo,
         effective_k, stale_echo, volume_echo, ladders_echo, echo_floor, echo_ceiling,
         skip_echo, "on" if band_sweep else "off", "on" if cap_sweep else "off",
         "on" if sell_sweep else "off",
@@ -2911,7 +2929,8 @@ def main() -> None:
         with log_step("rebuilding the pair database"):
             refreshed = _refresh_pair_data(hist_client, live_client,
                                            series_categories=series_categories,
-                                           use_cache=use_cache)
+                                           use_cache=use_cache,
+                                           latest_data=args.latest_data)
         database = _DATABASE_KEPT if refreshed is None else _DATABASE_REBUILT
     # The models, trained on that database in a separate process (so their
     # memory is freed before the sweep) for the Models page's results: a
@@ -2932,6 +2951,8 @@ def main() -> None:
             start_date=start_date,
             initial_balance=start.dollars,
             use_cache=use_cache,
+            # Whether a market list from earlier today is brought up to the minute
+            latest_data=args.latest_data,
             max_horizon_days=args.max_horizon_days,
             interval_discount=args.interval_discount,
             sweep=not args.no_sweep,

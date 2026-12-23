@@ -118,9 +118,12 @@ Notes:
     records at 2026-08 volumes — in memory). _day_store_iter reads both (and
     _day_store_load is its all-or-nothing list form); see the day-store
     section for the routing rule. The live frontier (current, partial) day is
-    never persisted as a slice; it streams through a sink that keeps only the
+    never saved as a finished day; it streams through a sink that keeps only the
     caller's prefilter-passing records as each batch arrives and spools them
-    to an anonymous temporary file (_fetch_live_phase, _FrontierSpool), so
+    to an anonymous temporary file (_fetch_live_phase, _FrontierSpool). The
+    hourly data pull keeps what has settled of it so far in a file of its own
+    (backtest_cache/open_day/, save_open_day), which a backtest tops up
+    instead of downloading the day from midnight (_fill_open_day), so
     neither the partial day nor its prefilter-passing subset — which on the
     day after a Monday can be most of the day — is ever resident. The two
     sequential fallbacks apply the same prefilter per record but still hold
@@ -4181,7 +4184,7 @@ def _fetch_and_store_live_window(
     The archive-side counterpart is _fetch_and_store_archive_day; same
     rationale (records streamed out in chunks, freed in-thread, serialization
     off the main thread). Only past days go through here — the frontier day is
-    fetched directly and deliberately never persisted as a slice, since it was
+    collected by _fill_open_day and never saved as a finished day, since it was
     captured mid-day. It is still streamed in chunks, but into a private,
     anonymous spool file (_FrontierSpool) that keeps only the records passing
     the caller's predicate (see _fetch_live_phase): what stays resident is one
@@ -4222,8 +4225,8 @@ class _FrontierSpool:
     """
     The frontier day's keep-passing records, spooled to an anonymous temporary file.
 
-    The live frontier (the current, partial UTC day) is never persisted as a
-    day slice — it was captured mid-day and must never be reused as complete —
+    The live frontier (the current, partial UTC day) is never saved as a
+    finished day — it was captured mid-day and must never be reused as complete —
     so it used to be held as a list (filtered as its pages arrived), which the
     assembly walks twice. Such a list is bounded by the prefilter alone, and
     the prefilter's pass rate depends on the WEEKDAY: _can_ever_enter admits
@@ -4359,13 +4362,13 @@ class _FrontierSpool:
             raise SettledCorpusError(
                 f"The frontier spool could not be read back ({exc!r}). It is a "
                 f"private temporary file, so this is a failing disk or a bug; "
-                f"re-run the backtest (the frontier day is always refetched)."
+                f"re-run the backtest (today's markets are read again)."
             ) from exc
         if walked != self._count:
             raise SettledCorpusError(
                 f"The frontier spool yielded {walked} records but {self._count} "
-                f"were written. Re-run the backtest (the frontier day is always "
-                f"refetched).")
+                f"were written. Re-run the backtest (today's markets are "
+                f"read again).")
 
     def close(self) -> None:
         """
@@ -4519,38 +4522,30 @@ class _OpenDay:
         Raises:
             OSError: If the final write fails.
         """
-        self.fresh.seal()
-        if self.older is not None:
-            self.older.seal()
+        for part in self.parts():
+            part.seal()
+
+    def parts(self) -> list[_FrontierSpool]:
+        """
+        Returns:
+            list[_FrontierSpool]: The private files in the order their markets
+                are handed on: the downloaded ones, then the saved ones.
+        """
+        return [self.fresh] if self.older is None else [self.fresh, self.older]
 
     def __len__(self) -> int:
         """
         Returns:
             int: How many markets are held.
         """
-        return len(self.fresh) + (0 if self.older is None else len(self.older))
-
-    def __iter__(self) -> Iterator[dict]:
-        """
-        Walk the markets once, newest settled first.
-
-        Yields:
-            dict: Compact market dicts, fresh objects on every walk.
-
-        Raises:
-            SettledCorpusError: See _FrontierSpool.__iter__.
-        """
-        yield from self.fresh
-        if self.older is not None:
-            yield from self.older
+        return sum(len(part) for part in self.parts())
 
     def close(self) -> None:
         """
         Release the private files and their disk space. Safe to call twice; never raises.
         """
-        self.fresh.close()
-        if self.older is not None:
-            self.older.close()
+        for part in self.parts():
+            part.close()
 
 
 def _open_day_meta(day_lo: int) -> dict:
@@ -4569,7 +4564,7 @@ def _open_day_meta(day_lo: int) -> dict:
             "day": datetime.fromtimestamp(day_lo, tz=UTC).date().isoformat()}
 
 
-def _read_open_day(day: _OpenDay, day_lo: int, now_ts: int,
+def _read_open_day(day: _OpenDay, day_lo: int,
                    keep: Callable[[dict], bool] | None) -> _SavedOpenDay | None:
     """
     Copy the still-good part of the open-day file into `day`, checking all of it.
@@ -4582,7 +4577,6 @@ def _read_open_day(day: _OpenDay, day_lo: int, now_ts: int,
         day (_OpenDay): Where the copy goes. Emptied again when the file
             cannot be used.
         day_lo (int): The first second of the UTC day wanted, epoch seconds.
-        now_ts (int): The current time, epoch seconds.
         keep (Callable[[dict], bool] | None): The caller's filter, applied as
             it is to downloaded markets; None keeps every one.
 
@@ -4603,8 +4597,11 @@ def _read_open_day(day: _OpenDay, day_lo: int, now_ts: int,
         # The header is read and checked with the first record
         first = list(itertools.islice(records, 1))
         through_ts = header.get("through_ts")
+        # Against the clock now, not the caller's start: a backtest checks its
+        # stored days first, and a pull can save a newer file meanwhile
         if (type(through_ts) is not int
-                or not day_lo <= through_ts < day_lo + _DAY_SECONDS or through_ts > now_ts):
+                or not day_lo <= through_ts < day_lo + _DAY_SECONDS
+                or through_ts > _utc_now().timestamp()):
             raise _SliceUnreadable(f"{path}: its \"through\" time {through_ts!r} is not a "
                                    f"moment of that day that has passed")
         cut_ts = through_ts - DATA_PULL_OVERLAP_SECONDS
@@ -4683,7 +4680,7 @@ def _fetch_since_cut(day: _OpenDay, saved: _SavedOpenDay, live_client,
                                f"{min(missing)} for one")
 
 
-def _fill_open_day(day: _OpenDay, live_client, day_lo: int, now_ts: int,
+def _fill_open_day(day: _OpenDay, live_client, day_lo: int,
                    keep: Callable[[dict], bool] | None, progress: _FetchProgress,
                    *, use_saved: bool) -> None:
     """
@@ -4698,7 +4695,6 @@ def _fill_open_day(day: _OpenDay, live_client, day_lo: int, now_ts: int,
         day (_OpenDay): An empty holder to fill; the caller seals and closes it.
         live_client: KalshiClient from build_prod_live_client().
         day_lo (int): The day's first second, epoch seconds.
-        now_ts (int): The current time, epoch seconds.
         keep (Callable[[dict], bool] | None): Which markets to hold; None
             holds all. Runs on the calling thread.
         progress (_FetchProgress): Page counter for the log.
@@ -4709,7 +4705,7 @@ def _fill_open_day(day: _OpenDay, live_client, day_lo: int, now_ts: int,
         Exception: Whatever the download raises once its retries are spent.
         OSError: If a private file cannot be written.
     """
-    saved = _read_open_day(day, day_lo, now_ts, keep) if use_saved else None
+    saved = _read_open_day(day, day_lo, keep) if use_saved else None
     if saved is not None:
         kept = day.read
         try:
@@ -4768,13 +4764,13 @@ def save_open_day(live_client, now_ts: int) -> OpenDaySave:
     day_lo = now_ts - now_ts % _DAY_SECONDS
     day = _OpenDay()
     try:
-        _fill_open_day(day, live_client, day_lo, now_ts, None,
+        _fill_open_day(day, live_client, day_lo, None,
                        _FetchProgress("Today's settled markets"), use_saved=True)
         day.seal()
         header = {**_day_store_meta(day_lo, _open_day_meta(day_lo)), "through_ts": now_ts}
         newest: float | None = None
         with _DayStreamWriter(_day_store_path("open_day", day_lo), header) as writer:
-            for record in day:
+            for record in itertools.chain.from_iterable(day.parts()):
                 if newest is None:
                     newest = _iso_epoch(record["settlement_ts"])
                 writer.write_record(record)
@@ -4825,6 +4821,7 @@ def _fetch_live_phase(
     keep: Callable[[dict], bool] | None = None,
     *,
     tally: "_AssemblyTally | None" = None,
+    use_open_day: bool = False,
 ) -> Iterable[dict]:
     """
     Fetch the live endpoint's contribution: per-settled-day windows in parallel.
@@ -4834,8 +4831,11 @@ def _fetch_live_phase(
     (settlement timestamps never change), so completed day windows are
     persisted to backtest_cache/live_days/ and reused by later runs — only
     the frontier day and any never-fetched days hit the API. The frontier
-    window is deliberately never persisted: it was fetched mid-day and would
-    otherwise be reused as if complete.
+    window is never saved as a finished day: it was fetched mid-day and would
+    otherwise be reused as if complete. With use_open_day, the part of it an
+    hourly data pull has saved (the open-day file) is read from disk and only
+    the rest is downloaded (_fill_open_day), which gives the same markets in
+    the same order as downloading all of it.
 
     As on the archive side, past-day records are streamed into the slice file
     in chunks inside the worker and never accumulated in memory: they are
@@ -4900,13 +4900,18 @@ def _fetch_live_phase(
             midnight no later than live_min_ts — so each is a record settled
             in the window. That rests on the server honoring min_settled_ts,
             the same bound every live window already relies on.
+        use_open_day (bool): Keyword-only. True starts the frontier day from
+            the open-day file when there is a usable one. False (the default,
+            and what --no-cache means) downloads that day whole. The
+            sequential fallback never reads the file.
 
     Returns:
         Iterable[dict]: Compact market dicts, frontier first then past days
             newest-first (no settlement filtering beyond min_settled_ts; the
             caller applies the backtest window) — the same records in the same
             order as the old `frontier + [...]` list. On the windowed path a
-            re-iterable _RecordChain of the sealed _FrontierSpool and a lazy
+            re-iterable _RecordChain of the frontier day's sealed spools (the
+            downloaded markets, then any from the open-day file) and a lazy
             _DaySliceStream over the past days, never one list (close() it
             when done); on the sequential fallback, the fallback's list.
 
@@ -4919,12 +4924,12 @@ def _fetch_live_phase(
     past_day_los = list(range(first_lo, frontier_lo, _DAY_SECONDS))
 
     expect_meta = _live_day_meta()
-    # Filled ONLY by the frontier worker's sink below, and sealed and read by
-    # this thread only after frontier_future.result() has returned. Created
-    # before the `try` so every way out of this function can release it. It
-    # is an anonymous temporary file under CACHE_DIR (read at call time, so
-    # tests repoint it): no other run can ever see it (SS-1).
-    frontier = _FrontierSpool(CACHE_DIR)
+    # Filled ONLY by the frontier worker below, and sealed and read by this
+    # thread only after frontier_future.result() has returned. Created before
+    # the `try` so every way out of this function can release it. It holds
+    # anonymous temporary files under CACHE_DIR (read at call time, so tests
+    # repoint it): no other run can ever see them (SS-1).
+    frontier = _OpenDay()
     try:
         # As in _fetch_archive_phase: track day identities only, and re-read
         # the slices at assembly so peak memory doesn't scale with the number
@@ -4944,15 +4949,16 @@ def _fetch_live_phase(
         progress = _FetchProgress("Live settled sweep [windowed]")
         to_fetch.sort(reverse=True)
         with ThreadPoolExecutor(max_workers=SETTLED_FETCH_MAX_WORKERS) as pool:
-            # The frontier day is never persisted as a slice — it was captured
-            # mid-day and must never be reused as a complete day. It streams
-            # through the emit contract like a past day, but into a sink that
-            # keeps only `keep`-passing records as each batch lands and spools
-            # them to the anonymous file, so neither the unfiltered partial day
-            # nor its keep-passing subset is ever resident (SS-1).
+            # The frontier day is never saved as a finished day — it was
+            # captured mid-day and must never be reused as a complete one. It
+            # streams through the emit contract like a past day, but into a
+            # sink that keeps only `keep`-passing records as each batch lands
+            # and spools them to an anonymous file, so neither the unfiltered
+            # partial day nor its keep-passing subset is ever resident (SS-1).
+            # What a data pull saved of it is copied the same way.
             frontier_future = pool.submit(
-                _fetch_live_window, live_client, frontier_lo, None, progress,
-                partial(_extend_kept, frontier, keep),
+                _fill_open_day, frontier, live_client, frontier_lo, keep, progress,
+                use_saved=use_open_day,
             )
             futures = {
                 pool.submit(_fetch_and_store_live_window, live_client, lo,
@@ -4978,10 +4984,10 @@ def _fetch_live_phase(
                 # batches already spooled as if they were the whole frontier
                 # (a short corpus, pinned by TestFrontierStreamsThroughKeep's
                 # failure tests). The records themselves are already in the
-                # spool, filtered; the returned count is how many the window
-                # EMITTED before `keep`, so the gap to the spool's length is
-                # exactly what the prefilter dropped (M9, counted below).
-                frontier_emitted = frontier_future.result()
+                # spools, filtered; frontier.read is how many there were
+                # before `keep`, so the gap to the spools' length is exactly
+                # what the prefilter dropped (M9, counted below).
+                frontier_future.result()
             except BaseException:
                 # Abandon queued windows immediately rather than draining them
                 # on the way out to the sequential fallback.
@@ -4991,19 +4997,19 @@ def _fetch_live_phase(
         # The frontier worker has finished (result() above returned), so no
         # write can race this: finish the compressed stream, read-only from
         # here. No post-hoc `keep` pass: the sink already applied it in fetch
-        # order, so the spool holds exactly the list that pass produced.
+        # order, so the spools hold exactly the list that pass produced.
         frontier.seal()
         if tally is not None:
             # Only now, on success: a frontier the fallback below discards
             # must not have its rejections counted beside the sequential
             # walk's, which refetches the same day.
-            tally.note_rejected(frontier_emitted - len(frontier))
+            tally.note_rejected(frontier.read - len(frontier))
         # Chained rather than concatenated (SS-1): the frontier and the past
         # days stay on disk, walked in the same order `frontier + [...]` had.
         # The past days are unfiltered (M9): the assembly applies `keep` to
         # them and counts what it rejects.
         return _RecordChain(
-            frontier, _assemble_day_slices("live_days", on_disk, expect_meta),
+            *frontier.parts(), _assemble_day_slices("live_days", on_disk, expect_meta),
         )
     except _ShardedFetchUnsupported as exc:
         logging.warning(
@@ -5017,9 +5023,9 @@ def _fetch_live_phase(
         # cancel_futures dropped it while still queued) — and a running worker
         # finishes its whole window before that join returns, so without this
         # the spool's disk would stay claimed for the whole serial walk. Closed
-        # explicitly rather than left to garbage collection, because the
-        # sink's partial keeps it reachable from frontier_future when the
-        # frontier window itself failed.
+        # explicitly rather than left to garbage collection, because
+        # frontier_future can keep it reachable when the frontier window
+        # itself failed.
         frontier.close()
         # Same prefilter as the windowed path's frontier, applied per record as
         # each page arrives; the walk still holds its whole keep-passing
@@ -5284,8 +5290,8 @@ class CorpusProvenance:
     Attributes:
         from_cache (bool): True when the corpus was served, as it was, from
             an assembled cache an earlier run wrote — today (UTC), or, with
-            stale set, an earlier day; False when this call assembled it or
-            extended it.
+            stale set, possibly an earlier day; False when this call assembled
+            it or extended it.
         assembled_at (datetime | None): When the corpus was assembled or last
             extended (UTC, tz-aware). It holds no market that settled after
             this moment; the live fetch that fed it ran in the minutes before
@@ -5315,11 +5321,12 @@ class CorpusProvenance:
             (_extend_assembled_cache) — the moment its archive part was read;
             None for a corpus assembled in full at assembled_at (never
             extended), or a block whose value is unreadable. Defaulted.
-        stale (bool): True when the corpus is a cache from an earlier UTC day
-            served as it was, because bringing it up to date failed (the
-            archive cutoff could not be read, or the extension raised — each
-            with its WARNING). The reports must not call such a corpus
-            today's: it holds nothing settled after assembled_at. Set only by
+        stale (bool): True when the corpus is an older cache served as it was
+            because bringing it up to date failed (the archive cutoff could
+            not be read, or the extension raised — each with its WARNING).
+            It is from an earlier UTC day, or from today when --latest-data
+            asked for a newer one. The reports must not call such a corpus up
+            to date: it holds nothing settled after assembled_at. Set only by
             _up_to_date_corpus; False (the default) everywhere else.
     """
     from_cache: bool
@@ -5994,15 +6001,16 @@ def _extend_assembled_cache(
     extend_from_ts: int,
 ) -> SettledCorpus:
     """
-    Bring an assembled cache from an earlier UTC day up to now, in a fresh assembly's order.
+    Bring an assembled cache up to now, in a fresh assembly's order.
 
     A full assembly holds no market settled after it was assembled, and a
     hit used to serve it unchanged at any age, so a backtest run on a later
     day silently stopped at the cache's day. This extends it instead: the
     live endpoint's settled days from `extend_from_ts` (the old cache's
-    frontier day — the partial day it captured) through today are fetched
-    (_fetch_live_phase; day slices on disk are reused, and only the missing
-    days and today's frontier hit the API), and the corpus is re-assembled
+    frontier day — the partial day it captured, which is today itself under
+    --latest-data) through today are fetched
+    (_fetch_live_phase; day slices on disk are reused, as is what the hourly
+    data pull has saved of today, and only the rest hits the API), and the corpus is re-assembled
     from three sources, walked twice like a fresh assembly (count and
     collect titles, then patch and write, with the same identity check):
       1. the old cache's archive part (its records settled before the cutoff
@@ -6010,7 +6018,7 @@ def _extend_assembled_cache(
       2. the new live records;
       3. the old cache's later records settled before `extend_from_ts` (its
          older live days), and any settled exactly at it; its records from
-         the frontier day onward are dropped, since the complete day in (2)
+         the frontier day onward are dropped, since that day as (2) holds it
          replaces them (one settled at the very midnight is kept because an
          endpoint that reads min_settled_ts as exclusive leaves it out of
          (2); when (2) does hold it, (2)'s copy wins the dedup).
@@ -6093,7 +6101,7 @@ def _extend_assembled_cache(
     new_tally = _AssemblyTally()
     # Persisted settled days plus today's frontier, as a fresh assembly fetches them
     live_records = _fetch_live_phase(live_client, ext_lo, now_ts, prefilter,
-                                     tally=new_tally)
+                                     tally=new_tally, use_open_day=True)
     try:
         # Walk A: count each part, collect the titles to resolve, fold identity
         split_a = _CorpusSplit(corpus, old_cutoff_ts)
@@ -6113,8 +6121,8 @@ def _extend_assembled_cache(
         kept_old = head_count + tail_count
         logging.info(
             "Extension of %s: kept %d of its %d %s (dropped %d settled on or "
-            "after %s, the partial day it was assembled on, which the complete "
-            "day replaces), added %d %s of %d records settled from then on (%s)",
+            "after %s, the partial day it was assembled on, which this run read "
+            "again), added %d %s of %d records settled from then on (%s)",
             corpus.path.name, kept_old, len(corpus), _kept_noun(prefilter_tag),
             len(corpus) - kept_old, datetime.fromtimestamp(ext_lo, tz=UTC).date(),
             new_count, _kept_noun(prefilter_tag), new_counts.settled,
@@ -6183,10 +6191,11 @@ def _extend_assembled_cache(
 
 def _served_stale(corpus: SettledCorpus) -> SettledCorpus:
     """
-    The corpus, marked as an earlier day's cache served as it was because bringing it up to date failed.
+    The corpus, marked as served as it was because bringing it up to date failed.
 
     Args:
-        corpus (SettledCorpus): The validated cache, from an earlier UTC day.
+        corpus (SettledCorpus): The validated cache: from an earlier UTC day,
+            or from earlier today when --latest-data asked for a newer one.
 
     Returns:
         SettledCorpus: The same file, its provenance's stale flag set (a
@@ -6241,6 +6250,8 @@ def _up_to_date_corpus(
     prefilter_tag: str | None,
     cache_meta: dict,
     now: datetime,
+    *,
+    latest: bool = False,
 ) -> tuple[SettledCorpus, str] | None:
     """
     Decide what to do with a valid assembled cache: serve it, extend it, or rebuild.
@@ -6249,7 +6260,8 @@ def _up_to_date_corpus(
     decided for a cached corpus:
       * its frontier day (meta live_frontier_ts — the partial day it was
         assembled on) is today (UTC): served as it is, with zero network
-        calls ("today");
+        calls ("today"), unless `latest` asks for one that runs up to the
+        minute, which is then made as for an earlier day;
       * an earlier day: one /historical/cutoff read; when the cutoff is the
         one it was assembled under, or has moved forward but not past its
         frontier day, it is extended through today (_extend_assembled_cache,
@@ -6282,6 +6294,8 @@ def _up_to_date_corpus(
         prefilter_tag (str | None): Its tag.
         cache_meta (dict): The cache's identity block.
         now (datetime): The current instant (tz-aware, _utc_now()).
+        latest (bool): Keyword-only. True (--latest-data) brings today's own
+            cache up to the minute too, instead of serving it as it is.
 
     Returns:
         tuple[SettledCorpus, str] | None: The corpus to serve and how it was
@@ -6302,7 +6316,7 @@ def _up_to_date_corpus(
     frontier = _meta_epoch(meta.get("live_frontier_ts"))
     assembled_lo: int | None = None
     if frontier is not None:
-        if frontier == today_lo:
+        if frontier == today_lo and not latest:
             return corpus, "today"
         if frontier > today_lo:
             logging.info("Assembled cache %s says its frontier day is after today "
@@ -6311,7 +6325,7 @@ def _up_to_date_corpus(
     else:
         assembled_ts = int(assembled.timestamp())
         assembled_lo = assembled_ts - (assembled_ts % _DAY_SECONDS)
-        if assembled_lo == today_lo:
+        if assembled_lo == today_lo and not latest:
             return corpus, "today"
         if assembled_lo > today_lo:
             logging.info("Assembled cache %s says it was assembled after today by "
@@ -6427,6 +6441,8 @@ def fetch_all_settled_markets(
     use_cache: bool = True,
     prefilter: Callable[[dict], bool] | None = None,
     prefilter_tag: str | None = None,
+    *,
+    latest: bool = False,
 ) -> SettledCorpus:
     """
     Fetch all settled Kalshi markets from start_date onward, as a re-iterable corpus of dicts.
@@ -6451,8 +6467,11 @@ def fetch_all_settled_markets(
     because they cannot go stale: archive slices are only reused while their
     recorded cutoff matches the current one (a cutoff advance migrates
     markets between endpoints and invalidates them), and live slices cover
-    fully-elapsed UTC days whose settlements are immutable — the current
-    (frontier) day is always refetched.
+    fully-elapsed UTC days whose settlements are immutable. The current
+    (frontier) day is still filling, so it is never one of them: with
+    use_cache, the part of it the hourly data pull has saved is read from its
+    own file (open_day/) and the rest is downloaded; otherwise, and with no
+    usable file, all of it is.
 
     Assembly is STREAMED and the corpus is never held in memory (SS-1). A
     7-day window's past days held 18,061,549 fetched records of which
@@ -6503,7 +6522,8 @@ def fetch_all_settled_markets(
     exists it is validated by one full streaming walk (all or nothing: any
     decode error, truncation or meta mismatch is a WARNING and a miss), and
     then brought up to date (_up_to_date_corpus): served as it is, with ZERO
-    network calls, when it was assembled today (UTC); extended through today
+    network calls, when it was assembled today (UTC) and `latest` is not set;
+    extended through today
     when it is from an earlier day (_extend_assembled_cache: one
     /historical/cutoff read and the live endpoint's settled days from its
     frontier day onward); re-assembled in full when it cannot be extended
@@ -6562,9 +6582,13 @@ def fetch_all_settled_markets(
             part of the assembled cache's filename so a cache built under one
             predicate is never served to a caller expecting another. Required
             when prefilter is given, and forbidden otherwise.
+        latest (bool): Keyword-only. True (--latest-data) brings a cache
+            assembled earlier today up to the minute instead of serving it as
+            it is. If that fails, a WARNING says so and it is served as it is.
 
     Raises:
-        ValueError: If exactly one of prefilter / prefilter_tag is provided.
+        ValueError: If exactly one of prefilter / prefilter_tag is provided,
+            or latest is set without use_cache.
         OSError: If the live frontier cannot be spooled (e.g. a full disk) or
             the assembled cache cannot be written; nothing is published.
         SettledCorpusError: If a day slice (or the frontier spool) cannot be
@@ -6597,6 +6621,8 @@ def fetch_all_settled_markets(
             "prefilter and prefilter_tag must be provided together — the tag "
             "keys the assembled cache to the predicate that produced it"
         )
+    if latest and not use_cache:
+        raise ValueError("latest brings the assembled cache up to date, so it needs use_cache")
 
     # What runs that were stopped while saving left behind
     remove_old_temporary_files()
@@ -6639,7 +6665,8 @@ def fetch_all_settled_markets(
             if corpus is not None:
                 # Serve it, extend it, or rebuild (None)
                 decided = _up_to_date_corpus(corpus, hist_client, live_client, start_date,
-                                             prefilter, prefilter_tag, cache_meta, now)
+                                             prefilter, prefilter_tag, cache_meta, now,
+                                             latest=latest)
                 if decided is not None:
                     served, how = decided
                     if how != "extended":
@@ -6748,8 +6775,9 @@ def fetch_all_settled_markets(
     # fallback. Past days come back unfiltered; the frontier (and a fallback)
     # apply the prefilter as pages arrive and report what they dropped.
     now_ts = int(_utc_now().timestamp())
+    # A run told not to read the cache (--no-cache) downloads all of today
     live_records = _fetch_live_phase(live_client, live_min_ts, now_ts,
-                                     prefilter, tally=live_tally)
+                                     prefilter, tally=live_tally, use_open_day=use_cache)
     try:
         live_sources = ((live_records, None),)
         # Walk A, live half: same `seen` set, so a live record whose ticker the

@@ -266,7 +266,7 @@ class _Served:
         monkeypatch.setattr(historical, "_fetch_event_fee_override", lambda client, ticker: None)
 
     def fetch(self, hist_client, live_client, start_date, use_cache, *, prefilter,
-              prefilter_tag):
+              prefilter_tag, latest):
         """
         Serve the records the download filter keeps, as fresh copies.
 
@@ -277,12 +277,13 @@ class _Served:
             use_cache (bool): Unused.
             prefilter: The download filter, applied to each record.
             prefilter_tag (str): Recorded.
+            latest (bool): Recorded.
 
         Returns:
             list[dict] | historical.SettledCorpus: The kept records.
         """
         self.fetches.append({"start_date": start_date, "tag": prefilter_tag,
-                             "prefilter": prefilter})
+                             "prefilter": prefilter, "latest": latest})
         kept = [copy.deepcopy(m) for m in self._records if prefilter(m)]
         if self._after is not None:
             self._after()

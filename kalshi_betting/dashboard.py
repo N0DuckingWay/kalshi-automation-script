@@ -7374,7 +7374,7 @@ def _corpus_provenance_html(sweep: BacktestSweep | None) -> str:
     so a cached corpus is at most a few hours old, and this line says which
     it was: assembled by this run, extended through today by this run (with
     the full assembly it was extended from), served from a cache an earlier
-    run assembled the same UTC day, or served as an earlier day's cache that
+    run assembled the same UTC day, or served as an earlier version that
     could not be brought up to date (CorpusProvenance.stale: the cutoff read
     or the extension failed, and the log's WARNING says why).
 
@@ -7410,7 +7410,7 @@ def _corpus_provenance_html(sweep: BacktestSweep | None) -> str:
         assembled += (f" (extended day by day since a full assembly of "
                       f"{prov.full_assembly_at:%Y-%m-%d %H:%M} UTC)")
     if prov.stale:
-        source = ("served as an earlier day's cache: it could not be brought up to "
+        source = ("served as an earlier version: it could not be brought up to "
                   "date this run (see the log); --no-cache re-assembles it in full")
     elif prov.from_cache:
         source = ("served from an earlier run's cache, assembled earlier today; "
