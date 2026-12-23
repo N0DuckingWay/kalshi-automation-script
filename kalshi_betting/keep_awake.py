@@ -4,14 +4,14 @@ Author: Zachary Hoffman
 Last edited by: Claude
 
 Purpose:
-    Keeps the Mac awake while a backtest, or a rebuild of its results page,
-    runs. Either can take many hours, and a Mac that goes to sleep pauses it
-    until somebody wakes the machine.
+    Keeps the Mac awake while a backtest, a rebuild of its results page, or an
+    hourly data pull runs. The first two can take many hours and a pull a few
+    minutes, and a Mac that goes to sleep pauses them until it wakes.
 
 Dependencies:
-    Imports config.py (the command to start). Imported by backtest.py alone,
-    which calls it before anything is fetched. The live bot has its own
-    start of the same macOS command (main._keep_mac_awake), with fewer
+    Imports config.py (the command to start). Imported by backtest.py and
+    data_pull.py, which call it before anything is fetched. The live bot has
+    its own start of the same macOS command (main._keep_mac_awake), with fewer
     requests, and does not use this module.
 
 Notes:
@@ -43,7 +43,7 @@ def keep_mac_awake() -> Popen | None:
     command = [*BACKTEST_KEEP_AWAKE_COMMAND, "-w", str(os.getpid())]
     try:
         # A session of its own, so a Ctrl-C in the terminal reaches the
-        # backtest and not this command, which then ends with the backtest
+        # program and not this command, which then ends with the program
         process = Popen(command, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL,
                         close_fds=True, start_new_session=True)
     except OSError as exc:

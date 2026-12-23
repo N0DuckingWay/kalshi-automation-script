@@ -4438,6 +4438,35 @@ def _extend_kept(
         dest.extend(m for m in batch if keep(m))
 
 
+def save_finished_day(live_client, day_lo: int) -> int | None:
+    """
+    Save one finished UTC day's settled markets, unless they are saved already.
+
+    Called by the hourly data pull (data_pull.py), for days that ended hours
+    ago. The file is the one a backtest saves for itself, with the same
+    header, so a backtest uses it instead of downloading the day.
+
+    Args:
+        live_client: KalshiClient from build_prod_live_client().
+        day_lo (int): The day's first second, epoch seconds.
+
+    Returns:
+        int | None: How many markets were downloaded. None when a usable file
+            was there already, and nothing was asked for.
+
+    Raises:
+        _ShardedFetchUnsupported: If Kalshi's reply holds markets settled
+            outside the day; nothing is saved.
+        Exception: Whatever the download raises once its retries are spent.
+        OSError: If the file cannot be written.
+    """
+    header = _live_day_meta()
+    if _day_store_load(_day_store_path("live_days", day_lo), header, _discard_all) is not None:
+        return None
+    return _fetch_and_store_live_window(live_client, day_lo,
+                                        _FetchProgress("Finished day"), header)
+
+
 # ─── Today's settled markets so far: the open-day file ────────────────────────
 #
 # Today's markets keep settling, so a download of today is out of date an hour

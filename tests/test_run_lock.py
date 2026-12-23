@@ -11,7 +11,8 @@ Purpose:
     held() reports a holder without keeping the lock, fails closed when the
     file cannot be opened, and never makes a starting run give up; holder()
     reads the holder record whatever the file holds; LockHolder describes the
-    holder and measures its age; and a real process that holds the lock and
+    holder and measures its age; the data pull's lock is one of its own; and a
+    real process that holds the lock and
     is killed leaves it free.
 
 Dependencies:
@@ -176,6 +177,23 @@ class TestAcquire:
             os.close(fd)
         finally:
             release.join()
+
+
+class TestDataPullLock:
+    """acquire_data_pull(): the hourly data pull's own lock."""
+
+    def test_it_is_a_lock_of_its_own(self):
+        # A pull never stands in a live run's or the scheduler's way
+        pull = run_lock.acquire_data_pull()
+        try:
+            assert config.DATA_PULL_LOCK_FILE.exists()
+            assert run_lock.acquire_data_pull() is None
+            assert not run_lock.held() and not run_lock.scheduler_held()
+            for acquire in (run_lock.acquire, run_lock.acquire_scheduler):
+                os.close(acquire())
+        finally:
+            os.close(pull)
+        os.close(run_lock.acquire_data_pull())
 
 
 class TestHeld:
