@@ -2864,6 +2864,21 @@ LIVE_RUN_LOCK_POLL_SECONDS = 0.1
 # missing (not macOS), the run logs one WARNING and goes on.
 KEEP_AWAKE_COMMAND = ("/usr/bin/caffeinate", "-i")
 
+# The command a backtest, or a --dashboard-only rebuild, starts before it
+# fetches anything (keep_awake.py adds "-w" and the run's own process id, so
+# it ends with the run). It asks for more than a live run does, because a
+# backtest lasts hours, not minutes: -i holds off idle sleep, -m keeps the
+# disk from idling to sleep and -s holds off sleep of any other kind macOS
+# lets a program refuse, while the Mac is plugged in. A closed lid still puts
+# the Mac to sleep.
+BACKTEST_KEEP_AWAKE_COMMAND = ("/usr/bin/caffeinate", "-ims")
+
+# The free disk space, in GB (billions of bytes), below which a backtest or a
+# rebuild logs a WARNING as it starts. A results page with every menu took
+# 22 GB in December 2026, and the old page stays until the new one is ready,
+# so both are on the disk at once.
+BACKTEST_MIN_FREE_DISK_GB = 50
+
 # ── Live run result ───────────────────────────────────────────────────────────
 
 # The "format" key of the JSON record `main.py --result-file` writes when a

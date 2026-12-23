@@ -264,6 +264,11 @@ python3 -m kalshi_betting.main --mode dev --max-horizon-days 14
 # `fills=walked book (...)`; with none usable every trade fills at the top of the book,
 # in any size (`fills=top of book (no usable depth snapshot)`, and a red line on the page)
 python3 -m kalshi_betting.backtest --start-date 2024-01-01
+# Every run and rebuild keeps the Mac awake until it ends (macOS's caffeinate -ims,
+# keep_awake.py), started before anything is fetched. A closed lid still puts the Mac to
+# sleep: keep it open and plugged in. The log (kalshi_backtest.log) has a "Step:" line as
+# each step ends, with its time, the main process's peak memory so far and the free disk
+# space, and a WARNING at the start when under 50 GB is free (config.BACKTEST_MIN_FREE_DISK_GB)
 
 # The same from a $10k starting balance of your choosing (no balance read)
 python3 -m kalshi_betting.backtest --start-date 2024-01-01 --balance 10000

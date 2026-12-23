@@ -1888,6 +1888,38 @@ class TestDashboardHandoff:
         assert messages[opened + 1:] == [messages[opened + 1]]
 
 
+class TestKeepsTheMacAwake:
+    """A run, and a --dashboard-only rebuild, asks macOS to stay awake before it
+    makes any client or loads the saved run (keep_awake.keep_mac_awake), and logs
+    what each step cost."""
+
+    def test_a_run_asks_before_it_makes_a_client(self, cli, monkeypatch, caplog):
+        order = []
+        monkeypatch.setattr(backtest, "keep_mac_awake", lambda: order.append("awake"))
+        build = backtest.build_historical_client
+        monkeypatch.setattr(backtest, "build_historical_client",
+                            lambda: (order.append("client"), build())[1])
+        with caplog.at_level(logging.INFO):
+            _run(monkeypatch)
+        assert order == ["awake", "client"]
+        steps = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Step: ")]
+        assert [step.split(" took ")[0] for step in steps] == [
+            "Step: rebuilding the pair database", "Step: training the models",
+            "Step: fetching the data and simulating the backtest",
+            "Step: saving the run for a later rebuild",
+            "Step: building the results page, all steps", "Step: building the Data page",
+            "Step: building the Pairs page", "Step: building the Models page"]
+
+    def test_a_rebuild_asks_before_it_loads_the_saved_run(self, rebuild, monkeypatch):
+        order = []
+        monkeypatch.setattr(backtest, "keep_mac_awake", lambda: order.append("awake"))
+        load = backtest._load_saved_inputs
+        monkeypatch.setattr(backtest, "_load_saved_inputs",
+                            lambda path: (order.append("load"), load(path))[1])
+        _run(monkeypatch, "--dashboard-only")
+        assert order == ["awake", "load"]
+
+
 class TestDataPage:
     """After the backtest page, a run (and a --dashboard-only rebuild) builds the
     Data page from the run's sweep and listing, with at most config.EDA_MAX_WORKERS

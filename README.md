@@ -280,6 +280,7 @@ start_dashboard.sh  starts the dashboard and the defaults server
 | `dashboard.py`, `eda.py`, `pair_page.py`, `model_page.py`, `glossary.py` | The backtest, Data, Pairs and Models pages and their glossary |
 | `pair_db.py`, `pair_features.py`, `model_lab.py` | The pair database and model training |
 | `depth_model.py`, `market_details.py`, `treasury.py`, `memory_use.py` | The backtest's order-book depth model, market side data, T-bill rates for Sharpe, and memory logging |
+| `keep_awake.py`, `step_log.py` | Keep the Mac awake while a backtest runs, and log what each of its steps costs |
 
 [Architecture](docs/guide/architecture.md) has the dependency graph, the data flow diagrams and a
 full description of each module.
