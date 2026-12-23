@@ -441,7 +441,8 @@ Dependencies:
     Imports log_step (each step's time, peak memory and free disk space in
     the log) from step_log.py, and WorkerSlots (the worker processes the
     Rebalance, "Skip if closing within" and Sell menus are simulated in)
-    from parallel.py.
+    from parallel.py. Imports KeptWork (the folder that keeps finished cells,
+    for a build that stops to be taken up again) from resume.py.
     Imports PAGE_BACKTEST, terms_link_html and terms_section_html from
     glossary.py (the Terms link and section), BacktestSweep, BacktestTrade, CorpusProvenance (historical.py's,
     re-exported by backtester.py), IntervalCalibration, OutcomeLabelCoverage
@@ -836,7 +837,7 @@ import time
 import traceback
 from array import array
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -937,7 +938,8 @@ from .config import (
 )
 from .glossary import PAGE_BACKTEST, terms_link_html, terms_section_html
 from .historical import series_labels as _series_labels
-from .parallel import Job, WorkerError, WorkerSlots, save_whole
+from .parallel import DONE, Job, Outcome, WorkerError, WorkerSlots, save_whole
+from .resume import KEPT_PREFIX, KeptWork
 from .scanner import leg_sides
 from .step_log import duration_text, log_step
 from .treasury import SOURCE_CACHE, RiskFreeRates, day_numbers
@@ -14411,13 +14413,15 @@ class _ChunkVisitor:
             self.seen[key] = cid
         return self.seen[key]
 
-    def adopt(self, key: str, folder: Path) -> int:
+    def adopt(self, key: str, folder: Path, *, keep: bool = False) -> int:
         """
         The id of a chunk a worker process wrote, moving its file in when the page has no such list yet.
 
         Args:
             key (str): The list's key (_list_key).
             folder (Path): Where the worker wrote it (_key_file).
+            keep (bool): Keyword-only. Whether the worker's file also stays
+                where it is (_take_file). False (default) moves it.
 
         Returns:
             int: The chunk id: an existing one when the page already has an
@@ -14429,7 +14433,7 @@ class _ChunkVisitor:
         if key not in self.seen:
             cid = len(self.chunks)
             self.chunks.append(self.parking.adopt(cid, f"dash-chunk-{cid}",
-                                                  _key_file(folder, key)))
+                                                  _key_file(folder, key), keep=keep))
             if _gap_file(folder, key).exists():
                 self.mix_gaps.append(key)
             self.seen[key] = cid
@@ -14465,6 +14469,7 @@ def _build_filter_grid(
     risk_free: RiskFreeRates | None = None,
     parking: "_ChunkParking | None" = None,
     slots: WorkerSlots | None = None,
+    kept: KeptWork | None = None,
 ) -> tuple[_GridSource, _ChunkVisitor, _KdVisitor]:
     """
     Walk the page's grid once with the page's visitors.
@@ -14497,6 +14502,8 @@ def _build_filter_grid(
             processes. With more than one, and a parking folder for what they
             write, they simulate the Rebalance and "Skip if closing within"
             cells (_ViewWorkers). None (default) simulates every cell here.
+        kept (KeptWork | None): Keyword-only. Where those cells are kept as
+            they finish, in case the build stops. None (default) keeps none.
 
     Returns:
         tuple[_GridSource, _ChunkVisitor, _KdVisitor]: The grid
@@ -14514,7 +14521,7 @@ def _build_filter_grid(
     visitors = [chunks, kd] + ([] if explorer is None else [explorer])
     # Workers write files, so they need the parking folder; one worker is the
     # main process itself, which walks the cells as it reads them
-    views = (_ViewWorkers(slots, chunks)
+    views = (_ViewWorkers(slots, chunks, kept)
              if slots is not None and slots.usable and parking is not None else None)
     walked = _walk_grid(source, visitors, axis_end, views)
     return walked, chunks, kd
@@ -14900,6 +14907,32 @@ def _view_source(task: _ViewTask, setup: _ViewSetup, family) -> _GridSource:
         rebalance_sweeps={task.off: runs}, **_rebalance_readers(family, setup.caps))
 
 
+def _finished_cell(task: _ViewTask, steps: tuple[str, ...], known: frozenset) -> bool:
+    """
+    Whether an earlier build finished a cell and left everything the page needs of it.
+
+    Args:
+        task (_ViewTask): The cell.
+        steps (tuple[str, ...]): The steps it has.
+        known (frozenset): Keys of the lists the page already has.
+
+    Returns:
+        bool: True when every step's record can be read and every list it
+            names, but for the page's own, is there whole.
+    """
+    keys: list[str] = []
+    for step in steps:
+        try:
+            with _step_file(task, step).open("rb") as handle:
+                keys += pickle.load(handle).keys
+        except FileNotFoundError:
+            return False
+        except Exception:
+            # Damaged when the Mac stopped: the cell is simulated again
+            return False
+    return not _missing_lists(task.folder, (key for key in keys if key not in known))
+
+
 def _view_steps(source: _GridSource) -> tuple[str, ...]:
     """
     The steps a grid's Rebalance cells have, in order (_VIEW_STEPS).
@@ -14993,6 +15026,32 @@ def _with_ids(grid, ids: list):
     return [_with_ids(part, ids) for part in grid] if isinstance(grid, list) else ids[grid]
 
 
+def _kept_inputs(page) -> list:
+    """
+    What shapes a cell's results besides the run, the code and the cell's own place.
+
+    Two builds of one run differ here when they carry different menus (which
+    change the page's categories and the lists it already has) or read other
+    settings, and must then not share finished cells.
+
+    Args:
+        page: A _ViewSetup or _SellTask.
+
+    Returns:
+        list: The values, in a form json can write (KeptWork.job).
+    """
+    known = page.known if isinstance(page, _ViewSetup) else page.inline_keys
+    return [
+        [str(day) for day in page.axis], str(page.start_date), page.initial_balance,
+        sorted((key, repr(value)) for key, value in (page.series_categories or {}).items()),
+        sorted((repr(key), place) for key, place in page.cat_index.items()),
+        sorted((repr(key), place) for key, place in page.sub_index.items()),
+        None if page.risk_free is None else [repr(page.risk_free.auctions),
+                                             page.risk_free.source],
+        list(page.caps), sorted(known), repr(page.scheduled_run), page.hold_days,
+        getattr(page, "rebalance_wait", None), sorted(page.confirmed_fee_multipliers)]
+
+
 class _ViewWorkers:
     """
     The main process's side of the Rebalance and "Skip if closing within" cells simulated by workers.
@@ -15011,21 +15070,26 @@ class _ViewWorkers:
         has_close (bool): The same for the other "Skip if closing within" choices.
     """
 
-    def __init__(self, slots: WorkerSlots, chunker: _ChunkVisitor) -> None:
+    def __init__(self, slots: WorkerSlots, chunker: _ChunkVisitor,
+                 kept: KeptWork | None = None) -> None:
         """
         Prepare; nothing is written or started yet.
 
         Args:
             slots (WorkerSlots): The page's worker processes.
             chunker (_ChunkVisitor): The page's chunk visitor, with a parking folder.
+            kept (KeptWork | None): Where finished cells are kept in case the
+                build stops, and found by the next. None (default) keeps none.
         """
-        self.slots, self.chunker = slots, chunker
+        self.slots, self.chunker, self.kept = slots, chunker, kept
         self.has_rebalance = self.has_close = False
         self._jobs = 0
         self._job: Job | None = None
         self._folder: Path | None = None
         self._tasks: list[_ViewTask] = []
         self._outcomes: dict | None = None
+        # The names of the cells an earlier build finished
+        self._over: set[str] = set()
         # Per cell, the chunk id of each list its steps have named so far
         self._ids: dict[str, list[int]] = {}
 
@@ -15049,7 +15113,8 @@ class _ViewWorkers:
             cells += [(None, True, bi, ki) for bi, binds in enumerate(source.tier_binds)
                       if binds for ki in range(len(source.ks))]
         self.has_rebalance = self._hand_out(
-            "Rebalance", source, cells,
+            "Rebalance", source, cells, _view_steps(source),
+            [family.min_moves, family.maturity_days, family.wait_days],
             lambda _days, off, band: _rebalance_band(family, band, tier_floors=not off))
 
     def start_close(self, source: _GridSource) -> None:
@@ -15074,10 +15139,11 @@ class _ViewWorkers:
                 cells += [(days, True, bi, ki) for bi, binds in enumerate(source.tier_binds)
                           if binds for ki in range(len(source.ks))]
         self.has_close = self._hand_out(
-            '"Skip if closing within"', source, cells,
+            '"Skip if closing within"', source, cells, (_CLOSE_STEP,), [],
             lambda days, off, band: _close_band(family, days, band, tier_floors=not off))
 
-    def _hand_out(self, name: str, source: _GridSource, cells: list, narrow: Callable) -> bool:
+    def _hand_out(self, name: str, source: _GridSource, cells: list, steps: tuple[str, ...],
+                  choices: list, narrow: Callable) -> bool:
         """
         Save what a job's workers read, then start it.
 
@@ -15086,6 +15152,8 @@ class _ViewWorkers:
             source (_GridSource): The grid.
             cells (list): (choice or None, tier floors off, band index, k
                 index) of each cell, in the order the walk visits them.
+            steps (tuple[str, ...]): The steps each cell has.
+            choices (list): The menus' values that shape those steps.
             narrow (Callable): (choice, tier floors off, band) -> that
                 band's data alone.
 
@@ -15100,11 +15168,9 @@ class _ViewWorkers:
         chunker = self.chunker
         self._jobs += 1
         try:
-            folder = chunker.parking.make() / f"{_WORK_DIRNAME}-{self._jobs}"
-            self._folder = folder
-            folder.mkdir()
-            setup = _OnDisk(folder / "setup.pkl", "setup")
-            save_whole(setup.path, _ViewSetup(
+            # Made in any case: the lists the page shows are numbered in it
+            parked = chunker.parking.make()
+            shared = _ViewSetup(
                 axis=chunker.axis, start_date=chunker.start_date,
                 initial_balance=chunker.initial_balance,
                 series_categories=chunker.series_categories, cat_index=chunker.cat_index,
@@ -15113,20 +15179,34 @@ class _ViewWorkers:
                 known=frozenset(chunker.seen), scheduled_run=_backtester.SCHEDULED_RUN,
                 hold_days=_backtester.TAKE_PROFIT_HOLD_DAYS,
                 rebalance_wait=_backtester.REBALANCE_MIN_DAYS_SINCE_TRADE,
-                confirmed_fee_multipliers=_config.CONFIRMED_FEE_MULTIPLIERS))
+                confirmed_fee_multipliers=_config.CONFIRMED_FEE_MULTIPLIERS)
+            if self.kept is None:
+                self._folder = folder = parked / f"{_WORK_DIRNAME}-{self._jobs}"
+                folder.mkdir()
+            else:
+                folder = self.kept.job("close" if steps == (_CLOSE_STEP,) else "rebalance",
+                                       [*_kept_inputs(shared), list(source.bands),
+                                        list(source.ks), list(steps), choices])
+                # A cell that runs again finds its own lists there, and keeps them
+                _drop_damaged(folder)
+            setup = _OnDisk(folder / "setup.pkl", "setup")
+            save_whole(setup.path, shared)
             saved: dict = {}
-            tasks = []
+            tasks, over = [], set()
             for days, off, bi, ki in cells:
                 band = source.bands[bi]
                 which = f"{'' if days is None else f'close{days}-'}{'off' if off else 'on'}-{bi}"
-                if which not in saved:
-                    # One band's data at a time in memory, and in each worker
-                    saved[which] = _OnDisk(folder / f"band-{which}.pkl", "band")
-                    save_whole(saved[which].path, narrow(days, off, band))
-                tasks.append(_ViewTask(
+                file = _OnDisk(folder / f"band-{which}.pkl", "band")
+                task = _ViewTask(
                     name=f"cell-{which}-{ki}", days=days, off=off, band_index=bi, k_index=ki,
-                    band=band, k=source.ks[ki], family=saved[which], setup=setup,
-                    folder=folder))
+                    band=band, k=source.ks[ki], family=file, setup=setup, folder=folder)
+                tasks.append(task)
+                if self.kept is not None and _finished_cell(task, steps, shared.known):
+                    over.add(task.name)
+                elif which not in saved:
+                    # One band's data at a time in memory, and in each worker
+                    saved[which] = file
+                    save_whole(file.path, narrow(days, off, band))
         except OSError as error:
             raise _ChunkParkError(error) from error
         except Exception:
@@ -15136,10 +15216,15 @@ class _ViewWorkers:
             return False
         logging.info("Dashboard: %s: %d cells (one Tier floors setting, spread band and k "
                      "each) for %d worker process(es)", name, len(tasks), self.slots.count)
+        if over:
+            logging.info("Dashboard: %s: %d of them were finished by an earlier build that "
+                         "stopped, and are not simulated again", name, len(over))
         self._tasks, self._outcomes, self._ids = tasks, None, {}
-        self._job = self.slots.start(_run_view_task, tasks, label=_view_task_label, name=name,
+        self._over = over
+        todo = [task for task in tasks if task.name not in over]
+        self._job = self.slots.start(_run_view_task, todo, label=_view_task_label, name=name,
                                      spare=_spare_view_task,
-                                     finished=_CellProgress(name, len(tasks), _view_task_label))
+                                     finished=_CellProgress(name, len(todo), _view_task_label))
         return True
 
     def stop(self) -> None:
@@ -15223,10 +15308,9 @@ class _ViewWorkers:
             _ChunkParkError: As read().
         """
         if self._outcomes is None:
-            self._outcomes = dict(zip(
-                [task.name for task in self._tasks],
-                [outcome for _index, outcome in sorted(self.slots.finish(self._job).items())],
-                strict=True))
+            self._outcomes = {name: Outcome(DONE, result=_ViewResult()) for name in self._over}
+            for index, outcome in self.slots.finish(self._job).items():
+                self._outcomes[self._job.tasks[index].name] = outcome
         for outcome in self._outcomes.values():
             if outcome.result is not None and outcome.result.disk is not None:
                 raise _ChunkParkError(OSError(*outcome.result.disk))
@@ -15247,7 +15331,8 @@ class _ViewWorkers:
                 with _step_file(task, step).open("rb") as handle:
                     record = pickle.load(handle)
                 ids = self._ids.setdefault(task.name, [])
-                ids += [self.chunker.adopt(key, task.folder) for key in record.keys]
+                ids += [self.chunker.adopt(key, task.folder, keep=self.kept is not None)
+                        for key in record.keys]
                 grid_of(task)[task.band_index][task.k_index] = _with_ids(record.grid, ids)
         except OSError as error:
             raise _ChunkParkError(error) from error
@@ -15429,6 +15514,9 @@ class _SellTask:
         install (bool): Whether the task runs in a worker process of its own,
             which then installs those three bindings first (a spawned process
             imports backtester afresh, from config). False in the parent.
+        record (Path | None): Where the task saves its result once finished,
+            for a build that stops to be taken up again. None (default) for
+            nowhere.
     """
     index: int
     band_index: int
@@ -15450,6 +15538,7 @@ class _SellTask:
     hold_days: int
     confirmed_fee_multipliers: frozenset = frozenset({1.0})
     install: bool = False
+    record: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -15666,6 +15755,92 @@ def _chunk_file(out_dir: Path, chunk_id: int) -> Path:
     return out_dir / f"chunk-{chunk_id}.js"
 
 
+def _take_file(file: Path, target: Path, *, keep: bool) -> None:
+    """
+    Give a finished file its place in the build, replacing what is there.
+
+    Args:
+        file (Path): The file.
+        target (Path): Its new name, on the same filesystem.
+        keep (bool): Keyword-only. Whether it also stays under its own name,
+            for a build that stops to be taken up again: a second name for
+            the same file, which takes no more disk, or a copy where the
+            filesystem has no such names. False moves it.
+
+    Raises:
+        OSError: If it cannot be moved, linked or copied.
+    """
+    if not keep:
+        os.replace(file, target)
+        return
+    target.unlink(missing_ok=True)
+    try:
+        os.link(file, target)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        shutil.copyfile(file, target)
+
+
+def _whole_chunk_file(file: Path) -> bool:
+    """
+    Whether a chunk file is there from its first byte to its last.
+
+    A Mac that lost power can leave a file it had just written empty or cut
+    short, though it was written whole.
+
+    Args:
+        file (Path): The file.
+
+    Returns:
+        bool: Whether it begins and ends as every chunk file does.
+    """
+    head, tail = _CHUNK_FILE_HEAD.encode(), _CHUNK_FILE_TAIL.encode()
+    try:
+        with file.open("rb") as handle:
+            if handle.read(len(head)) != head:
+                return False
+            handle.seek(-len(tail), os.SEEK_END)
+            return handle.read() == tail
+    except OSError:
+        return False
+
+
+def _drop_damaged(folder: Path) -> None:
+    """
+    Delete every list file in a folder of kept work that is not there whole.
+
+    A task never writes a list whose file exists, so one damaged when the Mac
+    stopped would otherwise stay damaged when its task runs again. Only each
+    file's first and last bytes are read.
+
+    Args:
+        folder (Path): The folder (resume.KeptWork.job).
+    """
+    for file in folder.glob("*.js"):
+        if not _whole_chunk_file(file):
+            file.unlink(missing_ok=True)
+
+
+def _missing_lists(folder: Path, keys: Iterable[str]) -> bool:
+    """
+    Whether a finished cell's lists are not all there, deleting any that is damaged.
+
+    Args:
+        folder (Path): Where the lists' files are.
+        keys (Iterable[str]): Their keys.
+
+    Returns:
+        bool: True when at least one must be written again. A damaged file
+            is deleted, or the worker would take it for finished.
+    """
+    bad = [_key_file(folder, key) for key in keys
+           if not _whole_chunk_file(_key_file(folder, key))]
+    for file in bad:
+        file.unlink(missing_ok=True)
+    return bool(bad)
+
+
 def _write_keyed_chunk(page, folder: Path, key: str, k: float, listed: list,
                        curve: pd.DataFrame) -> None:
     """
@@ -15812,8 +15987,30 @@ def _run_sell_task(task: _SellTask) -> _SellResult:
             by_cap = cut = listed = cell = point = None
         for ci, row in cell_rows.items():
             rows[(ki, ci)] = row
-    return _SellResult(task.index, tuple(keys), rows, tuple(written), stats["simulated"],
-                       stats["reused"], stats["same"], stats["pruned"])
+    result = _SellResult(task.index, tuple(keys), rows, tuple(written), stats["simulated"],
+                         stats["reused"], stats["same"], stats["pruned"])
+    if task.record is not None:
+        save_whole(task.record, result)
+    return result
+
+
+def _finished_sell_task(task: _SellTask) -> _SellResult | None:
+    """
+    The result an earlier build saved for a Sell task, if all of it is still there.
+
+    Args:
+        task (_SellTask): The task; its record is not None.
+
+    Returns:
+        _SellResult | None: The result. Returns None when there is none, or
+            it or a list it names is damaged: the task then runs again.
+    """
+    try:
+        with task.record.open("rb") as handle:
+            result = pickle.load(handle)
+    except Exception:
+        return None
+    return None if _missing_lists(task.out_dir, result.written) else result
 
 
 def _sell_tasks(walked: _GridSource, chunker: "_ChunkVisitor", *, start_date: date,
@@ -15939,7 +16136,8 @@ def _save_sell_data(tasks: list[_SellTask], folder: Path) -> list[_SellTask]:
                        "band", task.family)) for task in tasks]
 
 
-def _run_sell_tasks(tasks: list[_SellTask], slots: WorkerSlots) -> dict[int, _SellResult]:
+def _run_sell_tasks(tasks: list[_SellTask], slots: WorkerSlots, *,
+                    finished: dict[int, _SellResult] | None = None) -> dict[int, _SellResult]:
     """
     Run the Sell select's tasks, in the main process or across worker processes.
 
@@ -15951,6 +16149,9 @@ def _run_sell_tasks(tasks: list[_SellTask], slots: WorkerSlots) -> dict[int, _Se
         tasks (list[_SellTask]): The tasks.
         slots (WorkerSlots): The page's worker processes; with a count of 1
             every task runs here, in order.
+        finished (dict | None): Keyword-only. Task index -> the result an
+            earlier build saved, for tasks not to run again. None (default)
+            for none.
 
     Returns:
         dict[int, _SellResult]: Task index -> its result, for the tasks that
@@ -15973,11 +16174,13 @@ def _run_sell_tasks(tasks: list[_SellTask], slots: WorkerSlots) -> dict[int, _Se
     # Read before the families go to files
     bands = {task.band_index: (task.family.bands or task.family.off_bands)[0]
              for task in tasks}
+    results = dict(finished or {})
+    tasks = [task for task in tasks if task.index not in results]
     work = tasks[0].out_dir / _WORK_DIRNAME if tasks and slots.usable else None
     job = None
     try:
         if work is not None:
-            work.mkdir()
+            work.mkdir(exist_ok=True)
             tasks = _save_sell_data(tasks, work)
         job = slots.start(_run_sell_task, tasks, label=where, name="Sell select",
                           finished=_CellProgress("Sell select", len(tasks), where))
@@ -15990,15 +16193,14 @@ def _run_sell_tasks(tasks: list[_SellTask], slots: WorkerSlots) -> dict[int, _Se
         _LOADED.clear()
         if work is not None:
             shutil.rmtree(work, ignore_errors=True)
-    results: dict[int, _SellResult] = {}
     failures = 0
-    for index, outcome in sorted(outcomes.items()):
+    for place, outcome in sorted(outcomes.items()):
         if outcome.error is None:
-            results[index] = outcome.result
+            results[tasks[place].index] = outcome.result
             continue
         failures += 1
         logging.warning("The Sell select's simulations at %s failed; selling is not shown "
-                        "at that band", where(tasks[index]),
+                        "at that band", where(tasks[place]),
                         exc_info=outcome.error if failures == 1 else None)
     return results
 
@@ -16013,6 +16215,7 @@ def _build_sell_grid(
     risk_free: RiskFreeRates | None,
     folder: Path,
     slots: WorkerSlots | None = None,
+    kept: KeptWork | None = None,
 ) -> _SellGrid:
     """
     Build the Sell view: every (sell level, minimum of days) of every cell the page shows.
@@ -16043,6 +16246,9 @@ def _build_sell_grid(
         folder (Path): The build's folder of chunk files (it exists).
         slots (WorkerSlots | None): Keyword-only. The page's worker
             processes. None (default) runs every task in the main process.
+        kept (KeptWork | None): Keyword-only. Where finished tasks are kept
+            in case the build stops, and found by the next. None (default)
+            keeps none.
 
     Returns:
         _SellGrid: The blocks and their index (index None when no task
@@ -16058,7 +16264,27 @@ def _build_sell_grid(
     logging.info("Dashboard: simulating the Sell select: %d sell levels x %d minimum-days "
                  "option(s) at %d band x k x Tier floors cell(s), in %d worker process(es)",
                  len(sell.levels), len(sell.min_days), len(tasks), slots.count)
-    results = _run_sell_tasks(tasks, slots)
+    # Where the tasks write: straight into the build's folder, or where a
+    # later build of this run would find it
+    work, finished = folder, {}
+    if kept is not None and tasks:
+        work = kept.job("sell", [*_kept_inputs(tasks[0]), list(walked.bands), list(walked.ks),
+                                 list(sell.levels), list(sell.min_days),
+                                 [[task.band_index, task.tier_floors, sorted(task.cells)]
+                                  for task in tasks]])
+        tasks = [dataclasses.replace(task, out_dir=work, record=work / f"task-{task.index}.pkl")
+                 for task in tasks]
+        # A task that runs again finds its own lists there, and keeps them
+        _drop_damaged(work)
+        for task in tasks:
+            result = _finished_sell_task(task)
+            if result is not None:
+                finished[task.index] = result
+        if finished:
+            logging.info("Dashboard: Sell select: %d of %d cells were finished by an earlier "
+                         "build that stopped, and are not simulated again", len(finished),
+                         len(tasks))
+    results = _run_sell_tasks(tasks, slots, finished=finished)
     # A band is shown with every one of its ks or not at all: one that failed
     # takes the band's others with it
     lost = {(task.tier_floors, task.band_index) for task in tasks if task.index not in results}
@@ -16071,8 +16297,9 @@ def _build_sell_grid(
     for index in sorted(results):
         for key in results[index].written:
             if key not in ids:
-                os.replace(_key_file(folder, key), _chunk_file(folder, next_id))
-                mix_gaps += _gap_file(folder, key).exists()
+                _take_file(_key_file(work, key), _chunk_file(folder, next_id),
+                           keep=kept is not None)
+                mix_gaps += _gap_file(work, key).exists()
                 ids[key] = next_id
                 next_id += 1
     # A failed task's files, and any write it left half-done
@@ -16406,23 +16633,25 @@ class _ChunkParking:
             raise _ChunkParkError(error) from error
         return self.folder
 
-    def adopt(self, chunk_id: int, element_id: str, file: Path) -> _ParkedChunk:
+    def adopt(self, chunk_id: int, element_id: str, file: Path, *, keep: bool = False
+              ) -> _ParkedChunk:
         """
-        Take in a chunk file a worker process wrote, by a rename, as park() would have written it.
+        Take in a chunk file a worker process wrote, as park() would have written it.
 
         Args:
             chunk_id (int): The chunk's id (past the page's own).
             element_id (str): Its <script> element's id.
-            file (Path): The file, inside the parking folder.
+            file (Path): The file, on the parking folder's filesystem.
+            keep (bool): Keyword-only. As for _take_file.
 
         Returns:
             _ParkedChunk: What memory keeps in the chunk's place.
 
         Raises:
-            OSError: If the rename fails.
+            OSError: If it cannot be moved.
         """
         size = file.stat().st_size
-        os.replace(file, _chunk_file(self.folder, chunk_id))
+        _take_file(file, _chunk_file(self.folder, chunk_id), keep=keep)
         return _ParkedChunk(element_id=element_id, size=size)
 
     def park(self, chunk_id: int, element_id: str, element: str) -> _ParkedChunk:
@@ -16602,7 +16831,8 @@ def _remove_old_builds(root: Path, keep: str | None) -> None:
     its page now. A parking folder (_ChunkParking: another build's chunks,
     waiting on disk while its walk packs them) is never a build folder: it is
     deleted only once its build is over (_parking_abandoned: its process is
-    gone), whatever its mark's age. Never raises: it runs after the new page
+    gone), whatever its mark's age. Nor is a folder of finished cells
+    (resume.py), which only resume.py deletes. Never raises: it runs after the new page
     is in place, so a folder it cannot list, read or delete is a WARNING
     (the next build tries again), and one whose mark it cannot read is kept.
 
@@ -16620,7 +16850,7 @@ def _remove_old_builds(root: Path, keep: str | None) -> None:
         return
     for child in children:
         try:
-            if not child.is_dir() or child.name == keep:
+            if not child.is_dir() or child.name == keep or child.name.startswith(KEPT_PREFIX):
                 continue
             if child.name.startswith(_PARKING_PREFIX):
                 if _parking_abandoned(child, now):
@@ -23526,6 +23756,7 @@ def generate_dashboard(
     balance_source: str | None = None,
     period_end: date | None = None,
     remove_stale_k_table: bool = False,
+    kept: KeptWork | None = None,
 ) -> Path:
     """
     Assemble the dashboard's sections (nine, or ten with a per-category k table) into an HTML file, with a folder of chunk files beside it.
@@ -23744,6 +23975,11 @@ def generate_dashboard(
             --dashboard-only rebuild passes False, so a rebuild never removes
             one. False (default) never removes it. A sweep that holds the
             four runs writes its table whatever this says.
+        kept (KeptWork | None): Where the worker processes' finished cells
+            are kept (resume.open_kept), so that a build that stops can be
+            taken up again; what an earlier build left there is not
+            simulated again. Deleted once a page that holds them is in
+            place. Not used with one worker. None (default) keeps nothing.
 
     Returns:
         Path: Absolute path to the HTML file written,
@@ -23878,6 +24114,9 @@ def generate_dashboard(
     # The worker processes of the Rebalance, "Skip if closing within" and Sell
     # simulations, one after another; none starts before it has work
     slots = WorkerSlots(workers)
+    if not slots.usable:
+        # The main process walks its cells one after another and keeps none
+        kept = None
     try:
         source = _grid_source(sweep, trades, equity_df, k_used)
         explorer_visitor = (_new_explorer_visitor(source, sweep, risk_free=risk_free)
@@ -23887,7 +24126,7 @@ def generate_dashboard(
         source, chunker, kd_visitor = _build_filter_grid(
             source, trades, equity_df, k_used, start_date, initial_balance, series_categories,
             pooled_k=_pooled_k(sweep), explorer=explorer_visitor, risk_free=risk_free,
-            parking=parking, slots=slots)
+            parking=parking, slots=slots, kept=kept)
         walked = source
         if explores:
             explorer_data = None if explorer_visitor is None else explorer_visitor.payload()
@@ -23956,7 +24195,8 @@ def generate_dashboard(
                             source, chunker, start_date=start_date,
                             initial_balance=initial_balance,
                             series_categories=series_categories,
-                            risk_free=risk_free, folder=build_folder, slots=slots)
+                            risk_free=risk_free, folder=build_folder, slots=slots,
+                            kept=kept)
                 except Exception:
                     logging.warning("The Sell select could not be built; it stays disabled",
                                     exc_info=True)
@@ -24068,8 +24308,11 @@ def generate_dashboard(
         chunks = []
         sell_blocks = []
     except BaseException:
-        # Interrupted (Ctrl-C): nothing of the parked chunks is left
+        # Interrupted (Ctrl-C): nothing of the parked chunks is left, nor the
+        # folder made for this build, which no page names
         parking.remove()
+        if build_folder is not None:
+            shutil.rmtree(build_folder, ignore_errors=True)
         raise
     finally:
         slots.close()
@@ -24292,6 +24535,10 @@ def generate_dashboard(
     # The names the page's Exclude menus list, for the Trading tab's own menus
     # (a page whose bar could not be built lists none, and leaves no file)
     _write_filter_names(out_path, filter_data)
+    if kept is not None and filter_data is not None:
+        # The page holds it all; one without its bar holds none of it, and
+        # another try may still use it
+        kept.published()
     # The per-category k table the page's section shows, beside it, when the
     # run ran the option's four runs; else an earlier run's file is removed
     # only when the caller asks (a full run), never on a rebuild

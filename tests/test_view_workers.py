@@ -7,10 +7,11 @@ Purpose:
     Tests that the results page is the same, byte for byte, whether its
     Rebalance, "Skip if closing within" and Sell menus are simulated in the
     main process or in worker processes, and that a simulation or a worker
-    that fails costs the same views either way.
+    that fails costs the same views either way. Also that a build that
+    stopped is taken up again and ends in the same page.
 
 Dependencies:
-    dashboard.py, parallel.py and backtester.py; the trades that settle,
+    dashboard.py, parallel.py, resume.py and backtester.py; the trades that settle,
     are added to and are trimmed come from tests/test_backtester.py.
 
 Notes:
@@ -28,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from kalshi_betting import backtester, config, dashboard, parallel
+from kalshi_betting import backtester, config, dashboard, parallel, resume
 from kalshi_betting.backtester import BacktestSweep
 
 from . import dashboard_chunks_golden as golden
@@ -240,7 +241,7 @@ def _page(folder: Path, sweep: BacktestSweep, workers: int) -> dict:
     return golden.digest(_build(folder, sweep, workers))
 
 
-def _build(folder: Path, sweep: BacktestSweep, workers: int) -> Path:
+def _build(folder: Path, sweep: BacktestSweep, workers: int, kept=None) -> Path:
     """
     Build a whole page offline, under names that do not depend on the time.
 
@@ -248,11 +249,12 @@ def _build(folder: Path, sweep: BacktestSweep, workers: int) -> Path:
         folder (Path): As _page.
         sweep (BacktestSweep): As _page.
         workers (int): As _page.
+        kept (KeptWork | None): generate_dashboard's kept.
 
     Returns:
         Path: The page.
     """
-    folder.mkdir()
+    folder.mkdir(exist_ok=True)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(backtester, "datetime", golden._CapturedClock)
         mp.setattr(dashboard, "PROJECT_ROOT", folder)
@@ -262,7 +264,7 @@ def _build(folder: Path, sweep: BacktestSweep, workers: int) -> Path:
                    lambda page: (new := made(page)).rename(new.with_name(golden.BUILD_NAME)))
         return dashboard.generate_dashboard(
             sweep.primary.trades, sweep.primary.equity_df, _START, 10_000.0, sweep=sweep,
-            workers=workers, period_end=golden.PERIOD_END)
+            workers=workers, period_end=golden.PERIOD_END, kept=kept)
 
 
 @pytest.fixture(autouse=True)
@@ -442,6 +444,111 @@ class TestFailures:
         monkeypatch.setattr(dashboard._ViewWorkers, "read", unbuilt)
         built = _build(tmp_path / "page", _sweep(), 2)
         assert 'id="dash-data"' not in built.read_text(encoding="utf-8")
+
+
+class TestTakenUpAgain:
+    """A build that stopped is taken up where it was, and ends in the same page."""
+
+    _ALL_FAIL = {"rebalance": {"bad": "rebalance"}, "close": {"bad": 0}, "sell": {}}
+
+    @staticmethod
+    def _open(folder: Path):
+        """The folder of kept work of a run saved in `folder`."""
+        folder.mkdir(exist_ok=True)
+        saved = folder / "saved"
+        saved.write_text("a run", encoding="utf-8")
+        kept = resume.open_kept(folder, saved)
+        saved.unlink()
+        return kept
+
+    def _stopped(self, folder: Path, monkeypatch, cells: int | None) -> None:
+        """
+        Build a page and press Ctrl-C.
+
+        Args:
+            folder (Path): Where.
+            monkeypatch: The test's.
+            cells (int | None): After how many finished cells, or None for
+                just before the page is published.
+        """
+        ended = []
+        with monkeypatch.context() as mp:
+            if cells is None:
+                def publish(*_args):
+                    raise KeyboardInterrupt
+                mp.setattr(dashboard, "_publish_page", publish)
+            else:
+                real = dashboard._CellProgress.__call__
+
+                def count(self, task, outcome):
+                    real(self, task, outcome)
+                    ended.append(task)
+                    if len(ended) == cells:
+                        raise KeyboardInterrupt
+                mp.setattr(dashboard._CellProgress, "__call__", count)
+            kept = self._open(folder)
+            with pytest.raises(KeyboardInterrupt):
+                _build(folder, _sweep(), 2, kept)
+            kept.close()
+        assert multiprocessing.active_children() == []
+        # The kept work is all that is left
+        root = folder / config.DASHBOARD_FILES_DIRNAME
+        assert [path.name for path in root.iterdir() if path.is_dir()] == [kept.folder.name]
+
+    # Rebalance has 8 cells, "Skip if closing within" 16 and Sell 8
+    @pytest.mark.parametrize("cells", [3, 13, 27])
+    def test_a_build_stopped_halfway_ends_in_the_same_page(self, tmp_path, monkeypatch,
+                                                           plain, caplog, cells):
+        folder = tmp_path / "page"
+        self._stopped(folder, monkeypatch, cells)
+        with caplog.at_level(logging.INFO):
+            built = _build(folder, _sweep(), 2, self._open(folder))
+        assert golden.digest(built) == plain
+        assert "were finished by an earlier build that stopped" in caplog.text
+        assert _warnings(caplog) == []
+
+    def test_nothing_finished_is_simulated_again(self, tmp_path, monkeypatch, plain, caplog):
+        folder = tmp_path / "page"
+        self._stopped(folder, monkeypatch, None)
+        # Every family now fails wherever it is simulated
+        built = _build(folder, _sweep(**self._ALL_FAIL), 2, self._open(folder))
+        assert golden.digest(built) == plain and _warnings(caplog) == []
+        # The page holds it all, so nothing is kept any more
+        root = folder / config.DASHBOARD_FILES_DIRNAME
+        assert not [path for path in root.iterdir() if path.name.startswith(resume.KEPT_PREFIX)]
+
+    def test_what_a_power_cut_damaged_is_simulated_again(self, tmp_path, monkeypatch, plain,
+                                                         caplog):
+        folder = tmp_path / "page"
+        self._stopped(folder, monkeypatch, None)
+        kept = self._open(folder)
+        for job in kept.folder.iterdir():
+            if job.is_dir():
+                lists = sorted(job.glob("*.js"))
+                lists[0].write_bytes(b"")
+                lists[1].write_bytes(lists[1].read_bytes()[:-3])
+                sorted(job.glob("*cell-*.pkl") if "sell" not in job.name
+                       else job.glob("task-*.pkl"))[-1].write_bytes(b"")
+        assert golden.digest(_build(folder, _sweep(), 2, kept)) == plain
+        assert _warnings(caplog) == []
+
+    def test_a_page_with_other_menus_starts_its_own(self, tmp_path, monkeypatch, caplog):
+        folder = tmp_path / "page"
+        self._stopped(folder, monkeypatch, None)
+        sweep = _sweep()
+        fewer = dataclasses.replace(sweep, rebalance_sweep=dataclasses.replace(
+            sweep.rebalance_sweep, wait_days=()))
+        one = _page(tmp_path / "one", fewer, 1)
+        assert golden.digest(_build(folder, fewer, 2, self._open(folder))) == one
+        assert _warnings(caplog) == []
+
+    def test_one_worker_keeps_nothing(self, tmp_path, plain):
+        folder = tmp_path / "page"
+        kept = self._open(folder)
+        built = _build(folder, _sweep(), 1, kept)
+        assert not [path for path in kept.folder.iterdir() if path.is_dir()]
+        kept.published()
+        assert golden.digest(built)["files"].keys() - {".lock"} == plain["files"].keys() - {".lock"}
 
 
 class TestOneTask:

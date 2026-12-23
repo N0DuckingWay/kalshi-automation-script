@@ -3694,21 +3694,41 @@ class TestTheFullRunSavesItsDashboardInputs:
 
 class TestDashboardOnly:
     """--dashboard-only rebuilds the page from the saved inputs: no fetch and
-    no Kalshi request, the T-bill yields read again, generate_dashboard called
-    with the run's own arguments and this command's --workers."""
+    no Kalshi request, the T-bill yields read again (or taken from the folder
+    of finished cells the run kept), generate_dashboard called with the run's
+    own arguments and this command's --workers."""
+
+    def test_no_resume_keeps_nothing_and_reads_the_rates_again(self, rebuild, monkeypatch):
+        rebuild["full_dashboard"][1]["kept"].close()
+        _run(monkeypatch, "--dashboard-only", "--workers", "3", "--no-resume")
+        _args, kwargs = rebuild["dashboard"]
+        assert kwargs["kept"] is None
+        assert kwargs["risk_free"] is rebuild["risk_free"]
+
+    def test_one_worker_keeps_nothing(self, rebuild, monkeypatch):
+        rebuild["full_dashboard"][1]["kept"].close()
+        _run(monkeypatch, "--dashboard-only", "--workers", "1")
+        assert rebuild["dashboard"][1]["kept"] is None
 
     def test_it_hands_generate_dashboard_what_the_run_did(self, rebuild, monkeypatch):
+        # The full run's process would have ended, and with it its hold on
+        # the folder of finished cells
+        rebuild["full_dashboard"][1]["kept"].close()
         _run(monkeypatch, "--dashboard-only", "--workers", "3")
         args, kwargs = rebuild["dashboard"]
         full_args, full_kwargs = rebuild["full_dashboard"]
+        # The rebuild takes up the same run's finished cells
+        assert kwargs["kept"].folder == full_kwargs["kept"].folder
         assert args[2:] == full_args[2:]
         pd.testing.assert_frame_equal(args[1], full_args[1])
         assert args[0] is kwargs["sweep"].primary.trades
         assert set(kwargs) == set(full_kwargs)
-        for key in set(kwargs) - {"sweep", "risk_free", "workers", "remove_stale_k_table"}:
+        for key in set(kwargs) - {"sweep", "risk_free", "workers", "remove_stale_k_table",
+                                  "kept"}:
             assert kwargs[key] == full_kwargs[key], key
         assert kwargs["sweep"].primary.k == full_kwargs["sweep"].primary.k
-        assert kwargs["risk_free"] is rebuild["risk_free"]
+        # The rates the full run kept with its finished cells, not a new read
+        assert kwargs["risk_free"] == rebuild["risk_free"]
         assert kwargs["workers"] == 3
         # A full run may remove an earlier run's per-category k table file;
         # a rebuild never does
@@ -3921,7 +3941,7 @@ class TestDashboardOnly:
         # never quietly ignores it
         dests = {a.dest for a in backtest._build_parser()._actions} - {"help"}
         run_only = {dest for dest, _ in backtest._RUN_ONLY_FLAGS}
-        rebuild = {"dashboard_only", "accept_changed_simulator", "workers",
+        rebuild = {"dashboard_only", "accept_changed_simulator", "workers", "no_resume",
                    "no_cap_sweep", "no_sell_sweep", "no_rebalance_sweep", "no_move_sweep",
                    "no_maturity_sweep", "no_wait_sweep", "no_close_sweep", "no_category_k_sweep",
                    "no_eda", "no_pair_page", "no_model_page"}
