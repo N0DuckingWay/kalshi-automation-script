@@ -48,8 +48,7 @@ Dependencies:
     live_portfolio.py too). load_series_categories() is called by
     backtest.py, eda.py, main.py and live_dashboard.py,
     load_series_fee_multipliers() (each series' fee multiplier from the same
-    cached listing; carried, not yet used for a fee) by backtest.py,
-    backtester.py and main.py, series_labels()
+    cached listing) by backtest.py, backtester.py and main.py, series_labels()
     by dashboard.py, eda.py, main.py and live_portfolio.py, listed_category()
     (the category per-category k files a pair by, with no ticker-prefix
     guess) by main.py, seller.py and backtester.py (its k-hat observations

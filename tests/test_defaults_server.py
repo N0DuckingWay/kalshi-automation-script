@@ -4070,10 +4070,11 @@ class TestRefusedFile:
         app = _app(start_process=_Starter())
         form = _page_form(app, _query(k="0.75"))
         trade = _home_form(app)
+        start = TestScheduler._fields(_get(app, "/scheduler").body)
         config.LIVE_DEFAULTS_FILE.write_bytes(data)
         for response in (_get(app, "/confirm?" + _query()), _post(app, form),
                          _get(app, "/confirm"), _get(app, "/saved"), _get(app, "/scheduler"),
-                         _post(app, trade)):
+                         _post(app, trade), _post(app, start, target="/scheduler")):
             assert response.status == 409
             assert "The saved live defaults are refused" in response.body
             assert str(config.LIVE_DEFAULTS_FILE.absolute()) in response.body

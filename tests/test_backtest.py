@@ -305,7 +305,7 @@ def cli(monkeypatch, tmp_path):
     calls["series_categories"] = {"KXTEST": ("Sports", ("Basketball",))}
     monkeypatch.setattr(backtest, "load_series_categories",
                         lambda client: calls["series_categories"])
-    # ... and for the series fee multipliers (carried by the sweep, unused)
+    # ... and for the series fee multipliers
     calls["fee_multipliers"] = {"KXTEST": 0.5}
     monkeypatch.setattr(backtest, "load_series_fee_multipliers",
                         lambda: calls["fee_multipliers"])

@@ -20135,7 +20135,7 @@ def run_backtest(
         fee_multipliers (dict | None): Keyword-only. series ticker -> fee
             multiplier, handed through _prepare_entries() to
             _prepare_candidates(); None (default) reads the cached copy
-            there. Carried only; no fee reads it yet.
+            there.
         scheduled_close (bool | None): Keyword-only. Whether to read each
             market's scheduled close where a live run reads its close, handed
             straight to _prepare_candidates(); None (default) resolves

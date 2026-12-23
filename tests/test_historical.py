@@ -3553,7 +3553,6 @@ class TestEventTitleAccumulatorBound:
             return real_read_text(self, *args, **kwargs)
 
         monkeypatch.setattr(Path, "read_text", read_text)
-        return lambda: monkeypatch.setattr(Path, "read_text", real_read_text)
 
     def test_a_v2_file_that_cannot_be_read_is_not_overwritten(
         self, isolated_cache, monkeypatch, caplog,
@@ -3566,11 +3565,29 @@ class TestEventTitleAccumulatorBound:
         client = _make_client_with_event_pages(
             non_mve_pages=[[("L1", "Listed Title")]], mve_pages=[])
         _patch_single_event_lookups(monkeypatch)
-        with caplog.at_level(logging.WARNING):
+        with caplog.at_level(logging.INFO):
             result = historical._load_or_build_event_titles(client, {"D1", "L1"})
         assert result == {"D1": "", "L1": "Listed Title"}
         assert isolated_cache.read_bytes() == before
         assert "the next run reads it again" in caplog.text
+        # The summary line says so too, rather than reading as a file kept up to date
+        assert "(NOT written: the file could not be read" in caplog.text
+
+    def test_a_damaged_file_is_replaced_even_when_this_run_answers_nothing(
+        self, isolated_cache, monkeypatch, caplog,
+    ):
+        # Every ticker asked for is put off by the lookup cap, so there is
+        # nothing to store; the damaged file must still go, or every later run
+        # would find it damaged again.
+        monkeypatch.setattr(historical, "EVENT_TITLE_FALLBACK_MAX_LOOKUPS", 0)
+        isolated_cache.write_text('{"E1": "Half A Titl')
+        lookups = _patch_single_event_lookups(monkeypatch)
+        client = _make_client_with_event_pages(non_mve_pages=[], mve_pages=[])
+        with caplog.at_level(logging.WARNING):
+            assert historical._load_or_build_event_titles(client, {"E1"}) == {"E1": ""}
+        assert lookups.call_count == 0
+        assert "Corrupt JSON cache" in caplog.text
+        assert json.loads(isolated_cache.read_text()) == {}
 
     def test_repeated_no_cache_runs_advance_through_the_deferred_tail(
         self, isolated_cache, monkeypatch, caplog,

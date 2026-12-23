@@ -80,8 +80,7 @@ Dependencies:
     listing, read once and handed to the sweep, which files each candidate
     of the per-category k tables by it, the dashboard's returns-by-category
     labels and the Data page) / load_series_fee_multipliers (each series'
-    fee multiplier from
-    the same listing, handed to the sweep and carried, not yet used) from
+    fee multiplier from the same listing, handed to the sweep) from
     historical.py, load_risk_free_rates
     (the T-bill yields the page's Sharpe and Sortino subtract) from
     treasury.py, load_depth_model (the table every trade's modeled order book
@@ -2965,7 +2964,7 @@ def main() -> None:
             series_categories=series_categories,
             # Every trade's order book is built from this table (None: top of book)
             depth_model=depth_model,
-            # Each series' fee multiplier (carried only)
+            # Each series' fee multiplier, which every trade's fees read
             fee_multipliers=fee_multipliers,
             # The training run (or why there is none; None with --no-models): the
             # Models page's replays of each trained model and the saved settings
