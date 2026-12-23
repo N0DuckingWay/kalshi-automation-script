@@ -1884,9 +1884,9 @@ MODEL_WEIGHT_MIN_LIFE_HOURS = 24
 # every hour of its planned life: 16. About 37% of hours can be bought, so a
 # usual pair keeps about 6
 MODEL_PAIR_ROW_CAP = 16
-# The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to unless
-# told another: its forecasts, its table of purchases, its report and its log.
-# Gitignored, since the report's settings record is the user's own
+# The folder, in PROJECT_ROOT, scripts/model_weight_test.py writes to: its copy
+# of the pair database, its forecasts, its table of purchases, its report and
+# its log. Gitignored, since it also holds a record of the user's own settings
 MODEL_WEIGHT_TEST_DIRNAME = "model_weight_test"
 MODEL_WEIGHT_TEST_DIR = PROJECT_ROOT / MODEL_WEIGHT_TEST_DIRNAME
 # The first tested month is the first whose model would learn from at least
