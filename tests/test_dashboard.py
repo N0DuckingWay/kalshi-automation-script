@@ -5302,9 +5302,17 @@ def _phrase_off(base: dict, bi: int, ki: int, ci: int) -> str:
 
 
 def _row_html(base: dict, chunk: dict, pairs: list) -> list[str]:
-    """Best/worst rows as the script joins them: head from the base block's
-    shared table, tail from the chunk's own strings."""
-    return [base["rows"][h] + chunk["strings"][t] for h, t in pairs]
+    """Best/worst rows as the script joins them: head from the chunk (the base
+    block for the page's own chunk), tail from the chunk's own strings."""
+    heads = _heads_of(base, chunk)
+    return [heads[h] + chunk["strings"][t] for h, t in pairs]
+
+
+def _heads_of(base: dict, chunk: dict) -> list[str]:
+    """The row heads a chunk's best and worst rows index into, as the page
+    script reads them: its own, or the base block's for the page's own chunk,
+    the only one that carries none."""
+    return chunk.get("heads", base["rows"])
 
 
 class TestFilterGrid:
@@ -13104,11 +13112,19 @@ _ON_WARNING = "The size-cap sweep could not be simulated; the page offers the ru
 
 
 def _referenced_heads(chunks: dict[int, dict]) -> set[int]:
-    """Every row-head index (into the base block's "rows" table) some
-    shipped chunk's best / worst table refers to (a view with no trade has
-    neither table)."""
+    """Every row-head index some of these chunks' best / worst tables refer to
+    (a view with no trade has neither table)."""
     return {head for chunk in chunks.values() for view in chunk["list"]["views"].values()
             for which in ("best", "worst") for head, _tail in view.get(which, [])}
+
+
+def _assert_heads_all_named(data: dict, chunks: dict[int, dict]) -> None:
+    """Assert the page's own chunk alone reads the base block's row heads, every
+    other carries its own, and no table holds a head its chunk never names."""
+    assert [cid for cid, chunk in chunks.items() if "heads" not in chunk] == [0]
+    for cid, chunk in chunks.items():
+        heads = _heads_of(data, chunk)
+        assert _referenced_heads({cid: chunk}) == set(range(len(heads))), cid
 
 
 def _resolved_chunk(data: dict, chunk: dict) -> dict:
@@ -13119,8 +13135,7 @@ def _resolved_chunk(data: dict, chunk: dict) -> dict:
     for view in out["list"]["views"].values():
         for which in ("best", "worst"):
             if which in view:
-                view[which] = [data["rows"][head] + chunk["strings"][tail]
-                               for head, tail in view[which]]
+                view[which] = _row_html(data, chunk, view[which])
     return out
 
 
@@ -13257,8 +13272,8 @@ class TestTierOffAtEveryCap:
         shown = {cid for g in (data["grid"], data["grid_off"]) for band in g for row in band
                  for cid in row if cid is not None}
         assert shown == set(chunks)
-        # ... nor a row head: the heads the dropped off cells packed went with them
-        assert _referenced_heads(chunks) == set(range(len(data["rows"])))
+        # ... nor a row head: every table of them holds only what its chunk names
+        _assert_heads_all_named(data, chunks)
         blocks = _scn_blocks(_ex_section(page))
         assert blocks["scn-data"]["off_caps"] == [False, True, False]
         assert sorted(b for b in blocks if b.startswith("scn-off-cap-")) == ["scn-off-cap-1"]
@@ -13298,7 +13313,7 @@ class TestTierOffAtEveryCap:
                  for cid in row if cid is not None}
         assert shown <= set(chunks)
         assert set(chunks) <= shown
-        assert _referenced_heads(chunks) == set(range(len(data["rows"])))
+        _assert_heads_all_named(data, chunks)
 
     def test_a_raising_tier_on_cell_still_falls_back_as_before(
             self, monkeypatch, tmp_path, caplog):
@@ -13732,7 +13747,7 @@ class TestRebalanceView:
         _, chunker, base = _rb_payload(_kc_sweep_rebalance(_kc_sweep_tiers()))
         for key in ("grid", "grid_off"):
             assert base[key] == clean_base[key]
-        assert base["rows"][:len(clean_base["rows"])] == clean_base["rows"]
+        assert base["rows"] == clean_base["rows"]
         assert _rb_chunks(chunker)[:len(clean_chunker.chunks)] == _rb_chunks(clean_chunker)
         assert len(chunker.chunks) > len(clean_chunker.chunks)
 
@@ -14300,7 +14315,7 @@ class TestMoveView:
         for key in (*kept, "rebalance_state"):
             assert base[key] == clean[key], key
         packed = len(clean_chunker.chunks)
-        assert base["rows"][:len(clean["rows"])] == clean["rows"]
+        assert base["rows"] == clean["rows"]
         assert _rb_chunks(chunker)[:packed] == _rb_chunks(clean_chunker)
         # One run of its own in each of the two settings, packed last
         known = set().union(*(_rb_ids(clean[key]) for key in kept))
@@ -14929,13 +14944,13 @@ class TestUntilView:
         _, chunker, base = _rb_payload(_kc_sweep_until(_kc_sweep_tiers()))
         assert set(base) == set(clean)
         for key in clean:
-            if key not in (*_UT_KEYS, "rows", "inline_chunks", "text"):
+            if key not in (*_UT_KEYS, "inline_chunks", "text"):
                 assert base[key] == clean[key], key
         assert {**base["text"], "unfiltered": None} == {**clean["text"], "unfiltered": None}
         assert base["text"]["unfiltered"] == clean["text"]["unfiltered"].replace(
             dashboard._MOVE_REACH_NO_EXPLORER, dashboard._until_reach(True, False))
         packed = len(clean_chunker.chunks)
-        assert base["rows"][:len(clean["rows"])] == clean["rows"]
+        assert base["rows"] == clean["rows"]
         assert _rb_chunks(chunker)[:packed] == _rb_chunks(clean_chunker)
         # One run of its own in each of the two settings, packed last
         known = set().union(*(_rb_ids(clean[key]) for key in (
@@ -19996,7 +20011,8 @@ class TestParkedChunks:
     bar's "Model based trading" and "Model" menus with their glossary terms
     and base-block keys, and once for the bar proposing model mode on the
     Trading tab (its sync texts and the form budget the model file's name
-    takes), each previous one in the fixture's "amended" notes), and
+    takes), and once, with the scenario chunk files', for each chunk carrying its
+    own row heads), each previous one in the fixture's "amended" notes), and
     the parking folder is gone however the build ends but a kill (or a
     Ctrl-C during that folder's own deletion). A files folder that cannot
     take the parking folder stops the build with the mkdir's own error."""
@@ -20784,7 +20800,7 @@ def _cl_norm(chunk: dict, data: dict) -> dict:
     One trade list packed on two pages differs only in those indexes: its
     views' keys ("c<i>" and "s<i>", into the page's category and category ·
     tag lists), its category table and its best and worst rows (into the
-    chunk's own strings and the base block's shared row heads). With the
+    chunk's own strings and its row heads). With the
     names and the HTML they stand for in their place, the two chunks of one
     list compare equal.
     """
@@ -20803,7 +20819,7 @@ def _cl_norm(chunk: dict, data: dict) -> dict:
             view["table"] = strings[view["table"]]
         for which in ("best", "worst"):
             if which in view:
-                view[which] = [data["rows"][head] + strings[tail] for head, tail in view[which]]
+                view[which] = _row_html(data, chunk, view[which])
         views[name] = view
     return {**listed, "views": views}
 
@@ -27720,8 +27736,8 @@ class TestCategoryKChunks:
     the bar's and the all-time table's digest, which the bar's Per-category
     k menu reads at "Yes" where the page offers it (TestCategoryKBarMenu).
     The Exclude menus list a category or tag only they traded (at 0
-    trades), and the shared row table ("rows") gains their best and worst
-    rows, which name each trade's k, at its end. A run that cannot be
+    trades), and each run's chunk holds its own best and worst rows' heads,
+    which name each trade's k. A run that cannot be
     packed costs the four runs alone, and the menu then says so. Without
     the runs the page packs nothing of the option and differs from a page
     without it only by the Per-category k Table section
@@ -27775,13 +27791,12 @@ class TestCategoryKChunks:
         # Only the runs' chunks carry per-trade k
         assert {cid for cid, chunk in chunks.items() if "trade_k" in chunk["list"]} == {5, 6, 7}
         # Their best and worst rows name each trade's k; no other chunk's do
-        heads = data["rows"]
-        named = {i for i, head in enumerate(heads) if "<br>sized at k = " in head}
-        runs = {cid: chunk for cid, chunk in chunks.items() if cid in (5, 6, 7)}
-        others = {cid: chunk for cid, chunk in chunks.items() if cid not in runs}
-        assert named and named <= _referenced_heads(runs)
-        assert not named & _referenced_heads(others)
-        assert any("<br>sized at k = 0.40" in heads[i] for i in named)
+        for cid, chunk in chunks.items():
+            heads = _heads_of(data, chunk)
+            named = ["<br>sized at k = " in head for head in heads]
+            assert named and all(named) if cid in (5, 6, 7) else not any(named), cid
+        assert any("<br>sized at k = 0.40" in head
+                   for cid in (5, 6, 7) for head in chunks[cid]["heads"])
 
     def test_the_runs_survive_a_tier_floors_off_fallback(self, monkeypatch, tmp_path, caplog):
         # The tier-floors-off size-cap sweep's second cell raises: the off
@@ -27912,10 +27927,8 @@ class TestCategoryKChunks:
         assert sorted(chunks) == [0, 1, 2, 3, 4]
         assert chunks == {cid: theirs[cid] for cid in chunks}
         assert sum("/chunk-" in src for src in page.files) == 4
-        walked = len(data["rows"])
-        assert data["rows"] == mine["rows"][:walked]
+        assert data["rows"] == mine["rows"]
         assert not any("<br>sized at" in head for head in data["rows"])
-        assert all("<br>sized at" in head for head in mine["rows"][walked:])
         # The menu offers "Yes" on neither page (no tier-floors-off family),
         # and names why: the first reason on this one is the runs it lacks
         assert (data["catk_offer"], mine["catk_offer"]) == (False, False)
@@ -27923,7 +27936,7 @@ class TestCategoryKChunks:
         assert "(Yes is not offered: this page could not hold its runs; the log says why)" in (
             html.unescape(page))
         for block in (data, mine):
-            for key in (*_CK_BASE_KEYS, "catk_why", "rows", "sidecar_dir"):
+            for key in (*_CK_BASE_KEYS, "catk_why", "sidecar_dir"):
                 block.pop(key, None)
         assert data == mine
         assert "Climate (0)" in [

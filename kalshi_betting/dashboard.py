@@ -227,8 +227,8 @@ Purpose:
     _ChunkVisitor.pack_category_k), parked like every other chunk and
     priced trade by trade: its Kelly scatter at each trade's own k, the k
     each trade records it was sized at, which the chunk also carries
-    ("trade_k") and its best and worst rows name (their heads join the end
-    of the shared row table, "rows"). The base block then carries which
+    ("trade_k") and its best and worst rows name (their heads are in the
+    chunk's own table, "heads"). The base block then carries which
     run is in which chunk ("grid_catk"), where the runs' cap sits among the
     bar's caps and their wait after a trade among its waits ("catk_cap" and
     "catk_wait", each null when the bar offers none equal to it) and
@@ -12945,9 +12945,11 @@ class _ChunkVisitor:
     chunks never pile up in memory; handed none, it keeps every chunk's
     element in memory.
     Trade-table rows are split (_trade_row_head / _trade_row_tail): the
-    heads go in one table shared by every chunk (heads, shipped in the base
-    block), where equal heads are stored once, the tails in the chunk's own
-    strings.
+    tails go in the chunk's own strings, and the heads in a table of the
+    chunk's own too ("heads"), as a Sell chunk's do, so a chunk's text
+    depends on its own list alone and never on which chunks were packed
+    before it. The page's own chunk (chunk 0) is the one exception: its
+    heads are in the base block ("rows", from the visitor's heads).
 
     A tier-floors-off cell the walk hands to `off` is packed the same way
     (never substituting the page's own trades: it is its own run) and filed
@@ -13047,7 +13049,8 @@ class _ChunkVisitor:
         axis (pd.DatetimeIndex): The page's date axis — the page's own curve.
         categories (list[str]), subcats (list[tuple[str, str]]): The bar's
             labels (_filter_labels), and cat_index / sub_index into them.
-        heads (_StringTable): The shared row-head table.
+        heads (_StringTable): The page's own chunk's (chunk 0's) row heads,
+            shipped in the base block. Every other chunk carries its own.
         chunks (list): By id, each chunk's packed <script> element, or the
             _ParkedChunk that stands for it in the parking folder (every chunk
             past the page's own, when the visitor has one).
@@ -14149,7 +14152,7 @@ class _ChunkVisitor:
         runs = getattr(results, "runs", None) if results is not None else None
         if self.failed or not runs:
             return None
-        # Where the chunks and the shared row heads stand before the runs:
+        # Where the chunks and the page's row heads stand before the runs:
         # what the runs pack is dropped back to here if one cannot be packed
         mark = (len(self.chunks), len(self.heads.items))
         try:
@@ -14317,16 +14320,24 @@ class _ChunkVisitor:
             # chunk (whose keys are bare hex digests)
             key = f"own k {key}"
         if key not in self.seen:
+            cid = len(self.chunks)
+            # The page's own chunk puts its row heads in the base block; every
+            # other carries its own, so its text never depends on the chunks
+            # packed before it
+            on_page = cid < _PAGE_CHUNKS
             strings = _StringTable()
+            heads = self.heads if on_page else _StringTable()
             lst = _list_payload(listed, curve, self.axis, self.start_date,
                                 self.initial_balance, self.series_categories, k,
-                                self.cat_index, self.sub_index, strings, heads=self.heads,
+                                self.cat_index, self.sub_index, strings, heads=heads,
                                 risk_free=self.risk_free, mix_gaps=self.mix_gaps,
                                 own_k=own_k, model=model)
-            cid = len(self.chunks)
+            packed = {"list": lst, "strings": strings.items}
+            if not on_page:
+                packed["heads"] = heads.items
             element_id = f"dash-chunk-{cid}"
-            element = _packed_json_script(element_id, {"list": lst, "strings": strings.items})
-            if self.parking is not None and cid >= _PAGE_CHUNKS:
+            element = _packed_json_script(element_id, packed)
+            if self.parking is not None and not on_page:
                 # On disk at once, as the file it will become: memory keeps
                 # only its placeholder
                 element = self.parking.park(cid, element_id, element)
@@ -14738,8 +14749,8 @@ def _write_sell_chunk(task: _SellTask, key: str, k: float, point: SweepPoint) ->
 
     The chunk holds what a scenario's chunk holds — the list's per-trade arrays
     and every category / category · tag view of it (_list_payload, the mix
-    parts included) and its strings — plus its own trade-row heads (a worker
-    cannot add to the page's shared table): {"list", "strings", "heads"}.
+    parts included) and its strings — plus its own trade-row heads, as every
+    chunk but the page's own has: {"list", "strings", "heads"}.
     Written to a temporary name and renamed, so a file at the key's name is
     always whole; two workers that write one key write the same bytes.
 
@@ -15981,8 +15992,8 @@ class _StringTable:
     Deduplicated HTML fragments for the filter payload: each distinct string
     is shipped once and referred to by index (the same trade row appears in
     many views' best/worst tables, and many views share a category table).
-    One table per chunk holds that chunk's fragments; one more, shared by
-    every chunk and shipped in the base block, holds the trade-row heads
+    One table per chunk holds that chunk's fragments and one more its
+    trade-row heads; the page's own chunk's heads ship in the base block
     (_ChunkVisitor).
     """
 
@@ -17174,8 +17185,8 @@ def _filter_payload(
     Everything a selection needs except its trade list: the page's axis, the
     scenario axes (band, k, size cap) and which chunk each scenario's list is
     in (the grid _ChunkVisitor filled — equal lists at an equal k share one),
-    the labels, the templates, the drawing styles, the shared trade-row heads
-    and the k-hat breakdown per band (with every group's k-hat − k per k,
+    the labels, the templates, the drawing styles, the page's own chunk's
+    trade-row heads and the k-hat breakdown per band (with every group's k-hat − k per k,
     which the performance section's k-hat cards read), and the
     interval-discount section's data at every k and cap — and, when the
     grid carries a tier-floors-off family (source.tier_binds), the same for
@@ -17320,7 +17331,7 @@ def _filter_payload(
             and "caps" ([{label, text, value}]: the select's option, the
             summary phrase's words and the value itself), "primary" ([band,
             k, cap] indexes of the page as rendered), "grid" ([band][k][cap]
-            -> chunk id or null), "rows" (the shared trade-row heads),
+            -> chunk id or null), "rows" (the page's own chunk's trade-row heads),
             "categories" (sorted names), "subcats" ([[category index, tag],
             ...], sorted), "tag_twins" and "category_twins" (_case_twins: the
             indexes of tags, and of categories, whose names differ only in
@@ -18696,7 +18707,8 @@ def _pack_text(raw: str) -> str:
 # hold where the primary holds none, and the k-hat chart's reference line, from
 # the styles Python drew them with, D.styles), and it writes only through
 # textContent, the options API and Python-escaped HTML fragments (a trade row
-# is two of them joined: its head from D.rows, its tail from the chunk; a band
+# is two of them joined: its head from the chunk, or from D.rows for the page's
+# own chunk, and its tail from the chunk; a band
 # option's text from D.bands / D.bands_off, as the Tier floors choice reads
 # it). The Tier floors select picks between two grids of chunks — D.grid (the
 # runs as simulated) and D.grid_off (with the deadline-gap tier floors off:
@@ -20653,8 +20665,8 @@ _FILTER_JS = r"""
     if (body) { body.style.display = has ? '' : 'none'; }
   }
   // Trade rows: each [head, tail] pair is _trade_row's HTML, both halves
-  // escaped by Python (the heads shared by every scenario chunk, in D.rows,
-  // or a Sell chunk's own; the tails each chunk's own)
+  // escaped by Python (the heads and the tails are each chunk's own; the
+  // page's own chunk keeps its heads in the base block, D.rows)
   function rows(pairs) {
     var heads = C.heads || D.rows;
     return pairs.map(function(p) { return heads[p[0]] + C.strings[p[1]]; }).join('');
