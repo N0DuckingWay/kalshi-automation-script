@@ -3535,11 +3535,13 @@ class TestDataPullAfterARun:
         return [module for module, *_ in started]
 
     def test_a_successful_run_starts_one_pull_once_it_is_recorded(self, monkeypatch, caplog):
-        state = []
-        started = self._programs(monkeypatch, state=state)
+        state, new = [], _Pull(ends=None)
+        started = self._programs(monkeypatch, pull=new, state=state)
         with caplog.at_level(logging.INFO):
             scheduler.run_job()
         assert self._modules(started) == ["kalshi_betting.main", "kalshi_betting.data_pull"]
+        # Neither waited for nor asked anything: the scheduler goes on at once
+        assert new.calls == [] and scheduler._data_pull is new
         _module, args, options = started[1]
         assert args == [sys.executable, "-m", "kalshi_betting.data_pull"]
         errors = options.pop("stderr")
@@ -3625,13 +3627,27 @@ class TestDataPullAfterARun:
         monkeypatch.setattr(scheduler, "_data_pull", last)
         assert self._what_a_run_leaves(monkeypatch, pull=pull) == without
 
-    def test_a_pull_that_cannot_start_is_one_warning(self, monkeypatch, caplog):
-        self._programs(monkeypatch, pull=OSError("no interpreter"))
+    @pytest.mark.parametrize("error", [OSError("no interpreter"), RuntimeError("anything")],
+                             ids=["OSError", "RuntimeError"])
+    @pytest.mark.parametrize("where", ["starting it", "looking at the last one"])
+    def test_a_pull_that_cannot_start_is_one_warning(self, monkeypatch, caplog, where, error):
+        def fails():
+            raise error
+
+        if where == "starting it":
+            self._programs(monkeypatch, pull=error)
+        else:
+            self._programs(monkeypatch)
+            last = _Pull()
+            last.poll = fails
+            monkeypatch.setattr(scheduler, "_data_pull", last)
         with caplog.at_level(logging.INFO):
             scheduler.run_job()
         [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
-        assert warning.levelno == logging.WARNING
-        assert "Could not start a data pull (OSError: no interpreter)" in warning.getMessage()
+        # From the step itself, not from what guards the whole job around it
+        assert (warning.levelno, warning.funcName) == (logging.WARNING, "_start_data_pull")
+        assert (f"Could not start a data pull ({type(error).__name__}: {error})"
+                in warning.getMessage())
         assert scheduler._data_pull is None
 
     @pytest.mark.parametrize("dies", [True, False])
@@ -3647,14 +3663,25 @@ class TestDataPullAfterARun:
         assert self._modules(started)[1:] == ["kalshi_betting.data_pull"]
         assert scheduler._data_pull is not last
 
-    def test_a_pull_that_failed_is_a_warning_with_what_it_printed(self, monkeypatch, caplog):
+    @pytest.mark.parametrize("ended, printed, logged, not_logged", [
+        (1, b"Traceback ...\nMemoryError\n", "Traceback ...\nMemoryError\n", "no such text"),
+        # Ended by a signal, as when the system runs out of memory
+        (-signal.SIGKILL, b"cut off", "cut off", "no such text"),
+        # The end says what went wrong, so the end is what is kept
+        (1, b"FIRST" + b"x" * 1996 + b"LAST", "\n" + "x" * 1996 + "LAST", "FIRST"),
+        # What a crash prints need not be text
+        (1, b"\xff\xfe then MemoryError", "\ufffd\ufffd then MemoryError", "no such text"),
+    ], ids=["exit 1", "killed", "long", "not text"])
+    def test_a_pull_that_failed_is_a_warning_with_what_it_printed(
+            self, monkeypatch, caplog, ended, printed, logged, not_logged):
         self._programs(monkeypatch)
-        config.DATA_PULL_ERRORS_FILE.write_text("Traceback ...\nMemoryError\n")
-        monkeypatch.setattr(scheduler, "_data_pull", _Pull(1))
+        config.DATA_PULL_ERRORS_FILE.write_bytes(printed)
+        monkeypatch.setattr(scheduler, "_data_pull", _Pull(ended))
         with caplog.at_level(logging.INFO):
             scheduler.run_job()
         [warning] = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert "The last data pull failed (exit 1)" in warning and "MemoryError" in warning
+        assert f"The last data pull failed (exit {int(ended)})" in warning
+        assert logged in warning and not_logged not in warning
         # The file starts again empty for the new pull
         assert config.DATA_PULL_ERRORS_FILE.read_text() == ""
 

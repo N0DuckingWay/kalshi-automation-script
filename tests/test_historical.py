@@ -3066,6 +3066,28 @@ class TestCompletedDaySavedTwice:
         assert [p.name for p in saved.parent.iterdir()] == [saved.name]
 
 
+class TestProcessHasEnded:
+    """Whether a process still runs. Only the system's own "no such process"
+    counts as ended, so a file that may still be being written is never taken
+    for one left behind."""
+
+    def test_this_process_runs_and_a_finished_one_does_not(self):
+        assert historical._process_has_ended(os.getpid()) is False
+        assert historical._process_has_ended(_ended_process()) is True
+
+    def test_another_users_process_counts_as_running(self, monkeypatch):
+        # The system refuses even to ask it anything
+        def refused(pid, number):
+            assert (pid, number) == (321, 0)
+            raise PermissionError("not permitted")
+
+        monkeypatch.setattr(historical.os, "kill", refused)
+        assert historical._process_has_ended(321) is False
+
+    def test_a_number_too_large_for_a_process_counts_as_running(self):
+        assert historical._process_has_ended(10 ** 30) is False
+
+
 class TestOldTemporaryFiles:
     """A run killed while it saves leaves its temporary copy behind. Only such
     files go: over a day old, named as this module names them, and not of a
@@ -6272,6 +6294,23 @@ class TestOpenDayFile:
         assert not self.path.exists()
         assert saved == historical.OpenDaySave(markets=0, kept=0, newest_settled_ts=None)
 
+    def test_the_through_time_is_when_the_download_began(self):
+        # A market settled while it ran can be missing from the file, so the
+        # next pull must look back from its start, not from its end
+        live, clock = _ListedLive(self._markets(), self.clock), self.clock
+
+        class Slow:
+            """The same list, each reply of it taking two minutes."""
+
+            def get_markets_without_preload_content(self, **kw):
+                reply = live.get_markets_without_preload_content(**kw)
+                clock["now"] += timedelta(minutes=2)
+                return reply
+
+        self._save(Slow(), self._at("09:30:00"))
+        assert self.clock["now"] > self._at("09:40:00")
+        assert self._header()["through_ts"] == int(self._at("09:30:00").timestamp())
+
     # ── a top-up equals a download of the whole day ───────────────────────
 
     @pytest.mark.parametrize("exclusive", [False, True])
@@ -6531,6 +6570,26 @@ class TestOpenDayFile:
         self._save(live, self._at("10:00:00"))
         self._spoil_header(day="2026-06-09")
         assert self._save(_CutShort(live, 3), self._at("11:00:00")).markets == 3
+
+    def test_a_finished_day_s_file_that_cannot_be_deleted_is_one_warning(
+            self, monkeypatch, caplog):
+        folder = self.path.parent
+        folder.mkdir()
+        stuck, other = folder / "2026-06-07.json.gz", folder / "2026-06-08.json.gz"
+        for path in (stuck, other):
+            path.write_bytes(b"x")
+        real_unlink = Path.unlink
+
+        def refusing(path, *args, **kwargs):
+            if path == stuck:
+                raise PermissionError("no")
+            real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", refusing)
+        assert historical.remove_finished_open_days(self.day_lo) == 1
+        assert stuck.exists() and not other.exists()
+        [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert "Could not delete" in warning.getMessage() and stuck.name in warning.getMessage()
 
     # ── a save that does not finish ───────────────────────────────────────
 

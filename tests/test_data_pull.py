@@ -192,6 +192,16 @@ class TestWhatAPullSaves:
         assert not old_day.exists() and not left.exists()
         assert _open_file("2026-06-10").exists()
 
+    def test_the_candle_folder_is_left_alone(self, kalshi, tmp_path, monkeypatch):
+        # It holds over 100,000 files, and a pull writes none there
+        monkeypatch.setattr(historical, "_CANDLES_DIR", tmp_path / "candles")
+        left = tmp_path / "candles" / f".KXA-1.json.gz.{_ended_process()}.tmp"
+        left.parent.mkdir()
+        left.write_bytes(b"half a file")
+        os.utime(left, (0, 0))
+        assert _pull() == 0
+        assert left.exists()
+
     def test_the_day_and_the_through_time_come_from_one_clock_reading(
             self, kalshi, monkeypatch):
         # Midnight passes while the finished days are saved: today's file is
@@ -298,7 +308,6 @@ class TestWhenAPullDoesNothing:
         return not kalshi.sent and not historical.CACHE_DIR.joinpath("open_day").exists()
 
     def test_the_setting_is_off(self, kalshi, monkeypatch, caplog):
-        assert config.HOURLY_DATA_PULL_ENABLED is False
         with caplog.at_level(logging.INFO):
             assert data_pull.main([]) == 0
         assert self._nothing_happened(kalshi) and "turned off" in caplog.text
@@ -381,11 +390,56 @@ class TestStoppingPartway:
         # Nothing is left ticking: no alarm to land on whatever runs next
         assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
 
-    def test_the_gate_stops_it_at_the_limit_even_with_no_alarm(self, kalshi, monkeypatch):
+    def test_the_gate_stops_it_at_the_limit_even_with_no_alarm(
+            self, kalshi, monkeypatch, caplog):
         monkeypatch.setattr(signal, "setitimer", lambda *a: (0, 0))
-        monkeypatch.setattr(config, "DATA_PULL_TIME_LIMIT_SECONDS", -1)
-        assert _pull() == 0
-        assert not kalshi.sent
+        now = [1000.0]
+        monkeypatch.setattr(data_pull, "_monotonic", lambda: now[0])
+        real = kalshi._transport
+
+        def transport(*args, **kwargs):
+            real(*args, **kwargs)
+            now[0] += config.DATA_PULL_TIME_LIMIT_SECONDS
+
+        kalshi.rest_client.request = transport
+        with caplog.at_level(logging.INFO):
+            assert _pull() == 0
+        assert len(kalshi.sent) == 1 and "time limit" in caplog.text
+
+    @pytest.mark.parametrize("why", ["live run", "limit"])
+    def test_a_pull_that_may_not_go_on_at_its_start_does_nothing_at_all(
+            self, kalshi, monkeypatch, caplog, why):
+        # The first check comes before the pull changes or opens anything
+        for owner, name in ((os, "nice"), (data_pull, "keep_mac_awake"),
+                            (historical, "remove_old_temporary_files"),
+                            (historical, "build_prod_live_client")):
+            monkeypatch.setattr(owner, name, lambda *a, name=name, **k: pytest.fail(name))
+        held = None
+        if why == "limit":
+            monkeypatch.setattr(signal, "setitimer", lambda *a: (0, 0))
+            monkeypatch.setattr(config, "DATA_PULL_TIME_LIMIT_SECONDS", -1)
+        else:
+            held = run_lock.acquire()
+        try:
+            with caplog.at_level(logging.INFO):
+                assert _pull() == 0
+        finally:
+            if held is not None:
+                os.close(held)
+        assert "stopped early" in caplog.text
+
+    def test_a_finished_pull_leaves_no_alarm_behind(self, kalshi):
+        def mine(signum, frame):
+            """The handler that was there before the pull."""
+
+        before = signal.signal(signal.SIGALRM, mine)
+        try:
+            assert _pull() == 0
+            assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
+            assert signal.getsignal(signal.SIGALRM) is mine
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, before)
 
     def test_an_error_is_logged_and_exits_1(self, kalshi, monkeypatch, caplog):
         def broken(*args, **kwargs):
@@ -466,6 +520,34 @@ class TestTheGate:
         times = [when for when, *_ in sent]
         assert all(b - a >= 0.05 for a, b in zip(times, times[1:]))
 
+    def test_it_pauses_after_a_request_that_failed_too(self, monkeypatch):
+        def fails():
+            raise ConnectionError("reset")
+
+        monkeypatch.setattr(config, "DATA_PULL_REQUEST_PAUSE_SECONDS", 30)
+        pauses = []
+        monkeypatch.setattr(data_pull.time, "sleep", pauses.append)
+        request, sent = self._gated(answer=fails)
+        for _ in range(3):
+            with pytest.raises(ConnectionError):
+                request("GET", "u")
+        assert len(sent) == 3
+        assert len(pauses) == 2 and all(29 < pause <= 30 for pause in pauses)
+
+    def test_a_live_run_that_starts_during_the_pause_stops_the_next_request(self, monkeypatch):
+        monkeypatch.setattr(config, "DATA_PULL_REQUEST_PAUSE_SECONDS", 30)
+        held = []
+        monkeypatch.setattr(data_pull.time, "sleep", lambda s: held.append(run_lock.acquire()))
+        request, sent = self._gated()
+        try:
+            request("GET", "u")
+            with pytest.raises(data_pull._StopPull, match="a live run is going"):
+                request("GET", "u")
+        finally:
+            for fd in held:
+                os.close(fd)
+        assert len(sent) == 1 and len(held) == 1
+
     @pytest.mark.parametrize("why", ["live run", "limit"])
     def test_it_stops_between_retries(self, monkeypatch, why):
         # A failed request is tried again up to five times: each try asks first
@@ -539,6 +621,31 @@ class TestItCannotTradeOrGetInTheWay:
                               text=True, cwd=config.PROJECT_ROOT, timeout=120)
         assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
         assert "INFO     Data pulls are turned off" in log.read_text()
+
+    def test_run_as_the_scheduler_runs_it_a_lock_that_cannot_be_made_is_exit_1(self, tmp_path):
+        # The scheduler sees only the program's exit code. The lock's folder
+        # cannot be made, on any system and for any user: a file has its name
+        script = textwrap.dedent("""
+            import runpy, sys
+            from pathlib import Path
+            from kalshi_betting import config, historical
+            here = Path(sys.argv.pop(1))
+            config.HOURLY_DATA_PULL_ENABLED = True
+            config.DATA_PULL_LOG_FILE = here / "pull.log"
+            config.DATA_PULL_LOCK_FILE = here / "a file" / ".data_pull.lock"
+            config.LIVE_RUN_LOCK_FILE = here / "live_run.lock"
+            historical.CACHE_DIR = here / "cache"
+            def no_client():
+                raise AssertionError("asked for a client")
+            historical.build_prod_live_client = no_client
+            runpy.run_module("kalshi_betting.data_pull", run_name="__main__")
+        """)
+        (tmp_path / "a file").write_text("")
+        done = subprocess.run([sys.executable, "-c", script, str(tmp_path)],
+                              capture_output=True, text=True, cwd=config.PROJECT_ROOT, timeout=120)
+        assert (done.returncode, done.stdout, done.stderr) == (1, "", "")
+        assert "its lock could not be taken" in (tmp_path / "pull.log").read_text()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a file", "pull.log"]
 
     def test_a_priority_that_cannot_be_lowered_does_not_stop_it(
             self, kalshi, monkeypatch, caplog):
