@@ -636,6 +636,7 @@ from .config import (
     TIME_SERIES_INTERVAL_PROB_DISCOUNT,
     TIME_SERIES_SAME_EVENT_LADDERS,
     KByDays,
+    KByDaysTooLarge,
     KCell,
     KDaysGroup,
     KDaysRules,
@@ -21965,36 +21966,42 @@ def _k_by_days_results(
         return skipped(f"no pair first priced on or after {first}, when the first values were "
                        "known, has settled long enough to compare them on")
 
-    # The saved settings with one k, then with each day's values: any other
-    # source of k they hold is set aside, and both rank as K by days must
-    base = replace(live, category_k=None, model=None, k_by_days=None,
-                   pair_choice=PAIR_CHOICE_EXPECTED)
-    records = _entries_from(pairs.kept, first)
-    final = pairs.tables.table_on(last_day)
-    runs = {key: _saved_replay(records, first, initial_balance, last_day,
-                               _saved_replay_options(settings, pairs.tables,
-                                                     rank_by=RANK_BY_EXPECTED),
-                               series_categories=series_categories)
-            # The replay reads each day's own values: `final` only says that K
-            # by days is on
-            for key, settings in zip(_K_DAYS_RUNS, (base, replace(base, k_by_days=final)),
-                                     strict=True)}
+    try:
+        # The saved settings with one k, then with each day's values: any other
+        # source of k they hold is set aside, and both rank as K by days must
+        base = replace(live, category_k=None, model=None, k_by_days=None,
+                       pair_choice=PAIR_CHOICE_EXPECTED)
+        records = _entries_from(pairs.kept, first)
+        final = pairs.tables.table_on(last_day)
+        runs = {key: _saved_replay(records, first, initial_balance, last_day,
+                                   _saved_replay_options(settings, pairs.tables,
+                                                         rank_by=RANK_BY_EXPECTED),
+                                   series_categories=series_categories)
+                # The replay reads each day's own values: `final` only says that K
+                # by days is on
+                for key, settings in zip(_K_DAYS_RUNS, (base, replace(base, k_by_days=final)),
+                                         strict=True)}
 
-    sums = dict.fromkeys(_K_DAYS_SCORES, (0.0, 0.0))
-    for o in scored:
-        table = pairs.tables.table_on(o.entry_on)
-        # The one rule a pair's k is read by, at the days it was bought at
-        by_days = pair_interval_discount(replace(base, k_by_days=table), None, o.implied,
-                                         gap_days=o.gap_days)
-        for key, k in zip(_K_DAYS_SCORES, (base.interval_discount, table.overall.k, by_days),
-                          strict=True):
-            squared, logs = _forecast_score_sums((o,), k)
-            sums[key] = (sums[key][0] + squared, sums[key][1] + logs)
-    results = KByDaysResults(
-        table=final, set_k=base.interval_discount, start=first,
-        end=last_day, pairs=len(pairs.observations), lost=lost, left_out=len(pairs.left_out),
-        left_out_lost=sum(o.in_between for o in pairs.left_out), excluded=pairs.excluded,
-        runs=runs, scored=len(scored), score_sums=sums)
+        sums = dict.fromkeys(_K_DAYS_SCORES, (0.0, 0.0))
+        for o in scored:
+            table = pairs.tables.table_on(o.entry_on)
+            # The one rule a pair's k is read by, at the days it was bought at
+            by_days = pair_interval_discount(replace(base, k_by_days=table), None, o.implied,
+                                             gap_days=o.gap_days)
+            for key, k in zip(_K_DAYS_SCORES, (base.interval_discount, table.overall.k, by_days),
+                              strict=True):
+                squared, logs = _forecast_score_sums((o,), k)
+                sums[key] = (sums[key][0] + squared, sums[key][1] + logs)
+        results = KByDaysResults(
+            table=final, set_k=base.interval_discount, start=first,
+            end=last_day, pairs=len(pairs.observations), lost=lost, left_out=len(pairs.left_out),
+            left_out_lost=sum(o.in_between for o in pairs.left_out), excluded=pairs.excluded,
+            runs=runs, scored=len(scored), score_sums=sums)
+    except KByDaysTooLarge as exc:
+        # Every day's values hold all those names, so their size is no fault of
+        # the backtest: it says so and goes on, and stops on any other refusal
+        return skipped("the names of the categories and tags the saved live settings exclude "
+                       f"are too long to keep with the values ({exc})")
     logging.info(
         "K by days: %s (values %s), beside a set k of %g; from %s to %s: %s; forecast error "
         "over %s: set k %.4f, one measured k %.4f, K by days %.4f",
@@ -22782,9 +22789,9 @@ def _model_results(
         ModelResults | None: The results; None when the forecasts file
             could not be read (a missing file, one of another format, or
             tables that cannot be read), the saved settings use per-category
-            k and no table can be built to replay them with, the views could
-            not be built, or the results break their layout, each with one
-            WARNING.
+            k or K by days and no table can be built or kept to replay them
+            with, the views could not be built, or the results break their
+            layout, each with one WARNING.
     """
     from . import model_lab
     if isinstance(model_run, str):
@@ -22835,6 +22842,13 @@ def _model_results(
                 # rather than stop the run and lose them all
                 logging.warning("Models tab: the forecasts file could not be read (%s), so "
                                 "this run keeps no model results", exc)
+                return None
+            except KByDaysTooLarge as exc:
+                # A day's K by days values with every name the saved settings
+                # exclude pass the size limit: the saved column cannot be
+                # replayed, and as with per-category k no results are kept
+                logging.warning("Models tab: the saved settings (K by days) cannot be "
+                                "replayed: %s, so this run keeps no model results", exc)
                 return None
             if views is None:
                 return None

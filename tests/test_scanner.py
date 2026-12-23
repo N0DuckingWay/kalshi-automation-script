@@ -84,7 +84,7 @@ from kalshi_betting.scanner import (
     validate_pair_price,
 )
 
-from .conftest import make_k_table
+from .conftest import make_k_by_days, make_k_table
 
 # Balance handed to enrich_with_orderbook_prices. Deliberately far larger than
 # any fixture book: the affordability cap is min(book depth, what the budget
@@ -5209,6 +5209,35 @@ class TestEnrichmentSpreadRule:
         caplog.clear()
         with caplog.at_level(logging.INFO):
             priced = enrich(make_k_table(0.8), 1.0)
+        assert priced.tradeable is True and priced.max_contracts > 0
+        assert self._lines(caplog, "No affordable contract pairs") == []
+
+    def test_k_by_days_values_all_of_one_name_that_table(self, caplog):
+        # K by days takes the place of the run's own k (0.75 here), so when its
+        # values leave nothing to buy with, the line names them, never that k
+        pair = _ts_candidate(gap_days=10, pA=0.30, pB=0.62, nB=0.50)
+
+        def enrich(table, run_k):
+            """Price the pair with these K by days values on, under a run k."""
+            [enriched] = enrich_with_orderbook_prices(
+                _ts_orderbook_client(pA_fill=0.30, nB_fill=0.50, pB_ref=0.62), [pair],
+                _AMPLE_BALANCE_CENTS, settings=dataclasses.replace(
+                    _live(interval_discount=run_k, size_cap=1.0),
+                    pair_choice="expected", k_by_days=table))
+            return enriched
+
+        with caplog.at_level(logging.INFO):
+            enriched = enrich(make_k_by_days((1.0, 1.0, 1.0), overall=1.0), 0.75)
+        assert enriched.tradeable is False
+        [line] = self._lines(caplog, "No affordable contract pairs")
+        assert ("the budget affords 0; the per-trade bound is 0 (every k in the K by days "
+                "table is 1.00: time-series Kelly cannot be positive); skipping"
+                ) in line.getMessage()
+        assert "k = " not in line.getMessage()
+        # Control: one value under 1 prices the pair, even at a run k of 1
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            priced = enrich(make_k_by_days((1.0, 0.8, 1.0), overall=1.0), 1.0)
         assert priced.tradeable is True and priced.max_contracts > 0
         assert self._lines(caplog, "No affordable contract pairs") == []
 

@@ -5469,6 +5469,17 @@ def _folded_names(names: tuple[str, ...] | None) -> frozenset[str]:
     return frozenset(name.casefold() for name in names or ())
 
 
+class KByDaysTooLarge(ValueError):
+    """
+    KByDays' refusal of a table whose compact JSON (k_by_days_text) is over K_BY_DAYS_MAX_BYTES.
+
+    The table keeps the name of every category and tag its rules exclude, so
+    hundreds of long names pass the limit. KByDays checks the size last and
+    raises this for that rule alone, so the backtest can say that such values
+    were not measured and go on, and still stop on a table built wrong.
+    """
+
+
 @dataclass(frozen=True, repr=False)
 class KByDays:
     """
@@ -5491,8 +5502,9 @@ class KByDays:
         built_from (str): One printable line saying which pairs it was built from.
 
     Raises:
-        ValueError: If a rule above does not hold, or its compact JSON
-            (k_by_days_text) is over K_BY_DAYS_MAX_BYTES.
+        KByDaysTooLarge: If every other rule holds but its compact JSON
+            (k_by_days_text) is over K_BY_DAYS_MAX_BYTES (a ValueError).
+        ValueError: If a rule above does not hold.
     """
     groups: tuple[KDaysGroup, ...]
     overall: KDaysGroup
@@ -5505,6 +5517,8 @@ class KByDays:
         Check the whole table (the object is frozen).
 
         Raises:
+            KByDaysTooLarge: If every other rule holds but the compact JSON is
+                over K_BY_DAYS_MAX_BYTES (a ValueError).
             ValueError: If a rule of the class's description does not hold.
         """
         overall = self.overall
@@ -5543,8 +5557,8 @@ class KByDays:
         # The size last, once the table is known to be sound
         size = len(k_by_days_text(self))
         if size > K_BY_DAYS_MAX_BYTES:
-            raise ValueError(f"the K by days table's JSON is {size} bytes, over the "
-                             f"{K_BY_DAYS_MAX_BYTES}-byte limit (K_BY_DAYS_MAX_BYTES)")
+            raise KByDaysTooLarge(f"the K by days table's JSON is {size} bytes, over the "
+                                  f"{K_BY_DAYS_MAX_BYTES}-byte limit (K_BY_DAYS_MAX_BYTES)")
 
     def __repr__(self) -> str:
         """

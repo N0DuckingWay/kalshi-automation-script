@@ -628,6 +628,24 @@ class TestTheComparison:
             assert _results(entries(), end=end) == why
         assert f"K by days: not measured: {why}" in caplog.text
 
+    def test_names_too_long_to_keep_with_the_values_are_said(self, caplog):
+        # The values are kept with every name the saved settings exclude, in a
+        # file with a size limit: hundreds of long names pass it, and the page
+        # then says so, where stopping would lose the whole backtest
+        tags = tuple(f"Politics · {number:03d}{'x' * 77}" for number in range(400))
+        listing = {"SER": ("Sports", ())}
+        with caplog.at_level(logging.INFO):
+            why = _results(_season(), live=_live(exclude_tags=tags), listing=listing)
+        assert isinstance(why, str)
+        assert why.startswith("the names of the categories and tags the saved live settings "
+                              "exclude are too long to keep with the values (")
+        assert "32768-byte limit" in why
+        assert f"K by days: not measured: {why}" in caplog.text
+        # Shorter names are kept with the values, which are measured as usual
+        short = tuple(tag[:60] for tag in tags)
+        found = _results(_season(), live=_live(exclude_tags=short), listing=listing)
+        assert found.table.rules.exclude_tags == short
+
     def test_unreadable_settings_or_listing_are_said(self):
         assert backtester._k_by_days_results(
             None, entries=[], start_date=START, initial_balance=1.0, end_date=None,
@@ -757,6 +775,27 @@ class TestTheModelsPage:
             first = backtester._day_start_ts(self._APRIL)
             hours = [h for h in self._hours(entries) if h[2] >= first]
             assert view.rows == sum(row_set == "all" or h[5] for h in hours) > 0
+
+    def test_names_too_long_to_keep_with_a_day_s_values_leave_no_results(self, monkeypatch,
+                                                                         caplog):
+        # Saved values whose excluded names just fit their file's size limit:
+        # each day's own values say more about their pairs, and no longer fit
+        tags = tuple(f"Politics · {number:03d}{'x' * 55}" for number in range(400))
+        values = make_k_by_days(exclude_tags=tags)
+        spare = config.K_BY_DAYS_MAX_BYTES - len(config.k_by_days_text(values))
+        tags = (tags[0] + "x" * spare, *tags[1:])
+        values = make_k_by_days(exclude_tags=tags)
+        assert len(config.k_by_days_text(values)) == config.K_BY_DAYS_MAX_BYTES
+        saved = replace(self._saved(), k_by_days=values, exclude_tags=tags)
+        entries = self._entries()
+        run = self._run_of(monkeypatch, entries, (self._JUNE,))
+        with caplog.at_level(logging.WARNING):
+            assert backtester._model_results(
+                run, saved=backtester._saved_rule(saved, date(2026, 12, 17), 1.0),
+                entries=entries, saved_entries=entries, start_date=START,
+                initial_balance=10_000.0, run_k=0.75,
+                series_categories={"SER": ("Sports", ())}) is None
+        assert "the saved settings (K by days) cannot be replayed" in caplog.text
 
     def test_the_forecast_reads_each_hour_s_own_day(self, monkeypatch):
         entries = self._entries()

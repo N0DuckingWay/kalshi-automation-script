@@ -6490,6 +6490,18 @@ class TestKTable:
                 _varied_table(**changes)
             assert not isinstance(refused.value, config.KTableTooLarge), changes
 
+    def test_k_by_days_values_too_large_to_keep_are_their_own_refusal_too(self):
+        # The backtest says that such values were not measured and goes on; it
+        # stops on values built wrong
+        assert issubclass(config.KByDaysTooLarge, ValueError)
+        values = make_k_by_days()
+        with pytest.raises(config.KByDaysTooLarge, match=re.escape(
+                f"over the {config.K_BY_DAYS_MAX_BYTES}-byte limit")):
+            dataclasses.replace(values, built_from="x" * config.K_BY_DAYS_MAX_BYTES)
+        with pytest.raises(ValueError) as refused:
+            dataclasses.replace(values, built_from="two\nlines")
+        assert not isinstance(refused.value, config.KByDaysTooLarge)
+
     def test_a_table_of_no_category_reads_its_bands(self):
         # A backtest whose candidates' series were all missing from the listing
         table = _varied_table(cells=(), min_count=0.0)

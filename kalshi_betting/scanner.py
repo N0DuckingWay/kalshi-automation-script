@@ -7575,13 +7575,15 @@ def _enrich_pair(
         # binding one is whichever is smaller. A bound of 0 gets its own
         # wording: only 1 - k rounding to 0 (k = 1) makes one, since a
         # time-series pair's per-trade cap is never 0. With per-category k
-        # on, the bound reads the smallest k the run's table gives any pair
-        # (config.max_kelly_fraction), so the line names the table: every k
-        # in it is 1, and the run's own k is not read.
+        # or K by days on, the bound reads the smallest k the run's table
+        # gives any pair (config.max_kelly_fraction), so the line names the
+        # table: every k in it is 1, and the run's own k is not read.
         why = ""
         if bound == 0:
             k_text = ("every k in the per-category k table is 1.00"
                       if settings.category_k is not None
+                      else "every k in the K by days table is 1.00"
+                      if settings.k_by_days is not None
                       else f"k = {settings.interval_discount:.2f}")
             why = (
                 f"; the per-trade bound is 0 ({k_text}: "
