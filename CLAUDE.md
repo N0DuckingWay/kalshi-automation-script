@@ -176,7 +176,7 @@ python3 -m kalshi_betting.v2_probe --ticker <TICKER> [--step no-mapping|unfillab
 
 ## CI and Tests
 
-CI (`.github/workflows/ci.yml`) runs ruff and pytest on every push to `main` and on every pull request; both must pass. Tests run offline against `MagicMock` clients, and `tests/conftest.py`'s autouse fixtures keep every test off the real live defaults, caches, logs and Kalshi. Do not bump the `kalshi-python-sync==3.2.0` pin (3.13.0 needs Python 3.13 and breaks CI), and keep `pyproject.toml`'s package-discovery table. Some tests read these notes, so editing a sentence can fail them; they read this file and every file under `docs/claude/` as one text (`tests/claude_docs.py`), so moving a paragraph between those files does not. Details are in `docs/claude/ci-and-packaging.md`.
+CI (`.github/workflows/ci.yml`) runs ruff and pytest on every push to `main`, and on a pull request unless its size gate skips them (small one-file changes, for example); both must pass. The tests run as four parallel parts (`tests/ci_parts.py`), and the required check `Test (pytest)` passes only when every test ran in one of them. Tests run offline against `MagicMock` clients, and `tests/conftest.py`'s autouse fixtures keep every test off the real live defaults, caches, logs and Kalshi. Do not bump the `kalshi-python-sync==3.2.0` pin (3.13.0 needs Python 3.13 and breaks CI), and keep `pyproject.toml`'s package-discovery table. Some tests read these notes, so editing a sentence can fail them; they read this file and every file under `docs/claude/` as one text (`tests/claude_docs.py`), so moving a paragraph between those files does not. Details are in `docs/claude/ci-and-packaging.md`.
 
 ---
 
