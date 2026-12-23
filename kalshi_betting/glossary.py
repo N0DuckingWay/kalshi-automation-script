@@ -213,6 +213,23 @@ TERMS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
      "Spots columns that carry the same information and columns that line up with "
      "a pair paying, never proof of a cause.",
      _PAIRS),
+    ("Model based trading",
+     "Yes: the backtest replays a trained model, buying, adding to and selling "
+     "down each time-series pair at the model's forecast that it pays, in place of "
+     "k. While Yes, spread band 0-1, tier floors off, Skip if closing within off "
+     "and no selling are held, as model mode always trades, and so are the "
+     "minimum price movement and the wait after a trade you saved; the size cap, "
+     "Rebalance, Rebalance until and the exclusions stay yours to pick. Live runs "
+     "do not trade in model mode yet.",
+     "Shows how a model's own forecasts would have traded, beside the one-k "
+     "scenarios.",
+     _BACKTEST),
+    ("Model",
+     "Which trained model Model based trading replays: Logit, Random forest, "
+     "XGBoost or Neural network. Each was trained month by month, only on pairs "
+     "settled before the month it forecasts; the Models tab compares them.",
+     "Lets you compare the models' trading under the same settings.",
+     _BACKTEST),
     ("Per-category k",
      "Yes: each time-series pair is sized at its own k, read from a table the "
      "backtest measures: k̂ for the pair's Kalshi category in the band of its mid "
@@ -476,8 +493,8 @@ _KEY_SUFFIX = " (models)"
 
 _LINK_STYLE = "font-size:13px; font-family:sans-serif;"
 # scroll-margin-top keeps a jump to #terms below the page's sticky filter bar
-# (dashboard.py's #flt-bar, position:sticky; top:0): the bar's fourteen
-# controls (twelve selects and two check-box menus) wrap onto rows of about
+# (dashboard.py's #flt-bar, position:sticky; top:0): the bar's sixteen
+# controls (fourteen selects and two check-box menus) wrap onto rows of about
 # 35px, with a summary paragraph under them. On a test page in a browser,
 # with the red note empty, the bar stands about 175px tall in a window
 # 1280px wide and about 210px at 1024px, and 220px clears both; at 800px it

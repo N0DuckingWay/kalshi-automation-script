@@ -65,6 +65,11 @@ defaults:
 - **Skip if closing within** 3, 7 or 14 days, **excluded categories and tags**, **tier floors**
   (the minimum price gap by deadline distance), the **spread band**, `k`, the **size cap**, and
   **per-category k** (a `k` for each Kalshi category and spread band, from the backtest).
+- **Model based trading**: size, add to and trim each pair at a trained model's forecast of the
+  chance it pays, in place of `k`. It is off unless saved. Once saved, every real-money run,
+  scheduled ones included, trades with that one model file. Model mode also holds tier floors, the
+  spread band, selling, "Skip if closing within" and per-category k at fixed values (the Trading
+  tab shows them).
 
 The bot no longer trades *same-title pairs* (one question listed twice); any still held settle on
 their own. It skips Kalshi's combo (MVE) markets.
@@ -73,7 +78,7 @@ their own. It skips Kalshi's combo (MVE) markets.
 (Monday 09:00 Pacific), and builds `backtest_dashboard.html`, where a filter bar picks among
 scenarios for the settings above. Every full run also rebuilds the *pair database*
 (`pair_data.sqlite`, every potential pair hour by hour) and trains four models that forecast
-which pairs pay; live runs do not trade on the models yet.
+which pairs pay; a live run trades on one of them only when you save it under Model based trading.
 
 ---
 

@@ -117,8 +117,9 @@ from kalshi_betting.treasury import (
 # test_backtester as a module, never its classes: a Test* class imported
 # here would be collected twice
 from . import dashboard_chunks_golden, dashboard_golden
+from . import model_results_fixture as _mfx
 from . import test_backtester as _tb
-from .conftest import make_k_table, save_config_live_defaults
+from .conftest import make_k_table, make_model_pin, save_config_live_defaults
 
 _XSS_TITLE = "<script>alert(1)</script>Will BTC exceed $80k by December 2026 or later?"
 
@@ -7056,7 +7057,9 @@ class TestFilterSummary:
                          "T.catk_single_label", "T.catk_single_none",
                          "T.catk_single_fallback", "T.catk_rebalance", "D.text.catk_notes",
                          "T.sync_catk_earlier", "T.sync_catk_yes", "T.sync_catk_cap",
-                         "T.sync_catk_wait"):
+                         "T.sync_catk_wait", "D.text.model_scenario",
+                         "D.text.model_rebalance", "D.text.model_notes", "T.model_proposal",
+                         "T.model_close", "T.cal_title_model", "T.cal_axes_model"):
             assert template in js
         # Nor the tier-floors-off views' words, nor the Sell and Min. days
         # selects': Python's scenario, note, sell-level, minimum-days and k-hat
@@ -8852,8 +8855,8 @@ class TestTradingSync:
         assert query.get("exclude_category", []) == list(excluded)
         assert query.get("exclude_tag", []) == list(excluded_tags)
         assert "category" not in query and "tag" not in query
-        assert query["category_k"] == "off"
-        known = {"category_k", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
+        assert query["category_k"] == "off" and query["model"] == "off"
+        known = {"category_k", "model", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
                  "source", "exclude_category", "exclude_tag", "rebalance",
                  "min_price_move", "rebalance_min_days_to_maturity", "rebalance_wait_days",
                  "sell_at", "sell_min_days", "buy_min_days_to_close"}
@@ -15404,9 +15407,9 @@ class TestRebalanceSelect:
     def test_the_select_follows_the_size_cap_and_is_rendered_shut(self, monkeypatch, tmp_path):
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
         ids = re.findall(r'<select id="(flt-[a-z]+)"', page)
-        assert ids == ["flt-catk", "flt-band", "flt-tier", "flt-k", "flt-cap", "flt-close",
-                       "flt-rebalance", "flt-move", "flt-until", "flt-wait", "flt-sell",
-                       "flt-days"]
+        assert ids == ["flt-modelon", "flt-model", "flt-catk", "flt-band", "flt-tier", "flt-k",
+                       "flt-cap", "flt-close", "flt-rebalance", "flt-move", "flt-until",
+                       "flt-wait", "flt-sell", "flt-days"]
         # ... and before the Exclude categories and Exclude tags menus
         bar = page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
         assert (bar.index('id="flt-cap"') < bar.index('id="flt-rebalance"')
@@ -15623,8 +15626,9 @@ class TestCategoryKBarMenu:
             self, monkeypatch, tmp_path):
         page = _rb_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
         bar = _ck_bar(page)
-        assert re.findall(r"<label>([^<:]+): <select", bar)[:2] == ["Per-category k",
-                                                                    "Spread band"]
+        # After the two model menus (TestModelBarMenu)
+        assert re.findall(r"<label>([^<:]+): <select", bar)[:4] == [
+            "Model based trading", "Model", "Per-category k", "Spread band"]
         assert bar.index('id="flt-catk"') < bar.index('id="flt-band"')
         assert bar.count('id="flt-catk"') == 1
         options, note = _ck_menu(page)
@@ -15655,11 +15659,12 @@ class TestCategoryKBarMenu:
             assert "close" not in data
         # The runs' wait after a trade (the run's own, 7 days) on its menu
         assert data["catk_wait"] == 0 and data["base_wait"] == 7
-        # The three keys follow the runs' own, before the Sell view's
+        # The three keys follow the runs' own, before the model menus'
+        # (TestModelBarMenu) and the Sell view's
         keys = list(data)
         at = keys.index("catk_offer")
         assert keys[at - 4:at + 3] == [*_CK_BASE_KEYS, "catk_offer", "catk_why", "catk_band"]
-        assert keys[at + 3] == "sell_blocks"
+        assert keys[at + 3] == "model_offer"
 
     # Each page lacks one thing the runs held fixed; the note names the first
     @pytest.mark.parametrize(("case", "why"), [
@@ -16032,7 +16037,7 @@ class TestCategoryKScript:
             query = TestTradingSync._query(told[0])
             # The table, every value the runs held, the Rebalance choices
             # shown, and k, the cap and the wait as the Trading tab has them
-            assert query == {"category_k": table.digest, **held,
+            assert query == {"category_k": table.digest, "model": "off", **held,
                              "k": repr(data["ks"][0]["value"]),
                              "size_cap": repr(data["caps"][0]["value"]),
                              "rebalance": rebalance,
@@ -19987,8 +19992,11 @@ class TestParkedChunks:
     every case's for the glossary term "Skip if closing within" in the page's
     Terms section, for the forecast's scores, for the glossary term
     "Per-category k" (with "k" and "k̂ − k" reworded) and for its "Rebalance"
-    entry saying held pairs are checked every day, each previous one in the
-    fixture's "amended" notes), and
+    entry saying held pairs are checked every day, and every case's for the
+    bar's "Model based trading" and "Model" menus with their glossary terms
+    and base-block keys, and once for the bar proposing model mode on the
+    Trading tab (its sync texts and the form budget the model file's name
+    takes), each previous one in the fixture's "amended" notes), and
     the parking folder is gone however the build ends but a kill (or a
     Ctrl-C during that folder's own deletion). A files folder that cannot
     take the parking folder stops the build with the mkdir's own error."""
@@ -26341,22 +26349,40 @@ class TestMixedSelection:
     def test_the_confirm_form_adds_what_config_says(self):
         # config.DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES is what a real
         # confirmation page's form adds to the address's fields when it is
-        # posted: its fingerprint, nonce and token, its longest action and the
-        # attention box, each joined by "&". The address's own fields come back
-        # as they were sent
+        # posted, at its longest: its fingerprint, nonce and token, in model
+        # mode the model's file name (model_file, whose longest is the
+        # longest kind's), its longest action and the attention box, each
+        # joined by "&". The address's own fields come back as they were sent
         from . import test_defaults_server as _tds
-        query = ("tier_floors=off&spread_min=0&spread_max=0.5&k=0.8&size_cap=0.1"
-                 "&exclude_category=Sports&exclude_tag=Health%20%C2%B7%20Flu")
-        response = _tds._get(_tds._app(), f"/confirm?{query}")
-        assert response.status == 200, response.body[:500]
-        sent = [tuple(pair) for pair in parse_qsl(query, strict_parsing=True)]
-        form = _tds._click(response.body, "confirm")
-        assert [pair for pair in form if pair[0] in dict(sent)] == sent
-        extra = [pair for pair in form if pair[0] not in dict(sent) and pair[0] != "action"]
-        assert [name for name, _ in extra] == ["fingerprint", "nonce", "token"]
-        # Each action a confirmation page's buttons send, with the box ticked
-        longest = max(len(_browser_form(extra + [("ack_attention", "1"), ("action", action)]))
-                      + 1 for action in defaults_server._CONFIRM_ACTIONS)
+        longest_kind = max(config.MODEL_KINDS, key=len)
+        pin = _tds._write_model(kind=longest_kind)
+        # Model mode's query, its fields in the trading page's own order
+        values = {"category_k": "off", "model": pin.digest, "tier_floors": "off",
+                  "spread_min": "0", "spread_max": "1", "k": "0.8", "size_cap": "0.1",
+                  "buy_min_days_to_close": "off", "sell_at": "off", "sell_min_days": "off"}
+        fixed = "&".join(f"{name}={values[name]}" for name in defaults_server._FIELDS
+                         if name in values)
+        for query, own in (
+                ("tier_floors=off&spread_min=0&spread_max=0.5&k=0.8&size_cap=0.1"
+                 "&exclude_category=Sports&exclude_tag=Health%20%C2%B7%20Flu",
+                 ["fingerprint", "nonce", "token"]),
+                (f"{fixed}&exclude_category=Sports&exclude_tag=Health%20%C2%B7%20Flu",
+                 ["fingerprint", "nonce", "token", "model_file"])):
+            response = _tds._get(_tds._app(), f"/confirm?{query}")
+            assert response.status == 200, response.body[:500]
+            sent = [tuple(pair) for pair in parse_qsl(query, strict_parsing=True)]
+            form = _tds._click(response.body, "confirm")
+            assert [pair for pair in form if pair[0] in dict(sent)] == sent
+            extra = [pair for pair in form if pair[0] not in dict(sent) and pair[0] != "action"]
+            assert [name for name, _ in extra] == own
+            # Each action a confirmation page's buttons send, with the box ticked
+            longest = max(len(_browser_form(extra + [("ack_attention", "1"),
+                                                     ("action", action)]))
+                          + 1 for action in defaults_server._CONFIRM_ACTIONS)
+        # The model-mode form, with the longest kind's file name, is the longest
+        assert dict(extra)["model_file"] == pin.file
+        assert len(pin.file) == max(len(f"{kind}-20261218T113949Z-1a2b3c4d.joblib")
+                                    for kind in config.MODEL_KINDS)
         assert longest == config.DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES
 
     def test_a_proposal_at_the_page_s_limit_can_still_be_saved(self):
@@ -26367,40 +26393,51 @@ class TestMixedSelection:
         # encodeURIComponent) fits its own budget and the request line, the
         # trading page shows it, and the form it posts back, with its
         # longest action and the attention box, fits the server's request
-        # and saves every name
+        # and saves every name. Once at a fixed k, and once in model mode
+        # with the longest kind's model file, whose form also carries the
+        # file's name (model_file)
         from . import test_defaults_server as _tds
         max_query = config.TRADING_QUERY_MAX_BYTES
         max_form = dashboard._sync_max_form_bytes()
-        base = [("tier_floors", "off"), ("spread_min", "0"), ("spread_max", "0.5"),
-                ("k", "0.8"), ("size_cap", "0.1")]
+        pin = _tds._write_model(kind=max(config.MODEL_KINDS, key=len))
+        fixed_k = [("tier_floors", "off"), ("spread_min", "0"), ("spread_max", "0.5"),
+                   ("k", "0.8"), ("size_cap", "0.1")]
+        model = [("category_k", "off"), ("model", pin.digest), ("tier_floors", "off"),
+                 ("spread_min", "0"), ("spread_max", "1"), ("k", "0.8"), ("size_cap", "0.1"),
+                 ("buy_min_days_to_close", "off"), ("sell_at", "off"),
+                 ("sell_min_days", "off")]
+        for base, saved_model in ((fixed_k, None), (model, pin)):
 
-        def pairs_of(names):
-            return base + [("exclude_tag", name) for name in names]
+            def pairs_of(names, base=base):
+                return base + [("exclude_tag", name) for name in names]
 
-        names = [f"T{i:03d} (a!b'c~d) {'x' * 60}" for i in range(400)]
-        while len(_browser_form(pairs_of(names))) > max_form:
-            names.pop()
-        names[-1] += "y" * (max_form - len(_browser_form(pairs_of(names))))
-        pairs = pairs_of(names)
-        assert len(_browser_form(pairs)) == max_form
-        query = "&".join(f"{name}={_uri_component(value)}" for name, value in pairs)
-        # The form, not the query, is what binds these names (each ' of the
-        # query counted as the three bytes the browser sends)
-        assert len(query) + 2 * query.count("'") < max_query
-        assert len(names) <= config.DEFAULTS_SERVER_MAX_FILTER_NAMES
-        target = f"/confirm?{query}"
-        assert len(f"GET {target} HTTP/1.1\r\n") <= config.DEFAULTS_SERVER_REQUEST_LINE_MAX_BYTES
-        assert len(target) <= config.DEFAULTS_SERVER_MAX_REQUEST_BYTES
-        app = _tds._app()
-        response = _tds._get(app, target)
-        assert response.status == 200, response.body[:500]
-        form = _tds._click(response.body, "confirm")
-        longest = [pair for pair in form if pair[0] != "action"] + [
-            ("ack_attention", "1"), ("action", "dry_run")]
-        assert len("/confirm") + len(_browser_form(longest)) \
-            <= config.DEFAULTS_SERVER_MAX_REQUEST_BYTES
-        assert _tds._post(app, form).status == 303
-        assert config.read_saved_live_defaults().exclude_tags == tuple(names)
+            names = [f"T{i:03d} (a!b'c~d) {'x' * 60}" for i in range(400)]
+            while len(_browser_form(pairs_of(names))) > max_form:
+                names.pop()
+            names[-1] += "y" * (max_form - len(_browser_form(pairs_of(names))))
+            pairs = pairs_of(names)
+            assert len(_browser_form(pairs)) == max_form
+            query = "&".join(f"{name}={_uri_component(value)}" for name, value in pairs)
+            # The form, not the query, is what binds these names (each ' of the
+            # query counted as the three bytes the browser sends)
+            assert len(query) + 2 * query.count("'") < max_query
+            assert len(names) <= config.DEFAULTS_SERVER_MAX_FILTER_NAMES
+            target = f"/confirm?{query}"
+            assert len(f"GET {target} HTTP/1.1\r\n") \
+                <= config.DEFAULTS_SERVER_REQUEST_LINE_MAX_BYTES
+            assert len(target) <= config.DEFAULTS_SERVER_MAX_REQUEST_BYTES
+            app = _tds._app()
+            response = _tds._get(app, target)
+            assert response.status == 200, response.body[:500]
+            form = _tds._click(response.body, "confirm")
+            assert (("model_file", pin.file) in form) is (saved_model is not None)
+            longest = [pair for pair in form if pair[0] != "action"] + [
+                ("ack_attention", "1"), ("action", "dry_run")]
+            assert len("/confirm") + len(_browser_form(longest)) \
+                <= config.DEFAULTS_SERVER_MAX_REQUEST_BYTES
+            assert _tds._post(app, form).status == 303
+            saved = config.read_saved_live_defaults()
+            assert saved.exclude_tags == tuple(names) and saved.model == saved_model
 
     def test_a_posted_form_too_long_is_not_told(self, monkeypatch, tmp_path):
         # The script counts a proposal's fields as a browser posts them back
@@ -29560,3 +29597,550 @@ class TestWaitInTheLiveRuleLine:
         assert self._clause(self._bar(None), 7) == (
             'choose Rebalance yes and Min. price movement "any" in the filter bar to see it')
         assert self._clause(self._bar(None), None) == self._clause(self._bar(None), 7)
+
+
+# ---------------------------------------------------------------------------
+# Model based trading on the backtest bar: the Model based trading and Model
+# menus, the models' replays packed as chunks, and the page script at "Yes"
+# ---------------------------------------------------------------------------
+
+
+# The two kinds the bar's tests replay, and each replay's Rebalance choices
+_MD_KINDS = ("logit", "xgboost")
+_MD_CAPS = (0.05, 0.2, 1.0)
+
+
+def _md_trades(slot: int, key: str, cap: float) -> list:
+    """One replay's trades: _ck_trades at a contract count set by the size
+    cap and k values set by the model (slot) and Rebalance choice (key), so
+    every (kind, cap, choice) replay lists different trades; the choices
+    but "no" add the KXRAIN trade (Climate · Rain)."""
+    n = 3 + _MD_CAPS.index(cap) if cap in _MD_CAPS else 2
+    return _ck_trades(n, (0.3 + 0.1 * slot, 0.35, 0.4 + 0.01 * _CK_KEYS.index(key)),
+                      rain=key != "no")
+
+
+def _md_results(*, caps: tuple = _MD_CAPS, kinds: tuple = _MD_KINDS, held=(None, 7),
+                replays: bool = True, trained: tuple = config.MODEL_KINDS,
+                saved: str = "band") -> backtester.ModelResults:
+    """
+    The models' results (tests/model_results_fixture.py) with Backtest tab
+    replays this page's bar can show: each kind in `kinds` at each cap in
+    `caps` and each Rebalance choice, every replay at band 0-1 with the tier
+    floors off, and `held` the (minimum price movement, wait after a trade)
+    they held. Without `replays` there are none, as on a run that replayed
+    none.
+    """
+    base = _mfx.model_results(saved=saved, trained=trained)
+    if not replays:
+        return dataclasses.replace(base, cap_replays=None, held_rebalance=None)
+    reps = {}
+    for slot, kind in enumerate(kinds):
+        for key in _CK_KEYS:
+            for cap in caps:
+                trades = _md_trades(slot, key, cap)
+                reps[(kind, cap, key)] = SweepPoint(
+                    k=0.75, trades=trades,
+                    equity_df=backtester._build_equity_curve(trades, _FLT_START, 1000.0),
+                    spread_band=(0.0, 1.0), size_cap=cap, tier_floors=False)
+    return dataclasses.replace(base, cap_replays=reps, held_rebalance=held)
+
+
+def _md_base(own: str = "off") -> BacktestSweep:
+    """A sweep whose bar can show every value the replays held, without per-category
+    k's runs: the tier-floors-off family (band 0-1), the Rebalance family with
+    its "Rebalance until" choices and "Skip if closing within" off, as the
+    run's own choice ("off") or beside its own 7 days ("close")."""
+    if own == "off":
+        return dataclasses.replace(_kc_sweep_until(_kc_sweep_tiers()),
+                                   buy_min_days_to_close=False)
+    return _cl_views_sweep()
+
+
+def _md_offering(own: str = "off", base: BacktestSweep | None = None,
+                 **results) -> BacktestSweep:
+    """_md_base(own) (or `base`) carrying _md_results(**results)."""
+    return dataclasses.replace(base or _md_base(own), models=_md_results(**results))
+
+
+def _md_menu(page: str) -> tuple[str, str, str]:
+    """The Model based trading select's options, its grey note ("" for none)
+    and the Model select's options."""
+    bar = _ck_bar(page)
+    found = re.search(r'<select id="flt-modelon" disabled autocomplete="off" title="([^"]*)">'
+                      r'(.*?)</select></label>(&nbsp;<span id="flt-modelon-note"[^>]*>'
+                      r'([^<]*)</span>)?', bar)
+    assert html.unescape(found.group(1)) == dashboard._MODEL_TITLE
+    kinds = re.search(r'<select id="flt-model" disabled autocomplete="off" title="[^"]*">'
+                      r'(.*?)</select>', bar)
+    return found.group(2), html.unescape(found.group(4) or ""), kinds.group(1)
+
+
+# The section notes the script shows at "Yes", each on a page with its
+# section (found by an element of its own; None: the Per-category k Table,
+# on a page whose sweep ran per-category k): the k discount and k̂ sections,
+# the Per-category k Table and the Scenario Explorer
+_MD_NOTE_IDS = {"model-kd-note": 'id="kd-rows"', "model-khat-note": 'id="khat-rows"',
+                "model-catk-note": None, "model-scn-note": 'id="scn-banner"'}
+
+
+def _md_sections(page: str, sweep: BacktestSweep) -> dict[str, bool]:
+    """Whether the page has each _MD_NOTE_IDS note's section."""
+    return {element: (sweep.category_k is not None if marker is None else marker in page)
+            for element, marker in _MD_NOTE_IDS.items()}
+_MD_BAR_NOTES = ("flt-model-held-note", "flt-model-sync-note", "flt-model-from-note")
+
+
+class TestModelBarMenu:
+    """The bar's first two menus, Model based trading and Model, as Python
+    renders them: "No" (selected) and, only on a page that can show every
+    value the models' replays held and carries a replay of every trained
+    model at each of its size caps and Rebalance choices, "Yes"; elsewhere a
+    grey note naming the first thing the page lacks. The Model menu lists
+    the replayed models, the saved model chosen. The base block names each
+    (model, cap, Rebalance choice) replay's chunk ("grid_model") and the
+    values the page script sets at "Yes"; the section notes and the bar's
+    grey notes the script shows at "Yes" are on offering pages alone."""
+
+    _NO = '<option value="no" selected>No</option>'
+    _YES = '<option value="yes">Yes</option>'
+
+    @pytest.mark.parametrize("own", ["off", "close"])
+    def test_yes_is_offered_where_the_page_can_show_the_replays(
+            self, monkeypatch, tmp_path, own):
+        sweep = _md_offering(own)
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        options, note, kinds = _md_menu(page)
+        assert options == self._NO + self._YES
+        assert note == "" and "flt-modelon-note" not in page
+        # The replayed kinds in config's order, the first chosen (nothing
+        # was saved in model mode)
+        assert kinds == ('<option value="logit" selected>Logit</option>'
+                         '<option value="xgboost">XGBoost</option>')
+        bar = _ck_bar(page)
+        assert re.findall(r"<label>([^<:]+): <select", bar)[:3] == [
+            "Model based trading", "Model", "Per-category k"]
+        data = TestFilterPage._data(page)
+        assert (data["model_offer"], data["model_why"]) == (True, None)
+        assert data["model_kinds"] == list(_MD_KINDS)
+        assert data["bands"][data["model_band"]]["value"] == [0.0, 1.0]
+        # The held minimum (none: "any") and wait (the run's own 7 days)
+        assert (data["model_move"], data["model_wait"]) == ("0", "0")
+        assert data["base_wait"] == 7
+        first = _mfx.MONTHS[0]
+        assert data["model_first"] == f"{first:%B} {first.year}"
+        # One cell per cap, each naming its four Rebalance choices' chunks,
+        # every replay its own chunk file beside the page
+        assert list(data["grid_model"]) == list(_MD_KINDS)
+        ids = [cell[key] for kind in _MD_KINDS for cell in data["grid_model"][kind]
+               for key in _CK_KEYS]
+        assert all(list(cell) == list(_CK_KEYS)
+                   for kind in _MD_KINDS for cell in data["grid_model"][kind])
+        assert len(ids) == len(set(ids)) == len(_MD_KINDS) * len(_MD_CAPS) * len(_CK_KEYS)
+        assert {f"{data['sidecar_dir']}/chunk-{cid}.js" for cid in ids} <= set(page.files)
+        # The keys follow per-category k's, before the Sell view's: the
+        # replays, then the model files the bar proposes and recognises
+        keys = list(data)
+        at = keys.index("model_offer")
+        assert keys[at - 4:at] == ["catk_band", "grid_model", "model_digest", "model_known"]
+        # Each kind's final file, and every final file's kind
+        finals = _mfx.model_results().final_models
+        assert data["model_digest"] == {entry[0]: entry[2] for entry in finals}
+        assert data["model_known"] == {entry[2]: entry[0] for entry in finals}
+        assert keys[at:at + 7] == ["model_offer", "model_why", "model_move", "model_wait",
+                                   "model_band", "model_kinds", "model_first"]
+        assert keys[at + 7] == "sell_blocks"
+        # The notes the script shows at Yes, hidden until then: the bar's
+        # always, each section's where the page has the section
+        for element, section in _md_sections(page, sweep).items():
+            assert (f'id="{element}"' in page) is section, element
+        assert 'id="model-kd-note"' in page
+        for element in _MD_BAR_NOTES:
+            assert f'id="{element}"' in page, element
+        for element in _MD_BAR_NOTES:
+            assert re.search(rf'id="{element}"[^>]*display:none', page), element
+        assert html.escape(data["text"]["model_from"].format(month=data["model_first"])) in page
+
+    def test_the_saved_model_is_chosen(self, monkeypatch, tmp_path):
+        # Saved in model mode with XGBoost (the fixture's saved kind)
+        page = _cl_page(monkeypatch, tmp_path, _md_offering(saved="model"))
+        _, _, kinds = _md_menu(page)
+        assert kinds == ('<option value="logit">Logit</option>'
+                         '<option value="xgboost" selected>XGBoost</option>')
+
+    # Each page lacks one thing the replays held or needed; the note names the first
+    @pytest.mark.parametrize(("case", "why"), [
+        ("no_models", "not_run"), ("none_trained", "not_run"), ("not_replayed", "not_replayed"),
+        ("own_band_alone", "band"), ("one_band_no_tiers", "tiers"),
+        ("no_close_sweep_own_7", "close"),
+        ("no_rebalance", "rebalance"), ("other_move", "move"), ("other_wait", "wait"),
+        ("missing_cap", "caps")])
+    def test_yes_is_not_offered_and_the_note_says_why(self, monkeypatch, tmp_path, case, why):
+        sweeps = {
+            "no_models": lambda: _md_base(),
+            "none_trained": lambda: _md_offering(trained=(), replays=False),
+            "not_replayed": lambda: _md_offering(replays=False),
+            # The run's own band (0.3-0.6) alone, or 0-1 alone with no
+            # tier-floors-off family
+            "own_band_alone": lambda: _md_offering(base=dataclasses.replace(
+                _kc_sweep(), primary=_kc_sweep().scenarios[2],
+                points=[_kc_sweep().scenarios[2]], scenarios=[], cap_sweep=None,
+                calibrations_by_band={})),
+            "one_band_no_tiers": lambda: _md_offering(base=dataclasses.replace(
+                _kc_sweep(), scenarios=[], cap_sweep=None)),
+            "no_close_sweep_own_7": lambda: dataclasses.replace(
+                _md_offering(), buy_min_days_to_close=7),
+            "no_rebalance": lambda: _md_offering(base=dataclasses.replace(
+                _kc_sweep_tiers(), buy_min_days_to_close=False)),
+            # A minimum or a wait the bar does not offer
+            "other_move": lambda: _md_offering(held=(0.37, 7)),
+            "other_wait": lambda: _md_offering(held=(None, 11)),
+            # No replay at the bar's 100% cap
+            "missing_cap": lambda: _md_offering(caps=(0.05, 0.2)),
+        }
+        page = _cl_page(monkeypatch, tmp_path, sweeps[case]())
+        options, note, kinds = _md_menu(page)
+        assert options == self._NO
+        assert note == dashboard._MODEL_NOT_OFFERED.format(why=dashboard._MODEL_WHY[why])
+        data = TestFilterPage._data(page)
+        assert (data["model_offer"], data["model_why"]) == (False, why)
+        # The replays are packed wherever there are any
+        assert ("grid_model" in data) is (case not in ("no_models", "none_trained",
+                                                      "not_replayed"))
+        # The section notes and the bar's hidden notes are left out
+        for element in (*_MD_NOTE_IDS, *_MD_BAR_NOTES):
+            assert f'id="{element}"' not in page, (case, element)
+        if case == "none_trained":
+            assert kinds == ('<option value="" disabled selected>'
+                             f'{dashboard._MODEL_NONE_TRAINED}</option>')
+
+    def test_a_replay_that_cannot_be_packed_costs_the_replays_alone(
+            self, monkeypatch, tmp_path, caplog):
+        # One replay's trade has no k to price it at: the replays are not
+        # packed, the rest of the page is, and the note says so
+        sweep = _md_offering()
+        key = ("xgboost", 0.2, "7")
+        bad = dataclasses.replace(sweep.models.cap_replays[key].trades[0],
+                                  interval_discount=None)
+        point = sweep.models.cap_replays[key]
+        sweep.models.cap_replays[key] = dataclasses.replace(
+            point, trades=[bad, *point.trades[1:]])
+        with caplog.at_level(logging.WARNING):
+            page = _cl_page(monkeypatch, tmp_path, sweep)
+        assert "XGBoost" in caplog.text
+        data = TestFilterPage._data(page)
+        assert (data["model_offer"], data["model_why"]) == (False, "unavailable")
+        assert "grid_model" not in data
+        plain = TestFilterPage._data(_cl_page(monkeypatch, tmp_path / "plain", _md_base()))
+        assert data["grid"] == plain["grid"]
+
+    def test_each_replay_s_chunk_holds_its_trades_at_the_model_s_forecast(
+            self, monkeypatch, tmp_path):
+        sweep = _md_offering()
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data, chunks = TestFilterPage._data(page), TestFilterPage._chunks(page)
+        for kind in _MD_KINDS:
+            for ci, cap in enumerate(_MD_CAPS):
+                for key in _CK_KEYS:
+                    trades = sweep.models.cap_replays[(kind, cap, key)].trades
+                    listed = chunks[data["grid_model"][kind][ci][key]]["list"]
+                    assert listed["model"] is True
+                    assert listed["views"]["all"]["n"] == len(trades)
+                    # Each trade priced at its own k: the model's forecast
+                    assert listed["trade_k"] == [t.interval_discount for t in trades]
+                    cal = listed["views"]["all"]["cal"]
+                    assert cal["axes"] == dashboard._CALIBRATION_TEXT["cal_axes_model"]
+        # No other chunk is a model's
+        model_ids = {cell[key] for kind in _MD_KINDS for cell in data["grid_model"][kind]
+                     for key in _CK_KEYS}
+        assert {cid for cid, chunk in chunks.items() if chunk["list"].get("model")} == model_ids
+        # The Exclude menus list the category and tag only the replays
+        # traded, at 0 trades
+        menus = _page_elements(page)["menus"]
+        assert "Climate (0)" in [row["text"] for row in menus["flt-cat"]["rows"]]
+        assert "Climate · Rain (0)" in [row["text"] for row in menus["flt-tag"]["rows"]]
+
+    def test_the_model_calibration_reads_the_forecast_against_whether_the_pair_paid(self):
+        # Two trades sized at a model's k: the forecast is 1 - k x mid
+        # spread, and a pair paid unless A settled NO and B YES
+        won, lost = (dataclasses.replace(t, interval_discount=0.5)
+                     for t in _kc_trades(4, 2))
+        lost = dataclasses.replace(lost, outcome_a="no", outcome_b="yes")
+        won = dataclasses.replace(won, outcome_a="yes", outcome_b="yes")
+        observed = dashboard._spread_observations([won, lost], model=True)
+        spreads = [dashboard._entry_mid_spread(t) for t in (won, lost)]
+        assert observed == [
+            (pytest.approx(config.time_series_profit_prob(spreads[0], k=0.5)), 1),
+            (pytest.approx(config.time_series_profit_prob(spreads[1], k=0.5)), 0)]
+        assert dashboard._calibration_title(0.1, 0.3, model=True).startswith("Model calibration")
+
+
+class TestModelScript:
+    """The bar's Model based trading and Model menus as the page script runs
+    them. "Yes" draws the replay the Model, Size cap, Rebalance and
+    "Rebalance until" selects pick, and shuts every other select on the
+    value the replays held; the Exclude menus stay open, a view of that
+    replay's trades. The section notes and the bar's grey notes show only
+    then. "No" shuts the Model select and opens the rest again. Framed in
+    the live dashboard, the bar at "Yes" tells the Trading tab only the size
+    cap and the rebalancing it shows, and a proposal arriving at "Yes" keeps
+    "Yes", takes its cap, rebalancing and exclusions, and names each held
+    setting it differs on."""
+
+    @staticmethod
+    def _src(data: dict, kind: str, cap: int, key: str) -> str:
+        """The chunk file the script loads for one replay."""
+        return f'{data["sidecar_dir"]}/chunk-{data["grid_model"][kind][cap][key]}.js'
+
+    @pytest.mark.parametrize("own", ["off", "close"])
+    def test_yes_draws_each_replay_and_holds_every_other_menu(
+            self, monkeypatch, tmp_path, own):
+        # Own "Skip if closing within" off, or 7 days with off among the
+        # others: either way Rebalance and "Rebalance until" stay open at Yes
+        sweep = _md_offering(own)
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        text = data["text"]
+        until = TestCategoryKScript._until(data, 7)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["snap", "start"],
+            ["set", "flt-modelon", "yes"], ["fire", "flt-modelon"], ["wait"], ["settle"],
+            ["snap", "yes"],
+            ["set", "flt-cap", "0"], ["fire", "flt-cap"], ["settle"], ["snap", "cap"],
+            ["set", "flt-model", "xgboost"], ["fire", "flt-model"], ["settle"],
+            ["snap", "kind"],
+            ["set", "flt-rebalance", "yes"], ["fire", "flt-rebalance"], ["settle"],
+            ["snap", "rebalance"],
+            ["set", "flt-until", until], ["fire", "flt-until"], ["settle"], ["snap", "until"],
+            ["set", "flt-modelon", "no"], ["fire", "flt-modelon"], ["wait"], ["settle"],
+            ["snap", "no"]], strict=True)
+        start = snaps["start"]["selects"]
+        assert (start["flt-modelon"]["value"], start["flt-modelon"]["disabled"]) == ("no", False)
+        assert start["flt-model"]["disabled"]
+        c0, k = int(start["flt-cap"]["value"]), start["flt-k"]["value"]
+        for element in _MD_BAR_NOTES:
+            # Hidden as Python wrote them, or by the script's first draw
+            assert snaps["start"]["display"].get(element, "none") == "none", element
+        for name, kind, cap, key in (("yes", "logit", c0, "no"), ("cap", "logit", 0, "no"),
+                                     ("kind", "xgboost", 0, "no"),
+                                     ("rebalance", "xgboost", 0, "maturity"),
+                                     ("until", "xgboost", 0, "7")):
+            snap = snaps[name]
+            sel = snap["selects"]
+            # The replay the open selects pick, drawn from its chunk
+            assert self._src(data, kind, cap, key) in snap["files"], name
+            assert (sel["flt-modelon"]["value"], sel["flt-modelon"]["disabled"]) == (
+                "yes", False)
+            assert (sel["flt-model"]["value"], sel["flt-model"]["disabled"]) == (kind, False)
+            assert (sel["flt-cap"]["value"], sel["flt-cap"]["disabled"]) == (str(cap), False)
+            held = {"flt-band": str(data["model_band"]), "flt-tier": "off", "flt-k": k,
+                    "flt-close": "0", "flt-sell": "none", "flt-move": data["model_move"],
+                    "flt-wait": data["model_wait"]}
+            for element, value in held.items():
+                assert (sel[element]["value"], sel[element]["disabled"]) == (value, True), (
+                    name, element)
+            assert sel["flt-days"]["disabled"] and not sel["flt-rebalance"]["disabled"]
+            assert sel["flt-until"]["disabled"] is (name in ("yes", "cap", "kind"))
+            for menu in ("flt-cat", "flt-tag"):
+                assert not snap["menus"][menu]["disabled"], (name, menu)
+            # The summary names the model, the cap and the rebalancing
+            scenario = text["model_scenario"].format(
+                model=config.MODEL_NAMES[kind], cap=data["caps"][cap]["text"],
+                rebalance=text["model_rebalance"][key])
+            assert scenario in snap["text"]["flt-summary"], name
+            # Each section the models do not use says so, and the bar's notes show
+            for element, section in _md_sections(page, sweep).items():
+                if section:
+                    assert snap["display"][element] == "", (name, element)
+                    assert snap["text"][element] == text["model_notes"][
+                        element.split("-")[1].replace("scn", "explorer")], (name, element)
+            for element in _MD_BAR_NOTES:
+                assert snap["display"][element] == "", (name, element)
+        # "No": the Model select shut, every other menu open again
+        no = snaps["no"]["selects"]
+        assert (no["flt-modelon"]["value"], no["flt-modelon"]["disabled"]) == ("no", False)
+        assert no["flt-model"]["disabled"]
+        for element in ("flt-band", "flt-tier", "flt-k", "flt-cap"):
+            assert not no[element]["disabled"], element
+        assert no["flt-close"]["disabled"] is (own == "off")
+        assert "model based trading" not in snaps["no"]["text"]["flt-summary"]
+        for element in (*(e for e, s in _md_sections(page, sweep).items() if s),
+                        *_MD_BAR_NOTES):
+            assert snaps["no"]["display"][element] == "none", element
+
+    def test_the_exclude_menus_filter_a_replay(self, monkeypatch, tmp_path):
+        # Ticking Climate at Yes drops the replay's KXRAIN trade, from the
+        # same chunk
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        data = TestFilterPage._data(page)
+        climate = data["categories"].index("Climate")
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["set", "flt-modelon", "yes"], ["fire", "flt-modelon"], ["wait"],
+            ["set", "flt-rebalance", "yes"], ["fire", "flt-rebalance"], ["settle"],
+            ["snap", "all"], _tick_category(climate), ["settle"], ["snap", "ticked"]],
+            strict=True)
+        assert snaps["ticked"]["menus"]["flt-cat"]["ticked"] == [climate]
+        assert snaps["ticked"]["selects"]["flt-modelon"]["value"] == "yes"
+        assert snaps["all"]["text"]["kpi-trades"] != snaps["ticked"]["text"]["kpi-trades"]
+        assert snaps["ticked"]["files"] == snaps["all"]["files"]
+
+    def test_a_page_that_does_not_offer_yes_keeps_both_menus_shut(
+            self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _md_offering(replays=False))
+        assert TestFilterPage._data(page)["model_offer"] is False
+        snaps = _run_script(tmp_path, page, [["wait"], ["snap", "ready"]], strict=True)
+        ready = snaps["ready"]["selects"]
+        assert ready["flt-modelon"] == {"value": "no", "disabled": True,
+                                        "options": [["no", "No"]]}
+        assert ready["flt-model"]["disabled"]
+        assert not ready["flt-band"]["disabled"]
+
+    def test_yes_shuts_per_category_k_and_no_opens_it_again(self, monkeypatch, tmp_path):
+        # A page offering both: model "Yes" holds Per-category k at No
+        sweep = dataclasses.replace(_ck_offering(), models=_md_results())
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        assert data["model_offer"] is True and data["catk_offer"] is True
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["set", "flt-catk", "yes"], ["fire", "flt-catk"], ["wait"], ["settle"],
+            ["set", "flt-modelon", "yes"], ["fire", "flt-modelon"], ["wait"], ["settle"],
+            ["snap", "yes"],
+            ["set", "flt-modelon", "no"], ["fire", "flt-modelon"], ["wait"], ["settle"],
+            ["snap", "no"]], strict=True)
+        yes = snaps["yes"]["selects"]
+        assert (yes["flt-catk"]["value"], yes["flt-catk"]["disabled"]) == ("off", True)
+        assert snaps["yes"]["display"]["model-catk-note"] == ""
+        assert snaps["yes"]["display"].get("catk-single", "none") == "none"
+        no = snaps["no"]["selects"]
+        assert (no["flt-catk"]["value"], no["flt-catk"]["disabled"]) == ("off", False)
+        assert not no["flt-band"]["disabled"]
+
+    @staticmethod
+    def _final_pin(kind: str) -> config.ModelPin:
+        """The pin of the test models' final file of a kind (the replays' own)."""
+        entry = next(e for e in _mfx.model_results().final_models
+                     if e[0] == kind)
+        return config.ModelPin(kind=entry[0], file=entry[1], digest=entry[2])
+
+    def test_yes_proposes_model_mode_and_a_model_proposal_draws_it(
+            self, monkeypatch, tmp_path):
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        data = TestFilterPage._data(page)
+        logit, xgboost = self._final_pin("logit"), self._final_pin("xgboost")
+        # The page proposes each kind's final file and knows every final file
+        assert data["model_digest"]["logit"] == logit.digest
+        assert data["model_known"][xgboost.digest] == "xgboost"
+        # The Trading tab at No, with band 0.3-0.6, the tier floors on, 5%
+        # and Rebalance off
+        first = _proposed(tier_floors=True, spread_band=(0.3, 0.6),
+                          interval_discount=data["ks"][0]["value"],
+                          size_cap=data["caps"][0]["value"], rebalance=False,
+                          buy_min_days_to_close=None, sell_at=None)
+        # Then a proposal in model mode with the logit file: 100%,
+        # rebalancing until 7 days, Climate excluded and a minimum price
+        # movement this page's menu lacks (the replays held none)
+        assert 0.5 not in [m["value"] for m in data.get("moves") or []]
+        second = dataclasses.replace(first, **config.MODEL_FIXED_TOGGLES, model=logit,
+                                     size_cap=data["caps"][2]["value"], rebalance=True,
+                                     rebalance_min_days_to_maturity=7, min_price_move=0.5,
+                                     exclude_categories=("Climate",))
+        # Then the same with the XGBoost file, and with a file this page
+        # does not know
+        third = dataclasses.replace(second, model=xgboost)
+        fourth = dataclasses.replace(second, model=make_model_pin("logit", "0f0f0f0f"))
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(first)), ["snap", "applied"],
+            ["set", "flt-modelon", "yes"], ["fire", "flt-modelon"], ["wait"], ["settle"],
+            ["snap", "yes"],
+            *_apply(defaults_server._settings_query(second)), ["wait"], ["settle"],
+            ["snap", "second"],
+            *_apply(defaults_server._settings_query(third)), ["wait"], ["settle"],
+            ["snap", "third"],
+            *_apply(defaults_server._settings_query(fourth)), ["wait"], ["settle"],
+            ["snap", "fourth"]], strict=True, framed=True)
+        assert _told(snaps["applied"]) == []
+        told = _told(snaps["yes"])
+        assert len(told) == 1
+        query = TestTradingSync._query(told[0])
+        # Model mode with the logit replays' own file, every value model mode
+        # holds at its value, the cap and rebalancing as the bar shows them,
+        # and k as the Trading tab has it
+        assert query["model"] == logit.digest
+        assert (query["category_k"], query["tier_floors"], query["buy_min_days_to_close"],
+                query["sell_at"], query["sell_min_days"]) == ("off",) * 5
+        assert (float(query["spread_min"]), float(query["spread_max"])) == (0.0, 1.0)
+        assert query["size_cap"] == repr(data["caps"][0]["value"])
+        assert query["rebalance"] == "off"
+        assert query["k"] == repr(data["ks"][0]["value"])
+        # The server takes it as model mode with that file
+        from . import test_defaults_server as _tds
+        _tds._write_manifest(_tds._model_entry(logit))
+        settings, _ = defaults_server._proposal(defaults_server._params(told[0]), None)
+        assert settings.model == logit
+        # The model-mode proposal: Yes at logit, its cap, rebalancing and
+        # exclusion shown, the held selects on the replays' values
+        sel = snaps["second"]["selects"]
+        assert (sel["flt-modelon"]["value"], sel["flt-model"]["value"]) == ("yes", "logit")
+        assert sel["flt-cap"]["value"] == "2"
+        assert sel["flt-rebalance"]["value"] == "yes"
+        assert sel["flt-until"]["value"] == TestCategoryKScript._until(data, 7)
+        assert (sel["flt-band"]["value"], sel["flt-tier"]["value"]) == (
+            str(data["model_band"]), "off")
+        climate = data["categories"].index("Climate")
+        assert climate in snaps["second"]["menus"]["flt-cat"]["ticked"]
+        assert self._src(data, "logit", 2, "7") in snaps["second"]["files"]
+        # Only the minimum it differs on from the replays is named
+        note = _note(snaps["second"])
+        assert data["text"]["sync_fields"]["move"] in note, note
+        assert "Spread band" not in note and "Tier floors" not in note, note
+        assert "Size cap" not in note and data["text"]["sync_fields"]["model"] + " " not in note
+        # The XGBoost file moves the Model select to its kind
+        sel = snaps["third"]["selects"]
+        assert (sel["flt-modelon"]["value"], sel["flt-model"]["value"]) == ("yes", "xgboost")
+        # A file this page does not know: No, and named by its fingerprint
+        assert snaps["fourth"]["selects"]["flt-modelon"]["value"] == "no"
+        assert "Model the file whose fingerprint starts 0f0f0f0f (this page shows no " \
+               "replay of that model)" in _note(snaps["fourth"]), _note(snaps["fourth"])
+        # Nothing was told back for any proposal
+        assert _told(snaps["second"]) == _told(snaps["third"]) == _told(snaps["fourth"]) == []
+
+    def test_yes_keeps_the_trading_tab_s_own_file_of_the_kind(self, monkeypatch, tmp_path):
+        # A Trading tab model of the kind shown that is not the replays' own
+        # file (one the models folder's list names, trained later) stays the
+        # proposal's model when the reader then picks the cap; picking another
+        # kind proposes that kind's replays' own file
+        from . import test_defaults_server as _tds
+        later = make_model_pin("logit", "abcdef01")
+        config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        (config.MODELS_DIR / config.MODEL_MANIFEST_FILENAME).write_text(json.dumps({
+            "format": config.MODEL_MANIFEST_FORMAT,
+            "models": [_tds._model_entry(later)]}), encoding="utf-8")
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        data = TestFilterPage._data(page)
+        assert data["model_known"][later.digest] == "logit"
+        proposal = _proposed(**config.MODEL_FIXED_TOGGLES, model=later,
+                             size_cap=data["caps"][0]["value"], rebalance=False)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["wait"], ["settle"],
+            ["set", "flt-cap", "1"], ["fire", "flt-cap"], ["wait"], ["settle"], ["snap", "cap"],
+            ["set", "flt-model", "xgboost"], ["fire", "flt-model"], ["wait"], ["settle"],
+            ["snap", "kind"]], strict=True, framed=True)
+        # (each snapshot holds what was told since the one before)
+        [cap] = _told(snaps["cap"])
+        [kind] = _told(snaps["kind"])
+        assert TestTradingSync._query(cap)["model"] == later.digest
+        assert TestTradingSync._query(cap)["size_cap"] == repr(data["caps"][1]["value"])
+        assert TestTradingSync._query(kind)["model"] == self._final_pin("xgboost").digest
+
+    def test_no_after_yes_proposes_model_mode_off(self, monkeypatch, tmp_path):
+        # Yes proposes the logit replays' own file (the Model select opens on
+        # logit here), and picking No after it proposes model mode off
+        page = _cl_page(monkeypatch, tmp_path, _md_offering())
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], ["set", "flt-modelon", "yes"], ["fire", "flt-modelon"], ["wait"],
+            ["settle"], ["snap", "yes"], ["set", "flt-modelon", "no"], ["fire", "flt-modelon"],
+            ["wait"], ["settle"], ["snap", "no"]], strict=True, framed=True)
+        [yes] = _told(snaps["yes"])
+        assert TestTradingSync._query(yes)["model"] == self._final_pin("logit").digest
+        [no] = _told(snaps["no"])
+        assert TestTradingSync._query(no)["model"] == "off"

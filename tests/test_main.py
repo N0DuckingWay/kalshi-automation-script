@@ -130,7 +130,17 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from kalshi_betting import config, dashboard, historical, main, memory_use, reporter, run_lock
+from kalshi_betting import (
+    config,
+    dashboard,
+    historical,
+    main,
+    memory_use,
+    model_live,
+    reporter,
+    run_lock,
+    scheduler,
+)
 from kalshi_betting import scanner as scanner_mod
 from kalshi_betting import seller as seller_mod
 from kalshi_betting import strategy as strategy_mod
@@ -516,13 +526,15 @@ def _main_with(monkeypatch, argv: list, **patches) -> dict:
     _run_dev/_run_prod (unless `patches` supplies them), build_client and
     _setup_logging are recorders. The dict holds "code", "logging_set_up",
     "client_built" and, when a run-mode recorder ran, "settings", "reference",
-    "mode" and "report" (the run report main() handed a production run, None
-    for dev or without --result-file).
+    "mode", "report" (the run report main() handed a production run, None
+    for dev or without --result-file) and "model" (the loaded model main()
+    handed the run, None out of model mode).
     """
     seen: dict = {"logging_set_up": False, "client_built": False}
 
-    def record_run(client, args, settings, reference, report=None):
-        seen.update(settings=settings, reference=reference, mode=args.mode, report=report)
+    def record_run(client, args, settings, reference, report=None, model=None):
+        seen.update(settings=settings, reference=reference, mode=args.mode, report=report,
+                    model=model)
         return EXIT_OK
 
     def record_client(mode):
@@ -1655,17 +1667,17 @@ class TestLiveSettingsFlags:
         assert out.count("default: the saved live defaults") == 16
         assert out.count("whatever the saved live defaults say") == 9
         # Model mode names the toggles it holds fixed, from the one definition,
-        # in the "Live settings:" line's labels and words, and says every live
-        # run refuses it for now
+        # in the "Live settings:" line's labels and words, and says it runs only
+        # as a dev run or a dry run for now
         model_held = ", ".join(
             f"{config.live_setting_label(name)} {config.live_setting_text(name, value)}"
             for name, value in config.MODEL_FIXED_TOGGLES.items())
         assert model_held == ("tier floors off, spread band none, sell at off, min days to "
                               "maturity any, skip if closing within off, per-category k off")
         assert (f"Sets {model_held} for this run, before the other flags; a flag that gives "
-                "one of those another value is refused. Every live run refuses model mode "
-                "for now (exit 2), whether the saved live defaults or this flag turn it on "
-                "(default: the saved live defaults)") in out
+                "one of those another value is refused. A real-money run in model mode "
+                "trades real money at the model's chances; a run whose model file is missing "
+                "or refused exits 2 before any request (default: the saved live defaults)") in out
         assert "Turn model mode off this run, whatever the saved live defaults say" in out
         # Per-category k names the toggles a table needs, from the one
         # definition, in the "Live settings:" line's labels and words, and the
@@ -1862,17 +1874,16 @@ class TestLogLiveSettings:
         "category_k": (["--category-k", config.k_table_text(make_k_table())],
                        f"per-category k on (table {make_k_table().digest}, 1 category, "
                        "k 0.80-0.80) (default: off)"),
-        # Every live run refuses model mode for now: the run exits 2 with this
-        # reason before any line is logged
         "model": (["--model", json.dumps(config.model_pin_to_json(make_model_pin()))],
-                  "model-based trading is not available in live runs yet (--model chose "
-                  "XGBoost xgboost-20261216T093000Z-1a2b3c4d.joblib): run without --model"),
+                  "model XGBoost (file xgboost-20261216T093000Z-1a2b3c4d.joblib, fingerprint "
+                  "1a2b3c4d\u2026) (default: off)"),
     }
     # Extra saved defaults a flag needs: a minimum of days needs a sell level,
     # a minimum price move and days to maturity need rebalancing on, and a
     # table needs the tier floors off (the pinned toggles hold every other
     # toggle it fixes at its value)
-    _SAVED_FOR_FIELD = {"sell_min_days": {"sell_at": 0.85},
+    _SAVED_FOR_FIELD = {"model": dict(config.MODEL_FIXED_TOGGLES),
+                        "sell_min_days": {"sell_at": 0.85},
                         "min_price_move": {"rebalance": True},
                         "rebalance_min_days_to_maturity": {"rebalance": True},
                         "category_k": {"tier_floors": False}}
@@ -1886,13 +1897,13 @@ class TestLogLiveSettings:
         argv, mark = self._ONE_FLAG_PER_FIELD[field]
         if field in self._SAVED_FOR_FIELD:
             _save_live_defaults(**self._SAVED_FOR_FIELD[field])
-        code = _prod_until_the_balance_gate(monkeypatch, argv, caplog)
         if field == "model":
-            # Refused before logging is set up: no line, no WARNING, the reason
-            # on the error stream
-            assert code == 2 and caplog.records == []
-            assert mark in capsys.readouterr().err
-            return
+            # The model loads without reading a file; the run reads candles
+            # through the real CandleReads, which reads nothing before scoring
+            monkeypatch.setattr(main, "model_live", SimpleNamespace(
+                load_pinned_model=_loaded_model, ModelLoadError=model_live.ModelLoadError,
+                CandleReads=model_live.CandleReads, scoring_hour=model_live.scoring_hour))
+        code = _prod_until_the_balance_gate(monkeypatch, argv, caplog)
         assert code == EXIT_SKIPPED_LOW_BALANCE
         (line,) = [r.getMessage() for r in caplog.records
                    if r.getMessage().startswith("Live settings: tier floors")]
@@ -5249,7 +5260,7 @@ class TestLiveSettingsReachEverySite:
             "TICKEVT": ("Sports", ("Soccer",)), "TICKEVTB": ("Sports", ("Soccer",))}
         # No take-profit plan, so no pair is left out of the trim
         assert call["skip"] == frozenset()
-        # No model scorer: every live run refuses model mode
+        # No model scorer out of model mode
         assert call["model_score"] is None
         # HELD-A, held alone with no cost listed, is no pair: nothing is trimmed
         # or added to, and the fills are read only once, before the market fetch
@@ -5883,7 +5894,7 @@ class TestSavedLiveDefaults:
         seen: dict = {}
         real_prod = main._run_prod
 
-        def prod_spy(client, args, settings, reference, report=None):
+        def prod_spy(client, args, settings, reference, report=None, model=None):
             """
             Record what main() hands the production run mode, then run it.
 
@@ -6148,7 +6159,7 @@ class TestRunProdAddsToHeldPairs:
 
     @staticmethod
     def _dry_run(client, monkeypatch, caplog, *, add_on: bool,
-                 expected_code=EXIT_OK, **changes) -> tuple[list, dict]:
+                 expected_code=EXIT_OK, loaded=None, **changes) -> tuple[list, dict]:
         """
         Run a production dry run with adding to held pairs on or off.
 
@@ -6158,6 +6169,8 @@ class TestRunProdAddsToHeldPairs:
             caplog (pytest.LogCaptureFixture): Captures the run's log.
             add_on (bool): Keyword-only. The run's rebalance setting.
             expected_code (int): Keyword-only. The exit code the run must return.
+            loaded (model_live.LoadedModel | None): Keyword-only. The loaded
+                model handed to the run (model mode: changes must hold its pin).
             **changes: Other LiveSettings fields to replace for this run.
 
         Returns:
@@ -6200,7 +6213,7 @@ class TestRunProdAddsToHeldPairs:
         reference = live_settings()
         settings = dataclasses.replace(reference, rebalance=add_on, **changes)
         with caplog.at_level(logging.INFO):
-            code = main._run_prod(client, _args(dry_run=True), settings, reference)
+            code = main._run_prod(client, _args(dry_run=True), settings, reference, model=loaded)
         assert code == expected_code
         return captured.get("results", []), seen
 
@@ -7591,7 +7604,7 @@ class _TrailingSellExchange(_SellExchange):
 
 
 def _run_selling(exchange: _SellExchange, monkeypatch, caplog, *, dry_run: bool,
-                 **changes) -> tuple[int, dict, reporter.RunReport]:
+                 loaded=None, **changes) -> tuple[int, dict, reporter.RunReport]:
     """
     Run one production run against a _SellExchange, spying on what each step is handed.
 
@@ -7600,6 +7613,8 @@ def _run_selling(exchange: _SellExchange, monkeypatch, caplog, *, dry_run: bool,
         monkeypatch (pytest.MonkeyPatch): pytest's per-test patcher.
         caplog (pytest.LogCaptureFixture): Captures the run's log.
         dry_run (bool): Keyword-only. Whether the run sends no orders.
+        loaded (model_live.LoadedModel | None): Keyword-only. The loaded model
+            handed to the run (model mode: changes must hold its pin as model).
         **changes: LiveSettings fields to replace for this run.
 
     Returns:
@@ -7680,7 +7695,7 @@ def _run_selling(exchange: _SellExchange, monkeypatch, caplog, *, dry_run: bool,
     caplog.clear()
     with caplog.at_level(logging.INFO):
         code = main._run_prod(exchange.client, _args(dry_run=dry_run), settings, reference,
-                              report=report)
+                              report=report, model=loaded)
     return code, seen, report
 
 
@@ -9051,7 +9066,7 @@ class TestRunProdTrimsInADryRun:
         assert trims["settings"].rebalance is True
         assert (trims["cash_cents"], trims["positions_value_cents"], trims["skip"]) == (
             _TRIM_CASH_CENTS, 3_000, frozenset())
-        # No model scorer: every live run refuses model mode
+        # No model scorer out of model mode
         assert trims["model_score"] is None
         assert _fills_reads(exchange) == 1
         # The one fills read comes before the market fetch (it names the traded
@@ -9768,6 +9783,36 @@ class TestRunProdTrimsAfterAPriceMove:
             (_TICKER_SELL_EARLY, 19), (_TICKER_TS_EARLY, 14)]
         # With no minimum no price history is read
         assert not [e for e in exchange.events if e[0] == "candles"]
+
+    def test_in_model_mode_the_minimum_still_holds_a_trim_back(self, monkeypatch, caplog):
+        # main() in model mode as a dry run, from --model: the sellable pair, up
+        # 13c, is trimmed at the model's chance; the time-series pair, up 8c,
+        # is held back by the minimum before its score is used
+        pin = make_model_pin()
+        stand_in = _ModelStandIn(held={
+            frozenset(_SELL_TICKERS): config.ModelScore(p=0.5, row_quotes=_TRIM_ROW_QUOTES),
+            frozenset((_TICKER_TS_EARLY, _TICKER_TS_LATE)): config.ModelScore(
+                p=0.5, row_quotes=_TRIM_ROW_QUOTES)}, chance=_at_k(0.75))
+        monkeypatch.setattr(main, "model_live", stand_in)
+        exchange, seen, code = self._run(monkeypatch, caplog,
+                                         ["--min-price-move", "10", "--model", _pin_json(pin)])
+        assert code == EXIT_OK
+        [trims] = seen["plan_trims"]
+        assert (trims["settings"].model, trims["settings"].min_price_move) == (pin, 0.10)
+        assert callable(trims["model_score"])
+        messages = _messages(caplog)
+        [check] = [m for m in messages if m.startswith("Kelly trim check: ")]
+        assert check.startswith("Kelly trim check: YES SELL-EARLY / NO SELL-LATE ")
+        assert "price $0.88 then, $1.01 now (+13c, minimum 10c)" in check
+        assert "model XGBoost 1a2b3c4d: p 0.500 (k " in check
+        assert ("Not trimming YES TS-EARLY / NO TS-LATE: its total price has not moved by the "
+                "minimum since it last traded: price $0.62 then, $0.70 now (+8c, minimum "
+                "10c)") in messages
+        assert "Pairs to trim this run: 1 of 2" in messages
+        # Both pairs were past their wait, so both were asked for a score
+        assert sorted(map(sorted, stand_in.held_asked)) == sorted(
+            [sorted(_SELL_TICKERS), sorted((_TICKER_TS_EARLY, _TICKER_TS_LATE))])
+        assert exchange.orders() == ([], [])
 
 
 class _Clock:
@@ -12923,7 +12968,7 @@ class TestRunLock:
     def test_two_production_runs_in_one_process_each_take_the_lock(self, monkeypatch):
         seen_during_run = []
 
-        def prod_run(client, args, settings, reference, report=None):
+        def prod_run(client, args, settings, reference, report=None, model=None):
             """
             Record whether the lock is held while the run mode runs, and by whom.
 
@@ -12948,7 +12993,7 @@ class TestRunLock:
         assert run_lock.held() is False
 
     def test_a_run_that_raises_still_releases_the_lock(self, monkeypatch):
-        def failing_run(client, args, settings, reference, report=None):
+        def failing_run(client, args, settings, reference, report=None, model=None):
             """
             Fail the way an unhandled error in the run mode would.
 
@@ -13558,7 +13603,7 @@ class TestPeakMemoryLines:
             ("at the end of the run", f" (exit {EXIT_RUN_IN_PROGRESS})", logging.INFO)]
 
     def test_a_run_that_raises_logs_the_end_line_and_still_raises(self, monkeypatch, caplog):
-        def failing_run(client, args, settings, reference, report=None):
+        def failing_run(client, args, settings, reference, report=None, model=None):
             """
             Fail the way an unhandled error in the run mode would.
 
@@ -13945,7 +13990,7 @@ class TestResultFile:
                                                                 error, text):
         path = tmp_path / "result.json"
 
-        def failing_run(client, args, settings, reference, report=None):
+        def failing_run(client, args, settings, reference, report=None, model=None):
             """
             Stop the way an unhandled error or a Ctrl-C in the run mode would.
 
@@ -14488,7 +14533,7 @@ def _other_toggles(target: LiveSettings) -> LiveSettings:
     mode off meets defaults with it off too, since defaults holding a model
     hold tier floors off and no table (config.MODEL_FIXED_TOGGLES), and a
     target that differs in both would hold a table, which holds tier floors
-    off too (TestModelModeIsRefused covers --no-model over a saved model). A
+    off too (TestModelModeLoads covers --no-model over a saved model). A
     target with a table, or a model, meets defaults with none.
 
     Args:
@@ -14992,7 +15037,8 @@ class TestLiveSettingsArgv:
 
     @pytest.mark.parametrize("name", ["model-mode-on",
                                       "model-mode-a-logit-rebalancing-with-exclusions"])
-    def test_a_model_is_spelled_last_and_main_refuses_it(self, monkeypatch, capsys, name):
+    def test_a_model_is_spelled_last_and_main_loads_it(
+            self, monkeypatch, capsys, name):
         # The pin's compact JSON after "=", one argument, read back by the one
         # strict reader as an equal pin
         target = _ARGV_TARGETS[name]
@@ -15000,15 +15046,15 @@ class TestLiveSettingsArgv:
         assert argv[-1] == ("--model=" + json.dumps(config.model_pin_to_json(target.model),
                                                     separators=(",", ":")))
         assert [flag for flag in argv if "model" in flag] == [argv[-1]]
-        # The run that command starts exits 2 before anything is logged or read
+        # The real-money run that command starts, and its dry run, each trade
+        # the spelled settings with the model loaded
         config.save_live_defaults(_other_toggles(target), source="")
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--dry-run", *argv])
-        assert seen["code"] == 2 and "settings" not in seen
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        err = " ".join(capsys.readouterr().err.split())
-        assert (f"model-based trading is not available in live runs yet (--model chose "
-                f"{config.MODEL_NAMES[target.model.kind]} {target.model.file}): run without "
-                "--model") in err
+        for dry in ([], ["--dry-run"]):
+            loaded = []
+            seen = _main_with(monkeypatch, ["--mode", "prod", *dry, *argv],
+                              model_live=_model_loader(loaded.append))
+            assert seen["code"] == EXIT_OK and seen["settings"] == target
+            assert loaded == [target.model] and seen["model"].pin == target.model
 
 
 def _pin_json(pin: config.ModelPin) -> str:
@@ -15016,47 +15062,49 @@ def _pin_json(pin: config.ModelPin) -> str:
     return json.dumps(config.model_pin_to_json(pin))
 
 
-# The toggles model mode holds fixed, in the "Live settings:" line's words, as
-# the refusal of saved defaults in model mode names them
-_MODEL_HELD = ("tier floors off, spread band none, sell at off, min days to maturity any, "
-               "skip if closing within off, per-category k off")
+def _loaded_model(pin: config.ModelPin) -> model_live.LoadedModel:
+    """A stand-in for the model load_pinned_model loads by pin: no estimator, never scores."""
+    return model_live.LoadedModel(pin=pin, estimator=None, columns=("mid_spread",), onehot={},
+                                  built_with={}, trained_at="20261216T093000Z",
+                                  data_through="2026-12-15")
 
 
-def _model_refused(chosen: str, pin: config.ModelPin, *, saved: bool) -> str:
+def _model_loader(on_load, *, refuse: str | None = None) -> SimpleNamespace:
     """
-    The reason main() gives for refusing a run in model mode.
+    A stand-in for main's model_live module whose load_pinned_model never reads a file.
+
+    Hand it to _main_with as model_live=...: main() loads through it. Every
+    other name main reads from model_live (ModelLoadError) is the real one.
 
     Args:
-        chosen (str): What turned model mode on: "--model" or "the saved live defaults".
-        pin (config.ModelPin): The model.
-        saved (bool): Keyword-only. Whether the saved live defaults hold a
-            model: then the way out is saving new defaults, or --no-model,
-            which keeps the saved values model mode holds fixed; otherwise
-            it is running without --model.
+        on_load: Called with the pin each load is asked for (to record it, or
+            to fail a test that must not load).
+        refuse (str | None): Keyword-only. When set, every load raises
+            ModelLoadError with this reason after on_load.
 
     Returns:
-        str: The reason, as the error stream shows it.
+        SimpleNamespace: load_pinned_model and ModelLoadError.
     """
-    if not saved:
-        way_out = "run without --model"
-    else:
-        way_out = ("save new live defaults with model mode off on the dashboard's Trading tab, "
-                   "or run with --no-model" + (" in place of --model" if chosen == "--model"
-                                              else "")
-                   + ", which turns model mode off for this run alone and keeps the saved "
-                   f"values model mode holds fixed ({_MODEL_HELD})")
-    return (f"model-based trading is not available in live runs yet ({chosen} chose "
-            f"{config.MODEL_NAMES[pin.kind]} {pin.file}): {way_out}")
+    def load(pin):
+        on_load(pin)
+        if refuse is not None:
+            raise model_live.ModelLoadError(refuse)
+        return _loaded_model(pin)
+
+    return SimpleNamespace(load_pinned_model=load, ModelLoadError=model_live.ModelLoadError)
 
 
 @pytest.mark.usefixtures("pinned_config_toggles")
-class TestModelModeIsRefused:
-    """Every live run refuses model mode for now: main() exits 2 right after
-    the run's settings are resolved, before logging is set up, a client is
-    built or a run mode starts, whether the saved live defaults or --model
-    turn it on, naming the model and the way out. --model lays the toggles
-    model mode holds fixed (config.MODEL_FIXED_TOGGLES) over the saved
-    defaults and keeps the rest; --no-model turns a saved model off."""
+class TestModelModeLoads:
+    """Every run in model mode, real-money and scheduled runs included,
+    loads the pinned model right after the run's settings are resolved,
+    before logging is set up, a client is built or a run mode starts,
+    whether the saved live defaults or --model turn it on, and hands it to
+    the run; a file the loader refuses is exit 2, naming the problem, with
+    nothing logged or requested.
+    --model lays the toggles model mode holds fixed
+    (config.MODEL_FIXED_TOGGLES) over the saved defaults and keeps the rest;
+    --no-model turns a saved model off."""
 
     @staticmethod
     def _resolved(monkeypatch) -> list:
@@ -15073,33 +15121,95 @@ class TestModelModeIsRefused:
         return resolved
 
     @pytest.mark.parametrize("argv", [["--mode", "dev"], ["--mode", "prod"],
-                                      ["--mode", "prod", "--dry-run"]])
-    def test_saved_defaults_with_a_model_exit_2_in_every_mode(self, monkeypatch, capsys, argv):
+                                      ["--mode", "prod", "--dry-run"],
+                                      ["--mode", "dev", "--dry-run"]])
+    def test_every_run_mode_loads_the_saved_model_and_hands_it_on(
+            self, monkeypatch, argv):
         pin = make_model_pin()
         saved = _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=pin)
-        assert saved.model == pin
-        resolved = self._resolved(monkeypatch)
-        seen = _main_with(monkeypatch, argv)
-        assert seen["code"] == 2
-        assert not seen["logging_set_up"] and not seen["client_built"]
-        assert "settings" not in seen and "mode" not in seen
-        # The settings were read first: the saved model is what is refused
-        assert [settings.model for settings in resolved] == [pin]
-        # The way out names saving new defaults first, and what --no-model keeps
-        assert _model_refused("the saved live defaults", pin, saved=True) in " ".join(
-            capsys.readouterr().err.split())
+        loads = []
+        seen = _main_with(monkeypatch, argv, model_live=_model_loader(loads.append))
+        assert seen["code"] == EXIT_OK and seen["mode"] == argv[1]
+        assert seen["settings"] == saved and seen["model"].pin == pin
+        assert loads == [pin]
 
-    def test_a_model_flag_over_saved_defaults_in_model_mode_names_their_way_out(
-            self, monkeypatch, capsys):
-        # Running without --model would still meet the saved model, so the
-        # reason gives the saved defaults' way out, --no-model in --model's place
+    def test_a_scheduled_run_over_saved_defaults_in_model_mode_trades_the_model(
+            self, monkeypatch, tmp_path):
+        # The scheduler starts main.py with exactly these arguments, pinned on
+        # its source: no --dry-run and no model flag, so every scheduled run
+        # trades real money, and over saved defaults in model mode it loads
+        # the saved model and hands it to the run
+        tree = ast.parse(inspect.getsource(scheduler.run_job))
+        [spawn] = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                   and isinstance(node.func, ast.Attribute) and node.func.attr == "Popen"]
+        spawned = spawn.args[0].elts
+        assert len(spawned) == 7
+        assert [ast.literal_eval(part) for part in spawned[1:6]] == [
+            "-m", "kalshi_betting.main", "--mode", "prod", "--result-file"]
+        pin = make_model_pin()
+        _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=pin)
+        result = tmp_path / "result.json"
+        loads = []
+        seen = _main_with(monkeypatch, ["--mode", "prod", "--result-file", str(result)],
+                          model_live=_model_loader(loads.append))
+        assert seen["code"] == EXIT_OK and seen["mode"] == "prod"
+        assert loads == [pin] and seen["model"].pin == pin
+
+    def test_the_model_is_loaded_before_logging_or_a_client(self, monkeypatch):
         _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
+        order = []
+        monkeypatch.setattr(main, "_setup_logging", lambda path: order.append("logging"))
+        monkeypatch.setattr(main, "build_client", lambda mode: order.append("client"))
+        monkeypatch.setattr(main, "_run_prod",
+                            lambda *a, **k: order.append(("run", k["model"].pin)) or EXIT_OK)
+        monkeypatch.setattr(main, "model_live",
+                            _model_loader(lambda pin: order.append(("load", pin))))
+        monkeypatch.setattr(sys, "argv", ["kalshi_betting.main", "--mode", "prod", "--dry-run"])
+        with pytest.raises(SystemExit) as exit_info:
+            main.main()
+        assert exit_info.value.code == EXIT_OK
+        pin = make_model_pin()
+        assert order == [("load", pin), "logging", "client", ("run", pin)]
+
+    @pytest.mark.parametrize("argv", [["--mode", "dev"], ["--mode", "prod"],
+                                      ["--mode", "prod", "--dry-run"]])
+    def test_a_model_file_refused_is_exit_2_naming_the_problem(self, monkeypatch, capsys, argv):
+        _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
+        seen = _main_with(monkeypatch, argv, model_live=_model_loader(
+            lambda pin: None, refuse="the model file x.joblib is not a regular file"))
+        assert seen["code"] == 2 and "settings" not in seen
+        assert not seen["logging_set_up"] and not seen["client_built"]
+        assert ("the model file cannot be used: the model file x.joblib is not a regular "
+                "file") in " ".join(capsys.readouterr().err.split())
+
+    def test_a_missing_model_file_is_refused_by_the_real_loader(self, monkeypatch, capsys,
+                                                                tmp_path):
+        # No stand-in: the real loader, with the models folder empty
+        monkeypatch.setattr(config, "MODELS_DIR", tmp_path)
+        _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
+        seen = _main_with(monkeypatch, ["--mode", "prod", "--dry-run"])
+        assert seen["code"] == 2 and "settings" not in seen
+        assert not seen["logging_set_up"] and not seen["client_built"]
+        assert "the model file cannot be used: " in " ".join(capsys.readouterr().err.split())
+
+    @pytest.mark.parametrize("argv", [["--mode", "dev"], ["--mode", "prod"],
+                                      ["--mode", "prod", "--dry-run"]])
+    def test_out_of_model_mode_nothing_is_loaded(self, monkeypatch, argv):
+        _save_live_defaults()
+        seen = _main_with(monkeypatch, argv,
+                          model_live=_model_loader(lambda pin: pytest.fail("loaded")))
+        assert seen["code"] == EXIT_OK and seen["model"] is None
+
+    def test_a_model_flag_over_saved_defaults_in_model_mode_trades_the_flag_s_model(
+            self, monkeypatch):
+        saved = _save_live_defaults(**config.MODEL_FIXED_TOGGLES, model=make_model_pin())
         pin = make_model_pin("logit", "0f1e2d3c")
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--model", _pin_json(pin)])
-        assert seen["code"] == 2 and not seen["logging_set_up"] and "settings" not in seen
-        err = " ".join(capsys.readouterr().err.split())
-        assert _model_refused("--model", pin, saved=True) in err
-        assert "run with --no-model in place of --model" in err
+        loads = []
+        seen = _main_with(monkeypatch, ["--mode", "prod", "--model", _pin_json(pin)],
+                          model_live=_model_loader(loads.append))
+        assert seen["code"] == EXIT_OK and seen["reference"] == saved
+        assert seen["settings"] == dataclasses.replace(saved, model=pin)
+        assert loads == [pin] and seen["model"].pin == pin
 
     def test_no_model_turns_a_saved_model_off_and_keeps_the_rest(self, monkeypatch):
         pin = make_model_pin("random_forest", "abcdef01")
@@ -15118,7 +15228,7 @@ class TestModelModeIsRefused:
         assert f"| k {saved.interval_discount:g} (unused: model mode on) |" in (
             describe_live_settings(saved))
 
-    def test_the_model_flag_keeps_every_toggle_it_does_not_fix(self, monkeypatch, capsys):
+    def test_the_model_flag_keeps_every_toggle_it_does_not_fix(self, monkeypatch):
         # Saved defaults shaped like a real account's: tier floors off, band
         # 0.2-0.8, k 0.75, a 10% cap, rebalancing on with a 7-day wait, one
         # excluded category and a 7-day "Skip if closing within"
@@ -15136,13 +15246,12 @@ class TestModelModeIsRefused:
                 settings.exclude_categories, settings.interval_discount) == (
             0.10, True, 7, ("Sports",), 0.75)
         assert (settings.spread_band, settings.buy_min_days_to_close) == ((0.0, 1.0), None)
-        # ... and the run it would start exits 2, naming the flag
+        # ... and the real-money run it starts trades exactly those settings
         resolved = self._resolved(monkeypatch)
-        seen = _main_with(monkeypatch, ["--mode", "prod", "--model", _pin_json(pin)])
-        assert seen["code"] == 2 and not seen["logging_set_up"]
-        assert resolved == [settings]
-        assert _model_refused("--model", pin, saved=False) in " ".join(
-            capsys.readouterr().err.split())
+        seen = _main_with(monkeypatch, ["--mode", "prod", "--model", _pin_json(pin)],
+                          model_live=_model_loader(lambda pin: None))
+        assert seen["code"] == EXIT_OK and seen["settings"] == settings
+        assert resolved == [settings] and seen["model"].pin == pin
 
     @pytest.mark.parametrize("flags, given, named", [
         (["--tier-floors"], "--tier-floors/--no-tier-floors", "tier_floors True"),
@@ -15186,24 +15295,372 @@ class TestModelModeIsRefused:
         assert seen["code"] == 2 and not seen["logging_set_up"]
         assert "not allowed with argument" in capsys.readouterr().err
 
-    def test_the_gate_is_one_check_right_after_the_settings_are_resolved(self):
-        # One `if settings.model is not None:` straight after the settings are
-        # read, ending in a usage error, so a later change can narrow it to the
-        # runs that may trade a model; no other part of main() reads the model
+    def test_the_load_is_one_step_right_after_the_settings_are_resolved(self):
+        # The one load of the model straight after the settings are read, a
+        # usage error when it fails, and no check that refuses model mode for
+        # a kind of run. No other part of main() reads the model, and it comes
+        # before logging, a client or a run
         tree = ast.parse(inspect.getsource(main.main))
         body = tree.body[0].body
         (at,) = [i for i, node in enumerate(body) if isinstance(node, ast.Assign)
                  and ast.unparse(node) == "settings, reference = "
                                           "_resolve_live_settings(args, parser)"]
-        gate = body[at + 1]
-        assert isinstance(gate, ast.If) and ast.unparse(gate.test) == (
-            "settings.model is not None")
-        assert not gate.orelse
-        assert ast.unparse(gate.body[-1]).startswith("parser.error(")
+        assert ast.unparse(body[at + 1]) == "model = None"
+        load = body[at + 2]
+        assert isinstance(load, ast.If) and ast.unparse(load.test) == "settings.model is not None"
+        assert not load.orelse
+        (attempt,) = load.body
+        assert isinstance(attempt, ast.Try) and not attempt.orelse and not attempt.finalbody
+        assert [ast.unparse(node) for node in attempt.body] == [
+            "model = model_live.load_pinned_model(settings.model)"]
+        (handler,) = attempt.handlers
+        assert ast.unparse(handler.type) == "model_live.ModelLoadError"
+        assert ast.unparse(handler.body[-1]).startswith("parser.error(")
         reads = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute)
                  and node.attr == "model" and ast.unparse(node.value) == "settings"]
-        assert len(reads) == 3  # the test, and the reason's kind and file
-        assert all(gate.lineno <= node.lineno <= gate.end_lineno for node in reads)
+        # The load's test and its pin
+        assert len(reads) == 2
+        assert all(load.lineno <= node.lineno <= load.end_lineno for node in reads)
+        # Before logging is set up: nothing but the load between the settings
+        # and the first line that logs
+        (logs,) = [i for i, node in enumerate(body)
+                   if "_setup_logging(" in ast.unparse(node)]
+        assert logs == at + 3
+
+
+class _ModelStandIn:
+    """
+    A stand-in for main's model_live module in a model-mode run: it scores from fixed answers, never from candles.
+
+    main reads model_live's CandleReads and scoring_hour (the real ones
+    here), HeldScorer (for the trims) and score_pairs (for the buys and
+    add-ons). This one records what each was handed and answers from
+    `held` and `pairs`, so a test pins main's wiring and the sizer's and the
+    trim's use of a score; tests/test_model_live.py tests the real scoring.
+
+    Attributes:
+        held (dict): frozenset of a held pair's two tickers -> the
+            config.ModelScore (or reason string) its scorer answers.
+        chance (Callable): (CandidatePair) -> the chance score_pairs gives
+            it, or None to leave it unscored.
+        held_scorers (list): Each HeldScorer built: its keyword arguments.
+        held_asked (list): Each held pair a scorer was asked about, as the
+            frozenset of its tickers.
+        scored (list): Each score_pairs call: its pairs, now, series
+            categories and reads.
+    """
+
+    ModelLoadError = model_live.ModelLoadError
+    CandleReads = model_live.CandleReads
+    scoring_hour = staticmethod(model_live.scoring_hour)
+
+    def __init__(self, *, held: dict | None = None, chance=None) -> None:
+        """
+        Set the answers.
+
+        Args:
+            held (dict | None): Keyword-only. The held pairs' answers (see
+                the class); a pair not in it gets a reason, no score.
+            chance: Keyword-only. (CandidatePair) -> chance or None; None
+                scores no pair.
+        """
+        self.held = held or {}
+        self.chance = chance or (lambda pair: None)
+        self.held_scorers: list = []
+        self.held_asked: list = []
+        self.scored: list = []
+
+    def load_pinned_model(self, pin: config.ModelPin) -> model_live.LoadedModel:
+        """The stand-in model for pin, as main() loads it."""
+        return _loaded_model(pin)
+
+    def HeldScorer(self, client, model, *, hour, series_categories, markets_by_ticker,  # noqa: N802
+                   reads):
+        """Record the scorer main builds for its trims and return one that answers from held."""
+        self.held_scorers.append({"client": client, "model": model, "hour": hour,
+                                  "series_categories": series_categories,
+                                  "markets_by_ticker": markets_by_ticker, "reads": reads})
+
+        def score(pair):
+            key = frozenset(ticker for ticker, _side in pair.sides)
+            self.held_asked.append(key)
+            return self.held.get(key, "the stand-in has no score for it")
+
+        return score
+
+    def score_pairs(self, client, pairs, model, *, now, series_categories, reads=None):
+        """Give each pair the chance `chance` names (model_p), as model_live.score_pairs does."""
+        self.scored.append({"pairs": list(pairs), "now": now,
+                            "series_categories": series_categories, "reads": reads})
+        out, scored, not_scored = [], [], []
+        for pair in pairs:
+            tickers = (pair.market_a.ticker, pair.market_b.ticker)
+            p = self.chance(pair)
+            out.append(dataclasses.replace(pair, model_p=p))
+            if p is None:
+                not_scored.append((*tickers, "the stand-in has no score for it"))
+                continue
+            scored.append(model_live.ScoredPair(
+                ticker_a=tickers[0], ticker_b=tickers[1], p=p, row_mid_spread=pair.mid_spread,
+                live_mid_spread=pair.mid_spread, a_quote_age_h=1.0, b_quote_age_h=2.0,
+                largest_drift=0.01, add_on=pair.held is not None))
+        hour = model_live.scoring_hour(now)
+        return out, model_live.ScoreReport(hour_ts=hour, scored=tuple(scored),
+                                           not_scored=tuple(not_scored))
+
+
+def _at_k(k: float):
+    """A stand-in chance: the one the run's k gives the pair at its mid spread (1 - k x mid)."""
+    return lambda pair: (None if pair.mid_spread is None
+                         else 1.0 - k * pair.mid_spread)
+
+
+# A model-mode run's settings: the toggles model mode holds fixed, and the pin
+_MODEL_MODE = {**config.MODEL_FIXED_TOGGLES, "model": make_model_pin()}
+
+
+@pytest.mark.usefixtures("pinned_config_toggles")
+class TestModelModeRuns:
+    """A production run in model mode prices every pair at the loaded
+    model's chance: its Kelly trims ask a scorer (model_live.HeldScorer) for
+    each held pair past its wait, and each priced pair to buy or add to is
+    scored (model_live.score_pairs) after enrichment and before sizing, both
+    on the run's one set of candle reads at its scoring hour. A pair the
+    model does not score is not bought, added to or trimmed. At the chance
+    the run's k gives each pair, it plans exactly what the same dry run at k
+    plans. A real-money run sends that trim and those buys."""
+
+    def test_a_held_pair_is_trimmed_at_the_model_s_chance(self, monkeypatch, caplog):
+        exchange = _trim_exchange(monkeypatch)
+        model = _loaded_model(_MODEL_MODE["model"])
+        stand_in = _ModelStandIn(held={frozenset(_SELL_TICKERS): config.ModelScore(
+            p=0.5, row_quotes=_TRIM_ROW_QUOTES)}, chance=_at_k(0.75))
+        monkeypatch.setattr(main, "model_live", stand_in)
+        code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
+                                          loaded=model, rebalance=True, **_MODEL_MODE)
+        assert code == EXIT_OK
+        messages = _messages(caplog)
+        [check] = [m for m in messages if m.startswith("Kelly trim check: ")]
+        assert "model XGBoost 1a2b3c4d: p 0.500 (k " in check
+        assert "Pairs to trim this run: 1 of 1" in messages
+        # The trim planner got the scorer, built on the run's one set of reads
+        [trims] = seen["plan_trims"]
+        assert callable(trims["model_score"])
+        [built] = stand_in.held_scorers
+        assert built["model"] is model and built["reads"].hour_ts == built["hour"]
+        assert built["series_categories"] is trims["series_categories"]
+        assert stand_in.held_asked == [frozenset(_SELL_TICKERS)]
+        # ... the very reads the buys were scored on, at the same hour
+        [buys] = stand_in.scored
+        assert buys["reads"] is built["reads"]
+        assert model_live.scoring_hour(buys["now"]) == built["hour"]
+        # Nothing sent
+        assert exchange.orders() == ([], [])
+        [record] = report.sales
+        assert (record.status, record.kind) == ("simulated", config.SALE_KIND_KELLY_TRIM)
+
+    def test_a_held_pair_the_model_does_not_score_is_not_trimmed(self, monkeypatch, caplog):
+        exchange = _trim_exchange(monkeypatch)
+        stand_in = _ModelStandIn(held={frozenset(_SELL_TICKERS): "its candles could not "
+                                       "be read"}, chance=_at_k(0.75))
+        monkeypatch.setattr(main, "model_live", stand_in)
+        code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
+                                          loaded=_loaded_model(_MODEL_MODE["model"]),
+                                          rebalance=True, **_MODEL_MODE)
+        assert code == EXIT_OK
+        messages = _messages(caplog)
+        assert any(m.startswith("Not trimming YES SELL-EARLY") and m.endswith(
+            "the model gave it no score: its candles could not be read") for m in messages)
+        assert "Pairs to trim this run: 0 of 1" in messages
+        assert report.sales == [] and exchange.orders() == ([], [])
+
+    def test_at_the_chance_k_gives_it_plans_what_the_run_at_k_plans(self, monkeypatch, caplog):
+        # The held pair's chance at k 0.75 and its mid spread of 1c, and every
+        # pair to buy at 1 - 0.75 x its mid spread: the same trim, sizes and buys
+        runs = []
+        for model in (None, _loaded_model(_MODEL_MODE["model"])):
+            exchange = _trim_exchange(monkeypatch)
+            changes = dict(_MODEL_MODE) if model else {
+                **config.MODEL_FIXED_TOGGLES, "model": None}
+            if model:
+                monkeypatch.setattr(main, "model_live", _ModelStandIn(
+                    held={frozenset(_SELL_TICKERS): config.ModelScore(
+                        p=1.0 - 0.75 * 0.01, row_quotes=_TRIM_ROW_QUOTES)},
+                    chance=_at_k(0.75)))
+            code, seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
+                                              loaded=model, rebalance=True,
+                                              interval_discount=0.75, **changes)
+            assert code == EXIT_OK
+            # Copied now: the next run's spies wrap this run's
+            runs.append(({key: list(value) for key, value in seen.items()},
+                         [(s.status, [(leg.ticker, leg.sold) for leg in s.legs])
+                          for s in report.sales]))
+        (at_k, sales_k), (at_model, sales_model) = runs
+        assert sales_k == sales_model and sales_k
+        assert at_k["enrich"] == at_model["enrich"] and at_k["portfolio"] == at_model["portfolio"]
+        bought_k = [[(r.spec.pair.market_a.ticker, r.spec.x, r.spec.y) for r in results]
+                    for results, *_rest in at_k["log"]]
+        bought_model = [[(r.spec.pair.market_a.ticker, r.spec.x, r.spec.y) for r in results]
+                        for results, *_rest in at_model["log"]]
+        assert bought_k == bought_model and any(bought_k)
+
+    def test_a_pair_the_model_does_not_score_is_not_bought(self, monkeypatch, caplog):
+        exchange = _trim_exchange(monkeypatch)
+        monkeypatch.setattr(main, "model_live", _ModelStandIn(chance=lambda pair: None))
+        code, seen, _report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
+                                           loaded=_loaded_model(_MODEL_MODE["model"]),
+                                           **_MODEL_MODE)
+        assert code == EXIT_OK
+        assert [results for results, *_rest in seen["log"]] in ([], [[]])
+        assert any(m.startswith("Model scoring summary: 0 pair(s) scored (0 picked to buy, "
+                                "0 picked to add to); ") for m in _messages(caplog))
+
+    def test_each_scored_pair_is_logged_with_whether_it_was_picked(self, monkeypatch, caplog):
+        exchange = _trim_exchange(monkeypatch)
+        monkeypatch.setattr(main, "model_live", _ModelStandIn(chance=_at_k(0.75)))
+        code, seen, _report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
+                                           loaded=_loaded_model(_MODEL_MODE["model"]),
+                                           **_MODEL_MODE)
+        assert code == EXIT_OK
+        messages = _messages(caplog)
+        scored = [m for m in messages if m.startswith("Model score ")]
+        assert scored and all(" XGBoost 1a2b3c4d: p " in m for m in scored)
+        picked = [m for m in scored if m.endswith(": picked to buy")]
+        [(results, *_rest)] = seen["log"]
+        assert len(picked) == len(results) >= 1
+        [summary] = [m for m in messages if m.startswith("Model scoring summary: ")]
+        assert summary.startswith(f"Model scoring summary: {len(scored)} pair(s) scored "
+                                  f"({len(picked)} picked to buy, 0 picked to add to); ")
+        assert summary.endswith("quote ages 1.0 to 2.0 hours (median 1.5); quotes moved 1.0 "
+                                "to 1.0 cents (median 1.0)")
+
+    def test_out_of_model_mode_nothing_is_scored(self, monkeypatch, caplog):
+        exchange = _trim_exchange(monkeypatch)
+        monkeypatch.setattr(main, "model_live", SimpleNamespace())
+        code, seen, _report = _run_selling(exchange, monkeypatch, caplog, dry_run=True,
+                                           rebalance=True)
+        assert code == EXIT_OK
+        [trims] = seen["plan_trims"]
+        assert trims["model_score"] is None
+        assert not any(m.startswith(("Model score", "Model scoring"))
+                       for m in _messages(caplog))
+
+    def test_a_real_money_run_sends_the_trim_and_the_buys(self, monkeypatch, caplog):
+        exchange = _trim_exchange(monkeypatch, after=_AFTER_TRIM_BALANCE)
+        stand_in = _ModelStandIn(held={frozenset(_SELL_TICKERS): config.ModelScore(
+            p=0.5, row_quotes=_TRIM_ROW_QUOTES)}, chance=_at_k(0.75))
+        monkeypatch.setattr(main, "model_live", stand_in)
+        code, _seen, report = _run_selling(exchange, monkeypatch, caplog, dry_run=False,
+                                           loaded=_loaded_model(_MODEL_MODE["model"]),
+                                           rebalance=True, **_MODEL_MODE)
+        assert code == EXIT_OK, _messages(caplog)[-5:]
+        # The trim at the model's chance: the YES sold by an ask and the NO
+        # closed by a YES bid, reduce-only, before any buy
+        assert [(ticker, side) for ticker, side, _count, _tif in _sale_orders(exchange)] == [
+            (_TICKER_SELL_EARLY, "ask"), (_TICKER_SELL_LATE, "bid")]
+        assert stand_in.held_asked == [frozenset(_SELL_TICKERS)]
+        [record] = report.sales
+        assert record.kind == config.SALE_KIND_KELLY_TRIM and record.status != "simulated"
+        # ... and the scored pairs bought
+        _sales, buys = exchange.orders()
+        assert buys and stand_in.scored
+
+    @pytest.mark.parametrize("model_on, handed, why", [
+        (True, False, "no loaded model was handed in"),
+        (False, True, "while model mode is off"),
+        (True, "other", "is not the one the run's settings name"),
+    ])
+    def test_a_run_whose_model_and_settings_disagree_reads_nothing(
+            self, monkeypatch, caplog, model_on, handed, why):
+        exchange = _trim_exchange(monkeypatch)
+        monkeypatch.setattr(main, "model_live", _ModelStandIn())
+        model = (None if handed is False
+                 else _loaded_model(make_model_pin("logit", "0f1e2d3c")) if handed == "other"
+                 else _loaded_model(_MODEL_MODE["model"]))
+        changes = _MODEL_MODE if model_on else {}
+        for run_dev in (False, True):
+            with pytest.raises(ValueError, match=why):
+                if run_dev:
+                    main._run_dev(exchange.client, _args(dry_run=True),
+                                  dataclasses.replace(live_settings(), **changes), model=model)
+                else:
+                    _run_selling(exchange, monkeypatch, caplog, dry_run=True, loaded=model,
+                                 **changes)
+        assert exchange.events == []
+
+    def test_an_add_on_is_sized_at_the_model_s_chance_as_at_k(self, monkeypatch, caplog):
+        # The held TS pair's chance at k 0.75 and its mid spread, and the main
+        # pair's: the add-on and the buy come out as the same run at k sizes them
+        cls = TestRunProdAddsToHeldPairs
+        runs = []
+        for model in (None, _loaded_model(_MODEL_MODE["model"])):
+            changes = dict(_MODEL_MODE) if model else {
+                **config.MODEL_FIXED_TOGGLES, "model": None}
+            if model:
+                monkeypatch.setattr(main, "model_live", _ModelStandIn(chance=_at_k(0.75)))
+            results, _seen = cls._dry_run(cls()._client(monkeypatch), monkeypatch, caplog,
+                                          add_on=True, loaded=model, interval_discount=0.75,
+                                          **changes)
+            runs.append(sorted((r.spec.pair.market_a.ticker, r.spec.x, r.spec.y,
+                                round(r.spec.kelly_fraction, 9)) for r in results))
+        assert runs[0] == runs[1]
+        assert _TICKER_TS_EARLY in {ticker for ticker, *_rest in runs[1]}
+        assert any(m.startswith("Model score TS-EARLY") and m.endswith(": picked to add to")
+                   for m in _messages(caplog))
+
+    def test_a_dev_run_scores_its_pairs_at_its_start_on_the_cached_listing(
+            self, monkeypatch, caplog):
+        # A dev run in model mode, at the chance k gives each pair, buys what
+        # the same dev run at k buys; its pairs are scored on the run's own
+        # client and the cached /series listing, at the scoring hour of its start
+        runs = []
+        listings = []
+        real_listing = main.load_series_categories
+
+        def listing(client):
+            listings.append(real_listing(client))
+            return listings[-1]
+
+        monkeypatch.setattr(main, "load_series_categories", listing)
+        for model in (None, _loaded_model(_MODEL_MODE["model"])):
+            client = _live_shape_client(monkeypatch, balance_payload=_LIVE_BALANCE_PAYLOAD)
+            captured = _capture_dev_simulation(monkeypatch)
+            stand_in = _ModelStandIn(chance=_at_k(0.75))
+            monkeypatch.setattr(main, "model_live", stand_in)
+            settings = dataclasses.replace(live_settings(), interval_discount=0.75,
+                                           **(_MODEL_MODE if model else {
+                                               **config.MODEL_FIXED_TOGGLES, "model": None}))
+            before = datetime.now(UTC)
+            with caplog.at_level(logging.INFO):
+                code = main._run_dev(client, SimpleNamespace(sandbox_balance=1000.0,
+                                                             max_horizon_days=None),
+                                     settings, model=model)
+            assert code == EXIT_OK
+            runs.append(sorted((r.spec.pair.market_a.ticker, r.spec.x, r.spec.y)
+                               for r in captured["results"]))
+            if model is None:
+                assert stand_in.scored == []
+            else:
+                [call] = stand_in.scored
+                assert call["series_categories"] is listings[-1]
+                assert before - timedelta(seconds=1) <= call["now"] <= datetime.now(UTC)
+                assert call["reads"] is None
+        assert runs[0] == runs[1] and runs[0]
+
+    def test_an_add_on_the_model_does_not_score_is_not_made(self, monkeypatch, caplog):
+        cls = TestRunProdAddsToHeldPairs
+        monkeypatch.setattr(main, "model_live", _ModelStandIn(
+            chance=lambda pair: None if pair.held is not None else _at_k(0.75)(pair)))
+        results, _seen = cls._dry_run(cls()._client(monkeypatch), monkeypatch, caplog,
+                                      add_on=True, loaded=_loaded_model(_MODEL_MODE["model"]),
+                                      **_MODEL_MODE)
+        assert cls._MAIN in cls._traded(results)
+        assert not {r for r in results if r.spec.pair.market_a.ticker == _TICKER_TS_EARLY}
+
+
+# The held sellable pair's four asks as the trim reads them off its best bids
+# (SELL-EARLY's YES and NO asks, then SELL-LATE's): the model's row, unmoved
+_TRIM_ROW_QUOTES = (0.57, 0.45, 0.58, 0.44)
 
 
 def _fake_write_dev_simulation(results, candidate_pairs, balance_cents):

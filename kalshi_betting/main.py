@@ -52,9 +52,15 @@ Purpose:
     anything; it never falls back to config.py's values. The scheduler passes
     no toggle flags. Between finding pairs and pricing them,
     _filter_by_category trims the list. Model mode (LiveSettings.model, from
-    the saved live defaults or --model) is refused by every live run for
-    now: main() exits 2 right after the settings are resolved, before
-    logging or any request.
+    the saved live defaults or --model) runs in every run mode, real-money
+    runs and scheduled runs included: main() loads the pinned model file
+    right after the settings are resolved, before logging or any request
+    (model_live.load_pinned_model; a file it refuses is exit 2, and nothing
+    is traded). In model mode each priced pair is scored with the model
+    (model_live.score_pairs) and sized at its chance of paying, a pair it
+    does not score is not bought, and a production run hands its Kelly
+    trims a scorer for each held pair (model_live.HeldScorer); both read
+    each market's hourly candles at most once, at one scoring hour per run.
 
     Every run reads Kalshi's /series listing once, just before the market
     fetch: the category/tag filter and the run summary file each pair under
@@ -178,6 +184,7 @@ import logging.handlers
 import math
 import os
 import pathlib
+import statistics
 import sys
 import time
 from collections import Counter
@@ -187,7 +194,7 @@ from subprocess import DEVNULL, Popen
 
 from tabulate import tabulate
 
-from . import run_lock
+from . import model_live, run_lock
 from ._http import api_error_summary
 from .auth import build_client, read_account_balance
 from .config import (
@@ -209,7 +216,6 @@ from .config import (
     LIVE_PEAK_RSS_WARN_MIB,
     MIN_BALANCE_CENTS,
     MODEL_FIXED_TOGGLES,
-    MODEL_NAMES,
     PRICE_MOVE_STEP_CENTS,
     PROJECT_ROOT,
     REBALANCE_MATURITY_DAYS,
@@ -240,6 +246,7 @@ from .config import (
     load_k_table_json,
     model_pin_from_json,
     order_api_version_error,
+    pair_k_text,
     rebalance_change_warnings,
     split_tag,
     trade_filter,
@@ -892,6 +899,95 @@ def _value_after_sales(cash_cents: int, positions_value_cents: int | None,
     logging.info("After the sales: portfolio value $%.2f = cash $%.2f + open positions %s",
                  portfolio_value_cents / 100, cash_cents / 100, counted)
     return checked_value_cents, portfolio_value_cents
+
+
+def _check_run_model(settings: LiveSettings, model) -> None:
+    """
+    Refuse a run handed a loaded model that does not match its settings, before any request.
+
+    _run_dev and _run_prod call it first. main() loads the model a run's
+    settings name (model_live.load_pinned_model) and hands it in; a run in
+    model mode with no loaded model, a loaded model with model mode off, or
+    a model whose pin is not the settings' pin is a mistake in the caller,
+    so it raises rather than run, real money included, at the wrong chance
+    or none.
+
+    Args:
+        settings (LiveSettings): The run's settings.
+        model (model_live.LoadedModel | None): The loaded model; None out of model mode.
+
+    Raises:
+        ValueError: When the model and the settings disagree.
+    """
+    if settings.model is None and model is not None:
+        raise ValueError("a loaded model was handed in while model mode is off")
+    if settings.model is not None and model is None:
+        raise ValueError(f"model mode is on ({settings.model.file}) but no loaded model "
+                         "was handed in")
+    if model is not None and model.pin != settings.model:
+        raise ValueError(f"the loaded model ({model.pin.file}) is not the one the run's "
+                         f"settings name ({settings.model.file})")
+
+
+def _log_model_scores(score_report, portfolio: list, settings: LiveSettings) -> None:
+    """
+    Log what the model scored this run: one line per pair scored and a summary.
+
+    Called in model mode once select_portfolio has picked the trades, so
+    each scored pair's line says whether it was picked to buy, picked to
+    add to a held pair, or not picked (a dry run or a dev run sends no
+    order, so "picked" is what a run would buy). Each line names the
+    model, the chance it gave the pair and the k and mid spread that give
+    it (config.pair_k_text, the one wording of a model's chance), the mid
+    spread of the model's row, the age of each contract's latest quote in
+    the row, and how far the quotes have moved since the row. The pairs it
+    did not score were each logged by model_live.score_pairs with their
+    reason; the summary counts them by reason, and gives the lowest,
+    median and highest quote age (hours) and quote move (cents) of the
+    pairs scored.
+
+    Args:
+        score_report (model_live.ScoreReport): What model_live.score_pairs did.
+        portfolio (list): The TradeSpecs select_portfolio picked.
+        settings (LiveSettings): The run's settings (model mode on).
+    """
+    picked = {(spec.pair.market_a.ticker, spec.pair.market_b.ticker) for spec in portfolio}
+    bought = added = 0
+    for scored in score_report.scored:
+        if (scored.ticker_a, scored.ticker_b) not in picked:
+            outcome = "not picked"
+        elif scored.add_on:
+            outcome = "picked to add to"
+            added += 1
+        else:
+            outcome = "picked to buy"
+            bought += 1
+        # The chance and the k that gives it, in the words the sizer's lines use
+        chance = pair_k_text(settings, None, scored.live_mid_spread, model_p=scored.p)
+        logging.info(
+            "Model score %s/%s: %s; the model's row has mid spread %.3f, quotes %.1f and "
+            "%.1f hours old, moved at most %.1f cents since: %s",
+            scored.ticker_a, scored.ticker_b, chance, scored.row_mid_spread,
+            scored.a_quote_age_h, scored.b_quote_age_h, scored.largest_drift * 100, outcome)
+    counts = score_report.reason_counts()
+    not_scored = ("; ".join(f"{reason}: {count}" for reason, count in counts.items())
+                  if counts else "none")
+    ages = [age for scored in score_report.scored
+            for age in (scored.a_quote_age_h, scored.b_quote_age_h)]
+    moves = [scored.largest_drift * 100 for scored in score_report.scored]
+
+    def spread_text(values: list, unit: str) -> str:
+        """Lowest to highest, with the median, e.g. "0.0 to 3.0 hours (median 1.0)"."""
+        if not values:
+            return "none"
+        return (f"{min(values):.1f} to {max(values):.1f} {unit} "
+                f"(median {statistics.median(values):.1f})")
+
+    logging.info(
+        "Model scoring summary: %d pair(s) scored (%d picked to buy, %d picked to add to); "
+        "%d not scored (%s); quote ages %s; quotes moved %s",
+        len(score_report.scored), bought, added, len(score_report.not_scored), not_scored,
+        spread_text(ages, "hours"), spread_text(moves, "cents"))
 
 
 def _display_specs(trade_specs: dict, portfolio: list) -> dict:
@@ -1787,9 +1883,8 @@ def _model_held_text() -> str:
     """
     Name each toggle model mode holds fixed, with its value, as the "Live settings:" line does.
 
-    --model's help names them, and so does main()'s refusal of a run whose
-    saved live defaults turn model mode on, since --no-model turns model
-    mode off for one run but keeps those saved values.
+    --model's help names them, since that flag sets them for the run
+    before the other flags.
 
     Returns:
         str: E.g. "tier floors off, spread band none, ..." for
@@ -1836,9 +1931,8 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     them, so the saved size cap, rebalance settings and exclusions carry
     over, and a flag whose value differs from a fixed one is refused by
     LiveSettings, naming each. --interval-discount is kept but unused in
-    model mode. --no-model turns model mode off. main() then refuses any
-    run whose settings hold a model, saved or given (exit 2): every live
-    run refuses model mode for now. A saved file an older version wrote
+    model mode. --no-model turns model mode off. A
+    saved file an older version wrote
     (holding add_to_held_pairs, trim_to_kelly, trim_min_rise, categories,
     tags or same_title_size_cap) is refused too, with the remedy: save it again through the defaults server,
     whose pages offer its settings in their new form when they have one. Runs
@@ -2045,8 +2139,7 @@ def _log_live_settings(settings: LiveSettings, reference: LiveSettings, *,
     neither side has a per-category k table, and otherwise the k a held pair
     is trimmed at, cell by cell, naming turning the table off for pairs whose
     series has no Kalshi category; turning model mode on or off, or a change
-    of model, has a sentence of its own, though main() refuses any run whose
-    settings hold a model before this is called).
+    of model, has a sentence of its own).
     Resolves neither object itself (TestLiveSettingsReachEverySite).
 
     Args:
@@ -2085,7 +2178,7 @@ def _log_live_settings(settings: LiveSettings, reference: LiveSettings, *,
 
 
 def _run_dev(client, args, settings: LiveSettings | None = None,
-             reference: LiveSettings | None = None) -> int:
+             reference: LiveSettings | None = None, *, model=None) -> int:
     """
     Run a dev-mode scan of the sandbox exchange and write a simulation.
 
@@ -2108,23 +2201,34 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     It logs the process's peak memory (memory_use.log_peak_rss) after the
     market fetch, beside the numbers of markets read and kept, and after pair
     finding.
+    In model mode each priced pair is scored with the loaded model
+    (model_live.score_pairs, from the sandbox's hourly candles and the
+    cached listing, at the scoring hour of the run's start) and sized at
+    the model's chance of paying; a pair it does not score is not sized.
 
     Args:
         client: KalshiClient for the sandbox, from auth.build_client("dev").
         args: Parsed arguments (sandbox_balance, max_horizon_days).
         settings (LiveSettings | None): The run's settings; None means config.py's, for tests.
         reference (LiveSettings | None): The saved defaults they came from; None means settings.
+        model (model_live.LoadedModel | None): Keyword-only. The model
+            main() loaded for model mode; None out of model mode.
 
     Returns:
         int: EXIT_NO_TRADEABLE_SHARDS when nothing could be scanned (every
             shard had stopped trading, or no markets came back), else EXIT_OK.
 
     Raises:
-        ValueError: When settings is None and a config.py toggle is invalid.
+        ValueError: When settings is None and a config.py toggle is invalid,
+            or the model and the settings disagree (_check_run_model).
     """
     # Resolved ONCE and handed to every site below that reads a toggle
     settings = live_settings() if settings is None else settings
     reference = settings if reference is None else reference
+    # Before any request: the model, if any, is the one the settings name
+    _check_run_model(settings, model)
+    # The run's start, whose scoring hour every model score reads
+    started = datetime.now(UTC)
     sandbox_balance_cents = int(args.sandbox_balance * 100)
     # Dev holds nothing, so the virtual balance is both the portfolio value and the cash
     portfolio_value_cents = cash_cents = sandbox_balance_cents
@@ -2239,11 +2343,21 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
         write_dev_simulation([], [], sandbox_balance_cents)
         return EXIT_OK
 
+    score_report = None
+    if model is not None:
+        # Cross-module: in model mode, each priced pair's chance from the
+        # model (read-only candle requests, each market once); a pair it
+        # does not score gets no chance, so the sizer leaves it out
+        candidate_pairs, score_report = model_live.score_pairs(
+            client, candidate_pairs, model, now=started, series_categories=series_categories)
     # Apply Kelly sizing to each candidate pair using the virtual balance
     trade_specs   = _compute_trade_specs(candidate_pairs, portfolio_value_cents, settings,
                                          cash_cents=cash_cents)
     # Pick trades best-first within the cash, shrinking one that no longer fits
     portfolio     = select_portfolio(list(trade_specs.values()), cash_cents)
+    if score_report is not None:
+        # Each scored pair, whether it was picked, and the summary
+        _log_model_scores(score_report, portfolio, settings)
     # The selected trade for each candidate pair, for the pairs table
     display_specs = _display_specs(trade_specs, portfolio)
 
@@ -2275,7 +2389,7 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
 
 def _run_prod(client, args, settings: LiveSettings | None = None,
               reference: LiveSettings | None = None, *,
-              report: RunReport | None = None) -> int:
+              report: RunReport | None = None, model=None) -> int:
     """
     Run one production scan and trade on the real Kalshi account.
 
@@ -2389,12 +2503,24 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     added to or trimmed (nor sold by the take-profit rule, whose sell level
     per-category k holds off, listing or not).
 
+    In model mode, real money or dry run alike, every pair is priced at
+    the loaded model's chance of paying instead of a k. Its Kelly trims get a scorer
+    for each held pair (model_live.HeldScorer), asked only for a pair past
+    its own wait; each priced pair to buy or add to is scored after
+    enrichment and before sizing (model_live.score_pairs), and a pair it
+    does not score is not bought or added to. Both read each market's
+    hourly candles at most once (one model_live.CandleReads), at the
+    scoring hour of the run's start, so every score in a run reads the
+    same hour.
+
     Args:
         client: KalshiClient for production, from auth.build_client("prod").
         args: Parsed arguments (dry_run, max_horizon_days).
         settings (LiveSettings | None): The run's settings; None means config.py's, for tests.
         reference (LiveSettings | None): The saved defaults they came from; None means settings.
         report (RunReport | None): Keyword-only. The --result-file summary to fill in.
+        model (model_live.LoadedModel | None): Keyword-only. The model
+            main() loaded for model mode; None out of model mode.
 
     Returns:
         int: EXIT_SKIPPED_LOW_BALANCE if the portfolio value (the cash alone
@@ -2409,13 +2535,24 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
             contracts can be worth; else EXIT_OK.
 
     Raises:
-        ValueError: When settings is None and a config.py toggle is invalid.
+        ValueError: When settings is None and a config.py toggle is invalid,
+            or the model and the settings disagree (_check_run_model).
     """
     # What the run did, for main.py --result-file; without it nothing reads this one
     report = RunReport(dry_run=args.dry_run, started_at=datetime.now(UTC)) if report is None else report
     # Resolved ONCE, before any request, and handed to every site below that reads a toggle
     settings = live_settings() if settings is None else settings
     reference = settings if reference is None else reference
+    # Before any request: the model, if any, is the one the settings name, and
+    # never in a run that sends orders
+    _check_run_model(settings, model)
+    # The run's start, whose scoring hour every model score reads
+    started = datetime.now(UTC)
+    # In model mode, the run's one set of candle reads, at that scoring hour,
+    # shared by the trims and the buys so each market is read once and every
+    # score reads the same hour (no request until a score asks)
+    model_reads = (None if model is None
+                   else model_live.CandleReads(client, model_live.scoring_hour(started)))
     logging.warning("Running in PRODUCTION mode — real money will be used!")
     # Log the run's toggles; a departure is a WARNING when orders go out
     _log_live_settings(settings, reference, real_money=not args.dry_run)
@@ -2647,14 +2784,20 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
                     # on the start-of-run cash and value, skipping the take-profit
                     # plans' positions, whose sales go first; with per-category k on,
                     # each held pair is filed by the listing read above to find its k.
-                    # No model scorer: main() refuses model mode before this run
-                    # reads anything, so every trim is sized at the run's k
+                    # In model mode, each held pair past its wait is trimmed at
+                    # the model's chance for it instead of a k: the scorer reads
+                    # the pair's candles through the run's shared reads, and a
+                    # pair it cannot score is not trimmed (None out of model mode)
+                    model_score = (None if model is None else model_live.HeldScorer(
+                        client, model, hour=model_reads.hour_ts,
+                        series_categories=series_categories,
+                        markets_by_ticker=markets_by_ticker, reads=model_reads))
                     plans = plans + plan_trims(
                         client, held_positions, held_labels, markets_by_ticker,
                         settings=settings, now=moment, cash_cents=cash_cents,
                         positions_value_cents=checked_value_cents,
                         skip=_plan_tickers(plans), series_categories=series_categories,
-                        model_score=None, fills=fills)
+                        model_score=model_score, fills=fills)
             if plans and not args.dry_run:
                 # Recorded before the first sale order, as before the first buy
                 report.submission_started = True
@@ -2913,12 +3056,24 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
         report.message = message
         return clean_exit
 
+    score_report = None
+    if model is not None:
+        # Cross-module: in model mode, each priced pair's chance from the
+        # model, add-ons included (read-only candle requests, each market at
+        # most once, shared with the trims); a pair it does not score gets no
+        # chance, so the sizer leaves it out
+        candidate_pairs, score_report = model_live.score_pairs(
+            client, candidate_pairs, model, now=started,
+            series_categories=series_categories, reads=model_reads)
     # Size each pair: a share of the portfolio value, spending at most the cash
     trade_specs   = _compute_trade_specs(candidate_pairs, portfolio_value_cents, settings,
                                          cash_cents=cash_cents)
     # Pick trades best-first within the cash, one time-series trade per ladder
     portfolio     = select_portfolio(list(trade_specs.values()), cash_cents,
                                      held_ladders=held_ladders or frozenset())
+    if score_report is not None:
+        # Each scored pair, whether it was picked, and the summary
+        _log_model_scores(score_report, portfolio, settings)
     # The selected trade for each candidate pair, for the pairs table
     display_specs = _display_specs(trade_specs, portfolio)
 
@@ -3395,9 +3550,9 @@ def _build_parser() -> argparse.ArgumentParser:
              "bytes), in one argument (quote it in a shell). Text that is not such a pin is "
              "refused. Sets " + _model_held_text() + " for this run, before the other "
              "flags; a flag that gives "
-             "one of those another value is refused. Every live run refuses model mode "
-             "for now (exit 2), whether the saved live defaults or this flag turn it on "
-             "(default: the saved live defaults)",
+             "one of those another value is refused. A real-money run in model mode "
+             "trades real money at the model's chances; a run whose model file is missing "
+             "or refused exits 2 before any request (default: the saved live defaults)",
     )
     model.add_argument(
         "--no-model", action="store_true", default=None,
@@ -3461,12 +3616,12 @@ def main() -> None:
     config.ORDER_API_VERSION is not "v2" (config.order_api_version_error),
     checks --max-horizon-days, resolves the run's settings and the saved live
     defaults they were built from (_resolve_live_settings: with no defaults
-    saved, a refused file or a bad flag it exits 2), and exits 2 when those
+    saved, a refused file or a bad flag it exits 2), and, when those
     settings hold a model (model mode, from the saved live defaults or
-    --model: every live run refuses it for now, naming the model and the
-    remedy) — all before logging is configured or any request is made —
-    then configures logging, builds the
-    Kalshi client and runs _run_dev (sandbox simulation) or _run_prod (real
+    --model), loads the pinned model file (model_live.load_pinned_model),
+    exiting 2 naming the problem when it refuses the file — all before
+    logging is configured or any request is made — then configures
+    logging, builds the Kalshi client and runs _run_dev (sandbox simulation) or _run_prod (real
     trading). Once logging is configured it WARNs when --max-horizon-days is
     at or below the run's "Skip if closing within" days (below, no market can
     pass both; at equal, next to none can), and runs on. Ends with sys.exit()
@@ -3508,9 +3663,9 @@ def main() -> None:
     and a one-line error (_http.api_error_summary) when an exception stops
     it, which still propagates — before the handler is removed and the lock
     released. A usage error that exits 2 before logging is configured (a bad
-    flag, no or refused saved live defaults, model mode, a non-v2 order
-    path) and a kill signal leave no file, so a caller reads the exit code
-    first. Neither
+    flag, no or refused saved live defaults, a model file refused, a non-v2
+    order path) and a kill signal leave no
+    file, so a caller reads the exit code first. Neither
     filling nor writing it changes the exit code.
 
     Returns:
@@ -3541,27 +3696,18 @@ def main() -> None:
     # Read and validated BEFORE logging is configured: no saved live defaults,
     # a refused file or a bad flag exits 2 with nothing logged or requested
     settings, reference = _resolve_live_settings(args, parser)
+    # Model mode (any run mode, real money included): the pinned model file,
+    # loaded and checked before logging, the lock, a client or any request,
+    # so a missing, changed or refused file is exit 2 naming the problem and
+    # nothing is traded
+    model = None
     if settings.model is not None:
-        # Model mode exists in the shared rules but no live run trades it yet:
-        # every mode exits 2 here, before logging, the lock, a client or any
-        # request, with a reason the dashboard's Run tab shows
-        chosen = ("--model" if getattr(args, "model", None) is not None
-                  else "the saved live defaults")
-        if reference.model is None:
-            # Only the flag turned it on: the run without it trades the saved defaults
-            way_out = "run without --model"
-        else:
-            # The saved defaults turn it on. --no-model turns it off for one run
-            # but keeps every other saved value, the ones model mode held fixed
-            # included, which nobody chose for a run at k
-            way_out = ("save new live defaults with model mode off on the dashboard's "
-                       "Trading tab, or run with --no-model"
-                       + (" in place of --model" if chosen == "--model" else "")
-                       + ", which turns model mode off for this run alone and keeps the "
-                       f"saved values model mode holds fixed ({_model_held_text()})")
-        parser.error(f"model-based trading is not available in live runs yet ({chosen} "
-                     f"chose {MODEL_NAMES[settings.model.kind]} {settings.model.file}): "
-                     f"{way_out}")
+        try:
+            # Cross-module: reads the file once, checks its fingerprint and
+            # contents, and unpickles only the bytes it checked
+            model = model_live.load_pinned_model(settings.model)
+        except model_live.ModelLoadError as exc:
+            parser.error(f"the model file cannot be used: {exc}")
 
     # Echo to the console (foreground/interactive runs) as well as the
     # persistent log file (later inspection, scheduler-spawned runs)
@@ -3646,13 +3792,15 @@ def main() -> None:
         if code is None:
             client = build_client(args.mode)  # returns KalshiClient authenticated via RSA key from secrets.json
 
-            # Both run modes get the run's settings and the saved defaults they were
-            # built from; a production run also gets the report to fill (None
-            # without --result-file)
+            # Both run modes get the run's settings, the saved defaults they were
+            # built from and the loaded model (None out of model mode); a
+            # production run also gets the report to fill (None without
+            # --result-file)
             if args.mode == "dev":
-                code = _run_dev(client, args, settings, reference)
+                code = _run_dev(client, args, settings, reference, model=model)
             else:
-                code = _run_prod(client, args, settings, reference, report=report)
+                code = _run_prod(client, args, settings, reference, report=report,
+                                 model=model)
     except BaseException as exc:
         if report is not None:
             # One line, as the trade log records a failed order, never a traceback

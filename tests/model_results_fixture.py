@@ -1,7 +1,7 @@
 """
 File: model_results_fixture.py
 Author: Zachary Hoffman
-Last edited by: Zachary Hoffman
+Last edited by: Claude
 
 Purpose:
     Builds the test models' results: a small, made-up but realistic
@@ -67,6 +67,18 @@ Purpose:
         SHA-256 digests of fixed text, and a reason for each kind left out
         of `trained`. With trained=() nothing is trained: no views, no
         first month, and empty per-kind tables.
+      - The Backtest tab's model replays (cap_replays), unless
+        cap_replays=False or nothing was trained (then they and
+        held_rebalance are None): each trained kind at two size caps
+        (CAP_REPLAY_CAPS, 5% and 10%) and the four rebalancing choices
+        ("no", "maturity", "1" and "7"), each over the run's own dates from
+        3 August 2026 (CAP_REPLAY_START) to 17 December, flat at $1,000
+        until its first trade in September. Each trades the kind's pairs
+        with nothing excluded (its Sports pairs included) and one pair no
+        other replay holds (CAP_ONLY_BETS: an Entertainment pair whose later
+        deadline plus 14 days falls after the last day of data), at a size
+        set by the cap and the choice. held_rebalance is the kept settings'
+        minimum price movement and wait after a trade.
 
 Dependencies:
     Imports kalshi_betting.backtester (BacktestTrade, SweepPoint,
@@ -258,6 +270,23 @@ MODEL_EDGES = {"logit": 0.04, "random_forest": 0.05, "xgboost": 0.06, "neural_ne
 # The per-category k column's k for each category
 CATEGORY_KS = {"Crypto": 0.8, "Economics": 0.7, "Politics": 0.75, "Sports": 0.75,
                "Science and Technology": 0.7, "Companies": 0.7, "Climate and Weather": 0.8}
+# The Backtest tab's model replays (ModelResults.cap_replays): the size caps
+# they run at, the run's start date (every replay's first day, before the
+# first tested month, so each curve is flat until then) and each rebalancing
+# choice's size, as a share of the column's own (COLUMN_SIZES)
+CAP_REPLAY_CAPS = (0.05, 0.1)
+CAP_REPLAY_START = date(2026, 8, 3)
+CAP_REPLAY_CHOICE_SIZES = {"no": 1.0, "maturity": 1.2, "1": 1.15, "7": 1.1}
+# A pair only the Backtest tab's model replays trade: its Entertainment
+# category no other replay holds, and its later deadline plus 14 days
+# (24 December) falls after the last day of data, so the 14-day settlement
+# rule sets it aside from the Models tab's replays
+CAP_ONLY_BETS = (
+    _bet("KXBOXOFFICE-26", "Will a film open to $100 million", ("2026-11-30", "2026-12-10"),
+         "Entertainment",
+         "2026-11-23", ("2026-11-29", "2026-11-29", "2026-11-29", "2026-11-29"),
+         (0.30, 0.71, 0.52, 0.49), ("yes", "yes"), 40),
+)
 # The 18 input columns of pair_features' own that the importance lists name
 # (two one-hot columns of the test pair database make 20)
 _IMPORTANT_COLUMNS = (
@@ -442,6 +471,72 @@ def _replay(column: str, start: date, kept: dict, saved: str | None
         rebalance_waits=() if rebalance else None, daily_rebalance=rebalance,
         category_k_digest=digest)
     return point, len(bets) - len(kept_bets)
+
+
+def _cap_replay(kind: str, cap: float, choice: tuple[str, bool, int | None], kept: dict
+               ) -> backtester.SweepPoint:
+    """
+    Build one Backtest tab model replay: one kind at one size cap and rebalancing choice.
+
+    It trades the kind's pairs (BETS less COLUMN_SKIPS, and CAP_ONLY_BETS)
+    with nothing excluded, at the kind's size scaled by cap / 0.1 and the
+    choice's size, each priced at the kind's forecast, with a daily equity
+    curve from $1,000 from the day before CAP_REPLAY_START to the last day
+    of data (flat until the first trade, in September).
+
+    Args:
+        kind (str): The model kind.
+        cap (float): The size cap, one of CAP_REPLAY_CAPS.
+        choice (tuple[str, bool, int | None]): (key, rebalance, until), one
+            of backtester._rebalance_choices().
+        kept (dict): The kept settings, whose minimum price movement and wait
+            the rebalancing choices hold.
+
+    Returns:
+        backtester.SweepPoint: The replay.
+    """
+    key, rebalance, until = choice
+    bets = [bet for number, bet in enumerate(BETS) if number not in COLUMN_SKIPS[kind]]
+    size = COLUMN_SIZES[kind] * (cap / 0.1) * CAP_REPLAY_CHOICE_SIZES[key]
+    trades = [_trade(bet, size, kalshi_category=None, interval_discount=model_k(bet, kind))
+              for bet in sorted((*bets, *CAP_ONLY_BETS), key=lambda bet: bet.entry)]
+    # The one definition of a daily equity curve, over the run's own dates
+    curve = backtester._build_equity_curve(trades, CAP_REPLAY_START, START_BALANCE,
+                                           end_date=DATA_THROUGH)
+    value_on = dict(zip(curve["date"], curve["portfolio_value"], strict=True))
+    trades = [replace(t, balance_at_entry=value_on[t.entry_date - timedelta(days=1)],
+                      kelly_fraction=round(
+                          t.total_cost / value_on[t.entry_date - timedelta(days=1)], 4))
+              for t in trades]
+    # The backtest's own record of one simulated run, as a model replay stamps it
+    return backtester.SweepPoint(
+        k=RUN_K, trades=trades, equity_df=curve, spread_band=(0.0, 1.0), population="all",
+        tier_floors=False, size_cap=cap, add_to_held=rebalance, trim_to_kelly=rebalance,
+        min_move=kept["min_price_move"] if rebalance else None,
+        moves=() if rebalance else None, rebalance_min_days_to_maturity=until,
+        rebalance_days_left=() if rebalance else None,
+        # A walk is handed the saved settings' wait; with nothing saved it is
+        # handed none and reads the run's own, the wait held
+        rebalance_wait_days=(kept["rebalance_wait_days"]
+                             if rebalance and kept["source"] != "the run's own" else None),
+        rebalance_waits=() if rebalance else None, daily_rebalance=True)
+
+
+def _cap_replays(trained: tuple[str, ...], kept: dict
+                 ) -> dict[tuple[str, float, str], backtester.SweepPoint]:
+    """
+    Build every trained kind's Backtest tab model replays, at each cap and rebalancing choice.
+
+    Args:
+        trained (tuple[str, ...]): The trained kinds, in config.MODEL_KINDS order.
+        kept (dict): The kept settings.
+
+    Returns:
+        dict: ModelResults.cap_replays, keyed (kind, cap, choice key).
+    """
+    return {(kind, cap, choice[0]): _cap_replay(kind, cap, choice, kept)
+            for kind in trained for cap in CAP_REPLAY_CAPS
+            for choice in backtester._rebalance_choices()}
 
 
 def _kept_settings(saved: str | None) -> dict:
@@ -712,7 +807,8 @@ def _final_model(kind: str) -> tuple:
 
 
 def model_results(*, saved: str | None = "band",
-                  trained: tuple[str, ...] = config.MODEL_KINDS) -> backtester.ModelResults:
+                  trained: tuple[str, ...] = config.MODEL_KINDS,
+                  cap_replays: bool = True) -> backtester.ModelResults:
     """
     Build the test models' results (see the module docstring for what they hold).
 
@@ -724,6 +820,10 @@ def model_results(*, saved: str | None = "band",
         trained (tuple[str, ...]): The kinds that were trained, any of
             config.MODEL_KINDS in any order; the rest go to not_trained with
             a reason. () trains nothing: no views and no tested month.
+        cap_replays (bool): Whether the Backtest tab's model replays
+            (cap_replays and held_rebalance) are filled: True (default)
+            fills them whenever some kind was trained; False leaves both
+            None, as on a run that replayed none.
 
     Returns:
         backtester.ModelResults: New results, which
@@ -743,6 +843,8 @@ def model_results(*, saved: str | None = "band",
     kept = _kept_settings(saved)
     views = _views(kinds, saved, saved_name, kept)
     slot = {kind: config.MODEL_KINDS.index(kind) for kind in kinds}
+    # The Backtest tab's model replays, only beside views
+    filled = cap_replays and bool(kinds)
     # The layout's whole results, which backtester.model_results_problems checks
     return backtester.ModelResults(
         saved_name=saved_name,
@@ -761,4 +863,7 @@ def model_results(*, saved: str | None = "band",
         final_models=tuple(_final_model(kind) for kind in kinds),
         not_trained={kind: (f"The {config.MODEL_NAMES[kind]} model was not trained: its "
                             f"library could not be loaded.")
-                     for kind in config.MODEL_KINDS if kind not in kinds})
+                     for kind in config.MODEL_KINDS if kind not in kinds},
+        cap_replays=_cap_replays(kinds, kept) if filled else None,
+        held_rebalance=((kept["min_price_move"], kept["rebalance_wait_days"]) if filled
+                        else None))

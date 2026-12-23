@@ -11,20 +11,29 @@ Purpose:
     highlighted, warnings, escaping, its three scripts and their
     Content-Security-Policy hashes, who may frame it, the buttons in their
     fixed order with placeholders for those that do not apply, and its
-    dropdown bar: its fourteen controls in the backtest page's order and
-    words, their choices, the names file its menus read, its Per-category k
-    menu (which tables it offers, and the page it draws while a table is
-    on), and a round trip of every choice through the server), the page
+    dropdown bar: its sixteen controls, the backtest page's in that page's
+    order and words (model mode's two dropdowns first), their
+    choices, the names file its menus read, its Per-category k menu (which
+    tables it offers, and the page it draws while a table is on), its
+    Model menu (which model files it offers, and the page it draws in model
+    mode), and a round trip of every choice through the server), the
+    confirmation page in model mode (the model to trade with, its red
+    lines, its buttons when the model cannot be used, the model file name
+    it signs), a dry run in model mode, the Scheduler tab's line for a
+    saved model that cannot be used, the page
     with no address fields (the
     defaults in force, or no buttons when a link cannot carry them as they
     are), every refused proposal, the per-category k choice a link names
     (off, or a table's digest, found in the saved defaults or in the
     backtest's table file, refused when neither holds it or when a link
     that leaves the choice out moves a toggle the saved table holds fixed),
-    the save and each check in
-    front of it (Origin, content type, fingerprint, nonce and token, a stale
-    page, a failed write, a save that changes nothing and so writes
-    nothing), the redirect of the retired /trade address, the three actions
+    the model a link names (off, or a model file's fingerprint, found in the
+    saved defaults or in the models folder's list, which the tests write
+    with real model files; and every save, trade and dry run with a model
+    refused unless its file passes config.check_model_pin), the save and
+    each check in front of it (Origin, content type, fingerprint, nonce and
+    token, a stale page, a failed write, a save that changes nothing and so
+    writes nothing), the redirect of the retired /trade address, the three actions
     (save, trade, dry run) and every check before a run starts (the run's
     blockers, the last real-money run's attention banner and its
     acknowledgement, a nonce used twice), the saved page, the run page (each
@@ -55,9 +64,10 @@ Dependencies:
     kalshi_betting.defaults_server. tests/conftest.py points
     config.LIVE_DEFAULTS_FILE at each test's own tmp_path, so every save here
     lands there, and config.LIVE_RUN_LOCK_FILE, config.LIVE_RUNS_DIR and
-    config.K_TABLE_FILE (the backtest's per-category k table file) there too; an autouse fixture here also points config.PROJECT_ROOT
-    there, so the scheduler's run records and state file the attention
-    banner reads are the test's own.
+    config.K_TABLE_FILE (the backtest's per-category k table file) and
+    config.MODELS_DIR (the models folder) there too; an autouse fixture
+    here also points config.PROJECT_ROOT there, so the scheduler's run
+    records and state file the attention banner reads are the test's own.
 
 Notes:
     The socket tests bind 127.0.0.1 on a free port; under a sandbox that
@@ -2124,22 +2134,58 @@ class TestHome:
         assert [b.get("id") for b in _parse(seed.body).buttons] == [
             "confirm-dry-run", "confirm", "confirm-trade"]
 
-    def test_saved_defaults_in_model_mode_get_no_buttons_and_say_every_run_refuses_them(self):
-        # No link carries a model, so the page cannot propose these defaults
-        # as saved; and every live run refuses model mode (main.py exits 2),
-        # so the page must not say live runs still use them
+    def test_saved_defaults_in_model_mode_open_the_page_with_their_buttons(self):
+        # A link carries a model by its file's fingerprint, and the saved pin
+        # is found by it even with no models folder list at all, so the page
+        # proposes the saved values exactly, the pin included. With no list
+        # the model cannot be used, so its three buttons are placeholders
+        # saying why; once its file is written and listed they act on them
+        saved = _save(replace(_BASE_SETTINGS, **config.MODEL_FIXED_TOGGLES, model=_PIN))
+        assert config.read_model_manifest() == ()
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        starter = _Starter()
+        app = _app(start_process=starter)
+        for listed in (False, True):
+            if listed:
+                _write_model()
+            response = _get(app, "/confirm")
+            assert response.status == 200, response.body[:400]
+            assert "0 of 15 settings change." in response.body
+            page = _parse(response.body)
+            assert [b.get("id") for b in page.buttons] == (
+                ["confirm-dry-run", "confirm", "confirm-trade"] if listed else [None] * 3)
+            why = defaults_server._model_refusal(_PIN, config.read_model_manifest())
+            assert (why is None) == listed
+            if not listed:
+                assert html.unescape(response.body).count(
+                    defaults_server._MODEL_UNUSABLE_BUTTON.format(why=why)) == 3
+            assert ("model", _PIN.digest) in page.hidden
+            fields = {}
+            for name, value in page.hidden:
+                if name in defaults_server._FIELDS:
+                    fields.setdefault(name, []).append(value)
+            assert fields == defaults_server._params(defaults_server._settings_query(saved))
+            assert defaults_server._proposal(fields, saved) == (saved, "")
+        # Nothing was written or started
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+        assert starter.calls == []
+
+    def test_saved_model_defaults_a_link_cannot_carry_say_live_runs_still_use_them(self):
+        # Saved defaults in model mode that hold something else a link cannot
+        # carry (here a name with two spaces in a row) get no buttons; live
+        # runs trade them as saved, model mode included, and the page says so
         saved = _save(replace(_BASE_SETTINGS, **config.MODEL_FIXED_TOGGLES,
-                              model=make_model_pin()))
+                              model=make_model_pin(),
+                              exclude_categories=("Climate  and Weather",)))
         before = config.LIVE_DEFAULTS_FILE.read_bytes()
         starter = _Starter()
         response = _get(_app(start_process=starter), "/confirm")
         self._uncarried(response)
         text = " ".join(html.unescape(response.body).split())
-        assert ("The live defaults in force turn model-based trading on, which every live run "
-                "refuses for now (each exits with code 2 before reading any market), and they "
-                "hold something this trading page cannot carry as it is: model would read off "
-                "here, not XGBoost") in text
-        assert "still uses them" not in text
+        assert ("The live defaults in force hold something this trading page cannot carry "
+                "as it is: exclude_category must not hold two spaces in a row, got ") in text
+        assert "Every live run still uses them as saved" in text
+        assert "refuses for now" not in text and "model-based trading on" not in text
         # Nothing was written or started
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
         assert config.read_saved_live_defaults() == saved
@@ -2356,8 +2402,13 @@ def _bar_query(page: _PageParser, choose: dict | None = None,
     """
     Build the query a browser sends for the dropdown bar, after the bar script's settle().
 
-    One dropdown may be set first (choose), and a menu's boxes ticked anew
-    (ticks). Then settle()'s rules: while Per-category k reads anything but
+    One dropdown may be set first (choose; never one rendered disabled,
+    which a person cannot change), and a menu's boxes ticked anew (ticks).
+    Then settle()'s rules: while Model based trading reads "on", the hidden
+    model field takes the Model menu's value and each dropdown model mode
+    holds fixed is set to its fixed value (config.MODEL_FIXED_TOGGLES, as
+    the query spells it), and while it reads "off" the model field is
+    "off"; then, while Per-category k reads anything but
     "off", each dropdown a table holds fixed is set to its fixed value
     (config.CATEGORY_K_FIXED_TOGGLES, as the query spells it) and every box
     is unticked; the spread band's choice goes into spread_min and
@@ -2366,8 +2417,8 @@ def _bar_query(page: _PageParser, choose: dict | None = None,
     (each a value its dropdown must offer, or a browser would select
     nothing). Then the form's named controls in page order, as a browser
     serialises a GET form: each named dropdown's selected option, each
-    ticked box, each hidden field; the unnamed band dropdown and the
-    unnamed Apply buttons send nothing.
+    ticked box, each hidden field; the unnamed dropdowns (the two model
+    dropdowns and the band) and the unnamed Apply buttons send nothing.
 
     Args:
         page (_PageParser): The parsed trading page.
@@ -2388,6 +2439,7 @@ def _bar_query(page: _PageParser, choose: dict | None = None,
             selected = [option["value"] for option in control["options"] if option["selected"]]
             values[key] = choose.get(key, selected[0] if selected else offered[key][0])
             assert values[key] in offered[key], (key, values[key])
+            assert key not in choose or "disabled" not in control, key
     hidden = {c["name"]: c["value"] for c in page.bar_controls if c.get("type") == "hidden"}
 
     def force(key: str, value: str) -> None:
@@ -2401,6 +2453,19 @@ def _bar_query(page: _PageParser, choose: dict | None = None,
         assert value in offered[key], (key, value, offered[key])
         values[key] = value
 
+    if values.get("tb-modelon", "off") == "on":
+        # Model mode holds these at their fixed values (Per-category k at No
+        # among them), and copies the Model menu's choice into the model field
+        hidden["model"] = values["tb-model"]
+        fixed = config.MODEL_FIXED_TOGGLES
+        low, high = fixed["spread_band"]
+        force("tb-band", f"{defaults_server._query_value('spread_min', low)}|"
+                         f"{defaults_server._query_value('spread_max', high)}")
+        for name in ("tier_floors", "buy_min_days_to_close", "sell_at", "sell_min_days",
+                     "category_k"):
+            force(name, defaults_server._query_value(name, fixed[name]))
+    elif "tb-modelon" in values:
+        hidden["model"] = "off"
     if values.get("category_k", "off") != "off":
         # A table holds these at their fixed values, and excludes nothing
         fixed = config.CATEGORY_K_FIXED_TOGGLES
@@ -2449,11 +2514,18 @@ _YES_BASE = replace(_FULL_BASE, category_k=make_k_table(), **config.CATEGORY_K_F
 # none saved, and no table file from a backtest
 _NO_TABLE_NOTE = ("Per-category k: Yes is not offered: no backtest table yet (a backtest "
                   "writes k_table.json beside its page when it runs per-category k).")
+# The grey note beside the two model dropdowns when the models folder lists no
+# trained model file (no list, or an empty one): it comes first, as they do
+_NO_MODEL_NOTE = ("Model based trading: Yes is not offered: the models folder's list names "
+                  "no trained model file (none trained yet, or the list cannot be read; a "
+                  "full backtest run trains them into the models folder, or run python3 -m "
+                  "kalshi_betting.model_lab).")
 
 
 class TestTradingBar:
-    """The trading page's dropdown bar: the backtest page's fourteen controls, its choices, the
-    names its menus list, and a form of its own that only asks for the page again."""
+    """The trading page's dropdown bar: the backtest page's sixteen controls (model mode's two
+    dropdowns first), its choices, the names its menus list, and a form of its own that
+    only asks for the page again."""
 
     @staticmethod
     def _page(settings: LiveSettings | None = None, query: str | None = None) -> _PageParser:
@@ -2502,37 +2574,34 @@ class TestTradingBar:
         [option] = [o for o in page.bar_select(key)["options"] if o["selected"]]
         return option["value"], option["text"]
 
-    def test_fourteen_controls_in_the_backtest_bar_s_order_and_words(self):
+    def test_sixteen_controls_the_backtest_bar_s_own_in_its_order(self):
         from kalshi_betting import dashboard
 
         page = self._page()
         labels = [label.strip().removesuffix(":") for label in page.bar_labels]
         # The backtest page's bar, read from its own source: its dropdowns'
-        # labels in order, then its two menus' labels
+        # labels in order, then its two menus' labels. Both bars have the
+        # same sixteen controls in the same order and words, model mode's two
+        # first
         source = inspect.getsource(dashboard._filter_bar_html)
         expected = re.findall(r"<label>([^<:]+): <select id=\"flt-", source)
         expected += [dashboard._MENU_CAT_LABEL, dashboard._MENU_TAG_LABEL]
-        # Model mode's two controls, wherever a bar has them, come first and
-        # in this order; the bars are compared with them set aside
-        model_labels = ["Model based trading", "Model"]
-        for bar in (labels, expected):
-            present = [label for label in bar if label in model_labels]
-            assert present == [label for label in model_labels if label in present], bar
-            assert bar[:len(present)] == present, bar
-        labels = [label for label in labels if label not in model_labels]
-        expected = [label for label in expected if label not in model_labels]
-        assert len(expected) == 14
+        assert labels[:2] == [defaults_server._BAR_MODEL_ON_LABEL,
+                              defaults_server._BAR_MODEL_LABEL]
         assert labels == expected == [
-            "Per-category k", "Spread band", "Tier floors", "k", "Size cap",
-            "Skip if closing within", "Rebalance", "Min. price movement", "Rebalance until",
-            "Wait after a trade",
-            "Sell", "Min. days to maturity", "Exclude categories", "Exclude tags"]
-        # The dropdowns in that order, the band by its id, the rest by the field they send
+            "Model based trading", "Model", "Per-category k", "Spread band", "Tier floors", "k",
+            "Size cap", "Skip if closing within", "Rebalance", "Min. price movement",
+            "Rebalance until", "Wait after a trade", "Sell", "Min. days to maturity",
+            "Exclude categories", "Exclude tags"]
+        # The dropdowns in that order: the two model dropdowns and the band by
+        # their ids (they send no field), the rest by the field they send
         assert [c.get("name") or c.get("id") for c in page.bar_controls
                 if c["tag"] == "select"] == [
-            "category_k", "tb-band", "tier_floors", "k", "size_cap", "buy_min_days_to_close",
-            "rebalance", "min_price_move", "rebalance_min_days_to_maturity",
-            "rebalance_wait_days", "sell_at", "sell_min_days"]
+            "tb-modelon", "tb-model", "category_k", "tb-band", "tier_floors", "k", "size_cap",
+            "buy_min_days_to_close", "rebalance", "min_price_move",
+            "rebalance_min_days_to_maturity", "rebalance_wait_days", "sell_at", "sell_min_days"]
+        assert [c["id"] for c in page.bar_controls if c["tag"] == "select"
+                and "name" not in c] == ["tb-modelon", "tb-model", "tb-band"]
 
     @pytest.mark.parametrize("rebalance", ["on", "off"])
     def test_the_wait_after_a_trade_offers_every_choice_in_the_table_s_words(self,
@@ -2603,11 +2672,13 @@ class TestTradingBar:
         body = _get(_app(), "/confirm").body
         assert body.index("<h1>") < body.index('<form id="tb-form"') < body.index("<table>")
         # Its buttons (each menu's Apply) name nothing, so add no field; no
-        # dropdown is ever disabled (a disabled one is not sent); none names
-        # a field the posting form signs but a proposal field
+        # dropdown that sends a field is ever disabled (a disabled one is not
+        # sent): only the Model menu, which sends none, is, while model mode
+        # is off; none names a field the posting form signs but a proposal field
         assert [b.get("type") for b in page.bar_buttons] == ["submit", "submit"]
         assert all("name" not in b and "id" not in b for b in page.bar_buttons)
-        assert not any("disabled" in c for c in page.bar_controls)
+        [disabled] = [c for c in page.bar_controls if "disabled" in c]
+        assert disabled["id"] == "tb-model" and "name" not in disabled
         names = {c.get("name") for c in page.bar_controls} - {None}
         assert names <= set(defaults_server._FIELDS)
         assert not names & {"action", "fingerprint", "nonce", "token", "ack_attention"}
@@ -2669,15 +2740,18 @@ class TestTradingBar:
 
     @pytest.mark.parametrize("days", _SKIP_DAYS)
     def test_a_choice_elsewhere_on_the_bar_keeps_skip_if_closing_within(self, days):
-        # Every option of every other dropdown, and the menus ticked anew, asks
-        # for a page that keeps the proposal's "Skip if closing within"
+        # Every option of every other dropdown a person can change (with no
+        # model file, Model based trading offers No alone and the Model menu
+        # is greyed), and the menus ticked anew, asks for a page that keeps
+        # the proposal's "Skip if closing within"
         page = self._page(replace(_FULL_BASE, buy_min_days_to_close=days))
         saved = config.read_saved_live_defaults()
         sent = [_bar_query(page, ticks={"exclude_category": [], "exclude_tag": []}),
                 _bar_query(page, ticks={"exclude_category": ["Sports"]})]
         for control in page.bar_controls:
             key = control.get("name") or control.get("id")
-            if control["tag"] == "select" and key != "buy_min_days_to_close":
+            if (control["tag"] == "select" and key != "buy_min_days_to_close"
+                    and "disabled" not in control):
                 sent += [_bar_query(page, {key: option["value"]})
                          for option in control["options"]]
         assert len(sent) > 100
@@ -2821,8 +2895,9 @@ class TestTradingBar:
         # "Skip if closing within" reads no other setting: every choice stays
         assert len(self._offered(page, "buy_min_days_to_close")) == len(
             config.BUY_MIN_DAYS_TO_CLOSE_CHOICES)
-        # ... and never by disabling a dropdown
-        assert not any("disabled" in c for c in page.bar_controls)
+        # ... and never by disabling a dropdown (the Model menu, which sends
+        # no field, is greyed while model mode is off)
+        assert [c.get("id") for c in page.bar_controls if "disabled" in c] == ["tb-model"]
         # Rebalance yes with selling off: the rebalance choices open, the days do not
         page = self._page(replace(_NARROW_BASE, rebalance=True))
         assert len(self._offered(page, "min_price_move")) == 1 + len(config.MIN_PRICE_MOVES)
@@ -2851,9 +2926,9 @@ class TestTradingBar:
         boxes = [(b["value"], "checked" in b) for b in page.bar_boxes("exclude_tag")]
         assert boxes == [("Health · Covid", True), ("Sports · Soccer", False),
                          ("Sports · Basketball", False)]
-        # The one note is the Per-category k menu's (no table to offer): none
-        # about the names file
-        assert page.bar_notes == [_NO_TABLE_NOTE]
+        # The notes are the model dropdowns' (no model file) and the
+        # Per-category k menu's (no table to offer): none about the names file
+        assert page.bar_notes == [_NO_MODEL_NOTE, _NO_TABLE_NOTE]
         body = _get(_app(), "/confirm").body
         assert "<summary>2 excluded</summary>" in body and "<summary>1 excluded</summary>" in body
 
@@ -2876,8 +2951,9 @@ class TestTradingBar:
         assert {"Politics", "Sports"} <= {b["value"] for b in page.bar_boxes("exclude_category")}
         assert {"Sports · Basketball", "Sports · Soccer"} <= {
             b["value"] for b in page.bar_boxes("exclude_tag")}
-        # The one note is the Per-category k menu's (no table to offer)
-        assert page.bar_notes == [_NO_TABLE_NOTE]
+        # The notes are the model dropdowns' (no model file) and the
+        # Per-category k menu's (no table to offer)
+        assert page.bar_notes == [_NO_MODEL_NOTE, _NO_TABLE_NOTE]
 
     def test_the_names_file_is_read_again_for_every_page(self):
         app = _app()
@@ -2932,9 +3008,10 @@ class TestTradingBar:
         assert [b["value"] for b in page.bar_boxes("exclude_category")] == ["Sports",
                                                                             "Economics"]
         assert [b["value"] for b in page.bar_boxes("exclude_tag")] == ["Health · Covid"]
-        # After the Per-category k menu's note (no table to offer)
-        [no_table, note] = page.bar_notes
-        assert no_table == _NO_TABLE_NOTE
+        # After the model dropdowns' note (no model file) and the
+        # Per-category k menu's (no table to offer)
+        [no_model, no_table, note] = page.bar_notes
+        assert (no_model, no_table) == (_NO_MODEL_NOTE, _NO_TABLE_NOTE)
         assert note == names.note
         assert "Build the backtest dashboard (python3 -m kalshi_betting.backtest)" in note
 
@@ -3029,9 +3106,10 @@ class TestTradingBar:
         assert names.categories == ("A", "B") and names.tags == ("A · x", "B · y")
         assert "the first 2 categories and the first 2 tags" in names.note
         page = self._page()
-        # After the Per-category k menu's note (no table to offer)
-        [no_table, note] = page.bar_notes
-        assert no_table == _NO_TABLE_NOTE
+        # After the model dropdowns' note (no model file) and the
+        # Per-category k menu's (no table to offer)
+        [no_model, no_table, note] = page.bar_notes
+        assert (no_model, no_table) == (_NO_MODEL_NOTE, _NO_TABLE_NOTE)
         assert note == names.note
 
     def test_a_hostile_name_in_the_file_is_escaped(self):
@@ -3051,23 +3129,52 @@ class TestBarRoundTrip:
 
     @staticmethod
     def _expected(base: LiveSettings, key: str, value: str,
-                  tables: tuple[config.KTable, ...] = ()) -> LiveSettings:
+                  tables: tuple[config.KTable, ...] = (),
+                  pins: tuple[config.ModelPin, ...] = (),
+                  chosen_model: str | None = None) -> LiveSettings:
         """
         Work out what choosing one option should propose, from the option's value alone.
 
         Args:
             base (LiveSettings): The proposal the bar showed.
-            key (str): The dropdown's name (tb-band for the spread band).
+            key (str): The dropdown's name (tb-band for the spread band,
+                tb-modelon and tb-model for the two model dropdowns).
             value (str): The option's value.
             tables (tuple[config.KTable, ...]): The per-category k tables a
                 Per-category k option may name by its digest.
+            pins (tuple[config.ModelPin, ...]): The model files a Model
+                option may name by its fingerprint.
+            chosen_model (str | None): The Model menu's selected value on the
+                page, which Yes under Model based trading picks.
 
         Returns:
             LiveSettings: The base with that one choice made, and what settle()
-                turns off with it (with a table, every toggle it holds fixed
-                at its fixed value).
+                turns off with it (with a table or a model, every toggle it
+                holds fixed at its fixed value).
         """
         off = value == "off"
+
+        def pin(digest: str) -> config.ModelPin:
+            """
+            Find the model file a fingerprint names.
+
+            Args:
+                digest (str): The fingerprint.
+
+            Returns:
+                config.ModelPin: Its pin, among pins.
+            """
+            [found] = [candidate for candidate in pins if candidate.digest == digest]
+            return found
+
+        if key == "tb-modelon":
+            if off:
+                return replace(base, model=None)
+            if base.model is not None:
+                return base
+            return replace(base, model=pin(chosen_model), **config.MODEL_FIXED_TOGGLES)
+        if key == "tb-model":
+            return replace(base, model=pin(value))
         if key == "category_k":
             if off:
                 return replace(base, category_k=None)
@@ -3100,13 +3207,27 @@ class TestBarRoundTrip:
         assert key == "sell_min_days"
         return replace(base, sell_min_days=None if off else int(value))
 
-    @pytest.mark.parametrize("table_file", [False, True], ids=["no-table-file", "a-table-file"])
-    @pytest.mark.parametrize("base", [_FULL_BASE, _NARROW_BASE, _YES_BASE],
-                             ids=["full", "narrowed", "per-category-k"])
-    def test_every_choice_is_proposed_exactly(self, base, table_file):
-        # Over defaults saved with per-category k off (every choice offered)
-        # or on (each toggle the table holds fixed offering its value alone),
-        # with or without a newer table from the backtest
+    @staticmethod
+    def _walk(base: LiveSettings, table_file: bool,
+              pins: tuple[config.ModelPin, ...] = ()) -> None:
+        """
+        Save base, then send every option of every dropdown a person can change, one at a time.
+
+        Each is sent as a browser sends the bar after the bar script's
+        settle() (_bar_query), and must open a page proposing exactly what
+        the option's value alone says (_expected), its bar showing the
+        choice made.
+
+        Args:
+            base (LiveSettings): The defaults to save, which the page proposes.
+            table_file (bool): Whether the backtest's table file holds a
+                newer table (_NEW_TABLE).
+            pins (tuple[config.ModelPin, ...]): The model files the models
+                folder lists (written by the caller); () for none.
+
+        Returns:
+            None
+        """
         _save(base)
         if table_file:
             _table_file(_NEW_TABLE)
@@ -3114,28 +3235,38 @@ class TestBarRoundTrip:
         app = _app()
         page = _parse(_get(app, "/confirm").body)
         # Per-category k offers No, the saved table (or, with none saved, the
-        # backtest's) as Yes, and the backtest's as Yes (new table) when both are there
+        # backtest's) as Yes, and the backtest's as Yes (new table) when both
+        # are there; with a model, No alone
         assert [(o["value"], o["text"]) for o in page.bar_select("category_k")["options"]] == [
             ("off", "No"),
-            *([] if base.category_k is None and not table_file else [(
-                (base.category_k or _NEW_TABLE).digest, "Yes")]),
+            *([] if base.model is not None or base.category_k is None and not table_file
+              else [((base.category_k or _NEW_TABLE).digest, "Yes")]),
             *([(_NEW_TABLE.digest, "Yes (new table)")]
               if base.category_k is not None and table_file else [])]
+        # Model based trading offers Yes when a model file is offered
+        assert [o["value"] for o in page.bar_select("tb-modelon")["options"]] == (
+            ["off", "on"] if pins else ["off"])
+        [chosen_model] = [o["value"] for o in page.bar_select("tb-model")["options"]
+                          if o["selected"]]
         # Unchanged, the bar asks for exactly what it shows: nothing changes
         response = _get(app, "/confirm?" + _bar_query(page))
         assert response.status == 200 and "0 of 15 settings change." in response.body
         tried = 0
         walked = []
-        for control in page.bar_controls:
-            if control["tag"] != "select":
-                continue
+        selects = [c for c in page.bar_controls if c["tag"] == "select"]
+        for control in selects:
             key = control.get("name") or control["id"]
+            if "disabled" in control:
+                # The Model menu while model mode is off: a person cannot change it
+                assert key == "tb-model" and base.model is None
+                continue
             walked.append(key)
             for option in control["options"]:
                 query = _bar_query(page, {key: option["value"]})
                 response = _get(app, "/confirm?" + query)
                 assert response.status == 200, (key, option["value"], response.body[:400])
-                expected = self._expected(base, key, option["value"], tables)
+                expected = TestBarRoundTrip._expected(base, key, option["value"], tables, pins,
+                                                      chosen_model)
                 assert defaults_server._proposal(defaults_server._params(query), base) == (
                     expected, ""), (key, option["value"])
                 # The page it opens proposes that, and its bar shows the choice made
@@ -3145,20 +3276,58 @@ class TestBarRoundTrip:
                 assert [o["value"] for o in again.bar_select(key)["options"]
                         if o["selected"]] == [option["value"]], (key, option["value"])
                 tried += 1
-        # Every option of the twelve dropdowns was tried, "Skip if closing
-        # within"'s, "Wait after a trade"'s and Per-category k's too
-        assert len(walked) == 12
-        assert {"buy_min_days_to_close", "rebalance_wait_days", "category_k"} <= set(walked)
-        assert tried == sum(len(c["options"]) for c in page.bar_controls if c["tag"] == "select")
-        if base.category_k is None:
+        # Every option of the fourteen dropdowns was tried (thirteen with model
+        # mode off, when the Model menu cannot be changed), "Skip if closing
+        # within"'s, "Wait after a trade"'s, Per-category k's and Model based
+        # trading's too
+        assert len(walked) == (14 if base.model is not None else 13)
+        assert {"buy_min_days_to_close", "rebalance_wait_days", "category_k",
+                "tb-modelon"} <= set(walked)
+        assert tried == sum(len(c["options"]) for c in selects if "disabled" not in c)
+        # The dropdowns that offer more than one choice
+        many = {c.get("name") or c["id"]: len(c["options"]) for c in selects
+                if len(c["options"]) > 1}
+        models = {"tb-modelon": 2, "tb-model": len(pins)} if pins else {}
+        if base.model is not None:
+            # k and every toggle model mode holds offer one; Size cap, the four
+            # rebalance dropdowns and the two model dropdowns stay free
+            assert base.rebalance
+            assert many == {
+                **models,
+                "size_cap": len(defaults_server._bar_choices(config.DEFAULTS_SERVER_SIZE_CAPS,
+                                                             base.size_cap)),
+                "rebalance": 2, "min_price_move": 1 + len(config.MIN_PRICE_MOVES),
+                "rebalance_min_days_to_maturity": len(config.REBALANCE_MATURITY_DAYS),
+                "rebalance_wait_days": len(config.REBALANCE_WAIT_DAYS_CHOICES)}
+        elif base.category_k is None:
             assert tried > (100 if base is _FULL_BASE else 80)
         else:
-            # Only Per-category k, Rebalance and Rebalance until offer more than one
-            assert {key: len(c["options"]) for key, c in zip(walked, (
-                c for c in page.bar_controls if c["tag"] == "select"), strict=True)
-                if len(c["options"]) > 1} == {
-                "category_k": 3 if table_file else 2, "rebalance": 2,
+            # Only Per-category k, Rebalance and Rebalance until offer more
+            # than one, beside the two model dropdowns when a model is offered
+            assert many == {
+                **models, "category_k": 3 if table_file else 2, "rebalance": 2,
                 "rebalance_min_days_to_maturity": len(config.REBALANCE_MATURITY_DAYS)}
+
+    @pytest.mark.parametrize("table_file", [False, True], ids=["no-table-file", "a-table-file"])
+    @pytest.mark.parametrize("base", [_FULL_BASE, _NARROW_BASE, _YES_BASE],
+                             ids=["full", "narrowed", "per-category-k"])
+    def test_every_choice_is_proposed_exactly(self, base, table_file):
+        # Over defaults saved with per-category k off (every choice offered)
+        # or on (each toggle the table holds fixed offering its value alone),
+        # with or without a newer table from the backtest, and no model file
+        self._walk(base, table_file)
+
+    @pytest.mark.parametrize("which", ["full", "narrowed", "per-category-k", "model"])
+    def test_every_choice_is_proposed_exactly_with_model_files(self, which):
+        # With two model files listed (a logit and an XGBoost) and a newer
+        # table from the backtest: over defaults with model mode off, Yes
+        # under Model based trading picks the Model menu's selection; over
+        # defaults in model mode (each toggle it holds fixed offering its
+        # value alone), every file of the Model menu is proposed exactly too
+        pins = _two_models()
+        base = {"full": _FULL_BASE, "narrowed": _NARROW_BASE, "per-category-k": _YES_BASE,
+                "model": _MODEL_FULL_BASE}[which]
+        self._walk(base, True, pins)
 
     def test_the_menus_ticks_are_proposed_in_their_order(self):
         _names_file(categories=("Politics", "Crypto"), tags=("Sports · Soccer",))
@@ -3181,7 +3350,7 @@ class TestBarRoundTrip:
     @staticmethod
     def _each_choice(page: _PageParser):
         """
-        List every option of every dropdown of a page's bar.
+        List every option of every dropdown of a page's bar a person can change.
 
         Args:
             page (_PageParser): The parsed trading page.
@@ -3191,7 +3360,8 @@ class TestBarRoundTrip:
                 spread band; the option's value), in page order.
         """
         return [(control.get("name") or control["id"], option["value"])
-                for control in page.bar_controls if control["tag"] == "select"
+                for control in page.bar_controls
+                if control["tag"] == "select" and "disabled" not in control
                 for option in control["options"]]
 
     @pytest.mark.parametrize("table_file", [False, True], ids=["no-table-file", "a-table-file"])
@@ -3343,14 +3513,20 @@ __STEPS__.forEach(function(step) {
 __emit(JSON.stringify(__out));
 """
 
-# The stand-in's dropdowns, in the bar's order, and its two hidden band
-# fields, at a proposal with per-category k off that skips contracts closing
-# within 7 days, rebalances and sells
+# A model file's fingerprint, as the Model menu's option sends it
+_BAR_MODEL_DIGEST = "ab" * 32
+# The stand-in's dropdowns, in the bar's order, and its three hidden fields
+# (the band's two and the model's), at a proposal with model mode and
+# per-category k off (the Model menu showing a file, which Yes would pick)
+# that skips contracts closing within 7 days, rebalances and sells
 _BAR_CONTROLS = [
+    {"key": "tb-modelon", "value": "off", "select": True},
+    {"key": "tb-model", "value": _BAR_MODEL_DIGEST, "select": True},
     {"key": "category_k", "value": "off", "select": True},
     {"key": "tb-band", "value": "0.2|0.8", "select": True},
     {"key": "spread_min", "value": "0.2", "select": False},
     {"key": "spread_max", "value": "0.8", "select": False},
+    {"key": "model", "value": "off", "select": False},
     {"key": "tier_floors", "value": "on", "select": True},
     {"key": "k", "value": "0.85", "select": True},
     {"key": "size_cap", "value": "0.15", "select": True},
@@ -3437,7 +3613,7 @@ class TestBarScript:
             ["snap", "sent"]])
         # It listens for each dropdown's change and the form's own submit, nothing else
         assert out["load"]["form"] == ["submit"]
-        assert out["load"]["selects"] == [["change"]] * 11
+        assert out["load"]["selects"] == [["change"]] * 13
         assert out["load"]["submitted"] == []
         [sent] = out["sent"]["submitted"]
         assert sent == {**self._START, "tb-band": "0.25|0.9", "spread_min": "0.25",
@@ -3497,7 +3673,7 @@ class TestBarScript:
 
     def test_a_page_without_the_bar_does_nothing(self, tmp_path):
         out = _run_bar_script(tmp_path, [["snap", "s"]], present=False)
-        assert out["s"]["form"] == [] and out["s"]["selects"] == [[]] * 11
+        assert out["s"]["form"] == [] and out["s"]["selects"] == [[]] * 13
         assert out["s"]["values"] == self._START
         assert out["s"]["ticked"] == self._TICKED
         assert out["s"]["inert"] is False
@@ -3588,6 +3764,94 @@ class TestBarScript:
         # It unticks both menus' boxes
         for name in ("exclude_category", "exclude_tag"):
             assert f"untick('{name}');" in defaults_server._BAR_JS
+
+    # What the bar sends once Model based trading reads Yes: the Model menu's
+    # file in the model field, every dropdown model mode holds fixed at its
+    # fixed value (Per-category k at No), the band in its two fields; k, the
+    # size cap, the four rebalance dropdowns and every tick as they were
+    _MODEL_YES = {**_START, "tb-modelon": "on", "model": _BAR_MODEL_DIGEST, "category_k": "off",
+                  "tb-band": "0.0|1.0", "spread_min": "0.0", "spread_max": "1.0",
+                  "tier_floors": "off", "buy_min_days_to_close": "off", "sell_at": "off",
+                  "sell_min_days": "off"}
+
+    def test_model_yes_holds_each_fixed_toggle_and_keeps_the_free_ones(self, tmp_path):
+        out = _run_bar_script(tmp_path, [
+            ["set", "tb-modelon", "on"], ["change", "tb-modelon"], ["snap", "s"]])
+        assert out["s"]["submitted"] == [self._MODEL_YES]
+        # k, the size cap and the rebalance dropdowns as shown, and no box unticked
+        assert {key: self._MODEL_YES[key] for key in (
+            "k", "size_cap", "rebalance", "min_price_move", "rebalance_min_days_to_maturity")} == {
+            key: self._START[key] for key in (
+                "k", "size_cap", "rebalance", "min_price_move", "rebalance_min_days_to_maturity")}
+        assert out["s"]["ticked_at_submit"] == [self._TICKED]
+        assert out["s"]["inert_at_submit"] == [True]
+
+    def test_apply_with_model_yes_holds_them_too(self, tmp_path):
+        # A menu's Apply sends the form itself: the script holds the same
+        # toggles first, and leaves a box ticked since as it is
+        out = _run_bar_script(tmp_path, [
+            ["set", "tb-modelon", "on"], ["tick", "exclude_category", 1, True],
+            ["set", "sell_at", "0.9"], ["submit"], ["snap", "s"]])
+        assert out["s"]["submitted"] == []
+        assert out["s"]["values"] == self._MODEL_YES
+        assert out["s"]["ticked"] == {"exclude_category": ["Sports", "Economics"],
+                                      "exclude_tag": ["Health · Covid"]}
+
+    def test_another_model_at_yes_sends_its_fingerprint(self, tmp_path):
+        # On a Yes page every held dropdown already shows its fixed value; a
+        # pick of another file sends that file's fingerprint and keeps them
+        controls = [{**c, "value": self._MODEL_YES[c["key"]]} for c in _BAR_CONTROLS]
+        other = "cd" * 32
+        out = _run_bar_script(tmp_path, [
+            ["set", "tb-model", other], ["change", "tb-model"], ["snap", "s"]],
+            controls=controls)
+        assert out["s"]["submitted"] == [{**self._MODEL_YES, "tb-model": other, "model": other}]
+        # ... and a change elsewhere keeps the file and the held values
+        out = _run_bar_script(tmp_path, [
+            ["set", "size_cap", "0.2"], ["change", "size_cap"], ["snap", "s"]],
+            controls=controls)
+        assert out["s"]["submitted"] == [{**self._MODEL_YES, "size_cap": "0.2"}]
+
+    def test_model_no_sends_model_off_and_the_rest_as_it_stands(self, tmp_path):
+        # Picking No on a Yes page sends model off and the held values as they stand
+        controls = [{**c, "value": self._MODEL_YES[c["key"]]} for c in _BAR_CONTROLS]
+        out = _run_bar_script(tmp_path, [
+            ["set", "tb-modelon", "off"], ["change", "tb-modelon"], ["snap", "s"]],
+            controls=controls)
+        assert out["s"]["submitted"] == [{**self._MODEL_YES, "tb-modelon": "off",
+                                          "model": "off"}]
+        # A model field the page left at a fingerprint reads off once No is sent
+        controls = [{**c, "value": _BAR_MODEL_DIGEST if c["key"] == "model" else c["value"]}
+                    for c in _BAR_CONTROLS]
+        out = _run_bar_script(tmp_path, [["set", "k", "0.9"], ["change", "k"], ["snap", "s"]],
+                              controls=controls)
+        assert out["s"]["submitted"] == [{**self._START, "k": "0.9"}]
+
+    def test_model_yes_over_a_table_turns_per_category_k_off_and_keeps_the_ticks(self,
+                                                                               tmp_path):
+        # Per-category k reads a table and Model based trading Yes: model mode
+        # sets Per-category k to No first, so nothing is unticked
+        out = _run_bar_script(tmp_path, [
+            ["set", "category_k", _BAR_TABLE_DIGEST], ["set", "tb-modelon", "on"],
+            ["change", "tb-modelon"], ["snap", "s"]])
+        assert out["s"]["submitted"] == [self._MODEL_YES]
+        assert out["s"]["ticked_at_submit"] == [self._TICKED]
+
+    def test_the_model_s_held_values_are_config_s_written_in_as_json(self):
+        # Each toggle model mode holds fixed is held by the script, at its
+        # fixed value as the query spells it; k, the size cap, the rebalance
+        # dropdowns and the menus are not
+        held = defaults_server._MODEL_HELD_FIELDS
+        assert held == {"tb-band": "0.0|1.0", "tier_floors": "off", "sell_at": "off",
+                        "sell_min_days": "off", "buy_min_days_to_close": "off",
+                        "category_k": "off"}
+        assert set(config.MODEL_FIXED_TOGGLES) == set(held) - {"tb-band"} | {"spread_band"}
+        assert held["tb-band"] == defaults_server._band_value(
+            config.MODEL_FIXED_TOGGLES["spread_band"])
+        assert all(held[name] == defaults_server._query_value(name, value)
+                   for name, value in config.MODEL_FIXED_TOGGLES.items() if name in held)
+        assert json.dumps(held) in defaults_server._BAR_JS
+        assert "__MODEL_HELD__" not in defaults_server._BAR_JS
 
 
 # A stand-in for the browser pieces the notifier touches: the window (its
@@ -4272,7 +4536,9 @@ class TestSeveralCategoriesAndTags:
         assert len(f"GET {target} HTTP/1.1\r\n") <= min(
             65_536, config.DEFAULTS_SERVER_MAX_REQUEST_BYTES)
         assert len("/confirm") + len(body) < config.DEFAULTS_SERVER_MAX_REQUEST_BYTES
-        assert len(form) <= defaults_server._MAX_FIELDS - 2
+        # Room left for the acknowledgement box, the model file name a page in
+        # model mode signs, and one to spare
+        assert len(form) <= defaults_server._MAX_FIELDS - 3
         assert _post(app, form).status == 303
         saved = config.read_saved_live_defaults()
         assert saved.exclude_categories == _MOST_CATEGORIES and saved.exclude_tags == _MOST_TAGS
@@ -4313,8 +4579,9 @@ class TestSeveralCategoriesAndTags:
 
     def test_the_field_limit_covers_the_fullest_form(self):
         # Every proposal field once, the most categories and tags, the three
-        # signed fields, the action and the acknowledgement
-        fullest = (len(defaults_server._FIELDS) - 2) + 2 * _MOST + 5
+        # signed fields, the action, the acknowledgement and the model file
+        # name a page in model mode signs
+        fullest = (len(defaults_server._FIELDS) - 2) + 2 * _MOST + 6
         assert fullest <= defaults_server._MAX_FIELDS
         fields = "&".join(f"x{i}=1" for i in range(defaults_server._MAX_FIELDS))
         assert len(defaults_server._params(fields)) == defaults_server._MAX_FIELDS
@@ -5219,9 +5486,10 @@ class TestSameTitleCapFile:
         from .test_config import _SAME_TITLE_CAP_ERA_PROPOSAL
         _, link = self._write()
         params = defaults_server._params(link.split("?", 1)[1])
-        # Per-category k first, off: a file an older version saved never holds a table
+        # Per-category k first, then model mode, both off: a file an older
+        # version saved never holds a table or a model
         assert params == {
-            "category_k": ["off"],
+            "category_k": ["off"], "model": ["off"],
             "tier_floors": ["off"], "spread_min": ["0.2"], "spread_max": ["0.8"], "k": ["0.85"],
             "size_cap": ["0.1"], "rebalance": ["on"], "min_price_move": ["0.1"],
             "rebalance_min_days_to_maturity": ["7"], "rebalance_wait_days": ["7"],
@@ -6041,6 +6309,1612 @@ class TestCategoryKSaveAndRun:
         assert config.read_saved_live_defaults().spread_band == (0.2, 0.8)
 
 
+# A trained model's made-up bytes, and the moment its name carries (UTC)
+_MODEL_BYTES = b"a trained model, as model training writes it"
+_MODEL_MOMENT = datetime(2026, 12, 16, 9, 30, tzinfo=UTC)
+
+
+def _model_pin(content: bytes = _MODEL_BYTES, kind: str = "xgboost",
+               moment: datetime = _MODEL_MOMENT) -> config.ModelPin:
+    """
+    The pin of a model file holding these bytes: its kind, its name and its real SHA-256.
+
+    Args:
+        content (bytes): The file's bytes.
+        kind (str): One of config.MODEL_KINDS.
+        moment (datetime): When it was trained, in UTC; its name carries it.
+
+    Returns:
+        config.ModelPin: The pin, its file named as config.MODEL_FILE_PATTERN
+            asks, with the first 8 digits of the bytes' SHA-256.
+    """
+    digest = hashlib.sha256(content).hexdigest()
+    return config.ModelPin(kind=kind, file=f"{kind}-{moment:%Y%m%dT%H%M%SZ}-{digest[:8]}.joblib",
+                           digest=digest)
+
+
+# The pin of the model file _write_model writes by default
+_PIN = _model_pin()
+# The seed values in model mode with that pin: every toggle model mode holds
+# fixed at its fixed value
+_MODEL_SETTINGS = replace(config.LIVE_DEFAULTS_SEED, **config.MODEL_FIXED_TOGGLES, model=_PIN)
+# The words a link that does not name model mode gets when it moves a toggle
+# the saved model holds fixed
+_PICK_NO_MODEL = ("model-based trading is on: pick No under Model based trading on the "
+                  "Trading tab first, or reopen this page from the Trading tab (this link sets ")
+# The words a fingerprint that names no model file the server can find gets
+_MODEL_NOT_LISTED = ("this model file is not in the models folder's list of trained model "
+                     "files any more; reload the page")
+
+
+def _model_entry(pin: config.ModelPin, versions: dict | None = None) -> dict:
+    """
+    A manifest entry for a model file, as model training writes it (config.model_entry_to_json).
+
+    Args:
+        pin (config.ModelPin): The file's pin; its name gives the training moment.
+        versions (dict | None): The library versions it records; None
+            (default) records the installed ones, so config.check_model_pin
+            passes it.
+
+    Returns:
+        dict: The entry's JSON object.
+    """
+    moment = datetime.strptime(config.MODEL_FILE_PATTERN.fullmatch(pin.file)["moment"],
+                               "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    recorded = config.installed_model_libraries() if versions is None else versions
+    entry = config.ModelEntry(
+        kind=pin.kind, file=pin.file, digest=pin.digest, trained_at=moment,
+        data_through=moment.date() - timedelta(days=1), versions=tuple(recorded.items()),
+        tested_months=9, first_month=moment.date().replace(month=3, day=1),
+        accuracy_ratio=0.4, brier_score=0.15, test_hours=1_000, training_pairs=50,
+        training_events=10, calibration_events=3, calibrated=True)
+    return config.model_entry_to_json(entry)
+
+
+def _write_manifest(*entries: dict) -> Path:
+    """
+    Write the models folder's list (its manifest) holding exactly these entries.
+
+    Args:
+        *entries (dict): The entries' JSON objects, oldest first.
+
+    Returns:
+        Path: The manifest (in config.MODELS_DIR, this test's own under conftest).
+    """
+    config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    path = config.MODELS_DIR / config.MODEL_MANIFEST_FILENAME
+    path.write_text(json.dumps({"format": config.MODEL_MANIFEST_FORMAT,
+                                "models": list(entries)}), encoding="utf-8")
+    return path
+
+
+def _write_model(content: bytes = _MODEL_BYTES, kind: str = "xgboost") -> config.ModelPin:
+    """
+    Write a model file into the models folder and list it, as model training does.
+
+    Args:
+        content (bytes): The file's bytes.
+        kind (str): Its kind.
+
+    Returns:
+        config.ModelPin: Its pin, which config.check_model_pin passes.
+    """
+    pin = _model_pin(content, kind)
+    config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    (config.MODELS_DIR / pin.file).write_bytes(content)
+    _write_manifest(_model_entry(pin))
+    assert config.check_model_pin(pin) is None
+    return pin
+
+
+def _write_models(*pins_and_bytes: tuple[config.ModelPin, bytes]) -> tuple[config.ModelPin, ...]:
+    """
+    Write several model files into the models folder and list them all, as model training does.
+
+    Args:
+        *pins_and_bytes (tuple[config.ModelPin, bytes]): Each file's pin
+            (_model_pin of its bytes) and bytes, oldest first.
+
+    Returns:
+        tuple[config.ModelPin, ...]: The pins, in the order given; each
+            passes config.check_model_pin.
+    """
+    config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    for pin, content in pins_and_bytes:
+        (config.MODELS_DIR / pin.file).write_bytes(content)
+    _write_manifest(*(_model_entry(pin) for pin, _ in pins_and_bytes))
+    pins = tuple(pin for pin, _ in pins_and_bytes)
+    assert all(config.check_model_pin(pin) is None for pin in pins)
+    return pins
+
+
+# The bytes of the logit model file _two_models writes beside _PIN's
+_LOGIT_BYTES = b"a logistic regression, as model training writes it"
+# Its pin: a logit trained the day before _PIN's XGBoost
+_LOGIT_PIN = _model_pin(_LOGIT_BYTES, "logit", _MODEL_MOMENT - timedelta(days=1))
+
+
+def _two_models() -> tuple[config.ModelPin, ...]:
+    """
+    Write and list two model files: a logit (_LOGIT_PIN) and the XGBoost of _PIN.
+
+    Returns:
+        tuple[config.ModelPin, ...]: (_LOGIT_PIN, _PIN).
+    """
+    return _write_models((_LOGIT_PIN, _LOGIT_BYTES), (_PIN, _MODEL_BYTES))
+
+
+# _FULL_BASE in model mode with _PIN: its free toggles (k 0.85, a 15% cap,
+# rebalancing on with a 10c minimum until 7 days before maturity, three names
+# excluded) and every toggle model mode holds fixed at its fixed value
+_MODEL_FULL_BASE = replace(_FULL_BASE, model=_PIN, **config.MODEL_FIXED_TOGGLES)
+
+
+def _model_query(settings: LiveSettings = _MODEL_SETTINGS, **changes) -> str:
+    """
+    Build a trading page's query proposing these settings' fields, with changes.
+
+    The query names the model by its file's fingerprint, as the trading
+    page's own form does; a change of None leaves a field out, as a link
+    made without the option (a backtest page's, or one made by hand) does.
+
+    Args:
+        settings (LiveSettings): The settings proposed (_MODEL_SETTINGS by default).
+        **changes: Fields to replace, each given as its one value, or None to
+            leave the field out.
+
+    Returns:
+        str: The query string.
+    """
+    return _yes_query(settings, **changes)
+
+
+class TestModelLink:
+    """The model field: off, or a model file's fingerprint, which _proposal turns back into the
+    saved pin or the pin of the models folder's list entry with that fingerprint (read once for
+    the request), and refuses when neither has it."""
+
+    def test_the_query_spells_off_or_the_fingerprint_and_reads_back(self):
+        assert defaults_server._query_value("model", None) == "off"
+        assert defaults_server._query_value("model", _PIN) == _PIN.digest
+        # Right after per-category k, in every query
+        assert defaults_server._settings_query(_MODEL_SETTINGS).startswith(
+            f"category_k=off&model={_PIN.digest}&")
+        assert defaults_server._settings_query(config.LIVE_DEFAULTS_SEED).startswith(
+            "category_k=off&model=off&")
+        # Every proposal reads back exactly from its own query: the saved pin
+        # from the saved defaults, a listed one from the list
+        saved = _save(_MODEL_SETTINGS)
+        for proposal in (saved, config.LIVE_DEFAULTS_SEED, replace(_MODEL_SETTINGS, model=None)):
+            params = defaults_server._params(defaults_server._settings_query(proposal))
+            assert defaults_server._proposal(params, saved) == (proposal, "")
+        _write_model()
+        params = defaults_server._params(defaults_server._settings_query(_MODEL_SETTINGS))
+        for base in (None, config.LIVE_DEFAULTS_SEED):
+            proposal, _ = defaults_server._proposal(params, base)
+            assert proposal == _MODEL_SETTINGS and proposal.model == _PIN
+        # The pin is the list entry's kind, file and fingerprint
+        assert proposal.model == config.ModelPin(kind="xgboost", file=_PIN.file,
+                                                 digest=_PIN.digest)
+
+    def test_a_listed_fingerprint_proposes_that_entry_s_pin_over_another_saved_model(self):
+        _save(replace(_MODEL_SETTINGS, model=make_model_pin()))
+        _write_model()
+        response = _get(_app(), "/confirm?" + _model_query())
+        assert response.status == 200, response.body[:400]
+        assert ("model", _PIN.digest) in _parse(response.body).hidden
+        assert "1 of 15 settings change." in response.body
+
+    def test_the_saved_fingerprint_proposes_the_saved_pin_with_no_list(self):
+        # The list does not name the saved pin (here there is no list at all):
+        # the saved values can still be proposed, exactly as saved
+        saved = _save(replace(_MODEL_SETTINGS, model=make_model_pin()))
+        assert config.read_model_manifest() == ()
+        query = _model_query(saved)
+        assert defaults_server._proposal(defaults_server._params(query), saved) == (saved, "")
+        response = _get(_app(), f"/confirm?{query}")
+        assert response.status == 200, response.body[:400]
+        assert "0 of 15 settings change." in response.body
+
+    @pytest.mark.parametrize("value", [
+        "on", "Yes", "OFF", " off", "0", _PIN.digest.upper(), _PIN.digest[:63],
+        _PIN.digest + "0", _PIN.digest[:63] + "g", " " + _PIN.digest, _PIN.digest[:16]])
+    def test_a_value_that_is_neither_off_nor_a_fingerprint_is_refused(self, value):
+        _write_model()
+        response = _get(_app(), "/confirm?" + _model_query(model=value))
+        assert response.status == 400
+        assert ("model must be off or a model file's fingerprint (64 lower-case hex digits), "
+                f"got {value!r}") in html.unescape(response.body)
+        assert "<form" not in response.body
+
+    def test_a_blank_or_repeated_field_is_refused(self):
+        _write_model()
+        app = _app()
+        blank = _get(app, "/confirm?" + _model_query(model=""))
+        assert blank.status == 400 and "model is blank" in blank.body
+        twice = _get(app, "/confirm?" + _model_query() + "&model=off")
+        assert twice.status == 400 and "model is given 2 times" in twice.body
+
+    def test_a_fingerprint_two_entries_share_is_refused(self):
+        # Two entries with one fingerprint and different files: the field
+        # cannot say which one it means
+        logit = config.ModelPin(kind="logit", file=_PIN.file.replace("xgboost", "logit"),
+                                digest=_PIN.digest)
+        _write_manifest(_model_entry(_PIN), _model_entry(logit))
+        assert len(config.read_model_manifest()) == 2
+        with pytest.raises(ValueError) as err:
+            defaults_server._proposal(defaults_server._params(_model_query()), None)
+        assert not isinstance(err.value, defaults_server._ModelGone)
+        assert str(err.value) == (
+            f"model {_PIN.digest[:8]} names 2 different files in the models folder's list "
+            f"({logit.file}, {_PIN.file}), so it cannot say which one to use")
+        assert _get(_app(), "/confirm?" + _model_query()).status == 400
+        # The same entry listed twice names one file, and is proposed
+        _write_manifest(_model_entry(_PIN), _model_entry(_PIN))
+        assert defaults_server._proposal(defaults_server._params(_model_query()), None)[0] == (
+            _MODEL_SETTINGS)
+
+    @pytest.mark.parametrize("saved", [None, config.LIVE_DEFAULTS_SEED,
+                                       replace(_MODEL_SETTINGS, model=make_model_pin())],
+                             ids=["nothing-saved", "no-model-saved", "another-model-saved"])
+    def test_a_fingerprint_no_model_file_has_shows_the_saved_values_instead(self, saved):
+        # Neither the saved pin nor the list has it: the link is refused
+        # (_ModelGone), and the page shows the saved live defaults as they
+        # are, with a banner naming the model, in place of a refusal
+        if saved is not None:
+            saved = _save(saved)
+        _write_manifest(_model_entry(make_model_pin("logit", "0f1e2d3c")))
+        before = (config.LIVE_DEFAULTS_FILE.read_bytes()
+                  if config.LIVE_DEFAULTS_FILE.exists() else None)
+        # The link's other values differ from the saved ones (k 0.75), and are
+        # not proposed
+        query = _model_query(k="0.75")
+        with pytest.raises(defaults_server._ModelGone) as err:
+            defaults_server._proposal(defaults_server._params(query), saved)
+        assert str(err.value) == f"{_MODEL_NOT_LISTED} (model {_PIN.digest[:8]})"
+        assert err.value.detail == f"model {_PIN.digest[:8]}"
+        app = _app()
+        response = _get(app, f"/confirm?{query}")
+        assert response.status == 409
+        body = html.unescape(response.body)
+        assert defaults_server._MODEL_GONE_BANNER.format(detail=err.value.detail) in body
+        assert f"The model file asked for (model {_PIN.digest[:8]}) is not in the models " in body
+        assert "These settings cannot be saved" not in body
+        # The page is the one the trading page shows with no address fields:
+        # its form proposes the saved values (the seed's with none saved), and
+        # it tells the dashboard's Trading tab their query, which that tab
+        # asks for next
+        page = _parse(response.body)
+        fields = {}
+        for name, value in page.hidden:
+            if name in defaults_server._FIELDS:
+                fields.setdefault(name, []).append(value)
+        home = defaults_server._home_query(saved, None)
+        assert fields == defaults_server._params(home)
+        message = json.loads(page.body["data-dashboard-message"])
+        assert message["query"] == home
+        assert _get(app, "/confirm?" + message["query"]).status == 200
+        after = (config.LIVE_DEFAULTS_FILE.read_bytes()
+                 if config.LIVE_DEFAULTS_FILE.exists() else None)
+        assert after == before
+
+    def test_a_gone_model_with_another_fault_is_refused_for_that_fault(self):
+        # A link naming a model no longer found that breaks another rule (k
+        # 1.5) is refused for that rule, as any link is: the gone model is
+        # raised only once every other rule has passed
+        query = _model_query(k="1.5")
+        response = _get(_app(), f"/confirm?{query}")
+        assert response.status == 400
+        body = html.unescape(response.body)
+        assert "These settings cannot be saved" in body and "1.5" in body
+        assert _MODEL_NOT_LISTED not in body and "asked for" not in body
+        with pytest.raises(ValueError) as err:
+            defaults_server._proposal(defaults_server._params(query), None)
+        assert not isinstance(err.value, defaults_server._ModelGone)
+
+    def test_a_link_naming_a_table_and_a_model_neither_found_is_refused_for_naming_both(self):
+        # Neither can be found; the link names both, which is refused before
+        # either is reported (the two cannot both be on)
+        both = _model_query(category_k=make_k_table(0.6).digest)
+        with pytest.raises(ValueError) as err:
+            defaults_server._proposal(defaults_server._params(both), None)
+        assert "per-category k and model-based trading cannot both be on" in str(err.value)
+        assert not isinstance(err.value, (defaults_server._TableGone,
+                                          defaults_server._ModelGone))
+        # A gone table with model mode off and a gone model with per-category
+        # k off are each raised alone
+        with pytest.raises(defaults_server._TableGone):
+            defaults_server._proposal(defaults_server._params(_yes_query(
+                category_k=make_k_table(0.6).digest)), None)
+        with pytest.raises(defaults_server._ModelGone):
+            defaults_server._proposal(defaults_server._params(_model_query()), None)
+
+    def test_a_link_naming_a_table_and_a_model_is_refused(self):
+        _write_model()
+        _table_file(_NEW_TABLE)
+        query = _model_query(category_k=_NEW_TABLE.digest)
+        response = _get(_app(), f"/confirm?{query}")
+        assert response.status == 400
+        assert ("per-category k and model-based trading cannot both be on: pick No under one "
+                "of them on the Trading tab (this link sets category_k "
+                f"{_NEW_TABLE.digest} and model {_PIN.digest[:8]})") in html.unescape(
+                    response.body)
+
+    def test_a_model_with_a_value_it_holds_fixed_moved_is_refused_by_live_settings(self):
+        # Named in the link, a model with tier floors on is LiveSettings'
+        # refusal, which names what model mode needs
+        _write_model()
+        response = _get(_app(), "/confirm?" + _model_query(tier_floors="on"))
+        assert response.status == 400
+        body = html.unescape(response.body)
+        assert "model mode needs" in body and "got tier_floors True" in body
+
+
+class TestModelKept:
+    """A link that leaves the model field out keeps the saved choice; with a model kept that
+    way, it may not move a toggle model mode holds fixed, and the toggles model mode leaves free
+    change as the link says."""
+
+    @pytest.mark.parametrize("change, named", [
+        ({"tier_floors": "on"}, "tier_floors True"),
+        ({"spread_max": "0.5"}, "spread_band (0.0, 0.5)"),
+        ({"sell_at": "0.9"}, "sell_at 0.9"),
+        ({"buy_min_days_to_close": "7"}, "buy_min_days_to_close 7"),
+        ({"category_k": "listed"}, "category_k"),
+        ({"category_k": "gone"}, "category_k"),
+    ], ids=["tier-floors", "band", "sell", "skip-if-closing-within", "listed-table",
+            "gone-table"])
+    def test_a_link_moving_a_toggle_the_model_holds_is_refused_naming_it(self, change, named):
+        saved = _save(_MODEL_SETTINGS)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        _table_file(_NEW_TABLE)
+        if change.get("category_k") == "listed":
+            change = {"category_k": _NEW_TABLE.digest}
+            named = f"category_k {_NEW_TABLE.digest}"
+        elif change.get("category_k") == "gone":
+            gone = make_k_table(0.6).digest
+            change = {"category_k": gone}
+            named = f"category_k {gone}"
+        query = _model_query(model=None, **change)
+        with pytest.raises(ValueError) as err:
+            defaults_server._proposal(defaults_server._params(query), saved)
+        assert str(err.value) == f"{_PICK_NO_MODEL}{named})"
+        assert not isinstance(err.value, (defaults_server._TableGone,
+                                          defaults_server._ModelGone))
+        response = _get(_app(), f"/confirm?{query}")
+        assert response.status == 400
+        assert f"{_PICK_NO_MODEL}{named})" in html.unescape(response.body)
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+
+    @pytest.mark.parametrize("spelling, words", [
+        ("OFF", "category_k must be off or a per-category k table's digest, got 'OFF'"),
+        ("garbage", "category_k must be off or a per-category k table's digest, got 'garbage'"),
+        ("0" * 15, "category_k must be off or a per-category k table's digest, got "
+                   f"'{'0' * 15}'"),
+        ("", "category_k is blank"),
+    ], ids=["upper-case-off", "not-hex", "one-digit-short", "blank"])
+    def test_a_badly_spelled_table_beside_a_kept_model_gets_the_field_s_own_refusal(
+            self, spelling, words):
+        # Only a table's digest counts as moving per-category k; any other
+        # spelling is refused by the category_k field's own check, naming it
+        saved = _save(_MODEL_SETTINGS)
+        query = _model_query(model=None, category_k=spelling)
+        with pytest.raises(ValueError) as err:
+            defaults_server._proposal(defaults_server._params(query), saved)
+        assert str(err.value) == words
+
+    def test_a_link_naming_only_free_toggles_keeps_the_model_and_changes_them(self):
+        saved = _save(_MODEL_SETTINGS)
+        query = _model_query(model=None, size_cap="0.2", min_price_move="0.1",
+                             rebalance_min_days_to_maturity="7", rebalance_wait_days="3",
+                             exclude_category="Sports", exclude_tag="Sports · Soccer")
+        proposal, _ = defaults_server._proposal(defaults_server._params(query), saved)
+        assert proposal == replace(saved, size_cap=0.2, min_price_move=0.1,
+                                   rebalance_min_days_to_maturity=7, rebalance_wait_days=3,
+                                   exclude_categories=("Sports",),
+                                   exclude_tags=("Sports · Soccer",))
+        assert proposal.model == _PIN
+        # Rebalance no, with the limit left out, keeps the model too
+        off, _ = defaults_server._proposal(defaults_server._params(_model_query(
+            model=None, rebalance="off", min_price_move="off",
+            rebalance_min_days_to_maturity=None)), saved)
+        assert off == replace(saved, rebalance=False) and off.model == _PIN
+        response = _get(_app(), f"/confirm?{query}")
+        assert response.status == 200, response.body[:400]
+
+    def test_a_link_with_the_seed_s_note_proposes_the_seed_whole_over_a_saved_model(self):
+        saved = _save(_MODEL_SETTINGS)
+        params = defaults_server._params(defaults_server._seed_query())
+        params.pop("model")
+        assert defaults_server._proposal(params, saved) == (
+            config.LIVE_DEFAULTS_SEED, config.LIVE_DEFAULTS_SEED_SOURCE)
+
+    def test_a_link_naming_a_model_over_a_kept_table_is_refused_naming_it(self):
+        saved = _save(_YES_SETTINGS)
+        _write_model()
+        query = _yes_query(category_k=None, model=_PIN.digest)
+        with pytest.raises(ValueError) as err:
+            defaults_server._proposal(defaults_server._params(query), saved)
+        assert str(err.value) == (f"{_PICK_NO} (this link sets model {_PIN.digest[:8]})")
+        # ... even a model no list holds
+        gone = _yes_query(category_k=None, model=make_model_pin().digest)
+        with pytest.raises(ValueError) as err:
+            defaults_server._proposal(defaults_server._params(gone), saved)
+        assert str(err.value) == (f"{_PICK_NO} (this link sets model "
+                                  f"{make_model_pin().digest[:8]})")
+        assert not isinstance(err.value, defaults_server._ModelGone)
+
+
+class TestModelSaveAndRun:
+    """Saving, trading and dry-running a proposal with a model: each needs the pin to be exactly
+    an entry of the models folder's list and its file to pass config.check_model_pin, or
+    nothing is saved or started; turning model mode off is never checked; the server reads the
+    list once per request (config.check_model_pin reads it once more for itself)."""
+
+    # The three buttons' ids on the trading page: Confirm and save, Dry run, Confirm and trade
+    _BUTTONS = ("confirm", "confirm-dry-run", "confirm-trade")
+
+    @pytest.mark.parametrize("button", _BUTTONS)
+    def test_a_good_model_saves_and_runs_with_its_pin(self, button):
+        from kalshi_betting import main
+
+        _save(config.LIVE_DEFAULTS_SEED)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        _write_model()
+        starter = _Starter()
+        app = _app(start_process=starter)
+        response = _post(app, _page_form(app, _model_query(), button))
+        assert response.status == 303, response.body[:400]
+        if button == "confirm-dry-run":
+            # A dry run never saves
+            assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+        else:
+            saved = config.read_saved_live_defaults()
+            assert saved == _MODEL_SETTINGS and saved.model == _PIN
+            record = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))
+            assert record["settings"]["model"] == config.model_pin_to_json(_PIN)
+        if button == "confirm":
+            assert response.location == "/saved" and starter.calls == []
+            return
+        run_id = _run_id(response)
+        [(argv, _)] = starter.calls
+        assert argv == [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
+                        *config.live_settings_argv(_MODEL_SETTINGS), "--result-file",
+                        str(_run_folder(run_id) / "result.json"),
+                        *(["--dry-run"] if button == "confirm-dry-run" else [])]
+        # The pin goes by value, as config.live_settings_argv spells it, and
+        # every toggle model mode holds is given as a flag of its own
+        pin_json = json.dumps(config.model_pin_to_json(_PIN), separators=(",", ":"))
+        assert f"--model={pin_json}" in argv
+        for flag in ("--no-tier-floors", "--spread-min=0.0", "--spread-max=1.0", "--no-sell",
+                     "--no-sell-min-days", "--no-buy-min-days-to-close", "--no-category-k"):
+            assert flag in argv, flag
+        # main.py reads the command as exactly the page's proposal, pin and all
+        parser = main._build_parser()
+        settings, _ = main._resolve_live_settings(parser.parse_args(argv[3:]), parser)
+        assert settings == _MODEL_SETTINGS
+
+    # Each way a pinned model file can fail, done to the models folder after
+    # the page was shown
+    _FAULTS = ("missing", "changed", "link", "unlisted", "other-versions")
+
+    @staticmethod
+    def _break(fault: str) -> None:
+        """
+        Do one fault to the default model file (_PIN) or its list entry.
+
+        Args:
+            fault (str): One of _FAULTS.
+        """
+        path = config.MODELS_DIR / _PIN.file
+        if fault == "missing":
+            path.unlink()
+        elif fault == "changed":
+            path.write_bytes(_MODEL_BYTES + b"!")
+        elif fault == "link":
+            # A link to a file with the very same bytes is still refused
+            copy = config.MODELS_DIR.parent / "model-copy.joblib"
+            copy.write_bytes(_MODEL_BYTES)
+            path.unlink()
+            path.symlink_to(copy)
+        elif fault == "unlisted":
+            _write_manifest()
+        else:
+            _write_manifest(_model_entry(_PIN, {**config.installed_model_libraries(),
+                                                "python": "0.0.0"}))
+
+    @staticmethod
+    def _mend() -> None:
+        """Put the default model file and its list entry back as model training wrote them."""
+        path = config.MODELS_DIR / _PIN.file
+        if path.is_symlink() or path.exists():
+            path.unlink()
+        _write_model()
+
+    @pytest.mark.parametrize("fault", _FAULTS)
+    @pytest.mark.parametrize("button", _BUTTONS)
+    def test_a_model_file_that_fails_is_refused_and_nothing_is_saved_or_run(self, button,
+                                                                           fault):
+        # The model is saved (so the proposal names it even once unlisted),
+        # and the page changes a free toggle, so a save would write the file
+        _write_model()
+        _save(_MODEL_SETTINGS)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        starter = _Starter()
+        app = _app(start_process=starter)
+        form = _page_form(app, _model_query(size_cap="0.2"), button)
+        self._break(fault)
+        response = _post(app, form)
+        assert response.status == 409, response.body[:400]
+        body = " ".join(html.unescape(response.body).split())
+        assert "<title>This model cannot be used</title>" in body
+        why = defaults_server._model_refusal(_PIN, config.read_model_manifest())
+        assert why is not None
+        assert (f"The model {config.live_setting_text('model', _PIN)} cannot be used: "
+                f"{' '.join(why.split())}. Nothing was saved or traded.") in body
+        assert _PIN.file in body
+        assert "<form" not in response.body
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+        assert starter.calls == []
+        assert not config.LIVE_RUNS_DIR.exists() or not any(config.LIVE_RUNS_DIR.iterdir())
+        # The nonce was not used: the same page works once the file is put right
+        self._mend()
+        again = _post(app, form)
+        assert again.status == 303, again.body[:400]
+        assert len(starter.calls) == (0 if button == "confirm" else 1)
+        if button != "confirm-dry-run":
+            assert config.read_saved_live_defaults() == replace(_MODEL_SETTINGS, size_cap=0.2)
+
+    def test_a_listed_model_whose_file_is_missing_is_refused_with_nothing_saved(self):
+        # A page proposing a listed model with none saved (a link naming its
+        # fingerprint): the file is gone by the time the button is pressed
+        _save(config.LIVE_DEFAULTS_SEED)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        _write_model()
+        starter = _Starter()
+        app = _app(start_process=starter)
+        for button in self._BUTTONS:
+            form = _page_form(app, _model_query(), button)
+            (config.MODELS_DIR / _PIN.file).unlink()
+            response = _post(app, form)
+            assert response.status == 409, (button, response.body[:400])
+            assert "is not in the models folder" in html.unescape(response.body)
+            assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+            _write_model()
+        assert starter.calls == []
+
+    def test_the_server_s_own_list_check_comes_before_config_s(self, monkeypatch):
+        # A pin that is not exactly a list entry is refused even if
+        # config.check_model_pin would pass it
+        monkeypatch.setattr(config, "check_model_pin", lambda pin: None)
+        refusal = defaults_server._model_refusal(_PIN, ())
+        assert refusal == (f"the model file {_PIN.file} is not listed in the models folder's "
+                           "list of trained model files")
+        other_kind = config.ModelPin(kind="logit", file=_PIN.file.replace("xgboost", "logit"),
+                                     digest=_PIN.digest)
+        assert defaults_server._model_refusal(_PIN, tuple(
+            config.model_entry_from_obj(_model_entry(pin)) for pin in (other_kind,))) == refusal
+        listed = (config.model_entry_from_obj(_model_entry(_PIN)),)
+        assert defaults_server._model_refusal(_PIN, listed) is None
+        # ... and config's check decides once the pin is listed
+        monkeypatch.setattr(config, "check_model_pin", lambda pin: "a reason")
+        assert defaults_server._model_refusal(_PIN, listed) == "a reason"
+
+    @pytest.mark.parametrize("button", _BUTTONS)
+    def test_turning_model_mode_off_works_with_the_saved_pin_s_file_gone(self, button):
+        # No model file, no list: model mode off is never checked, so the
+        # saved model can always be turned off
+        _save(replace(_MODEL_SETTINGS, model=make_model_pin()))
+        assert not config.MODELS_DIR.exists()
+        starter = _Starter()
+        app = _app(start_process=starter)
+        off = replace(_MODEL_SETTINGS, model=None)
+        response = _post(app, _page_form(app, defaults_server._settings_query(off), button))
+        assert response.status == 303, response.body[:400]
+        if button != "confirm-dry-run":
+            assert config.read_saved_live_defaults() == off
+        else:
+            assert config.read_saved_live_defaults().model == make_model_pin()
+        assert len(starter.calls) == (0 if button == "confirm" else 1)
+        for argv, _ in starter.calls:
+            assert "--no-model" in argv
+
+    def test_a_save_of_the_saved_model_unchanged_is_still_checked(self):
+        # Confirm and save of the saved values as they are writes nothing,
+        # but a missing model file is still refused, so the page never says
+        # a model that cannot be used is fine
+        _write_model()
+        _save(_MODEL_SETTINGS)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        app = _app(start_process=_Starter())
+        form = _home_form(app, "confirm")
+        (config.MODELS_DIR / _PIN.file).unlink()
+        assert _post(app, form).status == 409
+        _write_model()
+        ok = _post(app, form)
+        assert ok.status == 303 and ok.location == f"/saved?{defaults_server._UNCHANGED_QUERY}"
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+
+    def test_a_gone_model_at_a_post_is_refused_or_shows_the_saved_values(self):
+        # The page proposes a listed model; the list is emptied before its
+        # button is pressed. Not stale: refused (400). Stale (another save
+        # since): the saved values' page, with both banners (409)
+        _save(config.LIVE_DEFAULTS_SEED)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        _write_model()
+        starter = _Starter()
+        app = _app(start_process=starter)
+        form = _page_form(app, _model_query(), "confirm-trade")
+        _write_manifest()
+        refused = _post(app, form)
+        assert refused.status == 400
+        assert _MODEL_NOT_LISTED in html.unescape(refused.body)
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
+        saved = _save(replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.75))
+        stale = _post(app, form)
+        assert stale.status == 409
+        body = html.unescape(stale.body)
+        detail = f"model {_PIN.digest[:8]}"
+        assert (f"{defaults_server._STALE_BANNER} "
+                f"{defaults_server._MODEL_GONE_BANNER.format(detail=detail)}") in body
+        fields = {}
+        for name, value in _parse(stale.body).hidden:
+            if name in defaults_server._FIELDS:
+                fields.setdefault(name, []).append(value)
+        assert fields == defaults_server._params(defaults_server._home_query(saved, None))
+        assert config.read_saved_live_defaults() == saved
+        assert starter.calls == []
+
+    def test_the_server_reads_the_list_once_per_request(self, monkeypatch):
+        reads = []
+        real = config.read_model_manifest
+
+        def counting():
+            """
+            Count one read of the list, then read it as config does.
+
+            Returns:
+                tuple: The entries.
+            """
+            reads.append(1)
+            return real()
+
+        _write_model()
+        _save(_MODEL_SETTINGS)
+        monkeypatch.setattr(config, "read_model_manifest", counting)
+        app = _app(start_process=_Starter())
+        # A GET with no address fields, one naming the model, one naming a
+        # model no list holds (the saved values' page): the server's one
+        # read each, and the one config.check_model_pin makes itself when
+        # the page checks the proposal's model (each page proposes _PIN, the
+        # only file listed, so the Model menu checks no other file)
+        for target in ("/confirm", "/confirm?" + _model_query(size_cap="0.2"),
+                       "/confirm?" + _model_query(model=make_model_pin().digest)):
+            reads.clear()
+            assert _get(app, target).status in (200, 409), target
+            assert len(reads) == 2, target
+        # A POST with model mode off: one read
+        form = _page_form(app, _model_query(model="off"))
+        reads.clear()
+        assert _post(app, form).status == 303
+        assert len(reads) == 1
+        # A POST with a model: the server's one read, and the one
+        # config.check_model_pin makes itself to find the pin's entry
+        form = _page_form(app, _model_query())
+        reads.clear()
+        assert _post(app, form).status == 303
+        assert len(reads) == 2
+
+
+class TestModelOnThePage:
+    """The trading page with a model proposed: the dropdown bar carries the model as a hidden
+    field, a choice made on the bar keeps it, and the notifier tells the dashboard's tab page
+    the model with the rest of the proposal."""
+
+    def test_the_bar_carries_the_model_and_a_free_choice_keeps_it(self):
+        _write_model()
+        saved = _save(_MODEL_SETTINGS)
+        app = _app()
+        page = _parse(_get(app, "/confirm").body)
+        hidden = [(c["name"], c["value"]) for c in page.bar_controls
+                  if c.get("type") == "hidden"]
+        # Beside the band's two fields, in the bar that only asks for the page
+        assert hidden[:3] == [("spread_min", "0.0"), ("spread_max", "1.0"),
+                              ("model", _PIN.digest)]
+        # A free dropdown changed on the bar asks for the same proposal with
+        # that change, the model kept
+        query = _bar_query(page, {"size_cap": "0.2"})
+        assert ("model", [_PIN.digest]) in defaults_server._params(query).items()
+        response = _get(app, f"/confirm?{query}")
+        assert response.status == 200, response.body[:400]
+        proposal, _ = defaults_server._proposal(defaults_server._params(query), saved)
+        assert proposal == replace(saved, size_cap=0.2) and proposal.model == _PIN
+        # With model mode off the field reads off
+        seed = _parse(_get(app, "/confirm?" + defaults_server._seed_query()).body)
+        assert ("model", "off") in [(c["name"], c["value"]) for c in seed.bar_controls
+                                    if c.get("type") == "hidden"]
+
+    def test_the_notifier_s_query_carries_the_model(self):
+        _write_model()
+        page = _parse(_get(_app(), "/confirm?" + _model_query()).body)
+        message = json.loads(page.body["data-dashboard-message"])
+        assert message == {"type": "kalshi-trading",
+                           "query": defaults_server._settings_query(_MODEL_SETTINGS)}
+        assert f"&model={_PIN.digest}&" in message["query"]
+
+    def test_a_long_proposal_with_a_model_fits_the_tab_page_s_limit(self):
+        # The dashboard's tab page relays the trading page's query only while
+        # it fits config.TRADING_QUERY_MAX_BYTES (counting each apostrophe as
+        # three bytes, as the browser sends it). With the most names a link
+        # may carry (the tests' names: 400 categories and 400 tied tags) and
+        # the dashboard's note, the model's 64 digits still fit
+        fullest = replace(_MODEL_SETTINGS, exclude_categories=_MOST_CATEGORIES,
+                          exclude_tags=_MOST_TAGS)
+        query = defaults_server._settings_query(fullest, source=DASHBOARD_NOTE)
+        assert len(query) + 2 * query.count("'") <= config.TRADING_QUERY_MAX_BYTES
+
+    def test_the_dashboard_s_budget_leaves_room_for_the_model_field(self):
+        # The backtest page's filter bar sends the Trading tab no proposal
+        # whose fields pass its form budget (dashboard._sync_max_form_bytes),
+        # which sits far enough under the tab page's query limit that the
+        # model field the trading page adds ("&model=" and 64 hex digits)
+        # still fits beside them. A hand-made link at the query limit itself
+        # comes back longer than that limit once the trading page names the
+        # model: the tab page then does not relay it and the server does not
+        # read it, so nothing is saved
+        from kalshi_betting import dashboard
+
+        model_field = len("&model=" + _PIN.digest)
+        assert model_field == 71
+        assert dashboard._sync_max_form_bytes() + model_field <= config.TRADING_QUERY_MAX_BYTES
+
+
+class TestModelMenus:
+    """The bar's two model dropdowns: which files the Model menu lists and offers, in which
+    words and order, the grey notes when one is not offered or none is, the page model mode
+    draws (each dropdown it holds offering its one value), the bar script's pick of Yes and
+    No on a real page, and how often a page reads the models folder's list."""
+
+    @pytest.fixture(autouse=True)
+    def _names(self):
+        """
+        Write the backtest page's names file, so no note about it shows.
+
+        Yields:
+            None
+        """
+        _names_file(categories=("Sports", "Economics", "Politics"),
+                    tags=("Health · Covid", "Sports · Soccer"))
+        yield
+
+    @staticmethod
+    def _page(query: str = "") -> _PageParser:
+        """
+        Open the trading page and parse it.
+
+        Args:
+            query (str): The page's query; "" opens it with none.
+
+        Returns:
+            _PageParser: The parsed page.
+        """
+        response = _get(_app(), "/confirm" + (f"?{query}" if query else ""))
+        assert response.status == 200, response.body[:500]
+        return _parse(response.body)
+
+    @staticmethod
+    def _options(page: _PageParser, key: str) -> list[tuple[str, str, bool]]:
+        """
+        List one dropdown's options.
+
+        Args:
+            page (_PageParser): The parsed trading page.
+            key (str): The dropdown's name or id.
+
+        Returns:
+            list[tuple[str, str, bool]]: Each option's value, words and
+                whether it is selected, in page order.
+        """
+        return [(o["value"], o["text"], o["selected"])
+                for o in page.bar_select(key)["options"]]
+
+    def test_with_no_model_file_yes_is_not_offered_and_model_holds_none(self):
+        # No list, then an empty one, then one that cannot be read: Model based
+        # trading offers No alone, the Model menu holds "none" (off), greyed,
+        # and a note says the list names no file and how to train one
+        _save(_FULL_BASE)
+        for write in ("none", "empty", "damaged"):
+            if write == "empty":
+                _write_manifest()
+            elif write == "damaged":
+                (config.MODELS_DIR / config.MODEL_MANIFEST_FILENAME).write_text(
+                    "{not json", encoding="utf-8")
+            page = self._page()
+            assert self._options(page, "tb-modelon") == [("off", "No", True)]
+            assert self._options(page, "tb-model") == [("off", "none", True)]
+            assert "disabled" in page.bar_select("tb-model")
+            assert "disabled" not in page.bar_select("tb-modelon")
+            assert page.bar_notes == [_NO_MODEL_NOTE, _NO_TABLE_NOTE]
+            assert defaults_server._MODEL_NO_FILES == _NO_MODEL_NOTE
+            # The bar sends model off
+            assert ("model", ["off"]) in defaults_server._params(_bar_query(page)).items()
+
+    def test_each_kind_s_newest_file_is_listed_in_kind_order_in_plain_words(self):
+        # Two logit files, a random forest and an XGBoost: each kind's newest
+        # file, logit first, then random forest, then XGBoost (config's
+        # order), each as "<kind's name> · trained <Mon D>" in UTC. With
+        # model mode off and none saved: No selected, the Model menu greyed
+        # on its first file
+        old_logit = _model_pin(b"an old logit", "logit", datetime(2026, 12, 10, 8, tzinfo=UTC))
+        new_logit = _model_pin(b"a new logit", "logit", datetime(2026, 12, 14, 23, 59,
+                                                                  tzinfo=UTC))
+        forest = _model_pin(b"a forest", "random_forest", datetime(2026, 12, 12, tzinfo=UTC))
+        _write_models((old_logit, b"an old logit"), (forest, b"a forest"),
+                      (new_logit, b"a new logit"), (_PIN, _MODEL_BYTES))
+        _save(_FULL_BASE)
+        page = self._page()
+        assert self._options(page, "tb-modelon") == [("off", "No", True), ("on", "Yes", False)]
+        assert self._options(page, "tb-model") == [
+            (new_logit.digest, "Logit · trained Dec 14", True),
+            (forest.digest, "Random forest · trained Dec 12", False),
+            (_PIN.digest, "XGBoost · trained Dec 16", False)]
+        assert "disabled" in page.bar_select("tb-model")
+        assert page.bar_notes == [_NO_TABLE_NOTE]
+        assert config.MODEL_KINDS[:3] == ("logit", "random_forest", "xgboost")
+
+    def test_the_saved_model_is_marked_and_listed_after_its_kind_s_newest(self):
+        old_logit = _model_pin(b"an old logit", "logit", datetime(2026, 12, 10, 8, tzinfo=UTC))
+        new_logit = _model_pin(b"a new logit", "logit", datetime(2026, 12, 14, 8, tzinfo=UTC))
+        _write_models((old_logit, b"an old logit"), (new_logit, b"a new logit"),
+                      (_PIN, _MODEL_BYTES))
+        saved = _save(replace(_MODEL_FULL_BASE, model=old_logit))
+        listed = [(new_logit.digest, "Logit · trained Dec 14"),
+                  (old_logit.digest, "Logit · trained Dec 10 (saved)"),
+                  (_PIN.digest, "XGBoost · trained Dec 16")]
+        # On the saved defaults' page: Yes, the saved file selected, the Model
+        # menu free
+        page = self._page()
+        assert self._options(page, "tb-modelon") == [("off", "No", False), ("on", "Yes", True)]
+        assert self._options(page, "tb-model") == [
+            (value, words, value == old_logit.digest) for value, words in listed]
+        assert "disabled" not in page.bar_select("tb-model")
+        # On a page proposing model mode off: No, the saved file still the
+        # one Yes would pick, the Model menu greyed
+        page = self._page(_model_query(saved, model="off"))
+        assert self._options(page, "tb-modelon") == [("off", "No", True), ("on", "Yes", False)]
+        assert self._options(page, "tb-model") == [
+            (value, words, value == old_logit.digest) for value, words in listed]
+        assert "disabled" in page.bar_select("tb-model")
+        # A saved model that is its kind's newest is listed once, marked
+        _save(replace(_MODEL_FULL_BASE, model=new_logit))
+        page = self._page()
+        assert self._options(page, "tb-model") == [
+            (new_logit.digest, "Logit · trained Dec 14 (saved)", True),
+            (_PIN.digest, "XGBoost · trained Dec 16", False)]
+
+    def test_two_files_that_would_read_alike_each_add_their_utc_time(self):
+        # Two logit files trained the same day in UTC (05:11 and 11:39), the
+        # earlier one saved; an XGBoost trained that day too reads as before
+        early = _model_pin(b"an early logit", "logit", datetime(2026, 12, 18, 5, 11, tzinfo=UTC))
+        late = _model_pin(b"a late logit", "logit", datetime(2026, 12, 18, 11, 39, tzinfo=UTC))
+        xgboost = _model_pin(b"an xgboost", "xgboost", datetime(2026, 12, 18, 6, tzinfo=UTC))
+        _write_models((early, b"an early logit"), (xgboost, b"an xgboost"),
+                      (late, b"a late logit"))
+        _save(replace(_MODEL_FULL_BASE, model=early))
+        page = self._page()
+        assert [(value, words) for value, words, _ in self._options(page, "tb-model")] == [
+            (late.digest, "Logit · trained Dec 18 11:39 UTC"),
+            (early.digest, "Logit · trained Dec 18 05:11 UTC (saved)"),
+            (xgboost.digest, "XGBoost · trained Dec 18")]
+
+    def test_two_files_trained_in_one_minute_add_seconds_then_fingerprints(self):
+        # Two logit files trained in the same UTC minute (11:39:05 and
+        # 11:39:50), neither saved: each adds its time to the second. Then a
+        # third file trained in the very second of one of them: those two,
+        # whose names differ only by their fingerprint's first 8 hex digits,
+        # each add those digits, and the third reads to the second
+        first = _model_pin(b"a first logit", "logit", datetime(2026, 12, 18, 11, 39, 5,
+                                                                 tzinfo=UTC))
+        second = _model_pin(b"a second logit", "logit", datetime(2026, 12, 18, 11, 39, 50,
+                                                                   tzinfo=UTC))
+        _write_models((first, b"a first logit"), (second, b"a second logit"))
+        _save(_FULL_BASE)
+        # The proposal's own model is the older file, so both are listed
+        page = self._page(_model_query(replace(_MODEL_FULL_BASE, model=first)))
+        assert [(value, words) for value, words, _ in self._options(page, "tb-model")] == [
+            (second.digest, "Logit · trained Dec 18 11:39:50 UTC"),
+            (first.digest, "Logit · trained Dec 18 11:39:05 UTC")]
+        twin = _model_pin(b"a twin logit", "logit", datetime(2026, 12, 18, 11, 39, 5,
+                                                               tzinfo=UTC))
+        assert twin.file != first.file and twin.digest[:8] != first.digest[:8]
+        _write_models((first, b"a first logit"), (second, b"a second logit"),
+                      (twin, b"a twin logit"))
+        # The twin is listed after the second, so the second is the kind's
+        # newest; the proposal's own is the twin, and the first is saved
+        _save(replace(_MODEL_FULL_BASE, model=first))
+        page = self._page(_model_query(replace(_MODEL_FULL_BASE, model=twin)))
+        words = {value: text for value, text, _ in self._options(page, "tb-model")}
+        assert words == {
+            second.digest: "Logit · trained Dec 18 11:39:50 UTC",
+            first.digest: f"Logit · trained Dec 18 11:39:05 UTC · {first.digest[:8]} (saved)",
+            twin.digest: f"Logit · trained Dec 18 11:39:05 UTC · {twin.digest[:8]}"}
+        assert len(set(words.values())) == 3
+
+    def test_the_proposal_s_own_model_is_listed_and_selected_even_when_its_file_fails(self):
+        # The saved file is gone from the folder: the saved defaults' page
+        # still lists it, selected, read from its file name, with no note
+        pin = _write_model()
+        saved = _save(_MODEL_FULL_BASE)
+        (config.MODELS_DIR / pin.file).unlink()
+        assert config.check_model_pin(pin) is not None
+        page = self._page()
+        assert self._options(page, "tb-modelon") == [("off", "No", False), ("on", "Yes", True)]
+        assert self._options(page, "tb-model") == [
+            (pin.digest, "XGBoost · trained Dec 16 (saved)", True)]
+        assert page.bar_notes == [defaults_server._MODEL_HELD_NOTE]
+        # Also when the list no longer names it: its day comes from its file name
+        _write_manifest()
+        page = self._page()
+        assert self._options(page, "tb-model") == [
+            (pin.digest, "XGBoost · trained Dec 16 (saved)", True)]
+        assert json.loads(page.body["data-dashboard-message"])["query"] == (
+            defaults_server._settings_query(saved))
+
+    def test_a_newest_file_that_fails_a_check_is_left_out_with_a_note(self):
+        # The logit file's bytes changed since it was listed; the XGBoost is
+        # still offered
+        _two_models()
+        (config.MODELS_DIR / _LOGIT_PIN.file).write_bytes(b"changed bytes")
+        why = config.check_model_pin(_LOGIT_PIN)
+        assert why.startswith(f"the model file {_LOGIT_PIN.file} has changed")
+        _save(_FULL_BASE)
+        page = self._page()
+        assert self._options(page, "tb-modelon") == [("off", "No", True), ("on", "Yes", False)]
+        assert self._options(page, "tb-model") == [
+            (_PIN.digest, "XGBoost · trained Dec 16", True)]
+        assert page.bar_notes == [
+            f"Model: Logit · trained Dec 15 is not offered: {why}.", _NO_TABLE_NOTE]
+
+    def test_with_every_file_failing_yes_is_not_offered_and_each_note_says_why(self):
+        # Both files listed under library versions other than the installed
+        # ones: nothing is offered, and the notes say why for each file (the
+        # list is not empty, so no note about training)
+        versions = {**config.installed_model_libraries(), "python": "0.0.0"}
+        config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        (config.MODELS_DIR / _LOGIT_PIN.file).write_bytes(_LOGIT_BYTES)
+        (config.MODELS_DIR / _PIN.file).write_bytes(_MODEL_BYTES)
+        _write_manifest(_model_entry(_LOGIT_PIN, versions), _model_entry(_PIN, versions))
+        _save(_FULL_BASE)
+        page = self._page()
+        assert self._options(page, "tb-modelon") == [("off", "No", True)]
+        assert self._options(page, "tb-model") == [("off", "none", True)]
+        assert page.bar_notes == [
+            f"Model: Logit · trained Dec 15 is not offered: "
+            f"{config.check_model_pin(_LOGIT_PIN)}.",
+            f"Model: XGBoost · trained Dec 16 is not offered: {config.check_model_pin(_PIN)}.",
+            _NO_TABLE_NOTE]
+        assert "other library versions" in page.bar_notes[0]
+
+    def test_a_fingerprint_two_files_share_is_never_offered(self):
+        # A logit and an XGBoost file holding the same bytes: the field could
+        # not say which one it means, so neither is offered
+        twin = _model_pin(_MODEL_BYTES, "logit")
+        _write_models((twin, _MODEL_BYTES), (_PIN, _MODEL_BYTES))
+        assert twin.digest == _PIN.digest and twin.file != _PIN.file
+        _save(_FULL_BASE)
+        page = self._page()
+        assert self._options(page, "tb-modelon") == [("off", "No", True)]
+        [logit_note, xgboost_note, no_table] = page.bar_notes
+        assert logit_note.startswith("Model: Logit · trained Dec 16 is not offered: model ")
+        assert "cannot say which one to use" in logit_note
+        assert xgboost_note.startswith("Model: XGBoost · trained Dec 16 is not offered: ")
+        assert no_table == _NO_TABLE_NOTE
+
+    def test_a_model_the_saved_file_cannot_hold_is_not_offered_and_nothing_is_written(
+            self, monkeypatch):
+        _two_models()
+        _save(_FULL_BASE)
+        folder = config.LIVE_DEFAULTS_FILE.parent
+        files = {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+        # Room for the saved file, but not for it with a model's pin
+        limit = len(config.LIVE_DEFAULTS_FILE.read_bytes()) + 20
+        monkeypatch.setattr(config, "LIVE_DEFAULTS_MAX_BYTES", limit)
+        page = self._page()
+        assert self._options(page, "tb-modelon") == [("off", "No", True)]
+        [logit_note, xgboost_note, no_table] = page.bar_notes
+        for note, words in ((logit_note, "Logit · trained Dec 15"),
+                            (xgboost_note, "XGBoost · trained Dec 16")):
+            assert note.startswith(f"Model: {words} is not offered: "), note
+            assert f"over {limit} bytes" in note
+        assert no_table == _NO_TABLE_NOTE
+        # The check wrote nothing
+        assert {path.name: path.read_bytes() for path in folder.iterdir()
+                if path.is_file()} == files
+
+    def test_the_yes_page_holds_what_model_mode_holds_and_leaves_the_rest_free(self):
+        _two_models()
+        saved = _save(_MODEL_FULL_BASE)
+        page = self._page()
+        offered = {name: [o["value"] for o in page.bar_select(name)["options"]]
+                   for name in ("category_k", "tb-band", "tier_floors", "buy_min_days_to_close",
+                                "sell_at", "sell_min_days", "k")}
+        assert offered == {
+            "category_k": ["off"], "tb-band": ["0.0|1.0"], "tier_floors": ["off"],
+            "buy_min_days_to_close": ["off"], "sell_at": ["off"], "sell_min_days": ["off"],
+            "k": [defaults_server._query_value("k", saved.interval_discount)]}
+        # Size cap and the four rebalance dropdowns offer their usual choices
+        assert saved.rebalance
+        assert [o["value"] for o in page.bar_select("size_cap")["options"]] == [
+            defaults_server._query_value("size_cap", cap)
+            for cap in defaults_server._bar_choices(config.DEFAULTS_SERVER_SIZE_CAPS,
+                                                    saved.size_cap)]
+        assert len(page.bar_select("rebalance")["options"]) == 2
+        assert len(page.bar_select("min_price_move")["options"]) == 1 + len(
+            config.MIN_PRICE_MOVES)
+        assert len(page.bar_select("rebalance_min_days_to_maturity")["options"]) == len(
+            config.REBALANCE_MATURITY_DAYS)
+        assert len(page.bar_select("rebalance_wait_days")["options"]) == len(
+            config.REBALANCE_WAIT_DAYS_CHOICES)
+        # Both menus list every name, the proposal's ticked
+        assert [(b["value"], "checked" in b) for b in page.bar_boxes("exclude_category")] == [
+            ("Sports", True), ("Economics", True), ("Politics", False)]
+        assert [(b["value"], "checked" in b) for b in page.bar_boxes("exclude_tag")] == [
+            ("Health · Covid", True), ("Sports · Soccer", False)]
+        # Nothing is greyed, and the one note says what is held and what is not
+        assert not any("disabled" in c for c in page.bar_controls)
+        assert page.bar_notes == [defaults_server._MODEL_HELD_NOTE]
+        note = defaults_server._MODEL_HELD_NOTE
+        assert note.startswith("Per-category k, Spread band, Tier floors, Skip if closing "
+                               "within, Sell and Min. days to maturity are held while "
+                               "model-based trading is on")
+        assert ("Size cap, Rebalance, Min. price movement, Rebalance until, Wait after a "
+                "trade and both Exclude menus stay as you pick them") in note
+
+    def test_picking_yes_then_no_on_a_real_page_opens_each_page(self, tmp_path):
+        # A page with model mode off, a 0.2-0.8 band, tier floors, a sell
+        # level and three names excluded. The bar script, run byte for byte
+        # on its bar, picks Yes: the Model menu's selection (the first file,
+        # the logit, with none saved) and every held value, the rest kept
+        _two_models()
+        _save(_FULL_BASE)
+        app = _app()
+        page = _parse(_get(app, "/confirm").body)
+        expected = replace(_FULL_BASE, model=_LOGIT_PIN, **config.MODEL_FIXED_TOGGLES)
+        yes = self._pick(tmp_path, app, page, "tb-modelon", "on", expected)
+        assert self._options(yes, "tb-modelon")[1] == ("on", "Yes", True)
+        assert yes.bar_notes == [defaults_server._MODEL_HELD_NOTE]
+        # On the Yes page, the other file
+        other = self._pick(tmp_path, app, yes, "tb-model", _PIN.digest,
+                           replace(expected, model=_PIN))
+        assert [value for value, _, chosen in self._options(other, "tb-model") if chosen] == [
+            _PIN.digest]
+        # No: model mode off, the held values kept until changed
+        no = self._pick(tmp_path, app, other, "tb-modelon", "off", replace(expected, model=None))
+        assert "disabled" in no.bar_select("tb-model")
+        assert len(no.bar_select("tb-band")["options"]) == len(defaults_server._bar_choices(
+            config.DEFAULTS_SERVER_SPREAD_BANDS, config.MODEL_FIXED_TOGGLES["spread_band"]))
+
+    def test_picking_yes_over_a_table_turns_per_category_k_off(self, tmp_path):
+        # Per-category k on: Model based trading still offers Yes, and picking
+        # it sends Per-category k at No with model mode's held values
+        _two_models()
+        _save(_YES_BASE)
+        app = _app()
+        page = _parse(_get(app, "/confirm").body)
+        assert self._options(page, "tb-modelon") == [("off", "No", True), ("on", "Yes", False)]
+        # The Per-category k held note ends by saying so, since Yes is offered
+        assert page.bar_notes == [
+            f"{defaults_server._CATEGORY_K_HELD_NOTE} {defaults_server._CATEGORY_K_HELD_MODEL}"]
+        yes = self._pick(tmp_path, app, page, "tb-modelon", "on",
+                         replace(_YES_BASE, model=_LOGIT_PIN, **config.MODEL_FIXED_TOGGLES))
+        assert self._options(yes, "category_k") == [("off", "No", True)]
+
+    @staticmethod
+    def _pick(tmp_path, app, page: _PageParser, key: str, value: str,
+              expected: LiveSettings) -> _PageParser:
+        """
+        Pick a value on a page's bar with the real bar script, and open the page it asks for.
+
+        Args:
+            tmp_path (Path): Where to write the script's program.
+            app (defaults_server._App): The server.
+            page (_PageParser): The parsed page whose bar is used.
+            key (str): The dropdown's name or id.
+            value (str): The value picked.
+            expected (LiveSettings): What the page asked for must propose.
+
+        Returns:
+            _PageParser: The page asked for, parsed.
+        """
+        controls, boxes = _harness_bar(page)
+        out = _run_bar_script(tmp_path, [["set", key, value], ["change", key], ["snap", "s"]],
+                              controls=controls, boxes=boxes)
+        [values] = out["s"]["submitted"]
+        [ticked] = out["s"]["ticked_at_submit"]
+        # Each value it set is one its dropdown offers (a browser would
+        # select nothing otherwise)
+        for control in page.bar_controls:
+            if control["tag"] == "select":
+                name = control.get("name") or control["id"]
+                assert values[name] in [o["value"] for o in control["options"]], name
+        # The form as a browser sends it, which the tests' model of the
+        # script (_bar_query) builds too
+        pairs = []
+        for control in page.bar_controls:
+            name = control.get("name")
+            if (control["tag"] == "select" and name) or control.get("type") == "hidden":
+                pairs.append((name, values[name]))
+            elif control.get("type") == "checkbox" and control["value"] in ticked[name]:
+                pairs.append((name, control["value"]))
+        assert pairs == parse_qsl(_bar_query(page, {key: value}))
+        response = _get(app, "/confirm?" + urlencode(pairs))
+        assert response.status == 200, response.body[:400]
+        opened = _parse(response.body)
+        assert json.loads(opened.body["data-dashboard-message"])["query"] == (
+            defaults_server._settings_query(expected))
+        return opened
+
+    def test_a_page_reads_the_list_once_and_checks_each_file_it_would_offer(self, monkeypatch):
+        # The server reads the list once for the page; config.check_model_pin
+        # reads it once more for each file the Model menu would offer (never
+        # for the proposal's own, which is always listed), and once more for
+        # the proposal's own model, which the page checks for its red line
+        # and its buttons
+        reads = []
+        real = config.read_model_manifest
+
+        def counting():
+            """
+            Count one read of the list, then read it as config does.
+
+            Returns:
+                tuple: The entries.
+            """
+            reads.append(1)
+            return real()
+
+        _two_models()
+        monkeypatch.setattr(config, "read_model_manifest", counting)
+        app = _app()
+        for saved, offered, own in ((_FULL_BASE, 2, 0), (_MODEL_FULL_BASE, 1, 1)):
+            _save(saved)
+            reads.clear()
+            assert _get(app, "/confirm").status == 200
+            assert len(reads) == 1 + offered + own, saved
+
+
+def _model_facts(body: str) -> list[tuple[str, str]]:
+    """
+    List the rows of the confirmation page's "Model to trade with" table, unescaped.
+
+    Args:
+        body (str): The page.
+
+    Returns:
+        list[tuple[str, str]]: Each row's label and words, in page order; []
+            when the page has no such table.
+    """
+    found = re.search(r'<table id="model-facts">(.*?)</table>', body)
+    if found is None:
+        return []
+    return [(html.unescape(label), html.unescape(text)) for label, text in
+            re.findall(r"<tr><th>(.*?)</th><td>(.*?)</td></tr>", found.group(1))]
+
+
+class TestModelConfirmation:
+    """The confirmation page in model mode: the model to trade with and its scores, the red
+    lines (what model mode switches off, the whole size cap, a change of model, model mode
+    turned off with the values it held still held, a model that cannot be used, with its
+    buttons as placeholders), the signed file name a POST checks, a dry run from the page, and
+    the Scheduler tab's red line for a saved model that cannot be used."""
+
+    # What model mode switches off, in the bar's order and words, for every
+    # proposal in model mode
+    _HOLDS = ("Per-category k: off; Spread band: none; Tier floors: off; Skip if closing "
+              "within: off; Sell: off; Min. days to maturity: any")
+
+    @staticmethod
+    def _holds_off(k: str) -> str:
+        """
+        The red line saying what model mode switches off, for a proposal with this k.
+
+        Args:
+            k (str): The proposal's k, as the settings table words it.
+
+        Returns:
+            str: The line as the page shows it, "Warning: " first.
+        """
+        return (f"Warning: model-based trading switches these off, whatever was saved "
+                f"({TestModelConfirmation._HOLDS}); k ({k}) is kept but not used: each pair "
+                "is priced at the model's forecast of the chance it pays.")
+
+    @staticmethod
+    def _full_cap(cap: str) -> str:
+        """
+        The red line saying one trade can reach the whole size cap.
+
+        Args:
+            cap (str): The cap, as the settings table words it.
+
+        Returns:
+            str: The line as the page shows it, "Warning: " first.
+        """
+        return (f"Warning: in model mode one trade can reach your full size cap ({cap}), since "
+                "a model's forecast has no ceiling the way a fixed k has (with a fixed k, "
+                "Kelly never asks for more than 1 − k of the account), and with Rebalance yes, "
+                "add-ons can top a held pair up to it.")
+
+    def test_the_page_shows_the_model_to_trade_with_and_its_scores(self):
+        _write_model()
+        _save(_FULL_BASE)
+        body = _get(_app(), "/confirm?" + _model_query(_MODEL_FULL_BASE)).body
+        assert "<h2>Model to trade with</h2>" in body
+        # Every fact from the pin and its list entry (_model_entry's figures)
+        assert _model_facts(body) == [
+            ("Kind", "XGBoost"), ("File", _PIN.file),
+            ("Trained at", "2026-12-16 09:30 UTC"), ("Data through", "2026-12-15"),
+            ("Fingerprint", f"{_PIN.digest[:8]}… (the first 8 of its 64 hex digits)"),
+            ("Tested months", "9, from March 2026, each by a model that learned only from "
+                              "before it"),
+            ("Accuracy ratio", "0.400 (0 is a coin flip, 1 perfect)"),
+            ("Brier score", "0.150 (0 is perfect)"), ("Test hours", "1,000"),
+            ("Learned from", "50 pairs on 10 events"),
+            ("Calibrated", "yes, on 3 events kept back from its first fit")]
+        assert html.escape(defaults_server._MODEL_UNLISTED) not in body
+        # ... and the line under them saying the scores are its kind's, from
+        # the month-by-month test, not this file's
+        assert body.count(html.escape(defaults_server._MODEL_SCORES_ABOUT)) == 1
+        assert "its kind's scores" in defaults_server._MODEL_SCORES_ABOUT
+        # With model mode off, no model is shown
+        off = _get(_app(), "/confirm?" + _model_query(_MODEL_FULL_BASE, model="off")).body
+        assert "Model to trade with" not in off and _model_facts(off) == []
+
+    def test_a_model_the_list_no_longer_names_says_so_in_place_of_its_scores(self):
+        # The saved model, its list emptied: its kind, file and fingerprint,
+        # and the line saying the rest cannot be shown
+        _write_model()
+        _save(_MODEL_FULL_BASE)
+        _write_manifest()
+        body = _get(_app(), "/confirm").body
+        assert _model_facts(body) == [
+            ("Kind", "XGBoost"), ("File", _PIN.file),
+            ("Fingerprint", f"{_PIN.digest[:8]}… (the first 8 of its 64 hex digits)")]
+        assert html.escape(defaults_server._MODEL_UNLISTED) in body
+        assert html.escape(defaults_server._MODEL_SCORES_ABOUT) not in body
+
+    def test_a_scoreless_uncalibrated_model_says_so_in_plain_words(self):
+        # _PIN's entry with no month tested, no score and no calibration
+        entry = config.model_entry_to_json(replace(
+            config.model_entry_from_obj(_model_entry(_PIN)), tested_months=0,
+            first_month=None, accuracy_ratio=None, brier_score=None, test_hours=0,
+            calibration_events=0, calibrated=False))
+        config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        (config.MODELS_DIR / _PIN.file).write_bytes(_MODEL_BYTES)
+        _write_manifest(entry)
+        facts = dict(_model_facts(_get(_app(), "/confirm?" + _model_query()).body))
+        assert (facts["Tested months"], facts["Accuracy ratio"], facts["Brier score"],
+                facts["Calibrated"]) == ("none", "not measured", "not measured", "no")
+
+    @pytest.mark.parametrize("fault", TestModelSaveAndRun._FAULTS)
+    def test_a_model_that_cannot_be_used_turns_the_buttons_into_placeholders(self, fault):
+        # The saved model, broken one way: a red line names it and says why,
+        # and Dry run, Confirm and save and Confirm and trade are
+        # placeholders giving that reason (a POST would refuse each anyway)
+        _write_model()
+        _save(_MODEL_FULL_BASE)
+        TestModelSaveAndRun._break(fault)
+        why = defaults_server._model_refusal(_PIN, config.read_model_manifest())
+        assert why is not None
+        body = _get(_app(start_process=_Starter()), "/confirm").body
+        line = (f"The model {config.live_setting_text('model', _PIN)} cannot be used: {why}. "
+                "Pick another model, or No under Model based trading.")
+        assert _warnings(body).count(line) == 1
+        page = _parse(body)
+        assert [b.get("id") for b in page.buttons] == [None, None, None]
+        assert html.unescape(body).count(f"The model cannot be used: {why}") == 3
+        # Put right, the line goes and the buttons are real
+        TestModelSaveAndRun._mend()
+        body = _get(_app(start_process=_Starter()), "/confirm").body
+        assert not any("cannot be used" in line for line in _warnings(body))
+        assert [b.get("id") for b in _parse(body).buttons] == [
+            "confirm-dry-run", "confirm", "confirm-trade"]
+
+    def test_model_mode_says_what_it_switches_off_and_that_one_trade_can_reach_the_cap(self):
+        _write_model()
+        _save(_FULL_BASE)
+        app = _app()
+        on = _warnings(_get(app, "/confirm?" + _model_query(_MODEL_FULL_BASE)).body)
+        assert on.count(self._holds_off("0.85")) == 1
+        assert on.count(self._full_cap("15%")) == 1
+        # The cap in the settings table's words, 100% included
+        full = _warnings(_get(app, "/confirm?" + _model_query(_MODEL_FULL_BASE,
+                                                              size_cap="1.0")).body)
+        assert self._full_cap("100% (no cap)") in full
+        # Neither with model mode off
+        off = _warnings(_get(app, "/confirm?" + _model_query(_MODEL_FULL_BASE,
+                                                             model="off")).body)
+        assert not any("model-based trading switches" in line or "full size cap" in line
+                       for line in off)
+
+    def test_a_change_of_model_is_named_in_red(self):
+        _two_models()
+        _save(_MODEL_FULL_BASE)
+        app = _app()
+        change = (f"Warning: the model changes from {config.live_setting_text('model', _PIN)} "
+                  f"to {config.live_setting_text('model', _LOGIT_PIN)}.")
+        other = _warnings(_get(app, "/confirm?" + _model_query(
+            _MODEL_FULL_BASE, model=_LOGIT_PIN.digest)).body)
+        assert other.count(change) == 1
+        # The same model, or none saved, names no change
+        same = _warnings(_get(app, "/confirm?" + _model_query(_MODEL_FULL_BASE)).body)
+        _save(_FULL_BASE)
+        fresh = _warnings(_get(app, "/confirm?" + _model_query(
+            _MODEL_FULL_BASE, model=_LOGIT_PIN.digest)).body)
+        for lines in (same, fresh):
+            assert not any(line.startswith("Warning: the model changes") for line in lines)
+
+    def test_turning_model_mode_off_names_the_values_it_held_that_stay(self):
+        # The saved defaults are in model mode; the proposal turns it off and
+        # keeps what it held, except as moved below
+        _write_model()
+        _save(_MODEL_FULL_BASE)
+        app = _app()
+
+        def off_held(query: str | None = None, **changes) -> list[str]:
+            """
+            Open the page proposing model mode off with these changes, and list its off line.
+
+            Args:
+                query (str | None): The page's whole query; None (default)
+                    builds it from _MODEL_FULL_BASE with model off and changes.
+                **changes: Query fields to change.
+
+            Returns:
+                list[str]: The page's red lines about model mode going off
+                    with values kept.
+            """
+            if query is None:
+                query = _model_query(_MODEL_FULL_BASE, model="off", **changes)
+            response = _get(app, "/confirm?" + query)
+            assert response.status == 200, response.body[:400]
+            return [line for line in _warnings(response.body)
+                    if line.startswith("Warning: model-based trading goes off")]
+
+        assert off_held() == [
+            "Warning: model-based trading goes off, but these settings keep the values it "
+            "held fixed (Spread band: none; Tier floors: off; Skip if closing within: off; "
+            "Sell: off). They stay until you change them on the bar above."]
+        assert off_held(tier_floors="on", sell_at="0.85") == [
+            "Warning: model-based trading goes off, but these settings keep the values it "
+            "held fixed (Spread band: none; Skip if closing within: off). They stay until "
+            "you change them on the bar above."]
+        assert off_held(tier_floors="on", sell_at="0.85", spread_min="0.2", spread_max="0.8",
+                        buy_min_days_to_close="7") == []
+        # A per-category k table, which holds those values itself, says nothing of them
+        table = make_k_table()
+        _table_file(table)
+        assert off_held(defaults_server._settings_query(replace(
+            _MODEL_FULL_BASE, model=None, category_k=table,
+            **config.CATEGORY_K_FIXED_TOGGLES))) == []
+        # Nor does a proposal over saved defaults with no model
+        _save(_FULL_BASE)
+        assert off_held(tier_floors="off", spread_min="0.0", spread_max="1.0",
+                        sell_at="off", sell_min_days="off") == []
+
+    def test_going_from_a_table_to_model_mode_names_only_the_values_it_leaves_free(self):
+        # The saved defaults hold a per-category k table; the proposal turns
+        # model mode on, which turns per-category k off. Per-category k's
+        # line for the values its table held names only those model mode
+        # leaves free (Min. price movement and the two Exclude menus), never
+        # those model mode holds, which the model line names
+        _write_model()
+        _save(_YES_BASE)
+        app = _app()
+
+        def lines(query: str) -> list[str]:
+            """
+            Open the page for this query and list its red lines.
+
+            Args:
+                query (str): The page's query.
+
+            Returns:
+                list[str]: Its red lines, unescaped.
+            """
+            response = _get(app, "/confirm?" + query)
+            assert response.status == 200, response.body[:400]
+            return _warnings(response.body)
+
+        k_off = ("Warning: per-category k goes off, but these settings keep the values it "
+                 "held fixed ({held}). They stay until you change them on the bar above.")
+        # Yes picked on the saved table's own bar
+        page = _parse(_get(app, "/confirm").body)
+        picked = lines(_bar_query(page, {"tb-modelon": "on"}))
+        assert [line for line in picked if "per-category k goes off" in line] == [
+            k_off.format(held="Min. price movement: any; Exclude categories: none; "
+                              "Exclude tags: none")]
+        assert picked.count(self._holds_off("0.85")) == 1
+        # With a category excluded and a minimum price move, only Exclude tags
+        # still holds the table's value
+        moved = replace(_YES_BASE, model=_PIN, exclude_categories=("Sports",),
+                        min_price_move=0.1, **config.MODEL_FIXED_TOGGLES)
+        assert [line for line in lines(defaults_server._settings_query(moved))
+                if "per-category k goes off" in line] == [
+            k_off.format(held="Exclude tags: none")]
+        # ... and with a tag excluded too, the line is not shown
+        free = replace(moved, exclude_tags=("Health · Covid",))
+        assert not any("per-category k goes off" in line
+                       for line in lines(defaults_server._settings_query(free)))
+
+    def test_config_s_rebalance_lines_on_model_mode_show_once_each(self):
+        # Turning model mode on, off and changing the model with Rebalance yes:
+        # config's own sentence for each shows once, and no line of this
+        # page repeats its words
+        _two_models()
+        for saved, query in ((_FULL_BASE, _model_query(_MODEL_FULL_BASE)),
+                             (_MODEL_FULL_BASE, _model_query(_MODEL_FULL_BASE, model="off")),
+                             (_MODEL_FULL_BASE, _model_query(_MODEL_FULL_BASE,
+                                                             model=_LOGIT_PIN.digest))):
+            current = _save(saved)
+            body = _get(_app(), "/confirm?" + query).body
+            proposal, _ = defaults_server._proposal(
+                defaults_server._params(query), current)
+            lines = _warnings(body)
+            expected = config.rebalance_change_warnings(current, proposal)
+            assert expected
+            for sentence in expected:
+                assert lines.count(f"Warning: {sentence}.") == 1, sentence
+            assert sum("model's chance of paying" in line or "positions the model sized" in line
+                       for line in lines) == len(expected)
+
+    def test_a_list_rewritten_between_the_page_and_its_post_shows_the_page_again(self):
+        # The page shows _PIN's file; before its button is pressed, the list
+        # is rewritten to give the same bytes (so the same fingerprint) to a
+        # logit file. The POST shows the page again with the file as it reads
+        # now, saving and starting nothing, and that page's button works
+        _write_model()
+        _save(_FULL_BASE)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        starter = _Starter()
+        app = _app(start_process=starter)
+        form = _page_form(app, _model_query(_MODEL_FULL_BASE), "confirm")
+        assert ("model_file", _PIN.file) in form
+        twin = _model_pin(_MODEL_BYTES, "logit")
+        assert twin.digest == _PIN.digest and twin.file != _PIN.file
+        (config.MODELS_DIR / twin.file).write_bytes(_MODEL_BYTES)
+        _write_manifest(_model_entry(twin))
+        response = _post(app, form)
+        assert response.status == 409, response.body[:400]
+        assert html.escape(defaults_server._MODEL_SHOWN_CHANGED.format(
+            digest=_PIN.digest[:8], shown=_PIN.file, now=twin.file)) in response.body
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before and starter.calls == []
+        again = _parse(response.body)
+        assert ("model_file", twin.file) in again.hidden
+        assert dict(_model_facts(response.body))["File"] == twin.file
+        saved = _post(app, _click(again, "confirm"))
+        assert saved.status == 303, saved.body[:400]
+        assert config.read_saved_live_defaults().model == twin
+
+    def test_the_posted_model_file_must_be_the_signed_one(self):
+        _write_model()
+        _save(_FULL_BASE)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        starter = _Starter()
+        app = _app(start_process=starter)
+        form = _page_form(app, _model_query(_MODEL_FULL_BASE), "confirm")
+        names = [name for name, _ in form]
+        # Last of the hidden fields, after the token, then the button's
+        assert names[-3:] == ["token", "model_file", "action"]
+        other = _model_pin(b"other bytes", "xgboost").file
+        for changed in ([(n, other if n == "model_file" else v) for n, v in form],
+                        [(n, v) for n, v in form if n != "model_file"]):
+            assert _post(app, changed).status == 403
+        twice = form + [("model_file", _PIN.file)]
+        assert _post(app, twice).status == 400
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before and starter.calls == []
+        # The form as the page signed it still saves
+        assert _post(app, form).status == 303
+        assert config.read_saved_live_defaults().model == _PIN
+        # The page with model mode off carries no model file
+        off = _page_form(app, _model_query(_MODEL_FULL_BASE, model="off"), "confirm")
+        assert "model_file" not in [name for name, _ in off]
+        # The signed text adds the file's line only when one is given
+        assert defaults_server._signed_text("confirm", "f" * 64, "n" * 32, {}, "a.joblib") == (
+            defaults_server._signed_text("confirm", "f" * 64, "n" * 32, {})
+            + "\nmodel_file=a.joblib")
+
+    @pytest.mark.parametrize("from_bar", [False, True])
+    def test_a_dry_run_in_model_mode_runs_every_toggle_as_a_flag(self, from_bar):
+        # From the saved model-mode defaults' own page, or from a page whose
+        # bar picked Yes over saved defaults with model mode off: Dry run
+        # starts main.py with every toggle as a flag and the pin as
+        # --model=<JSON>, and main.py's parser reads back exactly the
+        # settings, over a saved file holding the same ones
+        from kalshi_betting import main
+
+        _write_model()
+        starter = _Starter()
+        app = _app(start_process=starter)
+        if from_bar:
+            _save(_FULL_BASE)
+            page = _parse(_get(app, "/confirm").body)
+            query = _bar_query(page, {"tb-modelon": "on"})
+            expected = replace(_FULL_BASE, model=_PIN, **config.MODEL_FIXED_TOGGLES)
+            form = _page_form(app, query, "confirm-dry-run")
+        else:
+            expected = _save(_MODEL_FULL_BASE)
+            form = _home_form(app, "confirm-dry-run")
+        response = _post(app, form)
+        assert response.status == 303, response.body[:400]
+        [(argv, _)] = starter.calls
+        assert argv == [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
+                        *config.live_settings_argv(expected), "--result-file",
+                        str(_run_folder(_run_id(response)) / "result.json"), "--dry-run"]
+        assert argv[argv.index("--result-file") - 1] == "--model=" + json.dumps(
+            config.model_pin_to_json(_PIN), separators=(",", ":"))
+        _save(expected)
+        parser = main._build_parser()
+        settings, _ = main._resolve_live_settings(parser.parse_args(argv[3:]), parser)
+        assert settings == expected
+
+    def test_the_scheduler_tab_says_in_red_when_the_saved_model_cannot_be_used(
+            self, monkeypatch):
+        reads = []
+        real = config.read_model_manifest
+
+        def counting():
+            """
+            Count one read of the list, then read it as config does.
+
+            Returns:
+                tuple: The entries.
+            """
+            reads.append(1)
+            return real()
+
+        monkeypatch.setattr(config, "read_model_manifest", counting)
+        _write_model()
+        _save(_MODEL_FULL_BASE)
+        app = _app(start_process=TestScheduler._starter([]))
+        # A good model: no line; the page's one read of the list, and
+        # config.check_model_pin's own
+        reads.clear()
+        body = _get(app, "/scheduler").body
+        assert "cannot be used" not in body and len(reads) == 2
+        # A good model: Start scheduler is offered, and every scheduled run
+        # trades real money at its forecasts
+        assert 'id="start-scheduler"' in body
+        # Its file gone: the red line right under the scheduler's state, and
+        # Start scheduler refused (_scheduler_blocker)
+        (config.MODELS_DIR / _PIN.file).unlink()
+        why = config.check_model_pin(_PIN)
+        line = html.escape(defaults_server._SCHEDULER_MODEL_UNUSABLE.format(
+            words=config.live_setting_text("model", _PIN), why=why))
+        assert line.endswith("Every scheduled run would stop before trading. Pick another "
+                             "model, or No under Model based trading, on the Trading tab and "
+                             "save.")
+        reads.clear()
+        body = _get(app, "/scheduler").body
+        # The page's one read; config.check_model_pin stops at the missing
+        # file before it reads the list
+        assert len(reads) == 1
+        assert ("<p><strong>The scheduler is not running.</strong></p>\n"
+                f"<p class=\"banner\">{line}</p>") in body
+        assert 'id="start-scheduler"' not in body
+        assert ("The saved model file cannot be used, so every scheduled run would stop "
+                "before trading") in html.unescape(body)
+        # Shown while a scheduler runs too
+        with _scheduler_running("2026-12-18T21:00:00Z"):
+            running = _get(app, "/scheduler").body
+        assert "The scheduler is running." in running and line in running
+        # Saved defaults with model mode off: no line, and no read of the list
+        _save(_FULL_BASE)
+        reads.clear()
+        assert "cannot be used" not in _get(app, "/scheduler").body
+        assert reads == []
+
+
 def _own(count: int, k: float) -> config.KCell:
     """
     Build a cell of a per-category k table that uses its own measured k.
@@ -6387,7 +8261,7 @@ class TestCategoryKMenu:
         page = _parse(_get(_app(), "/confirm").body)
         assert self._menu(page) == [("off", "No"), (_NEW_TABLE.digest, "Yes")]
         assert self._chosen(page) == ["off"]
-        assert page.bar_notes == []
+        assert page.bar_notes == [_NO_MODEL_NOTE]
         # Per-category k off: every other dropdown offers its grid, and the menus their names
         assert len(page.bar_select("tb-band")["options"]) == len(
             config.DEFAULTS_SERVER_SPREAD_BANDS)
@@ -6437,7 +8311,7 @@ class TestCategoryKMenu:
         page = _parse(_get(_app(), "/confirm").body)
         assert self._menu(page) == [("off", "No"), (saved.category_k.digest, "Yes")]
         assert self._chosen(page) == [saved.category_k.digest]
-        assert page.bar_notes == [defaults_server._CATEGORY_K_HELD_NOTE]
+        assert page.bar_notes == [_NO_MODEL_NOTE, defaults_server._CATEGORY_K_HELD_NOTE]
 
     def test_a_saved_table_and_a_newer_file_offer_yes_and_yes_new_table(self):
         saved = _save(_YES_SETTINGS)
@@ -6473,7 +8347,7 @@ class TestCategoryKMenu:
         assert response.status == 200
         page = _parse(response.body)
         assert self._menu(page) == [("off", "No")]
-        assert page.bar_notes == [_NO_TABLE_NOTE]
+        assert page.bar_notes == [_NO_MODEL_NOTE, _NO_TABLE_NOTE]
 
     @pytest.mark.parametrize("saved_table", [False, True], ids=["none-saved", "one-saved"])
     @pytest.mark.parametrize("held", ["{not a table", "x" * (config.K_TABLE_MAX_BYTES + 1)],
@@ -6492,7 +8366,7 @@ class TestCategoryKMenu:
         note = (f"Per-category k: {'Yes (new table)' if saved_table else 'Yes'} is not "
                 f"offered: the backtest's table file cannot be used "
                 f"({defaults_server._log_safe(str(refusal.value))}).")
-        assert page.bar_notes == [note, *(
+        assert page.bar_notes == [_NO_MODEL_NOTE, note, *(
             [defaults_server._CATEGORY_K_HELD_NOTE] if saved_table else [])]
 
     def test_a_table_too_large_for_the_saved_file_is_not_offered_and_nothing_is_written(
@@ -6514,7 +8388,8 @@ class TestCategoryKMenu:
         assert response.status == 200, response.body[:400]
         page = _parse(response.body)
         assert self._menu(page) == [("off", "No")]
-        [note] = page.bar_notes
+        [no_model, note] = page.bar_notes
+        assert no_model == _NO_MODEL_NOTE
         assert note.startswith("Per-category k: Yes is not offered: the live defaults could "
                                "not be saved with it (")
         assert f"over {limit} bytes" in note
@@ -6546,8 +8421,15 @@ class TestCategoryKMenu:
         assert page.bar_boxes("exclude_category") == [] == page.bar_boxes("exclude_tag")
         assert response.body.count(defaults_server._CATEGORY_K_NOTHING_EXCLUDED) == 2
         assert [b.get("type") for b in page.bar_buttons] == ["submit", "submit"]
-        assert page.bar_notes == [defaults_server._CATEGORY_K_HELD_NOTE]
+        assert page.bar_notes == [_NO_MODEL_NOTE, defaults_server._CATEGORY_K_HELD_NOTE]
         assert "held while per-category k is on" in defaults_server._CATEGORY_K_HELD_NOTE
+        # With no model file listed, Yes under Model based trading is not
+        # offered, so the note does not say that picking it turns per-category
+        # k off (TestModelMenus::test_picking_yes_over_a_table_turns_per_category_k_off
+        # pins the sentence while it is offered)
+        assert defaults_server._CATEGORY_K_HELD_MODEL not in response.body
+        assert defaults_server._CATEGORY_K_HELD_MODEL == (
+            "Yes under Model based trading turns per-category k off.")
 
     def test_picking_yes_sends_no_exclusion_and_opens_the_yes_page(self, tmp_path):
         # A page with per-category k off, a 0.2-0.8 band, tier floors, a sell
@@ -6592,7 +8474,7 @@ class TestCategoryKMenu:
             defaults_server._settings_query(expected))
         assert self._chosen(yes) == [_NEW_TABLE.digest]
         assert yes.bar_boxes("exclude_category") == [] == yes.bar_boxes("exclude_tag")
-        assert yes.bar_notes == [defaults_server._CATEGORY_K_HELD_NOTE]
+        assert yes.bar_notes == [_NO_MODEL_NOTE, defaults_server._CATEGORY_K_HELD_NOTE]
 
 
 class TestSave:
@@ -6939,9 +8821,11 @@ class TestSeed:
         assert config.LIVE_DEFAULTS_SEED.rebalance is True
         assert config.LIVE_DEFAULTS_SEED.min_price_move is None
         # Every field the seed sets, in the server's field order (per-category k
-        # first, off), then its note; no same-title cap, which the server
-        # refuses on a link
-        assert list(params) == ["category_k", "tier_floors", "spread_min", "spread_max", "k",
+        # first, then model mode, both off), then its note; no same-title cap,
+        # which the server refuses on a link
+        assert params["category_k"] == ["off"] and params["model"] == ["off"]
+        assert list(params) == ["category_k", "model", "tier_floors", "spread_min",
+                                "spread_max", "k",
                                 "size_cap", "rebalance", "min_price_move",
                                 "rebalance_min_days_to_maturity", "rebalance_wait_days",
                                 "sell_at", "sell_min_days", "buy_min_days_to_close", "source"]
@@ -7104,12 +8988,18 @@ class TestHelpers:
     def test_the_fields_hold_the_limit_once_and_in_the_queries_order(self):
         assert defaults_server._FIELDS.count("rebalance_min_days_to_maturity") == 1
         assert "rebalance_min_days_to_maturity" not in defaults_server._REPEATABLE
-        assert len(defaults_server._FIELDS) == 16
-        # Per-category k first, as its menu comes first in the dropdown bar;
-        # given once, and never one of the five fields a link must carry
-        assert defaults_server._FIELDS[0] == "category_k"
-        assert defaults_server._FIELDS.count("category_k") == 1
-        assert "category_k" not in defaults_server._REPEATABLE + defaults_server._REQUIRED
+        assert len(defaults_server._FIELDS) == 17
+        # Per-category k first, as its menu comes first in the dropdown bar,
+        # then model mode, the other choice of what prices a pair; each given
+        # once, and never one of the five fields a link must carry
+        assert defaults_server._FIELDS[:2] == ("category_k", "model")
+        for name in ("category_k", "model"):
+            assert defaults_server._FIELDS.count(name) == 1
+            assert name not in defaults_server._REPEATABLE + defaults_server._REQUIRED
+        # The field limit: the fifteen fields given once, the six the form
+        # adds (the model file name among them) and one to spare, plus the
+        # most names of each list
+        assert defaults_server._MAX_FIELDS == 22 + 2 * config.DEFAULTS_SERVER_MAX_FILTER_NAMES
         names = list(defaults_server._params(defaults_server._settings_query(
             replace(config.LIVE_DEFAULTS_SEED, exclude_categories=("A",), exclude_tags=("B",)),
             source=config.LIVE_DEFAULTS_SEED_SOURCE)))
@@ -10752,6 +12642,39 @@ class TestScheduler:
         page = _get(app, "/scheduler").body
         assert "Save the live defaults first" in page and 'id="start-scheduler"' not in page
         assert _post(app, self._fields(page), target="/scheduler").status == 409
+        assert calls == []
+
+    def test_saved_defaults_in_model_mode_start_a_scheduler_while_the_model_can_be_used(self):
+        # Every run the scheduler starts trades real money at the saved model's
+        # forecasts: with a usable file the button starts one, and the page
+        # names the model in the saved defaults it shows
+        pin = _write_model()
+        config.save_live_defaults(replace(config.LIVE_DEFAULTS_SEED,
+                                          **config.MODEL_FIXED_TOGGLES, model=pin), source="")
+        calls = []
+        app = _app(start_process=self._starter(calls))
+        page = _get(app, "/scheduler").body
+        assert 'id="start-scheduler"' in page and "cannot be used" not in page
+        assert html.escape(config.live_setting_text("model", pin)) in page
+        answer = _post(app, self._fields(page), target="/scheduler")
+        assert answer.status == 303 and len(calls) == 1
+
+    def test_saved_defaults_whose_model_cannot_be_used_start_no_scheduler(self):
+        # A pin no file backs: every run would exit 2 before any request, so
+        # the page offers no button and a post starts nothing
+        config.save_live_defaults(replace(config.LIVE_DEFAULTS_SEED,
+                                          **config.MODEL_FIXED_TOGGLES,
+                                          model=make_model_pin()), source="")
+        calls = []
+        app = _app(start_process=self._starter(calls))
+        page = _get(app, "/scheduler").body
+        text = " ".join(html.unescape(page).split())
+        assert ("The saved model file cannot be used, so every scheduled run would stop "
+                "before trading: pick another model, or No under Model based trading, in the "
+                "Trading tab and save") in text
+        assert 'id="start-scheduler"' not in page
+        answer = _post(app, self._fields(page), target="/scheduler")
+        assert answer.status == 409 and "Nothing was started." in html.unescape(answer.body)
         assert calls == []
 
     def test_a_scheduler_already_running_blocks_a_second(self):

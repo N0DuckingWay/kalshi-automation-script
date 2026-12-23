@@ -42,7 +42,9 @@ Purpose:
     glossary.py (the Data page, the Pairs page and the Models page render
     their own shares of the same text).
 
-    A sticky filter bar at the top of the page — Per-category k ("No":
+    A sticky filter bar at the top of the page — Model based trading and
+    Model ("Yes", on a page that can show it: a trained model's replay at
+    the size cap and rebalancing chosen, below), Per-category k ("No":
     every scenario at the one k the k select chooses; "Yes", on a page that
     can show it: the run's per-category k runs, below), Spread band, Tier
     floors, k, Size cap, Skip if closing
@@ -188,7 +190,7 @@ Purpose:
     rendered. When the sweep also carries the other choices of that menu
     (BacktestSweep.close_sweep, a lazy backtester.CloseSweep: off, 3, 7 and
     14 days but the run's own), the walk's last phase reads every scenario
-    the bar's first four selects reach — band, Tier floors, k and size cap —
+    the bar's band, Tier floors, k and size cap selects reach —
     at each of those choices, one choice at a time (_with_close,
     _walk_close_cells: each cell simulated as it is read, the "all"
     population only). A run of its own is packed as a chunk, a list equal
@@ -259,6 +261,26 @@ Purpose:
     its bar included, is kept (after a trade with no k the menus leave out
     what only the runs traded; after a failed packing they still list it,
     at 0).
+
+    Model based trading (BacktestSweep.models' cap_replays, a
+    backtester.ModelResults) is each trained model's replay at every size
+    cap and rebalancing choice, buying, adding to and selling down each pair
+    at the model's forecast that it pays. Once the walk has returned, each
+    replay's trade list is packed as a chunk (_with_models,
+    _ChunkVisitor.pack_models), priced trade by trade at its own k as
+    per-category k's runs are, and the base block names each replay's
+    chunk ("grid_model": model -> one cell per size cap of the bar ->
+    rebalancing choice -> chunk id) and what "Yes" sets the held menus to.
+    The bar's Model based trading menu offers "Yes" only where _model_why
+    finds nothing missing: the replays packed, spread band 0-1 with the
+    tier floors off, "Skip if closing within" off, the Rebalance view and
+    its "Rebalance until" choices, the replays' minimum price movement and
+    wait after a trade on their menus, and a replay at each of the bar's
+    size caps. At "Yes" the page script holds every select but the Model
+    select, the size cap, Rebalance, "Rebalance until" and the Exclude
+    menus on the replays' values, and the sections the models do not move
+    show a note. A model chunk's calibration curve plots the model's
+    forecast that a pair pays against whether it paid.
 
     Whenever the sweep holds per-category k's results, the four runs or
     not, the Per-category k Table section, after the k-hat breakdown
@@ -887,6 +909,7 @@ from .config import (
     MAX_DEADLINE_GAP_DAYS,
     MIN_PRICE_DIFF_LONG_GAP,
     MIN_PRICE_DIFF_SHORT_GAP,
+    MODEL_FIXED_TOGGLES,
     PRICE_EPSILON,
     PROJECT_ROOT,
     RISK_FREE_BILL_TERM,
@@ -1443,7 +1466,8 @@ def _median_monthly_return(equity_df: pd.DataFrame | None) -> float | None:
     return float(np.median(returns)) if returns.size else None
 
 
-def _spread_observations(trades: list[BacktestTrade]) -> list[tuple[float, int]]:
+def _spread_observations(trades: list[BacktestTrade], *,
+                         model: bool = False) -> list[tuple[float, int]]:
     """
     The time-series spread calibration's observations, one per time-series trade.
 
@@ -1457,13 +1481,43 @@ def _spread_observations(trades: list[BacktestTrade]) -> list[tuple[float, int]]
     mid spread (_entry_mid_spread) and is left out; the page is handed
     time-series trades only.
 
+    With model, the trades are a model replay's (model based trading,
+    where each pair was bought at a trained model's forecast that it pays),
+    and each observation is turned the other way round: the prediction is
+    that model's own forecast that the pair pays, p =
+    config.time_series_profit_prob(mid spread, k=the trade's own k), the
+    chance the trade was sized at (each model trade records the k its
+    forecast gave it, which prices the pair at exactly the forecast), and
+    the outcome is 1 when the pair paid (any settlement but A = NO, B = YES)
+    and 0 when it did not. A trade with no k from 0 to 1 (_sized_k) or no
+    mid spread is left out.
+
     Args:
         trades (list[BacktestTrade]): Completed trades.
+        model (bool): Keyword-only. Score a model replay's own forecasts
+            rather than the market's mid spread. False (default).
 
     Returns:
-        list[tuple[float, int]]: (mid spread, in_between) per time-series
-            trade, in list order; empty when there is none.
+        list[tuple[float, int]]: (prediction, outcome) per time-series
+            trade, in list order; empty when there is none: (mid spread,
+            in between), or with model (the model's forecast that the pair
+            pays, paid).
     """
+    if model:
+        observed = []
+        for t in trades:
+            if t.pair_type != "time_series":
+                continue
+            # The same mid spread the trade was sized at (_entry_mid_spread's
+            # quotes, in its order), and the k its model's forecast gave it
+            spread = time_series_mid_spread(t.entry_pA, t.entry_nA, t.entry_pB, t.entry_nB)
+            k = _sized_k(t)
+            if spread is None or k is None:
+                continue
+            # The chance the trade was sized at, from the one forecast rule
+            p = time_series_profit_prob(spread, k=k)
+            observed.append((p, 0 if (t.outcome_a, t.outcome_b) == ("no", "yes") else 1))
+        return observed
     # The same mid spread the backtest's Kelly gate forecast the trade at
     return [(_entry_mid_spread(t),
              1 if (t.outcome_a, t.outcome_b) == ("no", "yes") else 0)
@@ -1915,6 +1969,27 @@ def _catk_note_html(element_id: str) -> str:
     """
     return (f'<p id="{element_id}" style="font-family:sans-serif;font-size:13px;'
             'color:#616161;display:none;"></p>')
+
+
+def _model_note_html(element_id: str) -> str:
+    """
+    Render a section's one-line note for the filter bar's Model based trading "Yes", empty and hidden.
+
+    At "Yes" the bar shows a trained model's replay, each pair at the
+    model's forecast in place of k, which some sections do not use: the
+    k-hat breakdown, the Interval Discount section, the Per-category k
+    Table and the Scenario Explorer each carry one such note on a page that
+    offers "Yes", which the page script fills from the base block's text
+    ("model_notes", keyed by the section) and shows only at "Yes".
+
+    Args:
+        element_id (str): The note's id ("model-khat-note", "model-kd-note",
+            "model-catk-note" or "model-scn-note").
+
+    Returns:
+        str: An empty <p> with that id, hidden (_catk_note_html's markup).
+    """
+    return _catk_note_html(element_id)
 
 
 def _catk_single_html() -> str:
@@ -2464,7 +2539,7 @@ def _section_decomposition(
 
 # ─── Section 3: Calibration Analysis ─────────────────────────────────────────
 
-def _reliability(trades: list[BacktestTrade]) -> dict:
+def _reliability(trades: list[BacktestTrade], *, model: bool = False) -> dict:
     """
     Compute the spread-calibration figures: Brier score, log loss and the
     reliability diagram's points.
@@ -2476,8 +2551,13 @@ def _reliability(trades: list[BacktestTrade]) -> dict:
     nothing. The diagram bins the predictions into 10 equal-width probability
     bins and keeps the non-empty ones.
 
+    With model, the predictions are a model replay's own forecasts that the
+    pair pays, against whether it paid (_spread_observations' model).
+
     Args:
         trades (list[BacktestTrade]): Completed trades; may be empty.
+        model (bool): Keyword-only. Score a model replay's forecasts. False
+            (default).
 
     Returns:
         dict: "brier" and "log_loss" (_brier_score / _log_loss, None with no
@@ -2487,7 +2567,7 @@ def _reliability(trades: list[BacktestTrade]) -> dict:
             how the diagram draws each bin: "sizes" (marker px) and "texts"
             (hover).
     """
-    obs = _spread_observations(trades)
+    obs = _spread_observations(trades, model=model)
     probs = [p for p, _ in obs]
     actuals = [a for _, a in obs]
 
@@ -2526,6 +2606,14 @@ _CALIBRATION_TEXT = {
     "cal_title": "Calibration Curve (Brier={brier}, LogLoss={log_loss})",
     "cal_title_none": "Calibration Curve (no time-series trades)",
     "cal_bin": "n={n}",
+    # A model replay's diagram (model based trading): the model's own
+    # forecasts that its pairs pay, against how often they paid, and its two
+    # axes' titles; the market diagram's two axes, which the page puts back
+    "cal_title_model": ("Model calibration: the model's forecast against how often its "
+                        "pairs paid (Brier={brier}, LogLoss={log_loss})"),
+    "cal_axes_model": ["Predicted probability: the model's forecast that the pair pays",
+                       "Actual rate the pairs paid"],
+    "cal_axes": ["Predicted probability: mid spread", "Actual rate settled A = NO, B = YES"],
 }
 # The diagram's bins (10 equal-width probability bins) and how a bin's marker
 # grows with its count: never below the first number of pixels, one more for
@@ -2534,22 +2622,27 @@ _CALIBRATION_BINS = 10
 _CALIBRATION_MARKER = (6, 2)
 
 
-def _calibration_title(brier: float | None, log_loss: float | None) -> str:
+def _calibration_title(brier: float | None, log_loss: float | None, *,
+                       model: bool = False) -> str:
     """
     Title of the reliability diagram, which states the two scores.
 
     Args:
         brier (float | None): The Brier score; None with no time-series trade.
         log_loss (float | None): The log loss; None with no time-series trade.
+        model (bool): Keyword-only. The scores are a model replay's own
+            forecasts' (_spread_observations' model). False (default).
 
     Returns:
-        str: "Calibration Curve (Brier=0.1234, LogLoss=0.5678)", or
-            "Calibration Curve (no time-series trades)" when either is None.
+        str: "Calibration Curve (Brier=0.1234, LogLoss=0.5678)", with model
+            "Model calibration: the model's forecast against how often its
+            pairs paid (Brier=..., LogLoss=...)", or "Calibration Curve (no
+            time-series trades)" when either is None.
     """
     if brier is None or log_loss is None:
         return _CALIBRATION_TEXT["cal_title_none"]
-    return _CALIBRATION_TEXT["cal_title"].format(brier=_score_text(brier),
-                                                 log_loss=_score_text(log_loss))
+    template = _CALIBRATION_TEXT["cal_title_model" if model else "cal_title"]
+    return template.format(brier=_score_text(brier), log_loss=_score_text(log_loss))
 
 
 _CALIBRATION_CAPTION = (
@@ -2593,8 +2686,8 @@ def _section_calibration(trades: list[BacktestTrade]) -> str:
     ))
     fig_cal.update_layout(
         title=_calibration_title(brier, ll),
-        xaxis_title="Predicted probability: mid spread",
-        yaxis_title="Actual rate settled A = NO, B = YES",
+        xaxis_title=_CALIBRATION_TEXT["cal_axes"][0],
+        yaxis_title=_CALIBRATION_TEXT["cal_axes"][1],
         xaxis={"range": [0, 1]}, yaxis={"range": [0, 1]},
     )
 
@@ -3252,6 +3345,7 @@ def _section_interval_discount(
     kd_failed: bool = False,
     risk_free: RiskFreeRates | None = None,
     catk: bool = False,
+    model: bool = False,
 ) -> str:
     """
     Build the "Interval Discount (k) Calibration" HTML section.
@@ -3333,6 +3427,11 @@ def _section_interval_discount(
             which the page script fills and shows only at the bar's
             Per-category k "Yes", says this section still shows one k for
             every pair. False (default) adds none.
+        model (bool): Keyword-only. True on a page whose filter bar offers
+            Model based trading "Yes": a hidden note above the cards
+            ("model-kd-note", _model_note_html), which the page script fills
+            and shows only at "Yes", says model mode does not use this
+            section's k. False (default) adds none.
 
     Returns:
         str: Self-contained HTML section string.
@@ -3490,6 +3589,8 @@ def _section_interval_discount(
         + notice
         # What this section shows at Per-category k "Yes", where the bar has one
         + (_catk_note_html("catk-kd-note") if catk else "")
+        # ... and at Model based trading "Yes"
+        + (_model_note_html("model-kd-note") if model else "")
         + kpis
         + cal_table
         + _fig_html(fig, height=450, div_id="kd-equity")
@@ -4096,7 +4197,8 @@ def _khat_customdata(stat: dict | None) -> list[str]:
 
 
 def _section_khat(payload: dict | None, k_used: float | None, *,
-                  live_table: bool = False, catk: bool = False) -> str:
+                  live_table: bool = False, catk: bool = False,
+                  model: bool = False) -> str:
     """
     Build the "Empirical k̂ by Category, Tag and Spread Band" section.
 
@@ -4146,6 +4248,11 @@ def _section_khat(payload: dict | None, k_used: float | None, *,
             _catk_note_html), which the page script fills and shows only at
             the bar's Per-category k "Yes", says what this breakdown shows
             there. False (default) adds none.
+        model (bool): Keyword-only. True on a page whose filter bar offers
+            Model based trading "Yes": with the payload, a hidden note under
+            the intro ("model-khat-note", _model_note_html), which the page
+            script fills and shows only at "Yes", says model mode does not
+            use k-hat. False (default) adds none.
 
     Returns:
         str: Self-contained HTML section string.
@@ -4257,6 +4364,8 @@ def _section_khat(payload: dict | None, k_used: float | None, *,
         title + intro
         # What this breakdown shows at Per-category k "Yes"
         + (_catk_note_html("catk-khat-note") if catk else "")
+        # ... and at Model based trading "Yes"
+        + (_model_note_html("model-khat-note") if model else "")
         + group_by
         + f'<p id="khat-empty" style="{empty_style}">{html.escape(notice)}</p>'
         + f'<div id="khat-body"{body_style}>{body}</div>'
@@ -4510,7 +4619,8 @@ def _category_k_scores_html(results: CategoryKResults) -> str:
         + f"<p style='{_CATEGORY_K_NOTE}'>{html.escape(left)}</p>")
 
 
-def _section_category_k(sweep: BacktestSweep | None, *, catk_offer: bool = False) -> str:
+def _section_category_k(sweep: BacktestSweep | None, *, catk_offer: bool = False,
+                        model: bool = False) -> str:
     """
     Build the "Per-category k Table" section: the per-category k table the run built, and how its forecast scored.
 
@@ -4578,6 +4688,11 @@ def _section_category_k(sweep: BacktestSweep | None, *, catk_offer: bool = False
             Per-category k "Yes" (its base block's "catk_offer"), which
             shows the runs' results: the runs' line then says so. False
             (default) says the page does not show them.
+        model (bool): Keyword-only. True on a page whose filter bar offers
+            Model based trading "Yes": a hidden note under the title
+            ("model-catk-note", _model_note_html), which the page script
+            fills and shows only at "Yes", says model mode does not use the
+            table. False (default) adds none.
 
     Returns:
         str: The section's HTML; "" when there is no sweep or it holds no
@@ -4730,7 +4845,8 @@ def _section_category_k(sweep: BacktestSweep | None, *, catk_offer: bool = False
     offered = "" if results.runs is None else f" {html.escape(_CATEGORY_K_OFFERED)}"
     footer = (f"<p style='{_CATEGORY_K_NOTE}'>Recommendation only: live runs read "
               f"{html.escape(_LIVE_CATEGORY_K_READ)}, never this page.{offered}</p>")
-    return (_SECTION_STYLE.format(title=_CATEGORY_K_TITLE) + intro + kpis + grid
+    return (_SECTION_STYLE.format(title=_CATEGORY_K_TITLE)
+            + (_model_note_html("model-catk-note") if model else "") + intro + kpis + grid
             + f"<p style='{_CATEGORY_K_NOTE}'>{legend}</p>"
             + f"<p style='{_CATEGORY_K_NOTE}'>{facts}</p>" + outcome + footer)
 
@@ -7134,6 +7250,7 @@ def _section_scenario_explorer(
     own_cap_only: bool = False,
     risk_free: RiskFreeRates | None = None,
     catk: bool = False,
+    model: bool = False,
 ) -> str:
     """
     Build the "Scenario Explorer" HTML section.
@@ -7306,6 +7423,12 @@ def _section_scenario_explorer(
             fills and shows only at the bar's Per-category k "Yes", saying
             this section still sizes every pair at one k. False (default)
             adds none.
+        model (bool): Keyword-only. True on a page whose filter bar offers
+            Model based trading "Yes": a section that shows its scenarios
+            gains a hidden note above its banner ("model-scn-note",
+            _model_note_html), which the page script fills and shows only at
+            "Yes", saying model mode does not use this section's k. False
+            (default) adds none.
 
     Returns:
         str: Self-contained HTML section string.
@@ -7527,6 +7650,8 @@ def _section_scenario_explorer(
         + (_EXPLORER_OWN_CAP_HTML if own_cap_only else "")
         # What this section shows at Per-category k "Yes"
         + (_catk_note_html("catk-scn-note") if catk else "")
+        # ... and at Model based trading "Yes"
+        + (_model_note_html("model-scn-note") if model else "")
         + f'<div id="scn-banner">{data.banner}</div>'
         + metric_select
         + _fig_html(hfig, height=450, div_id="scn-heatmap")
@@ -8390,6 +8515,49 @@ _CATK_NOT_OFFERED = "(Yes is not offered: {why})"
 # The four headline figures' companions at "Yes": the single-k run under the
 # same rules, by the Portfolio Performance cards' keys (_performance_kpis)
 _CATK_SINGLE_FIGURES = ("total_return", "sharpe", "max_drawdown", "win_rate", "trades")
+
+# The filter bar's "Model based trading" options. "No": every scenario as the
+# other menus pick it. "Yes": a trained model's replay (BacktestSweep.models'
+# cap_replays), each pair bought, added to and sold down at the model's
+# forecast that it pays, in place of k; the "Model" select beside it picks
+# which model. "Yes" is offered only on a page that can show every value the
+# replays held fixed (_model_why); both menus are rendered shut, and the page
+# script opens them
+_MODEL_OPTION_NO = "No"
+_MODEL_OPTION_YES = "Yes"
+# The spread band model mode trades in (config.MODEL_FIXED_TOGGLES), as the
+# page's tier-floors-off band options name it: "0-1"
+_MODEL_BAND = _band_label(MODEL_FIXED_TOGGLES["spread_band"])
+# The Model select's one option on a page with no replay to pick, shut
+_MODEL_NONE_TRAINED = "none trained"
+# The menu's hover text: what "Yes" shows and which menus it holds still
+_MODEL_TITLE = (
+    "Yes shows a trained model's replay: each pair is bought, added to and sold down at the "
+    "model's forecast that it pays, in place of k. The Model menu picks the model. Model "
+    f"mode always trades spread band {_MODEL_BAND} with the tier floors off, Skip if closing "
+    "within off and no selling, and the replays kept your saved minimum price movement and "
+    "wait after a trade, so Yes holds those menus at those values and shuts k and "
+    "Per-category k; the size cap, Rebalance, Rebalance until and the exclusions stay "
+    "yours to pick. No shows the scenarios the other menus pick.")
+_MODEL_SELECT_TITLE = (
+    "Which trained model's replay Model based trading Yes shows: each was trained month by "
+    "month on the pairs settled before that month (the Models tab compares them).")
+# Why a page does not offer "Yes", by _model_why's key: the grey note beside
+# the menu (_MODEL_NOT_OFFERED) names the first that applies
+_MODEL_WHY = {
+    "not_run": "this backtest trained no model",
+    "not_replayed": "this backtest did not replay its models for this tab",
+    "unavailable": "this page could not hold the models' replays; the log says why",
+    "band": f"the Spread band menu has no {_MODEL_BAND} band",
+    "tiers": "the Tier floors menu cannot show off",
+    "close": "the Skip if closing within menu cannot show off",
+    "rebalance": "the Rebalance menu cannot show yes",
+    "maturity": "the Rebalance until menu's choices are not the replays'",
+    "move": "the minimum price movement the replays kept is not on its menu",
+    "wait": "the wait the replays kept is not on the Wait after a trade menu",
+    "caps": "a size cap on the Size cap menu has no replay",
+}
+_MODEL_NOT_OFFERED = "(Yes is not offered: {why})"
 
 # The filter bar's "Rebalance" options: the run as simulated (no), or the same
 # scenario re-simulated so that, every day, a held pair is brought back to its
@@ -9351,7 +9519,11 @@ _SYNC_BLOCKED_TEXT = {
 # 1; k and Min. days to maturity as the query spells them, which are the
 # table's words too; a per-category k table as "Yes" ("sync_catk_yes"), and
 # one an earlier backtest built, which this page cannot show, worded by
-# "sync_catk_earlier". At Per-category k "Yes" the bar's size cap shows the
+# "sync_catk_earlier"; a model file whose kind this page has no replay of,
+# or which it does not know, by "sync_model_unshown" ({field} "Model",
+# {value} the kind's name, "sync_model_names", or for a file it does not
+# know "sync_model_digest" with its fingerprint's first 8 digits). At
+# Per-category k "Yes" the bar's size cap shows the
 # cap its four runs used, so a Trading-tab cap other than theirs, which
 # live runs at Yes still cap each trade at and a save keeps, is named by
 # "sync_catk_cap" ({runs}: the runs' cap, in the same words as {value}); so,
@@ -9383,6 +9555,7 @@ _SYNC_APPLY_TEXT = {
                     "k": "k", "cap": "Size cap", "rebalance": "Rebalance",
                     "move": "Min. price movement", "until": "Rebalance until",
                     "wait": "Wait after a trade", "sell": "Sell", "days": "Min. days to maturity",
+                    "model": "Model",
                     "category": _MENU_CAT_LABEL, "tag": _MENU_TAG_LABEL},
     "sync_band_value": "{low}-{high}",
     "sync_band_none": live_setting_text("spread_band", (0.0, 1.0)),
@@ -9396,6 +9569,9 @@ _SYNC_APPLY_TEXT = {
     "sync_sell_value": "{n}% of potential profit",
     "sync_on": _REBALANCE_OPTION_YES,
     "sync_catk_yes": _CATK_OPTION_YES,
+    "sync_model_unshown": "{field} {value} (this page shows no replay of that model)",
+    "sync_model_digest": "the file whose fingerprint starts {prefix}",
+    "sync_model_names": dict(_config.MODEL_NAMES),
     "sync_off": "off",
     "sync_any": "any",
 }
@@ -9836,6 +10012,15 @@ class _GridSource:
             events already (unless a run trade records no k, when none of
             the runs is packed), so the bar lists a category or tag only
             they traded.
+        models: The models' results (a backtester.ModelResults), when the
+            sweep holds them (_with_models); None otherwise. Its cap_replays
+            (each trained model replayed at every size cap and rebalancing
+            choice, each pair bought, added to and sold down at the model's
+            forecast in place of k) are not cells either: the chunk visitor
+            packs them once the walk has returned
+            (_ChunkVisitor.pack_models), and their trades' events are in
+            events already, so the bar lists a category or tag only a model
+            traded.
     """
     bands: tuple
     ks: tuple
@@ -9872,6 +10057,7 @@ class _GridSource:
     close_attached: tuple[int, ...] = ()
     close_sweeps: dict = field(default_factory=dict)
     category_k: object | None = None
+    models: object | None = None
 
 
 def _primary_calibration(sweep: BacktestSweep | None) -> IntervalCalibration | None:
@@ -10553,6 +10739,68 @@ def _with_category_k(source: "_GridSource", sweep: BacktestSweep | None) -> "_Gr
         source.off_fallback(), **fields))
 
 
+def _with_models(source: "_GridSource", sweep: BacktestSweep | None) -> "_GridSource":
+    """
+    Attach the models' results to a grid, when the sweep holds them.
+
+    Model based trading replays a trained model over the whole run: each
+    time-series pair is bought, added to and sold down at the model's
+    forecast that it pays, in place of k. A run whose sweep holds the
+    models' results (BacktestSweep.models, a backtester.ModelResults) holds,
+    in its cap_replays, every trained model replayed at every size cap the
+    Size cap menu offers and every rebalancing choice, simulated during the
+    run (eager SweepPoints, so nothing here simulates). The walk never reads
+    them: the chunk visitor packs each replay once the walk has returned
+    (_ChunkVisitor.pack_models). Their trades' events join the grid's
+    events here, before the walk, so the bar lists a category or tag only a
+    model traded. The results are attached even without replays, so the
+    bar can say why its "Model based trading" menu offers no "Yes"
+    (_model_why). The grid's off_fallback is re-wrapped to keep them, as
+    _with_category_k keeps its runs.
+
+    Args:
+        source (_GridSource): The grid, every other family already attached.
+        sweep (BacktestSweep | None): The run's sweep, or None.
+
+    Returns:
+        _GridSource: The source itself when the sweep holds no models'
+            results; else a copy carrying them in models and, when they
+            hold replays, the replays' events.
+    """
+    results = getattr(sweep, "models", None) if sweep is not None else None
+    if results is None:
+        return source
+    replays = getattr(results, "cap_replays", None) or {}
+    # Every trade of every replay, filed as the walk files a cell's trades
+    fields = {"models": results,
+              "events": source.events | _trade_events(replays.values())}
+    attached = dataclasses.replace(source, **fields)
+    if source.off_fallback is None:
+        return attached
+    # The walk swaps in off_fallback() when a tier-floors-off cell fails: it
+    # keeps the results (and the events, so the bar's lists never move)
+    return dataclasses.replace(attached, off_fallback=lambda: dataclasses.replace(
+        source.off_fallback(), **fields))
+
+
+def _with_own_k_runs(source: "_GridSource", sweep: BacktestSweep | None) -> "_GridSource":
+    """
+    Attach the runs whose trades each carry a k of their own: per-category k's and the models'.
+
+    Both are attached last on every shape of grid, after the Sell family:
+    per-category k's four runs (_with_category_k), then the models' replays
+    (_with_models).
+
+    Args:
+        source (_GridSource): The grid, every other family already attached.
+        sweep (BacktestSweep | None): The run's sweep, or None.
+
+    Returns:
+        _GridSource: The grid with both attached where the sweep holds them.
+    """
+    return _with_models(_with_category_k(source, sweep), sweep)
+
+
 def _trade_events(points) -> frozenset:
     """
     The (event ticker, fallback category) of every trade some points hold.
@@ -10822,8 +11070,9 @@ def _grid_source(
                         close_skip=close_skip | frozenset(refused))), sweep), sweep))
                 refused.update(set(grid.close_days) - set(grid.close_attached))
                 # Then the Sell family and, last, per-category k's four runs
-                # (_with_category_k), as on every banded shape below
-                return _with_category_k(_with_sell(grid, sweep), sweep)
+                # and the models' replays (_with_own_k_runs), as on every
+                # shape below
+                return _with_own_k_runs(_with_sell(grid, sweep), sweep)
         except Exception:
             # The cap axis alone is lost, as when a cell cannot be simulated
             # in the walk: the eager points still give the bar every band and k
@@ -10831,7 +11080,7 @@ def _grid_source(
                             "the run's own cap only", exc_info=True)
             if getattr(sweep, "rebalance_sweep", None) is not None:
                 _warn_rebalance_lost_with_the_cap_sweep()
-            return _with_category_k(_with_sell(close(
+            return _with_own_k_runs(_with_sell(close(
                 _with_tier_off(_eager_source(sweep), sweep),
                 close_skip | frozenset(refused)), sweep), sweep)
         logging.warning(
@@ -10840,7 +11089,7 @@ def _grid_source(
             primary.spread_band, primary.k, capped.primary_cap)
         if getattr(sweep, "rebalance_sweep", None) is not None:
             _warn_rebalance_lost_with_the_cap_sweep()
-        return _with_category_k(_with_sell(close(_with_tier_off(_eager_source(sweep), sweep)),
+        return _with_own_k_runs(_with_sell(close(_with_tier_off(_eager_source(sweep), sweep)),
                                            sweep), sweep)
     source = _with_tier_off(_eager_source(sweep), sweep)
     # The walk's cap-axis fallback (use_cap_sweep False) never carries the
@@ -10848,8 +11097,9 @@ def _grid_source(
     # logs both the lost cap axis and the lost view. The other "Skip if closing
     # within" choices and the Sell family fit the eager grid's one cap, so
     # every shape keeps them, and per-category k's four runs, all simulated
-    # at one cap of their own, are kept by every shape
-    return _with_category_k(_with_sell(
+    # at one cap of their own, and the models' replays, simulated at every cap
+    # the menu could offer, are kept by every shape
+    return _with_own_k_runs(_with_sell(
         close(_with_rebalance(source, sweep) if use_cap_sweep else source), sweep), sweep)
 
 
@@ -13918,9 +14168,97 @@ class _ChunkVisitor:
             self._drop_since(mark)
             return None
 
+    def pack_models(self, results, axis_end: pd.Timestamp | None) -> dict | None:
+        """
+        Pack the models' replays, each trade list a chunk of its own.
+
+        Model based trading buys, adds to and sells down each time-series
+        pair at a trained model's forecast that it pays, in place of k: each
+        trade records the k that forecast gave it, so each replay's chunk is
+        priced at each trade's own k (_chunk's own_k), and its calibration
+        scores the model's own forecasts (_chunk's model). The replays
+        (results.cap_replays, keyed (kind, cap, rebalancing choice)) are not
+        cells of the grid, and the walk never reads them: generate_dashboard
+        calls this once the walk has returned, beside pack_category_k. Each
+        replay's curve is cut to the page's last day first, as the walk cuts
+        every cell's. Replays that traded equal lists share one chunk (above
+        the cap a replay shares from, every larger cap's replay is the same
+        trades).
+
+        Every trade is checked first (_category_k_unpriced, which reads any
+        runs keyed this way): a trade that records no k from 0 to 1 packs
+        none of them, with one WARNING naming the replay and the trade. A
+        replay that cannot be packed costs the replays alone, as for
+        pack_category_k: one WARNING (with the traceback), every chunk and
+        row head they packed dropped (_drop_since), and everything else
+        kept. Either way the bar's "Model based trading" menu then offers no
+        "Yes" (_model_why's "unavailable").
+
+        Args:
+            results: The grid's models (a backtester.ModelResults), or None.
+            axis_end (pd.Timestamp | None): The page's last day, where each
+                replay's curve is cut; None cuts nothing.
+
+        Returns:
+            dict | None: Each kind that has replays, in config.MODEL_KINDS
+                order -> one entry per cap of the bar (source.caps' order):
+                {rebalancing choice ("no", "maturity", "1", "7") -> chunk
+                id}, or None for a cap the replays lack (matched by exact
+                value, as per-category k's cap is). None when the visitor has
+                failed, there are no replays, a trade records no k, or a
+                replay could not be packed.
+
+        Raises:
+            _ChunkParkError: If a chunk cannot be parked (as for any chunk).
+        """
+        replays = getattr(results, "cap_replays", None) if results is not None else None
+        if self.failed or not replays:
+            return None
+        mark = (len(self.chunks), len(self.heads.items))
+        try:
+            unpriced = _category_k_unpriced(replays)
+            if unpriced is not None:
+                (kind, cap, choice), trade = unpriced
+                logging.warning(
+                    "The %s model's replay at size cap %s, %s, holds a trade that records "
+                    "no k from 0 to 1 it was sized at (the trade on %s: %r); the page "
+                    "carries none of the models' replays", _config.MODEL_NAMES[kind],
+                    _cap_option(cap), _category_k_run_label(choice), _trade_named(trade),
+                    getattr(trade, "interval_discount", None))
+                return None
+            ids: dict[str, list] = {}
+            for kind in _config.MODEL_KINDS:
+                keys = [key for key in replays if key[0] == kind]
+                if not keys:
+                    continue
+                row = []
+                for ci, cap in enumerate(self.source.caps):
+                    cell = {}
+                    for (_, at, choice) in keys:
+                        if at != cap:
+                            continue
+                        point = replays[(kind, at, choice)]
+                        # The replay's curve ends on the page's last day,
+                        # as every cell's does
+                        cut = _cut_to_axis({None: {_ALL_VIEW: point}},
+                                           axis_end)[None][_ALL_VIEW]
+                        cell[choice] = self._chunk(
+                            0, 0, None, cut.trades, cut.equity_df, False,
+                            phase=f"model_{kind}_{ci}_{choice}", own_k=True, model=True)
+                    row.append(cell or None)
+                ids[kind] = row
+            return ids
+        except Exception:
+            # The replays alone are lost; every other chunk, grid and label
+            # is kept. A _ChunkParkError is no Exception: it stops the build
+            logging.warning("The models' replays could not be packed; the page carries "
+                            "none of them", exc_info=True)
+            self._drop_since(mark)
+            return None
+
     def _chunk(self, bi: int, ki: int, k: float | None, listed: list,
                curve: pd.DataFrame, primary: bool, *, phase: str = "on",
-               own_k: bool = False) -> int:
+               own_k: bool = False, model: bool = False) -> int:
         """
         The id of the chunk holding one list priced at k, packing it if new.
 
@@ -13944,18 +14282,27 @@ class _ChunkVisitor:
                 (_list_payload's own_k). Its key is set apart from every
                 single-k list's, so it never shares a chunk with one, even
                 when the trades are equal. False (default).
+            model (bool): Keyword-only. The list is a model replay
+                (pack_models; with own_k): its calibration scores the
+                model's own forecasts (_list_payload's model), so its key is
+                set apart from every other list's, own-k lists' included.
+                False (default).
 
         Returns:
             int: The chunk id — an existing one when an equal list at an
-                equal k (or, with own_k, an equal list priced at its own k)
-                was packed before.
+                equal k (or, with own_k, an equal list priced at its own k,
+                or with model an equal model replay) was packed before.
 
         Raises:
             _ChunkParkError: If the chunk cannot be parked (it passes every
                 handler of Exception on the walk's way out).
         """
         key = self._key(bi, ki, k, listed, phase=phase)
-        if own_k:
+        if model:
+            # A model replay's calibration is the model's: never another
+            # list's chunk, per-category k's runs' included
+            key = f"model {key}"
+        elif own_k:
             # Priced trade by trade, not at one k: never one single-k list's
             # chunk (whose keys are bare hex digests)
             key = f"own k {key}"
@@ -13965,7 +14312,7 @@ class _ChunkVisitor:
                                 self.initial_balance, self.series_categories, k,
                                 self.cat_index, self.sub_index, strings, heads=self.heads,
                                 risk_free=self.risk_free, mix_gaps=self.mix_gaps,
-                                own_k=own_k)
+                                own_k=own_k, model=model)
             cid = len(self.chunks)
             element_id = f"dash-chunk-{cid}"
             element = _packed_json_script(element_id, {"list": lst, "strings": strings.items})
@@ -15674,6 +16021,7 @@ def _view_payload(
     *,
     risk_free: RiskFreeRates | None = None,
     atom: tuple[list[int], list[int]] | None = None,
+    model: bool = False,
 ) -> dict:
     """
     Compute everything the filtered sections show for one selection of trades.
@@ -15712,6 +16060,10 @@ def _view_payload(
             axis, -1 for a date not on it. The view then carries the extra
             parts below. None (default) for every other view, which carries
             none.
+        model (bool): Keyword-only. The trades are a model replay's (model
+            based trading): "cal" scores the model's own forecasts
+            (_reliability's model) and carries its axes' titles ("axes").
+            False (default).
 
     Returns:
         dict: "n", "idx", "kpi" (card key -> formatted value), the sparse
@@ -15772,12 +16124,16 @@ def _view_payload(
     grouped = _category_groups(df)
     view["table"] = strings.add(_category_table(df, grouped=grouped))
 
-    rel = _reliability(sel)
+    # A model replay's diagram scores the model's own forecasts
+    rel = _reliability(sel, model=model)
     view["cal"] = {
         "brier": _score_text(rel["brier"]), "log_loss": _score_text(rel["log_loss"]),
-        "title": _calibration_title(rel["brier"], rel["log_loss"]),
+        "title": _calibration_title(rel["brier"], rel["log_loss"], model=model),
         "x": [float(v) for v in rel["mean_pred"]], "y": [float(v) for v in rel["mean_act"]],
         "size": rel["sizes"], "text": rel["texts"],
+        # A model replay's axes say what its points are (every other view
+        # keeps the section's own axes and ships none)
+        **({"axes": list(_CALIBRATION_TEXT["cal_axes_model"])} if model else {}),
     }
     best, worst = _best_and_worst(sel)
     view["best"] = [row_of(t, "best") for t in best]
@@ -15945,6 +16301,7 @@ def _list_payload(
     risk_free: RiskFreeRates | None = None,
     mix_gaps: list | None = None,
     own_k: bool = False,
+    model: bool = False,
 ) -> dict:
     """
     Compute one distinct trade list's per-trade arrays and every view of it.
@@ -16000,6 +16357,11 @@ def _list_payload(
             carries each trade's k ("trade_k") and its best and worst rows
             name it (_trade_row_head's own_k). False (default) prices every
             trade at k and adds neither.
+        model (bool): Keyword-only. The list is a model replay's (model
+            based trading; with own_k): every view's calibration and the
+            mix arrays' "cp" score the model's own forecasts
+            (_spread_observations' model), and the list carries "model":
+            True. False (default) adds nothing.
 
     Returns:
         dict: Per-trade arrays "ret" (return in percent), "slip", "hold",
@@ -16055,7 +16417,7 @@ def _list_payload(
 
     # What the page's script needs, trade by trade, to work out a mix of
     # categories and tags itself (_FILTER_JS's mixView)
-    mix = _mix_trade_arrays(trades, axis)
+    mix = _mix_trade_arrays(trades, axis, model=model)
     views = {}
     for key, idx in groups.items():
         sel = [trades[i] for i in idx]
@@ -16069,7 +16431,7 @@ def _list_payload(
                 if key in tag_keys else None)
         views[key] = _view_payload(sel, idx, curve, axis, initial_balance,
                                    series_categories, kelly_x, row_of, strings,
-                                   risk_free=risk_free, atom=atom)
+                                   risk_free=risk_free, atom=atom, model=model)
     # A mix needs every tag's curve and every figure below to be a number:
     # when one is missing, no tag of this list is offered for mixing
     whole = (all(_is_finite(v) for name in _MIX_FINITE_ARRAYS for v in mix[name])
@@ -16103,6 +16465,9 @@ def _list_payload(
         # Each trade's own k, only in a list of per-category k's runs (no one
         # k prices its scatter); every other list's payload is unchanged
         **({"trade_k": [_sized_k(t) for t in trades]} if own_k else {}),
+        # A model replay's list: its calibration scores the model's own
+        # forecasts, which the page's mixes then title as Python does
+        **({"model": True} if model else {}),
         **mix,
         "views": views,
     }
@@ -16238,7 +16603,8 @@ def _is_finite(value) -> bool:
         return False
 
 
-def _mix_trade_arrays(trades: list[BacktestTrade], axis: pd.DatetimeIndex) -> dict:
+def _mix_trade_arrays(trades: list[BacktestTrade], axis: pd.DatetimeIndex, *,
+                      model: bool = False) -> dict:
     """
     One trade list's per-trade figures the page needs to work out a mix itself.
 
@@ -16250,6 +16616,8 @@ def _mix_trade_arrays(trades: list[BacktestTrade], axis: pd.DatetimeIndex) -> di
     Args:
         trades (list[BacktestTrade]): The list's trades, in order.
         axis (pd.DatetimeIndex): The page's shared date axis.
+        model (bool): Keyword-only. The list is a model replay's. False
+            (default).
 
     Returns:
         dict: One entry per trade in each of "pf" (profit in dollars), "pr"
@@ -16264,7 +16632,10 @@ def _mix_trade_arrays(trades: list[BacktestTrade], axis: pd.DatetimeIndex) -> di
             _PRICE_BUCKET_LABELS, -1 for none: _decomposition_aggregates'
             buckets), and "cp" / "ca" (a time-series trade's
             spread-calibration prediction and outcome, _spread_observations;
-            None for any other trade).
+            None for any other trade). With model (a model replay's trades),
+            "cp" / "ca" are the model's own forecast that the pair pays and
+            whether it paid (_spread_observations' model), None for a trade
+            with no k or mid spread.
     """
     row_of_day = {d.toordinal(): i for i, d in enumerate(axis.date)}
     # The same right-closed buckets _decomposition_aggregates cuts entry_pA into
@@ -16272,7 +16643,7 @@ def _mix_trade_arrays(trades: list[BacktestTrade], axis: pd.DatetimeIndex) -> di
                       bins=_PRICE_BUCKET_BINS, labels=_PRICE_BUCKET_LABELS).cat.codes.tolist()
                if trades else [])
     # One observation for a time-series trade, none for any other
-    observed = [_spread_observations([t]) for t in trades]
+    observed = [_spread_observations([t], model=model) for t in trades]
     return {
         "pf": [t.profit for t in trades],
         "pr": [t.profit_ratio for t in trades],
@@ -16560,6 +16931,207 @@ def _catk_text(source: _GridSource, own_close) -> dict:
     }
 
 
+def _model_move_place(source: _GridSource, *, move_view: bool) -> int | None:
+    """
+    Find the minimum price movement the models' replays kept on the Min. price movement menu.
+
+    Args:
+        source (_GridSource): The grid walked: its models (the models'
+            results, None without them) and the minimums its Rebalance view
+            covers (moves).
+        move_view (bool): Keyword-only. Whether the page shows those minimums.
+
+    Returns:
+        int | None: The menu's value for the replays' minimum: 0 for no
+            minimum ("any", on every page with the Rebalance view), else its
+            place among the menu's minimums plus one (matched within
+            config.PRICE_EPSILON); None without replays, or when the menu has
+            no such choice.
+    """
+    held = getattr(source.models, "held_rebalance", None) if source.models is not None else None
+    if held is None:
+        return None
+    move = held[0]
+    if move is None:
+        return 0
+    moves = list(source.moves) if move_view else []
+    return next((i + 1 for i, value in enumerate(moves)
+                 if abs(value - move) <= PRICE_EPSILON), None)
+
+
+def _model_wait_place(source: _GridSource, *, wait_view: bool) -> int | None:
+    """
+    Find the wait after a trade the models' replays kept on the Wait after a trade menu.
+
+    The same rule as per-category k's runs' wait (_catk_wait_place).
+
+    Args:
+        source (_GridSource): The grid walked: its models and the other
+            waits it carries (wait_days).
+        wait_view (bool): Keyword-only. Whether the page shows those other waits.
+
+    Returns:
+        int | None: The menu's value for the replays' wait: 0 for the run's
+            own wait (backtester.REBALANCE_MIN_DAYS_SINCE_TRADE, on every
+            page), else its place among the other waits plus one; None
+            without replays, or when the menu has no such choice.
+    """
+    held = getattr(source.models, "held_rebalance", None) if source.models is not None else None
+    if held is None:
+        return None
+    days = held[1]
+    if days == _backtester.REBALANCE_MIN_DAYS_SINCE_TRADE:
+        return 0
+    others = list(source.wait_days) if wait_view else []
+    return others.index(days) + 1 if days in others else None
+
+
+def _model_why(source: _GridSource, ids: dict | None, band_index: int | None, *,
+               off_view: bool, close_off: list | None, own_close, rebalance_view: bool,
+               maturity_view: bool, move_place: int | None,
+               wait_place: int | None) -> str | None:
+    """
+    Decide whether the filter bar's "Model based trading" menu offers "Yes", and if not, why.
+
+    "Yes" shows a trained model's replay, which held the spread band, the
+    tier floors, "Skip if closing within" and selling at model mode's fixed
+    values (config.MODEL_FIXED_TOGGLES) and the minimum price movement and
+    the wait after a trade at the saved values (ModelResults.held_rebalance),
+    and differs from the other replays only by its size cap and Rebalance
+    choice. The bar sets the held values at "Yes", so it is offered only on
+    a page that can show every one of them and can pick a replay at every
+    size cap and every Rebalance and Rebalance until choice. Unlike
+    per-category k's runs the size cap is not held: there is a replay at
+    every cap of the menu.
+
+    Args:
+        source (_GridSource): The grid walked: its models (None without
+            them), caps, maturity_days and close choices.
+        ids (dict | None): The replays' chunk ids (_ChunkVisitor.pack_models);
+            None when none was packed.
+        band_index (int | None): The index of model mode's spread band among
+            the bar's bands; None when the bar offers no such band.
+        off_view (bool): Keyword-only. Whether the page has the tier-floors-off view.
+        close_off (list | None): Keyword-only. The other "Skip if closing
+            within" choices' tier-floors-off grids, or None (_catk_own_close_off).
+        own_close: Keyword-only. The run's own "Skip if closing within"
+            choice as the sweep recorded it (_catk_own_close_off).
+        rebalance_view (bool): Keyword-only. Whether the page shows the
+            Rebalance choices.
+        maturity_view (bool): Keyword-only. Whether the page shows the
+            "Rebalance until" choices.
+        move_place (int | None): Keyword-only. The replays' minimum price
+            movement as its select's value (_model_move_place); None when
+            that menu has no such choice.
+        wait_place (int | None): Keyword-only. The replays' wait after a trade
+            as its select's value (_model_wait_place); None when that menu
+            has no such choice.
+
+    Returns:
+        str | None: None when "Yes" is offered; else the first reason that
+            applies, a key of _MODEL_WHY: "not_run" (no models' results, or
+            no trained model), "not_replayed" (results without replays),
+            "unavailable" (the replays could not be packed), "band", "tiers",
+            "close", "rebalance", "maturity" (no "Rebalance until" choices,
+            or Rebalance no, until maturity or one of the menu's choices
+            with no replay), "move", "wait", then "caps" (a cap of the menu
+            with no replay of some model, or a replay missing at some cap).
+    """
+    results = source.models
+    if results is None or not getattr(results, "final_models", ()):
+        return "not_run"
+    if getattr(results, "cap_replays", None) is None:
+        return "not_replayed"
+    if ids is None:
+        return "unavailable"
+    if band_index is None:
+        return "band"
+    if not off_view:
+        return "tiers"
+    if not _catk_own_close_off(source, close_off, own_close):
+        return "close"
+    if not rebalance_view:
+        return "rebalance"
+    # Every choice the two menus can pick names a replay, keyed as the replays are
+    wanted = {"no", "maturity", *(str(days) for days in source.maturity_days)}
+    if not maturity_view or not all(cell is None or wanted <= set(cell)
+                                    for row in ids.values() for cell in row):
+        return "maturity"
+    if move_place is None:
+        return "move"
+    if wait_place is None:
+        return "wait"
+    if not ids or any(cell is None for row in ids.values() for cell in row):
+        return "caps"
+    return None
+
+
+def _model_text(source: _GridSource) -> dict:
+    """
+    The words the page script needs for the filter bar's two model menus.
+
+    _filter_payload merges them into the base block's "text" on a page whose
+    grid carries the models' results (source.models), whether or not the
+    page offers "Yes"; a page without them gains none of them (its menus
+    offer "No" alone and the "none trained" placeholder, and its grey note
+    is rendered by Python).
+
+    Args:
+        source (_GridSource): The grid walked: its maturity_days.
+
+    Returns:
+        dict: "model_why" (_MODEL_WHY: each reason "Yes" is not offered, by
+            key), "model_not_offered" (the grey note's template, {why}),
+            "model_scenario" (the summary line's scenario phrase at "Yes":
+            {model} the model's name, {cap} the cap's words, {rebalance} the
+            Rebalance choice's words), "model_rebalance" (rebalancing choice
+            key -> its words: "Rebalance no", "Rebalance yes until 7 days
+            before maturity"), "model_from" (the note on the months before
+            the models trade, {month}), "model_held" (the grey note beside
+            the menus the replays held at the saved values),
+            "model_saved_note" (the grey note on what the bar tells the
+            Trading tab at "Yes"), "model_proposal" (the red note's item for
+            each setting of a Trading tab proposal the bar holds at "Yes":
+            {field} the setting's name, {value} the proposal's value),
+            "model_close" (the name of "Skip if closing within" in those
+            items) and "model_notes" (the section notes at "Yes", by section:
+            "khat", "kd", "catk" and "explorer").
+    """
+    days = {str(d) for d in (*_config.REBALANCE_MATURITY_DAYS, *source.maturity_days) if d}
+    keys = ("no", "maturity", *sorted(days, key=int))
+    unused = ("Not used in model mode: {what} describes one k for every pair, and the model "
+              "prices each pair itself.")
+    return {
+        "model_why": dict(_MODEL_WHY),
+        "model_not_offered": _MODEL_NOT_OFFERED,
+        "model_scenario": ("{model}, model based trading (each pair at the model's "
+                           "forecast), {cap}, {rebalance}"),
+        # The same words per-category k's runs use for each Rebalance choice
+        "model_rebalance": {key: _category_k_runs_text((key,)) for key in keys},
+        "model_from": ("This model trades from {month}: before then its account value stays "
+                       "flat, so Sharpe and Sortino count those flat months. The Models tab's "
+                       "From menu gives figures over the months it traded."),
+        "model_held": ("(Min. price movement and Wait after a trade held at your saved "
+                       "values in model mode)"),
+        "model_saved_note": ("While Model based trading is Yes, this bar proposes model mode "
+                             "on the Trading tab with the model shown (the Trading tab's own "
+                             "file of that kind, else this backtest's), your size cap, "
+                             "Rebalance, Rebalance until and exclusions; k, Min. price "
+                             "movement and Wait after a trade stay as the Trading tab has "
+                             "them."),
+        "model_proposal": ("{field} {value} (live runs use the Trading tab's; this page's "
+                           "model figures hold the value saved when the backtest ran)"),
+        "model_close": _CLOSE_LABEL,
+        "model_notes": {
+            "khat": unused.format(what="k̂ (the k the settled pairs point to)"),
+            "kd": unused.format(what="The interval discount k"),
+            "catk": ("Not used in model mode: per-category k picks a k for each category, "
+                     "and the model prices each pair itself."),
+            "explorer": unused.format(what="The scenario explorer"),
+        },
+    }
+
+
 def _filter_payload(
     source: _GridSource,
     chunks: _ChunkVisitor,
@@ -16584,6 +17156,7 @@ def _filter_payload(
     close_state: str | None = None,
     category_k: dict | None = None,
     own_close=None,
+    models: dict | None = None,
 ) -> dict:
     """
     Build the base data block the page's filter bar and script read on load.
@@ -16614,7 +17187,10 @@ def _filter_payload(
     the digest of the all-time table, which each run's points name; the
     bar's Per-category k menu shows the runs at "Yes" where the page offers
     it ("catk_offer", _catk_why: a page that can show every value the runs
-    held fixed).
+    held fixed). When the chunk visitor packed the models' replays (models
+    not None), which replay is in which chunk; the bar's "Model based
+    trading" menu shows them at "Yes" where the page offers it
+    ("model_offer", _model_why), its "Model" select picking the model.
     The lists themselves are the chunks, each packed on its own: the script
     inflates one only when a reader chooses that scenario, and only the
     first (the page's own run) is in the page, the others being files
@@ -16711,8 +17287,14 @@ def _filter_payload(
             whole days when on, False when off), read where the close family
             is not attached (source.close_own None): it decides whether the
             bar can show the choice off for Per-category k "Yes" and names
-            the choice in the sections' notes at "Yes" (_catk_text). None
-            (default): not recorded.
+            the choice in the sections' notes at "Yes" (_catk_text), and
+            whether the bar can show it off for Model based trading "Yes"
+            (_model_why). None (default): not recorded.
+        models (dict | None): Keyword-only. The models' replays' chunk ids
+            (_ChunkVisitor.pack_models: kind -> per cap of the bar ->
+            {rebalancing choice -> chunk id}, or None for a cap with no
+            replay); None (default) when the visitor packed none, and the
+            block then has no "grid_model".
 
     Returns:
         dict: "dates" (the shared axis, ISO dates), "bands" ([{label,
@@ -16851,7 +17433,21 @@ def _filter_payload(
             does, else the first reason it does not, a key of the text's
             "catk_why") and "catk_band" (the index in "bands" of the runs'
             spread band, 0-1, matched by exact value; null when the bar
-            offers no such band); and the Sell view's:
+            offers no such band); then the two model menus' keys:
+            "grid_model" (only when models is not None: models as given),
+            "model_offer" (whether the bar's Model based trading menu offers
+            "Yes", _model_why), "model_why" (null when it does, else the
+            first reason it does not, a key of the text's "model_why"),
+            "model_move" and "model_wait" (the Min. price movement and Wait
+            after a trade selects' values, as text, for the minimum and wait
+            the replays kept: _model_move_place, _model_wait_place; null
+            when the menu has no such choice or there are no replays),
+            "model_band" (the index in "bands" of model mode's spread band,
+            0-1, matched by exact value; null when the bar offers no such
+            band), "model_kinds" (the kinds the Model select offers: each
+            kind with replays, in config.MODEL_KINDS order) and "model_first"
+            (the first month the models trade, as "January 2026", or null);
+            and the Sell view's:
             "sell_blocks" (null without the view, else [Tier floors 0 on / 1
             off][band] -> the number i of the packed block "dash-sell-<i>"
             holding that band's chunk ids ([k][cap] -> one id per sell level
@@ -16922,6 +17518,19 @@ def _filter_payload(
                          close_off=close_off, own_close=own_close,
                          rebalance_view=rebalance_view, maturity_view=maturity_view,
                          wait_place=catk_wait)
+    # The same for the models' replays: model mode's spread band among the
+    # bar's, the minimum and wait the replays kept on their menus, and
+    # whether the bar's Model based trading menu offers "Yes" (None) or why not
+    model_band = next((i for i, band in enumerate(source.bands)
+                       if band == MODEL_FIXED_TOGGLES["spread_band"]), None)
+    model_move = _model_move_place(source, move_view=move_view)
+    model_wait = _model_wait_place(source, wait_view=wait_view)
+    model_why = _model_why(source, models, model_band, off_view=off_view, close_off=close_off,
+                           own_close=own_close, rebalance_view=rebalance_view,
+                           maturity_view=maturity_view, move_place=model_move,
+                           wait_place=model_wait)
+    replayed = getattr(source.models, "cap_replays", None) or {}
+    first_month = getattr(source.models, "first_month", None)
     # Per band, its k-hat population broken down like its trades
     # (_khat_band) — each group with its k-hat − k, Brier score and log loss
     # at every k of the bar, for the performance section's cards
@@ -16985,6 +17594,9 @@ def _filter_payload(
                  # The Per-category k menu's words, on a page whose grid
                  # carries the runs (packed or not)
                  **({} if source.category_k is None else _catk_text(source, own_close)),
+                 # The two model menus' words, on a page whose grid carries
+                 # the models' results (replayed, packed or not)
+                 **({} if source.models is None else _model_text(source)),
                  "unfiltered": " " + _bar_reach(kd is not None, explorer,
                                                 explorer_caps=explorer_caps,
                                                 explorer_tiers=explorer_tiers)
@@ -17107,6 +17719,25 @@ def _filter_payload(
         "catk_offer": catk_why is None,
         "catk_why": catk_why,
         "catk_band": catk_band,
+        # The models' replays, only when the visitor packed them: each
+        # model's chunk per cap of the bar and rebalancing choice, and the
+        # model files the bar proposes and recognises (_model_files)
+        **({} if models is None else {"grid_model": models,
+                                      **_model_files(source.models)}),
+        # Whether the bar's Model based trading menu offers "Yes", the first
+        # reason it does not (a key of the text's "model_why"), the values
+        # it holds the Min. price movement, Wait after a trade and Spread band
+        # menus at, the models the Model select offers and the first month
+        # they trade
+        "model_offer": model_why is None,
+        "model_why": model_why,
+        "model_move": None if model_move is None else str(model_move),
+        "model_wait": None if model_wait is None else str(model_wait),
+        "model_band": model_band,
+        "model_kinds": [kind for kind in _config.MODEL_KINDS
+                        if any(key[0] == kind for key in replayed)],
+        "model_first": (None if first_month is None
+                        else f"{first_month:%B} {first_month.year}"),
         # The Sell view: which packed block holds each band's chunk ids
         # (null without the view), the levels' and minimums' names, and why a
         # page has none
@@ -17428,11 +18059,71 @@ def _menu_html(menu_id: str, all_label: str, rows: list[str], *, button: str,
         f'{boxes}</div></details>')
 
 
-def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> str:
+def _model_files(results) -> dict:
     """
-    Render the sticky filter bar: twelve <select>s, two check-box menus, its notes and a summary line.
+    The model files the filter bar proposes and recognises, by fingerprint.
 
-    First, Per-category k, in the Trading tab's place and words: "No"
+    At Model based trading "Yes" the bar proposes on the Trading tab the
+    file of the kind its Model select shows: the Trading tab's own model
+    when that file is of the kind, else the file of that kind the replays
+    on this page come from, the training run's final model
+    (ModelResults.final_models). To tell a Trading tab file's kind, the bar
+    looks its fingerprint up among those files and every file the models
+    folder's list names when the page is built (config.read_model_manifest,
+    which never raises: a missing or damaged list names none).
+
+    Args:
+        results: The backtest's ModelResults (final_models: (kind, file,
+            digest, trained_at, data_through) per trained kind), or None.
+
+    Returns:
+        dict: "model_digest" (kind -> the fingerprint of its final model
+            file, 64 hex digits) and "model_known" (fingerprint -> kind, the
+            final files' and the list's; a fingerprint two files of
+            different kinds share is left out, since its kind cannot be
+            told).
+    """
+    finals = tuple(getattr(results, "final_models", ()) or ())
+    digest = {entry[0]: entry[2] for entry in finals}
+    known: dict = {}
+    clash: set = set()
+    pairs = [(entry[2], entry[0]) for entry in finals]
+    pairs += [(entry.digest, entry.kind) for entry in _config.read_model_manifest()]
+    for fingerprint, kind in pairs:
+        if known.get(fingerprint, kind) != kind:
+            clash.add(fingerprint)
+        known[fingerprint] = kind
+    return {"model_digest": digest,
+            "model_known": {f: k for f, k in sorted(known.items()) if f not in clash}}
+
+
+def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None,
+                     model_saved: str | None = None) -> str:
+    """
+    Render the sticky filter bar: fourteen <select>s, two check-box menus, its notes and a summary line.
+
+    Sixteen controls in all. First, Model based trading: "No"
+    (_MODEL_OPTION_NO, value "no", selected: every scenario as the other
+    menus pick it) and, on a page whose payload offers it ("model_offer",
+    _model_why), "Yes" (_MODEL_OPTION_YES, value "yes": a trained model's
+    replay, each pair at the model's forecast in place of k), its title
+    saying what "Yes" shows and holds (_MODEL_TITLE); a page that does not
+    offer "Yes" puts a grey note beside it (flt-modelon-note) naming the
+    first reason ("model_why": _MODEL_WHY's words in _MODEL_NOT_OFFERED).
+    Then Model, one option per kind the payload's "model_kinds" names
+    (value the kind, text config.MODEL_NAMES'), in that order, the saved
+    settings' model kind (model_saved) selected when it is one of them,
+    else the first; with none, one disabled "none trained" option
+    (_MODEL_NONE_TRAINED), and the script never opens it. A page that
+    offers "Yes" also carries two hidden grey notes the script shows at
+    "Yes": flt-model-held-note after Wait after a trade (the text's
+    "model_held": the minimum price movement and wait are held at the saved
+    values), flt-model-sync-note after the sync notes (the text's
+    "model_saved_note": what the bar tells the Trading tab at "Yes") and,
+    when the payload names the models' first month ("model_first"),
+    flt-model-from-note after the Model select (the text's "model_from":
+    before that month the models' account values stay flat).
+    Then Per-category k, in the Trading tab's place and words: "No"
     (_CATK_OPTION_NO, value "off", selected: every scenario sized at the
     one k the k select chooses) and, on a page whose payload offers it
     ("catk_offer", _catk_why), "Yes" (_CATK_OPTION_YES, value "yes":
@@ -17559,6 +18250,10 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
             choice as the run recorded it (BacktestSweep.buy_min_days_to_close:
             whole days when on, False when off, None when not recorded), for
             a page whose payload names none ("close_own" absent or null).
+        model_saved (str | None): Keyword-only. The model kind the saved live
+            settings trade in model mode (ModelResults.saved_model_kind),
+            which the Model select opens on when it offers that kind; None
+            (default) opens it on its first kind.
             None (default) reads "not recorded".
 
     Returns:
@@ -17776,6 +18471,42 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
     catk_note = ("" if catk_offer else
                  '&nbsp;<span id="flt-catk-note" style="color:#9E9E9E; font-size:13px;">'
                  f"{html.escape(_CATK_NOT_OFFERED.format(why=catk_why))}</span>")
+    # Model based trading: "No" (selected), and "Yes" where the payload
+    # offers it; else a grey note naming the first reason it does not
+    model_offer = payload.get("model_offer") is True
+    modelon_opts = (f'<option value="no" selected>{html.escape(_MODEL_OPTION_NO)}</option>'
+                    + (f'<option value="yes">{html.escape(_MODEL_OPTION_YES)}</option>'
+                       if model_offer else ""))
+    model_why = _MODEL_WHY.get(payload.get("model_why"), _MODEL_WHY["not_run"])
+    modelon_note = ("" if model_offer else
+                    '&nbsp;<span id="flt-modelon-note" style="color:#9E9E9E; font-size:13px;">'
+                    f"{html.escape(_MODEL_NOT_OFFERED.format(why=model_why))}</span>")
+    # Model: each model with replays, the saved settings' model selected when
+    # it is one of them; one disabled placeholder on a page with none
+    kinds = list(payload.get("model_kinds") or [])
+    chosen = model_saved if model_saved in kinds else (kinds[0] if kinds else None)
+    model_opts = ("".join(
+        f'<option value="{html.escape(kind)}"{" selected" if kind == chosen else ""}>'
+        f'{html.escape(_config.MODEL_NAMES[kind])}</option>' for kind in kinds)
+        or f'<option value="" disabled selected>{html.escape(_MODEL_NONE_TRAINED)}</option>')
+    # Hidden until "Yes": the menus held at the saved values, and what the
+    # bar tells the Trading tab at "Yes"
+    model_held_note = ("" if not model_offer else
+                       '&nbsp;<span id="flt-model-held-note" style="color:#9E9E9E; '
+                       'font-size:13px; display:none;">'
+                       f'{html.escape(payload["text"]["model_held"])}</span>')
+    # Hidden until "Yes": the first month the models trade, and why their
+    # Sharpe and Sortino count the flat months before it
+    first = payload.get("model_first")
+    model_from_note = ("" if not model_offer or first is None else
+                       '&nbsp;<span id="flt-model-from-note" style="color:#9E9E9E; '
+                       'font-size:13px; display:none;">'
+                       f'{html.escape(payload["text"]["model_from"].format(month=first))}'
+                       '</span>')
+    model_sync_note = ("" if not model_offer else
+                       '&nbsp;<span id="flt-model-sync-note" style="color:#9E9E9E; '
+                       'font-size:13px; display:none;">'
+                       f'{html.escape(payload["text"]["model_saved_note"])}</span>')
     summary = html.escape(_filter_summary_text(
         payload["text"], scenario, True, None, count(_ALL_VIEW), count(_ALL_VIEW)))
     return (
@@ -17784,6 +18515,14 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
         ' font-size:14px;">'
         # The two check-box menus' styling
         f'{_MENU_STYLE}'
+        # Model based trading: "No", and "Yes" where this page can show the
+        # models' replays; then which model
+        f'<label>Model based trading: <select id="flt-modelon" disabled autocomplete="off" '
+        f'title="{html.escape(_MODEL_TITLE)}">{modelon_opts}</select></label>'
+        f'{modelon_note}&nbsp;&nbsp;'
+        f'<label>Model: <select id="flt-model" disabled autocomplete="off" '
+        f'title="{html.escape(_MODEL_SELECT_TITLE)}">{model_opts}</select></label>'
+        f'{model_from_note}&nbsp;&nbsp;'
         # Per-category k: "No", and "Yes" where this page can show its runs
         f'<label>Per-category k: <select id="flt-catk" disabled autocomplete="off" '
         f'title="{html.escape(_CATK_TITLE)}">{catk_opts}</select></label>'
@@ -17806,7 +18545,8 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
         f'<label>Rebalance until: <select id="flt-until" disabled autocomplete="off" '
         f'title="{until_title}">{until_opts}</select></label>{until_note}&nbsp;&nbsp;'
         f'<label>Wait after a trade: <select id="flt-wait" disabled autocomplete="off" '
-        f'title="{wait_title}">{wait_opts}</select></label>{wait_note}&nbsp;&nbsp;'
+        f'title="{wait_title}">{wait_opts}</select></label>{wait_note}{model_held_note}'
+        '&nbsp;&nbsp;'
         f'<label>Sell: <select id="flt-sell" disabled autocomplete="off" '
         f'title="{sell_title}">{sell_opts}</select></label>{sell_note}&nbsp;&nbsp;'
         f'<label>Min. days to maturity: <select id="flt-days" disabled autocomplete="off" '
@@ -17814,7 +18554,7 @@ def _filter_bar_html(payload: dict, primary_views: dict, *, own_close=None) -> s
         # Not inside a <label>, which would hand a click on the menu to its
         # first box
         f'<span>{html.escape(_MENU_CAT_LABEL)}: </span>{cat_menu}&nbsp;&nbsp;'
-        f'<span>{html.escape(_MENU_TAG_LABEL)}: </span>{tag_menu}{sync_note}'
+        f'<span>{html.escape(_MENU_TAG_LABEL)}: </span>{tag_menu}{sync_note}{model_sync_note}'
         # Filled by the script, in Python's words, only on a page shown in the
         # live dashboard: why the Trading tab is not following the bar, or
         # what of its proposal the bar cannot show
@@ -18235,6 +18975,14 @@ _FILTER_JS = r"""
   // D.grid_catk). Open only on a page that offers Yes (D.catk_offer); a page
   // built without the menu has none, and reads as No throughout
   var catkSel = document.getElementById('flt-catk');
+  // "Model based trading": the scenarios the other selects pick ("no"), or
+  // a trained model's replay, each pair at the model's forecast in place of
+  // k ("yes", D.grid_model), the "Model" select naming which model (a kind,
+  // a key of D.grid_model). Open only on a page that offers Yes
+  // (D.model_offer); a page built without the menus has neither, and reads
+  // as No throughout
+  var modelOnSel = document.getElementById('flt-modelon');
+  var modelSel = document.getElementById('flt-model');
   if (!dataEl || !bandSel || !tierSel || !kSel || !capSel || !closeSel || !rebalanceSel
       || !moveSel || !untilSel || !waitSel || !sellSel || !daysSel || !catMenu || !tagMenu
       || !catAll || !tagAll) {
@@ -18245,9 +18993,10 @@ _FILTER_JS = r"""
   // choice the reader makes and takes the Trading tab's proposal from. A page
   // opened on its own is its own parent, and tells and takes nothing
   var FRAMED = !!window.parent && window.parent !== window;
-  var SELECTS = (catkSel ? [catkSel] : []).concat([bandSel, tierSel, kSel, capSel, closeSel,
-                                                   rebalanceSel, moveSel, untilSel, waitSel,
-                                                   sellSel, daysSel]);
+  var SELECTS = (modelOnSel ? [modelOnSel] : []).concat(
+    modelSel ? [modelSel] : [], catkSel ? [catkSel] : [],
+    [bandSel, tierSel, kSel, capSel, closeSel, rebalanceSel, moveSel, untilSel, waitSel,
+     sellSel, daysSel]);
   // The selects Per-category k "Yes" shuts on the values its runs held
   // (holdCatk): every one but Rebalance and "Rebalance until", which pick
   // among the runs, and Per-category k itself
@@ -18272,7 +19021,9 @@ _FILTER_JS = r"""
   // ("0" for maturity, or a choice's place in D.maturity plus one), the
   // "Skip if closing within" choice (its days, as the select's value) and
   // the Wait after a trade choice ("0" for the run's own wait, or a wait's
-  // place in D.waits plus one) and the Per-category k choice ("off" / "yes").
+  // place in D.waits plus one), the Per-category k choice ("off" / "yes"),
+  // the Model based trading choice ("no" / "yes") and the Model choice (a
+  // kind, or "" on a page with none).
   // SELL: every Sell block ("dash-sell-<i>")
   // inflated or inflating, by i — one band's chunk ids under one Tier floors
   // setting at every sell level and minimum of days, inflated the first time
@@ -18299,8 +19050,8 @@ _FILTER_JS = r"""
   // (applyQuery), or the last query the bar told it (refreshSync), which the
   // Trading tab then shows — or null before either. PICKED: the settings the
   // reader has chosen on the bar since then, by name ("catk", "tier", "band",
-  // "k", "cap", "close", "rebalance", "move", "until", "wait", "sell", "days", and
-  // "names" for the two menus); PENDING: those of a choice not drawn yet, added to PICKED
+  // "k", "cap", "close", "rebalance", "move", "until", "wait", "sell", "days",
+  // "names" for the two menus, and "modelon" and "model", which no query names); PENDING: those of a choice not drawn yet, added to PICKED
   // once it is and dropped when it is put back. A choice tells each setting
   // the reader picked as the bar shows it and every other one as the Trading
   // tab has it (syncPairs), so the Trading tab changes only what the reader
@@ -18317,18 +19068,20 @@ _FILTER_JS = r"""
   var TOLD = 0;
   var SETTINGS = ['catk', 'tier', 'band', 'k', 'cap', 'close', 'rebalance', 'move', 'until',
                   'wait',
-                  'sell', 'days', 'names'];
+                  'sell', 'days', 'names', 'modelon', 'model'];
   // The trading page's single-valued fields in its query's order, each with
   // the setting a reader picks it by. Per-category k (category_k, setting
   // "catk") goes first: "off", or a per-category k table's digest (at Yes,
-  // that of the table this page's runs read, D.catk_digest). "Skip if
+  // that of the table this page's runs read, D.catk_digest). Then the model
+  // (model, setting "modelon"): "off" at Model based trading No, or at Yes
+  // the fingerprint of the model file to trade (modelDigest). "Skip if
   // closing within"
   // (buy_min_days_to_close, setting "close") goes as the bar shows it only
   // from a page that shows its other choices (barValues), and only once the
   // reader picked it or a proposal could not be drawn (syncPairs,
   // applyFailed); otherwise it goes as the Trading tab has it, or is left
   // out when the bar knows no proposal that names it
-  var SYNC_FIELDS = [['category_k', 'catk'], ['tier_floors', 'tier'],
+  var SYNC_FIELDS = [['category_k', 'catk'], ['model', 'modelon'], ['tier_floors', 'tier'],
                      ['spread_min', 'band'], ['spread_max', 'band'],
                      ['k', 'k'], ['size_cap', 'cap'], ['rebalance', 'rebalance'],
                      ['min_price_move', 'move'], ['rebalance_min_days_to_maturity', 'until'],
@@ -18456,19 +19209,34 @@ _FILTER_JS = r"""
   // The key of per-category k's run for a Rebalance choice r and a
   // "Rebalance until" choice u (D.grid_catk's keys, D.text.catk_rebalance's
   // too): "no", "maturity", or the days of the until choice
-  function catkKey(r, u) {
+  function catkKey(r, u) { return runKey(r, u); }
+  // The key of a run held at one rebalancing choice, per-category k's and
+  // the models' replays alike: "no" for Rebalance no, else "maturity" or the
+  // days of the "Rebalance until" choice u
+  function runKey(r, u) {
     if (!rebalanceOn(r)) { return 'no'; }
     var ui = untilAt(r, u);
     return ui > 0 ? String(D.maturity[ui - 1].value) : 'maturity';
   }
+  // The Model based trading choice m reads "yes" only on a page whose base
+  // block offers it (D.model_offer, with the replays' chunk ids,
+  // D.grid_model); the select stays shut on No on any other
+  function modelAt(m) { return !!(D && D.model_offer && D.grid_model && m === 'yes'); }
+  function modelVal() { return modelOnSel ? modelOnSel.value : 'no'; }
+  function modelKind() { return modelSel ? modelSel.value : ''; }
+  function modelOn() { return modelAt(modelVal()); }
+  // The key of a model's replay at a Rebalance choice r and a "Rebalance
+  // until" choice u (each cap's keys in D.grid_model, D.text.model_rebalance's)
+  function modelKey(r, u) { return runKey(r, u); }
   // The "Skip if closing within" choice x (a select value: whole days) as its
   // place in D.close, or null for the run's own choice, for anything else,
   // on a page that shows no other choice, and at Per-category k choice c
   // "Yes": there the select shows off, the rule the runs bought under, and
   // every other select reads as at the run's own choice (Rebalance and
-  // "Rebalance until" open, the runs' own chunks drawn)
-  function closeAt(x, c) {
-    if (catkAt(c)) { return null; }
+  // "Rebalance until" open, the runs' own chunks drawn); and likewise at
+  // Model based trading choice mon "Yes", whose replays bought under off
+  function closeAt(x, c, mon) {
+    if (catkAt(c) || modelAt(mon)) { return null; }
     if (!closeShown() || typeof x !== 'string' || !/^[0-9]+$/.test(x)) { return null; }
     var i = D.close.indexOf(parseInt(x, 10));
     return i >= 0 ? i : null;
@@ -18483,7 +19251,12 @@ _FILTER_JS = r"""
   // The chunk id of a scenario: band b, k, cap c, Tier floors choice t, Sell
   // choice s, Min. days choice d, Rebalance choice r, Min. price movement
   // choice m, "Rebalance until" choice u, "Skip if closing within" choice x,
-  // Wait after a trade choice w and Per-category k choice catk. At catk "Yes"
+  // Wait after a trade choice w, Per-category k choice catk, Model based
+  // trading choice mon and Model choice mk. At mon "Yes" the id is the
+  // replay of model mk at cap c that r and u pick (D.grid_model[mk][c],
+  // modelKey), null where the page holds none; the other choices are not
+  // read: the replays held them (the exclusions are a view of the chunk, as
+  // for any). At catk "Yes"
   // the id is the run of per-category k that r and u pick (D.grid_catk,
   // catkKey), the other choices not read: its runs held them. At a choice x
   // other than the run's own the id is that choice's own, in its grid under t
@@ -18505,12 +19278,17 @@ _FILTER_JS = r"""
   // is that wait's, at the choice and minimum shown, in the scenario's cell
   // of waitGridAt's grid (null when the page holds no such grid); where that
   // cell is null it is the run's own wait's, as above.
-  function chunkAt(b, k, c, t, s, d, r, m, u, x, w, catk) {
+  function chunkAt(b, k, c, t, s, d, r, m, u, x, w, catk, mon, mk) {
+    if (modelAt(mon)) {
+      var caps = D.grid_model[mk], held = caps ? caps[c] : null;
+      var replay = held ? held[modelKey(r, u)] : null;
+      return typeof replay === 'number' ? replay : null;
+    }
     if (catkAt(catk)) {
       var run = D.grid_catk[catkKey(r, u)];
       return typeof run === 'number' ? run : null;
     }
-    var xi = closeAt(x, catk);
+    var xi = closeAt(x, catk, mon);
     if (xi !== null) {
       var cg = closeGridAt(t, xi);
       var own = cg && cg[b] && cg[b][k] ? cg[b][k][c] : null;
@@ -18567,11 +19345,11 @@ _FILTER_JS = r"""
   function cellChunk() {
     return chunkAt(bandIndex(), kIndex(), capIndex(), tierSel.value, sellSel.value,
                    daysSel.value, rebalanceSel.value, moveSel.value, untilSel.value,
-                   closeSel.value, waitSel.value, catkVal());
+                   closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind());
   }
   // The select names a "Skip if closing within" choice other than the run's
   // own, whose runs neither rebalance nor sell
-  function closeOther() { return closeAt(closeSel.value, catkVal()) !== null; }
+  function closeOther() { return closeAt(closeSel.value, catkVal(), modelVal()) !== null; }
   // At Per-category k "Yes", the scenario its figures are compared with:
   // the same rules (spread band 0-1, no tier floors, "Skip if closing
   // within" off, no sell level, any price movement, the runs' size cap and
@@ -18583,13 +19361,13 @@ _FILTER_JS = r"""
   // run's key as catkKey writes it
   function compareChunk() {
     var b = D.catk_band, k = SHOWN[1], c = D.catk_cap, r = SHOWN[6], u = SHOWN[10];
-    var ownOff = closeAt('0', 'off') === null;
+    var ownOff = closeAt('0', 'off', 'no') === null;
     if (rebalanceOn(r) && ownOff) {
       var mine = chunkAt(b, k, c, 'off', 'none', '0', r, '0', u, '0', String(D.catk_wait),
-                         'off');
+                         'off', 'no', '');
       if (typeof mine === 'number') { return {id: mine, key: catkKey(r, u), fallback: false}; }
     }
-    var no = chunkAt(b, k, c, 'off', 'none', '0', 'no', '0', '0', '0', '0', 'off');
+    var no = chunkAt(b, k, c, 'off', 'none', '0', 'no', '0', '0', '0', '0', 'off', 'no', '');
     return {id: typeof no === 'number' ? no : null, key: 'no',
             fallback: typeof no === 'number' && rebalanceOn(r)};
   }
@@ -18606,8 +19384,9 @@ _FILTER_JS = r"""
     }).join('&');
   }
   // The bar's own settings for the scenario on screen (SHOWN), by the
-  // trading page's field names: the Tier floors choice, the band's two ends,
-  // k and the size cap; from a page that simulated rebalancing, the
+  // trading page's field names: model mode off (the scenarios at Model based
+  // trading No each size at one k), the Tier floors choice, the band's two
+  // ends, k and the size cap; from a page that simulated rebalancing, the
   // Rebalance choice and, beside it always, the minimum price movement shown
   // (its dollars, or off for any, on a page with no minimums and whenever
   // Rebalance is no — a shut select can still name one); from a page that
@@ -18627,9 +19406,9 @@ _FILTER_JS = r"""
   // then go as the Trading tab has them, never as the shut selects read.
   // Each number as the base block holds it.
   function barValues(band, k, cap) {
-    var out = {category_k: 'off', tier_floors: offAt(SHOWN[5]) ? 'off' : 'on',
+    var out = {category_k: 'off', model: 'off', tier_floors: offAt(SHOWN[5]) ? 'off' : 'on',
                spread_min: band[0], spread_max: band[1], k: k, size_cap: cap};
-    var xi = closeAt(SHOWN[11], SHOWN[13]);
+    var xi = closeAt(SHOWN[11], SHOWN[13], SHOWN[14]);
     if (closeShown()) {
       var days = xi === null ? D.close_own : D.close[xi];
       if (typeof days === 'number') { out.buy_min_days_to_close = days === 0 ? 'off' : days; }
@@ -18697,24 +19476,55 @@ _FILTER_JS = r"""
   // trading, one this backtest never saw included. The server refuses, with
   // its reason, any other value the live settings reject. Each number is
   // written by String(), whose shortest form reads back as the same number.
+  // At Model based trading "Yes" (SHOWN[14]) the model goes as the file
+  // modelDigest picks for the kind the Model select shows (the query cannot
+  // be drawn without one), and every value model mode holds
+  // (config.MODEL_FIXED_TOGGLES, as the trading page spells them) as model
+  // mode holds it: per-category k off, no tier floors, the spread band 0 to
+  // 1, and "Skip if closing within", the sell level and its minimum of days
+  // off. Only the size cap, Rebalance and its "Rebalance until" days
+  // (MODEL_SYNCED) go as the bar shows them, by the same rule, with the
+  // categories and tags. k, the minimum price movement and the wait after a
+  // trade go as the Trading tab has them, never as the bar's held selects
+  // read (the replays held the minimum and the wait at the saved values, and
+  // model mode reads no k); before the Trading tab's proposal is known, k
+  // goes as the bar shows it, since the trading page needs one, and the
+  // minimum and the wait are left out, so the server keeps the saved ones.
+  var MODEL_SYNCED = ['size_cap', 'rebalance', 'rebalance_min_days_to_maturity'];
   function syncPairs() {
     if (!D || !D.sync || !SHOWN) { return null; }
     var band = D.bands[SHOWN[0]].value, k = D.ks[SHOWN[1]].value, cap = D.caps[SHOWN[2]].value;
     if (!band || !(k > 0) || !(cap > 0)) { return null; }
     if (catkAt(SHOWN[13])) { return catkPairs(); }
-    var bar = barValues(band, k, cap);
+    var bar = barValues(band, k, cap), held = modelAt(SHOWN[14]);
     // The fields of a view the page lacks, while picked
     var unseen = {min_price_move: !D.grid_move && rebalanceOn(SHOWN[6])};
     var out = {};
     SYNC_FIELDS.forEach(function(f) {
       var name = f[0], theirs = TRADING === null ? undefined : TRADING[name];
       var mine = PICKED[f[1]] && !unseen[name] ? bar[name] : undefined;
-      if ((TRADING === null && name !== 'buy_min_days_to_close') || mine !== undefined) {
+      var own = !held || MODEL_SYNCED.indexOf(name) >= 0;
+      if (own && ((TRADING === null && name !== 'buy_min_days_to_close')
+                  || mine !== undefined)) {
         if (bar[name] !== undefined) { out[name] = bar[name]; }
       } else if (theirs !== undefined) {
         out[name] = theirs[0];
       }
     });
+    if (held) {
+      var digest = modelDigest(modelKind());
+      if (digest === null) { return null; }
+      var heldBand = D.bands[D.model_band].value;
+      out.category_k = 'off';
+      out.model = digest;
+      out.tier_floors = 'off';
+      out.spread_min = heldBand[0];
+      out.spread_max = heldBand[1];
+      out.buy_min_days_to_close = 'off';
+      out.sell_at = 'off';
+      out.sell_min_days = 'off';
+      if (out.k === undefined) { out.k = k; }
+    }
     if (out.rebalance === 'off') {
       if (out.min_price_move !== undefined) { out.min_price_move = 'off'; }
       if (out.rebalance_min_days_to_maturity !== undefined) {
@@ -18775,7 +19585,8 @@ _FILTER_JS = r"""
   }
   // The query's [field, value] pairs at Per-category k "Yes", whatever the
   // reader picked: category_k as the digest of the table this page's runs
-  // read (D.catk_digest); every value those runs held, as they held it —
+  // read (D.catk_digest); model mode off (the server refuses a table beside
+  // a model); every value those runs held, as they held it —
   // no tier floors, spread band 0 to 1, "Skip if closing within" off,
   // no minimum price movement, no sell level and no minimum of days, and no
   // category or tag excluded; the Rebalance choice and its "Rebalance until"
@@ -18789,7 +19600,7 @@ _FILTER_JS = r"""
   function catkPairs() {
     var band = D.bands[D.catk_band].value, theirs = TRADING || {};
     var ui = untilAt(SHOWN[6], SHOWN[10]);
-    var out = {category_k: D.catk_digest, tier_floors: 'off', spread_min: band[0],
+    var out = {category_k: D.catk_digest, model: 'off', tier_floors: 'off', spread_min: band[0],
                spread_max: band[1], buy_min_days_to_close: 'off', min_price_move: 'off',
                sell_at: 'off', sell_min_days: 'off',
                rebalance: rebalanceOn(SHOWN[6]) ? 'on' : 'off',
@@ -18805,6 +19616,25 @@ _FILTER_JS = r"""
       q.push(['source', D.sync.source]);
     }
     return q;
+  }
+  // The fingerprint of the model file to propose for a kind (one of
+  // config.MODEL_KINDS): the Trading tab's own model when its file is of
+  // that kind (modelKindOf), so re-proposing never swaps the saved file for
+  // another of its kind, else the file of that kind this page's replays come
+  // from (D.model_digest: the training run's final model of each kind);
+  // null when the page names no file of that kind
+  function modelDigest(kind) {
+    var theirs = TRADING && TRADING.model ? TRADING.model[0] : null;
+    if (theirs !== null && theirs !== 'off' && modelKindOf(theirs) === kind) { return theirs; }
+    var own = D.model_digest ? D.model_digest[kind] : undefined;
+    return typeof own === 'string' ? own : null;
+  }
+  // The kind of a model file by its fingerprint, as the models folder's list
+  // and the training run read when this page was built name it
+  // (D.model_known), or null for a file this page does not know
+  function modelKindOf(digest) {
+    var kind = D.model_known ? D.model_known[digest] : undefined;
+    return typeof kind === 'string' ? kind : null;
   }
   // The categories and the tags the bar tells the Trading tab for a set of ticks, as
   // indexes in the bar's order. Every category ticked in the Exclude
@@ -18961,7 +19791,7 @@ _FILTER_JS = r"""
       TRADING = parseQuery(told);
       PICKED = {};
       UNSHOWN = false;
-      if (closeAt(SHOWN[11], SHOWN[13]) !== null) { keepShut(); }
+      if (closeAt(SHOWN[11], SHOWN[13], SHOWN[14]) !== null) { keepShut(); }
     }
     setText('flt-sync-note', why === null ? proposalNote(wanted(TRADING).missing) : why);
     settled(told);
@@ -19034,11 +19864,12 @@ _FILTER_JS = r"""
   // The run's own scenario: its cell, with the tiers on — or off at a band
   // the tiers do not reach (D.tier_binds false), whose off view IS that run —
   // Rebalance no, no sell level, the run's own "Skip if closing within"
-  // choice and Per-category k No (a run that rebalances or sells, applies
-  // another choice, or sizes each pair at its own k, is never the run as
-  // rendered)
+  // choice, Per-category k No and Model based trading No (a run that
+  // rebalances or sells, applies another choice, or sizes each pair at its
+  // own k, is never the run as rendered)
   function isPrimary() {
-    return isPrimaryCell() && !catkOn() && !closeOther() && !rebalanceOn(rebalanceSel.value)
+    return isPrimaryCell() && !catkOn() && !modelOn() && !closeOther()
+      && !rebalanceOn(rebalanceSel.value)
       && sellAt(sellSel.value) === null && (!tiersOff() || !D.tier_binds[bandIndex()]);
   }
   function list() { return C ? C.list : null; }
@@ -19583,6 +20414,9 @@ _FILTER_JS = r"""
     });
     var cal = {brier: M.none, log_loss: M.none, title: T.cal_title_none, x: [], y: [],
                size: [], text: []};
+    // A model replay's list scores the model's own forecasts, titled and
+    // with its axes as Python's views of it are
+    if (L.model) { cal.axes = T.cal_axes_model; }
     if (probs.length) {
       var brier = fixed(npSum(probs.map(function(p, j) {
         return (p - hits[j]) * (p - hits[j]);
@@ -19593,7 +20427,8 @@ _FILTER_JS = r"""
       })) / probs.length, 4);
       cal.brier = brier;
       cal.log_loss = logLoss;
-      cal.title = fill(T.cal_title, {brier: brier, log_loss: logLoss});
+      cal.title = fill(L.model ? T.cal_title_model : T.cal_title,
+                       {brier: brier, log_loss: logLoss});
       for (var b = 0; b + 1 < M.bins.length; b++) {
         var inBin = [], binHits = [];
         for (var j = 0; j < probs.length; j++) {
@@ -19667,15 +20502,25 @@ _FILTER_JS = r"""
   // catk "Yes" it is Python's per-category k phrase (D.text.catk_scenario:
   // the band, no k, the cap), closed by the rebalancing phrases alone (the
   // days limit's and the wait's): its runs sell nothing and wait for no
-  // price movement
-  function scenarioAt(b, k, c, t, s, d, r, m, u, x, w, catk) {
+  // price movement. At Model based trading choice mon "Yes" it is Python's
+  // model phrase (D.text.model_scenario: the name of model mk, the cap and
+  // the rebalancing choice's words, D.text.model_rebalance)
+  function scenarioAt(b, k, c, t, s, d, r, m, u, x, w, catk, mon, mk) {
+    if (modelAt(mon)) {
+      var named = modelSel ? Array.prototype.filter.call(modelSel.options, function(o) {
+        return o.value === mk;
+      }) : [];
+      return fill(D.text.model_scenario, {
+        model: named.length ? named[0].text : mk, cap: D.caps[c].text,
+        rebalance: D.text.model_rebalance[modelKey(r, u)]});
+    }
     if (catkAt(catk)) {
       var ri = untilAt(r, u), rw = waitAt(r, w);
       return fill(D.text.catk_scenario, {where: bandsAt(t)[b].where, cap: D.caps[c].text})
         + (rebalanceOn(r) ? D.text.rebalance + (ri > 0 ? D.maturity[ri - 1].phrase : '')
                             + (rw > 0 ? D.waits[rw - 1].phrase : '') : '');
     }
-    var xi = closeAt(x, catk);
+    var xi = closeAt(x, catk, mon);
     if (xi !== null) { r = 'no'; s = 'none'; }
     var level = sellAt(s), mi = moveAt(r, m), ui = untilAt(r, u), wi = waitAt(r, w);
     return fill(D.text.scenario, {where: bandsAt(t)[b].where, k: D.ks[k].text,
@@ -19690,7 +20535,7 @@ _FILTER_JS = r"""
   function scenario() {
     return scenarioAt(bandIndex(), kIndex(), capIndex(), tierSel.value, sellSel.value,
                       daysSel.value, rebalanceSel.value, moveSel.value, untilSel.value,
-                      closeSel.value, waitSel.value, catkVal());
+                      closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind());
   }
   // The summary line: the templates _filter_summary_text fills for the view
   // Python rendered, filled here for every other one. With any tick it
@@ -19708,10 +20553,10 @@ _FILTER_JS = r"""
     } else if (noTicks(excluded, tags)) {
       text = fill(T.all, {scenario: scenario(), count: trades(v.n)});
       // Any other scenario closes on Python's other_scenario note — and the
-      // primary cell with the tiers off at a binding band, and per-category
-      // k's runs (no one k), on other_run
+      // primary cell with the tiers off at a binding band, per-category
+      // k's runs and the models' replays (no one k), on other_run
       if (!isPrimary()) {
-        text += isPrimaryCell() || catkOn() ? T.other_run : T.other_scenario;
+        text += isPrimaryCell() || catkOn() || modelOn() ? T.other_run : T.other_scenario;
       }
     } else if (!atomsOf(excluded, tags).length) {
       // Nothing left: every category left out, or every tag of those kept
@@ -19828,14 +20673,27 @@ _FILTER_JS = r"""
     bars('dec-price', v.price);
     redraw('dec-hold', [traceOf('dec-hold', 0, {x: pick(L.hold, v.idx)})]);
   }
+  // A model replay's view names its own axes (v.cal.axes: the model's
+  // forecast that a pair pays, and how often its pairs paid); every other
+  // view keeps the chart's own, which each redraw starts from
   function renderCalibration(v) {
     setText('kpi-brier', v.cal.brier);
     setText('kpi-log_loss', v.cal.log_loss);
+    var patch = null;
+    if (v.cal.axes && drawn['cal-curve']) {
+      var base = JSON.parse(drawn['cal-curve']);
+      var axis = function(name, text) {
+        var a = base[name] || {};
+        var t = (a.title && typeof a.title === 'object') ? a.title : {};
+        return Object.assign({}, a, {title: Object.assign({}, t, {text: text})});
+      };
+      patch = {xaxis: axis('xaxis', v.cal.axes[0]), yaxis: axis('yaxis', v.cal.axes[1])};
+    }
     redraw('cal-curve', [
       traceOf('cal-curve', 0, {}),
       traceOf('cal-curve', 1, {x: v.cal.x, y: v.cal.y, text: v.cal.text,
                                marker: markerOf('cal-curve', 1, {size: v.cal.size})})],
-      null, v.cal.title);
+      patch, v.cal.title);
   }
   function renderDiagnostics(v, L) {
     redraw('diag-ret', [traceOf('diag-ret', 0, {x: pick(L.ret, v.idx)})]);
@@ -20230,6 +21088,7 @@ _FILTER_JS = r"""
     renderKhatCards();
     renderKd();
     renderCatk();
+    renderModel();
     // The Scenario Explorer's selects follow the scenario ON SCREEN (SHOWN),
     // named by its option labels (Python's _band_option, _k_option and
     // _cap_option name both grids — the band always by its tier-on label,
@@ -20296,6 +21155,27 @@ _FILTER_JS = r"""
       if (seq === CATK) { showKpi(kpi); }
     }, function(err) {
       if (seq === CATK) { setText('catk-single-note', String(err)); }
+    });
+  }
+  // At Model based trading "Yes" (SHOWN[14]): each section the models do not
+  // use shows its one-line note (D.text.model_notes, by the note's section),
+  // and so do the bar's grey notes Python rendered hidden: the menus held at
+  // the saved values, what the bar tells the Trading tab, and the month the
+  // models start trading. At No all of them are hidden. A page that does not
+  // offer "Yes" has none of them
+  var MODEL_NOTES = [['model-kd-note', 'kd'], ['model-khat-note', 'khat'],
+                     ['model-catk-note', 'catk'], ['model-scn-note', 'explorer']];
+  function renderModel() {
+    var on = modelAt(SHOWN[14]);
+    MODEL_NOTES.forEach(function(entry) {
+      var el = byId(entry[0]);
+      if (!el) { return; }
+      if (on) { el.textContent = D.text.model_notes[entry[1]]; }
+      el.style.display = on ? '' : 'none';
+    });
+    ['flt-model-held-note', 'flt-model-sync-note', 'flt-model-from-note'].forEach(function(id) {
+      var el = byId(id);
+      if (el) { el.style.display = on ? '' : 'none'; }
     });
   }
 
@@ -20438,6 +21318,7 @@ _FILTER_JS = r"""
     refreshWait();
     refreshClose();
     holdCatk();
+    holdModel();
   }
   // At Per-category k "Yes" the selects its runs held (HELD) are shut on the
   // values those runs used, and both menus too, nothing ticked; Rebalance
@@ -20483,6 +21364,74 @@ _FILTER_JS = r"""
     refreshMenus();
     PICK = pickKey();
   }
+  // At Model based trading "Yes" the selects the replays held (MODEL_HELD:
+  // Per-category k, spread band, Tier floors, k, "Skip if closing within",
+  // Min. price movement, Wait after a trade, Sell and Min. days) are shut on
+  // the values they used; the size cap, Rebalance, "Rebalance until" (open
+  // while Rebalance is yes, as refreshUntil left it), the Model select and
+  // both menus stay open: a model was replayed at every cap and rebalancing
+  // choice, and the exclusions are a view of its chunk. At No the Model
+  // select is shut, Per-category k opens where the page offers its Yes, and
+  // unless Per-category k is Yes (whose own selects holdCatk shut) the band,
+  // k and size cap selects open, the Tier floors and "Skip if closing
+  // within" ones and both menus as the page's views say; the others are
+  // left as the steps before this one set them. Nothing changes on a page
+  // that does not offer Yes
+  var MODEL_HELD = [catkSel, bandSel, tierSel, kSel, closeSel, moveSel, waitSel, sellSel,
+                    daysSel];
+  function holdModel() {
+    if (!D || !modelOnSel || !modelAt('yes')) { return; }
+    if (modelOn()) {
+      MODEL_HELD.forEach(function(s) { if (s) { s.disabled = true; } });
+      capSel.disabled = false;
+      if (modelSel) { modelSel.disabled = false; }
+      menusDisabled(false);
+      return;
+    }
+    if (modelSel) { modelSel.disabled = true; }
+    if (catkSel) { catkSel.disabled = !catkAt('yes'); }
+    if (catkOn()) { return; }
+    bandSel.disabled = false;
+    kSel.disabled = false;
+    capSel.disabled = false;
+    tierSel.disabled = !D.grid_off;
+    closeSel.disabled = !closeShown();
+    menusDisabled(false);
+  }
+  // Model based trading "Yes" picked: every select the replays held is set
+  // to the value they used — Per-category k No, spread band 0-1
+  // (D.model_band), Tier floors "off", "Skip if closing within" off
+  // (its select's "0"), no sell level, and the minimum price movement and
+  // wait after a trade they kept (D.model_move, D.model_wait). k, the size
+  // cap, Rebalance, "Rebalance until" and the menus' ticks keep theirs
+  function setModelHeld() {
+    if (catkSel) { catkSel.value = 'off'; }
+    bandSel.value = String(D.model_band);
+    tierSel.value = 'off';
+    relabelBands();
+    closeSel.value = '0';
+    markCloseOptions();
+    sellSel.value = 'none';
+    moveSel.value = String(D.model_move);
+    waitSel.value = String(D.model_wait);
+  }
+  // Model based trading back to "No": the spread band, Tier floors, k,
+  // "Skip if closing within", Min. price movement and Wait after a trade
+  // selects go back to the Trading tab's values (TRADING, as wanted reads
+  // them) where this page offers them, and stay where they are where it
+  // does not; with no proposal known they all stay
+  function modelBack() {
+    if (TRADING === null) { return; }
+    var w = wanted(TRADING);
+    bandSel.value = String(w.b);
+    tierSel.value = w.t;
+    relabelBands();
+    kSel.value = String(w.k);
+    closeSel.value = w.x;
+    markCloseOptions();
+    moveSel.value = w.m;
+    waitSel.value = w.wt;
+  }
   // At a "Skip if closing within" choice other than the run's own, the
   // Rebalance, Min. price movement, "Rebalance until", Wait after a trade,
   // Sell and Min. days selects (GREYED) are shut and keep their values — their results exist
@@ -20516,7 +21465,7 @@ _FILTER_JS = r"""
     refreshMenus();
     SHOWN = [bandIndex(), kIndex(), capIndex(), excluded, tags, tierSel.value,
              rebalanceSel.value, sellSel.value, daysSel.value, moveSel.value, untilSel.value,
-             closeSel.value, waitSel.value, catkVal()];
+             closeSel.value, waitSel.value, catkVal(), modelVal(), modelKind()];
     render(v, excluded, tags);
     refreshSell();
     return true;
@@ -20537,10 +21486,14 @@ _FILTER_JS = r"""
   // and all six shut again at a "Skip if closing within" choice other than
   // the run's own. The Per-category k choice goes back too, and at "Yes"
   // every select but Rebalance and "Rebalance until" is shut again on the
-  // values its runs held (holdCatk)
+  // values its runs held (holdCatk). So do the Model based trading and Model
+  // choices, and at "Yes" the selects the replays held are shut again
+  // (holdModel)
   function putBack(err) {
     var tried = scenario(), ticks = selectionName(excludedCats(), tagTicks());
     if (catkSel) { catkSel.value = SHOWN[13]; }
+    if (modelOnSel) { modelOnSel.value = SHOWN[14]; }
+    if (modelSel) { modelSel.value = SHOWN[15]; }
     bandSel.value = String(SHOWN[0]);
     tierSel.value = SHOWN[5];
     closeSel.value = SHOWN[11];
@@ -20560,7 +21513,7 @@ _FILTER_JS = r"""
     refreshSell();
     var still = scenarioAt(SHOWN[0], SHOWN[1], SHOWN[2], SHOWN[5], SHOWN[7], SHOWN[8],
                            SHOWN[6], SHOWN[9], SHOWN[10], SHOWN[11], SHOWN[12],
-                           SHOWN[13]);
+                           SHOWN[13], SHOWN[14], SHOWN[15]);
     // A mix that could not be shown: the ticks tried and the scenario they
     // were tried at, then what is ticked again now — and at which scenario,
     // when the selects went back to another one too
@@ -20706,7 +21659,8 @@ _FILTER_JS = r"""
       // Nothing ticked: no category left out (SHOWN[3]) and no tag (SHOWN[4])
       SHOWN = D.primary.concat([[], [], tierSel.value, rebalanceSel.value, sellSel.value,
                                 daysSel.value, moveSel.value, untilSel.value,
-                                closeSel.value, waitSel.value, catkVal()]);
+                                closeSel.value, waitSel.value, catkVal(), modelVal(),
+                                modelKind()]);
     }
     // A run with no tier-off (or Rebalance, or Sell) view keeps that select
     // disabled, and a page that shows no other "Skip if closing within"
@@ -20716,11 +21670,13 @@ _FILTER_JS = r"""
     // while a rebalancing scenario is chosen (refreshSell, just below, shuts
     // what this loop opened); the Per-category k select opens only on a page
     // that offers "Yes" (a reload that keeps "Yes" is held again by
-    // refreshSell)
+    // refreshSell); so does the Model based trading select, and the Model
+    // select opens only at its "Yes"
     SELECTS.forEach(function(s) {
       s.disabled = (s === tierSel && !D.grid_off) || (s === rebalanceSel && !D.grid_rebalance)
         || (s === sellSel && !D.sell_blocks) || (s === closeSel && !closeShown())
-        || (s === catkSel && !catkAt('yes'));
+        || (s === catkSel && !catkAt('yes')) || (s === modelOnSel && !modelAt('yes'))
+        || (s === modelSel && !modelOn());
     });
     menusDisabled(false);
     markCloseOptions();
@@ -20760,17 +21716,38 @@ _FILTER_JS = r"""
       readerChose(['catk']);
     });
   }
-  // The band, k and size cap selects (each shut at Per-category k "Yes")
+  // Model based trading: "Yes" sets every select the replays held to the
+  // value they used (setModelHeld), and the scenario drawn is the replay the
+  // Model, Size cap, Rebalance and "Rebalance until" selects pick; "No"
+  // puts the held selects back on the Trading tab's values where this page
+  // offers them (modelBack) and opens them (holdModel). The Model select
+  // picks among the models, only at "Yes"
+  if (modelOnSel) {
+    modelOnSel.addEventListener('change', function() {
+      if (!D || !modelAt('yes')) { return; }
+      if (modelOn()) { setModelHeld(); } else { modelBack(); }
+      refreshSell();
+      readerChose(['modelon']);
+    });
+  }
+  if (modelSel) {
+    modelSel.addEventListener('change', function() {
+      if (!D || !modelOn()) { return; }
+      readerChose(['model']);
+    });
+  }
+  // The band, k and size cap selects (each shut at Per-category k "Yes";
+  // the band and k selects at Model based trading "Yes" too)
   [[bandSel, 'band'], [kSel, 'k'], [capSel, 'cap']].forEach(function(entry) {
     entry[0].addEventListener('change', function() {
-      if (!D || catkOn()) { return; }
+      if (!D || catkOn() || (entry[1] !== 'cap' && modelOn())) { return; }
       readerChose([entry[1]]);
     });
   });
   tierSel.addEventListener('change', function() {
     // Nothing to switch to without a tier-off view, nor at Per-category k
     // "Yes" (the select stays shut)
-    if (!D || !D.grid_off || catkOn()) { return; }
+    if (!D || !D.grid_off || catkOn() || modelOn()) { return; }
     relabelBands();
     markCloseOptions();
     readerChose(['tier']);
@@ -20781,7 +21758,7 @@ _FILTER_JS = r"""
     // keeping their values, and open again at the run's own (refreshClose);
     // only the choice itself counts as picked, so those go to the Trading
     // tab as it has them. Shut at Per-category k "Yes" too
-    if (!closeShown() || catkOn()) { return; }
+    if (!closeShown() || catkOn() || modelOn()) { return; }
     refreshSell();
     readerChose(['close']);
   });
@@ -20813,7 +21790,7 @@ _FILTER_JS = r"""
     // level; with no they go as the Trading tab has them, which Sell now
     // shows (the red note names a level it cannot)
     var yes = rebalanceOn(rebalanceSel.value);
-    if (!yes && !catkOn()) { sellBack(); }
+    if (!yes && !catkOn() && !modelOn()) { sellBack(); }
     refreshSell();
     readerChose(yes ? ['rebalance', 'move', 'until', 'wait', 'sell', 'days']
                     : ['rebalance', 'move', 'until', 'wait']);
@@ -20821,7 +21798,8 @@ _FILTER_JS = r"""
   moveSel.addEventListener('change', function() {
     // The minimum counts only while Rebalance is yes, on a page that carries
     // the minimums (the select is shut otherwise)
-    if (!D || !D.grid_move || !rebalanceOn(rebalanceSel.value) || closeOther() || catkOn()) {
+    if (!D || !D.grid_move || !rebalanceOn(rebalanceSel.value) || closeOther() || catkOn()
+        || modelOn()) {
       return;
     }
     readerChose(['move']);
@@ -20837,14 +21815,15 @@ _FILTER_JS = r"""
   waitSel.addEventListener('change', function() {
     // The wait counts only while Rebalance is yes, on a page that carries the
     // other waits (the select is shut otherwise)
-    if (!D || !D.grid_wait || !rebalanceOn(rebalanceSel.value) || closeOther() || catkOn()) {
+    if (!D || !D.grid_wait || !rebalanceOn(rebalanceSel.value) || closeOther() || catkOn()
+        || modelOn()) {
       return;
     }
     readerChose(['wait']);
   });
   sellSel.addEventListener('change', function() {
     // Nothing to switch to without the Sell view (the select stays shut)
-    if (!D || !D.sell_blocks || closeOther() || catkOn()) { return; }
+    if (!D || !D.sell_blocks || closeOther() || catkOn() || modelOn()) { return; }
     // The Min. days select opens with a level and shuts when Sell names none.
     // It counts as picked only when the level opens it (the bar shows the
     // minimum the level opens it on); from one level to another it goes as
@@ -20856,7 +21835,8 @@ _FILTER_JS = r"""
   });
   daysSel.addEventListener('change', function() {
     // The days count only while Sell names a level (the select is shut otherwise)
-    if (!D || !D.sell_blocks || sellAt(sellSel.value) === null || closeOther() || catkOn()) {
+    if (!D || !D.sell_blocks || sellAt(sellSel.value) === null || closeOther() || catkOn()
+        || modelOn()) {
       return;
     }
     readerChose(['days']);
@@ -21059,7 +22039,17 @@ _FILTER_JS = r"""
   // values they used and only k, Rebalance and "Rebalance until" are read
   // from the proposal; a table the bar cannot show is named, and at Yes a
   // size cap other than the runs' (T.sync_catk_cap) and, with Rebalance on,
-  // a wait after a trade other than theirs (T.sync_catk_wait)
+  // a wait after a trade other than theirs (T.sync_catk_wait). The model
+  // (model) comes next: off is Model based trading No, and a model file this
+  // page replays the kind of is Yes with the Model select at that kind; any
+  // other file is named (T.sync_model_unshown) and the bar shows No. At Yes
+  // the selects the replays held keep the values they used, and only the
+  // size cap, Rebalance, "Rebalance until" and the categories and tags are
+  // read from the proposal; each held setting the proposal names another
+  // value for is named (T.model_proposal: the minimum price movement or the
+  // wait after a trade live runs use, against the saved values the replays
+  // held), and so is a per-category k table, which shows Per-category k No
+  // there
   function wanted(q) {
     var T = D.text, F = T.sync_fields, missing = [];
     function one(name) { var v = q[name]; return v && v.length ? v[0] : null; }
@@ -21128,7 +22118,8 @@ _FILTER_JS = r"""
     var w = {b: bandIndex(), k: kIndex(), c: capIndex(), t: tierSel.value,
              r: rebalanceSel.value, m: moveSel.value, u: untilSel.value,
              wt: waitSel.value, s: sellSel.value, d: daysSel.value, x: closeSel.value,
-             catk: catkVal(), ex: [], tags: [], missing: missing};
+             catk: catkVal(), mon: modelVal(), mk: modelKind(), ex: [], tags: [],
+             missing: missing};
     // Per-category k: off is No; the digest of the table this page's runs
     // read is Yes, on a page that offers it; any other table (an earlier
     // backtest's), or any table on a page that does not offer Yes, is named
@@ -21140,6 +22131,26 @@ _FILTER_JS = r"""
         miss(catkAt('yes') ? T.sync_catk_earlier : T.sync_no_view, 'catk', T.sync_catk_yes);
       }
     }
+    // Model mode: off is No; a model file's fingerprint is Yes with the
+    // Model select at its kind (modelKindOf), on a page that offers Yes and
+    // replays that kind; any other file is named and the bar shows No. Left
+    // out, the two selects keep their choices
+    var mq = one('model');
+    if (mq !== null) {
+      var mkind = mq === 'off' ? null : modelKindOf(mq);
+      if (mq === 'off') { w.mon = 'no'; }
+      else if (mkind !== null && modelAt('yes') && (D.model_kinds || []).indexOf(mkind) >= 0) {
+        w.mon = 'yes';
+        w.mk = mkind;
+      } else {
+        w.mon = 'no';
+        missing.push(fill(T.sync_model_unshown, {
+          field: F.model,
+          value: mkind !== null ? T.sync_model_names[mkind]
+            : fill(T.sync_model_digest, {prefix: mq.slice(0, 8)})}));
+      }
+    }
+    if (modelAt(w.mon)) { return modelWanted(); }
     if (catkAt(w.catk)) {
       // At Yes every select its runs held shows the value they used
       // (setHeld's), k the proposal's where this page offers it and
@@ -21216,7 +22227,7 @@ _FILTER_JS = r"""
       }
       // At another choice, what the bar would show at the run's own is
       // named, with the run's own choice, where the bar shows it
-      if (closeAt(w.x, w.catk) !== null) {
+      if (closeAt(w.x, w.catk, w.mon) !== null) {
         var own = CT.values[String(D.close_own)];
         notWith = fill(CT.not_with, {own: own === undefined ? String(D.close_own) : own});
       }
@@ -21264,22 +22275,97 @@ _FILTER_JS = r"""
       }
     }
     if (rebalanceOn(w.r)) { w.s = 'none'; }
-    var ex = [], tags = [];
-    (q.exclude_category || []).forEach(function(name) {
-      var c = nameAt(D.categories.length, function(i) { return D.categories[i]; }, name);
-      if (c < 0) { miss(T.sync_unlisted, 'category', name); }
-      else if (ex.indexOf(c) < 0) { ex.push(c); }
-    });
-    (q.exclude_tag || []).forEach(function(name) {
-      var t = nameAt(D.subcats.length, function(i) { return subName(i, true); }, name);
-      if (t < 0) { miss(T.sync_unlisted, 'tag', name); }
-      else if (tags.indexOf(t) < 0) { tags.push(t); }
-    });
-    w.ex = withTwins(ex, CAT_TWINS).sort(ascending);
-    w.tags = withTwins(tags, TAG_TWINS).filter(function(t) {
-      return w.ex.indexOf(D.subcats[t][0]) < 0;
-    }).sort(ascending);
+    excluding();
     return w;
+    // The categories and tags the proposal excludes, each the menus list
+    // ticked with its letter-case twins, each they do not named
+    function excluding() {
+      var ex = [], tags = [];
+      (q.exclude_category || []).forEach(function(name) {
+        var c = nameAt(D.categories.length, function(i) { return D.categories[i]; }, name);
+        if (c < 0) { miss(T.sync_unlisted, 'category', name); }
+        else if (ex.indexOf(c) < 0) { ex.push(c); }
+      });
+      (q.exclude_tag || []).forEach(function(name) {
+        var t = nameAt(D.subcats.length, function(i) { return subName(i, true); }, name);
+        if (t < 0) { miss(T.sync_unlisted, 'tag', name); }
+        else if (tags.indexOf(t) < 0) { tags.push(t); }
+      });
+      w.ex = withTwins(ex, CAT_TWINS).sort(ascending);
+      w.tags = withTwins(tags, TAG_TWINS).filter(function(t) {
+        return w.ex.indexOf(D.subcats[t][0]) < 0;
+      }).sort(ascending);
+    }
+    // At Model based trading "Yes": the held selects at the replays' values
+    // (setModelHeld's), k as shown, the size cap, Rebalance and its
+    // "Rebalance until" days and the exclusions as the proposal has them, and
+    // each held setting the proposal names another value for named
+    function modelWanted() {
+      if (w.catk === 'yes') { miss(T.model_proposal, 'catk', T.sync_catk_yes); }
+      w.catk = 'off';
+      w.b = D.model_band;
+      w.t = 'off';
+      w.x = '0';
+      w.s = 'none';
+      w.m = String(D.model_move);
+      w.wt = String(D.model_wait);
+      var low = one('spread_min'), high = one('spread_max');
+      if (low !== null && high !== null
+          && placeOf(D.bands, queryNumber(low), queryNumber(high)) !== D.model_band) {
+        miss(T.model_proposal, 'band', bandText(low, high));
+      }
+      if (one('tier_floors') === 'on') { miss(T.model_proposal, 'tier', T.sync_on); }
+      var cap = one('size_cap');
+      if (cap !== null) {
+        var ci = placeOf(D.caps, queryNumber(cap));
+        if (ci >= 0) { w.c = ci; } else { miss(T.sync_off_grid, 'cap', capText(cap)); }
+      }
+      var close = one('buy_min_days_to_close');
+      if (close !== null && close !== 'off' && close !== '0') {
+        var days = closeDays(close), CT = D.close_text;
+        var words = CT && days !== null && CT.values[String(days)] !== undefined
+          ? CT.values[String(days)] : close;
+        missing.push(fill(T.model_proposal, {field: T.model_close, value: words}));
+      }
+      var sell = one('sell_at');
+      if (sell !== null && sell !== 'off') {
+        miss(T.model_proposal, 'sell', fill(T.sync_sell_value, {n: hundredths(sell)}));
+      }
+      var rebalance = one('rebalance'), until = one('rebalance_min_days_to_maturity');
+      if (rebalance === 'off') {
+        w.r = 'no';
+      } else if (rebalance === 'on' && !D.grid_rebalance) {
+        miss(T.sync_no_view, 'rebalance', T.sync_on);
+      } else if (rebalance === 'on') {
+        w.r = 'yes';
+        if (until === null || until === '0') { w.u = '0'; }
+        else {
+          var ui = D.grid_maturity ? placeOf(D.maturity, queryNumber(until)) : -1;
+          if (ui >= 0) { w.u = String(ui + 1); }
+          else {
+            miss(D.grid_maturity ? T.sync_off_grid : T.sync_no_view, 'until',
+                 untilText(until));
+          }
+        }
+        // The minimum and the wait the replays kept, against the proposal's
+        var move = one('min_price_move');
+        if (move !== null) {
+          // A minimum not on this page's menu differs from the held one too
+          var mi = move === 'off' ? 0 : placeOf(D.moves || [], queryNumber(move));
+          if (move === 'off' ? D.model_move !== '0'
+              : mi < 0 || String(mi + 1) !== D.model_move) {
+            miss(T.model_proposal, 'move', move === 'off' ? T.sync_any
+                 : fill(T.sync_cents, {n: hundredths(move)}));
+          }
+        }
+        var wait = one('rebalance_wait_days');
+        if (wait !== null && waitPlace(wait) !== D.model_wait) {
+          miss(T.model_proposal, 'wait', waitText(wait));
+        }
+      }
+      excluding();
+      return w;
+    }
   }
   // A bar state as one string, each choice read as it counts: a shut
   // minimum, days limit or minimum of days, and the choice of a view the
@@ -21291,12 +22377,21 @@ _FILTER_JS = r"""
   // although that scenario reads none of them, so a proposal that differs
   // only there is still set on them, for the run's own choice. At
   // Per-category k choice catk "Yes" only k (which the single-k figures
-  // read), Rebalance and "Rebalance until" count: every other select is held
-  function stateKey(b, k, c, ex, tags, t, r, s, d, m, u, x, wt, catk) {
+  // read), Rebalance and "Rebalance until" count: every other select is held.
+  // At Model based trading choice mon "Yes" the Model choice mk, the size
+  // cap, the ticks, Rebalance and "Rebalance until" count: the replays held
+  // every other select
+  function stateKey(b, k, c, ex, tags, t, r, s, d, m, u, x, wt, catk, mon, mk) {
+    if (modelAt(mon)) {
+      var held = syncLists(ex, tags);
+      return ['model', mk, c, held.cats.join(','), held.tags.join(','),
+              held.split ? 'split' : '', rebalanceOn(r) ? 'yes' : 'no',
+              untilAt(r, u)].join('|');
+    }
     if (catkAt(catk)) {
       return ['catk', k, rebalanceOn(r) ? 'yes' : 'no', untilAt(r, u)].join('|');
     }
-    var level = sellAt(s), lists = syncLists(ex, tags), xi = closeAt(x, catk);
+    var level = sellAt(s), lists = syncLists(ex, tags), xi = closeAt(x, catk, mon);
     return [b, k, c, lists.cats.join(','), lists.tags.join(','), lists.split ? 'split' : '',
             offAt(t) ? 'off' : 'on', rebalanceOn(r) ? 'yes' : 'no', moveAt(r, m),
             untilAt(r, u), level === null ? '' : level, level === null ? '' : d,
@@ -21307,7 +22402,8 @@ _FILTER_JS = r"""
   function barKey() {
     return stateKey(bandIndex(), kIndex(), capIndex(), excludedCats(), tagTicks(),
                     tierSel.value, rebalanceSel.value, sellSel.value, daysSel.value,
-                    moveSel.value, untilSel.value, closeSel.value, waitSel.value, catkVal());
+                    moveSel.value, untilSel.value, closeSel.value, waitSel.value, catkVal(),
+                    modelVal(), modelKind());
   }
   // Show the Trading tab's proposal on the bar: every setting the bar can
   // show is chosen, every category and tag it excludes ticked with its
@@ -21337,11 +22433,13 @@ _FILTER_JS = r"""
     PENDING = {};
     UNSHOWN = false;
     setText('flt-sync-note', proposalNote(w.missing));
-    if (stateKey(w.b, w.k, w.c, w.ex, w.tags, w.t, w.r, w.s, w.d, w.m, w.u, w.x, w.wt, w.catk)
-        === barKey()) {
+    if (stateKey(w.b, w.k, w.c, w.ex, w.tags, w.t, w.r, w.s, w.d, w.m, w.u, w.x, w.wt, w.catk,
+                 w.mon, w.mk) === barKey()) {
       return;
     }
     if (catkSel) { catkSel.value = w.catk; }
+    if (modelOnSel) { modelOnSel.value = w.mon; }
+    if (modelSel) { modelSel.value = w.mk; }
     bandSel.value = String(w.b);
     tierSel.value = w.t;
     relabelBands();
@@ -21768,6 +22866,9 @@ def generate_dashboard(
         # Each of per-category k's four runs -> its chunk id; None when the
         # page carries none of them
         catk_ids: dict | None = None
+        # The models' replays' chunk ids (_ChunkVisitor.pack_models); None
+        # when the page carries none of them
+        model_ids: dict | None = None
         # A chunk that failed to build has already said so and dropped them all
         if not chunker.failed:
             pb, pk, pc = source.primary
@@ -21785,6 +22886,11 @@ def generate_dashboard(
             # four runs alone (None), never the bar
             catk_ids = chunker.pack_category_k(
                 source.category_k, chunker.axis[-1] if len(chunker.axis) else None)
+            # The models' replays, the same way: each at every cap of the bar
+            # and rebalancing choice. A replay that cannot be packed, or a
+            # trade with no k, costs the replays alone (None), never the bar
+            model_ids = chunker.pack_models(
+                source.models, chunker.axis[-1] if len(chunker.axis) else None)
             # Every run with a sweep has a primary band for the section to
             # follow — a hand-built one that records none has one "not
             # recorded" band, which is its primary (_unbanded_source). No
@@ -21896,12 +23002,18 @@ def generate_dashboard(
                 category_k=catk_ids,
                 # The run's own "Skip if closing within" choice as it recorded
                 # it: "Yes" needs it off where the page shows no other choice
-                own_close=getattr(sweep, "buy_min_days_to_close", None))
+                own_close=getattr(sweep, "buy_min_days_to_close", None),
+                # The models' replays' chunk ids: None (none packed) ships no
+                # grid for them
+                models=model_ids)
             # The run's own "Skip if closing within" choice as it recorded it,
-            # for a bar that shows no other choice (no family, or none read)
+            # for a bar that shows no other choice (no family, or none read),
+            # and the model the saved settings trade in model mode, which the
+            # Model select opens on
             filter_bar = _filter_bar_html(
                 filter_data, chunker.primary_views or {},
-                own_close=getattr(sweep, "buy_min_days_to_close", None))
+                own_close=getattr(sweep, "buy_min_days_to_close", None),
+                model_saved=getattr(source.models, "saved_model_kind", None))
             base_block = _packed_json_script("dash-data", filter_data)
             chunks = chunker.chunks
             sell_blocks = list(sell_grid.blocks) if sell_grid is not None else []
@@ -22032,6 +23144,9 @@ def generate_dashboard(
             shutil.rmtree(build_folder, ignore_errors=True)
         raise
 
+    # The sections' "not used in model mode" notes, only on a page whose bar
+    # offers Model based trading "Yes"
+    model_notes = filter_data is not None and filter_data.get("model_offer") is True
     # Each section is built as it is written, so only one is alive at a time
     sections = (
         # The two k-hat cards ride along (None without a sweep: no cards)
@@ -22048,19 +23163,20 @@ def generate_dashboard(
         # notice — when the bar could not be built or that data could not be
         lambda: _section_interval_discount(sweep, kd, bar=filter_data is not None,
                                            kd_failed=kd_failed, risk_free=risk_free,
-                                           catk=filter_data is not None),
+                                           catk=filter_data is not None, model=model_notes),
         # The same k-hat, broken down by category, tag and spread band — read
         # off the filter's base block, so it follows the filter bar like the
         # trade sections do (None when the filter could not be built)
         lambda: _section_khat(filter_data, k_used, live_table=live_table,
-                              catk=filter_data is not None),
+                              catk=filter_data is not None, model=model_notes),
         # The per-category k table the run built, and how its forecast
         # scored; nothing at all when the sweep holds no per-category k
         # results. Static: the filter bar does not move it, though its
         # Per-category k menu shows the runs where this page offers "Yes"
         lambda: _section_category_k(
             sweep,
-            catk_offer=filter_data is not None and filter_data.get("catk_offer") is True),
+            catk_offer=filter_data is not None and filter_data.get("catk_offer") is True,
+            model=model_notes),
         # Also takes the sweep whole — it reads .scenarios and
         # .calibrations_by_band, neither of which _section_interval_discount
         # renders, and passing pieces could let the two sections (and the
@@ -22071,7 +23187,7 @@ def generate_dashboard(
         lambda: _section_scenario_explorer(
             sweep, explorer_data, unavailable=explorer_failed,
             own_cap_only=explorer_rebuilt and sweep.cap_sweep is not None,
-            risk_free=risk_free, catk=filter_data is not None),
+            risk_free=risk_free, catk=filter_data is not None, model=model_notes),
         lambda: _section_diagnostics(trades),
         # k must be the discount these trades were sized at, or the Kelly
         # scatter plots the config model against override-sized trades

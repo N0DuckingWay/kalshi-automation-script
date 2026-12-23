@@ -27,7 +27,8 @@ Purpose:
     calibration split and every range count groups. A final model of each
     kind is then built the same way from every pair known by the day after
     the last day of data: the file a live run in model mode would name by
-    its pin (every live run refuses model mode for now).
+    its pin, real-money runs included, once it is picked on the dashboard's
+    Trading tab and saved.
 
     train() runs it all and returns a TrainingRun, which holds the parts of
     the backtester's ModelResults training can fill (the hourly first-buy
@@ -57,20 +58,23 @@ Purpose:
     each kind, the newest final model in config.MODELS_DIR that passes
     config.check_model_pin, as a ready
     --model='{"kind": ..., "file": ..., "digest": ...}' argument for
-    main.py (every live run refuses model mode for now).
+    main.py, which trades real money in a production run without
+    --dry-run.
 
 Dependencies:
     From the package it imports config (the training constants, the model
     kinds and names, the outcomes, the file-name pattern, the schedule's
     clock, the library versions and the manifest entry's form), pair_db (its
     read-only reader, open_read_only, and the meta key of the input
-    columns), pair_features (the column names and the one-hot name check)
-    and memory_use (the run's peak memory); besides those, numpy and the
+    columns), pair_features (the column names and the one-hot name check),
+    model_live (forecast, the one rule for reading a model's forecast,
+    shared with live model scoring) and memory_use (the run's peak memory);
+    besides those, numpy and the
     standard library. scikit-learn, XGBoost and joblib are imported inside
     the functions that need them, so importing this module stays light. It
     imports none of the backtester, scanner, strategy or trader itself
-    (pair_features brings in scanner and historical, never trader or
-    strategy), and nothing on the live trading path imports it. The
+    (pair_features and model_live bring in scanner and historical, never
+    trader or strategy), and nothing on the live trading path imports it. The
     backtester imports it inside the functions that build the Models tab's
     results (backtester._forecast_lookups, _model_views and _model_results),
     which read daily_forecasts, scored_rows, would_buy, forecast_metrics and
@@ -162,7 +166,7 @@ from typing import Any
 
 import numpy as np
 
-from . import config, memory_use, pair_db, pair_features
+from . import config, memory_use, model_live, pair_db, pair_features
 
 logger = logging.getLogger(__name__)
 
@@ -1636,18 +1640,19 @@ def _forecast(model: Any, inputs: np.ndarray) -> np.ndarray:
     """
     Give a fitted model's forecast that each row's pair pays.
 
+    The rule is model_live.forecast, which a live run in model mode reads
+    its forecasts through too, so training and live read a model alike.
+
     Args:
         model (Any): A fitted model of _fit.
         inputs (np.ndarray): float32 rows in the model's column order.
 
     Returns:
-        np.ndarray: float64 forecasts, 0 to 1.
+        np.ndarray: float64 forecasts, 0 to 1, or NaN where the model gave
+            no finite number.
     """
-    if len(inputs) == 0:
-        return np.zeros(0, dtype=np.float64)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        return np.clip(np.asarray(model.predict_proba(inputs)[:, 1], dtype=np.float64), 0.0, 1.0)
+    # The one forecast rule, shared with live model scoring
+    return model_live.forecast(model, inputs)
 
 
 def _base_model(model: Any) -> Any:
@@ -2163,7 +2168,8 @@ def daily_forecasts(predictions_file: Path | str, kind: str) -> dict[tuple[str, 
     it falls in; the database's pairs include those whose later deadline is
     still too recent to be a test pair, which no tested model learned from.
     The backtest's model replays read it (backtester._forecast_lookups,
-    for _model_replays), for a held or new pair's forecast on a day.
+    read once for both the Models tab's replays and those kept for the
+    Backtest tab), for a held or new pair's forecast on a day.
 
     Args:
         predictions_file (Path | str): The forecasts file a training run wrote.
@@ -3266,8 +3272,8 @@ def _show_pins() -> int:
     passes. That one is printed as a ready main.py argument,
     --model='<config.model_pin_to_json's object as JSON>'. A kind with no
     file that passes is named, with what is wrong with its newest file. A
-    last line says that every live run refuses model mode for now, so the
-    arguments are for later.
+    last line says that such an argument trades real money in a production
+    run, and how to try it with no orders.
 
     Returns:
         int: 0 when at least one kind has a file that passes, else 1.
@@ -3299,8 +3305,9 @@ def _show_pins() -> int:
                 newest_problem = problem
         else:
             print(f"{name}: none passes the model check (the newest: {newest_problem})")
-    print("Every live run refuses model mode for now (main.py exits 2 with --model), so these "
-          "arguments are for later.")
+    print("Model mode trades real money: main.py --mode prod with one of these --model "
+          "arguments sends real orders sized at that model's forecasts. Add --dry-run to "
+          "try one with no orders.")
     return 0 if found else 1
 
 

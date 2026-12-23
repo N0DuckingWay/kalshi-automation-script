@@ -43,9 +43,10 @@ class TestTerms:
         assert len(names) == len(set(names))
 
     def test_the_dictionary_stays_brief(self):
-        # Room for the pages' terms together: the backtest page's, the Data
-        # page's, the Pairs page's and the Models page's
-        assert 15 <= len(glossary.TERMS) <= 60
+        # Room for the pages' terms together: the backtest page's (its bar's
+        # two model menus included), the Data page's, the Pairs page's and
+        # the Models page's
+        assert 15 <= len(glossary.TERMS) <= 62
 
     def test_the_renamed_terms_are_named_as_asked(self):
         names = {entry[0] for entry in glossary.TERMS}
@@ -86,6 +87,27 @@ class TestTerms:
         assert not data & set(rebalancing)
         models = {t for t, _, _ in glossary.terms_for(glossary.PAGE_MODELS)}
         assert models & set(rebalancing) == {"Rebalance"}
+
+    def test_the_model_menus_come_first_of_the_bar_s_terms_on_the_backtest_page(self):
+        # The bar puts Model based trading and Model first, before
+        # Per-category k; only the backtest page has the bar
+        names = [entry[0] for entry in glossary.TERMS]
+        at = names.index("Per-category k")
+        assert names[at - 2:at] == ["Model based trading", "Model"]
+        pages = {entry[0]: entry[3] for entry in glossary.TERMS}
+        assert pages["Model based trading"] == pages["Model"] == (glossary.PAGE_BACKTEST,)
+        text = {t: m for t, m, _, _ in glossary.TERMS}
+        # Its words name every value "Yes" holds as model mode holds them,
+        # and the settings left free
+        for words in ("spread band 0-1", "tier floors off", "Skip if closing within off",
+                      "no selling", "size cap", "Rebalance until", "exclusions"):
+            assert words in text["Model based trading"]
+        assert config.MODEL_FIXED_TOGGLES["spread_band"] == (0.0, 1.0)
+        assert config.MODEL_FIXED_TOGGLES["tier_floors"] is False
+        assert config.MODEL_FIXED_TOGGLES["sell_at"] is None
+        assert config.MODEL_FIXED_TOGGLES["buy_min_days_to_close"] is None
+        for kind in config.MODEL_KINDS:
+            assert config.MODEL_NAMES[kind] in text["Model"]
 
     def test_per_category_k_comes_first_of_the_bar_s_terms_on_the_backtest_page(self):
         # The bar puts its Per-category k menu first, before Spread band; the
@@ -209,12 +231,15 @@ class TestPages:
 
     def test_the_backtest_and_data_pages_list_the_terms_they_listed_before_the_models_page(self):
         # The Models page tags some entries for itself; neither older page gained
-        # or lost a term, or changed its order, because of it
+        # or lost a term, or changed its order, because of it (the backtest
+        # page gained its bar's two model menus, Model based trading and
+        # Model, before Per-category k)
         assert [t for t, _, _ in glossary.terms_for(glossary.PAGE_BACKTEST)] == [
             "Total return", "Win rate", "Mean / median return per trade",
             "Median monthly return", "Max drawdown", "Portfolio value", "Sharpe ratio",
             "Sortino ratio", "Time-series pair", "Ladder / cross-event pair",
-            "In-between outcome", "Mid spread", "Per-category k", "Spread band", "Tier floors",
+            "In-between outcome", "Mid spread", "Model based trading", "Model",
+            "Per-category k", "Spread band", "Tier floors",
             "Kelly fraction", "Size cap", "Rebalance", "Min. price movement",
             "Rebalance until", "Skip if closing within", "Fills", "k", "k̂ (empirical k)",
             "k̂ − k", "95% CI (under k̂)", "Brier score", "Log loss",
@@ -286,8 +311,9 @@ class TestPages:
 
     def test_the_backtest_and_data_pages_keep_the_terms_they_had(self):
         # Adding the Pairs page changed neither page's list: 32 terms on the
-        # backtest page and 13 on the Data page, as before
-        assert len(glossary.terms_for(glossary.PAGE_BACKTEST)) == 32
+        # backtest page (34 since its bar's two model menus) and 13 on the
+        # Data page, as before
+        assert len(glossary.terms_for(glossary.PAGE_BACKTEST)) == 34
         assert len(glossary.terms_for(glossary.PAGE_DATA)) == 13
 
     def test_the_pairs_page_section_lists_its_terms(self):

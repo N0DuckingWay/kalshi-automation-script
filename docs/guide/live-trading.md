@@ -333,17 +333,20 @@ twice or in two letter cases, more than 400 names: only a hand-edited file
 holds one) get a page with no buttons that says why and links to the seed
 values.
 
-- **The dropdown bar** at its top carries the backtest bar's fourteen
-  settings, in its order and words: Per-category k, Spread band, Tier floors,
+- **The dropdown bar** at its top carries the backtest bar's sixteen
+  settings, in its order and words: Model based trading, Model,
+  Per-category k, Spread band, Tier floors,
   k, Size cap, Skip if closing within, Rebalance, Min. price movement,
   Rebalance until, Wait after a trade, Sell, Min. days to maturity, Exclude
   categories and Exclude tags. Each dropdown offers the backtest's grid for
   that setting, plus the value shown; a choice that cannot apply is left out
   (with Rebalance no, Min. price movement offers only "any" and Rebalance
   until only "maturity"; with no sell level, Min. days to maturity only
-  "any"; Skip if closing within always offers off, 3, 7 and 14 days, and Wait
-  after a trade always 1, 2, 3 and 7 days: it has no off, and Rebalance no
-  keeps it as it is). Choosing a value loads the page again, proposing it, and saves
+  "any"; Skip if closing within offers off, 3, 7 and 14 days whatever the
+  other dropdowns, but off alone while per-category k or Model based trading
+  holds it, and Wait after a trade 1, 2, 3 and 7 days, its own value alone
+  while per-category k is on: it has no off, and Rebalance no keeps it as it
+  is). Choosing a value loads the page again, proposing it, and saves
   nothing; until the new page arrives, nothing on the old one can be clicked.
   The two Exclude menus send their ticks with their Apply button; a tick
   turns the three buttons below off until Apply has loaded the page again,
@@ -352,7 +355,29 @@ values.
   `backtest_filter_names.json`, which each backtest build writes beside its
   page; without that file they list only the excluded names, and a grey note
   says why.
-- **Per-category k**, first in the bar, offers No; Yes, the per-category k
+- **Model based trading** (No or Yes) and **Model**, first in the bar, turn
+  model mode on and pick the trained model file it trades with: each pair is
+  then sized, added to and trimmed at that model's forecast of the chance
+  the pair pays, in place of k. The Model menu lists each kind's newest file
+  in the models folder (logit, random forest, XGBoost, neural network), the
+  saved one marked "(saved)", for example "XGBoost · trained Dec 18", and
+  offers a file only when it passes the model file checks; a grey note says
+  why one is left out. At Yes, Per-category k, Spread band, Tier floors, Skip
+  if closing within, Sell and Min. days to maturity show the values model
+  mode holds them at, and k is kept but unused; Size cap, the four rebalance
+  settings and both Exclude menus stay yours. The page below shows the model
+  and how its kind scored when tested month by month, and in red what model mode
+  switches off, that one trade can reach your whole size cap, a change of
+  model, and, when you turn model mode off, the values it held that stay
+  until you change them. When the model file cannot be used, the page says
+  why in red and its three buttons are off, and the Scheduler tab says so in
+  red too, and will not start a scheduler. Dry run in model mode searches
+  and sizes with the model's forecasts and sends no orders; Confirm and
+  trade trades real money with them. Once model mode is saved, every
+  real-money run trades with that model file, the scheduled ones included,
+  until you pick No under Model based trading and save again. See
+  [Turn on model trading](#turn-on-model-trading) for the order to do it in.
+- **Per-category k**, next in the bar, offers No; Yes, the per-category k
   table saved with the live defaults (with none saved, the one the latest
   backtest wrote beside its page, `k_table.json`); and Yes (new table), the
   latest backtest's table where it differs from the saved one, so a new
@@ -445,6 +470,15 @@ outside the dashboard, the backtest page moves nothing):
   in place of the saved defaults (turning saved rebalancing, its days limit or
   selling off, replacing the saved wait after a trade, or replacing the saved
   exclusions they name).
+- **Model based trading** follows too. At Yes the bar proposes model mode
+  with a file of the kind its Model menu shows: the Trading tab's own file
+  when it is of that kind, else the one this backtest's replays come from.
+  It also proposes the values model mode holds, your size cap, Rebalance,
+  Rebalance until and exclusions, and leaves `k`, Min. price movement and
+  Wait after a trade as the Trading tab has them. At No, or at Per-category
+  k Yes, it proposes model mode off. A Trading-tab proposal in model mode
+  sets the bar to Yes on that file's kind, when the page has replays of it;
+  any other file is named in red and the bar shows No.
 - **A change on the Trading tab** moves the Backtest tab's bar and redraws
   that scenario. A red note on the bar names each setting it cannot show:
   among them a "Skip if closing within" choice the page has no results for,
@@ -459,7 +493,7 @@ outside the dashboard, the backtest page moves nothing):
   refuses (a name reading any or none, or a tag of a category whose name holds
   " · "), or more than one proposal carries (more than 400 categories or 400
   tags, a query over 65,512 bytes after `/confirm?`, each apostrophe counted
-  as three bytes, or over 65,246 bytes as the trading page posts it back).
+  as three bytes, or over 65,187 bytes as the trading page posts it back).
 
 A backtest page built before the Trading tab keeps its old "Save as live
 defaults…" button and "Trade using defaults…" link, but inside the dashboard
@@ -719,6 +753,25 @@ A live run rebalances the pairs the account holds only when `rebalance` is saved
 
 **To turn it off**, choose Rebalance no in the dashboard's Trading tab (or on the Backtest tab's filter bar of a page that shows it) and click Confirm and save, or open `/confirm?tier_floors=…&spread_min=…&spread_max=…&k=…&size_cap=…&rebalance=off&min_price_move=off` with the five required fields set to the values you want kept (and `exclude_category` and `exclude_tag` when a filter is saved): both fields, since a saved minimum kept with rebalancing off is refused (`--no-rebalance` turns rebalancing off for one run and clears the minimum too). Do this before going back to code from before Rebalance: that code refuses a saved file holding `rebalance` (one saved with Rebalance yes), so every live run, the scheduled ones included, would exit 2 until the defaults were saved again there.
 
+### Turn on model trading
+
+```bash
+python3 -m kalshi_betting.model_lab --show-pins                                       # step 1 (no orders)
+python3 -m kalshi_betting.main --mode prod --dry-run --model '<the pin JSON>'         # step 3 (no orders)
+```
+
+A live run sizes, adds to and trims each pair at a trained model's chance of paying, in place of `k`, only when a model is saved under Model based trading (or `--model` is given for one run). The seed saves none. Once a model is saved, every real-money run trades with that one file, the scheduled runs included, until model mode is saved off. Model mode also holds six settings at fixed values (tier floors off, spread band 0–1, no sell level or minimum of days, "Skip if closing within" off, per-category k off), and one trade can reach your whole size cap, since a model's chance has no ceiling the way a fixed `k` has. Turn it on in this order:
+
+1. **Check the model files.** `python3 -m kalshi_betting.model_lab --show-pins` prints, for each kind of model (logit, random forest, XGBoost, neural network), the newest file that passes the model file checks, as a ready `--model='…'` argument. A full backtest trains the models (or `python3 -m kalshi_betting.model_lab`). Training adds new files and never removes old ones, so a saved model stays usable after the next backtest.
+2. **Compare it with the saved settings.** On the dashboard's Models tab, read how each kind scored when tested month by month. On the Backtest tab's filter bar, choose Model based trading Yes and the kind, at the size cap and rebalancing you mean to trade, and compare the replay with the saved live settings.
+3. **Dry-run the model.** Run `main.py` with `--dry-run` and the argument from step 1. It sends no orders and saves nothing. In `kalshi_arb.log` check: the `Live settings:` line names the model (`model XGBoost (file …, fingerprint …)`); each `Model score …` line gives the model's chance for a pair, the mid spread its row read, how old the quotes were and how far they moved, and whether the pair was picked; and the `Model scoring summary:` line counts the pairs scored and why the rest were not. Then check each `[DRY RUN] Pair order …` line (what it would buy) and each `[DRY RUN] Would sell …` line (what it would trim) against the Kalshi UI, as for any dry run. The Trading tab's Dry run button does the same from the page.
+4. **Save the model.** In the dashboard's Trading tab choose Model based trading Yes and the Model in its dropdown bar. Read the red lines (what model mode switches off, and that one trade can reach your whole size cap), then click Confirm and save. Check that the next run's `Live settings:` line names the model. If the scheduler runs, its next run trades with it; the scheduler daemon names the model when it starts.
+5. **Watch the first real run.** Read its `Model score …` lines and its orders in `kalshi_arb.log`, and the run on the Live trading tab. A run whose model file cannot be used (deleted, changed, or trained under library versions other than those installed now, for example after upgrading scikit-learn or XGBoost) stops with exit code 2 before any request, and the Scheduler tab says so in red: train the models again and save the new file, or turn model mode off.
+
+**To turn it off**, choose Model based trading No in the dashboard's Trading tab and click Confirm and save (`--no-model` turns it off for one run). The six settings model mode held fixed keep those values until you change them; the page names them in red, so set them back on the same bar before saving if you want your earlier values.
+
+**Before going back to code from before model trading** (for example after reverting this change), turn model mode off and save first, as above. Older code refuses every real-money run while model mode is saved, the scheduled ones included (each exits with code 2), and code from before model mode refuses the saved file outright.
+
 ### Run result file
 
 ```bash
@@ -779,9 +832,9 @@ page's attention warning read.
 # --no-buy-min-days-to-close, --no-category-k and --no-model too, so a saved "yes", a
 # saved sell level, a saved "Skip if closing within", a saved per-category k table or a
 # saved model does not leak into a replay of a rule that never rebalanced, sold, skipped
-# a market for closing soon or sized at more than one k (a saved model would make the
-# run exit 2); a saved table would also refuse --tier-floors, and the run
-# would exit 2); each flag that departs from the saved live defaults is marked
+# a market for closing soon or sized at more than one k (a saved model would price every
+# pair at the model's forecast instead); a saved table would also refuse --tier-floors,
+# and the run would exit 2); each flag that departs from the saved live defaults is marked
 # "(default: X)"
 python3 -m kalshi_betting.main --mode prod --dry-run --tier-floors --spread-min 0 --spread-max 1 --interval-discount 0.75 --size-cap 20 --no-rebalance --rebalance-wait-days 7 --no-sell --no-buy-min-days-to-close --no-exclude-category --no-exclude-tag --no-category-k --no-model
 
@@ -876,10 +929,10 @@ python3 -m kalshi_betting.main --mode prod --dry-run --no-category-k
 # JSON text in one argument, {"kind": ..., "file": ..., "digest": ...}. It sets tier
 # floors off, spread band 0-1, no sell level or minimum of days, "Skip if closing
 # within" off and per-category k off before the other flags, and a flag that gives
-# one of those another value exits 2. Every live run refuses model mode for now: with
-# --model, or with saved defaults in model mode, every mode exits 2 before logging or
-# any request, naming the model
-python3 -m kalshi_betting.main --mode prod --dry-run --model '<the pin JSON>'   # exits 2 for now
+# one of those another value exits 2. Every run loads the model file (exit 2 before
+# logging or any request if it is missing or refused) and scores each pair with it;
+# without --dry-run, a production run trades real money at the model's chances
+python3 -m kalshi_betting.main --mode prod --dry-run --model '<the pin JSON>'
 
 # ... or off for this run, whatever the saved defaults say
 python3 -m kalshi_betting.main --mode prod --dry-run --no-model
@@ -921,7 +974,8 @@ for off, or a table giving the `k` each pair is sized, added to and trimmed at b
 its Kalshi category and band of mid spread, which holds eight other toggles fixed;
 see `docs/claude/known-gotchas/per-category-k.md`) and model mode (`model`: left out
 for off, or a pin naming one trained model file whose chance of paying would replace
-`k`, which holds six other toggles fixed; every live run refuses it for now, exit 2;
+`k`, which holds six other toggles fixed; every run mode takes it, real-money runs
+included;
 see `docs/claude/known-gotchas/pair-data-and-models.md`). **A
 live run reads them only from the saved live defaults, `live_defaults.json` in
 the repo root** (gitignored operator state, like `scheduler_state.json`, in the
@@ -1066,7 +1120,8 @@ file whose chance of paying would size, add to and trim each pair in place of
 `k`; it sets the six toggles model mode holds fixed — tier floors off, spread
 band 0–1, no sell level or minimum of days, "Skip if closing within" off,
 per-category k off — before the other flags, and a flag that gives one of them
-another value is refused; every live run refuses model mode for now, exit `2`,
+another value is refused; every run, real-money runs included, loads the model
+file (exit `2` when it is missing, changed or refused) and scores each pair with it,
 and `--no-model` turns a saved model off for the run, keeping the saved values
 model mode holds fixed) and
 `--exclude-category NAME` / `--exclude-tag NAME` (repeatable; a tag may be
@@ -1154,7 +1209,7 @@ tag of a category whose name holds " · ", which a live filter would read as
 another category and tag), or would make a proposal the server does not take
 (more than 400 excluded categories or 400 excluded tags, letter-case twins
 counted, a query over 65,512 bytes after `/confirm?`, each ' taking three
-bytes, or over 65,246 bytes as the trading page posts it back with its own
+bytes, or over 65,187 bytes as the trading page posts it back with its own
 fields, where each ! ' ( ) ~ takes three bytes). The menus offer only the tags this backtest saw, so a
 category with every tag ticked is sent as the category itself (a tag of it the
 backtest never saw does not trade either), while one with only some ticked is

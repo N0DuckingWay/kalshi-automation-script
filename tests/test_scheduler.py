@@ -34,6 +34,7 @@ fixture.
 """
 import ast
 import contextlib
+import dataclasses
 import inspect
 import json
 import logging
@@ -72,6 +73,8 @@ from kalshi_betting.config import (
     DailyRuns,
     ScheduledRun,
 )
+
+from .conftest import make_model_pin
 
 # The mechanics tests below were written for two runs a day with up to four
 # blind-run retries. The shipped schedule is hourly with no retries, so they
@@ -1250,8 +1253,9 @@ class TestStartupCatchUp:
 
 class TestCheckLiveDefaults:
     """_check_live_defaults: at daemon start, one ERROR when every scheduled run
-    would exit 2 for want of usable saved live defaults, naming the fix; nothing
-    when a usable file is saved. It never raises, so main() still registers the
+    would exit 2 for want of usable saved live defaults (or of their pinned
+    model file), naming the fix; an INFO line naming the model when usable
+    defaults in model mode are saved, and nothing for usable ones out of it. It never raises, so main() still registers the
     run jobs, and main() calls it before registering them and before the
     catch-up."""
 
@@ -1331,6 +1335,76 @@ class TestCheckLiveDefaults:
             f"{_SAME_TITLE_CAP_ERA_MESSAGE}): every scheduled run will exit 2 until they are "
             "saved again through the defaults server (./start_dashboard.sh, run in "
             f"{scheduler.PROJECT_ROOT}); do not delete the file")
+
+    @staticmethod
+    def _save_model_mode() -> config.ModelPin:
+        """
+        Save config.py's toggles in model mode, with a pin no file backs, as the live defaults.
+
+        Returns:
+            config.ModelPin: The saved pin (XGBoost, fingerprint 1a2b3c4d...).
+        """
+        pin = make_model_pin()
+        config.save_live_defaults(dataclasses.replace(
+            config.live_settings(), **config.MODEL_FIXED_TOGGLES, model=pin), source="")
+        return pin
+
+    def test_saved_defaults_in_model_mode_name_the_model_the_runs_trade_with(
+            self, monkeypatch, caplog):
+        # A model file that passes every check: no ERROR, and one INFO line
+        # naming the model every scheduled run trades real money with
+        pin = self._save_model_mode()
+        checked = []
+        monkeypatch.setattr(scheduler, "check_model_pin", lambda p: checked.append(p))
+        with caplog.at_level(logging.INFO):
+            scheduler._check_live_defaults()
+        assert checked == [pin]
+        assert self._errors(caplog) == []
+        assert [r.getMessage() for r in caplog.records if r.name == "root"] == [
+            "The saved live defaults turn model-based trading on: every scheduled run trades "
+            f"real money at the chances XGBoost ({pin.file}) gives each pair"]
+
+    def test_a_pinned_model_file_that_cannot_be_used_is_named_first(self, caplog):
+        # The real check, over the tests' empty models folder: the file is
+        # missing, and the fix (train again, then save again) comes first
+        pin = self._save_model_mode()
+        with caplog.at_level(logging.INFO):
+            scheduler._check_live_defaults()
+        (first,) = self._errors(caplog)
+        assert first == (
+            f"The saved live defaults pin the model file {pin.file}, which cannot be used "
+            f"({config.check_model_pin(pin)}): every run in model mode will exit 2 until the "
+            f"models are trained again (python3 -m kalshi_betting.model_lab, run in "
+            f"{scheduler.PROJECT_ROOT}) and the live defaults are saved again with the new "
+            "file on the dashboard's Trading tab, or model-based trading is turned off there")
+        assert "is not in the models folder" in first
+        # ... and no line says the runs will trade with it
+        assert not any("trades real money" in r.getMessage() for r in caplog.records)
+
+    def test_a_pin_check_that_raises_is_named_and_never_escapes(self, monkeypatch, caplog):
+        # Anything unexpected in the check of the models folder is the problem
+        # named, so the daemon still goes on to register its run jobs
+        pin = self._save_model_mode()
+
+        def broken(_pin):
+            """
+            Stand in for a check of the models folder that fails unexpectedly.
+
+            Args:
+                _pin (config.ModelPin): The saved pin (unused).
+
+            Raises:
+                ValueError: Always.
+            """
+            raise ValueError("manifest unreadable")
+
+        monkeypatch.setattr(scheduler, "check_model_pin", broken)
+        with caplog.at_level(logging.INFO):
+            scheduler._check_live_defaults()
+        (first,) = self._errors(caplog)
+        assert first.startswith(f"The saved live defaults pin the model file {pin.file}, "
+                                "which cannot be used (it could not be checked: ValueError: "
+                                "manifest unreadable): ")
 
     @pytest.mark.usefixtures("saved_live_defaults")
     def test_a_usable_file_logs_nothing(self, caplog):

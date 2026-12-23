@@ -495,6 +495,9 @@ class TestPage:
     def test_each_kept_setting_is_worded(self, tmp_path, changes, expected):
         results = fx.model_results(saved="band")
         results.kept_settings.update(changes)
+        # What the Backtest tab's model replays held is the kept settings' own
+        kept = results.kept_settings
+        results.held_rebalance = (kept["min_price_move"], kept["rebalance_wait_days"])
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "s.html", results)
         notes = _notes(_blocks(page)[("view", "2026-09-01", "all")].html)
@@ -1216,9 +1219,11 @@ class TestLowerSections:
         assert _headings(section) == ["The final model files"]
         lead = _notes(section)[0]
         assert "built the same way as each tested month's model" in lead
-        assert "does not trade with them" in lead
-        # Nothing trades with these files yet, so the page must not say any run does
-        assert "live" not in section.lower()
+        # A live run trades with a file only once it is picked on the Trading
+        # tab and saved: the page says so and names no file as traded
+        assert lead.endswith("A live run trades with one only once it is picked under Model "
+                             "on the dashboard's Trading tab and saved.")
+        assert "traded" not in section.lower()
 
     def test_the_kinds_with_no_results_are_always_listed(self, pages):
         for name, kinds in (("two", ["XGBoost", "Neural network"]),
@@ -1240,6 +1245,8 @@ class TestLowerSections:
         results.first_month = None
         results.history = dict.fromkeys(results.history, ())
         results.settle_dropped = {}
+        # With no tested month nothing was replayed for the Backtest tab either
+        results.cap_replays = results.held_rebalance = None
         assert not backtester.model_results_problems(results)
         page = _build(tmp_path / "x.html", results)
         assert re.findall(r'<section id="sec-([a-z]+)">', page) == ["compare", "notes"]
@@ -1838,6 +1845,18 @@ class TestIsolation:
 # ─── Files and constants ──────────────────────────────────────────────────────
 
 class TestFiles:
+    def test_the_backtest_tab_s_model_replays_change_nothing_on_the_page(self, tmp_path):
+        # The results also hold the Backtest tab's model replays (cap_replays
+        # and held_rebalance), which this page never reads: it builds the
+        # same page from results with them as from results without
+        for saved in fx.SAVED_CHOICES:
+            filled = fx.model_results(saved=saved)
+            assert filled.cap_replays and filled.held_rebalance is not None
+            bare = fx.model_results(saved=saved, cap_replays=False)
+            assert bare.cap_replays is None
+            assert (_build(tmp_path / f"filled-{saved}.html", filled, rates=RATES)
+                    == _build(tmp_path / f"bare-{saved}.html", bare, rates=RATES))
+
     def test_the_page_and_the_results_layout_read_the_same_figures(self):
         # The page reads config's figures; the shape check binds them by value, so the
         # two must agree for the page to list what the layout lets a kind hold
