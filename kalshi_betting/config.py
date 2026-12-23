@@ -569,7 +569,7 @@ INTERVAL_DISCOUNT_SWEEP = (0.40, 0.45, 0.50, 0.55, 0.60, 0.65,
 RANK_BY_EXPECTED   = "expected"
 RANK_BY_WIN_PROFIT = "win-profit"
 RANK_BY_CHOICES    = (RANK_BY_EXPECTED, RANK_BY_WIN_PROFIT)
-RANK_BY_DEFAULT    = RANK_BY_WIN_PROFIT
+RANK_BY_DEFAULT    = RANK_BY_EXPECTED
 
 # The sell levels the backtest dashboard's Sell select offers, beside "no
 # selling": sell a whole position once its realized profit (what selling it at

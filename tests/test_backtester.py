@@ -34424,7 +34424,8 @@ class TestRankBy:
             assert config.expected_monthly_return(chance, cost, fee, days) == pytest.approx(
                 expected, abs=1e-3)
 
-    def test_a_run_told_nothing_uses_the_default(self):
+    def test_a_run_told_nothing_ranks_by_expected_return(self):
+        assert config.RANK_BY_DEFAULT == config.RANK_BY_EXPECTED == "expected"
         point = self._sim()
         assert point.rank_by == config.RANK_BY_DEFAULT
         assert [t.ticker_a for t in point.trades] == [_BY_CHOICE[config.RANK_BY_DEFAULT]]
