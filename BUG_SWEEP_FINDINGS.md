@@ -324,7 +324,7 @@ race protection — observed correctly dropping a stale candidate live).
   10/32/23), folded-and-narrowed (5 → BS-01), refuted (9, 10, 13).
 - Environment notes: live archive cutoff advanced 2026-06-04 → 2026-07-02 during this period
   (all 228 cached archive day slices are now stale and will refetch on the next pre-cutoff-window
-  run); prod balance is $256.77 (the old $1.14 log line came from unmerged branch
+  run); the prod balance reads correctly (an earlier wrong balance log line came from unmerged branch
   feat/multi-shard-support); `timeout`/`gtimeout` are not installed on this host (drivers enforced
   caps manually); this sweep's own runs appended to kalshi_arb.log / kalshi_backtest.log, created
   trade_log.xlsx (simulated rows only), wrote ~600MB of new live_days/candlestick cache, and
