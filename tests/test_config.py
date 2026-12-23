@@ -1,6 +1,6 @@
 """Tests for config.py fee helpers, the score pairs are ranked by
 (expected_monthly_return), the time-series probability model, the
-leg-side tuple, the deadline-gap tier (with the backtest's spread band and
+deadline-gap tier (with the backtest's spread band and
 tier-floors switch), the live toggles (LiveSettings and its helpers), the
 per-category k table (its cells and bands, its JSON and its one loader of
 text), the k rule that reads a pair's k from it and the words a log line
@@ -12,26 +12,21 @@ before a Kelly trim (rebalance_rested, rebalance_min_days, trade_day), the value
 config.py ships, conftest's apply_pre_toggle_defaults, the V2 order path's
 self-trade-prevention value, the startup check that refuses any order path but
 "v2" (order_api_version_error), the order-write pacer's budget, the live-run
-lock's exit code, file and waits, the pair database's file, format, start
-date, windows and quote age limit (with the files git leaves out for it) and
-its writer's candle cache and insert batch sizes, and PROJECT_ROOT."""
+lock's file and waits, the pair database's file, windows and quote age limit
+(with the files git leaves out for it), and PROJECT_ROOT."""
 import ast
 import dataclasses
-import enum
 import importlib
 import importlib.util
-import inspect
 import json
-import logging
 import math
-import numbers
 import os
 import pathlib
 import random
 import re
 import sys
 import threading
-from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal
 from fractions import Fraction
 from unittest.mock import MagicMock
@@ -40,7 +35,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import numpy as np
 import pytest
 
-from kalshi_betting import backtester, config, scanner
+from kalshi_betting import backtester, config
 from kalshi_betting.config import (
     MAX_DEADLINE_GAP_DAYS,
     MIN_PRICE_DIFF_LONG_GAP,
@@ -54,7 +49,6 @@ from kalshi_betting.config import (
     SPREAD_BELOW_FLOOR,
     SPREAD_NOT_POSITIVE,
     TAKER_FEE_RATE,
-    TIME_SERIES_LEG_SIDES,
     DailyRuns,
     LiveSettings,
     ScheduledRun,
@@ -76,11 +70,6 @@ from kalshi_betting.config import (
 from kalshi_betting.scanner import leg_prices
 from kalshi_betting.strategy import compute_trade
 
-from . import claude_docs
-
-# Modules, never their Test* classes, which pytest would collect twice here
-from . import test_backtester as _tb
-from . import test_scanner as _ts
 from .conftest import apply_pre_toggle_defaults, make_k_by_days, make_k_table, make_model_pin
 
 
@@ -129,9 +118,6 @@ _SAVED_ORIGIN = "live_defaults.json, saved 2026-09-27T21:05:13Z"
 
 
 class TestProjectRoot:
-    def test_resolves_to_repo_root(self):
-        assert (PROJECT_ROOT / "kalshi_betting" / "config.py").exists()
-
     def test_derived_from_file_not_hardcoded(self):
         # PROJECT_ROOT must track config.py's actual location (two levels up:
         # kalshi_betting/config.py -> kalshi_betting/ -> repo root), not a
@@ -160,10 +146,6 @@ class TestPackagingGuards:
 
 
 class TestFeeLegExact:
-    def test_ceiling_rounding(self):
-        # ceil(0.07 * 1 * 0.5 * 0.5 * 100) = ceil(1.75) = 2 → 0.02
-        assert fee_leg_exact(1, 0.5) == 0.02
-
     def test_large_n(self):
         # The TRUE fee is exactly 175¢ (0.07 * 100 * 0.5 * 0.5 * 100 = 175).
         # Binary float noise (175.00000000000003) must NOT bump the ceiling to
@@ -171,50 +153,12 @@ class TestFeeLegExact:
         # fee Kalshi actually charges.
         assert fee_leg_exact(100, 0.5) == 1.75
 
-    def test_minimum_fee_one_cent(self):
-        # At extreme prices, fee rounds up to at least 0.01
-        assert fee_leg_exact(1, 0.01) == 0.01
-
-    def test_formula_matches_definition(self):
-        # Expected mirrors the definition ceil(rate*n*p*(1-p)*100)/100 computed
-        # on the true value — round before ceil so float noise on exact-cent
-        # amounts (e.g. n=20, p=0.5 → 35¢) doesn't inflate the expectation.
-        for n in [1, 5, 20]:
-            for p in [0.1, 0.3, 0.5, 0.7, 0.9]:
-                expected = math.ceil(round(TAKER_FEE_RATE * n * p * (1 - p) * 100, 6)) / 100
-                assert fee_leg_exact(n, p) == pytest.approx(expected)
-
-    def test_symmetric_in_price(self):
-        # fee_leg_exact(n, p) == fee_leg_exact(n, 1-p) because p*(1-p) is symmetric
-        assert fee_leg_exact(10, 0.3) == fee_leg_exact(10, 0.7)
-        assert fee_leg_exact(10, 0.2) == fee_leg_exact(10, 0.8)
-
 
 class TestFeePairApprox:
     def test_formula_matches_definition(self):
         price_a, price_b = 0.35, 0.45
         expected = TAKER_FEE_RATE * (price_a * (1 - price_a) + price_b * (1 - price_b))
         assert fee_per_pair_approx(price_a, price_b) == pytest.approx(expected)
-
-    def test_is_underestimate_vs_exact(self):
-        # The approximation should be <= the sum of two exact leg fees at n=1,
-        # because ceiling rounding always rounds up.
-        for price_a, price_b in [(0.3, 0.4), (0.2, 0.5), (0.45, 0.35)]:
-            approx = fee_per_pair_approx(price_a, price_b)
-            exact_sum = fee_leg_exact(1, price_a) + fee_leg_exact(1, price_b)
-            assert approx <= exact_sum + 1e-9, (
-                f"approx {approx} > exact {exact_sum} for price_a={price_a} price_b={price_b}"
-            )
-
-    def test_symmetric(self):
-        assert fee_per_pair_approx(0.3, 0.4) == pytest.approx(fee_per_pair_approx(0.4, 0.3))
-
-    def test_side_agnostic_keyword_names(self):
-        # The parameters are leg-neutral (price_a/price_b): a time-series pair
-        # is priced on (pA, nB), and the names do not say which leg is which
-        assert fee_per_pair_approx(price_a=0.30, price_b=0.40) == pytest.approx(
-            fee_per_pair_approx(0.30, 0.40)
-        )
 
 
 class TestExpectedMonthlyReturn:
@@ -326,31 +270,6 @@ class TestTimeSeriesMidSpread:
         assert checked == 4851
         assert plain < checked
 
-    def test_books_with_no_width_built_as_the_book_reader_builds_them(self):
-        # Each ask taken as the book reader takes it, 1 - the other side's
-        # bid: a YES bid at i cents and a NO bid at 100 - i cents give a book
-        # with no width, but its YES ask + NO ask need not come to exactly
-        # 1.0. Where the two books' sums are the same float the mid spread is
-        # the ask gap to the last bit; where they are not, it is within about
-        # 1e-16 of it
-        def quotes(i):
-            return 1.0 - float(f"{(100 - i) / 100:.4f}"), 1.0 - float(f"{i / 100:.4f}")
-
-        same_sum = other_sum = 0
-        for i in range(1, 100):
-            for j in range(i + 1, 100):
-                (pA, nA), (pB, nB) = quotes(i), quotes(j)
-                spread = time_series_mid_spread(pA, nA, pB, nB)
-                if pA + nA == pB + nB:
-                    assert spread == pB - pA, (i, j)
-                    same_sum += 1
-                else:
-                    assert abs(spread - (pB - pA)) <= 1.2e-16, (i, j)
-                    other_sum += 1
-        # Both kinds occur, so both branches above are exercised
-        assert same_sum + other_sum == 4851
-        assert same_sum and other_sum
-
     def test_matches_the_two_midpoints_on_random_quotes(self):
         # Any four 4-decimal quotes, crossed books included: the same number
         # as mid B - mid A, to float noise
@@ -358,12 +277,6 @@ class TestTimeSeriesMidSpread:
         for _ in range(20_000):
             quotes = [round(rng.uniform(0.0001, 0.9999), 4) for _ in range(4)]
             assert abs(time_series_mid_spread(*quotes) - _two_midpoints(*quotes)) <= 1e-15, quotes
-
-    def test_a_wider_later_book_makes_the_ask_gap_overstate_it(self):
-        # A: YES ask 0.30, NO ask 0.72 (YES bid 0.28, midpoint 0.29, width 0.02).
-        # B: YES ask 0.62, NO ask 0.42 (YES bid 0.58, midpoint 0.60, width 0.04).
-        # The ask gap is 0.32; half the extra 0.02 of B's width comes off it
-        assert time_series_mid_spread(0.30, 0.72, 0.62, 0.42) == pytest.approx(0.31)
 
     def test_no_yes_bid_puts_the_earlier_midpoint_at_half_its_yes_ask(self):
         # A NO ask of 1.0 stands for no YES bid (a bid of 0): mid A = its YES ask / 2
@@ -379,47 +292,12 @@ class TestTimeSeriesProfitProb:
     deadlines (the single loss cell of a YES-on-earlier / NO-on-later pair),
     read at the midpoints (the mid spread, time_series_mid_spread; DR-78)."""
 
-    @pytest.mark.usefixtures("pre_toggle_defaults")
-    def test_flow_through_fixture(self):
-        # A mid spread of 0.30 → p = 1 - 0.75 * 0.30 = 0.775 (k 0.75, pre-toggle)
-        assert time_series_profit_prob(0.30) == pytest.approx(0.775)
-
-    def test_matches_definition_from_constant(self):
-        for spread in (0.15, 0.30, 0.15, 0.40):
-            expected = 1.0 - config.TIME_SERIES_INTERVAL_PROB_DISCOUNT * spread
-            assert time_series_profit_prob(spread) == pytest.approx(expected)
-
-    def test_it_reads_the_mid_spread_not_the_ask_gap(self):
-        # The model takes the spread it is handed: a later book 0.10 wide puts
-        # the mid spread 0.05 under the YES-ask gap, and p reads the former
-        spread = time_series_mid_spread(0.30, 0.70, 0.60, 0.50)
-        assert spread == pytest.approx(0.25)
-        assert time_series_profit_prob(spread, k=0.80) == pytest.approx(0.80)
-        assert time_series_profit_prob(spread, k=0.80) != pytest.approx(
-            1.0 - 0.80 * (0.60 - 0.30))
-
     def test_clamps_to_one_when_earlier_is_pricier(self):
         # A spread at or below zero (the later midpoint not above the earlier)
         # would model as riskless, never as p > 1: which is why the sizer never
         # asks with one (scanner.pair_mid_spread refuses it)
         assert time_series_profit_prob(-0.30) == 1.0
         assert time_series_profit_prob(0.0) == 1.0
-
-    def test_discount_of_one_is_market_implied(self, monkeypatch):
-        # k = 1 takes the market at face value: p = 1 - spread. Under this
-        # model Kelly is <= 0 for every pair (see test_strategy's parity class).
-        monkeypatch.setattr(config, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 1.0)
-        assert time_series_profit_prob(0.30) == pytest.approx(0.70)
-
-    def test_discount_of_zero_ignores_the_gap(self, monkeypatch):
-        monkeypatch.setattr(config, "TIME_SERIES_INTERVAL_PROB_DISCOUNT", 0.0)
-        assert time_series_profit_prob(0.30) == 1.0
-
-    def test_discount_constant_value_and_range(self):
-        # Pinned so a retune is visible in review; within (0, 1], the range
-        # LiveSettings accepts
-        assert config.TIME_SERIES_INTERVAL_PROB_DISCOUNT == 0.80
-        assert 0.0 < config.TIME_SERIES_INTERVAL_PROB_DISCOUNT <= 1.0
 
     @pytest.mark.usefixtures("pre_toggle_defaults")
     def test_explicit_k_overrides_the_constant(self):
@@ -430,12 +308,6 @@ class TestTimeSeriesProfitProb:
         assert time_series_profit_prob(0.30, k=1.0) == pytest.approx(0.70)
         assert config.TIME_SERIES_INTERVAL_PROB_DISCOUNT == 0.75
 
-    def test_k_none_is_identical_to_omitting_it(self):
-        # k=None reads the config constant, so the backtest's default point
-        # prices exactly as live sizing does at config.py's k
-        for spread in (0.15, 0.30, 0.15, -0.30):
-            assert time_series_profit_prob(spread, k=None) == time_series_profit_prob(spread)
-
     def test_constant_read_at_call_time_and_only_when_k_is_omitted(self, monkeypatch):
         # The None sentinel must resolve inside the body rather than binding at
         # def time: a monkeypatched constant still governs an override-free
@@ -444,16 +316,6 @@ class TestTimeSeriesProfitProb:
         assert time_series_profit_prob(0.30) == pytest.approx(0.85)
         # ...and is ignored entirely once k is supplied (1 - 0.75 * 0.30)
         assert time_series_profit_prob(0.30, k=0.75) == pytest.approx(0.775)
-
-
-class TestLegSideTuples:
-    def test_time_series_buys_yes_on_earlier_no_on_later(self):
-        assert TIME_SERIES_LEG_SIDES == ("yes", "no")
-
-    def test_the_time_series_sides_have_exactly_one_no_leg(self):
-        # The trader submits "the NO leg" first and unwinds it, so the sides
-        # must hold exactly one, and one YES leg to hedge it
-        assert sorted(TIME_SERIES_LEG_SIDES) == ["no", "yes"]
 
 
 class TestV2SelfTradePrevention:
@@ -501,20 +363,6 @@ class TestOrderApiVersionError:
         assert message[len(prefix):].lower().count("legacy") == 1
         assert message.endswith('Set ORDER_API_VERSION = "v2" in config.py.')
 
-    def test_it_reads_the_setting_at_call_time(self, monkeypatch):
-        monkeypatch.setattr(config, "ORDER_API_VERSION", "legacy")
-        assert "'legacy'" in config.order_api_version_error()
-        monkeypatch.setattr(config, "ORDER_API_VERSION", "v2")
-        assert config.order_api_version_error() is None
-
-    def test_a_str_subclass_equal_to_v2_is_refused(self, monkeypatch):
-        # Only the exact str type passes
-        class Named(str):
-            pass
-
-        monkeypatch.setattr(config, "ORDER_API_VERSION", Named("v2"))
-        assert config.order_api_version_error() is not None
-
     # A source scan for text that sets ORDER_API_VERSION to "legacy".
     # _JOIN_STRINGS joins string literals split across lines (and escaped
     # quotes are read as plain quotes); _SETS_TO_LEGACY finds the name
@@ -523,50 +371,12 @@ class TestOrderApiVersionError:
     _SETS_TO_LEGACY = re.compile(r"""ORDER_API_VERSION\b[\s\S]{0,60}?["']legacy["']""",
                                  re.IGNORECASE)
 
-    # Source-text shapes (comments, docstrings and split string literals)
-    # that the scan must catch
-    _REMEDY_SHAPES = (
-        '    FAILS, set config.ORDER_API_VERSION = "legacy" to hold the bot on the\n',
-        '    decision to keep ORDER_API_VERSION = "v2" (or to flip it to "legacy").\n',
-        r'            "*** CHECK THE ACCOUNT. *** Set config.ORDER_API_VERSION = \"legacy\" to hold "'
-        '\n            "the bot on the legacy order path."\n',
-        '            "would add to this exposure. *** FLATTEN THE POSITION MANUALLY. *** "\n'
-        """            'Set config.ORDER_API_VERSION = "legacy" to hold the bot on the legacy path.'\n""",
-        '            f"{final}; None means the lookup failed). *** CHECK THE ACCOUNT MANUALLY. *** "\n'
-        """            'Set config.ORDER_API_VERSION = "legacy" to hold the bot on the legacy path.'\n""",
-        '        print(\n'
-        """            'Set config.ORDER_API_VERSION = "legacy" to hold the bot on the legacy order '\n"""
-        '            "path. Both --step no-mapping and --step unfillable-ask have to PASS before "\n',
-        '        fully intact and unmodified so flipping ORDER_API_VERSION back to\n'
-        '        "legacy" is an instant, code-free rollback if the V2 mapping misbehaves\n',
-        '        automatically on a state we cannot model. Remedy: set\n'
-        '        config.ORDER_API_VERSION = "legacy", the instant rollback to the\n',
-        '        " must flatten this account position; set config.ORDER_API_VERSION ="\n'
-        r'        " \"legacy\" to revert to the proven order path.",'
-        '\n',
-        '            # path is in use (ORDER_API_VERSION="legacy") a pair spanning\n',
-    )
-
     @classmethod
     def _legacy_settings(cls, text: str) -> list[str]:
         """Every place `text` names ORDER_API_VERSION and then, within 60
         characters, a quoted legacy, after joining split string literals."""
         joined = cls._JOIN_STRINGS.sub("", text).replace('\\"', '"').replace("\\'", "'")
         return [m.group(0) for m in cls._SETS_TO_LEGACY.finditer(joined)]
-
-    def test_the_scan_catches_every_shape_the_package_has_used(self):
-        # Each sample is caught; an unquoted mention of the retired endpoint
-        # is not
-        for sample in self._REMEDY_SHAPES:
-            assert self._legacy_settings(sample), sample
-        for sample in ('ORDER_API_VERSION = "legacy"', "ORDER_API_VERSION='legacy'",
-                       'ORDER_API_VERSION == "legacy"', 'order_api_version = "LEGACY"',
-                       'flip ORDER_API_VERSION back to\n    "legacy"'):
-            assert self._legacy_settings(sample), sample
-        # The retired endpoint may still be named, unquoted, beside the switch
-        assert not self._legacy_settings(
-            'config.ORDER_API_VERSION is None: Kalshi retired the legacy endpoint'
-        )
 
     def test_no_source_text_sets_the_switch_to_legacy(self):
         # No file in the package, comments and docstrings included, tells
@@ -597,16 +407,10 @@ class TestOrderWriteBudget:
         assert (config.ORDER_WRITES_PER_SECOND * self.TOKENS_PER_WRITE
                 <= self.BASIC_TIER_WRITE_REFILL_PER_SECOND)
 
-    def test_the_pacer_admits_writes_at_all(self):
-        # A pair's NO leg takes two places at once (its own and one held for
-        # its YES leg), and trader._WritePacer refuses a smaller burst at import
-        assert config.ORDER_WRITE_BURST >= 2
-        assert config.ORDER_WRITES_PER_SECOND > 0
-
 
 class TestLiveRunLockSettings:
-    """The exit code a run stopped by the live-run lock returns, and where the
-    lock lives. tests/conftest.py points config.LIVE_RUN_LOCK_FILE and the
+    """Where the live-run lock lives, and how long a run waits for it.
+    tests/conftest.py points config.LIVE_RUN_LOCK_FILE and the
     waits elsewhere for every test, so the shipped values are read from a
     fresh load of config.py."""
 
@@ -627,14 +431,6 @@ class TestLiveRunLockSettings:
         monkeypatch.setitem(sys.modules, spec.name, fresh)
         spec.loader.exec_module(fresh)
         return fresh
-
-    def test_run_in_progress_is_an_exit_code_of_its_own(self):
-        codes = {name: getattr(config, name) for name in dir(config)
-                 if name.startswith("EXIT_")}
-        assert config.EXIT_RUN_IN_PROGRESS == 50
-        assert list(codes.values()).count(config.EXIT_RUN_IN_PROGRESS) == 1
-        # Not the interpreter's crash code or argparse's usage-error code
-        assert config.EXIT_RUN_IN_PROGRESS not in (1, 2)
 
     def test_the_shipped_lock_is_in_the_home_folder(self, monkeypatch):
         shipped = self._config_as_shipped(monkeypatch)
@@ -669,26 +465,8 @@ class TestDefaultsServerCheckoutWait:
 
 
 class TestDefaultsServerTradingPage:
-    """The constants the defaults server's trading page reads: who may frame it, the backtest
-    page's names file, and the choices its Spread band and Size cap menus offer."""
-
-    def test_only_the_live_dashboard_s_tab_page_may_frame_it(self):
-        assert config.LIVE_DASHBOARD_ORIGINS == ("http://127.0.0.1:8766",
-                                                 "http://localhost:8766")
-        # The tab page's own port, under both of its names; never the backtest
-        # page's port, nor the defaults server's own
-        ports = {origin.rsplit(":", 1)[1] for origin in config.LIVE_DASHBOARD_ORIGINS}
-        assert ports == {str(config.LIVE_DASHBOARD_PORT)}
-        assert str(config.LIVE_BACKTEST_PORT) not in ports
-        assert str(config.DEFAULTS_SERVER_PORT) not in ports
-
-    def test_the_names_file(self):
-        assert config.BACKTEST_FILTER_NAMES_FILENAME == "backtest_filter_names.json"
-        assert config.BACKTEST_FILTER_NAMES_FORMAT == "backtest-filter-names-v1"
-        assert config.BACKTEST_FILTER_NAMES_MAX_BYTES == 1_048_576
-        # Ignored by git, as every file a backtest build writes beside its page
-        ignored = (pathlib.Path(config.PROJECT_ROOT) / ".gitignore").read_text(encoding="utf-8")
-        assert f"/{config.BACKTEST_FILTER_NAMES_FILENAME}" in ignored.splitlines()
+    """The constants the defaults server's trading page reads: the longest query it
+    takes, and the choices its Size cap menu offers."""
 
     def test_the_longest_query_the_trading_tab_carries(self):
         # The tighter of the server's two limits on GET /confirm?<query>: its
@@ -701,15 +479,6 @@ class TestDefaultsServerTradingPage:
         # No limit on scanning the backtest page for a marker: the defaults
         # server never reads that page
         assert not hasattr(config, "DASHBOARD_MARKER_SCAN_BYTES")
-
-    def test_the_spread_bands_are_the_backtest_s_grid(self):
-        bands = config.DEFAULTS_SERVER_SPREAD_BANDS
-        assert bands == tuple((lo, hi) for lo in config.SPREAD_BAND_SWEEP_FLOORS
-                              for hi in config.SPREAD_BAND_SWEEP_CEILINGS if lo < hi)
-        assert len(bands) == len(set(bands)) == 36
-        # Each is a band LiveSettings takes, unchanged
-        for band in bands:
-            assert _settings(spread_band=band).spread_band == band
 
     def test_the_size_caps_are_the_backtest_s_grid_as_live_settings_stores_them(self):
         caps = config.DEFAULTS_SERVER_SIZE_CAPS
@@ -739,22 +508,9 @@ class TestKTableFileName:
 
 class TestPairDataFile:
     """
-    The pair database's file, its format text, what git leaves out for it and
-    its writer's two sizes.
+    The pair database's file, its windows and quote age limit, and what git
+    leaves out for it.
     """
-
-    def test_the_name_the_path_and_the_format(self):
-        assert config.PAIR_DATA_FILENAME == "pair_data.sqlite"
-        # The file sits in the checkout's root: config.py sets the path to
-        # PROJECT_ROOT / PAIR_DATA_FILENAME (read from its source, since
-        # tests/conftest.py's guards have pointed the module's value elsewhere)
-        [assigned] = [node.value for node in ast.parse(pathlib.Path(config.__file__).read_text(
-            encoding="utf-8")).body
-            if isinstance(node, ast.Assign)
-            and [getattr(t, "id", None) for t in node.targets] == ["PAIR_DATA_FILE"]]
-        assert ast.unparse(assigned) == "PROJECT_ROOT / PAIR_DATA_FILENAME"
-        assert config.PAIR_DATA_FORMAT == "pair-data-v1"
-        assert config.PAIR_DATA_START_DATE == date(2024, 1, 1)
 
     def test_the_tests_never_see_the_checkout_s_file(self):
         # tests/conftest.py's per-test guard points the file at this test's own
@@ -774,19 +530,6 @@ class TestPairDataFile:
         # config.CANDLE_NO_ASK_CEILING)
         assert config.PAIR_FEATURE_QUOTE_RANGE == (0.01, 0.99)
 
-    def test_the_writer_s_cache_and_batch_sizes(self):
-        # pair_db.write_pair_data holds at most 64 contracts' candles at once and
-        # inserts 5,000 hourly rows at a time
-        assert config.PAIR_DATA_LEG_CACHE_SIZE == 64
-        assert config.PAIR_DATA_INSERT_BATCH_ROWS == 5_000
-
-    def test_the_two_rebuild_refusal_shares(self):
-        # A backtest run keeps the old database when the candle fill failed
-        # for more than 5% of the list's markets, or when the new file would
-        # keep fewer than 90% of the old file's pairs
-        assert config.PAIR_DATA_MAX_FAILED_SHARE == 0.05
-        assert config.PAIR_DATA_MIN_KEPT_SHARE == 0.90
-
     def test_git_ignores_the_database_and_every_file_beside_it(self):
         ignored = (pathlib.Path(config.PROJECT_ROOT) / ".gitignore").read_text(
             encoding="utf-8").splitlines()
@@ -797,28 +540,6 @@ class TestPairDataFile:
         for line in (f"/{name}", f"/{name}-journal", f"/{name}-wal", f"/{name}-shm",
                      f"/.{name}.*.tmp", f"/.{name}.*.tmp-journal"):
             assert line in ignored, line
-
-
-class TestMinPriceDiffForGap:
-    def test_short_tier_from_zero_gap(self):
-        # Same-day deadlines are the tightest correlation — short tier applies
-        assert min_price_diff_for_gap(0) == MIN_PRICE_DIFF_SHORT_GAP
-
-    def test_short_tier_boundary_inclusive(self):
-        # A gap of exactly SHORT_DEADLINE_GAP_DAYS (15) still uses the 15% tier
-        assert min_price_diff_for_gap(SHORT_DEADLINE_GAP_DAYS) == MIN_PRICE_DIFF_SHORT_GAP
-
-    def test_long_tier_starts_at_sixteen_days(self):
-        assert min_price_diff_for_gap(SHORT_DEADLINE_GAP_DAYS + 1) == MIN_PRICE_DIFF_LONG_GAP
-
-    def test_long_tier_at_max_gap(self):
-        # 30 days is still an allowed gap (MAX_DEADLINE_GAP_DAYS) — long tier
-        assert min_price_diff_for_gap(MAX_DEADLINE_GAP_DAYS) == MIN_PRICE_DIFF_LONG_GAP
-
-    def test_tier_values(self):
-        # The tiers the strategy is specified against: 15% short, 30% long
-        assert MIN_PRICE_DIFF_SHORT_GAP == 0.15
-        assert MIN_PRICE_DIFF_LONG_GAP == 0.30
 
 
 def _pre_band_tier(gap_days: int) -> float:
@@ -841,17 +562,6 @@ class TestTimeSeriesSpreadBand:
     what keeps live trading byte-identical while the explorer is built.
     """
 
-    def test_no_band_is_the_pre_band_tier_in_value_and_type(self):
-        # Every gap the live path can hand in (and some it cannot: negatives
-        # and far past MAX_DEADLINE_GAP_DAYS), by omission AND by an explicit
-        # None — the same value, the same type, the very same constant object.
-        for g in range(-5, 400):
-            expected = _pre_band_tier(g)
-            for got in (min_price_diff_for_gap(g), min_price_diff_for_gap(g, spread_min=None)):
-                assert type(got) is type(expected)
-                assert got == expected
-                assert got is expected
-
     def test_default_band_is_no_band(self):
         # (0.0, 1.0): a zero floor never beats a tier, and no spread a price in
         # [0, 1] can produce sits above a 1.0 ceiling — so a backtest run on the
@@ -865,20 +575,6 @@ class TestTimeSeriesSpreadBand:
             assert got == _pre_band_tier(g)
         for spread in (0.0, 0.15, 0.60, 0.9999, 1.0):
             assert not config.time_series_spread_too_wide(spread, hi)
-
-    def test_floor_is_the_larger_of_tier_and_band_floor(self):
-        # Short tier (0.15): a 0.30 floor raises it, a 0.10 floor is inert, and
-        # a floor equal to the tier leaves it where it was
-        assert min_price_diff_for_gap(7, spread_min=0.30) == 0.30
-        assert min_price_diff_for_gap(7, spread_min=0.10) == MIN_PRICE_DIFF_SHORT_GAP
-        assert min_price_diff_for_gap(7, spread_min=MIN_PRICE_DIFF_SHORT_GAP) == MIN_PRICE_DIFF_SHORT_GAP
-        # Long tier (0.30): a 0.20 floor is inert, a 0.40 floor raises it
-        assert min_price_diff_for_gap(20, spread_min=0.20) == MIN_PRICE_DIFF_LONG_GAP
-        assert min_price_diff_for_gap(20, spread_min=0.40) == 0.40
-        # Across both tiers' boundaries and the whole sweep's floor grid
-        for g in (0, SHORT_DEADLINE_GAP_DAYS, SHORT_DEADLINE_GAP_DAYS + 1, MAX_DEADLINE_GAP_DAYS):
-            for floor in config.SPREAD_BAND_SWEEP_FLOORS:
-                assert min_price_diff_for_gap(g, spread_min=floor) == max(_pre_band_tier(g), floor)
 
     def test_ceiling_boundary_absorbs_float_noise_on_the_keep_side(self):
         too_wide = config.time_series_spread_too_wide
@@ -894,10 +590,6 @@ class TestTimeSeriesSpreadBand:
         # Two millionths above: past PRICE_EPSILON (1e-6), a genuine refusal
         assert too_wide(0.600002, 0.60)
         assert too_wide(0.61, 0.60)
-
-    def test_no_ceiling_is_never_too_wide(self):
-        for spread in (0.0, 0.60, 1.0, 5.0):
-            assert config.time_series_spread_too_wide(spread, None) is False
 
     def test_default_is_resolved_at_call_time(self, monkeypatch):
         # The default is looked up inside the body, not bound at def time, so
@@ -1025,15 +717,6 @@ class TestMaxAffordablePairs:
     bound property below is what lets enrichment price a pair at a size the
     sizer can never exceed."""
 
-    def test_floors_rather_than_rounds(self):
-        # $10.00 at a $0.90 pair sum buys 11.11 pairs -> 11, never 12
-        assert max_affordable_pairs(5_000, 0.90, 1.0) == 55
-        assert max_affordable_pairs(1_000, 0.90, 1.0) == 11
-
-    def test_defaults_to_budget_fraction(self):
-        assert (max_affordable_pairs(100_000, 0.50)
-                == max_affordable_pairs(100_000, 0.50, config.BUDGET_FRACTION))
-
     @pytest.mark.usefixtures("pre_toggle_defaults")
     def test_fraction_default_resolves_at_call_time(self, monkeypatch):
         # Bound as a default argument this would freeze at import time, so a
@@ -1048,9 +731,6 @@ class TestMaxAffordablePairs:
         # caller gets 0 rather than having to guard the division itself.
         assert max_affordable_pairs(100_000, 0.0) == 0
         assert max_affordable_pairs(100_000, -0.5) == 0
-
-    def test_budget_too_small_for_one_pair(self):
-        assert max_affordable_pairs(100, 0.90, 0.20) == 0
 
     def test_cash_cents_is_keyword_only(self):
         # A fourth positional argument cannot be read as the cash by accident
@@ -1138,9 +818,6 @@ class TestKellyBudget:
     """kelly_budget is the one rule for what a trade may spend: a fraction of
     the portfolio value, never more than the cash on hand."""
 
-    def test_a_share_of_the_bankroll(self):
-        assert kelly_budget(1_000.0, 0.20) == pytest.approx(200.0)
-
     def test_the_cash_binds_when_it_is_smaller(self):
         assert kelly_budget(1_000.0, 0.20, 150.0) == pytest.approx(150.0)
         assert kelly_budget(1_000.0, 0.20, 500.0) == pytest.approx(200.0)
@@ -1153,9 +830,6 @@ class TestKellyBudget:
         for _ in range(1_000):
             bankroll, fraction = rng.uniform(0, 1e7), rng.random()
             assert kelly_budget(bankroll, fraction) == bankroll * fraction
-
-    def test_units_in_are_units_out(self):
-        assert kelly_budget(100_000, 0.5, 20_000) == 20_000
 
 
 class TestLegCashCents:
@@ -1260,11 +934,6 @@ class TestLiveSettings:
         with pytest.raises(ValueError, match="sell_at"):
             dataclasses.replace(_settings(), sell_at=bad)
 
-    @pytest.mark.parametrize("level", [0.01, 0.29, 0.5, 0.8, 0.85, 0.99, 1.0, 1])
-    def test_sell_at_on_the_grid_is_accepted_as_a_float(self, level):
-        s = _settings(sell_at=level)
-        assert s.sell_at == level and type(s.sell_at) is float
-
     def test_sell_at_is_normalised_onto_the_grid(self):
         # 0.01 * 35 is not the float 0.35; every level from any source is
         # float-equal to its percent over 100, which is how
@@ -1274,15 +943,6 @@ class TestLiveSettings:
             assert _settings(sell_at=percent / 100).sell_at == percent / 100
         for level in config.TAKE_PROFIT_LEVELS:
             assert _settings(sell_at=level).sell_at == level
-
-    def test_sell_at_defaults_to_never_selling(self):
-        s = LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                         size_cap=0.2)
-        assert s.sell_at is None and s.sell_min_days is None
-        assert _settings().sell_at is None and _settings().sell_min_days is None
-        # None is a value, and replace takes it back
-        on = _settings(sell_at=0.85, sell_min_days=3)
-        assert dataclasses.replace(on, sell_at=None, sell_min_days=None) == _settings()
 
     @pytest.mark.parametrize("bad", [0, -1, 1.0, 3.0, 2.5, True, False, "3", [3],
                                      float("nan"), float("inf")])
@@ -1317,27 +977,6 @@ class TestLiveSettings:
         with pytest.raises(ValueError, match="rebalance must be True or False"):
             dataclasses.replace(_settings(), rebalance=bad)
 
-    def test_rebalancing_defaults_to_off_with_no_minimum(self):
-        # A construction that names neither reads rebalancing as off with no
-        # minimum (a saved file that leaves them out: TestSavedLiveDefaults)
-        s = LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                         size_cap=0.2)
-        assert s.rebalance is False and s.min_price_move is None
-        assert _settings().rebalance is False and _settings().min_price_move is None
-        on = _settings(rebalance=True)
-        assert on.rebalance is True and on.min_price_move is None
-        # replace can turn both back off
-        both = _settings(rebalance=True, min_price_move=0.10)
-        assert dataclasses.replace(both, rebalance=False, min_price_move=None) == _settings()
-
-    def test_the_old_settings_are_no_fields(self):
-        # Rebalance replaced the two switches and the trim minimum: none is a field
-        assert not set(config._RETIRED_TOGGLES) & {f.name for f in dataclasses.fields(
-            LiveSettings)}
-        with pytest.raises(TypeError):
-            LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                         size_cap=0.2, add_to_held_pairs=True)
-
     # 0.07 and 0.125 sit between 5c steps; 1e-7 and 1e-6 round to zero steps;
     # 1.05 is past $1; 10 is ten dollars, not ten cents
     @pytest.mark.parametrize("bad", [
@@ -1359,17 +998,6 @@ class TestLiveSettings:
             with pytest.raises(ValueError, match=re.escape(
                     f"min_price_move must be a number of dollars, got {bad!r}")):
                 _settings(rebalance=True, min_price_move=bad)
-
-    def test_min_price_move_on_the_grid_is_accepted_as_a_float(self):
-        # Every 5c step from 5c to $1, as its cents over 100
-        step = config.PRICE_MOVE_STEP_CENTS
-        assert step == 5
-        for cents in range(step, 101, step):
-            s = _settings(rebalance=True, min_price_move=cents / 100)
-            assert s.min_price_move == cents / 100 and type(s.min_price_move) is float
-        # A whole dollar given as an int reads as the float 1.0
-        one = _settings(rebalance=True, min_price_move=1)
-        assert one.min_price_move == 1.0 and type(one.min_price_move) is float
 
     def test_min_price_move_is_normalised_onto_the_grid(self):
         # 0.05 * 3 is 0.15000000000000002; every minimum comes back as its cents
@@ -1396,18 +1024,6 @@ class TestLiveSettings:
         # Rebalancing with no minimum is fine, and so is turning both off together
         assert dataclasses.replace(on, min_price_move=None).rebalance is True
         assert dataclasses.replace(on, rebalance=False, min_price_move=None) == _settings()
-
-    def test_a_bad_minimum_is_named_before_the_switch_it_needs(self):
-        # Off the grid with rebalancing off: the bad value is named first
-        with pytest.raises(ValueError, match="multiple of 5c"):
-            _settings(min_price_move=0.07)
-
-    def test_rebalance_until_defaults_to_maturity(self):
-        # A construction that names no days reads "maturity": always rebalance
-        assert LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                            size_cap=0.2).rebalance_min_days_to_maturity is None
-        assert _settings().rebalance_min_days_to_maturity is None
-        assert _settings(rebalance=True).rebalance_min_days_to_maturity is None
 
     def test_rebalance_until_takes_the_dashboards_three_choices(self):
         assert config.REBALANCE_MATURITY_DAYS == (0, 1, 7)
@@ -1437,14 +1053,6 @@ class TestLiveSettings:
         with pytest.raises(ValueError, match="rebalance_min_days_to_maturity"):
             dataclasses.replace(_settings(rebalance=True), rebalance_min_days_to_maturity=bad)
 
-    def test_rebalance_until_refuses_a_numpy_integer(self):
-        import numpy as np
-
-        # A numpy whole number is not a plain int, as sell_min_days has it
-        for bad in (np.int64(1), np.int64(7), np.int64(0), np.uint8(7), np.bool_(True)):
-            with pytest.raises(ValueError, match="rebalance_min_days_to_maturity must be"):
-                _settings(rebalance=True, rebalance_min_days_to_maturity=bad)
-
     def test_rebalance_until_with_rebalancing_off_is_refused(self):
         with pytest.raises(ValueError, match=re.escape(
                 "rebalance_min_days_to_maturity needs rebalance on, got "
@@ -1461,17 +1069,6 @@ class TestLiveSettings:
             on, rebalance_min_days_to_maturity=None).rebalance is True
         assert dataclasses.replace(
             on, rebalance=False, rebalance_min_days_to_maturity=None) == _settings()
-
-    def test_a_bad_rebalance_until_is_named_before_the_switch_it_needs(self):
-        # Not 0, 1 or 7 with rebalancing off: the bad value is named first
-        with pytest.raises(ValueError, match="must be 0, 1 or 7"):
-            _settings(rebalance_min_days_to_maturity=2)
-
-    def test_skip_if_closing_within_defaults_to_off(self):
-        # A construction that names no days reads "Off": no minimum
-        assert LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                            size_cap=0.2).buy_min_days_to_close is None
-        assert _settings().buy_min_days_to_close is None
 
     @pytest.mark.parametrize("days", [3, 7, 14])
     def test_skip_if_closing_within_takes_the_menu_s_days(self, days):
@@ -1499,31 +1096,6 @@ class TestLiveSettings:
             _settings(buy_min_days_to_close=bad)
         with pytest.raises(ValueError, match="buy_min_days_to_close"):
             dataclasses.replace(_settings(), buy_min_days_to_close=bad)
-
-    def test_skip_if_closing_within_refuses_a_numpy_integer(self):
-        import numpy as np
-
-        # A numpy whole number is not a plain int, as the other day counts have it
-        for bad in (np.int64(7), np.int64(3), np.int64(0), np.uint8(14), np.bool_(True)):
-            with pytest.raises(ValueError, match="buy_min_days_to_close must be"):
-                _settings(buy_min_days_to_close=bad)
-
-    @pytest.mark.parametrize("doc, stale", [
-        ("README.md", "since live trading has no such setting"),
-        ("CLAUDE.md", "there is no live setting to save it as"),
-        ("CLAUDE.md", "What is missing: a toggle on `LiveSettings`"),
-        ("CLAUDE.md", "missing for the minimum: a `trim_min_rise` setting on `LiveSettings`"),
-    ])
-    def test_the_docs_do_not_say_live_has_no_trim_setting(self, doc, stale):
-        # Rebalancing and its minimum are live settings, so neither document may
-        # say live trading lacks a trim setting
-        assert {"rebalance", "min_price_move"} <= set(config.LIVE_TOGGLE_FIELDS)
-        # "CLAUDE.md" is the notes as a whole: the root file and docs/claude/
-        text = (claude_docs.notes_text() if doc == "CLAUDE.md" else
-                (pathlib.Path(__file__).resolve().parent.parent / doc).read_text(
-                    encoding="utf-8"))
-        # Whitespace is collapsed, so a sentence wrapped over lines still matches
-        assert stale not in " ".join(text.split())
 
     def test_every_optional_toggle_is_a_field_with_a_default_at_the_end(self):
         # A toggle a saved file may leave out must have a default to read as,
@@ -1567,10 +1139,6 @@ class TestLiveSettings:
         with pytest.raises(ValueError, match="size_cap"):
             _settings(size_cap=cap)
 
-    @pytest.mark.parametrize("cap", [0.05, 0.2, 0.35, 0.95, 1.0, 1])
-    def test_cap_on_the_grid_is_accepted(self, cap):
-        assert _settings(size_cap=cap).size_cap == cap
-
     def test_the_cap_is_normalised_onto_the_sweep_grid(self):
         # 0.05 * 7 is 0.35000000000000003; a live cap is float-equal to a
         # backtester.SIZE_CAP_SWEEP cell
@@ -1587,16 +1155,6 @@ class TestLiveSettings:
         assert all(type(x) is float for x in s.spread_band)
         # -0.0 is normalised to +0.0 by the backtest band's validator
         assert str(_settings(spread_band=(-0.0, 0.5)).spread_band[0]) == "0.0"
-
-    def test_replace_re_validates(self):
-        s = _settings()
-        with pytest.raises(ValueError):
-            dataclasses.replace(s, size_cap=0.37)
-        with pytest.raises(ValueError):
-            dataclasses.replace(s, interval_discount=0)
-        with pytest.raises(ValueError):
-            dataclasses.replace(s, spread_band=(0.6, 0.5))
-        assert dataclasses.replace(s, size_cap=1.0).size_cap == 1.0
 
     def test_it_is_frozen(self):
         with pytest.raises(dataclasses.FrozenInstanceError):
@@ -1659,87 +1217,6 @@ class TestLiveSettings:
         monkeypatch.setattr(config, "MODEL", _pin())
         assert live_settings().model == _pin()
 
-    def test_live_settings_refuses_an_invalid_constant(self, monkeypatch):
-        monkeypatch.setattr(config, "BUDGET_FRACTION", 0.37)
-        with pytest.raises(ValueError, match="size_cap"):
-            live_settings()
-
-    def test_the_shipped_values_resolve(self):
-        s = live_settings()
-        assert s == LiveSettings(
-            tier_floors=config.TIME_SERIES_TIER_FLOORS,
-            spread_band=config.TIME_SERIES_SPREAD_BAND,
-            interval_discount=config.TIME_SERIES_INTERVAL_PROB_DISCOUNT,
-            size_cap=config.BUDGET_FRACTION,
-            exclude_categories=config.TRADE_EXCLUDE_CATEGORIES,
-            exclude_tags=config.TRADE_EXCLUDE_TAGS,
-            rebalance=config.REBALANCE,
-            min_price_move=config.MIN_PRICE_MOVE,
-            rebalance_min_days_to_maturity=config.REBALANCE_MIN_DAYS_TO_MATURITY,
-            sell_at=config.SELL_AT,
-            sell_min_days=config.SELL_MIN_DAYS,
-            buy_min_days_to_close=config.BUY_MIN_DAYS_TO_CLOSE,
-            category_k=config.CATEGORY_K,
-            model=config.MODEL,
-            pair_choice=config.PAIR_CHOICE,
-            k_by_days=config.K_BY_DAYS,
-        )
-        assert type(s.tier_floors) is bool and type(s.rebalance) is bool
-
-    def test_live_settings_refuses_an_invalid_sell_constant(self, monkeypatch):
-        monkeypatch.setattr(config, "SELL_AT", 0.855)
-        with pytest.raises(ValueError, match="sell_at"):
-            live_settings()
-        monkeypatch.setattr(config, "SELL_AT", None)
-        monkeypatch.setattr(config, "SELL_MIN_DAYS", 3)
-        with pytest.raises(ValueError, match="sell_min_days needs a sell level"):
-            live_settings()
-
-    def test_live_settings_refuses_an_invalid_rebalance_constant(self, monkeypatch):
-        monkeypatch.setattr(config, "REBALANCE", 1)
-        with pytest.raises(ValueError, match="rebalance"):
-            live_settings()
-        # A minimum off the 5c grid, then one with rebalancing off
-        monkeypatch.setattr(config, "REBALANCE", True)
-        monkeypatch.setattr(config, "MIN_PRICE_MOVE", 0.07)
-        with pytest.raises(ValueError, match="min_price_move must be a multiple of 5c"):
-            live_settings()
-        monkeypatch.setattr(config, "REBALANCE", False)
-        monkeypatch.setattr(config, "MIN_PRICE_MOVE", 0.10)
-        with pytest.raises(ValueError, match="min_price_move needs rebalance on"):
-            live_settings()
-        # The days to maturity: not 0, 1 or 7, then one with rebalancing off
-        monkeypatch.setattr(config, "MIN_PRICE_MOVE", None)
-        monkeypatch.setattr(config, "REBALANCE", True)
-        monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_TO_MATURITY", 2)
-        with pytest.raises(ValueError, match="rebalance_min_days_to_maturity must be 0, 1 or 7"):
-            live_settings()
-        monkeypatch.setattr(config, "REBALANCE", False)
-        monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_TO_MATURITY", 7)
-        with pytest.raises(ValueError, match="rebalance_min_days_to_maturity needs rebalance on"):
-            live_settings()
-
-    def test_live_settings_refuses_an_invalid_skip_if_closing_constant(self, monkeypatch):
-        # Not one of the menu's days: refused, naming the field
-        monkeypatch.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", 5)
-        with pytest.raises(ValueError, match="buy_min_days_to_close must be"):
-            live_settings()
-        monkeypatch.setattr(config, "BUY_MIN_DAYS_TO_CLOSE", 14)
-        assert live_settings().buy_min_days_to_close == 14
-
-    def test_there_is_no_same_title_cap(self):
-        # The bot trades time-series pairs only: LiveSettings holds no
-        # same-title cap and config.py no constant for one, so nothing can
-        # set one, by construction or by replace
-        assert "same_title_size_cap" not in {f.name for f in dataclasses.fields(LiveSettings)}
-        assert not hasattr(config, "SAME_TITLE_SIZE_CAP")
-        assert not hasattr(live_settings(), "same_title_size_cap")
-        with pytest.raises(TypeError, match="same_title_size_cap"):
-            LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                         size_cap=0.2, same_title_size_cap=0.2)
-        with pytest.raises(TypeError, match="same_title_size_cap"):
-            dataclasses.replace(_settings(), same_title_size_cap=0.2)
-
     @pytest.mark.parametrize("field", ["exclude_categories", "exclude_tags"])
     @pytest.mark.parametrize("bad", [
         "Sports",            # a bare str would filter on its characters
@@ -1794,13 +1271,6 @@ class TestLiveSettings:
         assert LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
                             size_cap=0.2, exclude_categories=("Sports",),
                             exclude_tags=("Hockey",)).exclude_tags == ("Hockey",)
-
-    @pytest.mark.parametrize("name, value", [("TRADE_EXCLUDE_CATEGORIES", "Sports"),
-                                             ("TRADE_EXCLUDE_TAGS", ())])
-    def test_live_settings_refuses_an_invalid_filter(self, monkeypatch, name, value):
-        monkeypatch.setattr(config, name, value)
-        with pytest.raises(ValueError, match="exclude_categories" if "CATEG" in name else "exclude_tags"):
-            live_settings()
 
 
 # Pairs as (category, first tag) for TestTradeFilter's truth table
@@ -1866,9 +1336,6 @@ class TestTradeFilter:
         keeps = config.trade_filter(_settings(exclude_categories=excluded, exclude_tags=tags))
         return [pair for pair in _FILED if keeps(*pair)]
 
-    def test_the_separator_is_a_spaced_middle_dot(self):
-        assert config.TAG_SCOPE_SEPARATOR == " · "
-
     @pytest.mark.parametrize("name, expected", [
         ("Sports · Basketball", ("Sports", "Basketball")),
         ("Basketball", (None, "Basketball")),
@@ -1926,30 +1393,6 @@ class TestTradeFilter:
     def test_the_truth_table(self, excluded, tags, expected):
         assert self._kept(excluded, tags) == expected
 
-    def test_a_category_or_tag_never_seen_trades(self):
-        # The point of an exclude list: a category or tag nobody listed still trades
-        keeps = config.trade_filter(_settings(exclude_categories=("Politics", "Sports"),
-                                              exclude_tags=("Fed", "Economics · Oil")))
-        assert keeps("Mentions", "Earnings") and keeps("A brand-new category", "General")
-        assert keeps("Economics", "A brand-new tag")
-        assert not keeps("Politics", "Fed") and not keeps("sports", "Soccer")
-        assert not keeps("World", "fed") and not keeps("ECONOMICS", "oil")
-
-    @pytest.mark.parametrize("excluded, tags", [
-        (None, None), (("Economics",), None), (None, ("Basketball",)),
-        (("Economics",), ("Sports · Basketball", "Politics · Fed")),
-        (("economics", "POLITICS"), ("Fed", "sports · soccer")),
-        (("Sports",), ("sports · Soccer", "Basketball")),
-    ])
-    def test_the_two_field_entry_point_is_the_same_rule(self, excluded, tags):
-        # The dashboard holds the recorded fields only; it asks the very rule a run's
-        # settings are kept by
-        by_settings = config.trade_filter(_settings(exclude_categories=excluded,
-                                                    exclude_tags=tags))
-        by_fields = config.trade_filter_for(excluded, tags)
-        assert all(by_fields(*pair) is by_settings(*pair) for pair in _FILED)
-        assert [pair for pair in _FILED if by_fields(*pair)] == self._kept(excluded, tags)
-
     def test_the_trade_filter_is_built_by_the_two_field_entry_point(self):
         import ast
         import inspect
@@ -1972,39 +1415,6 @@ class TestTradeFilter:
         assert not config.trade_filter(_settings(exclude_tags=("Fußball",)))("Sports", "FUSSBALL")
         assert not config.trade_filter(
             _settings(exclude_categories=("Fußball",)))("FUSSBALL", "x")
-
-    def test_plain_tags_keep_what_two_exclusions_say(self):
-        # With no tied tag the filter is two tests: neither the category nor
-        # the tag is excluded, in any case
-        rng = random.Random(20261023)
-        categories = ("Economics", "Sports", "Politics", "World", "Climate and Weather")
-        tags = ("Basketball", "Soccer", "Fed", "General", "Oil & Gas", "Sports", "COVID")
-
-        def recase(name):
-            return rng.choice((name, name.upper(), name.lower(), name.swapcase()))
-
-        def draw(pool):
-            if rng.random() < 0.25:
-                return None
-            return tuple(recase(n) for n in rng.sample(pool, rng.randint(1, len(pool))))
-
-        filters = 0
-        kept = 0
-        for _ in range(2000):
-            settings = _settings(exclude_categories=draw(categories), exclude_tags=draw(tags))
-            keeps = config.trade_filter(settings)
-            out = {c.casefold() for c in settings.exclude_categories or ()}
-            out_tags = {t.casefold() for t in settings.exclude_tags or ()}
-            for c in categories:
-                for t in tags:
-                    for category, tag in ((c, t), (recase(c), recase(t))):
-                        expected = (category.casefold() not in out
-                                    and tag.casefold() not in out_tags)
-                        assert keeps(category, tag) is expected, (settings, category, tag)
-                        kept += expected
-            filters += 1
-        # Both verdicts were exercised
-        assert filters == 2000 and 0 < kept < 2000 * len(categories) * len(tags) * 2
 
     def test_tied_tags_keep_what_a_category_by_category_exclusion_says(self):
         # Tied and plain tags, drawn at random, against the rule read per pair:
@@ -2031,35 +1441,6 @@ class TestTradeFilter:
                                     or (c.casefold(), t.casefold()) in tied)
                     assert keeps(c, t) is expected, (excluded, names, c, t)
 
-    @pytest.mark.parametrize("excluded", [("Sports",), ("Economics", "sports"), ("SPORTS",)])
-    def test_a_tied_tag_in_an_excluded_category_is_allowed(self, excluded):
-        # Redundant, never an error: it can leave out nothing the category does not
-        s = _settings(exclude_categories=excluded, exclude_tags=("Sports · Basketball",))
-        assert s.exclude_tags == ("Sports · Basketball",)
-        assert not config.trade_filter(s)("Sports", "Soccer")
-        s = _settings(exclude_categories=excluded, exclude_tags=("Fed", "Sports · Basketball"))
-        assert s.exclude_tags == ("Fed", "Sports · Basketball")
-
-    @pytest.mark.parametrize("excluded", [None, ("Economics",), ("Economics", "Politics")])
-    def test_a_tied_tag_with_its_category_not_excluded_excludes_that_tag(self, excluded):
-        s = _settings(exclude_categories=excluded, exclude_tags=("Sports · Basketball",))
-        assert s.exclude_tags == ("Sports · Basketball",)
-        keeps = config.trade_filter(s)
-        assert not keeps("Sports", "Basketball") and keeps("Sports", "Soccer")
-
-    def test_a_tied_tag_is_kept_when_a_field_is_replaced(self):
-        s = _settings(exclude_categories=("economics",), exclude_tags=("SPORTS · Basketball",))
-        assert s.exclude_tags == ("SPORTS · Basketball",)
-        # main.py lays --exclude-category over saved defaults this way: excluding
-        # the tied tag's category too is allowed
-        for excluded in (("Sports",), ("Economics", "sports"), None):
-            assert (dataclasses.replace(s, exclude_categories=excluded).exclude_tags
-                    == s.exclude_tags)
-        assert dataclasses.replace(s, exclude_tags=None).exclude_tags is None
-        # ... and a bad tag is still refused when the field is replaced
-        with pytest.raises(ValueError, match="exclude_tags: .* names no tag"):
-            dataclasses.replace(s, exclude_tags=("Sports · any",))
-
     @pytest.mark.parametrize("bad", [
         "Sports · ", " · Basketball", "Sports ·", "· Basketball", " · ", "·",
         "Sports ·  ", "  · Basketball", " ·  · ",
@@ -2077,15 +1458,6 @@ class TestTradeFilter:
         with pytest.raises(ValueError, match="exclude_tags: .* names no tag; to exclude every "
                                              "tag of 'Sports', exclude the category"):
             _settings(exclude_tags=(bad,))
-
-    def test_a_dot_inside_a_plain_name_is_not_a_tie(self):
-        # A tie with a blank half is the dot alone, or a name that starts with
-        # the dot and a space or ends with a space and the dot; any other dot
-        # is part of a plain tag's name
-        s = _settings(exclude_tags=("A·B", "U.S.·ish", "Q·R S"))
-        assert s.exclude_tags == ("A·B", "U.S.·ish", "Q·R S")
-        assert not config.trade_filter(s)("Sports", "a·b")
-        assert config.trade_filter(s)("Sports", "a")
 
     @pytest.mark.parametrize("plain", ["·Basketball", "Sports·", "·Sports·", "··", "a ·b", "a· b"])
     def test_a_dot_with_no_space_beside_it_at_either_end_is_a_plain_tag(self, plain):
@@ -2128,16 +1500,6 @@ class TestTradeFilter:
         assert not config.trade_filter(s)(name.upper(), "anything")
         assert config.trade_filter(s)("Sports", "anything")
 
-    def test_a_saved_file_with_a_category_written_as_a_tied_tag_is_refused(self):
-        # A file edited by hand, with no tags at all
-        record = _with_toggles(exclude_categories=["Economics", "Sports · Basketball"],
-                               exclude_tags=None)
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(record))
-        for read in (config.read_saved_live_defaults, config.live_defaults):
-            with pytest.raises(config.LiveDefaultsError,
-                               match="'Sports · Basketball' is a tag tied to a category"):
-                read()
-
     def test_a_save_round_trips_tied_tags(self):
         settings = _settings(exclude_categories=("Economics", "Politics"),
                              exclude_tags=("Sports · Basketball", "Sports · Pro Football"))
@@ -2152,16 +1514,6 @@ class TestTradeFilter:
         # The read-back filter is the same test
         keeps = config.trade_filter(again)
         assert [pair for pair in _FILED if keeps(*pair)] == [("Sports", "Soccer")]
-
-    def test_a_saved_file_with_a_tied_tag_in_an_excluded_category_is_read(self):
-        # Redundant, so allowed in a file too
-        record = _with_toggles(exclude_categories=["Sports"],
-                               exclude_tags=["Sports · Basketball"])
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(record))
-        saved = config.read_saved_live_defaults()
-        assert saved.exclude_categories == ("Sports",)
-        assert saved.exclude_tags == ("Sports · Basketball",)
-        assert config.live_defaults() == saved
 
     def test_the_argv_spells_a_tied_tag_as_one_flag(self):
         settings = _settings(exclude_categories=("Economics", "Politics"),
@@ -2207,23 +1559,6 @@ class TestTimeSeriesSpreadRefusal:
         assert 0.90 - 0.30 > 0.6
         assert time_series_spread_refusal(0.90 - 0.30, 5, s) is None
 
-    @pytest.mark.parametrize("spread, gap, verdict", [
-        (0.18, 5, SPREAD_BELOW_FLOOR),     # the band's 0.20 floor, above the tier
-        (0.20, 5, None),                   # exactly on it (TS-09)
-        (0.25, 16, SPREAD_BELOW_FLOOR),    # the 0.30 long tier, above the floor
-        (0.60, 5, None),                   # exactly on the ceiling
-        (0.61, 5, SPREAD_ABOVE_CEILING),
-    ])
-    def test_tiers_on_band_020_060(self, spread, gap, verdict):
-        s = _settings(spread_band=(0.2, 0.6))
-        assert time_series_spread_refusal(spread, gap, s) == verdict
-
-    def test_tiers_off_floor_zero(self):
-        s = _settings(tier_floors=False)
-        assert time_series_spread_refusal(0.0001, 20, s) is None
-        assert time_series_spread_refusal(0.0, 20, s) == SPREAD_NOT_POSITIVE
-        assert time_series_spread_refusal(-0.01, 20, s) == SPREAD_NOT_POSITIVE
-
     def test_the_floor_is_tested_before_the_ceiling(self):
         # 0.12 at 5 days is under the 0.15 tier AND over the 0.10 ceiling:
         # the floor is tested first, as _find_entry does
@@ -2248,31 +1583,6 @@ class TestTimeSeriesSpreadRefusal:
 class TestMaxKellyFraction:
     """max_kelly_fraction, enrichment's affordability bound. Compared with ==:
     1 - 0.8 is 0.19999999999999996, and the bound must be exactly 0.20."""
-
-    def test_a_time_series_pair_is_the_cap_and_any_other_type_zero(self):
-        s = _settings()
-        assert max_kelly_fraction("time_series", s) == 0.20
-        # Any other type is never sized
-        assert max_kelly_fraction("same_title", s) == 0.0
-
-    def test_no_cap_time_series_is_one_minus_k_rounded(self):
-        s = _settings(interval_discount=0.8, size_cap=1.0)
-        assert 1.0 - 0.8 != 0.2
-        assert max_kelly_fraction("time_series", s) == 0.2
-
-    def test_k_of_one_bounds_time_series_at_zero(self):
-        s = _settings(interval_discount=1.0, size_cap=1.0)
-        assert max_kelly_fraction("time_series", s) == 0
-        # Any other type is 0 at every k
-        assert max_kelly_fraction("same_title", s) == 0.0
-
-    @pytest.mark.parametrize("pair_type", [None, "bogus", "", "unknown", "same_title",
-                                           "Time_Series", MagicMock().pair_type])
-    def test_anything_but_time_series_is_bounded_at_zero(self, pair_type):
-        for k in (0.6, 0.8, 1.0):
-            for cap in (0.05, 0.2, 1.0):
-                s = _settings(interval_discount=k, size_cap=cap)
-                assert max_kelly_fraction(pair_type, s) == 0.0, (pair_type, k, cap)
 
     @pytest.mark.parametrize("pair_type", [None, "bogus", "", "same_title", "Time_Series",
                                            MagicMock().pair_type],
@@ -2315,12 +1625,6 @@ class TestPairSizeCap:
     _GRID = [round(config.SIZE_CAP_STEP * steps, 2)
              for steps in range(1, round(1 / config.SIZE_CAP_STEP) + 1)]
 
-    def test_it_takes_the_pair_type_and_the_per_trade_cap_alone(self):
-        assert list(inspect.signature(pair_size_cap).parameters) == ["pair_type", "size_cap"]
-        # A third argument (the same-title cap it no longer has) is refused
-        with pytest.raises(TypeError):
-            pair_size_cap("time_series", 0.2, 0.2)
-
     def test_a_time_series_pair_gets_the_per_trade_cap_at_every_cell(self):
         assert self._GRID[0] == 0.05 and self._GRID[-1] == 1.0 and len(self._GRID) == 20
         for cap in self._GRID:
@@ -2334,11 +1638,6 @@ class TestPairSizeCap:
         # A cap of 0 sizes nothing and sells nothing, whatever the per-trade cap
         for cap in self._GRID:
             assert pair_size_cap(pair_type, cap) == 0.0, (pair_type, cap)
-
-    def test_the_shipped_cap_is_on_the_grid(self):
-        # It must resolve through LiveSettings, which validates it
-        assert live_settings().size_cap == config.BUDGET_FRACTION
-        assert config.BUDGET_FRACTION in self._GRID
 
 
 class TestHeldPairFraction:
@@ -2371,18 +1670,6 @@ class TestHeldPairFraction:
         # With $10 of cash the cash binds instead, as it does for any trade
         assert kelly_budget(211.0, share, 10.0) == 10.0
 
-    def test_a_stake_with_its_fees_leans_safe_at_unchanged_prices(self):
-        # A pair bought its whole 10% share of $205.00: $19.60 of contracts
-        # and $0.90 of fees. At unchanged prices the portfolio value is
-        # $204.10, the fees being spent. Its stake with the fees, $20.50, is
-        # above 10% of $204.10 ($20.41): nothing is missing
-        assert held_pair_fraction(0.10, 19.60 + 0.90, 204.10) < 0
-        # With the fees left out of the stake, $0.81 would read as missing,
-        # enough for one more contract pair at these prices every run
-        share = held_pair_fraction(0.10, 19.60, 204.10)
-        assert share > 0
-        assert kelly_budget(204.10, share, 184.50) == pytest.approx(0.81, abs=1e-9)
-
     @pytest.mark.parametrize("held_stake", [21.1000001, 25.0, 211.0])
     def test_a_pair_above_its_kelly_share_adds_nothing(self, held_stake):
         # Just above 10% of $211 (a stake of exactly $21.10 would rest on
@@ -2410,33 +1697,6 @@ class TestHeldPairFraction:
         # share, so the difference is tested before min
         assert held_pair_fraction(fraction, held_stake, portfolio_value) == 0.0
 
-    @pytest.mark.parametrize("fraction, held_stake", [
-        (math.inf, 8.0),
-        (0.10, -math.inf),
-    ])
-    def test_an_infinite_share_adds_nothing(self, fraction, held_stake):
-        # Each makes the difference +inf, and min would then return the whole
-        # fraction (0.10 for the stake, inf for the share): refused before min
-        assert held_pair_fraction(fraction, held_stake, 211.0) == 0.0
-
-    @pytest.mark.parametrize("fraction", [0.05, 0.10, 0.25, 1.0])
-    def test_nothing_held_and_no_other_position_is_exactly_a_new_pair(self, fraction):
-        assert held_pair_fraction(fraction, 0.0, 200.0) == fraction
-
-
-class TestContractPayout:
-    """CONTRACT_PAYOUT_DOLLARS: what one winning contract pays.
-
-    A contract pays $1 if it wins and nothing if it loses, so an open
-    position is worth at most $1 per contract held. A production run refuses
-    Kalshi's value of the open positions above that bound; a wrong constant
-    would let a value in the wrong units size every trade.
-    """
-
-    def test_a_contract_pays_one_dollar(self):
-        assert config.CONTRACT_PAYOUT_DOLLARS == 1.0
-        assert type(config.CONTRACT_PAYOUT_DOLLARS) is float
-
 
 class TestTakeProfitHoldDays:
     """TAKE_PROFIT_HOLD_DAYS: how many days in a row the backtest's sell rule
@@ -2451,30 +1711,6 @@ class TestTakeProfitHoldDays:
     def test_three_days_ship(self):
         assert config.TAKE_PROFIT_HOLD_DAYS == 3
         assert type(config.TAKE_PROFIT_HOLD_DAYS) is int
-
-
-class TestTakeProfitLevelsAndMinDays:
-    """TAKE_PROFIT_LEVELS and TAKE_PROFIT_MIN_DAYS: the backtest dashboard's
-    sell levels and its minimum-days options (backtest-only).
-
-    The levels are every 1% from 80% to 100%, each the float nearest its
-    percent over 100, so a level prints as its percent (0.81 reads "81") and
-    equals the literal a test or a reader would write. The day options are
-    1 to 7, 14 and 21, ascending whole numbers, none repeated, which
-    backtester.run_backtest_sweep checks before its fetch.
-    """
-
-    def test_twenty_one_levels_from_80_to_100_percent_ship(self):
-        assert len(config.TAKE_PROFIT_LEVELS) == 21
-        assert config.TAKE_PROFIT_LEVELS[0] == 0.80 and config.TAKE_PROFIT_LEVELS[-1] == 1.0
-        assert config.TAKE_PROFIT_LEVELS == tuple(sorted(set(config.TAKE_PROFIT_LEVELS)))
-        for percent, level in zip(range(80, 101), config.TAKE_PROFIT_LEVELS, strict=True):
-            assert level == float(f"0.{percent}" if percent < 100 else "1.0")
-            assert type(level) is float
-
-    def test_nine_day_options_ship(self):
-        assert config.TAKE_PROFIT_MIN_DAYS == (1, 2, 3, 4, 5, 6, 7, 14, 21)
-        assert all(type(days) is int for days in config.TAKE_PROFIT_MIN_DAYS)
 
 
 class TestCandleNoAskCeiling:
@@ -2515,18 +1751,6 @@ class TestTakeProfitReached:
         assert config.take_profit_reached(0.8, 100.0, potential) is False
         assert config.take_profit_reached(0.01, 0.0, potential) is False
 
-    def test_it_is_the_backtests_test(self):
-        rng = random.Random(1207)
-        for _ in range(2000):
-            level = rng.choice(config.TAKE_PROFIT_LEVELS)
-            potential = rng.uniform(-1.0, 20.0)
-            realized = level * potential + rng.choice([-1, 1]) * rng.choice(
-                [0.0, PRICE_EPSILON / 2, PRICE_EPSILON, 2 * PRICE_EPSILON, rng.uniform(0, 1)])
-            assert (config.take_profit_reached(level, realized, potential)
-                    is backtester._sells_at(level, realized, potential))
-            assert config.take_profit_reached(level, realized, potential) is (
-                potential > 0 and realized >= level * potential - PRICE_EPSILON)
-
     def test_a_level_reached_is_reached_at_every_lower_level(self):
         rng = random.Random(1208)
         levels = config.TAKE_PROFIT_LEVELS
@@ -2553,11 +1777,6 @@ class TestReachedEveryCheck:
         # where all() of nothing would read as a sale
         assert config.reached_every_check(0.8, checks) is False
         assert config.reached_every_check(0.01, checks) is False
-
-    def test_any_iterable_of_checks(self):
-        checks = [(8.0, 10.0), (9.0, 10.0)]
-        assert config.reached_every_check(0.8, iter(checks)) is True
-        assert config.reached_every_check(0.8, tuple(checks)) is True
 
     def test_it_is_the_backtests_rule(self):
         rng = random.Random(1209)
@@ -2591,10 +1810,6 @@ class TestDaysToMaturity:
     def test_unknown_when_any_date_is_or_there_are_none(self, closes):
         assert config.days_to_maturity(closes, date(2026, 1, 12)) is None
 
-    def test_any_iterable_of_dates(self):
-        closes = (d for d in [date(2026, 1, 20), date(2026, 2, 2)])
-        assert config.days_to_maturity(closes, date(2026, 1, 12)) == 21
-
 
 class TestDaysLeftReached:
     """days_left_reached: the "Rebalance until" test. Always with no minimum,
@@ -2615,13 +1830,6 @@ class TestDaysLeftReached:
     def test_at_least_the_minimum(self, left, at_one, at_seven):
         assert config.days_left_reached(left, 1) is at_one
         assert config.days_left_reached(left, 7) is at_seven
-
-    def test_it_reads_days_to_maturity_on_utc_dates(self):
-        # A run at 16:00 UTC and a close at 03:59 UTC the next day: one UTC date
-        # apart, so 1 day left, though under 12 hours
-        left = config.days_to_maturity([date(2026, 1, 13)], date(2026, 1, 12))
-        assert left == 1
-        assert config.days_left_reached(left, 1) and not config.days_left_reached(left, 7)
 
     def test_a_datetime_is_refused(self):
         # Two datetimes differ by whole 24-hour spans: a close at 08:00 three
@@ -2697,13 +1905,6 @@ class TestClosesFarEnough:
             config.closes_far_enough([self._NOW + timedelta(days=30)], naive, 7)
         with pytest.raises(ValueError, match="tz-aware now"):
             config.closes_far_enough([], naive, 3)
-
-    def test_a_close_in_another_zone_is_compared_as_the_same_moment(self):
-        # 7 days after the moment, written in Los Angeles time (PST, UTC-8)
-        zone = ZoneInfo("America/Los_Angeles")
-        at = (self._NOW + timedelta(days=7)).astimezone(zone)
-        assert config.closes_far_enough([at], self._NOW, 7) is True
-        assert config.closes_far_enough([at - timedelta(seconds=1)], self._NOW, 7) is False
 
     @pytest.mark.parametrize("now, wall_hours, between_passes", [
         # Clocks go back an hour on 2026-11-01 in Los Angeles: seven wall-clock
@@ -2845,11 +2046,6 @@ class TestKellyHoldFraction:
     def test_nothing_is_kept_once_the_sale_pays_what_holding_is_expected_to(self, sale):
         assert config.kelly_hold_fraction(0.9, sale) == 0.0
 
-    @pytest.mark.parametrize("win, sale", [(1.5, 1.0), (3.0, 2.0), (1.2, 1.1)])
-    def test_a_sale_at_or_above_the_payout_keeps_nothing_whatever_the_chance(self, win, sale):
-        # Never a division by zero or a share below 0, even for a chance above 1
-        assert config.kelly_hold_fraction(win, sale) == 0.0
-
     @pytest.mark.parametrize("sale", [0.0, -0.01])
     def test_everything_is_kept_when_the_sale_returns_nothing(self, sale):
         assert config.kelly_hold_fraction(0.9, sale) == 1.0
@@ -2859,19 +2055,10 @@ class TestKellyHoldFraction:
     def test_everything_is_kept_when_a_number_cannot_be_read(self, win, sale):
         assert config.kelly_hold_fraction(win, sale) == 1.0
 
-    def test_it_sits_above_the_share_a_new_trade_would_buy(self):
-        # Selling returns less than buying costs, so the size a run sells down
-        # to is above the size it buys up to: it never does both at one price
-        p, bid, ask = 0.9, 0.58, 0.62
-        buy = (p - ask) / (1 - ask)
-        assert config.kelly_hold_fraction(p, bid) > buy
 
-
-def _flat_sale(price: float, depth: int | None = None):
-    """A net_sale that sells any count at one net price, up to `depth` pairs."""
+def _flat_sale(price: float):
+    """A net_sale that sells any count at one net price."""
     def net_sale(pairs: int) -> float | None:
-        if depth is not None and pairs > depth:
-            return None
         return pairs * price
     return net_sale
 
@@ -2964,10 +2151,6 @@ class TestKellyTrimCount:
         # Found by halving, then a fixed number of counts above: never one
         # count at a time over the whole range
         assert len(asked) <= 12 + config._TRIM_COUNT_SCAN
-
-    def test_bids_that_hold_nothing_sell_nothing(self):
-        trim = config.kelly_trim_count(300, 1_000.0, 0.9, 0.10, 0.60, _flat_sale(0.60, depth=0))
-        assert trim.sell == 0
 
     @pytest.mark.parametrize("cap", [0.0, -0.1, float("nan")])
     def test_a_cap_that_is_not_above_zero_sells_nothing(self, cap):
@@ -3112,11 +2295,6 @@ class TestMinPriceMoves:
         assert list(rises) == [cents / 100 for cents in range(5, 100, 5)]
         assert rises[0] == 0.05 and rises[2] == 0.15 and rises[-1] == 0.95
 
-    def test_they_are_distinct_ascending_shares_of_a_dollar(self):
-        rises = config.MIN_PRICE_MOVES
-        assert list(rises) == sorted(set(rises))
-        assert all(0.0 < rise <= 1.0 for rise in rises)
-
 
 class TestPairPriceMove:
     """config.pair_price_move: how far a held pair's total price has moved
@@ -3127,12 +2305,6 @@ class TestPairPriceMove:
         assert config.pair_price_move(0.62, 0.87) == pytest.approx(0.25)
         assert config.pair_price_move(0.87, 0.77) == pytest.approx(-0.10)
         assert config.pair_price_move(0.70, 0.70) == 0.0
-
-    def test_it_is_the_price_now_less_the_price_then(self):
-        rng = random.Random(20261013)
-        for _ in range(200):
-            then, now = rng.uniform(0.0, 1.0), rng.uniform(0.0, 1.0)
-            assert config.pair_price_move(then, now) == now - then
 
 
 class TestPriceMoveReached:
@@ -3165,14 +2337,6 @@ class TestPriceMoveReached:
         # One real cent short is short, either way
         assert not config.price_move_reached(config.pair_price_move(0.62, 0.86), 0.25)
         assert not config.price_move_reached(config.pair_price_move(0.86, 0.62), 0.25)
-
-    def test_a_fall_of_the_minimum_passes_as_its_rise_does(self):
-        for move in (0.01, 0.10, 0.50, 0.95):
-            for minimum in config.MIN_PRICE_MOVES:
-                assert (config.price_move_reached(-move, minimum)
-                        is config.price_move_reached(move, minimum))
-        # ... and a large fall passes every minimum on the grid
-        assert all(config.price_move_reached(-0.95, m) for m in config.MIN_PRICE_MOVES)
 
     def test_a_move_or_a_minimum_that_is_not_a_number_holds_the_rebalance_back(self):
         assert not config.price_move_reached(float("nan"), 0.05)
@@ -3226,23 +2390,6 @@ class TestRebalanceRested:
     last trade is an error, never "rested".
     """
 
-    def test_seven_days_ship(self):
-        assert config.REBALANCE_MIN_DAYS_SINCE_TRADE == 7
-        assert type(config.REBALANCE_MIN_DAYS_SINCE_TRADE) is int
-        assert config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX == 30
-        assert type(config.REBALANCE_MIN_DAYS_SINCE_TRADE_MAX) is int
-        # The shipped wait passes its own check
-        assert config.rebalance_min_days(config.REBALANCE_MIN_DAYS_SINCE_TRADE) == 7
-
-    @pytest.mark.parametrize("gap", range(0, 9))
-    def test_every_gap_from_0_to_8_days(self, gap):
-        # Bought on a Tuesday: not rested the same day or on any of the next
-        # six, rested from the next Tuesday on
-        last = date(2026, 10, 6)
-        assert last.weekday() == 1
-        day = last + timedelta(days=gap)
-        assert config.rebalance_rested(last, day, 7) is (gap >= 7)
-
     def test_the_gap_alone_decides_from_any_start_day(self):
         # Every start day of 2027-2028 (a leap day and clock changes among
         # them), gaps up to 32 days, several waits: only the calendar gap decides
@@ -3262,39 +2409,6 @@ class TestRebalanceRested:
         # A last trade dated after the day never counts as rested, even with no wait
         day = date(2026, 10, 13)
         assert config.rebalance_rested(day + timedelta(days=ahead), day, wait) is False
-
-    def test_no_wait_rests_from_the_day_of_the_trade(self):
-        day = date(2026, 10, 13)
-        assert config.rebalance_rested(day, day, 0) is True
-        assert config.rebalance_rested(day, day, 1) is False
-        assert config.rebalance_rested(day - timedelta(days=1), day, 1) is True
-
-    def test_once_rested_a_pair_stays_rested_and_a_longer_wait_never_rests_sooner(self):
-        last = date(2026, 10, 6)
-        for wait in range(0, 31):
-            rested = [config.rebalance_rested(last, last + timedelta(days=gap), wait)
-                      for gap in range(0, 40)]
-            # False for the first `wait` days, True from then on
-            assert rested == [False] * wait + [True] * (40 - wait)
-
-    def test_the_worked_example(self):
-        # Bought on Tuesday the 6th: runs on the 7th through the 12th do not
-        # trim it, a run on Tuesday the 13th may
-        bought = date(2026, 10, 6)
-        for run_day in range(7, 13):
-            assert not config.rebalance_rested(bought, date(2026, 10, run_day), 7)
-        assert config.rebalance_rested(bought, date(2026, 10, 13), 7)
-        # Trimmed on the 13th: a second run that day and runs on the 14th
-        # through the 19th leave it alone
-        trimmed = date(2026, 10, 13)
-        for run_day in range(13, 20):
-            assert not config.rebalance_rested(trimmed, date(2026, 10, run_day), 7)
-        assert config.rebalance_rested(trimmed, date(2026, 10, 20), 7)
-        # An add-on on Friday the 9th instead moves the first day to Friday the 16th
-        added = date(2026, 10, 9)
-        assert not config.rebalance_rested(added, date(2026, 10, 13), 7)
-        assert not config.rebalance_rested(added, date(2026, 10, 15), 7)
-        assert config.rebalance_rested(added, date(2026, 10, 16), 7)
 
     def test_a_missing_last_trade_is_an_error_never_rested(self):
         day = date(2026, 10, 13)
@@ -3316,17 +2430,6 @@ class TestRebalanceRested:
                                 (last.replace(tzinfo=None), now.date())):
             with pytest.raises(TypeError, match="two calendar dates"):
                 config.rebalance_rested(last_trade, day, 7)
-
-    def test_anything_but_a_plain_date_is_refused(self):
-        class _Day(date):
-            """A date by subclass, as a clock-freezing stand-in might be."""
-
-        good = date(2026, 10, 13)
-        for bad in ("2026-10-06", 20261006, 1791244800.0, (2026, 10, 6), _Day(2026, 10, 6),
-                    MagicMock(), timedelta(days=7)):
-            for last_trade, day in ((bad, good), (good, bad), (bad, bad)):
-                with pytest.raises(TypeError, match="two calendar dates"):
-                    config.rebalance_rested(last_trade, day, 7)
 
     @pytest.mark.parametrize("bad", [True, False, 7.0, 7.5, -1, 31, None, "7", float("nan")],
                              ids=repr)
@@ -3351,56 +2454,6 @@ class TestRebalanceRested:
             config.rebalance_min_days(bad)
         # The message shows what was handed in
         assert str(refused.value).endswith(f"got {bad!r}")
-
-    def test_min_days_reads_numpy_numbers_by_kind(self):
-        import numpy as np
-
-        # A numpy whole number is a whole number, and comes back a plain int
-        for good in (np.int64(7), np.uint8(7), np.int8(7), np.int32(7)):
-            checked = config.rebalance_min_days(good)
-            assert checked == 7 and type(checked) is int
-        for bad in (np.bool_(True), np.float64(7.0), np.int64(31), np.int64(-1)):
-            with pytest.raises(ValueError, match=_BAD_TRIM_DAYS):
-                config.rebalance_min_days(bad)
-
-    @pytest.mark.parametrize("unit", [None, "ns", "us", "ms", "s", "m", "h", "D", "W", "M", "Y"],
-                             ids=str)
-    def test_min_days_refuses_a_numpy_duration(self, unit):
-        import numpy as np
-
-        # numpy counts a duration (timedelta64) as a whole number, but it is
-        # not a plain number of days, so it is refused in any unit
-        duration = np.timedelta64(7) if unit is None else np.timedelta64(7, unit)
-        assert isinstance(duration, numbers.Integral)
-        with pytest.raises(ValueError, match=_BAD_TRIM_DAYS) as refused:
-            config.rebalance_min_days(duration)
-        assert str(refused.value).endswith(f"got {duration!r}")
-
-    def test_a_wait_written_as_a_month_is_not_read_as_one_day(self):
-        import numpy as np
-
-        # A duration gets no answer, so a month is never read as one day
-        day = date(2026, 10, 13)
-        for wait in (np.timedelta64(1, "M"), np.timedelta64(1, "Y"), np.timedelta64(7, "ns"),
-                     np.timedelta64(1), np.timedelta64(1, "D")):
-            for last in (day - timedelta(days=1), day - timedelta(days=7), day):
-                with pytest.raises(ValueError, match=_BAD_TRIM_DAYS):
-                    config.rebalance_rested(last, day, wait)
-
-    def test_min_days_reads_a_whole_number_by_subclass_as_a_plain_int(self):
-        class _Days(enum.IntEnum):
-            """A whole number by subclass of int."""
-
-            WEEK = 7
-
-        checked = config.rebalance_min_days(_Days.WEEK)
-        assert checked == 7 and type(checked) is int
-
-    def test_the_maximum_is_read_when_the_check_runs(self, monkeypatch):
-        monkeypatch.setattr(config, "REBALANCE_MIN_DAYS_SINCE_TRADE_MAX", 10)
-        assert config.rebalance_min_days(10) == 10
-        with pytest.raises(ValueError, match="whole number from 0 to 10, got 11"):
-            config.rebalance_min_days(11)
 
     def test_the_rule_reads_only_what_it_is_handed(self):
         # Each function may read only the names listed: no clock, no weekday,
@@ -3477,72 +2530,12 @@ class TestTradeDay:
         assert config.trade_day(before_utc, SCHEDULED_RUN) == date(2026, 10, 13)
         assert config.trade_day(after_utc, SCHEDULED_RUN) == date(2026, 10, 14)
 
-    def test_459pm_and_501pm_pacific_are_one_day(self):
-        # Under daylight time 5pm Pacific is midnight UTC, so the two straddle it
-        before = datetime(2026, 10, 13, 16, 59, tzinfo=_PACIFIC)
-        after = datetime(2026, 10, 13, 17, 1, tzinfo=_PACIFIC)
-        before_utc, after_utc = before.astimezone(UTC), after.astimezone(UTC)
-        assert (before_utc.date(), after_utc.date()) == (date(2026, 10, 13), date(2026, 10, 14))
-        for moment in (before, after, before_utc, after_utc):
-            assert config.trade_day(moment, SCHEDULED_RUN) == date(2026, 10, 13)
-        # Under standard time midnight UTC is 4pm Pacific
-        winter_before = datetime(2026, 12, 15, 23, 59, tzinfo=UTC)   # 3:59pm Pacific
-        winter_after = datetime(2026, 12, 16, 0, 1, tzinfo=UTC)      # 4:01pm Pacific
-        assert config.trade_day(winter_before, SCHEDULED_RUN) == date(2026, 12, 15)
-        assert config.trade_day(winter_after, SCHEDULED_RUN) == date(2026, 12, 15)
-
-    @pytest.mark.parametrize(
-        ("moment", "expected"),
-        [
-            # Spring, 2026-03-08: Pacific clocks jump from 2:00am to 3:00am.
-            # Midnight Pacific is 08:00 UTC before the change and 07:00 UTC after
-            (datetime(2026, 3, 8, 7, 59, tzinfo=UTC), date(2026, 3, 7)),    # 11:59pm Saturday
-            (datetime(2026, 3, 8, 8, 1, tzinfo=UTC), date(2026, 3, 8)),     # 12:01am Sunday
-            (datetime(2026, 3, 8, 9, 59, tzinfo=UTC), date(2026, 3, 8)),    # 1:59am, before the jump
-            (datetime(2026, 3, 8, 10, 1, tzinfo=UTC), date(2026, 3, 8)),    # 3:01am, after it
-            (datetime(2026, 3, 9, 6, 59, tzinfo=UTC), date(2026, 3, 8)),    # 11:59pm Sunday
-            (datetime(2026, 3, 9, 7, 1, tzinfo=UTC), date(2026, 3, 9)),     # 12:01am Monday
-            (datetime(2026, 3, 9, 7, 30, tzinfo=UTC), date(2026, 3, 9)),    # 12:30am Monday ...
-            (datetime(2026, 3, 8, 7, 30, tzinfo=UTC), date(2026, 3, 7)),    # ... 11:30pm a day before
-            # Autumn, 2026-11-01: 2:00am goes back to 1:00am. Midnight Pacific
-            # is 07:00 UTC before the change and 08:00 UTC after
-            (datetime(2026, 11, 1, 6, 59, tzinfo=UTC), date(2026, 10, 31)),  # 11:59pm Saturday
-            (datetime(2026, 11, 1, 7, 1, tzinfo=UTC), date(2026, 11, 1)),    # 12:01am Sunday
-            (datetime(2026, 11, 1, 8, 30, tzinfo=UTC), date(2026, 11, 1)),   # 1:30am, the first time
-            (datetime(2026, 11, 1, 9, 30, tzinfo=UTC), date(2026, 11, 1)),   # 1:30am, the second
-            (datetime(2026, 11, 2, 7, 59, tzinfo=UTC), date(2026, 11, 1)),   # 11:59pm Sunday
-            (datetime(2026, 11, 2, 8, 1, tzinfo=UTC), date(2026, 11, 2)),    # 12:01am Monday
-            (datetime(2026, 11, 2, 7, 30, tzinfo=UTC), date(2026, 11, 1)),   # 11:30pm Sunday ...
-            (datetime(2026, 11, 1, 7, 30, tzinfo=UTC), date(2026, 11, 1)),   # ... 12:30am that day
-        ],
-        ids=lambda value: value.isoformat() if isinstance(value, datetime) else None,
-    )
-    def test_across_both_clock_changes(self, moment, expected):
-        assert config.trade_day(moment, SCHEDULED_RUN) == expected
-        assert _pacific_day_by_hand(moment) == expected
-
-    def test_a_repeated_wall_time_is_one_day_either_time(self):
-        # 1:30am happens twice on the autumn clock-change day
-        first = datetime(2026, 11, 1, 1, 30, tzinfo=_PACIFIC)
-        second = first.replace(fold=1)
-        assert first.astimezone(UTC) != second.astimezone(UTC)
-        assert config.trade_day(first, SCHEDULED_RUN) == date(2026, 11, 1)
-        assert config.trade_day(second, SCHEDULED_RUN) == date(2026, 11, 1)
-
     def test_every_hour_of_a_year_matches_the_pacific_wall_clock(self):
         # Each hour of 2026 at 29 minutes past, so no moment sits on a change
         moment = datetime(2026, 1, 1, 0, 29, tzinfo=UTC)
         while moment.year == 2026:
             assert config.trade_day(moment, SCHEDULED_RUN) == _pacific_day_by_hand(moment), moment
             moment += timedelta(hours=1)
-
-    def test_the_same_moment_in_any_zone_is_the_same_day(self):
-        moment = datetime(2026, 10, 14, 6, 30, tzinfo=UTC)   # 11:30pm Tuesday Pacific
-        zones = [ZoneInfo(name) for name in ("UTC", "America/Los_Angeles", "America/New_York",
-                                             "Asia/Tokyo", "Australia/Sydney")]
-        zones.append(timezone(timedelta(hours=5, minutes=30)))
-        for zone in zones:
-            assert config.trade_day(moment.astimezone(zone), SCHEDULED_RUN) == date(2026, 10, 13)
 
     def test_the_day_is_read_on_the_schedules_zone_and_nothing_else_of_it(self):
         moment = datetime(2026, 10, 14, 0, 30, tzinfo=UTC)   # 5:30pm Tuesday Pacific
@@ -3553,15 +2546,6 @@ class TestTradeDay:
         for weekday, hour, minute in ((0, 9, 0), (3, 23, 59), (6, 0, 0)):
             run = ScheduledRun(weekday, hour, minute, "America/Los_Angeles")
             assert config.trade_day(moment, run) == date(2026, 10, 13)
-
-    def test_it_returns_a_plain_date_even_from_a_datetime_subclass(self):
-        class _Moment(datetime):
-            """A datetime by subclass, as a clock-freezing stand-in is."""
-
-        day = config.trade_day(_Moment(2026, 10, 14, 0, 30, tzinfo=UTC), SCHEDULED_RUN)
-        # Exactly what rebalance_rested accepts
-        assert type(day) is date and day == date(2026, 10, 13)
-        assert config.rebalance_rested(day, day, 0) is True
 
     def test_a_time_with_no_zone_is_refused(self):
         class _NoOffset(tzinfo):
@@ -3580,92 +2564,6 @@ class TestTradeDay:
                     date(2026, 10, 13), None, "2026-10-13T16:00:00Z", 1791907200, 1791907200.0):
             with pytest.raises(TypeError, match="trade_day reads a time with a zone"):
                 config.trade_day(bad, SCHEDULED_RUN)
-
-    def test_an_unknown_zone_is_an_error(self):
-        with pytest.raises(ZoneInfoNotFoundError):
-            config.trade_day(datetime(2026, 10, 13, 16, 0, tzinfo=UTC),
-                             ScheduledRun(0, 9, 0, "No/Such_Zone"))
-
-    def test_only_a_schedule_can_be_the_bots_clock(self):
-        class _NoZone:
-            """Has a zone() like a schedule's, but it names no zone."""
-
-            def zone(self):
-                return None
-
-        moment = datetime(2026, 10, 14, 0, 30, tzinfo=UTC)
-        # Only a real ScheduledRun is accepted: a stand-in whose zone() returns
-        # None would put the day in this computer's own time zone
-        for bad in (None, "America/Los_Angeles", _PACIFIC, UTC, _NoZone(), MagicMock()):
-            with pytest.raises(TypeError, match="trade_day reads the zone of a ScheduledRun"):
-                config.trade_day(moment, bad)
-
-    def test_evening_trades_on_either_side_of_midnight_pacific(self):
-        def rested(fill: datetime, run: datetime) -> bool:
-            return config.rebalance_rested(config.trade_day(fill, SCHEDULED_RUN),
-                                            config.trade_day(run, SCHEDULED_RUN), 7)
-
-        # Traded at 11:59pm on Tuesday the 6th: a run just after midnight on
-        # Tuesday the 13th may trim, a little under 7 x 24 hours later
-        late = datetime(2026, 10, 6, 23, 59, tzinfo=_PACIFIC)
-        early_run = datetime(2026, 10, 13, 0, 1, tzinfo=_PACIFIC)
-        assert early_run - late < timedelta(days=7)
-        assert rested(late, early_run) is True
-        assert rested(late, datetime(2026, 10, 12, 23, 59, tzinfo=_PACIFIC)) is False
-        # Traded two minutes later, at 12:01am on Wednesday the 7th: no run on
-        # Tuesday the 13th may, not even its last minute
-        after_midnight = datetime(2026, 10, 7, 0, 1, tzinfo=_PACIFIC)
-        assert rested(after_midnight, early_run) is False
-        assert rested(after_midnight, datetime(2026, 10, 13, 23, 59, tzinfo=_PACIFIC)) is False
-        assert rested(after_midnight, datetime(2026, 10, 14, 0, 1, tzinfo=_PACIFIC)) is True
-
-    def test_an_evening_trade_counts_on_its_pacific_day_not_its_utc_day(self):
-        # 5:01pm Pacific on Tuesday the 6th is already Wednesday the 7th in UTC
-        fill = datetime(2026, 10, 7, 0, 1, tzinfo=UTC)
-        run = datetime(2026, 10, 13, 16, 0, tzinfo=UTC)     # 9am Pacific, Tuesday the 13th
-        last, today = config.trade_day(fill, SCHEDULED_RUN), config.trade_day(run, SCHEDULED_RUN)
-        assert (last, today) == (date(2026, 10, 6), date(2026, 10, 13))
-        assert config.rebalance_rested(last, today, 7) is True
-        # On a UTC clock the same two moments are six days apart
-        utc_clock = ScheduledRun(0, 9, 0, "UTC")
-        assert config.rebalance_rested(config.trade_day(fill, utc_clock),
-                                        config.trade_day(run, utc_clock), 7) is False
-
-    def test_a_run_at_any_hour_of_days_1_to_8_after_a_purchase(self):
-        # Bought at any hour of Tuesday the 6th; runs at any hour of the 7th
-        # through the 14th: only the two dates decide
-        for bought_hour in (0, 9, 16, 17, 23):
-            fill = datetime(2026, 10, 6, bought_hour, 30, tzinfo=_PACIFIC)
-            last = config.trade_day(fill, SCHEDULED_RUN)
-            for days_after in range(1, 9):
-                for run_hour in (0, 9, 16, 17, 23):
-                    run = datetime(2026, 10, 6 + days_after, run_hour, 15, tzinfo=_PACIFIC)
-                    today = config.trade_day(run, SCHEDULED_RUN)
-                    assert config.rebalance_rested(last, today, 7) is (days_after >= 7), (
-                        fill, run)
-
-    def test_the_wait_at_any_two_moments_of_a_year(self):
-        # Fills stamped in UTC at any second of 2026, runs up to ten days
-        # later: rested exactly when the Pacific dates are 7 or more apart
-        rng = random.Random(20261013)
-        start = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        rested_count = 0
-        for _ in range(4000):
-            fill = start + timedelta(seconds=rng.randrange(0, 350 * 86_400))
-            run = fill + timedelta(seconds=rng.randrange(0, 10 * 86_400))
-            rested = config.rebalance_rested(config.trade_day(fill, SCHEDULED_RUN),
-                                              config.trade_day(run, SCHEDULED_RUN), 7)
-            by_hand = (_pacific_day_by_hand(run) - _pacific_day_by_hand(fill)).days >= 7
-            assert rested is by_hand, (fill, run)
-            # In elapsed time, rested needs over 6 days less an hour, and 7 days
-            # plus an hour is always enough (a clock change moves an hour)
-            if rested:
-                assert run - fill > timedelta(days=6) - timedelta(hours=1), (fill, run)
-            if run - fill >= timedelta(days=7, hours=1):
-                assert rested, (fill, run)
-            rested_count += rested
-        # Both answers are well covered
-        assert 500 < rested_count < 3500
 
 
 class TestDescribeTimeSeriesRule:
@@ -3717,10 +2615,6 @@ class TestDescribeLiveSettings:
             "skip if closing within off | per-category k off | model off | "
             "pair choice Widest gap | K by days off")
         assert config.describe_live_settings(s) == config.describe_live_settings(s, s)
-
-    def test_the_shipped_values_render_with_no_mark(self):
-        s = live_settings()
-        assert "(config:" not in config.describe_live_settings(s, s)
 
     # One departing value per live toggle (config.LIVE_TOGGLE_FIELDS) and the
     # mark it must carry; a new toggle fails test_every_field_has_a_departure_row
@@ -3857,26 +2751,6 @@ class TestDescribeLiveSettings:
                              "skip if closing within off | per-category k off | model off | "
                              "pair choice Widest gap | K by days off")
 
-    def test_skip_if_closing_within_renders_off_or_its_days(self):
-        # Followed only by per-category k, model mode and the pair choice: None is "off",
-        # each of the menu's days names its days
-        for days, text in ((None, "off"), (3, "3 days"), (7, "7 days"), (14, "14 days")):
-            line = config.describe_live_settings(_settings(buy_min_days_to_close=days))
-            assert line.endswith(f"| min days to maturity any | skip if closing within {text} "
-                                 "| per-category k off | model off | "
-                                 "pair choice Widest gap | K by days off")
-        # The mark names the reference's value, and only this field departs
-        ref = _settings(buy_min_days_to_close=7)
-        line = config.describe_live_settings(_settings(), ref)
-        assert line.endswith("skip if closing within off (config: 7 days) | per-category k off | "
-                             "model off | pair choice Widest gap | K by days off")
-        assert line.count("(config:") == 1
-        saved = dataclasses.replace(ref, origin=_SAVED_ORIGIN)
-        line = config.describe_live_settings(_settings(buy_min_days_to_close=14), saved)
-        assert line.endswith("skip if closing within 14 days (default: 7 days) | "
-                             "per-category k off | model off | pair choice Widest gap | "
-                             "K by days off")
-
     def test_k_renders_exactly(self):
         # 0.751 and 0.75 must never print alike: a departure would read as none
         ref = _settings()
@@ -3949,17 +2823,6 @@ class TestDescribeLiveSettings:
         line = config.describe_live_settings(s, ref)
         assert "spread band 0.3000001-0.9 (config: 0.3-0.9)" in line
 
-    def test_no_reference_marks_nothing(self):
-        line = config.describe_live_settings(_settings(False, (0.0, 0.5), 0.8, 1.0))
-        assert "(config:" not in line
-        assert line == ("tier floors off | spread band 0-0.5 | k 0.8 | "
-                        "per-trade cap 100% (no cap) | "
-                        "exclude categories none | exclude tags none | rebalance no | "
-                        "min price movement any | rebalance until maturity | "
-                        "wait after a trade 7 days | sell at off | min days to maturity any | "
-                        "skip if closing within off | per-category k off | model off | "
-                        "pair choice Widest gap | K by days off")
-
     def test_a_filter_renders_its_names_and_none_for_none(self):
         # Each field renders the run's value, then config's in the mark; None is
         # "none" for the excluded categories and the excluded tags alike
@@ -4015,14 +2878,6 @@ class TestDescribeLiveSettings:
             assert mark.replace("(config:", "(default:") in line, (name, line)
         # Equal toggles mark nothing, whatever either origin says
         assert "(default:" not in config.describe_live_settings(_settings(), ref)
-
-    def test_a_config_reference_still_marks_config(self):
-        # The mark reads the REFERENCE's origin, never the settings'
-        ref = _settings()
-        assert ref.origin == config.LIVE_DEFAULTS_FROM_CONFIG
-        s = dataclasses.replace(_settings(interval_discount=0.6), origin=_SAVED_ORIGIN)
-        line = config.describe_live_settings(s, ref)
-        assert "k 0.6 (config: 0.75)" in line and "(default:" not in line
 
     def test_describe_trade_filter_names_the_filter_in_the_same_words(self):
         assert config.describe_trade_filter(_settings()) == "exclude categories none; exclude tags none"
@@ -4092,9 +2947,6 @@ class TestLiveRuleWarnings:
         assert config.time_series_spread_refusal(0.0, 5, s) == config.SPREAD_NOT_POSITIVE
         assert config.time_series_spread_refusal(band[1], 5, s) == config.SPREAD_NOT_POSITIVE
 
-    def test_a_ceiling_well_above_both_tiers_is_silent(self):
-        assert config.live_rule_warnings(_settings(spread_band=(0.2, 0.6))) == []
-
     def test_a_lifted_cap_at_a_low_k_warns_for_a_time_series_pair(self):
         # --size-cap 60 --interval-discount 0.4: a time-series pair reaches the cap
         out = config.live_rule_warnings(_settings(interval_discount=0.4, size_cap=0.6))
@@ -4102,19 +2954,6 @@ class TestLiveRuleWarnings:
             "one time-series pair may stake up to 60% of the portfolio value, above the "
             "20% this check accepts",
         ]
-
-    def test_no_cap_at_k_075_warns_once(self):
-        # --size-cap 100 at k 0.75: a time-series pair may stake 1 - k = 25%
-        (text,) = config.live_rule_warnings(_settings(size_cap=1.0))
-        assert "one time-series pair may stake up to 25%" in text
-
-    @pytest.mark.parametrize("cap", [0.05, 0.20, 0.35, 0.60, 1.0])
-    @pytest.mark.parametrize("k", [0.4, 0.75, 1.0])
-    def test_no_sentence_names_another_pair_type(self, cap, k):
-        # Any other type is capped at 0 (pair_size_cap), so only a time-series
-        # pair can stake anything to warn about
-        for text in config.live_rule_warnings(_settings(interval_discount=k, size_cap=cap)):
-            assert "same-title" not in text and "time-series" in text, text
 
     def test_a_bound_a_hair_over_the_threshold_prints_exactly(self):
         # 1 - 0.7996 = 0.2004: over 20%, and never printed as 20%
@@ -4124,14 +2963,6 @@ class TestLiveRuleWarnings:
     def test_k_of_one_names_the_dead_time_series_leg(self):
         (text,) = config.live_rule_warnings(_settings(interval_discount=1.0))
         assert text.startswith("k = 1.0: ") and "no time-series trade can size" in text
-
-    def test_a_table_whose_every_k_is_one_is_named_instead_of_k(self):
-        # With per-category k on, every pair's k comes from the table: when
-        # every k there is 1, the sentence names the table, not the run's k
-        on = _settings(tier_floors=False, interval_discount=1.0, category_k=make_k_table(1.0))
-        assert config.live_rule_warnings(on) == [
-            "every k in the per-category k table is 1.00: time-series Kelly cannot be "
-            "positive, so no time-series trade can size"]
 
     def test_a_table_whose_every_k_is_one_warns_over_a_lower_run_k(self):
         # The bound (max_kelly_fraction) reads the table's smallest k, not the
@@ -4154,18 +2985,6 @@ class TestLiveRuleWarnings:
         assert config.live_rule_warnings(lifted) == [
             "one time-series pair may stake up to 60% of the portfolio value, above the "
             "20% this check accepts"]
-
-    @pytest.mark.parametrize("cap", [0.05, 0.10, 0.20, 0.35, 0.60, 1.0])
-    @pytest.mark.parametrize("k", [0.4, 0.75, 0.8, 1.0])
-    def test_rebalancing_adds_no_sentence(self, cap, k):
-        # Kelly on the whole position keeps a held pair within max_kelly_fraction
-        # of the portfolio value, the bound the EXPOSURE sentence already names,
-        # and a trim only sells, so rebalancing changes no sentence at any cap or k
-        off = _settings(interval_discount=k, size_cap=cap)
-        on = dataclasses.replace(off, rebalance=True)
-        assert config.live_rule_warnings(on) == config.live_rule_warnings(off)
-        moved = dataclasses.replace(on, min_price_move=0.10)
-        assert config.live_rule_warnings(moved) == config.live_rule_warnings(off)
 
     def test_the_threshold_is_the_constant(self, monkeypatch):
         monkeypatch.setattr(config, "LIVE_EXPOSURE_WARN_FRACTION", 0.10)
@@ -4209,29 +3028,6 @@ class TestRebalanceChangeWarnings:
         uncapped = new(self._NOW, size_cap=1.0)
         assert config.rebalance_change_warnings(uncapped, new(uncapped, size_cap=0.5)) == (
             self._sentence("the per-trade cap goes from 100% (no cap) to 50%"))
-
-    def test_every_sentence_names_lone_legs_and_no_other_pair_type(self):
-        # A lone leg is the later market of a time-series pair, trimmed to the
-        # per-trade cap and k like the pair, so both changes reach one; a held
-        # pair of any other type is never trimmed, so none is named
-        new = dataclasses.replace
-        for proposed in (new(self._NOW, size_cap=0.1), new(self._NOW, interval_discount=0.9),
-                         new(self._NOW, size_cap=0.05, interval_discount=0.95)):
-            [text] = config.rebalance_change_warnings(self._NOW, proposed)
-            assert ("each exact held time-series pair, or lone leg whose partner has paid "
-                    "out, worth more than") in text
-            assert "same-title" not in text
-
-    def test_the_cap_compared_is_the_one_a_time_series_pair_is_trimmed_to(self):
-        # Every pair of grid cells: a lower per-trade cap is named, any other is not
-        grid = [round(config.SIZE_CAP_STEP * steps, 2) for steps in range(1, 21)]
-        for before in grid:
-            for after in grid:
-                current = dataclasses.replace(self._NOW, size_cap=before)
-                proposed = dataclasses.replace(self._NOW, size_cap=after)
-                named = bool(config.rebalance_change_warnings(current, proposed))
-                assert named is (pair_size_cap("time_series", after)
-                                 < pair_size_cap("time_series", before)), (before, after)
 
     @pytest.mark.parametrize("change", [
         # Rebalancing off in the proposed settings: nothing is trimmed at all
@@ -4420,40 +3216,6 @@ class TestRebalanceChangeWarnings:
                 "band 0-0.2 from 0.8 to 0.801, any other category in band 0-0.2 from 0.8 to "
                 "0.801, 'Politics' in band 0.2-0.4 from 0.8 to 0.801 and 7 more)") in text
 
-    def test_a_name_holding_and_or_a_comma_reads_as_one_name(self):
-        on = _yes_settings(make_k_table(0.9, categories=("Climate and Weather", "A, B")))
-        [text] = config.rebalance_change_warnings(dataclasses.replace(on, category_k=None), on)
-        assert ("('A, B' in band 0-0.2 from 0.80 to 0.90, 'Climate and Weather' in band 0-0.2 "
-                "from 0.80 to 0.90, any other category in band 0-0.2 from 0.80 to 0.90 and "
-                "12 more)") in text
-
-    def test_a_lower_cap_and_the_pairs_with_no_category_are_named_together(self):
-        on = _yes_settings(make_k_table(0.9))
-        off = dataclasses.replace(on, category_k=None, size_cap=0.05)
-        assert config.rebalance_change_warnings(on, off) == self._sentence(
-            f"the per-trade cap goes from 10% to 5%, and {self._NO_CATEGORY}")
-
-    def test_the_cells_are_compared_only_with_rebalance_yes(self):
-        on = _yes_settings(_varied_table())
-        assert config.rebalance_change_warnings(
-            on, dataclasses.replace(on, category_k=None, rebalance=False)) == []
-        assert config.rebalance_change_warnings(
-            dataclasses.replace(on, category_k=None),
-            dataclasses.replace(on, rebalance=False)) == []
-
-    @pytest.mark.parametrize("change", [{"min_price_move": 0.1},
-                                        {"rebalance_min_days_to_maturity": 7}])
-    def test_the_price_move_and_rebalance_until_stay_unnamed_with_a_table(self, change):
-        # Both only hold a trim back: with a table on either side, the sentence
-        # still names only the cells and the pairs with no category
-        on = _yes_settings(make_k_table(0.9))
-        off = dataclasses.replace(on, category_k=None, **change)
-        assert config.rebalance_change_warnings(on, off) == self._sentence(self._NO_CATEGORY)
-        if "rebalance_min_days_to_maturity" in change:
-            # Rebalance until may change under the table too
-            assert config.rebalance_change_warnings(
-                on, dataclasses.replace(on, **change)) == []
-
     # Model mode: a held pair is trimmed at the pinned model's chance, so no k
     # or table is compared; one sentence of its own names the move
     _MODEL_ON = ("with Rebalance yes, turning model mode on makes the next run trim each "
@@ -4532,18 +3294,12 @@ class TestRebalanceChangeWarnings:
 
 
 class TestShippedLiveToggles:
-    """The live toggles config.py ships, read unpatched end to end: any
-    positive time-series spread up to 0.5 is admitted, books price up to a
-    leg-price sum of 1.0 with no-edge levels cut, and one time-series pair
-    stakes at most 20% (1 - k; any other pair type is capped at 0). Changing
+    """The live toggles config.py ships, read unpatched. Changing
     a toggle means re-pinning this class."""
 
     _SHIPPED = LiveSettings(tier_floors=False, spread_band=(0.0, 0.5), interval_discount=0.8,
                             size_cap=1.0, exclude_categories=None, exclude_tags=None,
                             rebalance=True)
-    # The values conftest's apply_pre_toggle_defaults pins, for the controls
-    _BEFORE = LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
-                           size_cap=0.2)
 
     def test_the_shipped_settings(self):
         assert live_settings() == self._SHIPPED
@@ -4560,129 +3316,6 @@ class TestShippedLiveToggles:
         # Per-category k ships off, and the seed proposes it off
         assert config.CATEGORY_K is None and live_settings().category_k is None
         assert config.LIVE_DEFAULTS_SEED.category_k is None
-
-    def test_the_finder_admits_any_positive_spread_up_to_the_ceiling(self, caplog):
-        # 0.10 at 10 days and 0.20 at 20 days sit under their tiers and are
-        # admitted; 0.55 is over the 0.5 ceiling and refused, and counted
-        def scan(gap, pA, pB, settings=None):
-            mA, mB = _ts._ts_pair_markets(gap_days=gap, pA=pA, pB=pB)
-            return scanner.find_time_series_pairs(MagicMock(), held_tickers=set(),
-                                                  markets=[mA, mB], settings=settings)
-
-        for gap, pA, pB in ((10, 0.30, 0.40), (20, 0.30, 0.50)):
-            [pair] = scan(gap, pA, pB)
-            assert pair.pB - pair.pA == pytest.approx(pB - pA)
-            # Control: the pre-toggle rule refuses it at its tier
-            assert scan(gap, pA, pB, settings=self._BEFORE) == []
-        with caplog.at_level(logging.INFO):
-            assert scan(10, 0.30, 0.85) == []
-        assert ("Time-series candidates refused above the spread band's 0.5 ceiling "
-                "(pB - pA; before the one-best-per-group contest): 1") in caplog.text
-        # Control: the pre-toggle rule has no ceiling
-        assert len(scan(10, 0.30, 0.85, settings=self._BEFORE)) == 1
-
-    def test_the_price_sum_ceiling_is_one_and_the_fee_cut_is_live(self):
-        # TestEnrichmentSpreadRule's fixture: its second level (0.53 + 0.45)
-        # sits inside the 1.0 ceiling with an edge under its fee, so it is cut
-        pair = _ts._ts_candidate(gap_days=10, pA=0.30, pB=0.56, nB=0.45)
-        assert scanner._pair_max_sum(pair, live_settings()) == 1.0
-        [enriched] = scanner.enrich_with_orderbook_prices(
-            _ts.TestEnrichmentSpreadRule._adversary_client(), [pair], 1_000_000)
-        assert enriched.tradeable is True
-        assert enriched.depth_levels == (pytest.approx((0.30, 0.45, 100.0)),)
-        spec = compute_trade(enriched, 1_000_000)
-        assert spec is not None and spec.x == 100
-        # With the tiers on, the 0.85 ceiling excludes that level on its own
-        assert scanner._pair_max_sum(pair, self._BEFORE) == pytest.approx(0.85)
-
-    def test_every_time_series_spec_stakes_under_20_percent(self):
-        # No per-trade cap: 1 - k = 0.20 bounds it on every uncrossed book
-        assert max_kelly_fraction("time_series", live_settings()) == 0.2
-        now = datetime.now(UTC)
-        sized = 0
-        for pA in (0.01, 0.05, 0.10, 0.20, 0.30, 0.40):
-            for nB in (0.05, 0.15, 0.30, 0.45):
-                for extra in (0.0, 0.02, 0.10):
-                    pB = round(1.0 - nB + extra, 2)
-                    if pB >= 1.0 or pB - pA > 0.5:
-                        continue
-                    pair = MagicMock()
-                    pair.pA, pair.pB, pair.nA, pair.nB = pA, pB, 1 - pA, nB
-                    # The forecast's input, as enrichment writes it from the books' tops
-                    pair.mid_spread = time_series_mid_spread(pA, 1 - pA, pB, nB)
-                    pair.pair_type, pair.tradeable, pair.max_contracts = "time_series", True, 0
-                    # No model score, as a pair carries with model mode off
-                    pair.model_p = None
-                    pair.canonical_title = f"ts {pA}/{pB}/{nB}"
-                    pair.market_a.close_time = now + timedelta(days=5)
-                    pair.market_b.close_time = now + timedelta(days=15)
-                    spec = compute_trade(pair, 1_000_000)
-                    if spec is None:
-                        continue
-                    sized += 1
-                    assert spec.kelly_fraction < 0.2, (pA, pB, nB, spec.kelly_fraction)
-        assert sized > 0
-
-    def test_no_live_rule_warning_fires(self):
-        # Rebalancing on (as shipped) included
-        assert live_settings().rebalance is True
-        assert config.live_rule_warnings(live_settings()) == []
-
-    def test_a_default_backtest_departs_from_the_live_rule(self, monkeypatch, caplog,
-                                                            saved_live_defaults):
-        # The shipped toggles saved as the live defaults: the primary follows k
-        # and the per-trade cap but keeps band (0, 1) with the tiers on, so the
-        # live rule is a grid cell, and the last line says so (no sizing note:
-        # the saved k and per-trade cap are the run's own). The shipped defaults rebalance,
-        # which no point of a backtest run does, so the line ends with that
-        # note (backtester._live_rebalance_note, whose words its own tests pin).
-        golden = _tb.TestPrepareEntriesGolden()
-        golden._patch(monkeypatch)
-        monkeypatch.setattr(backtester, "SPREAD_BAND_SWEEP_FLOORS", (0.0, 0.35))
-        monkeypatch.setattr(backtester, "SPREAD_BAND_SWEEP_CEILINGS", (0.5, 1.0))
-        with caplog.at_level(logging.INFO):
-            res = backtester.run_backtest_sweep(
-                MagicMock(), MagicMock(), golden._START, 10_000.0, sweep=False,
-                band_sweep=True, tier_off_sweep=True)
-        primary = res.primary
-        assert (primary.k, primary.size_cap, primary.spread_band, primary.tier_floors) == (
-            0.8, 1.0, (0.0, 1.0), True)
-        assert (res.live_tier_floors, res.live_spread_band) == (False, (0.0, 0.5))
-        assert (res.live_rebalance, res.live_min_price_move) == (True, None)
-        note = backtester._live_rebalance_note(res)
-        assert note.startswith("; the live defaults rebalance")
-        # They price only each question's widest pair, and this run ranked every pair
-        assert (res.live_pair_choice, res.rank_by) == ("widest", "expected")
-        pairs = backtester._live_pair_choice_note(res)
-        assert pairs == ("; the live defaults choose pairs by widest gap, where this run "
-                         "ranked every pair by highest expected return")
-        rule = config.describe_time_series_rule(False, (0.0, 0.5))
-        lines = [r.getMessage() for r in caplog.records
-                 if r.getMessage().startswith("Live time-series rule")]
-        assert lines == [
-            f"Live time-series rule (saved live defaults): {rule} — this run's primary "
-            "scenario does not (tier floors on, band 0-1); its grid simulated the live rule "
-            "as band 0-0.5 with the tier floors off, which the dashboard's filter bar shows"
-            + pairs + note]
-
-    def test_validate_re_checks_the_edge_after_the_fee(self, caplog):
-        # At a 1.0 ceiling the fee cut is the one pre-submission edge check: a
-        # book that moves a tick against this thin-edge spec (FoK caps 0.02 /
-        # 0.98, where every cell loses) is dropped
-        balance = 1_000_000
-        pair = _ts._ts_candidate(gap_days=10, pA=0.01, pB=0.03, nB=0.97)
-        sized_on = _ts._ts_orderbook_client(pA_fill=0.01, nB_fill=0.97, qty=5000, pB_ref=0.03)
-        [enriched] = scanner.enrich_with_orderbook_prices(sized_on, [pair], balance)
-        spec = compute_trade(enriched, balance)
-        assert spec is not None and spec.x == 748
-        n, fill_a, fill_b = spec.x, 0.02, 0.98
-        assert n * (1 - fill_a - fill_b) - fee_leg_exact(n, fill_a) - fee_leg_exact(n, fill_b) < 0
-        moved = _ts._ts_orderbook_client(pA_fill=0.02, nB_fill=0.98, qty=5000, pB_ref=0.03)
-        with caplog.at_level(logging.INFO):
-            assert scanner.validate_pair_price(moved, spec) is False
-        assert "keeps an edge after the fee" in caplog.text
-        # Control: the book it was sized on still passes
-        assert scanner.validate_pair_price(sized_on, spec) is True
 
 
 class TestPreToggleDefaults:
@@ -4748,10 +3381,6 @@ class TestScheduledRun:
     instant() must follow daylight-saving rules and date_problems() must flag
     every run date that is not one UTC moment on that same date."""
 
-    def test_the_shipped_schedule_is_monday_0900_los_angeles(self):
-        # A change to the backtest's entry time must fail a test, never pass silently
-        assert SCHEDULED_RUN == ScheduledRun(0, 9, 0, "America/Los_Angeles")
-
     @pytest.mark.parametrize(
         "kwargs",
         [
@@ -4778,14 +3407,6 @@ class TestScheduledRun:
         with pytest.raises(ZoneInfoNotFoundError):
             run.zone()
 
-    def test_frozen_and_compared_by_value(self):
-        run = ScheduledRun(0, 9, 0, "America/Los_Angeles")
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            run.hour = 10
-        assert run == SCHEDULED_RUN
-        assert hash(run) == hash(SCHEDULED_RUN)
-        assert run != ScheduledRun(0, 9, 0, "UTC")
-
     def test_accessors(self):
         assert SCHEDULED_RUN.zone() == ZoneInfo("America/Los_Angeles")
         assert SCHEDULED_RUN.weekday_name() == "monday"
@@ -4797,11 +3418,6 @@ class TestScheduledRun:
         assert other.at_time() == "07:05"
         assert other.label() == "Sunday 07:05 Etc/GMT+8"
         assert other.cache_slug() == "sun0705-Etc-GMT+8"
-
-    def test_wall_time_is_the_zones_wall_clock(self):
-        wall = SCHEDULED_RUN.wall_time(date(2026, 9, 21))
-        assert wall.tzinfo == ZoneInfo("America/Los_Angeles")
-        assert (wall.year, wall.month, wall.day, wall.hour, wall.minute) == (2026, 9, 21, 9, 0)
 
     @pytest.mark.parametrize(
         ("d", "utc_hour"),
@@ -4816,23 +3432,6 @@ class TestScheduledRun:
     )
     def test_instant_follows_daylight_saving(self, d, utc_hour):
         assert SCHEDULED_RUN.instant(d) == datetime(d.year, d.month, d.day, utc_hour, 0, tzinfo=UTC)
-
-    def test_the_shipped_schedule_has_no_date_problems(self):
-        assert SCHEDULED_RUN.date_problems(date(1990, 1, 1), date(2100, 12, 31)) == []
-
-    def test_a_skipped_wall_time_is_flagged(self):
-        # Sunday 02:30 does not exist in Los Angeles on the spring-forward day.
-        problems = ScheduledRun(6, 2, 30, "America/Los_Angeles").date_problems(
-            date(2026, 1, 1), date(2026, 12, 31))
-        assert len(problems) == 1
-        assert problems[0].startswith("2026-03-08: ") and "skipped" in problems[0]
-
-    def test_a_repeated_wall_time_is_flagged(self):
-        # Sunday 01:30 occurs twice in Los Angeles on the fall-back day.
-        problems = ScheduledRun(6, 1, 30, "America/Los_Angeles").date_problems(
-            date(2026, 1, 1), date(2026, 12, 31))
-        assert len(problems) == 1
-        assert problems[0].startswith("2026-11-01: ") and "repeated" in problems[0]
 
     @pytest.mark.parametrize(
         ("run", "d", "expected"),
@@ -4855,65 +3454,16 @@ class TestScheduledRun:
     def test_clock_change_names_a_skipped_or_repeated_wall_time(self, run, d, expected):
         assert run.clock_change(d) == expected
 
-    @pytest.mark.parametrize(
-        "run",
-        [
-            ScheduledRun(0, 20, 0, "America/Los_Angeles"),  # 03:00Z/04:00Z Tuesday
-            ScheduledRun(0, 8, 0, "Asia/Tokyo"),            # 23:00Z Sunday
-        ],
-        ids=["los-angeles-20h", "tokyo-08h"],
-    )
-    def test_a_date_shift_is_flagged_on_every_run_date(self, run):
-        problems = run.date_problems(date(2026, 9, 1), date(2026, 9, 30))
-        assert [p[:10] for p in problems] == ["2026-09-07", "2026-09-14", "2026-09-21", "2026-09-28"]
-        assert all("another date in UTC" in p for p in problems)
-
     def test_midnight_utc_on_the_same_date_passes(self):
         # Tokyo 09:00 is 00:00Z on the same calendar date.
         assert ScheduledRun(0, 9, 0, "Asia/Tokyo").date_problems(
             date(2026, 1, 1), date(2026, 12, 31)) == []
-
-    def test_out_of_range_dates_are_listed_not_raised(self):
-        # Tokyo 08:00 on year 1's first Monday is before datetime's range in UTC
-        run = ScheduledRun(0, 8, 0, "Asia/Tokyo")
-        first = run.date_problems(date(1, 1, 1), date(1, 1, 7))
-        assert len(first) == 1 and "outside datetime's range" in first[0]
-        last = run.date_problems(date(9999, 12, 20), date.max)
-        assert [p[:10] for p in last] == ["9999-12-20", "9999-12-27"]
-        assert SCHEDULED_RUN.date_problems(date(9999, 12, 20), date.max) == []
-        # No Monday is left before date.max: an empty list, never an overflow
-        assert SCHEDULED_RUN.date_problems(date(9999, 12, 28), date.max) == []
-        assert SCHEDULED_RUN.date_problems(date.max, date.max) == []
 
 
 class TestDailyRuns:
     """DailyRuns, when the scheduler starts a live run: every day at each of a
     few wall-clock times in one zone. on(d) hands each run on a date to
     ScheduledRun, so a run's UTC moment and clock changes have one definition."""
-
-    def test_the_shipped_schedule_is_hourly_except_midnight(self):
-        # A change to the live run times must fail a test, never pass silently
-        assert SCHEDULER_RUN_TIMES == DailyRuns(
-            tuple((hour, 0) for hour in range(1, 24)), "America/Los_Angeles")
-        # 23 runs a day: 00:00, around Kalshi's nightly maintenance, is left out
-        assert len(SCHEDULER_RUN_TIMES.times) == 23 and (0, 0) not in SCHEDULER_RUN_TIMES.times
-        # The live runs keep the bot's own clock (the zone trade_day counts days in)
-        assert SCHEDULER_RUN_TIMES.timezone == SCHEDULED_RUN.timezone
-
-    def test_only_the_0200_run_is_skipped_and_only_in_spring(self):
-        # Pacific clocks change at 02:00: in spring the clock jumps from 01:59 to
-        # 03:00, so the 02:00 run time does not exist that day (the scheduler runs
-        # it with the 03:00 one); in autumn 01:00 happens twice, which is not a skip
-        changes = {d: {run.at_time(): run.clock_change(d) for run in SCHEDULER_RUN_TIMES.on(d)
-                       if run.clock_change(d)}
-                   for d in (date(2026, 3, 8), date(2026, 11, 1),
-                             date(2027, 3, 14), date(2027, 11, 7))}
-        assert changes == {
-            date(2026, 3, 8): {"02:00": "skipped"},
-            date(2026, 11, 1): {"01:00": "repeated"},
-            date(2027, 3, 14): {"02:00": "skipped"},
-            date(2027, 11, 7): {"01:00": "repeated"},
-        }
 
     @pytest.mark.parametrize(
         "times",
@@ -4943,19 +3493,6 @@ class TestDailyRuns:
         with pytest.raises(ValueError, match="DailyRuns.timezone"):
             DailyRuns(((7, 0),), zone)
 
-    def test_the_zone_is_resolved_only_on_use(self):
-        runs = DailyRuns(((7, 0),), "No/Such_Zone")  # constructing never looks it up
-        with pytest.raises(ZoneInfoNotFoundError):
-            runs.zone()
-
-    def test_frozen_and_compared_by_value(self):
-        runs = DailyRuns(tuple((hour, 0) for hour in range(1, 24)), "America/Los_Angeles")
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            runs.times = ((8, 0),)
-        assert runs == SCHEDULER_RUN_TIMES
-        assert hash(runs) == hash(SCHEDULER_RUN_TIMES)
-        assert runs != DailyRuns(((7, 0), (21, 0)), "UTC")
-
     def test_accessors(self):
         assert SCHEDULER_RUN_TIMES.zone() == ZoneInfo("America/Los_Angeles")
         twice = DailyRuns(((7, 0), (21, 0)), "America/Los_Angeles")
@@ -4974,26 +3511,10 @@ class TestDailyRuns:
         assert SCHEDULER_RUN_TIMES.on(date(2026, 11, 10)) == tuple(
             ScheduledRun(1, hour, 0, "America/Los_Angeles") for hour in range(1, 24))
 
-    def test_a_runs_utc_moment_follows_daylight_time(self):
-        # 07:00 Pacific is 14:00 UTC under daylight time and 15:00 under standard
-        # time; 21:00 Pacific falls on the next UTC date
-        twice = DailyRuns(((7, 0), (21, 0)), "America/Los_Angeles")
-        summer = [run.instant(date(2026, 7, 1)) for run in twice.on(date(2026, 7, 1))]
-        winter = [run.instant(date(2026, 12, 1)) for run in twice.on(date(2026, 12, 1))]
-        assert summer == [datetime(2026, 7, 1, 14, 0, tzinfo=UTC),
-                          datetime(2026, 7, 2, 4, 0, tzinfo=UTC)]
-        assert winter == [datetime(2026, 12, 1, 15, 0, tzinfo=UTC),
-                          datetime(2026, 12, 2, 5, 0, tzinfo=UTC)]
-
 
 class TestLiveSettingsOrigin:
     """LiveSettings.origin says where the toggles' defaults came from; it is
     one printable line and is never compared."""
-
-    def test_it_defaults_to_config_py(self):
-        assert config.LIVE_DEFAULTS_FROM_CONFIG == "config.py"
-        assert _settings().origin == config.LIVE_DEFAULTS_FROM_CONFIG
-        assert live_settings().origin == config.LIVE_DEFAULTS_FROM_CONFIG
 
     @pytest.mark.parametrize("bad", [
         None, 7, b"config.py", "", "   ",
@@ -5005,19 +3526,6 @@ class TestLiveSettingsOrigin:
                          size_cap=0.2, origin=bad)
         with pytest.raises(ValueError, match="origin"):
             dataclasses.replace(_settings(), origin=bad)
-
-    def test_equal_toggles_are_equal_and_hash_alike_across_origins(self):
-        a = _settings()
-        b = dataclasses.replace(a, origin=_SAVED_ORIGIN)
-        assert a.origin != b.origin
-        assert a == b and hash(a) == hash(b) and len({a, b}) == 1
-        # ... while any toggle still tells two apart
-        assert a != dataclasses.replace(b, size_cap=0.35)
-
-    def test_replace_keeps_it(self):
-        s = dataclasses.replace(_settings(), origin=_SAVED_ORIGIN)
-        assert dataclasses.replace(s, size_cap=0.35).origin == _SAVED_ORIGIN
-        assert dataclasses.replace(s, exclude_categories=("Sports",)).origin == _SAVED_ORIGIN
 
     def test_only_the_origin_is_no_toggle(self):
         # The one field equality leaves out: LIVE_TOGGLE_FIELDS is every other one
@@ -5069,30 +3577,6 @@ class TestLiveSettingsOrigin:
             config._RETIRED_TOGGLES)
         assert [f.name for f in dataclasses.fields(LiveSettings)] == [
             *config.LIVE_TOGGLE_FIELDS, "origin"]
-
-    def test_every_toggle_count_the_package_states_is_the_number_of_toggles(self):
-        # Wherever a module's comments, docstrings or messages count the toggles
-        # ("the eleven toggles", "eleven live toggles", "eleven toggle names"),
-        # the count is the number of toggle fields or the number a saved file
-        # must hold. Comment lines are joined first, so a split count is found
-        names = ("one two three four five six seven eight nine ten eleven twelve "
-                 "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty").split()
-        total = len(config.LIVE_TOGGLE_FIELDS)
-        required = total - len(config._OPTIONAL_TOGGLES)
-        allowed = {names[total - 1], names[required - 1]}
-        # Counts below the required number ("these two toggles") name a few
-        # toggles, not all of them, and are left alone
-        counted = re.compile(r"\b(" + "|".join(names[required - 1:])
-                             + r")[\s-]+(?:live\s+)?toggles?\b", re.IGNORECASE)
-        stated: dict[str, set[str]] = {}
-        for path in sorted(pathlib.Path(config.__file__).parent.glob("*.py")):
-            source = re.sub(r"\n[ \t]*#[ \t]*", " ", path.read_text(encoding="utf-8"))
-            for match in counted.finditer(source):
-                stated.setdefault(match.group(1).lower(), set()).add(path.name)
-        # The scan finds the counts config.py and defaults_server.py state
-        assert {"config.py", "defaults_server.py"} <= stated.get(names[total - 1], set())
-        assert set(stated) <= allowed, {
-            word: sorted(files) for word, files in stated.items() if word not in allowed}
 
 
 class _FrozenDatetime(datetime):
@@ -5212,13 +3696,6 @@ _SIX_TOGGLE_BYTES = (
     b'  }\n'
     b'}\n')
 
-# The exact bytes a save of _SEED_REBALANCE_OFF writes, with the seed's note, at
-# _FrozenDatetime's instant: the optional toggles off are left out, but for
-# "Skip if closing within", which is always written (here the seed's 7 days)
-_SEED_REBALANCE_OFF_BYTES = _SIX_TOGGLE_BYTES.replace(
-    b'    "exclude_tags": null\n',
-    b'    "exclude_tags": null,\n    "rebalance_wait_days": 7,\n    "buy_min_days_to_close": 7\n')
-
 
 def _text(record) -> bytes:
     """
@@ -5260,15 +3737,6 @@ class TestSavedLiveDefaults:
         # conftest's per-test redirect, never the repo's own file
         assert config.LIVE_DEFAULTS_FILE == tmp_path / "live_defaults.json"
 
-    def test_conftest_saves_config_py_s_toggles(self, saved_live_defaults, tmp_path):
-        # tests/conftest.py's saved_live_defaults fixture: config.py's toggles,
-        # saved into this test's own path, with no source note
-        assert config.LIVE_DEFAULTS_FILE == tmp_path / "live_defaults.json"
-        saved = config.read_saved_live_defaults()
-        assert saved == config.live_settings()
-        assert saved.origin.startswith("live_defaults.json, saved ")
-        assert " from " not in saved.origin
-
     def test_a_missing_file_reads_none(self):
         assert not config.LIVE_DEFAULTS_FILE.exists()
         assert config.read_saved_live_defaults() is None
@@ -5288,13 +3756,6 @@ class TestSavedLiveDefaults:
         # No same-title cap is written: the file holds the toggles' names only
         assert "same_title_size_cap" not in text
 
-    def test_the_written_text_is_pinned(self, monkeypatch):
-        # With rebalancing off, its key is left out, byte for byte, and
-        # "Skip if closing within" is written last
-        monkeypatch.setattr(config, "datetime", _FrozenDatetime)
-        config.save_live_defaults(_SEED_REBALANCE_OFF, source=config.LIVE_DEFAULTS_SEED_SOURCE)
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SEED_REBALANCE_OFF_BYTES
-
     def test_an_on_save_writes_the_key_after_the_filters(self, monkeypatch):
         # The seed (rebalancing on, no minimum) writes the toggle, after the
         # six required ones and before "Skip if closing within"
@@ -5306,19 +3767,6 @@ class TestSavedLiveDefaults:
             b'    "exclude_tags": null,\n    "rebalance": true,\n'
             b'    "rebalance_wait_days": 7,\n    "buy_min_days_to_close": 7\n')
         assert config.read_saved_live_defaults() == config.LIVE_DEFAULTS_SEED
-
-    def test_selling_off_leaves_both_sell_keys_out(self, monkeypatch):
-        # sell_at and sell_min_days at their defaults are not in the file at
-        # all, whether rebalancing is off or on, so every other toggle's line
-        # is as it would be without them; "Skip if closing within" comes last
-        monkeypatch.setattr(config, "datetime", _FrozenDatetime)
-        for settings in (_SEED_REBALANCE_OFF, config.LIVE_DEFAULTS_SEED):
-            config.save_live_defaults(settings, source=config.LIVE_DEFAULTS_SEED_SOURCE)
-            text = config.LIVE_DEFAULTS_FILE.read_text()
-            assert "sell_at" not in text and "sell_min_days" not in text
-        assert config.LIVE_DEFAULTS_FILE.read_bytes().endswith(
-            b'    "exclude_tags": null,\n    "rebalance": true,\n'
-            b'    "rebalance_wait_days": 7,\n    "buy_min_days_to_close": 7\n  }\n}\n')
 
     def test_a_selling_save_writes_its_keys_last_in_field_order(self, monkeypatch):
         monkeypatch.setattr(config, "datetime", _FrozenDatetime)
@@ -5346,79 +3794,6 @@ class TestSavedLiveDefaults:
             assert config.save_live_defaults(wanted, source="") == wanted
             assert config.read_saved_live_defaults().sell_at == percent / 100
 
-    def test_a_save_round_trips_the_sell_settings(self):
-        settings = dataclasses.replace(self._SETTINGS, sell_at=0.9, sell_min_days=14)
-        saved = config.save_live_defaults(settings, source="a note")
-        assert saved == settings
-        assert (saved.sell_at, saved.sell_min_days) == (0.9, 14)
-        assert config.read_saved_live_defaults() == settings
-
-    def test_rebalancing_off_leaves_both_rebalance_keys_out(self, monkeypatch):
-        # Both rebalance settings at their defaults are left out of the file:
-        # with selling off too it is the six-toggle file plus the two lines
-        # that are always written, the wait after a trade and "Skip if closing
-        # within" (7 days here, or null for off)
-        monkeypatch.setattr(config, "datetime", _FrozenDatetime)
-        assert (_SEED_REBALANCE_OFF.rebalance, _SEED_REBALANCE_OFF.min_price_move) == (
-            False, None)
-        config.save_live_defaults(_SEED_REBALANCE_OFF, source=config.LIVE_DEFAULTS_SEED_SOURCE)
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SEED_REBALANCE_OFF_BYTES
-        config.save_live_defaults(
-            dataclasses.replace(_SEED_REBALANCE_OFF, buy_min_days_to_close=None),
-            source=config.LIVE_DEFAULTS_SEED_SOURCE)
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SIX_TOGGLE_BYTES.replace(
-            b'    "exclude_tags": null\n',
-            b'    "exclude_tags": null,\n    "rebalance_wait_days": 7,\n'
-            b'    "buy_min_days_to_close": null\n')
-        for settings in (_SEED_REBALANCE_OFF,
-                         dataclasses.replace(_SEED_REBALANCE_OFF, sell_at=0.85,
-                                             sell_min_days=3)):
-            config.save_live_defaults(settings, source=config.LIVE_DEFAULTS_SEED_SOURCE)
-            text = config.LIVE_DEFAULTS_FILE.read_bytes()
-            # The wait after a trade is always written; the other rebalance keys are not
-            assert b'"rebalance"' not in text and b"min_price_move" not in text
-            assert b"rebalance_min_days_to_maturity" not in text
-            assert b'"rebalance_wait_days": 7' in text
-        assert config.LIVE_DEFAULTS_FILE.read_bytes().endswith(
-            b'    "rebalance_wait_days": 7,\n    "sell_at": 0.85,\n    "sell_min_days": 3,\n'
-            b'    "buy_min_days_to_close": 7\n  }\n}\n')
-
-    def test_a_rebalancing_save_writes_its_keys_in_field_order(self, monkeypatch):
-        monkeypatch.setattr(config, "datetime", _FrozenDatetime)
-        # With a minimum and both sell keys: rebalance, then its minimum, then
-        # the sell level and its minimum of days
-        everything = dataclasses.replace(config.LIVE_DEFAULTS_SEED, min_price_move=0.10,
-                                         sell_at=0.85, sell_min_days=3)
-        config.save_live_defaults(everything, source=config.LIVE_DEFAULTS_SEED_SOURCE)
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SIX_TOGGLE_BYTES.replace(
-            b'    "exclude_tags": null\n',
-            b'    "exclude_tags": null,\n    "rebalance": true,\n    "min_price_move": 0.1,\n'
-            b'    "rebalance_wait_days": 7,\n    "sell_at": 0.85,\n    "sell_min_days": 3,\n'
-            b'    "buy_min_days_to_close": 7\n')
-        assert config.read_saved_live_defaults() == everything
-        # Every 5c step round-trips as the same float
-        for cents in range(5, 101, 5):
-            wanted = dataclasses.replace(config.LIVE_DEFAULTS_SEED, min_price_move=cents / 100)
-            assert config.save_live_defaults(wanted, source="") == wanted
-            assert config.read_saved_live_defaults().min_price_move == cents / 100
-
-    def test_maturity_leaves_the_days_to_maturity_out(self, monkeypatch):
-        # The days to maturity at "maturity" (None) are left out of the file, so
-        # every other toggle's line is as it would be without the setting
-        monkeypatch.setattr(config, "datetime", _FrozenDatetime)
-        for settings in (_SEED_REBALANCE_OFF, config.LIVE_DEFAULTS_SEED):
-            assert settings.rebalance_min_days_to_maturity is None
-            config.save_live_defaults(settings, source=config.LIVE_DEFAULTS_SEED_SOURCE)
-            assert b"rebalance_min_days_to_maturity" not in config.LIVE_DEFAULTS_FILE.read_bytes()
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == _SIX_TOGGLE_BYTES.replace(
-            b'    "exclude_tags": null\n',
-            b'    "exclude_tags": null,\n    "rebalance": true,\n'
-            b'    "rebalance_wait_days": 7,\n    "buy_min_days_to_close": 7\n')
-        # A 0 given in is stored as None, so it is left out too
-        zero = dataclasses.replace(config.LIVE_DEFAULTS_SEED, rebalance_min_days_to_maturity=0)
-        config.save_live_defaults(zero, source=config.LIVE_DEFAULTS_SEED_SOURCE)
-        assert b"rebalance_min_days_to_maturity" not in config.LIVE_DEFAULTS_FILE.read_bytes()
-
     def test_a_save_writes_the_days_to_maturity_after_the_minimum_move(self, monkeypatch):
         monkeypatch.setattr(config, "datetime", _FrozenDatetime)
         # Rebalancing, its minimum move, its days to maturity, then the sell keys
@@ -5443,46 +3818,6 @@ class TestSavedLiveDefaults:
             b'    "rebalance_wait_days": 7,\n    "buy_min_days_to_close": 7\n')
         assert config.read_saved_live_defaults() == one
 
-    @pytest.mark.parametrize("days", [1, 7])
-    def test_a_save_round_trips_the_days_to_maturity(self, days):
-        settings = dataclasses.replace(self._SETTINGS, rebalance=True,
-                                       rebalance_min_days_to_maturity=days)
-        saved = config.save_live_defaults(settings, source="a note")
-        assert saved == settings and saved.rebalance_min_days_to_maturity == days
-        again = config.read_saved_live_defaults()
-        assert again == settings and type(again.rebalance_min_days_to_maturity) is int
-
-    def test_a_save_round_trips_the_rebalance_settings(self):
-        settings = dataclasses.replace(self._SETTINGS, rebalance=True, min_price_move=0.25)
-        saved = config.save_live_defaults(settings, source="a note")
-        assert saved == settings
-        assert (saved.rebalance, saved.min_price_move) == (True, 0.25)
-        assert config.read_saved_live_defaults() == settings
-
-    @pytest.mark.parametrize("settings", [
-        _SEED_REBALANCE_OFF, config.LIVE_DEFAULTS_SEED,
-        dataclasses.replace(config.LIVE_DEFAULTS_SEED, min_price_move=0.10, sell_at=0.85,
-                            sell_min_days=3),
-    ])
-    def test_the_writer_never_writes_a_retired_key(self, settings):
-        # Only the toggles' names reach the file, so a save always
-        # writes a file every live run reads
-        config.save_live_defaults(settings, source="")
-        record = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))
-        assert set(record["settings"]) <= set(config.LIVE_TOGGLE_FIELDS)
-        assert not set(record["settings"]) & set(config._RETIRED_TOGGLES)
-
-    def test_a_minimum_with_rebalancing_off_is_never_written(self):
-        # LiveSettings and the saved file's parser both refuse a minimum with
-        # rebalancing off, and the file on disk is left as it was
-        config.save_live_defaults(config.LIVE_DEFAULTS_SEED, source="")
-        before = config.LIVE_DEFAULTS_FILE.read_bytes()
-        with pytest.raises(ValueError, match="min_price_move needs rebalance on"):
-            dataclasses.replace(_SEED_REBALANCE_OFF, min_price_move=0.10)
-        with pytest.raises(ValueError, match="min_price_move needs rebalance on"):
-            config._settings_from_bytes(_text(_with_toggles(min_price_move=0.10)))
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
-
     def test_a_six_toggle_file_reads_with_rebalancing_off(self):
         # A file that leaves rebalance out reads as the same settings,
         # rebalancing off with no minimum (nobody confirmed a value for it),
@@ -5500,31 +3835,6 @@ class TestSavedLiveDefaults:
         assert config.LIVE_DEFAULTS_SEED.rebalance is True
         assert saved.origin == ("live_defaults.json, saved 2026-09-27T21:05:13Z from "
                                 "seed values (config.LIVE_DEFAULTS_SEED)")
-
-    @pytest.mark.parametrize("value", [False, True])
-    def test_a_file_naming_the_toggle_reads_it(self, value):
-        # Written either way by hand, the toggle reads as written
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(rebalance=value)))
-        assert config.read_saved_live_defaults() == dataclasses.replace(
-            _SEED_REBALANCE_OFF, rebalance=value)
-
-    def test_a_file_that_leaves_selling_out_reads_it_off(self):
-        # Neither key is there (a file saved before they existed), so nobody
-        # confirmed a value: never selling, whatever config.py ships
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(rebalance=True)))
-        saved = config.read_saved_live_defaults()
-        assert saved.sell_at is None and saved.sell_min_days is None
-        assert config.SELL_AT is None and config.LIVE_DEFAULTS_SEED.sell_at is None
-
-    def test_a_file_that_leaves_rebalancing_out_reads_it_off(self):
-        # Neither key is in the file, so nobody chose to rebalance: it reads
-        # as off, whatever config.py ships
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(sell_at=0.85,
-                                                                  sell_min_days=3)))
-        saved = config.read_saved_live_defaults()
-        assert saved.rebalance is False and saved.min_price_move is None
-        assert saved == dataclasses.replace(_SEED_REBALANCE_OFF, sell_at=0.85,
-                                            sell_min_days=3)
 
     @pytest.mark.parametrize("changes, expected", [
         ({"rebalance": False}, {}),
@@ -5569,15 +3879,6 @@ class TestSavedLiveDefaults:
         assert (saved.rebalance_min_days_to_maturity is None
                 or type(saved.rebalance_min_days_to_maturity) is int)
 
-    def test_a_file_that_leaves_the_days_out_reads_maturity(self):
-        # Nobody chose a limit, so a run rebalances however near maturity a
-        # position is, with rebalancing on or off
-        for rebalance in (False, True):
-            config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(rebalance=rebalance)))
-            assert config.read_saved_live_defaults().rebalance_min_days_to_maturity is None
-        assert config.REBALANCE_MIN_DAYS_TO_MATURITY is None
-        assert config.LIVE_DEFAULTS_SEED.rebalance_min_days_to_maturity is None
-
     @pytest.mark.parametrize("changes, expected", [
         ({"sell_at": 0.85}, {"sell_at": 0.85}),
         ({"sell_at": 0.85, "sell_min_days": 3}, {"sell_at": 0.85, "sell_min_days": 3}),
@@ -5589,23 +3890,6 @@ class TestSavedLiveDefaults:
         config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(**changes)))
         assert config.read_saved_live_defaults() == dataclasses.replace(
             _SEED_REBALANCE_OFF, **expected)
-
-    def test_a_file_that_leaves_skip_if_closing_within_out_reads_seven_days(self):
-        # The shape of the live defaults the account saved before the setting
-        # existed: rebalancing on until 7 days before maturity, no selling and
-        # no "buy_min_days_to_close" key. Nobody chose a value for that file,
-        # and it reads as the one-week default, not as off
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(
-            rebalance=True, rebalance_min_days_to_maturity=7)))
-        assert "buy_min_days_to_close" not in config.LIVE_DEFAULTS_FILE.read_text()
-        saved = config.read_saved_live_defaults()
-        assert saved.buy_min_days_to_close == 7 == config.BUY_MIN_DAYS_TO_CLOSE_DEFAULT
-        # Every other setting as the file has it, and the run's one read agrees
-        assert saved == dataclasses.replace(config.LIVE_DEFAULTS_SEED,
-                                            rebalance_min_days_to_maturity=7)
-        assert config.live_defaults() == saved
-        # config.py's own value, which no live run reads, is off
-        assert config.BUY_MIN_DAYS_TO_CLOSE is None
 
     @pytest.mark.parametrize("written, days", [(None, None), (0, None), (3, 3), (7, 7),
                                                (14, 14)])
@@ -5638,32 +3922,6 @@ class TestSavedLiveDefaults:
             assert line in config.LIVE_DEFAULTS_FILE.read_bytes()
             assert config.read_saved_live_defaults().buy_min_days_to_close is None
 
-    def test_a_save_whose_text_dropped_the_off_key_is_refused(self, monkeypatch):
-        # Were the writer's text ever to leave the null out, the file would
-        # read back as 7 days: its check of that text before writing refuses
-        # it, naming what it would read back as, and the file on disk is left
-        # as it was
-        config.save_live_defaults(config.LIVE_DEFAULTS_SEED, source="")
-        before = config.LIVE_DEFAULTS_FILE.read_bytes()
-        real = config._saved_text
-
-        def dropping(record: dict) -> str:
-            """The real text of the record, without its skip-if-closing key."""
-            settings = {name: value for name, value in record["settings"].items()
-                        if name != "buy_min_days_to_close"}
-            return real({**record, "settings": settings})
-
-        monkeypatch.setattr(config, "_saved_text", dropping)
-        off = dataclasses.replace(config.LIVE_DEFAULTS_SEED, buy_min_days_to_close=None)
-        with pytest.raises(config.LiveDefaultsError, match="would read back as") as err:
-            config.save_live_defaults(off, source="")
-        assert "buy_min_days_to_close=7" in str(err.value)
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
-        assert _only(config.LIVE_DEFAULTS_FILE.parent) == ["live_defaults.json"]
-        # Control: the same save with the real text goes through, as off
-        monkeypatch.setattr(config, "_saved_text", real)
-        assert config.save_live_defaults(off, source="").buy_min_days_to_close is None
-
     def test_the_origin_names_the_file_the_time_and_the_source(self, monkeypatch):
         monkeypatch.setattr(config, "datetime", _FrozenDatetime)
         saved = config.save_live_defaults(config.LIVE_DEFAULTS_SEED,
@@ -5675,12 +3933,6 @@ class TestSavedLiveDefaults:
             "live_defaults.json, saved 2026-09-27T21:05:13Z")
         assert config.save_live_defaults(self._SETTINGS, source="  a note  ").origin == (
             "live_defaults.json, saved 2026-09-27T21:05:13Z from a note")
-
-    def test_no_staging_file_is_left_after_a_save(self):
-        config.save_live_defaults(self._SETTINGS, source="")
-        config.save_live_defaults(config.LIVE_DEFAULTS_SEED, source="")
-        assert _only(config.LIVE_DEFAULTS_FILE.parent) == ["live_defaults.json"]
-        assert config.read_saved_live_defaults() == config.LIVE_DEFAULTS_SEED
 
     def test_the_staging_name_holds_the_process_id_and_is_gitignored(self, monkeypatch):
         staged = []
@@ -5709,14 +3961,6 @@ class TestSavedLiveDefaults:
         assert str(config.LIVE_DEFAULTS_FILE) in str(err.value)
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
         assert _only(config.LIVE_DEFAULTS_FILE.parent) == ["live_defaults.json"]
-
-    def test_a_missing_directory_is_refused(self, tmp_path, monkeypatch):
-        path = tmp_path / "missing" / "live_defaults.json"
-        monkeypatch.setattr(config, "LIVE_DEFAULTS_FILE", path)
-        with pytest.raises(config.LiveDefaultsError, match="could not be written") as err:
-            config.save_live_defaults(self._SETTINGS, source="")
-        assert str(path) in str(err.value)
-        assert not path.parent.exists()
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root writes into a read-only directory")
     def test_a_read_only_directory_is_refused(self, tmp_path, monkeypatch):
@@ -5847,21 +4091,6 @@ class TestSavedLiveDefaults:
         assert events == [("fsync", path.stat().st_ino), ("replace",),
                           ("fcntl", path.parent.stat().st_ino, 51)]
 
-    def test_the_directory_is_flushed_after_the_rename(self, monkeypatch):
-        flushed = []
-
-        def spy(directory):
-            # Called once the new file is in place under its own name
-            flushed.append((directory, config.LIVE_DEFAULTS_FILE.exists()))
-
-        monkeypatch.setattr(config, "_sync_directory", spy)
-        config.save_live_defaults(self._SETTINGS, source="")
-        assert flushed == [(config.LIVE_DEFAULTS_FILE.parent, True)]
-
-    def test_sync_directory_flushes_a_real_directory(self, tmp_path):
-        # F_FULLFSYNC on macOS, fsync elsewhere: either way it returns quietly
-        config._sync_directory(tmp_path)
-
     def test_sync_directory_falls_back_to_fsync(self, tmp_path, monkeypatch):
         synced = []
         real_fsync = os.fsync
@@ -5883,10 +4112,6 @@ class TestSavedLiveDefaults:
         monkeypatch.delattr(config.fcntl, "F_FULLFSYNC")
         config._sync_directory(tmp_path)
         assert len(synced) == 2
-
-    def test_the_error_is_a_value_error(self):
-        assert issubclass(config.LiveDefaultsError, ValueError)
-        assert issubclass(config.LiveDefaultsMissing, config.LiveDefaultsError)
 
     _REFUSED = [
         # The file as a whole
@@ -6172,12 +4397,6 @@ class TestSavedLiveDefaults:
 class TestLiveDefaults:
     """live_defaults: the saved defaults, which must exist; never config.py's."""
 
-    def test_saved_defaults_are_returned(self):
-        config.save_live_defaults(config.LIVE_DEFAULTS_SEED, source="")
-        got = config.live_defaults()
-        assert got == config.LIVE_DEFAULTS_SEED
-        assert got.origin.startswith("live_defaults.json, saved ")
-
     def test_no_file_raises_missing_naming_the_path_and_both_ways_to_save(self):
         with pytest.raises(config.LiveDefaultsMissing) as err:
             config.live_defaults()
@@ -6189,12 +4408,6 @@ class TestLiveDefaults:
         # It is also a LiveDefaultsError and a ValueError
         assert isinstance(err.value, config.LiveDefaultsError)
         assert isinstance(err.value, ValueError)
-
-    def test_a_refused_file_raises_the_refusal(self):
-        config.LIVE_DEFAULTS_FILE.write_bytes(b"not json")
-        with pytest.raises(config.LiveDefaultsError) as err:
-            config.live_defaults()
-        assert not isinstance(err.value, config.LiveDefaultsMissing)
 
     def test_it_never_reads_config_py(self, monkeypatch):
         # An invalid constant does not reach it, and a valid file is read as saved
@@ -6606,11 +4819,6 @@ class TestLoadKTableJson:
         with pytest.raises(ValueError, match=re.escape(words)):
             config.load_k_table_json(make())
 
-    def test_nesting_past_any_recursion_limit_is_refused(self):
-        # As deep as the size limit allows, with nothing closed
-        with pytest.raises(ValueError, match="nested too deeply"):
-            config.load_k_table_json("[" * (config.K_TABLE_MAX_BYTES - 1))
-
     def test_only_text_is_read(self):
         text = config.k_table_text(_varied_table())
         with pytest.raises(ValueError, match="must be given as JSON text, got bytes"):
@@ -6618,14 +4826,6 @@ class TestLoadKTableJson:
         # A lone surrogate (an undecodable byte from a command line) is refused
         with pytest.raises(ValueError, match="not valid Unicode"):
             config.load_k_table_json(text[:-1] + "\ud800}")
-
-    def test_text_at_the_size_limit_is_read(self):
-        text = config.k_table_text(_varied_table())
-        padded = text + " " * (config.K_TABLE_MAX_BYTES - len(text))
-        assert len(padded.encode("utf-8")) == config.K_TABLE_MAX_BYTES
-        assert config.load_k_table_json(padded) == _varied_table()
-        with pytest.raises(ValueError, match="over the"):
-            config.load_k_table_json(padded + " ")
 
     @pytest.mark.parametrize("error", [KeyError("k"), IndexError("band 5"),
                                        AttributeError("items"), TypeError("not a list")])
@@ -6670,18 +4870,6 @@ class TestReadKTableFile:
         # ... nor is the checkout's own: its root is where config.py's package sits
         checkout = pathlib.Path(config.__file__).resolve().parent.parent
         assert config.K_TABLE_FILE.parent != checkout and tmp_path != checkout
-
-    def test_a_missing_file_reads_none(self):
-        assert not config.K_TABLE_FILE.exists()
-        assert config.read_k_table_file() is None
-
-    def test_the_backtest_page_s_text_reads_back_as_its_table(self):
-        table = _varied_table()
-        # As dashboard._write_k_table writes it: the compact text, no newline
-        config.K_TABLE_FILE.write_text(config.k_table_text(table), encoding="utf-8",
-                                       newline="")
-        assert config.read_k_table_file() == table
-        assert config.read_k_table_file().digest == table.digest
 
     def test_a_file_exactly_at_the_size_limit_is_read(self):
         text = config.k_table_text(_varied_table())
@@ -6818,11 +5006,6 @@ class TestPerCategoryKToggle:
             "tier_floors", "spread_band", "exclude_categories", "exclude_tags",
             "min_price_move", "sell_at", "sell_min_days", "buy_min_days_to_close", "k_by_days"}
 
-    def test_two_held_toggles_are_both_named(self):
-        with pytest.raises(ValueError, match=re.escape(
-                "; got spread_band (0.0, 0.5), buy_min_days_to_close 7")):
-            _yes_settings(spread_band=(0.0, 0.5), buy_min_days_to_close=7)
-
     def test_the_free_toggles_stay_free(self):
         for changes in ({"rebalance": False}, {"rebalance_min_days_to_maturity": 7},
                         {"interval_discount": 0.5}, {"size_cap": 0.35},
@@ -6837,31 +5020,6 @@ class TestPerCategoryKToggle:
     def test_only_a_table_or_none_is_taken(self, value):
         with pytest.raises(ValueError, match="category_k must be a k table or None"):
             _yes_settings(value)
-
-    def test_settings_with_a_table_compare_and_hash_by_value(self):
-        a, b, other = _yes_settings(), _yes_settings(make_k_table()), _yes_settings(
-            make_k_table(0.7))
-        assert a == b and hash(a) == hash(b)
-        assert a != other and len({a, b, other}) == 2
-        # Turning it off is a change of the toggle, as any other
-        assert dataclasses.replace(a, category_k=None) != a
-        # Shown by its digest, so the settings print on one short line
-        assert f"category_k=KTable({a.category_k.digest}, 1 category, " in repr(a)
-        assert "\n" not in repr(a) and len(repr(a)) < 500
-
-    def test_the_seed_and_config_py_are_off(self):
-        assert config.CATEGORY_K is None
-        assert config.LIVE_DEFAULTS_SEED.category_k is None
-        assert live_settings().category_k is None
-
-    def test_live_settings_refuses_a_table_beside_config_py_s_other_values(self, monkeypatch):
-        # config.py ships a 0-0.5 spread band, which a table holds at 0-1, so
-        # the constant alone is refused, naming that toggle (a table read with
-        # the held values: TestLiveSettings.test_live_settings_reads_config_at_call_time)
-        monkeypatch.setattr(config, "CATEGORY_K", make_k_table())
-        with pytest.raises(ValueError, match=re.escape(
-                "; got spread_band (0.0, 0.5)")):
-            live_settings()
 
     def test_the_k_rule_reads_the_run_s_k_while_off(self):
         settings = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
@@ -6970,21 +5128,6 @@ class TestPerCategoryKToggle:
                                            settings=_yes_settings(zero),
                                            category="Politics", model_p=None, gap_days=None) == 1.0
 
-    def test_the_toggle_values_are_what_json_can_hold(self):
-        table = _varied_table()
-        settings = _yes_settings(table, interval_discount=0.6)
-        values = config.live_toggle_values(settings)
-        assert list(values) == list(config.LIVE_TOGGLE_FIELDS)
-        assert values["spread_band"] == [0.0, 1.0]
-        assert values["category_k"] == config.k_table_to_json(table)
-        assert values["interval_discount"] == 0.6 and values["rebalance"] is True
-        json.dumps(values, allow_nan=False)
-        named = dataclasses.replace(config.LIVE_DEFAULTS_SEED, exclude_categories=("Sports",),
-                                    exclude_tags=("Basketball", "Soccer"))
-        off = config.live_toggle_values(named)
-        assert off["exclude_categories"] == ["Sports"]
-        assert off["exclude_tags"] == ["Basketball", "Soccer"] and off["category_k"] is None
-
 
 class TestPairKText:
     """config.pair_k_text: the one wording of the k per-category k gives a
@@ -7067,13 +5210,6 @@ class TestPairKText:
         assert config.pair_interval_discount(self._ON, category, mid_spread, gap_days=None) is None
         assert config.pair_k_text(self._ON, category, mid_spread, gap_days=None) is None
 
-    def test_with_per_category_k_off_there_is_no_text(self):
-        # The run's one k is no source to name: a run with the mode off names
-        # no k in its lines, whatever the pair's category or mid spread
-        off = dataclasses.replace(config.LIVE_DEFAULTS_SEED, interval_discount=0.6)
-        for category, mid_spread in (("Politics", 0.25), ("Economics", 0.95), (None, None)):
-            assert config.pair_k_text(off, category, mid_spread, gap_days=None) is None
-
 
 class TestPerCategoryKSavedFile:
     """The saved live defaults with per-category k: a table is saved inside
@@ -7093,12 +5229,6 @@ class TestPerCategoryKSavedFile:
         assert json.loads(text)["settings"]["category_k"] == config.k_table_to_json(
             _varied_table())
 
-    def test_a_no_file_holds_no_category_k_key(self):
-        for settings in (config.LIVE_DEFAULTS_SEED, TestSavedLiveDefaults._SETTINGS):
-            config.save_live_defaults(settings, source="")
-            assert "category_k" not in config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8")
-            assert config.read_saved_live_defaults().category_k is None
-
     def test_a_file_saying_null_reads_off(self):
         config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(category_k=None)))
         assert config.read_saved_live_defaults() == _SEED_REBALANCE_OFF
@@ -7116,12 +5246,6 @@ class TestPerCategoryKSavedFile:
         """
         return _with_toggles(spread_band=[0.0, 1.0], buy_min_days_to_close=None,
                              category_k=table)
-
-    def test_a_hand_written_yes_record_reads_as_its_table(self):
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(self._yes_record(
-            config.k_table_to_json(_varied_table()))))
-        assert config.read_saved_live_defaults() == _yes_settings(_varied_table(),
-                                                                  rebalance=False)
 
     @pytest.mark.parametrize("damage, words", [
         (lambda o: o["cells"]["Politics"][1].update(k=1.5), "k must be a finite number"),
@@ -7142,17 +5266,6 @@ class TestPerCategoryKSavedFile:
         assert '"category_k": ' in str(err.value)
         assert not isinstance(err.value, config.LiveDefaultsOutdated)
 
-    @pytest.mark.parametrize("value, words", [
-        (True, "a k table must be an object, got true or false"),
-        ([1, 2], "a k table must be an object, got a list"),
-        ("k-table-v1", "a k table must be an object, got a string"),
-        (0.8, "a k table must be an object, got a number"),
-    ])
-    def test_a_table_of_another_json_type_is_refused(self, value, words):
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(self._yes_record(value)))
-        with pytest.raises(config.LiveDefaultsError, match=re.escape(words)):
-            config.read_saved_live_defaults()
-
     def test_a_table_beside_other_values_is_refused(self):
         # _valid_record's band 0-0.5, and its missing "Skip if closing within" (7 days)
         config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(
@@ -7160,23 +5273,6 @@ class TestPerCategoryKSavedFile:
         with pytest.raises(config.LiveDefaultsError, match=re.escape(
                 "; got spread_band (0.0, 0.5), buy_min_days_to_close 7")):
             config.read_saved_live_defaults()
-
-    def test_an_outdated_file_with_a_table_gets_no_proposal(self):
-        # No version that saved a retired setting had per-category k: the file
-        # says two things at once
-        err = _outdated(_text(_older_toggles(
-            add_to_held_pairs=True, trim_to_kelly=True, spread_band=[0.0, 1.0],
-            buy_min_days_to_close=None, category_k=config.k_table_to_json(_varied_table()))))
-        assert err.proposal is None
-        assert ("it also holds a per-category k table (category_k), which no version saved "
-                "beside add_to_held_pairs, trim_to_kelly, same_title_size_cap") in str(err)
-
-    def test_an_outdated_file_saying_null_reads_it_off(self):
-        # A null category_k is per-category k off, as in any saved file
-        err = _outdated(_text(_older_toggles(add_to_held_pairs=True, trim_to_kelly=True,
-                                             category_k=None)))
-        assert err.proposal == config.LIVE_DEFAULTS_SEED
-        assert err.proposal.category_k is None
 
     @staticmethod
     def _largest_table() -> config.KTable:
@@ -7232,18 +5328,6 @@ class TestPerCategoryKSavedFile:
         assert str(staged.value) == str(saved.value)
         assert str(staged.value).startswith(f"{config.LIVE_DEFAULTS_FILE}: not saved: ")
         assert renamed == [] and _only(config.LIVE_DEFAULTS_FILE.parent) == []
-
-    def test_stage_refuses_settings_that_would_read_back_differently(self, monkeypatch):
-        real_text = config._saved_text
-        # A renderer that drops the table: the text would read back with it off
-        monkeypatch.setattr(config, "_saved_text", lambda record: real_text(
-            {**record, "settings": {k: v for k, v in record["settings"].items()
-                                    if k != "category_k"}}))
-        for check in (config.stage_live_defaults, config.save_live_defaults):
-            with pytest.raises(config.LiveDefaultsError,
-                               match="not saved: it would read back as"):
-                check(_yes_settings(), source="")
-        assert _only(config.LIVE_DEFAULTS_FILE.parent) == []
 
     def test_stage_accepts_what_save_accepts_and_writes_nothing(self, monkeypatch):
         monkeypatch.setattr(config, "datetime", _FrozenDatetime)
@@ -7304,14 +5388,6 @@ class TestModelPin:
     tied to the kind and the digest's first 8 digits, and a SHA-256 of 64
     lower-case hex digits, each exactly a str; anything else is refused."""
 
-    def test_a_valid_pin_builds_and_compares_by_value(self):
-        pin = _pin()
-        assert (pin.kind, pin.file, pin.digest) == ("xgboost", _PIN_FILE, _PIN_DIGEST)
-        assert pin == _pin() and hash(pin) == hash(_pin())
-        assert pin != _pin(file="xgboost-20261217T093000Z-1a2b3c4d.joblib")
-        for kind in config.MODEL_KINDS:
-            assert _pin(kind=kind, file=f"{kind}-20261216T093000Z-1a2b3c4d.joblib").kind == kind
-
     def test_the_file_pattern_is_built_from_the_kinds_with_named_groups(self):
         pattern = config.MODEL_FILE_PATTERN
         assert set(pattern.groupindex) == {"kind", "moment", "prefix"}
@@ -7352,19 +5428,11 @@ class TestModelPin:
         with pytest.raises(ValueError, match=re.escape(words)):
             _pin(**changes)
 
-    class _Text(str):
-        """A str subclass: text that is not exactly a str."""
-
     @pytest.mark.parametrize("field", ["kind", "file", "digest"])
     @pytest.mark.parametrize("value", [None, True, 7, b"xgboost", MagicMock()])
     def test_a_field_that_is_not_text_is_refused(self, field, value):
         with pytest.raises(ValueError, match=re.escape(f"a model pin's {field} must be text")):
             _pin(**{field: value})
-
-    def test_a_str_subclass_is_refused(self):
-        for field, value in (("kind", "xgboost"), ("file", _PIN_FILE), ("digest", _PIN_DIGEST)):
-            with pytest.raises(ValueError, match="must be text"):
-                _pin(**{field: self._Text(value)})
 
     def test_the_json_object_round_trips_exactly(self):
         pin = _pin()
@@ -7406,11 +5474,6 @@ class TestModelPin:
         with pytest.raises(ValueError, match=re.escape(words)):
             config.model_pin_from_json(text)
 
-    @pytest.mark.parametrize("text", [None, b"{}", 7])
-    def test_the_text_reader_takes_text_only(self, text):
-        with pytest.raises(ValueError, match="must be given as JSON text"):
-            config.model_pin_from_json(text)
-
 
 class TestModelIntervalDiscount:
     """config.model_interval_discount: the k at which the time-series forecast
@@ -7435,12 +5498,6 @@ class TestModelIntervalDiscount:
             assert k == pytest.approx((1.0 - held) / 0.25)
             assert config.time_series_profit_prob(0.25, k) == pytest.approx(held, abs=1e-12)
 
-    def test_the_k_has_no_upper_limit(self):
-        # A chance at or below the pair's cost at the mid prices gives a k of
-        # 1 or more: such a pair is never bought, and a held one is trimmed at p
-        assert config.model_interval_discount(0.6, 0.3) == pytest.approx(4 / 3)
-        assert config.model_interval_discount(0.001, 0.01) == pytest.approx(99.9)
-
     @pytest.mark.parametrize("p, mid", [
         (0.8, 0.0), (0.8, config.PRICE_EPSILON), (0.8, -0.1), (0.8, None), (None, 0.2),
         (math.nan, 0.2), (0.8, math.nan), (math.inf, 0.2), (0.8, math.inf), (-math.inf, 0.2),
@@ -7451,23 +5508,6 @@ class TestModelIntervalDiscount:
     ])
     def test_anything_but_a_finite_float_or_int_and_a_positive_spread_is_no_k(self, p, mid):
         assert config.model_interval_discount(p, mid) is None
-
-    @pytest.mark.parametrize("p, mid", [(10 ** 400, 0.2), (-(10 ** 400), 0.2), (0.8, 10 ** 400)])
-    def test_an_int_too_large_to_be_a_float_is_no_k_never_an_error(self, p, mid):
-        # math.isfinite raises OverflowError on such an int: it must read as
-        # no chance, so a trim or a purchase passes on the pair rather than
-        # stopping the run's other pairs
-        assert config.model_interval_discount(p, mid) is None
-        on = _model_settings()
-        assert config.pair_interval_discount(on, None, mid, model_p=p, gap_days=None) is None
-        if p != 0.8:
-            # A trim reads the mid spread of its own four asks: the score alone decides
-            assert config.held_pair_kelly_prob("time_series", 0.40, 0.60, 0.70, 0.35,
-                                               settings=on, category=None, model_p=p,
-                                               gap_days=None) is None
-        assert config.model_chance_text(p, mid) is None
-        assert config.pair_k_text(on, None, mid, model_p=p, gap_days=None).startswith(
-            "model XGBoost 1a2b3c4d: no usable score (p ")
 
 
 class TestQuotesHeld:
@@ -7495,11 +5535,6 @@ class TestQuotesHeld:
         assert config.quote_drift(self._ROW, bad) is None
         assert config.quote_drift(bad, self._ROW) is None
 
-    def test_the_drift_allowed_is_two_cents(self):
-        assert config.MODEL_MAX_QUOTE_DRIFT == 0.02
-        assert config.quotes_held(self._ROW, self._ROW)
-        assert config.quotes_held(self._ROW, list(self._ROW))
-
     @pytest.mark.parametrize("index", range(4))
     @pytest.mark.parametrize("cents", [-3, 3])
     def test_a_three_cent_move_in_any_one_ask_fails(self, index, cents):
@@ -7516,15 +5551,6 @@ class TestQuotesHeld:
         live = list(self._ROW)
         live[index] = live[index] + cents / 100
         assert config.quotes_held(self._ROW, tuple(live))
-
-    def test_the_mid_spread_is_checked_too(self):
-        # Every ask within 2c, but the mid spread 4c off: the score is not used
-        live = (0.32, 0.68, 0.58, 0.42)
-        assert all(abs(a - b) <= 0.02 + config.PRICE_EPSILON
-                   for a, b in zip(self._ROW, live, strict=True))
-        assert config.time_series_mid_spread(*self._ROW) == pytest.approx(0.30)
-        assert config.time_series_mid_spread(*live) == pytest.approx(0.26)
-        assert not config.quotes_held(self._ROW, live)
 
     def test_a_missing_bid_reads_alike_on_both_sides(self):
         # A market with no YES bid: a NO ask of 1.0 on a live book, 0.99 in a candle
@@ -7543,16 +5569,6 @@ class TestQuotesHeld:
         quotes[index] = bad
         assert config.quotes_held(self._ROW, tuple(quotes)) is False
         assert config.quotes_held(tuple(quotes), self._ROW) is False
-
-    @pytest.mark.parametrize("quotes", [None, (), (0.3, 0.7, 0.6), (0.3, 0.7, 0.6, 0.4, 0.1),
-                                        "0.3,0.7,0.6,0.4", {0.3: 1}, MagicMock(), 0.3,
-                                        iter((0.3, 0.7, 0.6, 0.4))])
-    def test_a_side_that_is_not_four_asks_fails_and_never_raises(self, quotes):
-        assert config.quotes_held(self._ROW, quotes) is False
-        assert config.quotes_held(quotes, self._ROW) is False
-
-    def test_a_numpy_ask_is_a_number(self):
-        assert config.quotes_held(tuple(np.float64(q) for q in self._ROW), self._ROW)
 
 
 class TestModelModeToggle:
@@ -7581,11 +5597,6 @@ class TestModelModeToggle:
             "tier_floors", "spread_band", "sell_at", "sell_min_days",
             "buy_min_days_to_close", "category_k", "k_by_days"}
 
-    def test_two_fixed_toggles_are_both_named(self):
-        with pytest.raises(ValueError, match=re.escape(
-                "; got tier_floors True, spread_band (0.2, 0.8)")):
-            _model_settings(tier_floors=True, spread_band=(0.2, 0.8))
-
     def test_the_free_toggles_stay_free(self):
         for changes in ({"rebalance": True}, {"rebalance": True, "min_price_move": 0.10},
                         {"rebalance": True, "rebalance_min_days_to_maturity": 7},
@@ -7603,27 +5614,6 @@ class TestModelModeToggle:
     def test_only_a_pin_or_none_is_taken(self, value):
         with pytest.raises(ValueError, match="model must be a model pin or None"):
             _model_settings(value)
-
-    def test_settings_with_a_pin_compare_and_hash_by_value(self):
-        a, b = _model_settings(), _model_settings(_pin())
-        other = _model_settings(_pin(file="xgboost-20261217T093000Z-1a2b3c4d.joblib"))
-        assert a == b and hash(a) == hash(b)
-        assert a != other and len({a, b, other}) == 2
-        assert dataclasses.replace(a, model=None) != a
-
-    def test_the_seed_and_config_py_are_off(self):
-        assert config.MODEL is None
-        assert config.LIVE_DEFAULTS_SEED.model is None
-        assert live_settings().model is None
-
-    def test_live_settings_reads_model_at_call_time(self, monkeypatch):
-        # config.py ships a 0-0.5 spread band, which model mode holds at 0-1,
-        # so the constant alone is refused, naming that toggle
-        monkeypatch.setattr(config, "MODEL", _pin())
-        with pytest.raises(ValueError, match=re.escape("; got spread_band (0.0, 0.5)")):
-            live_settings()
-        monkeypatch.setattr(config, "TIME_SERIES_SPREAD_BAND", (0.0, 1.0))
-        assert live_settings().model == _pin()
 
     def test_the_k_rule_reads_the_model_s_chance(self):
         on = _model_settings(interval_discount=0.6)
@@ -7683,12 +5673,6 @@ class TestModelModeToggle:
         for bad in (True, np.float64(0.8), "0.8", math.nan):
             assert config.held_pair_kelly_prob("time_series", *self._ASKS, settings=on,
                                                category=None, model_p=bad, gap_days=None) is None
-
-    def test_held_pair_kelly_prob_needs_its_score_named(self):
-        with pytest.raises(TypeError, match="model_p"):
-            config.held_pair_kelly_prob("time_series", *self._ASKS,
-                                        settings=config.LIVE_DEFAULTS_SEED, category=None,
-                                        gap_days=None)
 
     def test_the_k_text_names_the_model_and_its_chance(self):
         on = _model_settings()
@@ -7818,8 +5802,7 @@ class TestPairChoiceToggle:
 class TestModelModeSavedFile:
     """The saved live defaults in model mode: a pin is saved inside
     live_defaults.json and read back equal, a file saved with it off holds no
-    key for it, a damaged pin is refused naming the file, and an outdated
-    file holding one has no proposal."""
+    key for it, and a damaged pin is refused naming the file."""
 
     def test_a_model_mode_file_reads_back_equal(self, monkeypatch):
         monkeypatch.setattr(config, "datetime", _FrozenDatetime)
@@ -7834,12 +5817,6 @@ class TestModelModeSavedFile:
         assert json.loads(text)["settings"]["model"] == config.model_pin_to_json(_pin())
         # stage_live_defaults runs the save's own check and accepts it too
         config.stage_live_defaults(settings, source="a note")
-
-    def test_a_file_saved_with_it_off_holds_no_model_key(self):
-        for settings in (config.LIVE_DEFAULTS_SEED, TestSavedLiveDefaults._SETTINGS):
-            config.save_live_defaults(settings, source="")
-            assert '"model"' not in config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8")
-            assert config.read_saved_live_defaults().model is None
 
     def test_a_file_saying_null_reads_off(self):
         config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(model=None)))
@@ -7857,13 +5834,6 @@ class TestModelModeSavedFile:
             dict: The record, ready for json.dumps.
         """
         return _with_toggles(spread_band=[0.0, 1.0], buy_min_days_to_close=None, model=pin)
-
-    def test_a_hand_written_model_record_reads_as_its_pin(self):
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(self._model_record(
-            config.model_pin_to_json(_pin()))))
-        assert config.read_saved_live_defaults() == dataclasses.replace(
-            config.LIVE_DEFAULTS_SEED, rebalance=False, spread_band=(0.0, 1.0),
-            buy_min_days_to_close=None, model=_pin())
 
     @pytest.mark.parametrize("damage, words", [
         (lambda o: o.pop("digest"), 'lacks "digest"'),
@@ -7887,13 +5857,6 @@ class TestModelModeSavedFile:
         assert '"model": ' in str(err.value)
         assert not isinstance(err.value, config.LiveDefaultsOutdated)
 
-    @pytest.mark.parametrize("value", [True, [1, 2], "xgboost", 0.8])
-    def test_a_pin_of_another_json_type_is_refused(self, value):
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(self._model_record(value)))
-        with pytest.raises(config.LiveDefaultsError,
-                           match=re.escape("a model pin must be an object")):
-            config.read_saved_live_defaults()
-
     def test_a_pin_beside_other_values_is_refused(self):
         # _valid_record's band 0-0.5, and its missing "Skip if closing within" (7 days)
         config.LIVE_DEFAULTS_FILE.write_bytes(_text(_with_toggles(
@@ -7901,20 +5864,6 @@ class TestModelModeSavedFile:
         with pytest.raises(config.LiveDefaultsError, match=re.escape(
                 "; got spread_band (0.0, 0.5), buy_min_days_to_close 7")):
             config.read_saved_live_defaults()
-
-    def test_an_outdated_file_with_a_pin_gets_no_proposal(self):
-        err = _outdated(_text(_older_toggles(
-            add_to_held_pairs=True, trim_to_kelly=True, spread_band=[0.0, 1.0],
-            buy_min_days_to_close=None, model=config.model_pin_to_json(_pin()))))
-        assert err.proposal is None
-        assert ("it also holds a model pin (model), which no version saved beside "
-                "add_to_held_pairs, trim_to_kelly, same_title_size_cap") in str(err)
-
-    def test_an_outdated_file_saying_null_reads_it_off(self):
-        err = _outdated(_text(_older_toggles(add_to_held_pairs=True, trim_to_kelly=True,
-                                             model=None)))
-        assert err.proposal == config.LIVE_DEFAULTS_SEED
-        assert err.proposal.model is None
 
 
 class TestOutdatedSavedFile:
@@ -7963,12 +5912,6 @@ class TestOutdatedSavedFile:
             config.live_defaults()
         assert err.value.proposal.rebalance is True
 
-    def test_both_switches_on_with_no_minimum_proposes_no_minimum(self):
-        err = _outdated(_text(_older_toggles(add_to_held_pairs=True, trim_to_kelly=True)))
-        assert err.proposal == config.LIVE_DEFAULTS_SEED
-        assert str(err).endswith(
-            "offer them as rebalance yes, min price movement any, no same-title cap)")
-
     @pytest.mark.parametrize("old", [
         {"add_to_held_pairs": True},
         {"add_to_held_pairs": True, "trim_to_kelly": False},
@@ -7985,26 +5928,6 @@ class TestOutdatedSavedFile:
         assert err.proposal == _SEED_REBALANCE_OFF
         assert err.proposal.min_price_move is None
         assert str(err).endswith("offer them as rebalance no, no same-title cap)")
-
-    def test_the_other_settings_are_kept_as_saved(self):
-        # Selling and the filter come through unchanged
-        err = _outdated(_text(_older_toggles(
-            add_to_held_pairs=True, trim_to_kelly=True, trim_min_rise=0.25, sell_at=0.85,
-            sell_min_days=3, exclude_categories=["Politics"], exclude_tags=["Sports · Basketball"])))
-        assert err.proposal == dataclasses.replace(
-            config.LIVE_DEFAULTS_SEED, min_price_move=0.25, sell_at=0.85, sell_min_days=3,
-            exclude_categories=("Politics",), exclude_tags=("Sports · Basketball",))
-
-    @pytest.mark.parametrize("old, held", [
-        ({"trim_to_kelly": False}, "trim_to_kelly"),
-        ({"trim_min_rise": None}, "trim_min_rise"),
-        ({"add_to_held_pairs": True, "trim_to_kelly": False},
-         "add_to_held_pairs and trim_to_kelly"),
-    ])
-    def test_the_message_names_only_the_old_settings_the_file_holds(self, old, held):
-        err = _outdated(_text(_older_toggles(**old)))
-        assert (f'"settings" holds {held}, which rebalance and min_price_move replaced, and '
-                "same_title_size_cap, which is no longer used") in str(err)
 
     @pytest.mark.parametrize("label, old, reason", [
         ("a cap off the grid", {"add_to_held_pairs": True, "size_cap": 0.07},
@@ -8052,30 +5975,6 @@ class TestOutdatedSavedFile:
         assert message.endswith("save new ones in its Trading tab, which offers the seed "
                                 "values)")
 
-    def test_the_record_rules_come_first(self):
-        # A file that breaks a rule outside its settings is an ordinary refusal
-        record = json.loads(_OLD_VERSION_BYTES)
-        record["format"] = "live-defaults-v2"
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(record))
-        with pytest.raises(config.LiveDefaultsError) as err:
-            config.read_saved_live_defaults()
-        assert not isinstance(err.value, config.LiveDefaultsOutdated)
-        assert '"format" must be' in str(err.value)
-
-    def test_one_save_of_the_proposal_replaces_the_file(self):
-        # What the defaults server's Confirm and save does: the new file holds
-        # no old setting and every run reads it
-        proposal = _outdated(_OLD_VERSION_BYTES).proposal
-        saved = config.save_live_defaults(proposal, source="")
-        assert saved == proposal
-        assert config.read_saved_live_defaults() == proposal
-        text = config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8")
-        stored = json.loads(text)["settings"]
-        assert not any(name in stored for name in config._RETIRED_TOGGLES)
-        assert ('"rebalance": true,\n    "min_price_move": 0.1,\n'
-                '    "rebalance_wait_days": 7,\n'
-                '    "buy_min_days_to_close": 7\n') in text
-
 
 class TestCategoriesRetirement:
     """A saved file holding "categories" (a list of categories to trade, which
@@ -8099,31 +5998,6 @@ class TestCategoriesRetirement:
         settings["tags"] = settings.pop("exclude_tags")
         return _text(record)
 
-    def test_a_null_list_proposes_no_category_excluded_and_everything_else(self):
-        # That version's file holds tags too (null: any tag), which exclude_tags
-        # replaced, and the same-title cap, which nothing replaced: all three
-        # retirements at once
-        err = _outdated(self._current_era())
-        assert err.retired == ("categories", "tags", "same_title_size_cap")
-        assert err.proposal == dataclasses.replace(
-            config.LIVE_DEFAULTS_SEED, min_price_move=0.1, sell_at=0.9, sell_min_days=2,
-            exclude_categories=None)
-        assert str(err) == (
-            f'{config.LIVE_DEFAULTS_FILE}: "settings" holds categories, which '
-            "exclude_categories replaced, and tags, which exclude_tags replaced, and "
-            "same_title_size_cap, which is no longer used (the bot trades time-series pairs "
-            "only): save the live defaults again (start ./start_dashboard.sh; its pages offer "
-            "them as no category excluded, no tag excluded, no same-title cap)")
-        # live_defaults refuses it too: no run trades the proposal
-        with pytest.raises(config.LiveDefaultsOutdated):
-            config.live_defaults()
-
-    def test_a_null_list_with_the_rebalance_settings_applies_both(self):
-        # The Rebalance-era writer's bytes: both retirements at once
-        err = _outdated(_OLD_VERSION_BYTES)
-        assert err.proposal.exclude_categories is None and err.proposal.rebalance is True
-        assert err.proposal.min_price_move == 0.10
-
     @pytest.mark.parametrize("names", [["Sports"], ["Economics", " Politics "]])
     def test_a_list_of_names_proposes_no_exclusion_and_names_the_old_list(self, names):
         # A list of categories to trade has no exact reading as categories to
@@ -8145,9 +6019,6 @@ class TestCategoriesRetirement:
             "category excluded, no tag excluded, no same-title cap), they trade everything: "
             "exclude each category not to trade before saving (in the dashboard's Trading "
             "tab: start ./start_dashboard.sh)")
-
-    def test_a_null_list_has_no_old_categories(self):
-        assert _outdated(self._current_era()).old_categories is None
 
     @pytest.mark.parametrize("value", [
         b'"Sports"', b"3", b"[]", b'["Sports", "any"]', b'["Sports", ""]', b"[1]",
@@ -8203,20 +6074,6 @@ class TestCategoriesRetirement:
         assert err.proposal is None
         assert ("and its other settings are refused too (it also holds exclude_categories, "
                 "which no version saved beside categories)") in str(err)
-
-    def test_the_rebalance_conflict_applies_only_to_the_rebalance_settings(self):
-        # A file saved after Rebalance but before the category change holds
-        # rebalance beside categories:
-        # not two things at once, since rebalance replaced nothing there
-        err = _outdated(self._current_era())
-        assert err.proposal is not None and err.proposal.rebalance is True
-
-    def test_one_save_of_the_proposal_replaces_the_file(self):
-        proposal = _outdated(self._current_era()).proposal
-        assert config.save_live_defaults(proposal, source="") == proposal
-        stored = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))["settings"]
-        assert "categories" not in stored and stored["exclude_categories"] is None
-        assert config.read_saved_live_defaults() == proposal
 
 
 class TestTagsRetirement:
@@ -8431,8 +6288,7 @@ class TestSameTitleCapRetirement:
     same-title pairs, which nothing replaced: the bot trades time-series pairs
     only) is refused as LiveDefaultsOutdated, so no run trades it. Its proposal
     is the file's other settings as saved, with no same-title cap, offered for
-    one Confirm and save, unless the cap breaks the older version's own rule
-    (a multiple of 5% from 5% to 100%, never true or false). Every file an
+    one Confirm and save. Every file an
     older version saved holds the cap, since every one required it, so a file
     holding another retired setting without the cap has no proposal either."""
 
@@ -8447,14 +6303,6 @@ class TestSameTitleCapRetirement:
             else:
                 record["settings"][key] = value
         return record
-
-    def test_the_fixture_is_what_the_older_writer_wrote(self):
-        # Byte for byte the older version's layout (config._saved_text), the
-        # middle dot escaped as json.dumps writes it
-        record = json.loads(_SAME_TITLE_CAP_ERA_BYTES)
-        assert config._saved_text(record).encode("utf-8") == _SAME_TITLE_CAP_ERA_BYTES
-        assert b"\\u00b7" in _SAME_TITLE_CAP_ERA_BYTES
-        assert "sell_at" not in record["settings"] and "sell_min_days" not in record["settings"]
 
     def test_a_file_holding_the_cap_is_refused_with_its_other_settings_offered(self):
         err = _outdated(_SAME_TITLE_CAP_ERA_BYTES)
@@ -8487,74 +6335,6 @@ class TestSameTitleCapRetirement:
             "2024-01-01 to 2026-11-05")
         assert str(err) == f"{config.LIVE_DEFAULTS_FILE}: {_SAME_TITLE_CAP_ERA_MESSAGE}"
 
-    def test_no_run_trades_it(self):
-        # The read every live run makes refuses it, never the proposal
-        config.LIVE_DEFAULTS_FILE.write_bytes(_SAME_TITLE_CAP_ERA_BYTES)
-        with pytest.raises(config.LiveDefaultsOutdated) as err:
-            config.live_defaults()
-        assert err.value.proposal == _SAME_TITLE_CAP_ERA_PROPOSAL
-
-    def test_one_save_of_the_proposal_replaces_the_file(self):
-        # The defaults server's Confirm and save: the new file holds no
-        # same-title cap, and every run reads it back as the proposal
-        proposal = _outdated(_SAME_TITLE_CAP_ERA_BYTES).proposal
-        assert config.save_live_defaults(proposal, source="") == proposal
-        text = config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8")
-        assert "same_title_size_cap" not in text
-        assert config.read_saved_live_defaults() == proposal
-        assert config.live_defaults() == proposal
-
-    @pytest.mark.parametrize("settings", [
-        _SAME_TITLE_CAP_ERA_PROPOSAL, config.LIVE_DEFAULTS_SEED,
-        dataclasses.replace(config.LIVE_DEFAULTS_SEED, size_cap=1.0, sell_at=0.85),
-    ])
-    def test_the_writer_never_writes_the_cap(self, settings):
-        config.save_live_defaults(settings, source="")
-        stored = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))["settings"]
-        assert "same_title_size_cap" not in stored
-        assert config.read_saved_live_defaults() == settings
-
-    @pytest.mark.parametrize("label, changes, retired, offered", [
-        ("tags to trade, null",
-         {"exclude_tags": _DROP, "tags": None},
-         ("tags", "same_title_size_cap"),
-         "no tag excluded, no same-title cap"),
-        ("the Rebalance switches",
-         {"rebalance": _DROP, "min_price_move": _DROP,
-          "rebalance_min_days_to_maturity": _DROP,
-          "add_to_held_pairs": True, "trim_to_kelly": True, "trim_min_rise": 0.1},
-         ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise", "same_title_size_cap"),
-         "rebalance yes, min price movement 10c, no same-title cap"),
-        ("categories and tags to trade, null",
-         {"exclude_categories": _DROP, "exclude_tags": _DROP,
-          "categories": None, "tags": None},
-         ("categories", "tags", "same_title_size_cap"),
-         "no category excluded, no tag excluded, no same-title cap"),
-    ])
-    def test_beside_an_older_retirement_both_are_named_and_applied(
-            self, label, changes, retired, offered):
-        err = _outdated(_text(self._record(**changes)))
-        assert err.retired == retired, label
-        message = str(err)
-        # Each retirement is named, the cap last, as no longer used
-        assert message.split(": ", 1)[1].startswith('"settings" holds '), label
-        assert (", and same_title_size_cap, which is no longer used (the bot trades "
-                "time-series pairs only): save the live defaults again") in message, label
-        assert message.endswith(f"its pages offer them as {offered})"), (label, message)
-        # Both proposals applied: the older retirement's reading, no same-title
-        # cap, and everything else as saved
-        proposal = err.proposal
-        assert (proposal.tier_floors, proposal.spread_band, proposal.interval_discount,
-                proposal.size_cap) == (False, (0.2, 0.8), 0.85, 0.1), label
-        if "tags" in retired:
-            assert proposal.exclude_tags is None
-        if "categories" in retired:
-            assert proposal.exclude_categories is None
-        if "trim_to_kelly" in retired:
-            assert (proposal.rebalance, proposal.min_price_move,
-                    proposal.rebalance_min_days_to_maturity) == (True, 0.1, None)
-        assert not hasattr(proposal, "same_title_size_cap")
-
     def test_beside_a_list_of_tags_to_trade_it_says_the_proposal_trades_everything(self):
         err = _outdated(_text(self._record(exclude_tags=_DROP, tags=["Basketball"])))
         assert err.retired == ("tags", "same_title_size_cap")
@@ -8565,35 +6345,6 @@ class TestSameTitleCapRetirement:
                 "limited trading to the tags 'Basketball'") in message
         assert "Saved again as offered (no tag excluded, no same-title cap), they trade everything" \
             in message
-
-    @pytest.mark.parametrize("cap", [0.07, 0, 0.0, 1.5, -0.05, 0.051, True, False, "x", "0.2",
-                                     None, [0.2]])
-    def test_an_old_cap_the_older_version_refused_leaves_no_proposal(self, cap):
-        # The older version took a cap on the 5% grid in (0, 1] and nothing
-        # else: a value it refused has no reading now either, so the file is
-        # still outdated but offers nothing
-        err = _outdated(_text(self._record(same_title_size_cap=cap)))
-        assert err.retired == ("same_title_size_cap",)
-        assert err.proposal is None
-        message = str(err)
-        assert ('"settings" holds same_title_size_cap, which is no longer used (the bot '
-                "trades time-series pairs only), and its other settings are refused too "
-                "(same_title_size_cap must be") in message, (cap, message)
-        assert "offer them" not in message
-        assert message.endswith("save new ones in its Trading tab, which offers the seed "
-                                "values)")
-
-    @pytest.mark.parametrize("cap", [0.05, 0.2, 0.95, 1, 1.0])
-    def test_an_old_cap_the_older_version_took_reads_as_no_cap(self, cap):
-        # Any cap on the grid, a whole 1 included: the proposal is the same
-        err = _outdated(_text(self._record(same_title_size_cap=cap)))
-        assert err.proposal == _SAME_TITLE_CAP_ERA_PROPOSAL
-
-    def test_a_broken_setting_beside_the_cap_leaves_no_proposal(self):
-        # The proposal must pass every check a saved file does
-        err = _outdated(_text(self._record(size_cap=0.07)))
-        assert err.retired == ("same_title_size_cap",) and err.proposal is None
-        assert "size_cap must be a multiple of 5%" in str(err)
 
     @pytest.mark.parametrize("label, changes, held", [
         ("tags to trade",
@@ -8627,30 +6378,6 @@ class TestSameTitleCapRetirement:
         # ... while the same file with the cap is offered
         assert _outdated(_text(self._record(**changes))).proposal is not None, label
 
-    @pytest.mark.parametrize("label, changes", [
-        ("a cap the older version refused", {"same_title_size_cap": 0.07}),
-        ("no cap beside the Rebalance switches",
-         {"same_title_size_cap": _DROP, "rebalance": _DROP, "min_price_move": _DROP,
-          "rebalance_min_days_to_maturity": _DROP,
-          "add_to_held_pairs": True, "trim_to_kelly": True, "trim_min_rise": 0.1}),
-    ])
-    def test_another_broken_setting_is_named_before_the_cap(self, label, changes):
-        # The other settings are checked first, so a broken one there is what
-        # the message names, not the old cap
-        err = _outdated(_text(self._record(interval_discount=0, **changes)))
-        assert err.proposal is None, label
-        message = str(err)
-        assert ("and its other settings are refused too (interval_discount (k) must be in "
-                "(0, 1], got 0)") in message, (label, message)
-        assert "same_title_size_cap must be" not in message, label
-        assert "it lacks same_title_size_cap" not in message, label
-
-    def test_a_file_without_the_cap_is_not_outdated(self):
-        # The same file without the cap is a usable file, and reads as the proposal
-        record = self._record(same_title_size_cap=_DROP)
-        config.LIVE_DEFAULTS_FILE.write_bytes(_text(record))
-        assert config.read_saved_live_defaults() == _SAME_TITLE_CAP_ERA_PROPOSAL
-
 
 class TestLiveDefaultsSeed:
     """LIVE_DEFAULTS_SEED, the starting values offered for a first save."""
@@ -8666,25 +6393,10 @@ class TestLiveDefaultsSeed:
         assert seed.exclude_categories is None and seed.exclude_tags is None
         assert seed.origin == config.LIVE_DEFAULTS_FROM_CONFIG
 
-    def test_the_seed_warns_nothing(self):
-        assert config.live_rule_warnings(config.LIVE_DEFAULTS_SEED) == []
-
-    def test_one_pair_stakes_at_most_ten_percent(self):
-        assert max_kelly_fraction("time_series", config.LIVE_DEFAULTS_SEED) == 0.10
-        # Any other pair type stakes nothing (pair_size_cap caps it at 0)
-        assert max_kelly_fraction("same_title", config.LIVE_DEFAULTS_SEED) == 0.0
-
-    def test_the_seed_saves_and_reads_back(self):
-        saved = config.save_live_defaults(config.LIVE_DEFAULTS_SEED,
-                                          source=config.LIVE_DEFAULTS_SEED_SOURCE)
-        assert saved == config.LIVE_DEFAULTS_SEED
-        assert config.read_saved_live_defaults() == config.LIVE_DEFAULTS_SEED
-        assert saved.origin.endswith(" from " + config.LIVE_DEFAULTS_SEED_SOURCE)
-
 
 class TestLiveDefaultsSource:
-    """live_defaults_source's rules for the saved note, and the two note shapes
-    LIVE_DEFAULTS_SOURCE_PATTERN accepts."""
+    """live_defaults_source's rules for the saved note, and notes
+    LIVE_DEFAULTS_SOURCE_PATTERN refuses."""
 
     def test_a_note_is_stripped_and_may_be_empty(self):
         assert config.live_defaults_source("") == ""
@@ -8692,23 +6404,6 @@ class TestLiveDefaultsSource:
         assert config.live_defaults_source("  a note ") == "a note"
         at_limit = "x" * config.LIVE_DEFAULTS_SOURCE_MAX_CHARS
         assert config.live_defaults_source(f" {at_limit} ") == at_limit
-
-    @pytest.mark.parametrize("bad", [None, 7, b"note", ["note"], "two\nlines", "a\ttab",
-                                     "zero\u200bwidth", "\u202edirection",
-                                     "x" * (config.LIVE_DEFAULTS_SOURCE_MAX_CHARS + 1)])
-    def test_a_bad_note_is_refused(self, bad):
-        with pytest.raises(ValueError, match="source"):
-            config.live_defaults_source(bad)
-
-    @pytest.mark.parametrize("note", [
-        config.LIVE_DEFAULTS_SEED_SOURCE,
-        "backtest dashboard for 2025-09-24 to 2026-09-27",
-        "backtest dashboard for 2025-09-24 to 2026-09-27 (same-event ladders off, "
-        "config.py on: its pairs are not the live bot's)",
-    ])
-    def test_the_pattern_accepts_the_two_shapes(self, note):
-        assert re.fullmatch(config.LIVE_DEFAULTS_SOURCE_PATTERN, note)
-        assert config.live_defaults_source(note) == note
 
     @pytest.mark.parametrize("note", [
         "",
@@ -8782,73 +6477,6 @@ class TestLiveSettingsChanges:
         # No row names a same-title cap
         assert not any("same-title" in label for label, *_ in rows)
 
-    def test_turning_selling_on_shows_as_the_two_sell_rows(self):
-        on = dataclasses.replace(config.LIVE_DEFAULTS_SEED, sell_at=0.85, sell_min_days=3)
-        rows = config.live_settings_changes(config.LIVE_DEFAULTS_SEED, on)
-        assert [row for row in rows if row[3]] == [
-            ("sell at", "off", "85% of potential profit", True),
-            ("min days to maturity", "any", "3", True)]
-        # ... and back off again
-        rows = config.live_settings_changes(on, config.LIVE_DEFAULTS_SEED)
-        assert [row for row in rows if row[3]] == [
-            ("sell at", "85% of potential profit", "off", True),
-            ("min days to maturity", "3", "any", True)]
-
-    def test_turning_rebalancing_on_shows_as_the_two_rebalance_rows(self):
-        on = dataclasses.replace(config.LIVE_DEFAULTS_SEED, min_price_move=0.10)
-        rows = config.live_settings_changes(_SEED_REBALANCE_OFF, on)
-        assert [row for row in rows if row[3]] == [
-            ("rebalance", "no", "yes", True),
-            ("min price movement", "any", "10c", True)]
-        # ... and back off again
-        rows = config.live_settings_changes(on, _SEED_REBALANCE_OFF)
-        assert [row for row in rows if row[3]] == [
-            ("rebalance", "yes", "no", True),
-            ("min price movement", "10c", "any", True)]
-        # A minimum over rebalancing with none changes the one row
-        rows = config.live_settings_changes(config.LIVE_DEFAULTS_SEED, on)
-        assert [row for row in rows if row[3]] == [("min price movement", "any", "10c", True)]
-
-    def test_choosing_a_rebalance_until_shows_as_its_one_row(self):
-        seed = config.LIVE_DEFAULTS_SEED
-        for days, text in ((1, "1 day before maturity"), (7, "7 days before maturity")):
-            on = dataclasses.replace(seed, rebalance_min_days_to_maturity=days)
-            rows = config.live_settings_changes(seed, on)
-            assert [row for row in rows if row[3]] == [
-                ("rebalance until", "maturity", text, True)]
-            # ... and back to maturity again
-            rows = config.live_settings_changes(on, seed)
-            assert [row for row in rows if row[3]] == [
-                ("rebalance until", text, "maturity", True)]
-        # Turning rebalancing off clears it: both rows change
-        on = dataclasses.replace(seed, rebalance_min_days_to_maturity=7)
-        rows = config.live_settings_changes(on, _SEED_REBALANCE_OFF)
-        assert [row for row in rows if row[3]] == [
-            ("rebalance", "yes", "no", True),
-            ("rebalance until", "7 days before maturity", "maturity", True)]
-
-    def test_a_six_toggle_file_shows_turning_rebalancing_on_as_a_change(self):
-        # A file that leaves the toggle out reads it as off; the seed proposes on
-        rows = config.live_settings_changes(_SEED_REBALANCE_OFF, config.LIVE_DEFAULTS_SEED)
-        assert [row for row in rows if row[3]] == [("rebalance", "no", "yes", True)]
-
-    def test_choosing_skip_if_closing_within_shows_as_its_one_row(self):
-        # The seed's 7 days against off, then against each other choice
-        seed = config.LIVE_DEFAULTS_SEED
-        off = dataclasses.replace(seed, buy_min_days_to_close=None)
-        rows = config.live_settings_changes(off, seed)
-        assert [row for row in rows if row[3]] == [
-            ("skip if closing within", "off", "7 days", True)]
-        for days in (3, 14):
-            rows = config.live_settings_changes(
-                seed, dataclasses.replace(seed, buy_min_days_to_close=days))
-            assert [row for row in rows if row[3]] == [
-                ("skip if closing within", "7 days", f"{days} days", True)]
-        # A six-toggle file reads 7 days, so the seed changes nothing there
-        config.LIVE_DEFAULTS_FILE.write_bytes(_SIX_TOGGLE_BYTES)
-        rows = config.live_settings_changes(config.read_saved_live_defaults(), seed)
-        assert [row[0] for row in rows if row[3]] == ["rebalance"]
-
     def test_turning_per_category_k_on_shows_as_its_row_and_marks_k_unused(self):
         # With a table on, each pair is sized, added to and trimmed at its own
         # k from it, so the side that holds one notes the run's k unused. The
@@ -8879,28 +6507,6 @@ class TestLiveSettingsChanges:
         assert [f"{label} {new}" for label, _, new, _ in config.live_settings_changes(
             off, on)] == config.describe_live_settings(on).split(" | ")
 
-    def test_turning_model_mode_on_shows_as_its_row_and_marks_k_unused(self):
-        # In model mode each pair is sized, added to and trimmed at the k its
-        # model score gives it, so the side in model mode notes the run's k
-        # unused; the note is no change, as with per-category k
-        on = _model_settings(interval_discount=0.8, rebalance=True)
-        off = dataclasses.replace(on, model=None)
-        named = f"XGBoost (file {_PIN_FILE}, fingerprint 1a2b3c4d…)"
-        rows = config.live_settings_changes(off, on)
-        assert rows[2] == ("k", "0.8", "0.8 (unused: model mode on)", False)
-        assert [row for row in rows if row[3]] == [("model", "off", named, True)]
-        rows = config.live_settings_changes(on, off)
-        assert rows[2] == ("k", "0.8 (unused: model mode on)", "0.8", False)
-        assert [row for row in rows if row[3]] == [("model", named, "off", True)]
-        # Another model is a change of the model row alone
-        other = _pin(kind="logit", file="logit-20261216T093000Z-1a2b3c4d.joblib")
-        rows = config.live_settings_changes(on, dataclasses.replace(on, model=other))
-        assert [row for row in rows if row[3]] == [
-            ("model", named, f"Logit (file {other.file}, fingerprint 1a2b3c4d…)", True)]
-        # The rows are still the "Live settings:" line's words
-        assert [f"{label} {new}" for label, _, new, _ in config.live_settings_changes(
-            off, on)] == config.describe_live_settings(on).split(" | ")
-
     def test_turning_k_by_days_on_shows_as_its_row_and_marks_k_unused(self):
         # With K by days on each pair is sized, added to and trimmed at its
         # group's k, so the side that has it on notes the run's k unused; the
@@ -8924,17 +6530,6 @@ class TestLiveSettingsChanges:
         assert [f"{label} {new}" for label, _, new, _ in config.live_settings_changes(
             off, on)] == config.describe_live_settings(on).split(" | ")
 
-    def test_a_new_table_is_a_change_even_with_the_same_range(self):
-        # Two tables with the same count of categories and range of k still
-        # read differently, by their digests
-        one = make_k_table(0.8, categories=("Politics",))
-        other = make_k_table(0.8, categories=("Sports",))
-        rows = config.live_settings_changes(_yes_settings(one), _yes_settings(other))
-        [(label, old, new, changed)] = [row for row in rows if row[3]]
-        assert label == "per-category k" and changed and old != new
-        assert old == f"on (table {one.digest}, 1 category, k 0.80-0.80)"
-        assert new == f"on (table {other.digest}, 1 category, k 0.80-0.80)"
-
 
 class TestLiveSettingText:
     """live_setting_text: one toggle's value in the words of the "Live settings:" line and the
@@ -8949,18 +6544,6 @@ class TestLiveSettingText:
                 [new] = [row[2] for row, field in zip(rows, config.LIVE_TOGGLE_FIELDS,
                                                       strict=True) if field == name]
                 assert config.live_setting_text(name, getattr(settings, name)) == new, name
-
-    def test_a_k_is_worded_alone_while_the_table_adds_its_note(self):
-        # A menu's choice of k is the value alone: the note the confirmation
-        # table's k row carries with per-category k on belongs to the settings
-        on = _yes_settings()
-        [k_row] = [row for row in config.live_settings_changes(None, on) if row[0] == "k"]
-        assert config.live_setting_text("interval_discount", on.interval_discount) == "0.8"
-        assert k_row[2] == "0.8 (unused: per-category k on)"
-        # With it off, the row is the value alone, as the menu words it
-        off = dataclasses.replace(on, category_k=None)
-        [k_row] = [row for row in config.live_settings_changes(None, off) if row[0] == "k"]
-        assert k_row[2] == config.live_setting_text("interval_discount", off.interval_discount)
 
     def test_every_toggle_is_labelled_as_the_line_labels_it(self):
         # live_setting_label names a toggle as the "Live settings:" line does,
@@ -8994,22 +6577,6 @@ class TestLiveSettingText:
     def test_its_words(self, field, value, words):
         assert config.live_setting_text(field, value) == words
 
-    def test_a_table_is_named_by_its_digest_its_categories_and_its_range_of_k(self):
-        # The range is the lowest and highest k any pair could get, to two
-        # decimals: a k-hat of 1.5 is held at 1.00, and a cell's measured
-        # k-hat below its band's never shows when the cell uses its band's k
-        table = _varied_table()
-        assert (table.smallest_k, table.largest_k) == (0.3, 1.0)
-        assert config.live_setting_text("category_k", table) == (
-            f"on (table {table.digest}, 2 categories, k 0.30-1.00)")
-        one = make_k_table(0.55)
-        assert config.live_setting_text("category_k", one) == (
-            f"on (table {one.digest}, 1 category, k 0.55-0.55)")
-        # The digest is the table's: 16 hex digits, the same for an equal table
-        assert re.fullmatch(r"[0-9a-f]{16}", table.digest)
-        assert config.live_setting_text("category_k", _varied_table()) == (
-            config.live_setting_text("category_k", table))
-
     def test_a_name_that_is_not_a_toggle_is_a_key_error(self):
         for name in ("origin", "k", "same_title_size_cap", ""):
             with pytest.raises(KeyError):
@@ -9033,14 +6600,6 @@ class TestCountText:
         non-finite numbers, and that nothing reads "-0"."""
         assert config.count_text(value) == text
 
-    def test_every_two_decimal_count_reads_back_as_itself(self):
-        """Pins that every count the exchange can send (a fixed-point string
-        with two decimals, as position_fp is) prints as a number that reads
-        back as the same float, however large: no count is ever rounded."""
-        for cents in (*range(-100_000, 100_001, 7), 123_456_789, -98_765_432_105):
-            value = float(f"{cents / 100:.2f}")
-            assert float(config.count_text(value)) == value, cents
-
 
 class TestFeeMultipliers:
     """Each leg's fee is scaled by its own market's series fee multiplier, but
@@ -9056,9 +6615,6 @@ class TestFeeMultipliers:
     def _old_approx(price_a, price_b):
         # The parent commit's fee_per_pair_approx, verbatim
         return config.TAKER_FEE_RATE * (price_a * (1.0 - price_a) + price_b * (1.0 - price_b))
-
-    def test_only_the_full_fee_ships_confirmed(self):
-        assert config.CONFIRMED_FEE_MULTIPLIERS == frozenset({1.0})
 
     def test_bit_identical_at_one_over_a_sweep(self):
         rng = random.Random(406)

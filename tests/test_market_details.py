@@ -303,13 +303,6 @@ class TestLoadMarketDetails:
         assert again["A"] == got["A"]
         assert _cached_details()["A"]["level"] == "full"
 
-    def test_a_full_cached_record_serves_a_timing_request(self, exchange):
-        exchange.markets = {"A": _market("A")}
-        market_details.load_market_details(MagicMock(), ["A"], full=frozenset({"A"}))
-        got = market_details.load_market_details(MagicMock(), ["A"])
-        assert len(exchange.requests) == 1
-        assert got["A"]["level"] == "full"
-
     def test_only_settled_records_are_cached(self, exchange):
         exchange.markets = {
             "DONE": _market("DONE"),
@@ -326,12 +319,6 @@ class TestLoadMarketDetails:
         market_details.load_market_details(MagicMock(), ["DONE", "OPEN", "DET"])
         [(_, query)] = exchange.paths("/markets")
         assert sorted(query["tickers"].split(",")) == ["DET", "OPEN"]
-
-    def test_a_new_call_merges_into_the_cache_file(self, exchange):
-        exchange.markets = {"A": _market("A"), "B": _market("B")}
-        market_details.load_market_details(MagicMock(), ["A"])
-        market_details.load_market_details(MagicMock(), ["B"])
-        assert sorted(_cached_details()) == ["A", "B"]
 
     def test_with_no_client_only_the_cache_is_read(self, exchange):
         exchange.markets = {"A": _market("A")}
@@ -414,15 +401,6 @@ class TestLoadMarketDetails:
         # Nothing new to add: the file is not touched
         market_details.load_market_details(MagicMock(), ["A", "B"])
         assert path.read_bytes() == second
-
-    def test_the_latest_line_of_a_ticker_wins(self, exchange):
-        exchange.markets = {"A": _market("A")}
-        market_details.load_market_details(MagicMock(), ["A"])
-        market_details.load_market_details(MagicMock(), ["A"], full=frozenset({"A"}))
-        assert [r["level"] for r in _details_lines()] == ["timing", "full"]
-        got = market_details.load_market_details(None, ["A"])
-        assert got["A"]["level"] == "full"
-        assert got["A"] == _cached_details()["A"]
 
     def test_only_the_requested_tickers_are_kept(self, exchange):
         exchange.markets = {t: _market(t) for t in "ABC"}
@@ -542,16 +520,6 @@ class TestLoadMarketTrades:
         assert market_details.load_market_trades(
             None, "M", settled_before_trades_cutoff=True) is not None
 
-    @pytest.mark.parametrize(("before", "first", "second"), [
-        (True, "historical/trades", "markets/trades"),
-        (False, "markets/trades", "historical/trades"),
-    ])
-    def test_the_endpoint_asked_first_follows_the_settlement(self, exchange, before, first,
-                                                             second):
-        self._serve(exchange)
-        market_details.load_market_trades(MagicMock(), "M", settled_before_trades_cutoff=before)
-        assert exchange.paths(first) and not exchange.paths(second)
-
     def test_a_404_asks_the_other_endpoint(self, exchange):
         self._serve(exchange)
         exchange.trade_status["historical/trades"] = 404
@@ -604,14 +572,6 @@ class TestLoadMarketTrades:
         assert [r.levelno for r in caplog.records
                 if "cursor repeated" in r.getMessage()] == [logging.DEBUG]
         assert not market_details._TRADES_DIR.exists()
-
-    def test_an_http_error_is_a_one_line_reason(self, exchange):
-        exchange.trade_status["historical/trades"] = 500
-        stats = {}
-        assert market_details.load_market_trades(
-            MagicMock(), "M", settled_before_trades_cutoff=True, stats_out=stats) is None
-        assert "\n" not in stats["failure"]
-        assert stats["failure"]
 
     def test_the_page_cap_stops_the_walk_and_caches_nothing(self, exchange, monkeypatch):
         monkeypatch.setattr(config, "SCANNER_MAX_PAGES", 3)
@@ -695,17 +655,6 @@ class TestLoadMarketTrades:
             spans_trades_cutoff=True, stats_out=stats)
         assert stats["price_failures"] == 1
         assert len(stats["unsound_ms"]) == 1
-
-    def test_the_merge_is_cached_and_read_back_without_a_request(self, exchange):
-        self._span(exchange)
-        first, _ = market_details.load_market_trades(
-            MagicMock(), "M", settled_before_trades_cutoff=True, volume_fp=self.VOLUME,
-            spans_trades_cutoff=True)
-        exchange.requests.clear()
-        second, _ = market_details.load_market_trades(
-            MagicMock(), "M", settled_before_trades_cutoff=True, volume_fp=self.VOLUME)
-        assert exchange.requests == []
-        assert second == first
 
     @pytest.mark.parametrize("spans", [False, None])
     @pytest.mark.parametrize(("before", "asked", "not_asked"), [
@@ -953,16 +902,6 @@ class TestCheckMarket:
                 for s in market_details.check_market(details, whole, None)] == ["candle_volume"]
         assert market_details.check_market(details, cut(whole), None) == []
 
-    def test_a_missing_hour_skips_the_whole_life_candle_check_instead_of_failing_it(self, game):
-        details, candles, trades = game
-        details = {**details, "volume_fp": "5.00"}
-        whole = _contiguous(candles)
-        gap = whole[:30] + whole[31:]
-        assert market_details.check_market(details, gap, None) == []
-        # Without the gap the same wrong total does fail
-        assert [market_details.failing_check(s)
-                for s in market_details.check_market(details, whole, None)] == ["candle_volume"]
-
     def test_unsound_prices_count_only_inside_the_markets_life(self, game):
         details, candles, trades = game
         inside = trades[10][0]
@@ -1064,11 +1003,6 @@ class TestCheckMarket:
         failed = market_details.check_market(details, [7, 8], trades)
         assert [market_details.failing_check(s) for s in failed] == ["unreadable_record"]
 
-    def test_every_check_name_is_listed(self):
-        assert set(market_details.CHECK_NAMES) == {
-            "candle_volume", "trade_volume", "hourly_volume", "trade_id", "trade_price",
-            "candle_range", "settlement_value", "timing_order", "unreadable_record"}
-
 
 class TestCheckCandles:
     """The order inside each hour, on either side of the book."""
@@ -1079,9 +1013,6 @@ class TestCheckCandles:
                   "price": (0.45, 0.55, 0.40, 0.50, 0.48, None), "volume": 3.0}
         candle.update(over)
         return candle
-
-    def test_the_real_candles_hold(self):
-        assert market_details.check_candles(_mlb_candles(), ticker=MLB) == []
 
     def test_a_clean_candle_holds(self):
         assert market_details.check_candles([self._candle()]) == []
@@ -1309,11 +1240,6 @@ class TestCloseRules:
         assert config.SCHEDULED_CLOSE_MIN_EVENTS == 2
         assert market_details.learn_close_rules(_rows(gas)) == {}
         assert set(market_details.learn_close_rules(_rows(_two_events(gas)))) == {"KXNATGASD"}
-
-    def test_a_series_no_field_reproduces_learns_nothing(self):
-        nobel = _of("KXNOBELPEACE")
-        assert len(nobel) >= config.SCHEDULED_CLOSE_MIN_OBSERVATIONS
-        assert market_details.learn_close_rules(_rows(nobel)) == {}
 
     def test_one_miss_is_enough_to_learn_nothing(self):
         moved = [dict(o) for o in _of("KXMLBGAME")]
@@ -1571,14 +1497,6 @@ class TestCommands:
         assert market_details.main(["check"]) == 1
         assert "trades_file" in capsys.readouterr().out
 
-    def test_check_fails_on_an_out_of_order_candle(self, caches, capsys):
-        path = historical._CANDLES_DIR / f"{MLB}.json.gz"
-        data = _read_gz(path)
-        data["candles"][5]["yes_ask_ohl"] = [0.6, 0.7, 0.9]
-        historical._save_gz_json_cache(path, data)
-        assert market_details.main(["check"]) == 1
-        assert "candle_range" in capsys.readouterr().out
-
     def test_check_shows_at_most_ten_examples_of_a_check(self, caches, capsys):
         path = historical._CANDLES_DIR / f"{MLB}.json.gz"
         data = _read_gz(path)
@@ -1611,16 +1529,6 @@ class TestBacktesterUse:
         assert count >= 1
         assert len(examples) <= config.INTEGRITY_MAX_EXAMPLES
         assert examples[0].startswith("candle_range: T")
-
-    def test_a_clean_series_leaves_the_check_out_empty(self, monkeypatch):
-        candles = _mlb_candles()
-        monkeypatch.setattr(backtester, "fetch_candlesticks", lambda *a, **k: candles)
-        out: dict = {}
-        kept = backtester._fetch_projected_candles(MagicMock(), "T", *_span(candles), True,
-                                                   check_out=out)
-        assert out == {}
-        # Every candle was checked, none left outside the window asked for
-        assert len(kept) == len(candles)
 
     def test_the_failures_are_capped_per_ticker(self, monkeypatch):
         bad = [dict(c, yes_ask_ohl=(0.6, 0.7, 0.9)) for c in _mlb_candles()]

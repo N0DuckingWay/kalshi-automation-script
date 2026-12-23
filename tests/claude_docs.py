@@ -12,14 +12,13 @@ Purpose:
 
 Dependencies:
     The standard library only. Imported by the tests that read the notes
-    (tests/test_backtester.py, tests/test_config.py, tests/test_main.py and
-    tests/test_claude_docs.py); it is not a test module itself, like
-    tests/dashboard_golden.py.
+    (tests/test_main.py and tests/test_claude_docs.py); it is not a test
+    module itself, like tests/dashboard_golden.py.
 
 Notes:
-    Each notes paragraph is one line, so a test can find a paragraph by how
-    its line starts. notes_lines() keeps that: it joins the files with a
-    blank line, never inside a line.
+    Each notes paragraph is one line, and the files are joined with a blank
+    line, never inside a line, so a test can find a paragraph by how its line
+    starts.
 """
 
 import pathlib
@@ -50,13 +49,3 @@ def notes_text() -> str:
         str: the files' texts joined by a blank line.
     """
     return "\n\n".join(path.read_text(encoding="utf-8") for path in notes_paths())
-
-
-def notes_lines() -> list[str]:
-    """
-    Every notes file's lines, in notes_paths() order.
-
-    Returns:
-        list[str]: the lines of notes_text().
-    """
-    return notes_text().splitlines()
