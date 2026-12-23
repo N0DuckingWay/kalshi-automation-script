@@ -10,7 +10,9 @@ Purpose:
     to bet). That share is taken of the portfolio value, meaning cash plus
     what the open positions are worth, but only cash buys contracts, so no
     trade's budget is more than the cash on hand. select_portfolio then picks
-    trades best-first and shrinks any trade that no longer fits the cash left.
+    trades best-first and shrinks any trade that no longer fits the cash left:
+    by profit if it wins, or at the "Highest expected return" pair choice by
+    what each is expected to earn on the money it puts at risk, each per 30 days.
     A time-series trade's chance of paying is forecast from the market's odds
     at the midpoints (a midpoint is halfway between a market's YES ask and
     its YES bid): the mid spread enrichment writes on the pair (DR-78), never
@@ -27,10 +29,12 @@ Dependencies:
     pair its k, pair_k_text, the words a line names that k and its source
     in, model_chance_text, the words for the chance a model's score prices
     a pair at in model mode, which a refusal line names, held_pair_fraction,
-    which sizes a trade that adds to a pair the account holds, and
+    which sizes a trade that adds to a pair the account holds,
+    expected_monthly_return, the score a backtest ranks by too, and
     count_text for the "adds to N held" marker) and scanner (CandidatePair,
     pair_held, pair_mid_spread, the forecast's input,
-    pair_log_name, which names a refused pair in its log line, unwind_reach,
+    pair_full_name, which names a pair and its two contracts in its log
+    lines, pair_log_name, which names a refused pair in its log line, unwind_reach,
     which counts an unwind's sellers under its loss cap, and order-book
     pricing helpers). main calls
     compute_trade and select_portfolio; trader and reporter read TradeSpec.
@@ -69,10 +73,13 @@ from datetime import UTC, datetime
 from typing import NamedTuple
 
 from .config import (
+    PAIR_CHOICE_EXPECTED,
+    PAIR_CHOICES,
     PRICE_EPSILON,
     SIZE_SOLVE_MAX_ITERATIONS,
     LiveSettings,
     count_text,
+    expected_monthly_return,
     fee_leg_exact,
     fee_per_pair_approx,
     held_pair_fraction,
@@ -91,6 +98,7 @@ from .scanner import (
     leg_fee_multipliers,
     leg_prices,
     leg_sides,
+    pair_full_name,
     pair_held,
     pair_ladder_keys,
     pair_log_name,
@@ -116,7 +124,8 @@ class TradeSpec:
             (a millionth of a dollar) on every spec returned, so never a win of exactly nothing.
         profit_ratio (float): Win profit over contract cost; used to rank trades, not to size them.
         days_to_close (int): Days until the later market closes, at least 1.
-        monthly_profit_ratio (float): profit_ratio scaled to 30 days; the ranking key.
+        monthly_profit_ratio (float): profit_ratio scaled to 30 days; select_portfolio's
+            ranking key at the "Widest gap" pair choice.
         kelly_p (float): The model's chance the trade pays, in (0, 1].
         kelly_fraction (float): The share of the portfolio value Kelly calls for, after the
             size cap; for an add-on, reduced by config.held_pair_fraction to what the whole
@@ -133,6 +142,12 @@ class TradeSpec:
         fee_multipliers (tuple[float, float]): The fee multiplier each leg was priced at,
             (market_a's, market_b's) in market order (scanner.leg_fee_multipliers). (1.0, 1.0)
             is the full fee on both.
+        expected_monthly_return (float | None): What the trade is expected to earn on the
+            money it puts at risk, per 30 days (config.expected_monthly_return, at kelly_p
+            and the average prices of the size compute_trade chose); select_portfolio's
+            ranking key at the "Highest expected return" pair choice. A trade shrunk later
+            to fit the cash keeps it. None only for a spec built by hand without one,
+            which that choice never picks.
     """
     pair: CandidatePair
     x: int
@@ -150,6 +165,7 @@ class TradeSpec:
     cash_need_cents: int | None = None
     interval_discount: float | None = None
     fee_multipliers: tuple[float, float] = (1.0, 1.0)
+    expected_monthly_return: float | None = None
 
 
 def _depth_levels(pair: CandidatePair) -> tuple:
@@ -582,9 +598,9 @@ def _halving_search(
             lo = mid + 1
     # Unreachable (bisection closes in ~log2 passes); best is verified, so return it
     logging.warning(
-        "Marginal size for '%s' did not converge in %d passes — using the largest "
+        "Marginal size for %s did not converge in %d passes — using the largest "
         "count verified so far",
-        pair.canonical_title, SIZE_SOLVE_MAX_ITERATIONS,
+        pair_full_name(pair), SIZE_SOLVE_MAX_ITERATIONS,
     )
     return best
 
@@ -791,21 +807,21 @@ def _log_no_add_on(pair: CandidatePair, holds_kelly_share: bool, *,
     if holds_kelly_share:
         logging.log(
             level,
-            "Not adding to held pair '%s': it already holds its Kelly share "
+            "Not adding to held pair %s: it already holds its Kelly share "
             "(%g contracts each, worth $%.2f at today's prices, fees paid $%.2f, "
             "portfolio value $%.2f)%s",
-            pair.canonical_title, held.count, held.value_dollars, held.fees_dollars,
+            pair_full_name(pair), held.count, held.value_dollars, held.fees_dollars,
             portfolio_value_cents / 100, _model_p_text(pair),
         )
     elif no_forecast:
-        logging.log(level, "Not adding to held pair '%s': no forecast (no usable "
-                    "mid spread)", pair.canonical_title)
+        logging.log(level, "Not adding to held pair %s: no forecast (no usable "
+                    "mid spread)", pair_full_name(pair))
     elif no_k is not None:
-        logging.log(level, "Not adding to held pair '%s': no k (%s)",
-                    pair.canonical_title, no_k)
+        logging.log(level, "Not adding to held pair %s: no k (%s)",
+                    pair_full_name(pair), no_k)
     else:
-        logging.log(level, "Not adding to held pair '%s': no size fits this run%s",
-                    pair.canonical_title, _model_p_text(pair))
+        logging.log(level, "Not adding to held pair %s: no size fits this run%s",
+                    pair_full_name(pair), _model_p_text(pair))
 
 
 def _log_no_size(pair: CandidatePair, settings: LiveSettings, *, level: int) -> None:
@@ -842,7 +858,7 @@ def _log_no_size(pair: CandidatePair, settings: LiveSettings, *, level: int) -> 
     text = pair_k_text(settings, getattr(pair, "category", None), pair_mid_spread(pair),
                        model_p=getattr(pair, "model_p", None))
     if text is not None:
-        logging.log(level, "No size fits '%s' this run at %s", pair.canonical_title, text)
+        logging.log(level, "No size fits %s this run at %s", pair_full_name(pair), text)
 
 
 def _order_cash_cents(pair: CandidatePair, n: int, price_a: float, price_b: float) -> int:
@@ -945,16 +961,17 @@ def compute_trade(
     (TradeSpec.interval_discount, which a later shrink prices at), use that
     k. A pair the run's rule gives no k is refused with one INFO line (DEBUG
     when quiet): with per-category k on, one with no category, "No k for
-    '<title>' (category none, mid spread 0.300): not sized"; in model mode,
+    <pair> (category none, mid spread 0.300): not sized"; in model mode,
     one with no score, or a score that is not a usable chance, "No k for
-    '<title>' (model Logit 1a2b3c4d: no score): not sized". For an add-on
-    that line is its add-on line, "Not adding to held pair '<title>': no k
-    (...)". With per-category k or model mode on, a new pair that has a k
+    <pair> (model Logit 1a2b3c4d: no score): not sized". <pair> is the
+    pair's title and its two contracts (scanner.pair_full_name). For an
+    add-on that line is its add-on line, "Not adding to held pair <pair>:
+    no k (...)". With per-category k or model mode on, a new pair that has a k
     but no size fits (no count Kelly allows at that k, or none its unwind
     could buy back within the loss cap, fees that eat the budget, nothing
     the book can reach, no profit after the exact fees) is refused with one
     INFO line (DEBUG when quiet) naming its k and where that k came from
-    (_log_no_size): "No size fits '<title>' this run at k 0.62 ('Politics'
+    (_log_no_size): "No size fits <pair> this run at k 0.62 ('Politics'
     in band 0.2-0.4: the cell's own k)", or in model mode "... at model
     Logit 1a2b3c4d: p 0.830 (k 1.42 at mid spread 0.120)", so a pair the
     model scores at or below its cost says why it was turned down. With
@@ -1009,8 +1026,8 @@ def compute_trade(
         # Nothing to forecast on. An add-on says so on its add-on line
         # instead, so every refused pair gets one line
         if pair_held(pair) is None:
-            logging.log(info, "No forecast for '%s': no usable mid spread — skipping",
-                        pair.canonical_title)
+            logging.log(info, "No forecast for %s: no usable mid spread — skipping",
+                        pair_full_name(pair))
         _log_no_add_on(pair, holds_kelly_share=False,
                        portfolio_value_cents=portfolio_value_cents, level=info,
                        no_forecast=True)
@@ -1027,7 +1044,7 @@ def compute_trade(
         # to size it at. An add-on says so on its add-on line instead, so
         # every refused pair gets one line
         if pair_held(pair) is None:
-            logging.log(info, "No k for '%s' (%s): not sized", pair.canonical_title,
+            logging.log(info, "No k for %s (%s): not sized", pair_full_name(pair),
                         _no_k_text(pair, settings))
         _log_no_add_on(pair, holds_kelly_share=False,
                        portfolio_value_cents=portfolio_value_cents, level=info,
@@ -1166,6 +1183,13 @@ def compute_trade(
     days_to_close = max(1, (max(close_a, close_b) - now).days)
     # 30-day equivalent so short and long trades rank fairly
     monthly_profit_ratio = profit_ratio * 30.0 / days_to_close
+    # What the trade is expected to earn on the money it puts at risk, per 30
+    # days: the one score a backtest ranks by too, at the chance this trade is
+    # sized with, its own average prices and the sizing check's fee estimate
+    expected_monthly = expected_monthly_return(
+        p, price_a + price_b,
+        fee_per_pair_approx(price_a, price_b, multiplier_a=mult_a, multiplier_b=mult_b),
+        days_to_close)
 
     # The side each leg buys (scanner.leg_sides), named beside its price
     side_a, side_b = leg_sides(pair.pair_type)
@@ -1178,8 +1202,8 @@ def compute_trade(
     logging.log(
         info,
         "Trade computed: %s [%s] | %s(A)@%.2f + %s(B)@%.2f | p=%.2f%s kelly=%.1f%% n=%d "
-        "cost=$%.2f profit_ratio=%.2f%% monthly=%.2f%%%s%s",
-        pair.canonical_title,
+        "cost=$%.2f profit_ratio=%.2f%% monthly=%.2f%% expected monthly=%.2f%%%s%s",
+        pair_full_name(pair),
         pair.pair_type,
         side_a.upper(),
         price_a,
@@ -1192,6 +1216,7 @@ def compute_trade(
         total_cost,
         profit_ratio * 100,
         monthly_profit_ratio * 100,
+        expected_monthly * 100,
         # Only an add-on's line gains this, so every other line reads as before
         f" | adds to {count_text(held.count)} held" if held is not None else "",
         # Only a pair priced at a reduced fee gains this, so every other line reads as before
@@ -1222,6 +1247,7 @@ def compute_trade(
         # re-prices p with
         interval_discount=k,
         fee_multipliers=(mult_a, mult_b),
+        expected_monthly_return=expected_monthly,
     )
 
 
@@ -1354,7 +1380,7 @@ def _shrink_to_cash(spec: TradeSpec, available_cents: int) -> TradeSpec | None:
     return None
 
 
-def select_portfolio(specs: list, cash_cents: int, *,
+def select_portfolio(specs: list, cash_cents: int, *, pair_choice: str,
                      held_ladders: frozenset = frozenset()) -> list:
     """
     Pick trades best-first without spending more than the cash.
@@ -1362,8 +1388,14 @@ def select_portfolio(specs: list, cash_cents: int, *,
     The bot trades time-series pairs only, and nothing forms any other kind,
     so a spec whose pair is of another type is refused first, before the
     ranking, with one WARNING each, and claims no ticker, ladder or cash.
-    The rest are taken in order of monthly return; specs with equal returns
-    keep the order they were handed in. A spec is skipped if it reuses a
+    The rest are taken best first, by the run's pair choice: at "Widest gap"
+    by profit if it wins, per 30 days (TradeSpec.monthly_profit_ratio); at
+    "Highest expected return" by what each is expected to earn on the money
+    it puts at risk, per 30 days (TradeSpec.expected_monthly_return, the
+    score a backtest ranks by too), where a spec with no score, which only
+    one built by hand lacks, is refused like one of another type. Specs that
+    score equal keep the order they were handed in (the finder hands over a
+    question's pairs widest first). A spec is skipped if it reuses a
     ticker already picked, or if it is on a ladder (one question asked at
     several deadlines) the account holds or this run already picked. Each
     spec takes its cash_need_cents from the cash left; one that no longer
@@ -1385,11 +1417,21 @@ def select_portfolio(specs: list, cash_cents: int, *,
     Args:
         specs (list): TradeSpecs from compute_trade.
         cash_cents (int): The cash to spend, in whole cents, all shards together.
+        pair_choice (str): Keyword-only, required. The run's LiveSettings.pair_choice, one of
+            config.PAIR_CHOICES. It has no default, so a caller that forgets it fails
+            rather than ranking by the wrong rule.
         held_ladders (frozenset): Keyword-only. Ladder labels of the markets we hold; empty for none.
 
     Returns:
         list: The picked specs in ranking order, a shrunk spec in place of the original; may be empty.
+
+    Raises:
+        ValueError: If pair_choice is not one of config.PAIR_CHOICES.
     """
+    if pair_choice not in PAIR_CHOICES:
+        raise ValueError(f"pair_choice must be {' or '.join(map(repr, PAIR_CHOICES))}, "
+                         f"got {pair_choice!r}")
+    by_expected = pair_choice == PAIR_CHOICE_EXPECTED
     # The bot trades time-series pairs only, and nothing forms any other kind:
     # a spec of another type here is a bug, refused before the ranking so it
     # claims no ticker, ladder or cash
@@ -1402,16 +1444,23 @@ def select_portfolio(specs: list, cash_cents: int, *,
                 "time-series pair, and the bot trades time-series pairs only",
                 pair_log_name(spec.pair), spec.pair.pair_type)
             continue
+        if by_expected and spec.expected_monthly_return is None:
+            # compute_trade scores every trade it returns, so a spec without a
+            # score is a bug: it cannot be ranked, and is never guessed at
+            logging.warning("Trade on %s not picked for the portfolio: it has no expected "
+                            "return to rank it by", pair_full_name(spec.pair))
+            continue
         time_series_specs.append(spec)
 
     # Cash left to spend, in whole cents
     available = cash_cents
 
-    # Best monthly return first (best capital efficiency). Python's sort is
-    # stable under reverse=True, so specs with equal returns keep the order
-    # they were handed in
-    specs_sorted = sorted(time_series_specs, key=lambda s: s.monthly_profit_ratio,
-                          reverse=True)
+    # Best first by the run's pair choice, each return per 30 days (best capital
+    # efficiency). Python's sort is stable under reverse=True, so specs with
+    # equal returns keep the order they were handed in
+    specs_sorted = sorted(
+        time_series_specs, reverse=True,
+        key=lambda s: s.expected_monthly_return if by_expected else s.monthly_profit_ratio)
     selected = []
     used_tickers: set[str] = set()
     # Ladders we already hold, plus those of the specs picked earlier in this
@@ -1449,8 +1498,8 @@ def select_portfolio(specs: list, cash_cents: int, *,
             if shrunk is None:
                 continue
             logging.info(
-                "Shrunk '%s' from %d to %d contract pairs to fit the $%.2f of cash left",
-                spec.pair.canonical_title, spec.x, shrunk.x, available / 100,
+                "Shrunk %s from %d to %d contract pairs to fit the $%.2f of cash left",
+                pair_full_name(spec.pair), spec.x, shrunk.x, available / 100,
             )
             spec, need = shrunk, shrunk.cash_need_cents
             shrinks += 1

@@ -4973,7 +4973,7 @@ class TestEnrichmentSpreadRule:
         [line] = self._lines(caplog, "sits below its own YES bid")
         assert line.levelno == logging.WARNING
         assert line.getMessage() == (
-            "Pair 'will btc exceed $80k by' dropped: the earlier contract's YES ask "
+            "Pair 'will btc exceed $80k by' (EARLY / LATE) dropped: the earlier contract's YES ask "
             "0.3000 sits below its own YES bid 0.3500 — a crossed book")
         # control: the same books with EARLY's YES bid at its YES ask are kept
         [kept] = enrich_with_orderbook_prices(
@@ -5166,7 +5166,7 @@ class TestEnrichmentSpreadRule:
         assert enriched.tradeable is False
         [line] = self._lines(caplog, "keeps an edge after the fee")
         assert line.getMessage() == (
-            f"No contract pair for '{pair.canonical_title}' keeps an edge after the fee "
+            f"No contract pair for {scanner.pair_full_name(pair)} keeps an edge after the fee "
             "— skipping")
         assert self._lines(caplog, "No qualifying contract pairs") == []
 
@@ -5312,8 +5312,8 @@ def _old_enrich_with_orderbook_prices(
             # depth (max_contracts=0 is treated as "no cap" downstream) — the
             # opposite of what pre_execution_check is meant to catch.
             logging.warning(
-                "Orderbook unavailable for '%s' — marking non-tradeable",
-                pair.canonical_title,
+                "Orderbook unavailable for %s — marking non-tradeable",
+                scanner.pair_full_name(pair),
             )
             enriched.append(dc_replace(pair, tradeable=False))
             continue
@@ -5340,16 +5340,16 @@ def _old_enrich_with_orderbook_prices(
         qualifying = _levels_with_edge_after_fee(qualifying)
         if before and not qualifying:
             logging.info(
-                "No contract pair for '%s' keeps an edge after the fee — skipping",
-                pair.canonical_title)
+                "No contract pair for %s keeps an edge after the fee — skipping",
+                scanner.pair_full_name(pair))
             enriched.append(dc_replace(pair, tradeable=False))
             continue
 
         if not qualifying:
             # No depth available at the required gap — mark untradeable to skip execution
             logging.info(
-                "No qualifying contract pairs for '%s' after price gap filter — skipping",
-                pair.canonical_title,
+                "No qualifying contract pairs for %s after price gap filter — skipping",
+                scanner.pair_full_name(pair),
             )
             enriched.append(dc_replace(pair, tradeable=False))
             continue
@@ -5398,9 +5398,9 @@ def _old_enrich_with_orderbook_prices(
                     > cash_cents / 100.0):
                 why += f"; the ${cash_cents / 100:.2f} of cash binds"
             logging.info(
-                "No affordable contract pairs for '%s' — %.2f contract(s) rest at "
+                "No affordable contract pairs for %s — %.2f contract(s) rest at "
                 "the gap and the budget affords %d%s; skipping",
-                pair.canonical_title, total_qty, affordable, why,
+                scanner.pair_full_name(pair), total_qty, affordable, why,
             )
             enriched.append(dc_replace(pair, tradeable=False))
             continue
@@ -5430,24 +5430,24 @@ def _old_enrich_with_orderbook_prices(
             # (CLAUDE.md: "Known residual of the live spread rule").
             direction_ok = False
             logging.warning(
-                "Pair '%s' dropped: the later contract has no YES ask on its book "
+                "Pair %s dropped: the later contract has no YES ask on its book "
                 "(no resting NO bids), so nothing prices its in-between mass now",
-                pair.canonical_title)
+                scanner.pair_full_name(pair))
         elif ref_yes + no_levels[0][0] < 1.0 - PRICE_EPSILON:
             # no_levels[0][0] is the later market's best NO ask, 1 - its best YES bid; a
             # YES ask below that bid is a crossed book, where Kelly could exceed 1 - k
             direction_ok = False
             logging.warning(
-                "Pair '%s' dropped: the later contract's YES ask %.4f sits below "
+                "Pair %s dropped: the later contract's YES ask %.4f sits below "
                 "its own YES bid %.4f — a crossed book",
-                pair.canonical_title, ref_yes, 1.0 - no_levels[0][0])
+                scanner.pair_full_name(pair), ref_yes, 1.0 - no_levels[0][0])
         elif yes_ask_a + no_ask_a < 1.0 - PRICE_EPSILON:
             # The earlier book crossed: its YES ask below its own YES bid
             direction_ok = False
             logging.warning(
-                "Pair '%s' dropped: the earlier contract's YES ask %.4f sits below "
+                "Pair %s dropped: the earlier contract's YES ask %.4f sits below "
                 "its own YES bid %.4f — a crossed book",
-                pair.canonical_title, yes_ask_a, 1.0 - no_ask_a)
+                scanner.pair_full_name(pair), yes_ask_a, 1.0 - no_ask_a)
         else:
             # Positivity and the floor are tested on the YES-ask gap at the
             # YES leg's fill (the prefix average the order pays), the
@@ -5463,17 +5463,17 @@ def _old_enrich_with_orderbook_prices(
             direction_ok = refusal is None
             if refusal == SPREAD_NOT_POSITIVE:
                 logging.warning(
-                    "Pair '%s' dropped: the later contract no longer prices above "
-                    "the YES leg fill %.4f — %s", pair.canonical_title, avg_yes, basis)
+                    "Pair %s dropped: the later contract no longer prices above "
+                    "the YES leg fill %.4f — %s", scanner.pair_full_name(pair), avg_yes, basis)
             elif refusal == SPREAD_BELOW_FLOOR:
                 logging.warning(
-                    "Pair '%s' dropped: pB - pA %.4f at the YES leg fill is under the "
-                    "%.2f entry floor — %s", pair.canonical_title, ref_yes - avg_yes,
+                    "Pair %s dropped: pB - pA %.4f at the YES leg fill is under the "
+                    "%.2f entry floor — %s", scanner.pair_full_name(pair), ref_yes - avg_yes,
                     live_time_series_floor(gap, settings), basis)
             elif refusal == SPREAD_ABOVE_CEILING:
                 logging.warning(
-                    "Pair '%s' dropped: pB - pA %.4f at the top of the book exceeds "
-                    "the spread band's %g ceiling — %s", pair.canonical_title,
+                    "Pair %s dropped: pB - pA %.4f at the top of the book exceeds "
+                    "the spread band's %g ceiling — %s", scanner.pair_full_name(pair),
                     ref_yes - qualifying[0][0], settings.spread_band[1], basis)
 
         # Re-validate tradeability at the depth-weighted prices (the pair may still be
@@ -5484,8 +5484,8 @@ def _old_enrich_with_orderbook_prices(
             # Kept as its own arm so this line only ever reports the profitability
             # verdict — a direction drop has already logged its own WARNING above
             logging.info(
-                "Pair '%s' unprofitable after depth adjustment: avg_no=%.3f avg_yes=%.3f",
-                pair.canonical_title, avg_no, avg_yes,
+                "Pair %s unprofitable after depth adjustment: avg_no=%.3f avg_yes=%.3f",
+                scanner.pair_full_name(pair), avg_no, avg_yes,
             )
 
         new_tradeable = profitable and direction_ok
@@ -5507,10 +5507,10 @@ def _old_enrich_with_orderbook_prices(
             reach = scanner.unwind_reach(pair, unwind_levels, *fills)
             if reach < cap:
                 logging.info(
-                    "Pair '%s': at the most it could buy, %d contract pair(s) at an "
+                    "Pair %s: at the most it could buy, %d contract pair(s) at an "
                     "average NO price of %.4f, the YES asks on the later market could "
                     "close %.2f NO contract(s) within the %d-cent loss cap trades are sized for",
-                    pair.canonical_title, cap, avg_no, reach,
+                    scanner.pair_full_name(pair), cap, avg_no, reach,
                     config.ROLLBACK_MAX_LOSS_CENTS_PER_CONTRACT)
         enriched.append(dc_replace(
             pair,
@@ -5523,6 +5523,9 @@ def _old_enrich_with_orderbook_prices(
             **leg_updates,
         ))
 
+    logging.info("Pair choice: %s | pairs priced from their order books: %d",
+                 config.PAIR_CHOICE_LABELS[settings.pair_choice],
+                 sum(1 for p in pairs if p.tradeable))
     tradeable_after = sum(1 for p in enriched if p.tradeable)
     logging.info(
         "Orderbook depth check: %d/%d pairs remain tradeable after price gap filter",
@@ -5798,8 +5801,10 @@ class TestEnrichPairMatchesTheOldLoop:
         assert refusal == code
         assert (refusal is None) == priced.tradeable
         # log got every line the old loop logged for this pair, in order: all
-        # but the closing summary
-        assert lines == old_records[:-1]
+        # but the two closing ones (the pair choice and the summary)
+        assert lines == old_records[:-2]
+        assert old_records[-2][1] == (
+            "Pair choice: Widest gap | pairs priced from their order books: 1")
         assert old_records[-1][1].startswith("Orderbook depth check:")
 
     def test_every_refusal_code_is_reached(self):
@@ -6173,7 +6178,7 @@ class TestValidatePairPriceSpreadRule:
         [line] = [r for r in caplog.records if "keeps an edge after the fee" in r.getMessage()]
         assert line.levelno == logging.WARNING
         assert line.getMessage() == (
-            f"Pre-execution check failed for '{pair.canonical_title}' — no contract pair "
+            f"Pre-execution check failed for {scanner.pair_full_name(pair)} — no contract pair "
             "on the book now keeps an edge after the fee; dropping")
         assert [r for r in caplog.records if "gap no longer qualifies" in r.getMessage()] == []
         # control: the book it was sized on (a 0.02 edge, ~0.003 fee) passes
@@ -6313,6 +6318,86 @@ def _btc_market(ticker, event_ticker, day, *, strike="$80k", yes_ask, no_ask):
     return _ingest_market(ticker, event_ticker,
                           f"Will BTC exceed {strike} by March {day}, 2026?", "Bitcoin record",
                           close=f"2026-03-{day:02d}T00:00:00Z", yes_ask=yes_ask, no_ask=no_ask)
+
+
+class TestFinderAtHighestExpectedReturn:
+    """At the "Highest expected return" pair choice the finder hands on every
+    tradeable pair of a question, widest first, so each can be priced and
+    sized; every rule before the group's contest reads as at "Widest gap"."""
+
+    _EXPECTED = dataclasses.replace(_live(tier_floors=False), pair_choice="expected")
+    _WIDEST = _live(tier_floors=False)
+
+    @staticmethod
+    def _scan(markets, settings, **kwargs):
+        """The finder on these markets at these settings, holding no market."""
+        return find_time_series_pairs(MagicMock(), held_tickers=set(), markets=markets,
+                                      settings=settings, **kwargs)
+
+    @staticmethod
+    def _named(pairs):
+        """Each pair as its two tickers, in the order the finder gave them."""
+        return [(p.market_a.ticker, p.market_b.ticker) for p in pairs]
+
+    @staticmethod
+    def _family(*quotes):
+        """One Bitcoin question at a March deadline per quote (YES ask, NO ask),
+        five days apart, each deadline on an event and a series of its own."""
+        return [_btc_market(f"BTC-{day}", f"KXBTCMAX{day:02d}-26MAR{day:02d}", day,
+                            yes_ask=yes_ask, no_ask=no_ask)
+                for day, (yes_ask, no_ask) in zip((1, 6, 11), quotes, strict=False)]
+
+    def test_every_tradeable_pair_comes_back_widest_first(self):
+        markets = self._family(("0.20", "0.80"), ("0.35", "0.65"), ("0.60", "0.40"))
+        pairs = self._scan(markets, self._EXPECTED)
+        # Gaps 0.40, 0.25 and 0.15
+        assert self._named(pairs) == [("BTC-1", "BTC-11"), ("BTC-6", "BTC-11"),
+                                      ("BTC-1", "BTC-6")]
+        assert all(p.tradeable for p in pairs)
+        # "Widest gap" keeps the first of them alone, the same pair field for field
+        assert self._scan(markets, self._WIDEST) == pairs[:1]
+
+    def test_equal_gaps_keep_the_order_they_were_formed_in(self):
+        markets = self._family(("0.20", "0.80"), ("0.40", "0.60"), ("0.60", "0.40"))
+        pairs = self._scan(markets, self._EXPECTED)
+        assert self._named(pairs)[0] == ("BTC-1", "BTC-11")
+        # Both 0.20 wide: the pair formed first comes first
+        assert self._named(pairs)[1:] == [("BTC-1", "BTC-6"), ("BTC-6", "BTC-11")]
+
+    def test_an_untradeable_pair_is_left_out_beside_a_tradeable_one(self):
+        # The middle contract's YES ask and the latest's NO ask cost $0.99
+        # together, so the fees leave nothing to win; the two others cost less
+        markets = self._family(("0.20", "0.80"), ("0.35", "0.65"), ("0.60", "0.64"))
+        assert self._named(self._scan(markets, self._EXPECTED)) == [
+            ("BTC-1", "BTC-11"), ("BTC-1", "BTC-6")]
+
+    def test_a_question_with_no_tradeable_pair_still_gives_its_best_one(self):
+        # So the run's table of pairs reads the same at either choice. Both
+        # pairs cost $0.99, which the fees take past the $1 either can pay
+        markets = self._family(("0.20", "0.80"), ("0.35", "0.79"), ("0.60", "0.79"))
+        widest = self._scan(markets, self._WIDEST)
+        assert len(widest) == 1 and widest[0].tradeable is False
+        assert self._scan(markets, self._EXPECTED) == widest
+
+    def test_each_question_gives_its_own_pairs(self):
+        btc = self._family(("0.20", "0.80"), ("0.35", "0.65"), ("0.60", "0.40"))
+        other = [_btc_market(f"NINETY-{day}", f"KXNINETY{day:02d}-26MAR{day:02d}", day,
+                             strike="$90k", yes_ask=yes_ask, no_ask=no_ask)
+                 for day, yes_ask, no_ask in ((1, "0.10", "0.90"), (6, "0.30", "0.70"))]
+        named = self._named(self._scan(btc + other, self._EXPECTED))
+        assert len(named) == 4 and named.count(("NINETY-1", "NINETY-6")) == 1
+        assert len(self._scan(btc + other, self._WIDEST)) == 2
+
+    def test_a_held_ladder_and_the_spread_band_refuse_first(self, caplog):
+        markets = self._family(("0.20", "0.80"), ("0.35", "0.65"), ("0.60", "0.40"))
+        held = resolve_held_ladders(MagicMock(), markets, {"BTC-1"})
+        with caplog.at_level(logging.INFO):
+            assert self._scan(markets, self._EXPECTED, held_ladders=held) == []
+        # A 0.30 ceiling refuses the 0.40 gap before the contest, at either choice
+        for settings, wanted in ((self._EXPECTED, 2), (self._WIDEST, 1)):
+            narrow = dataclasses.replace(settings, spread_band=(0.0, 0.3))
+            pairs = self._scan(markets, narrow)
+            assert self._named(pairs)[0] == ("BTC-6", "BTC-11") and len(pairs) == wanted
 
 
 _HELD_LINE = ("Time-series candidates refused because one of their markets is on a "
@@ -12111,7 +12196,7 @@ class TestValidatePairPriceReachableDepth:
         with caplog.at_level(logging.WARNING):
             assert self._run(monkeypatch, 600) is False
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
-            "Pre-execution check failed for 'reachability pair' — only 300.0 contracts"
+            "Pre-execution check failed for 'reachability pair' (A1 / B1) — only 300.0 contracts"
             " reachable at the FoK limit (need 600); dropping"
         ]
 
@@ -12338,6 +12423,8 @@ class TestValidatePairPriceUnwindReach:
     """
 
     _TITLE = "will the government be fully funded"
+    # The pair as its log lines name it: its title and its two contracts
+    _NAME = f"'{_TITLE}' (KXGOVTFULLFUND-26DEC-26DEC10 / KXGOVTFULLFUND-26DEC-27JAN01)"
 
     @classmethod
     def _run(cls, monkeypatch, caplog, x, b_no_bids=None, *, y=None, nB=0.23, pB=0.86,
@@ -12373,7 +12460,7 @@ class TestValidatePairPriceUnwindReach:
         ok, records = self._run(monkeypatch, caplog, 139)
         assert ok is False
         assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
-            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
+            f"Pre-execution check failed for {self._NAME} — the YES asks on the later market "
             "could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
             "trades are sized for; dropping"
         ]
@@ -12402,7 +12489,7 @@ class TestValidatePairPriceUnwindReach:
                                 b_yes_bids=no_asks)
         assert ok is False
         assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
-            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
+            f"Pre-execution check failed for {self._NAME} — the YES asks on the later market "
             "could close only 1.0 of the 2 NO contracts within the 12-cent loss cap "
             "trades are sized for; dropping"
         ]
@@ -12423,7 +12510,7 @@ class TestValidatePairPriceUnwindReach:
         assert [(r.levelno, r.getMessage()) for r in records
                 if r.getMessage().startswith("Unwind reach")] == [(
                     logging.INFO,
-                    f"Unwind reach for '{self._TITLE}': the YES asks on the later market could "
+                    f"Unwind reach for {self._NAME}: the YES asks on the later market could "
                     "close 6.0 NO contract(s) within the 12-cent loss cap; the trade holds 6")]
         # A dropped trade: its WARNING only, no reach line
         ok, records = self._run(monkeypatch, caplog, 139)
@@ -12437,7 +12524,7 @@ class TestValidatePairPriceUnwindReach:
         ok, records = self._run(monkeypatch, caplog, 6, y=139)
         assert ok is False
         assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
-            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
+            f"Pre-execution check failed for {self._NAME} — the YES asks on the later market "
             "could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
             "trades are sized for; dropping"
         ]
@@ -12479,8 +12566,8 @@ class TestValidatePairPriceUnwindReach:
         with caplog.at_level(logging.INFO):
             assert self._check_at(monkeypatch, book_no_ask=0.20, spec_nb=0.23) is False
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
-            f"Pre-execution check failed for '{self._TITLE}' — the YES asks on the later market "
-            "could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
+            f"Pre-execution check failed for '{self._TITLE}' (A1 / B1) — the YES asks on the "
+            "later market could close only 6.0 of the 139 NO contracts within the 12-cent loss cap "
             "trades are sized for; dropping"
         ]
 
@@ -12522,7 +12609,7 @@ class TestEnrichmentRecordsTheUnwindSellers:
         assert priced.pB == priced.unwind_levels[0][0]
         assert [line for line in lines if "loss cap trades are sized for" in line[1]] == [(
             logging.INFO,
-            f"Pair '{priced.canonical_title}': at the most it could buy, 139 contract "
+            f"Pair {scanner.pair_full_name(priced)}: at the most it could buy, 139 contract "
             "pair(s) at an average NO price of 0.2300, the YES asks on the later market "
             "could close 6.00 NO contract(s) within the 12-cent loss cap trades are sized for")]
 

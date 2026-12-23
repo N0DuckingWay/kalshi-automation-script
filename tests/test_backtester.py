@@ -4,6 +4,7 @@ import copy
 import functools
 import gc
 import hashlib
+import html
 import inspect
 import json
 import logging
@@ -23,6 +24,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -39,6 +41,7 @@ from kalshi_betting import (
     config,
     depth_model,
     historical,
+    main,
     market_details,
     scanner,
     strategy,
@@ -16948,11 +16951,13 @@ class TestLiveRuleLine:
     @staticmethod
     def _live(monkeypatch, tier_floors, band, categories=None, tags=None, *,
               rebalance=False, min_price_move=None, sell_at=None, sell_min_days=None,
-              rebalance_min_days_to_maturity=None, rebalance_wait_days=7):
+              rebalance_min_days_to_maturity=None, rebalance_wait_days=7,
+              pair_choice="expected"):
         """Save config.py's toggles with this rule and filter as the live
-        defaults. Rebalancing and selling stay off unless asked for, so their
-        notes appear only in the tests that name them; the wait after a
-        trade is config.py's (7 days) unless one is given."""
+        defaults. Rebalancing and selling stay off unless asked for, and the
+        pair choice is the one that ranks as these runs do, so their notes
+        appear only in the tests that name them; the wait after a trade is
+        config.py's (7 days) unless one is given."""
         from kalshi_betting import config
         # config's binding, which live_settings() reads; backtester's own
         # binding (the backtest's wait) is left as it is
@@ -16967,6 +16972,7 @@ class TestLiveRuleLine:
                             rebalance_min_days_to_maturity)
         monkeypatch.setattr(config, "SELL_AT", sell_at)
         monkeypatch.setattr(config, "SELL_MIN_DAYS", sell_min_days)
+        monkeypatch.setattr(config, "PAIR_CHOICE", pair_choice)
         save_config_live_defaults()
         return config.describe_time_series_rule(tier_floors, band)
 
@@ -17008,13 +17014,13 @@ class TestLiveRuleLine:
         assert messages[-1].startswith(self._PREFIX)
         assert any(m.startswith("Size-cap sweep:") for m in messages[:-1])
 
-    # The sixteen fields a saved-defaults read records, all or none
+    # The seventeen fields a saved-defaults read records, all or none
     _LIVE_FIELDS = ("live_tier_floors", "live_spread_band", "live_exclude_categories", "live_exclude_tags",
                     "live_origin", "live_interval_discount", "live_size_cap",
                     "live_rebalance", "live_min_price_move",
                     "live_rebalance_min_days_to_maturity", "live_rebalance_wait_days",
                     "live_sell_at", "live_sell_min_days", "live_buy_min_days_to_close",
-                    "live_category_k", "live_model")
+                    "live_category_k", "live_model", "live_pair_choice")
     # A model pin a saved file may hold (model mode): a valid kind, file and digest
     _PIN = ("xgboost", "xgboost-20261216T093000Z-1a2b3c4d.joblib", "1a2b3c4d" + "e" * 56)
 
@@ -17071,7 +17077,7 @@ class TestLiveRuleLine:
             "when this run started, and live runs refuse to start without them")
         assert bool(res.calibrations_by_band) is feasible
 
-    def test_the_sixteen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
+    def test_the_seventeen_fields_are_recorded_from_one_read(self, monkeypatch, caplog):
         from kalshi_betting import config
         saved = config.save_live_defaults(
             config.LiveSettings(tier_floors=False, spread_band=(0.1, 0.8), interval_discount=0.6,
@@ -17079,7 +17085,8 @@ class TestLiveRuleLine:
                                 exclude_categories=("Economics",), exclude_tags=("Fed",),
                                 rebalance=True, min_price_move=0.10,
                                 rebalance_min_days_to_maturity=7, sell_at=0.85, sell_min_days=3,
-                                buy_min_days_to_close=14, rebalance_wait_days=2),
+                                buy_min_days_to_close=14, rebalance_wait_days=2,
+                                pair_choice="expected"),
             source="a note")
         reads: list = []
         real = config.read_saved_live_defaults
@@ -17107,7 +17114,7 @@ class TestLiveRuleLine:
             "live_rebalance_min_days_to_maturity": 7,
             "live_sell_at": 0.85, "live_sell_min_days": 3,
             "live_buy_min_days_to_close": 14, "live_rebalance_wait_days": 2,
-            "live_category_k": None, "live_model": None}
+            "live_category_k": None, "live_model": None, "live_pair_choice": "expected"}
         # There is no same-title cap to save or record
         assert not hasattr(res, "live_same_title_size_cap")
 
@@ -17143,11 +17150,11 @@ class TestLiveRuleLine:
             False, (0.0, 1.0), None, None, None)
         assert b"ModelPin" not in pickle.dumps(res.live_model)
 
-    def test_the_live_rule_fields_are_sixteen_keys_or_none(self):
+    def test_the_live_rule_fields_are_seventeen_keys_or_none(self):
         from kalshi_betting import config
         assert backtester._live_rule_fields(None) == {}
         fields = backtester._live_rule_fields(config.LIVE_DEFAULTS_SEED)
-        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 16
+        assert tuple(fields) == self._LIVE_FIELDS and len(fields) == 17
         # One per live toggle, and where the defaults were read
         assert len(fields) == len(config.LIVE_TOGGLE_FIELDS) + 1
         # Each is a BacktestSweep field, so it can be passed straight to the sweep
@@ -17451,10 +17458,12 @@ class TestLiveRuleLine:
         assert res.live_size_cap == 0.10 and res.primary.size_cap != 0.10
         run = (f"k {config._exact_number(res.primary.k)} and per-trade cap "
                f"{config._cap_text(res.primary.size_cap, 'no cap')}")
-        # The seed also rebalances, so its note follows the sizing note
+        # The seed also buys the widest gap and rebalances, so those notes
+        # follow the sizing note
         assert self._line(caplog).endswith(
             "; the live defaults size at k 0.8 and per-trade cap 10%, "
             f"where this run's primary sized at {run}"
+            f"{backtester._live_pair_choice_note(res)}"
             "; the live defaults rebalance held pairs, which this run's primary does not")
 
     def test_no_sizing_note_when_the_saved_sizing_is_the_runs(self, monkeypatch, caplog):
@@ -17778,6 +17787,31 @@ class TestLiveRuleLine:
                 config.describe_trade_filter(settings)
 
     # ── The ladder switch ───────────────────────────────────────────────────
+
+    @pytest.mark.parametrize("choice, ranking, note", [
+        ("widest", "expected", "; the live defaults choose pairs by widest gap, where this run "
+                               "ranked every pair by highest expected return"),
+        ("widest", "win-profit", "; the live defaults choose pairs by widest gap, where this run "
+                                 "ranked every pair by highest profit if it wins"),
+        ("expected", "win-profit", "; the live defaults choose pairs by highest expected return, "
+                                   "where this run ranked every pair by highest profit if it wins"),
+        ("expected", "expected", "")])
+    def test_the_pair_choice_note_is_named_when_the_two_choose_differently(
+        self, monkeypatch, caplog, choice, ranking, note,
+    ):
+        self._live(monkeypatch, True, (0.0, 1.0), pair_choice=choice)
+        res = self._infeasible(monkeypatch, caplog, rank_by=ranking)
+        assert (res.live_pair_choice, res.rank_by) == (choice, ranking)
+        assert backtester._live_pair_choice_note(res) == note
+        line = self._line(caplog)
+        assert (note in line) if note else ("choose pairs by" not in line)
+        # The page's line under the filter bar says the same
+        from kalshi_betting import dashboard
+        page = html.unescape(dashboard._live_rule_html(res, bar=None))
+        assert (note in page) if note else ("choose pairs by" not in page)
+        # A sweep that recorded neither says nothing
+        for unread in ({"live_pair_choice": None}, {"rank_by": None}):
+            assert backtester._live_pair_choice_note(dc_replace(res, **unread)) == ""
 
     def test_a_ladder_departure_is_named_beside_the_verdict(self, monkeypatch, caplog):
         rule = self._live(monkeypatch, True, (0.0, 1.0))
@@ -34616,6 +34650,337 @@ class TestRankBy:
         assert point.halves.h1_return == by_choice[choice].h1_return
         # ... which the other ranking's halves would not give
         assert len({half.h1_return for half in by_choice.values()}) == 2
+
+
+# A size no trade here could use up, resting at every quote below
+_DEEP = 1_000_000
+
+
+class _Rung(NamedTuple):
+    """One contract of _PickParity: a question's deadline and its quotes."""
+
+    name: str
+    question: str
+    event: str
+    closes: date
+    yes_ask: float
+    yes_bid: float
+
+    @property
+    def no_ask(self) -> float:
+        """The NO ask, $1 less the YES bid."""
+        return round(1.0 - self.yes_bid, 4)
+
+
+@pytest.mark.usefixtures("pre_toggle_defaults")
+class TestLivePicksWhatTheBacktestPicks:
+    """At the "Highest expected return" pair choice a live run buys the same
+    pairs as a backtest ranking by expected return, best first, from the same
+    contracts and quotes on the same day.
+
+    Both sides run their own code from the market list on. The backtest groups
+    and pairs the contracts, finds each pair's tradeable Mondays and simulates
+    (_group_by_normalized_title, _extract_pairs, _find_entry,
+    _simulate_at_discount). The live side finds the pairs, reads their order
+    books, sizes each and picks (find_time_series_pairs,
+    enrich_with_orderbook_prices, compute_trade, select_portfolio), with its
+    clock on the Monday's checkpoint. Every quote rests a million contracts
+    deep, so both sides pay the quote. Each contract closes at 23:00 UTC, so
+    both sides count the same whole days to the close (the backtest subtracts
+    dates, a live run whole 24-hour days)."""
+
+    _START = date(2026, 1, 1)
+    _BALANCE = 10_000.0
+    # One question asked at three deadlines, on which the two choices differ:
+    # the widest pair (SOON/LAST, 60 cents apart) closes in 39 days on a wide
+    # book, SOON/NEXT in 14 days
+    _SOONER = (_Rung("SOON", "BTC exceed $80k", "KXBTC-1", date(2026, 1, 14), 0.20, 0.19),
+               _Rung("NEXT", "BTC exceed $80k", "KXBTC-1", date(2026, 1, 19), 0.50, 0.49),
+               _Rung("LAST", "BTC exceed $80k", "KXBTC-1", date(2026, 2, 13), 0.80, 0.69))
+    # A second question at two deadlines, on an event of its own
+    _RAIN = (_Rung("RAIN1", "it rain in Denver", "KXRAIN-1", date(2026, 1, 20), 0.20, 0.19),
+             _Rung("RAIN2", "it rain in Denver", "KXRAIN-1", date(2026, 1, 30), 0.50, 0.49))
+
+    @staticmethod
+    def _settings(choice: str, **changes) -> config.LiveSettings:
+        """The live settings of every case: k 0.75, a 20% cap, any spread, no
+        tier floors, no other rule, at this pair choice, with changes."""
+        return dc_replace(config.LiveSettings(tier_floors=False, spread_band=(0.0, 1.0),
+                                              interval_discount=0.75, size_cap=0.20),
+                          pair_choice=choice, **changes)
+
+    def _backtest(self, quoted: dict, **kw):
+        """
+        Simulate the contracts, each quoted on the Mondays it is listed under.
+
+        Args:
+            quoted (dict): Monday -> its contracts (_Rung).
+            **kw: Keywords of _simulate_at_discount.
+
+        Returns:
+            dict: Monday -> the (market A, market B) tickers bought, in order.
+        """
+        candles, markets = defaultdict(list), {}
+        for monday, rungs in quoted.items():
+            for rung in rungs:
+                candles[rung.name].append(_candle(_ck(monday), rung.yes_ask, rung.no_ask))
+                closes = f"{rung.closes.isoformat()}T23:00:00+00:00"
+                markets[rung.name] = {
+                    "ticker": rung.name, "event_ticker": rung.event, "subtitle": "",
+                    "title": self._title(rung), "result": "no", "close_time": closes,
+                    "settlement_ts": closes}
+        records = []
+        for m_a, m_b, canon, key in _extract_pairs(
+                _group_by_normalized_title(markets.values())):
+            entry = _find_entry(candles[m_a["ticker"]], candles[m_b["ticker"]], m_a, m_b,
+                                "time_series", self._START, spread_band=(0.0, 1.0),
+                                tier_floors=False)
+            if entry is not None:
+                # Its Mondays this case quotes, not those that would read a quote again
+                days = [day for day in ({k: v for k, v in entry.items() if k != "later"},
+                                        *entry["later"]) if day["entry_date"] in quoted]
+                records.append({"pair_type": "time_series", "canon": canon, "group_key": key,
+                                "entry": {**days[0], "later": tuple(days[1:])}})
+        self.point = backtester._simulate_at_discount(
+            _quoted(records, candles), self._START, self._BALANCE, end_date=date(2026, 4, 1),
+            k=0.75, size_cap=0.20, tier_floors=False, spread_band=(0.0, 1.0), **kw)
+        bought = {monday: [] for monday in quoted}
+        for trade in self.point.trades:
+            bought[trade.entry_date].append((trade.ticker_a, trade.ticker_b))
+        return bought
+
+    @staticmethod
+    def _title(rung: _Rung) -> str:
+        """The contract's title, naming its deadline in full."""
+        return f"Will {rung.question} by {rung.closes:%B} {rung.closes.day}, {rung.closes.year}?"
+
+    def _live(self, monkeypatch, monday: date, rungs, settings: config.LiveSettings, *,
+              held: frozenset = frozenset(), add_on_pairs: dict | None = None,
+              listing: dict | None = None, scores: dict | None = None,
+              value: float | None = None, cash: float | None = None) -> list:
+        """
+        Pick what a live run would buy at the Monday's checkpoint.
+
+        Args:
+            monkeypatch: pytest's fixture; it sets the live clock.
+            monday (date): The day of the run.
+            rungs: The contracts listed that day, held ones included.
+            settings (config.LiveSettings): The run's settings.
+            held (frozenset): Tickers the account holds.
+            add_on_pairs (dict | None): Held pairs the run may add to, as
+                scanner.held_pairs gives them.
+            listing (dict | None): Kalshi's category listing.
+            scores (dict | None): (market A, market B) -> a model's forecast.
+            value (float | None): The portfolio value in dollars; $10,000 when None.
+            cash (float | None): The cash in dollars; the value when None.
+
+        Returns:
+            list: The TradeSpecs picked, best first.
+        """
+        from .test_scanner import _bids, _books_client, _ingest_market
+
+        class _AtTheCheckpoint(datetime):
+            """datetime, with its clock at this Monday's checkpoint."""
+
+            @classmethod
+            def now(cls, tz=None):
+                """The checkpoint, in the zone asked for."""
+                return datetime.fromtimestamp(_ck(monday), tz)
+
+        for module in (scanner, strategy):
+            monkeypatch.setattr(module, "datetime", _AtTheCheckpoint)
+        markets = [_ingest_market(
+            rung.name, rung.event, self._title(rung), "",
+            close=f"{rung.closes.isoformat()}T23:00:00Z", yes_ask=f"{rung.yes_ask:.2f}",
+            no_ask=f"{rung.no_ask:.2f}") for rung in rungs]
+        client = _books_client({rung.name: {
+            "yes_dollars": _bids((rung.yes_bid, _DEEP)),
+            "no_dollars": _bids((1.0 - rung.yes_ask, _DEEP))} for rung in rungs})
+        value_cents = round((self._BALANCE if value is None else value) * 100)
+        cash_cents = value_cents if cash is None else round(cash * 100)
+        ladders = scanner.resolve_held_ladders(client, markets, set(held))
+        adds = add_on_pairs or {}
+        pairs = scanner.find_time_series_pairs(
+            client, held_tickers=set(held) - {t for key in adds for t in key}, markets=markets,
+            settings=settings, held_ladders=ladders, add_on_pairs=adds)
+        pairs = main._with_categories(pairs, settings, listing)
+        if scores is not None:
+            pairs = [dc_replace(pair, model_p=scores[(pair.market_a.ticker, pair.market_b.ticker)])
+                     for pair in pairs]
+        priced = scanner.enrich_with_orderbook_prices(client, pairs, value_cents,
+                                                      settings=settings, cash_cents=cash_cents)
+        sized = [compute_trade(pair, value_cents, settings=settings, cash_cents=cash_cents)
+                 for pair in priced if pair.tradeable]
+        return strategy.select_portfolio([spec for spec in sized if spec is not None], cash_cents,
+                                         pair_choice=settings.pair_choice, held_ladders=ladders)
+
+    @staticmethod
+    def _tickers(specs: list) -> list:
+        """Each picked trade as its (market A, market B) tickers, in order."""
+        return [(spec.pair.market_a.ticker, spec.pair.market_b.ticker) for spec in specs]
+
+    def _agree(self, monkeypatch, rungs, wanted: list, *, changes: dict | None = None,
+               live: dict | None = None, **kw) -> None:
+        """
+        Check both sides buy `wanted` from these contracts on the first Monday, for the same scores.
+
+        Args:
+            monkeypatch: pytest's fixture.
+            rungs: The contracts (_Rung).
+            wanted (list): The (market A, market B) tickers, best first.
+            changes (dict | None): Live settings to change.
+            live (dict | None): More keywords for _live.
+            **kw: Keywords of _simulate_at_discount.
+        """
+        scored = {"live": [], "backtest": []}
+        for side, module in (("live", strategy), ("backtest", backtester)):
+            def spy(*args, side=side):
+                """The real score, noted with what it was worked out from."""
+                scored[side].append((*(round(arg, 9) for arg in args),
+                                     round(config.expected_monthly_return(*args), 9)))
+                return config.expected_monthly_return(*args)
+
+            monkeypatch.setattr(module, "expected_monthly_return", spy)
+        settings = self._settings("expected", **(changes or {}))
+        specs = self._live(monkeypatch, _LADDER_M1, rungs, settings, **(live or {}))
+        assert self._tickers(specs) == wanted
+        # Kept before the backtest runs, which sizes its trades with the live sizer
+        live_scores = sorted(scored["live"])
+        assert self._backtest({_LADDER_M1: rungs}, **kw)[_LADDER_M1] == wanted
+        # The same count of contracts too, for the trade each buys first
+        assert specs[0].x == self.point.trades[0].n
+        # Both sides scored the same pairs from the same four numbers
+        assert live_scores == sorted(scored["backtest"]) != []
+
+    def test_the_widest_pair_fails_sizing(self, monkeypatch):
+        # EARLY/LATE is widest (60 cents) but its late contract's bid is far
+        # below its ask, so the pair costs more than its chance of paying is
+        # worth: at "Widest gap" the question buys nothing
+        rungs = (_Rung("EARLY", "BTC exceed $80k", "KXBTC-1", date(2026, 1, 20), 0.20, 0.19),
+                 _Rung("MIDDLE", "BTC exceed $80k", "KXBTC-1", date(2026, 1, 25), 0.50, 0.49),
+                 _Rung("LATE", "BTC exceed $80k", "KXBTC-1", date(2026, 1, 30), 0.80, 0.42))
+        self._agree(monkeypatch, rungs, [("EARLY", "MIDDLE")])
+        assert self._live(monkeypatch, _LADDER_M1, rungs, self._settings("widest")) == []
+
+    def test_a_sooner_payout_wins(self, monkeypatch):
+        self._agree(monkeypatch, self._SOONER, [("SOON", "NEXT")])
+        assert self._tickers(self._live(monkeypatch, _LADDER_M1, self._SOONER,
+                                        self._settings("widest"))) == [("SOON", "LAST")]
+
+    @staticmethod
+    def _table(low: float, high: float) -> config.KTable:
+        """A table for one category: k `low` in the two lowest mid-spread bands, `high` above."""
+        table = make_k_table(categories=("Crypto",))
+        cells = tuple(config.KCell(count=40, measured=k, k=k, source="own")
+                      for k in (low, low, high, high, high))
+        return dc_replace(table, cells=(("Crypto", cells),))
+
+    def test_a_k_for_each_category_decides(self, monkeypatch):
+        # A tight book on the last contract makes the widest pair the better
+        # one at one k of 0.75, and SOON/NEXT the better at these cells' k's
+        rungs = (*self._SOONER[:2], self._SOONER[2]._replace(yes_bid=0.79))
+        self._agree(monkeypatch, rungs, [("SOON", "LAST")])
+        table, listing = self._table(0.3, 0.9), {"KXBTC": ("Crypto", ())}
+        self._agree(monkeypatch, rungs, [("SOON", "NEXT")], changes={"category_k": table},
+                    live={"listing": listing}, day_tables=_tables(lambda day: table, table),
+                    series_categories=listing)
+
+    def test_a_model_s_forecasts_decide(self, monkeypatch):
+        rungs = (*self._SOONER[:2], self._SOONER[2]._replace(yes_bid=0.79))
+        scores = {("SOON", "NEXT"): 0.93, ("SOON", "LAST"): 0.46, ("NEXT", "LAST"): 0.50}
+        self._agree(monkeypatch, rungs, [("SOON", "NEXT")], changes={"model": make_model_pin()},
+                    live={"scores": scores}, model=_lookup(_forecast_rows(scores)))
+
+    def test_two_questions_on_one_event_give_one_trade(self, monkeypatch):
+        # Both questions sit in one event, so they share a ladder: the better
+        # of all their pairs is bought and no other
+        one_event = tuple(rung._replace(event="KXBTC-1") for rung in self._RAIN)
+        self._agree(monkeypatch, self._SOONER + one_event, [("SOON", "NEXT")])
+        # On an event of its own each question gives its best pair
+        self._agree(monkeypatch, self._SOONER + self._RAIN,
+                    [("SOON", "NEXT"), ("RAIN1", "RAIN2")])
+
+    @pytest.mark.parametrize("seed", range(12))
+    def test_random_markets_give_the_same_trades_one_an_event(self, monkeypatch, seed):
+        # Four questions at two to four deadlines each, on events of their own
+        # or two to an event, at random quotes one to six cents wide: both sides
+        # buy the same pairs in the same order, never two on one event and
+        # never one contract twice
+        rng = np.random.default_rng(seed)
+        rungs = []
+        for q in range(4):
+            event = f"KXEV{q if rng.random() < 0.6 else q // 2}-1"
+            days = sorted(rng.choice(np.arange(8, 38), size=rng.integers(2, 5), replace=False))
+            asks = sorted(rng.choice(np.arange(10, 86), size=len(days), replace=False))
+            rungs += [_Rung(f"Q{q}R{n}", f"item {q} ship", event,
+                            _LADDER_M1 + timedelta(days=int(day)), int(ask) / 100,
+                            (int(ask) - int(rng.integers(1, 7))) / 100)
+                      for n, (day, ask) in enumerate(zip(days, asks, strict=True))]
+        live = self._tickers(self._live(monkeypatch, _LADDER_M1, rungs,
+                                        self._settings("expected")))
+        assert self._backtest({_LADDER_M1: rungs})[_LADDER_M1] == live != []
+        events = {rung.name: rung.event for rung in rungs}
+        for given in (live, self._tickers(self._live(monkeypatch, _LADDER_M1, rungs,
+                                                     self._settings("widest")))):
+            used = [ticker for pair in given for ticker in pair]
+            assert len(set(used)) == len(used)
+            assert all(events[a] == events[b] for a, b in given)
+            assert len({events[a] for a, _ in given}) == len(given)
+
+    def test_a_held_event_gives_nothing_more(self, monkeypatch):
+        # Bitcoin's pair is bought on the first Monday. A week later its other
+        # rungs, and a second question on its event, are both refused, and the
+        # rain question's pair is bought
+        later = tuple(rung._replace(yes_ask=ask, yes_bid=bid) for rung, ask, bid in zip(
+            self._SOONER, (0.10, 0.30, 0.70), (0.09, 0.29, 0.69), strict=True))
+        second = (_Rung("ETH1", "ETH exceed $9k", "KXBTC-1", date(2026, 1, 20), 0.10, 0.09),
+                  _Rung("ETH2", "ETH exceed $9k", "KXBTC-1", date(2026, 1, 30), 0.60, 0.59))
+        quoted = {_LADDER_M1: self._SOONER, _LADDER_M2: later + second + self._RAIN}
+        bought = self._backtest(quoted)
+        assert bought == {_LADDER_M1: [("SOON", "NEXT")], _LADDER_M2: [("RAIN1", "RAIN2")]}
+        settings = self._settings("expected")
+        first = self._live(monkeypatch, _LADDER_M1, quoted[_LADDER_M1], settings)
+        assert self._tickers(first) == bought[_LADDER_M1]
+        held = frozenset(bought[_LADDER_M1][0])
+        assert self._tickers(self._live(monkeypatch, _LADDER_M2, quoted[_LADDER_M2], settings,
+                                        held=held)) == bought[_LADDER_M2]
+        # CONTROL: with nothing held, the second question on that event is best
+        assert self._tickers(self._live(monkeypatch, _LADDER_M2, quoted[_LADDER_M2],
+                                        settings))[0] == ("ETH1", "ETH2")
+
+    @pytest.mark.parametrize("rain_bid, order", [
+        (0.49, [("ADD1", "ADD2"), ("RAIN1", "RAIN2")]),
+        (0.69, [("RAIN1", "RAIN2"), ("ADD1", "ADD2")])], ids=["add-on-first", "new-pair-first"])
+    def test_an_add_on_is_ranked_with_the_new_pairs(self, monkeypatch, rain_bid, order):
+        # ADD1/ADD2 is bought on the first Monday below the cap and is worth
+        # more of the account a week later, when the rain question is listed
+        # too: the add-on and the new pair are ranked together, by one score
+        def held_question(late_ask: float, late_bid: float) -> tuple:
+            """The held question's two contracts at these later quotes."""
+            return (_Rung("ADD1", "BTC exceed $80k", "KXBTC-1", date(2026, 1, 25), 0.20, 0.19),
+                    _Rung("ADD2", "BTC exceed $80k", "KXBTC-1", date(2026, 1, 30), late_ask,
+                          late_bid))
+
+        rain = (self._RAIN[0], self._RAIN[1]._replace(yes_ask=round(rain_bid + 0.01, 2),
+                                                      yes_bid=rain_bid))
+        quoted = {_LADDER_M1: held_question(0.40, 0.38),
+                  _LADDER_M2: held_question(0.60, 0.59) + rain}
+        bought = self._backtest(quoted, add_to_held=True)
+        assert bought == {_LADDER_M1: [("ADD1", "ADD2")], _LADDER_M2: order}
+        first, second = self.point.trades[:2]
+        assert [t.add_on for t in self.point.trades if t.ticker_a == "ADD1"] == [False, True]
+        held = HeldPair(sides=(("ADD1", "yes"), ("ADD2", "no")), count=float(first.n),
+                        cost_dollars=first.total_cost + first.fees,
+                        value_dollars=first.n * (0.20 + 0.41), fees_dollars=first.fees)
+        cash = second.balance_at_entry
+        specs = self._live(
+            monkeypatch, _LADDER_M2, quoted[_LADDER_M2],
+            self._settings("expected", rebalance=True), held=frozenset(("ADD1", "ADD2")),
+            add_on_pairs={frozenset(("ADD1", "ADD2")): held}, cash=cash,
+            value=cash + held.value_dollars)
+        assert self._tickers(specs) == order
+        assert [pair_held(spec.pair) is held for spec in specs] == [
+            tickers == ("ADD1", "ADD2") for tickers in order]
 
 
 @pytest.mark.usefixtures("pre_toggle_defaults")

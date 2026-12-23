@@ -8867,8 +8867,11 @@ class TestTradingSync:
         known = {"category_k", "model", "tier_floors", "spread_min", "spread_max", "k", "size_cap",
                  "source", "exclude_category", "exclude_tag", "rebalance",
                  "min_price_move", "rebalance_min_days_to_maturity", "rebalance_wait_days",
-                 "sell_at", "sell_min_days", "buy_min_days_to_close"}
+                 "sell_at", "sell_min_days", "buy_min_days_to_close", "pair_choice"}
         assert set(query) <= known
+        # The pair choice has no menu on this page, so it goes only as the
+        # Trading tab spelled it
+        assert query.get("pair_choice", "widest") in config.PAIR_CHOICES
         # "Skip if closing within" has no open menu on this page (its run worked
         # out no other choice), so it goes only as the Trading tab spelled it:
         # off, or one of the days the server takes
@@ -16011,6 +16014,39 @@ class TestCategoryKScript:
         for element in ("catk-single", *(n for n in self._NOTES if f'id="{n}"' in page)):
             assert snaps["no"]["display"][element] == "none", element
 
+    @pytest.mark.parametrize("choice", config.PAIR_CHOICES)
+    def test_yes_and_no_keep_the_trading_tab_s_pair_choice(self, monkeypatch, tmp_path, choice):
+        # Per-category k's Yes builds its own query and a table leaves the
+        # pair choice free: picked on the Trading tab and not yet saved, it
+        # goes with Yes, with a choice made beside it, and with No again
+        sweep = _ck_offering("close")
+        page = _cl_page(monkeypatch, tmp_path, sweep)
+        data = TestFilterPage._data(page)
+        proposal = _proposed(tier_floors=True, spread_band=(0.3, 0.6),
+                             interval_discount=data["ks"][0]["value"],
+                             size_cap=data["caps"][0]["value"], buy_min_days_to_close=7,
+                             rebalance=False, pair_choice=choice)
+        choose = TestUntilScript._choose
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)),
+            *choose("flt-catk", "yes"), ["snap", "yes"],
+            *choose("flt-rebalance", "yes"), ["snap", "rebalance"],
+            *choose("flt-catk", "off"), ["snap", "no"]], strict=True, framed=True)
+        for name in ("yes", "rebalance", "no"):
+            [raw] = _told(snaps[name])
+            assert TestTradingSync._query(raw)["pair_choice"] == choice, name
+
+    def test_yes_leaves_the_pair_choice_out_before_a_proposal_is_known(self, monkeypatch,
+                                                                       tmp_path):
+        # Nothing heard from the Trading tab: the field is left out, and the
+        # server keeps the saved choice
+        page = _cl_page(monkeypatch, tmp_path, _ck_offering("close"))
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *TestUntilScript._choose("flt-catk", "yes"), ["snap", "yes"]],
+            strict=True, framed=True)
+        [raw] = _told(snaps["yes"])
+        assert "pair_choice" not in TestTradingSync._query(raw)
+
     def test_a_page_that_does_not_offer_yes_keeps_the_menu_shut(self, monkeypatch, tmp_path):
         page = _cl_page(monkeypatch, tmp_path, _kc_sweep_rebalance())
         assert TestFilterPage._data(page)["catk_offer"] is False
@@ -16057,7 +16093,7 @@ class TestCategoryKScript:
                              "size_cap": repr(data["caps"][0]["value"]),
                              "rebalance": rebalance,
                              "rebalance_min_days_to_maturity": until,
-                             "rebalance_wait_days": "7",
+                             "rebalance_wait_days": "7", "pair_choice": "widest",
                              "source": data["sync"]["source"]}, name
             assert list(query)[0] == "category_k"
             settings = self._sends(told[0], table=table)
@@ -26378,7 +26414,8 @@ class TestMixedSelection:
         # Model mode's query, its fields in the trading page's own order
         values = {"category_k": "off", "model": pin.digest, "tier_floors": "off",
                   "spread_min": "0", "spread_max": "1", "k": "0.8", "size_cap": "0.1",
-                  "buy_min_days_to_close": "off", "sell_at": "off", "sell_min_days": "off"}
+                  "buy_min_days_to_close": "off", "pair_choice": "widest", "sell_at": "off",
+                  "sell_min_days": "off"}
         fixed = "&".join(f"{name}={values[name]}" for name in defaults_server._FIELDS
                          if name in values)
         for query, own in (
@@ -26404,6 +26441,49 @@ class TestMixedSelection:
                                     for kind in config.MODEL_KINDS)
         assert longest == config.DEFAULTS_SERVER_CONFIRM_FORM_EXTRA_BYTES
 
+    @pytest.mark.parametrize("choice", config.PAIR_CHOICES)
+    def test_a_pair_choice_not_yet_saved_survives_a_choice_on_the_bar(self, monkeypatch,
+                                                                      tmp_path, choice):
+        # The Trading tab shows a pair choice the saved defaults do not hold.
+        # The bar has no menu for it, so every choice the reader makes here
+        # tells it back as the Trading tab has it, and the page that query
+        # opens still proposes it
+        saved = config.save_live_defaults(
+            _proposed(pair_choice=next(c for c in config.PAIR_CHOICES if c != choice)), source="")
+        page = TestTradingSync()._kc(monkeypatch, tmp_path)
+        data = TestFilterPage._data(page)
+        assert "pair_choice" not in page[page.index('id="flt-bar"'):page.index('id="flt-summary"')]
+        proposal = _proposed(spread_band=tuple(data["bands"][0]["value"]), tier_floors=True,
+                             interval_discount=data["ks"][1]["value"],
+                             size_cap=data["caps"][1]["value"], rebalance=False,
+                             pair_choice=choice)
+        choose = TestUntilScript._choose
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *_apply(defaults_server._settings_query(proposal)), ["snap", "applied"],
+            *choose("flt-cap", 2), ["snap", "cap"], *choose("flt-k", 0), ["snap", "k"]],
+            strict=True, framed=True)
+        assert _told(snaps["applied"]) == []
+        for name, changes in (("cap", {"size_cap": data["caps"][2]["value"]}),
+                              ("k", {"size_cap": data["caps"][2]["value"],
+                                     "interval_discount": data["ks"][0]["value"]})):
+            [raw] = _told(snaps[name])
+            read, _ = defaults_server._proposal(defaults_server._params(raw), saved)
+            assert read == dataclasses.replace(proposal, **changes), name
+            assert read.pair_choice == choice != saved.pair_choice
+
+    def test_a_pair_choice_the_bar_never_heard_is_left_out(self, monkeypatch, tmp_path):
+        # Before any proposal the field is left out, and the server keeps the
+        # saved choice
+        saved = config.save_live_defaults(_proposed(pair_choice="expected"), source="")
+        page = TestTradingSync()._kc(monkeypatch, tmp_path)
+        snaps = _run_script(tmp_path, page, [
+            ["wait"], *TestUntilScript._choose("flt-cap", 2), ["snap", "cap"]],
+            strict=True, framed=True)
+        [raw] = _told(snaps["cap"])
+        assert "pair_choice" not in TestTradingSync._query(raw)
+        read, _ = defaults_server._proposal(defaults_server._params(raw), saved)
+        assert read.pair_choice == "expected"
+
     def test_a_proposal_at_the_page_s_limit_can_still_be_saved(self):
         # A proposal whose fields come to exactly max_form_bytes as a browser
         # posts them, with names full of the characters a form encodes
@@ -26423,8 +26503,8 @@ class TestMixedSelection:
                    ("k", "0.8"), ("size_cap", "0.1")]
         model = [("category_k", "off"), ("model", pin.digest), ("tier_floors", "off"),
                  ("spread_min", "0"), ("spread_max", "1"), ("k", "0.8"), ("size_cap", "0.1"),
-                 ("buy_min_days_to_close", "off"), ("sell_at", "off"),
-                 ("sell_min_days", "off")]
+                 ("buy_min_days_to_close", "off"), ("pair_choice", "expected"),
+                 ("sell_at", "off"), ("sell_min_days", "off")]
         for base, saved_model in ((fixed_k, None), (model, pin)):
 
             def pairs_of(names, base=base):

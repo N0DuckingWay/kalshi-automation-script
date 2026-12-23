@@ -467,7 +467,8 @@ Dependencies:
     whole off view is withheld — the family's calibration keys, never this
     test, decide which bands were simulated again), _live_rule_view() with
     its _LIVE_RULE_* verdicts, _live_rule_ladder_note(), _live_filter_text(),
-    _live_sizing_note(), _live_rebalance_note(), _live_sell_note(),
+    _live_sizing_note(), _live_pair_choice_note(), _live_rebalance_note(),
+    _live_sell_note(),
     _LIVE_RULE_LABEL and _LIVE_RULE_NONE (the live-rule
     line's pieces, shared with the run's log line, which names the saved
     live defaults) — and reads
@@ -876,6 +877,7 @@ from .backtester import (
     _forecast_score_sums,
     _forecast_scores,
     _live_filter_text,
+    _live_pair_choice_note,
     _live_rebalance_note,
     _live_rule_ladder_note,
     _live_rule_view,
@@ -6745,9 +6747,11 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
     never shows selling together with rebalancing (Sell is shut while
     Rebalance is yes), so when the defaults do both, the rebalancing clause
     says so (or, on a page with no Rebalance view, that it has none), and
-    the Sell clause offers the selling alone. Between the sizing note and
-    the rebalancing one (the filter bar's order: Size cap, then Skip if
-    closing within, then Rebalance) it names the saved "Skip if closing
+    the Sell clause offers the selling alone. Right after the sizing note it
+    says how the saved defaults choose pairs, when that is not how this run
+    ranked them (backtester._live_pair_choice_note). Between that and the
+    rebalancing note (the filter bar's order: Size cap, then Skip if closing
+    within, then Rebalance) it names the saved "Skip if closing
     within" choice: whether it is this run's own, and otherwise where the
     bar shows it, or why the page cannot (_live_close_note).
 
@@ -6759,8 +6763,8 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
     Returns:
         str: One <p>, its text escaped: the rule, any live filter and where (or
             whether) the page shows the rule, plus any ladder-departure,
-            sizing, "Skip if closing within", rebalancing and selling
-            notes; "Live rule: not
+            sizing, pair-choice, "Skip if closing within", rebalancing and
+            selling notes; "Live rule: not
             recorded" when sweep is None, and backtester._LIVE_RULE_NONE's words when
             the run recorded no live rule.
     """
@@ -6828,6 +6832,8 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
             shown = (index, view.tier_floors)
     # The saved defaults' own sizing when it is not this run's, and where the bar shows it
     note = _live_sizing_note(sweep)
+    # How the saved defaults choose pairs, when that is not this run's ranking
+    pair_note = _live_pair_choice_note(sweep)
     # Whether the bar's Per-category k "Yes" shows a saved table's sizing
     offered = bar is not None and bar.get("catk_offer") is True
     if sweep.live_category_k is not None:
@@ -6868,7 +6874,7 @@ def _live_rule_html(sweep: BacktestSweep | None, *, bar: dict | None) -> str:
         seen = "the selling alone" if rebalance_note else "it"
         sell_note += (f" — choose {choice} in the filter bar to see {seen}" if choice is not None
                       else " — this page cannot show that Sell level and minimum of days")
-    text = (f"Live rule ({_LIVE_RULE_LABEL}): {rule} — {tail}{sizing}{close_note}"
+    text = (f"Live rule ({_LIVE_RULE_LABEL}): {rule} — {tail}{sizing}{pair_note}{close_note}"
             f"{rebalance_note}{sell_note}")
     return f"{style}{html.escape(text, quote=False)}</p>"
 
@@ -20435,13 +20441,16 @@ _FILTER_JS = r"""
   // from a page that shows its other choices (barValues), and only once the
   // reader picked it or a proposal could not be drawn (syncPairs,
   // applyFailed); otherwise it goes as the Trading tab has it, or is left
-  // out when the bar knows no proposal that names it
+  // out when the bar knows no proposal that names it. The live pair choice
+  // (pair_choice, setting "pair") has no control on this bar, so no reader
+  // picks it here and it always goes as the Trading tab has it: a change made
+  // on the bar never drops one picked there and not yet saved
   var SYNC_FIELDS = [['category_k', 'catk'], ['model', 'modelon'], ['tier_floors', 'tier'],
                      ['spread_min', 'band'], ['spread_max', 'band'],
                      ['k', 'k'], ['size_cap', 'cap'], ['rebalance', 'rebalance'],
                      ['min_price_move', 'move'], ['rebalance_min_days_to_maturity', 'until'],
                      ['rebalance_wait_days', 'wait'], ['sell_at', 'sell'], ['sell_min_days', 'days'],
-                     ['buy_min_days_to_close', 'close']];
+                     ['buy_min_days_to_close', 'close'], ['pair_choice', 'pair']];
   // PICK: the menus' ticks as last asked for (pickKey), so a click that
   // leaves them as they were redraws nothing
   var PICK = '|';
@@ -20951,7 +20960,9 @@ _FILTER_JS = r"""
   // tab's. Before the Trading tab's proposal is known, k and the size cap go
   // as the bar shows them (its k and the runs' cap), as they do at No: the
   // trading page needs both. It does not need the wait, which is then left
-  // out, so the server keeps the saved one
+  // out, so the server keeps the saved one. The live pair choice, which a
+  // table leaves free, goes as the Trading tab has it too, and is left out
+  // the same way
   function catkPairs() {
     var band = D.bands[D.catk_band].value, theirs = TRADING || {};
     var ui = untilAt(SHOWN[6], SHOWN[10]);
@@ -20963,6 +20974,7 @@ _FILTER_JS = r"""
     out.k = theirs.k ? theirs.k[0] : D.ks[parseInt(SHOWN[1], 10)].value;
     out.size_cap = theirs.size_cap ? theirs.size_cap[0] : D.caps[D.catk_cap].value;
     if (theirs.rebalance_wait_days) { out.rebalance_wait_days = theirs.rebalance_wait_days[0]; }
+    if (theirs.pair_choice) { out.pair_choice = theirs.pair_choice[0]; }
     var q = [];
     SYNC_FIELDS.forEach(function(f) {
       if (out[f[0]] !== undefined) { q.push([f[0], out[f[0]]]); }

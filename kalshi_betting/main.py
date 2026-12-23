@@ -216,6 +216,9 @@ from .config import (
     LIVE_PEAK_RSS_WARN_MIB,
     MIN_BALANCE_CENTS,
     MODEL_FIXED_TOGGLES,
+    PAIR_CHOICE_EXPECTED,
+    PAIR_CHOICE_WIDEST,
+    PAIR_CHOICES,
     PRICE_MOVE_STEP_CENTS,
     PROJECT_ROOT,
     REBALANCE_MATURITY_DAYS,
@@ -1562,9 +1565,11 @@ def print_pairs_table(candidate_pairs: list, display_specs: dict) -> None:
     Each row shows the two markets, each leg's outcome label and exchange
     shard, each market's close date, the prices, whether the pair is tradeable,
     and for a selected pair the contract counts, profit if won, monthly return
-    and Kelly fraction (the share of the portfolio value Kelly calls for). The
-    counts of a trade that adds to a pair the account already holds are
-    followed by "(adds to N held)", N being the contracts held on each market.
+    if it wins, expected monthly return (what it is expected to earn on the
+    money it puts at risk, per 30 days) and Kelly fraction (the share of the
+    portfolio value Kelly calls for). The counts of a trade that adds to a
+    pair the account already holds are followed by "(adds to N held)", N being
+    the contracts held on each market.
 
     Args:
         candidate_pairs (list): Every CandidatePair the scanner returned.
@@ -1596,11 +1601,14 @@ def print_pairs_table(candidate_pairs: list, display_specs: dict) -> None:
                 trade_str += f" (adds to {count_text(held.count)} held)"
             profit_str  = f"${spec.min_payoff:.2f}"
             monthly_str = f"{spec.monthly_profit_ratio:.2%}/mo"
+            expected_str = ("—" if spec.expected_monthly_return is None
+                            else f"{spec.expected_monthly_return:.2%}/mo")
             kelly_str   = f"{spec.kelly_fraction:.1%} (p={spec.kelly_p:.2f})"
         else:
             trade_str   = "—"
             profit_str  = "—"
             monthly_str = "—"
+            expected_str = "—"
             kelly_str   = "—"
 
         rows.append([
@@ -1629,6 +1637,7 @@ def print_pairs_table(candidate_pairs: list, display_specs: dict) -> None:
             trade_str,
             profit_str,
             monthly_str,
+            expected_str,
             kelly_str,
         ])
 
@@ -1638,7 +1647,8 @@ def print_pairs_table(candidate_pairs: list, display_specs: dict) -> None:
         "Shards",
         "A Close", "B Close",
         "pA (YES)", "pB (YES)", "nB (NO)",
-        "Tradeable?", "Recommended Trade", "Profit (win)", "Monthly Return", "Kelly",
+        "Tradeable?", "Recommended Trade", "Profit (win)", "Monthly Return",
+        "Expected Monthly Return", "Kelly",
     ]
     table = tabulate(rows, headers=headers, tablefmt="rounded_outline")
     for line in table.splitlines():
@@ -1865,6 +1875,7 @@ _LIVE_FLAGS = (
     ("no_sell_min_days", "--no-sell-min-days"),
     ("buy_min_days_to_close", "--buy-min-days-to-close"),
     ("no_buy_min_days_to_close", "--no-buy-min-days-to-close"),
+    ("pair_choice", "--pair-choice"),
     ("exclude_category", "--exclude-category"),
     ("no_exclude_category", "--no-exclude-category"),
     ("exclude_tag", "--exclude-tag"),
@@ -1917,7 +1928,9 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     within" days and --no-buy-min-days-to-close turns it off; it needs no
     switch. --rebalance-wait-days N sets the run's "Wait after a trade" days
     (one of config.REBALANCE_WAIT_DAYS_CHOICES); it has no off and needs no
-    switch either. --category-k JSON sets the run's per-category k table, read by
+    switch either. --pair-choice sets the run's "Pair choice" (one of
+    config.PAIR_CHOICES), beside any other setting.
+    --category-k JSON sets the run's per-category k table, read by
     config.load_k_table_json (a refused table is exit 2, naming the problem):
     the run then sizes, adds to and trims each pair at its own k from it, and
     keeps its k (--interval-discount) but uses it nowhere.
@@ -2072,6 +2085,9 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
         overrides["buy_min_days_to_close"] = None
     if getattr(args, "buy_min_days_to_close", None) is not None:
         overrides["buy_min_days_to_close"] = args.buy_min_days_to_close
+    # "Pair choice": it has no off, so it needs no switch
+    if getattr(args, "pair_choice", None) is not None:
+        overrides["pair_choice"] = args.pair_choice
     # --exclude-category / --exclude-tag (repeatable) set the filter;
     # --no-exclude-category / --no-exclude-tag clear the saved one (argparse
     # keeps each pair mutually exclusive)
@@ -2353,8 +2369,10 @@ def _run_dev(client, args, settings: LiveSettings | None = None,
     # Apply Kelly sizing to each candidate pair using the virtual balance
     trade_specs   = _compute_trade_specs(candidate_pairs, portfolio_value_cents, settings,
                                          cash_cents=cash_cents)
-    # Pick trades best-first within the cash, shrinking one that no longer fits
-    portfolio     = select_portfolio(list(trade_specs.values()), cash_cents)
+    # Pick trades best-first, by the run's pair choice, within the cash,
+    # shrinking one that no longer fits
+    portfolio     = select_portfolio(list(trade_specs.values()), cash_cents,
+                                     pair_choice=settings.pair_choice)
     if score_report is not None:
         # Each scored pair, whether it was picked, and the summary
         _log_model_scores(score_report, portfolio, settings)
@@ -3068,8 +3086,10 @@ def _run_prod(client, args, settings: LiveSettings | None = None,
     # Size each pair: a share of the portfolio value, spending at most the cash
     trade_specs   = _compute_trade_specs(candidate_pairs, portfolio_value_cents, settings,
                                          cash_cents=cash_cents)
-    # Pick trades best-first within the cash, one time-series trade per ladder
+    # Pick trades best-first, by the run's pair choice, within the cash, one
+    # time-series trade per ladder
     portfolio     = select_portfolio(list(trade_specs.values()), cash_cents,
+                                     pair_choice=settings.pair_choice,
                                      held_ladders=held_ladders or frozenset())
     if score_report is not None:
         # Each scored pair, whether it was picked, and the summary
@@ -3471,6 +3491,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-buy-min-days-to-close", action="store_true", default=None,
         help="Buy this run however soon a market stops trading, whatever the saved live "
              "defaults say",
+    )
+    # "Pair choice": which of a question's pairs are priced, and the buying order
+    live.add_argument(
+        "--pair-choice", choices=PAIR_CHOICES, default=None,
+        help=f"How this run chooses pairs: {PAIR_CHOICE_WIDEST} = price only each "
+             "question's widest gap and buy in order of profit if it wins; "
+             f"{PAIR_CHOICE_EXPECTED} = price every tradeable pair and buy in order of "
+             "expected return on the money at risk, per 30 days. Either way at most one "
+             "pair per question and event is bought, and no sale or trim changes "
+             "(default: the saved live defaults; a saved file that leaves it out reads "
+             f"{PAIR_CHOICE_WIDEST})",
     )
     # Filed as the backtest dashboard files a trade (_filter_by_category)
     categories = live.add_mutually_exclusive_group()

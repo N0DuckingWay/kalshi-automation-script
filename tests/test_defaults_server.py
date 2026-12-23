@@ -11,8 +11,8 @@ Purpose:
     highlighted, warnings, escaping, its three scripts and their
     Content-Security-Policy hashes, who may frame it, the buttons in their
     fixed order with placeholders for those that do not apply, and its
-    dropdown bar: its sixteen controls, the backtest page's in that page's
-    order and words (model mode's two dropdowns first), their
+    dropdown bar: its seventeen controls, the backtest page's in that page's
+    order and words (model mode's two dropdowns first) and Pair choice, their
     choices, the names file its menus read, its Per-category k menu (which
     tables it offers, and the page it draws while a table is on), its
     Model menu (which model files it offers, and the page it draws in model
@@ -128,11 +128,11 @@ KEY = b"k" * 32
 _REAL_POPEN = subprocess.Popen
 # A source note of the dashboard's shape
 DASHBOARD_NOTE = "backtest dashboard for 2025-09-24 to 2026-09-27"
-# The fifteen rows of a comparison, in their order on the page
+# The sixteen rows of a comparison, in their order on the page
 LABELS = ["tier floors", "spread band", "k", "per-trade cap",
           "exclude categories", "exclude tags", "rebalance", "min price movement",
           "rebalance until", "wait after a trade", "sell at", "min days to maturity",
-          "skip if closing within", "per-category k", "model"]
+          "skip if closing within", "per-category k", "model", "pair choice"]
 # A proposal's fields: the seed's values, spelled as the dashboard spells them
 _BASE = {"tier_floors": "off", "spread_min": "0", "spread_max": "0.5", "k": "0.8",
          "size_cap": "0.1"}
@@ -1049,7 +1049,7 @@ class TestConfirmPage:
         assert changed == {"tier floors", "spread band"}
         assert all(css == "same" for label, css in page.rows.items() if label not in changed)
         assert response.body.count('<span class="tag">changed</span>') == 2
-        assert "2 of 15 settings change." in response.body
+        assert "2 of 16 settings change." in response.body
         assert "Overwrite the live trading defaults?" in response.body
         assert f"This writes <code>{config.LIVE_DEFAULTS_FILE.absolute()}</code>" \
             in response.body
@@ -1076,7 +1076,7 @@ class TestConfirmPage:
         assert "none saved — live runs refuse to start until defaults are saved" in response.body
         assert set(page.rows.values()) == {"changed"}
         assert all(cells[1] == "—" for cells in page.cells.values())
-        assert "15 of 15 settings change." in response.body
+        assert "16 of 16 settings change." in response.body
         # The fields the link leaves out take the seed's values
         assert page.cells["rebalance"][2] == "yes"
         assert page.cells["min price movement"][2] == "any"
@@ -1368,7 +1368,7 @@ class TestConfirmPage:
             "rebalance until"]
         assert page.cells["rebalance until"][1:3] == ["7 days before maturity",
                                                       "1 day before maturity"]
-        assert "1 of 15 settings change." in response.body
+        assert "1 of 16 settings change." in response.body
         # Naming 0 puts it back to "maturity"
         page = _parse(_get(_app(), "/confirm?" + _query(
             rebalance_min_days_to_maturity="0")).body)
@@ -1392,7 +1392,7 @@ class TestConfirmPage:
         assert [label for label, css in page.rows.items() if css == "changed"] == [
             "rebalance", "min price movement", "rebalance until"]
         assert page.cells["rebalance until"][1:3] == ["7 days before maturity", "maturity"]
-        assert "3 of 15 settings change." in response.body
+        assert "3 of 16 settings change." in response.body
 
     def test_rebalance_off_without_the_field_clears_it_with_nothing_saved(self):
         settings, _ = defaults_server._proposal(
@@ -1432,7 +1432,7 @@ class TestConfirmPage:
         words = "off" if saved is None else f"{saved} days"
         assert page.rows["skip if closing within"] == "same"
         assert page.cells["skip if closing within"][1:3] == [words, words]
-        assert "0 of 15 settings change." in response.body
+        assert "0 of 16 settings change." in response.body
         proposed, _ = defaults_server._proposal(defaults_server._params(_query()),
                                                 config.read_saved_live_defaults())
         assert proposed.buy_min_days_to_close == saved
@@ -1448,7 +1448,7 @@ class TestConfirmPage:
         assert response.status == 200
         assert _parse(response.body).cells["skip if closing within"][1:3] == [
             "7 days", "7 days"]
-        assert "0 of 15 settings change." in response.body
+        assert "0 of 16 settings change." in response.body
 
     def test_a_missing_skip_if_closing_within_with_none_saved_is_the_seed_s(self):
         settings, _ = defaults_server._proposal(defaults_server._params(_query()), None)
@@ -1479,7 +1479,7 @@ class TestConfirmPage:
             assert [label for label, css in page.rows.items() if css == "changed"] == [
                 "skip if closing within"]
             assert page.cells["skip if closing within"][1:3] == ["7 days", "off"]
-            assert "1 of 15 settings change." in response.body
+            assert "1 of 16 settings change." in response.body
         app = _app()
         posted = _post(app, _page_form(app, _query(buy_min_days_to_close="off"), "confirm"))
         assert posted.status == 303 and posted.location == "/saved"
@@ -1487,6 +1487,36 @@ class TestConfirmPage:
             '"buy_min_days_to_close": null\n  }\n}\n')
         assert config.read_saved_live_defaults() == replace(_BASE_SETTINGS,
                                                             buy_min_days_to_close=None)
+
+    @pytest.mark.parametrize("saved", ["widest", "expected"])
+    def test_a_missing_pair_choice_keeps_the_saved_one(self, saved):
+        # A link that does not name it (one the Backtest tab sends, say) keeps
+        # the saved choice, shown as no change: a save never moves it unasked
+        _save(replace(_BASE_SETTINGS, pair_choice=saved))
+        response = _get(_app(), "/confirm?" + _query())
+        page = _parse(response.body)
+        words = config.PAIR_CHOICE_LABELS[saved]
+        assert page.rows["pair choice"] == "same"
+        assert page.cells["pair choice"][1:3] == [words, words]
+        assert "0 of 16 settings change." in response.body
+        proposed, _ = defaults_server._proposal(defaults_server._params(_query()),
+                                                config.read_saved_live_defaults())
+        assert proposed.pair_choice == saved
+
+    def test_a_missing_pair_choice_with_none_saved_is_widest(self):
+        settings, _ = defaults_server._proposal(defaults_server._params(_query()), None)
+        assert settings.pair_choice == config.LIVE_DEFAULTS_SEED.pair_choice == "widest"
+
+    @pytest.mark.parametrize("given", ["", "Widest", "EXPECTED", "off", "on", "win-profit",
+                                       "highest"])
+    def test_an_unknown_pair_choice_is_refused_with_the_reason(self, given):
+        _save(_BASE_SETTINGS)
+        before = config.LIVE_DEFAULTS_FILE.read_bytes()
+        response = _get(_app(), "/confirm?" + _query(pair_choice=given))
+        assert response.status == 400
+        assert "pair_choice" in html.unescape(response.body)
+        assert "<form" not in response.body and "<button" not in response.body
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
 
     @pytest.mark.parametrize("given, reason", [
         ("5", "buy_min_days_to_close must be 3, 7 or 14 days, or 0 for off, got 5"),
@@ -1587,7 +1617,7 @@ class TestConfirmPage:
         assert ("These are already the live defaults: Confirm and save writes nothing, and "
                 "Dry run and Confirm and trade run them as they are.") in response.body
         assert "nothing to save" not in response.body.lower()
-        assert "0 of 15 settings change." in response.body
+        assert "0 of 16 settings change." in response.body
         # With nothing to save, the page does not say it writes, and the red
         # line says Confirm and trade runs the saved defaults as they are
         assert "This writes" not in response.body
@@ -1667,7 +1697,7 @@ class TestTradeAddress:
         assert "<form" not in response.body
         # Where it is sent, the saved defaults are proposed as they are
         page = _get(app, response.location)
-        assert page.status == 200 and "0 of 15 settings change." in page.body
+        assert page.status == 200 and "0 of 16 settings change." in page.body
         assert starter.calls == []
 
     def test_get_is_sent_there_with_nothing_saved_too(self):
@@ -2024,7 +2054,7 @@ class TestHome:
         response = _get(_app(start_process=_Starter()), "/confirm")
         assert response.status == 200
         assert "Overwrite the live trading defaults?" in response.body
-        assert "0 of 15 settings change." in response.body
+        assert "0 of 16 settings change." in response.body
         page = _parse(response.body)
         assert set(page.rows.values()) == {"same"}
         # Three real buttons, in their order
@@ -2052,7 +2082,7 @@ class TestHome:
         assert response.status == 200
         assert "Save the live trading defaults again?" in response.body
         assert f'<p class="banner">{_OUTDATED_CONFIRM_NOTICE}</p>' in response.body
-        assert "15 of 15 settings change." in response.body
+        assert "16 of 16 settings change." in response.body
         assert self._proposed(response) == (_OLD_VERSION_READS_AS, "")
         # Nothing is in force, so a dry run asks for the save first
         assert [b.get("id") for b in _parse(response.body).buttons] == [
@@ -2150,7 +2180,7 @@ class TestHome:
                 _write_model()
             response = _get(app, "/confirm")
             assert response.status == 200, response.body[:400]
-            assert "0 of 15 settings change." in response.body
+            assert "0 of 16 settings change." in response.body
             page = _parse(response.body)
             assert [b.get("id") for b in page.buttons] == (
                 ["confirm-dry-run", "confirm", "confirm-trade"] if listed else [None] * 3)
@@ -2523,9 +2553,9 @@ _NO_MODEL_NOTE = ("Model based trading: Yes is not offered: the models folder's 
 
 
 class TestTradingBar:
-    """The trading page's dropdown bar: the backtest page's sixteen controls (model mode's two
-    dropdowns first), its choices, the names its menus list, and a form of its own that
-    only asks for the page again."""
+    """The trading page's dropdown bar: the backtest page's sixteen controls
+    (model mode's two dropdowns first) and Pair choice, its choices, the names
+    its menus list, and a form of its own that only asks for the page again."""
 
     @staticmethod
     def _page(settings: LiveSettings | None = None, query: str | None = None) -> _PageParser:
@@ -2574,7 +2604,7 @@ class TestTradingBar:
         [option] = [o for o in page.bar_select(key)["options"] if o["selected"]]
         return option["value"], option["text"]
 
-    def test_sixteen_controls_the_backtest_bar_s_own_in_its_order(self):
+    def test_the_backtest_bar_s_sixteen_controls_in_its_order_and_pair_choice(self):
         from kalshi_betting import dashboard
 
         page = self._page()
@@ -2582,12 +2612,15 @@ class TestTradingBar:
         # The backtest page's bar, read from its own source: its dropdowns'
         # labels in order, then its two menus' labels. Both bars have the
         # same sixteen controls in the same order and words, model mode's two
-        # first
+        # first. This bar alone has Pair choice, after "Skip if closing
+        # within": a backtest weighs every pair whatever live runs do
         source = inspect.getsource(dashboard._filter_bar_html)
         expected = re.findall(r"<label>([^<:]+): <select id=\"flt-", source)
         expected += [dashboard._MENU_CAT_LABEL, dashboard._MENU_TAG_LABEL]
         assert labels[:2] == [defaults_server._BAR_MODEL_ON_LABEL,
                               defaults_server._BAR_MODEL_LABEL]
+        assert labels.pop(labels.index("Skip if closing within") + 1) == "Pair choice"
+        assert "Pair choice" not in expected
         assert labels == expected == [
             "Model based trading", "Model", "Per-category k", "Spread band", "Tier floors", "k",
             "Size cap", "Skip if closing within", "Rebalance", "Min. price movement",
@@ -2598,7 +2631,7 @@ class TestTradingBar:
         assert [c.get("name") or c.get("id") for c in page.bar_controls
                 if c["tag"] == "select"] == [
             "tb-modelon", "tb-model", "category_k", "tb-band", "tier_floors", "k", "size_cap",
-            "buy_min_days_to_close", "rebalance", "min_price_move",
+            "buy_min_days_to_close", "pair_choice", "rebalance", "min_price_move",
             "rebalance_min_days_to_maturity", "rebalance_wait_days", "sell_at", "sell_min_days"]
         assert [c["id"] for c in page.bar_controls if c["tag"] == "select"
                 and "name" not in c] == ["tb-modelon", "tb-model", "tb-band"]
@@ -2774,6 +2807,40 @@ class TestTradingBar:
                 settings, _ = defaults_server._proposal(defaults_server._params(query),
                                                         saved)
                 assert settings.buy_min_days_to_close == other, (other, choose)
+
+    @pytest.mark.parametrize("choice", config.PAIR_CHOICES)
+    @pytest.mark.parametrize("base", [_FULL_BASE, _NARROW_BASE, _YES_BASE],
+                             ids=["full", "narrowed", "per-category-k"])
+    def test_pair_choice_offers_both_choices_in_the_table_s_words(self, base, choice):
+        # A dropdown of its own, never held or greyed, whatever the other settings
+        page = self._page(replace(base, pair_choice=choice))
+        select = page.bar_select("pair_choice")
+        assert [(o["value"], o["text"]) for o in select["options"]] == [
+            ("widest", "Widest gap"), ("expected", "Highest expected return")]
+        assert "disabled" not in select
+        assert self._chosen(page, "pair_choice") == (choice, page.cells["pair choice"][2])
+        assert [c for c in page.bar_controls if c.get("name") == "pair_choice"] == [select]
+
+    @pytest.mark.parametrize("choice", config.PAIR_CHOICES)
+    def test_a_choice_elsewhere_on_the_bar_keeps_the_pair_choice(self, choice):
+        # Every option of every other dropdown a person can change, and the
+        # menus ticked anew, asks for a page that keeps the proposal's choice,
+        # over either saved one: a choice not saved yet is never lost
+        page = self._page(query=defaults_server._settings_query(
+            replace(_FULL_BASE, pair_choice=choice)))
+        sent = [_bar_query(page, ticks={"exclude_category": [], "exclude_tag": []})]
+        for control in page.bar_controls:
+            key = control.get("name") or control.get("id")
+            if (control["tag"] == "select" and key != "pair_choice"
+                    and "disabled" not in control):
+                sent += [_bar_query(page, {key: option["value"]})
+                         for option in control["options"]]
+        assert len(sent) > 100
+        for query in sent:
+            for saved in config.PAIR_CHOICES:
+                settings, _ = defaults_server._proposal(
+                    defaults_server._params(query), replace(_FULL_BASE, pair_choice=saved))
+                assert settings.pair_choice == choice, (query, saved)
 
     def test_each_menu_says_its_ticks_wait_for_apply(self):
         # A tick turns the buttons off until Apply (the arming script): a grey
@@ -3204,6 +3271,8 @@ class TestBarRoundTrip:
                     else replace(base, sell_at=float(value)))
         if key == "buy_min_days_to_close":
             return replace(base, buy_min_days_to_close=None if off else int(value))
+        if key == "pair_choice":
+            return replace(base, pair_choice=value)
         assert key == "sell_min_days"
         return replace(base, sell_min_days=None if off else int(value))
 
@@ -3250,7 +3319,7 @@ class TestBarRoundTrip:
                           if o["selected"]]
         # Unchanged, the bar asks for exactly what it shows: nothing changes
         response = _get(app, "/confirm?" + _bar_query(page))
-        assert response.status == 200 and "0 of 15 settings change." in response.body
+        assert response.status == 200 and "0 of 16 settings change." in response.body
         tried = 0
         walked = []
         selects = [c for c in page.bar_controls if c["tag"] == "select"]
@@ -3276,12 +3345,12 @@ class TestBarRoundTrip:
                 assert [o["value"] for o in again.bar_select(key)["options"]
                         if o["selected"]] == [option["value"]], (key, option["value"])
                 tried += 1
-        # Every option of the fourteen dropdowns was tried (thirteen with model
+        # Every option of the fifteen dropdowns was tried (fourteen with model
         # mode off, when the Model menu cannot be changed), "Skip if closing
-        # within"'s, "Wait after a trade"'s, Per-category k's and Model based
-        # trading's too
-        assert len(walked) == (14 if base.model is not None else 13)
-        assert {"buy_min_days_to_close", "rebalance_wait_days", "category_k",
+        # within"'s, Pair choice's, "Wait after a trade"'s, Per-category k's
+        # and Model based trading's too
+        assert len(walked) == (15 if base.model is not None else 14)
+        assert {"buy_min_days_to_close", "pair_choice", "rebalance_wait_days", "category_k",
                 "tb-modelon"} <= set(walked)
         assert tried == sum(len(c["options"]) for c in selects if "disabled" not in c)
         # The dropdowns that offer more than one choice
@@ -3289,23 +3358,24 @@ class TestBarRoundTrip:
                 if len(c["options"]) > 1}
         models = {"tb-modelon": 2, "tb-model": len(pins)} if pins else {}
         if base.model is not None:
-            # k and every toggle model mode holds offer one; Size cap, the four
-            # rebalance dropdowns and the two model dropdowns stay free
+            # k and every toggle model mode holds offer one; Size cap, Pair
+            # choice, the four rebalance dropdowns and the two model dropdowns
+            # stay free
             assert base.rebalance
             assert many == {
                 **models,
                 "size_cap": len(defaults_server._bar_choices(config.DEFAULTS_SERVER_SIZE_CAPS,
                                                              base.size_cap)),
-                "rebalance": 2, "min_price_move": 1 + len(config.MIN_PRICE_MOVES),
+                "pair_choice": 2, "rebalance": 2, "min_price_move": 1 + len(config.MIN_PRICE_MOVES),
                 "rebalance_min_days_to_maturity": len(config.REBALANCE_MATURITY_DAYS),
                 "rebalance_wait_days": len(config.REBALANCE_WAIT_DAYS_CHOICES)}
         elif base.category_k is None:
             assert tried > (100 if base is _FULL_BASE else 80)
         else:
-            # Only Per-category k, Rebalance and Rebalance until offer more
-            # than one, beside the two model dropdowns when a model is offered
+            # Only Per-category k, Pair choice, Rebalance and Rebalance until
+            # offer more than one, beside the two model dropdowns when a model is offered
             assert many == {
-                **models, "category_k": 3 if table_file else 2, "rebalance": 2,
+                **models, "category_k": 3 if table_file else 2, "pair_choice": 2, "rebalance": 2,
                 "rebalance_min_days_to_maturity": len(config.REBALANCE_MATURITY_DAYS)}
 
     @pytest.mark.parametrize("table_file", [False, True], ids=["no-table-file", "a-table-file"])
@@ -3531,6 +3601,7 @@ _BAR_CONTROLS = [
     {"key": "k", "value": "0.85", "select": True},
     {"key": "size_cap", "value": "0.15", "select": True},
     {"key": "buy_min_days_to_close", "value": "7", "select": True},
+    {"key": "pair_choice", "value": "expected", "select": True},
     {"key": "rebalance", "value": "on", "select": True},
     {"key": "min_price_move", "value": "0.1", "select": True},
     {"key": "rebalance_min_days_to_maturity", "value": "7", "select": True},
@@ -3613,7 +3684,7 @@ class TestBarScript:
             ["snap", "sent"]])
         # It listens for each dropdown's change and the form's own submit, nothing else
         assert out["load"]["form"] == ["submit"]
-        assert out["load"]["selects"] == [["change"]] * 13
+        assert out["load"]["selects"] == [["change"]] * 14
         assert out["load"]["submitted"] == []
         [sent] = out["sent"]["submitted"]
         assert sent == {**self._START, "tb-band": "0.25|0.9", "spread_min": "0.25",
@@ -3673,7 +3744,7 @@ class TestBarScript:
 
     def test_a_page_without_the_bar_does_nothing(self, tmp_path):
         out = _run_bar_script(tmp_path, [["snap", "s"]], present=False)
-        assert out["s"]["form"] == [] and out["s"]["selects"] == [[]] * 13
+        assert out["s"]["form"] == [] and out["s"]["selects"] == [[]] * 14
         assert out["s"]["values"] == self._START
         assert out["s"]["ticked"] == self._TICKED
         assert out["s"]["inert"] is False
@@ -3778,11 +3849,12 @@ class TestBarScript:
         out = _run_bar_script(tmp_path, [
             ["set", "tb-modelon", "on"], ["change", "tb-modelon"], ["snap", "s"]])
         assert out["s"]["submitted"] == [self._MODEL_YES]
-        # k, the size cap and the rebalance dropdowns as shown, and no box unticked
-        assert {key: self._MODEL_YES[key] for key in (
-            "k", "size_cap", "rebalance", "min_price_move", "rebalance_min_days_to_maturity")} == {
-            key: self._START[key] for key in (
-                "k", "size_cap", "rebalance", "min_price_move", "rebalance_min_days_to_maturity")}
+        # k, the size cap, the pair choice and the rebalance dropdowns as shown,
+        # and no box unticked
+        free = ("k", "size_cap", "pair_choice", "rebalance", "min_price_move",
+                "rebalance_min_days_to_maturity")
+        assert {key: self._MODEL_YES[key] for key in free} == {
+            key: self._START[key] for key in free}
         assert out["s"]["ticked_at_submit"] == [self._TICKED]
         assert out["s"]["inert_at_submit"] == [True]
 
@@ -4829,7 +4901,7 @@ class TestOutdatedFile:
         assert page.cells["per-trade cap"][2] == "15%"
         assert page.cells["rebalance"][2] == "yes"
         assert page.cells["min price movement"][2] == "10c"
-        assert "15 of 15 settings change." in response.body
+        assert "16 of 16 settings change." in response.body
 
     def test_a_link_that_leaves_the_limit_out_keeps_the_old_file_s(self):
         # The old file's values in their new form carry no limit, so "maturity"
@@ -4869,7 +4941,7 @@ class TestOutdatedFile:
         # ... and every page reads it as the defaults in force
         assert _get(app, "/saved").status == 200
         home = _get(app, "/confirm")
-        assert home.status == 200 and "0 of 15 settings change." in home.body
+        assert home.status == 200 and "0 of 16 settings change." in home.body
         assert "saved before Rebalance" not in _get(app, "/").body
 
     def test_the_saved_page_refuses_with_the_notice_and_the_link(self):
@@ -5400,7 +5472,8 @@ class TestOutdatedFile:
 _UNLIKE_THE_CAP_ERA = LiveSettings(
     tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, size_cap=0.2,
     exclude_categories=("Sports",), exclude_tags=("Basketball",), rebalance=False,
-    rebalance_wait_days=2, sell_at=0.9, sell_min_days=5, buy_min_days_to_close=3)
+    rebalance_wait_days=2, sell_at=0.9, sell_min_days=5, buy_min_days_to_close=3,
+    pair_choice="expected")
 
 
 class TestSameTitleCapFile:
@@ -5494,12 +5567,13 @@ class TestSameTitleCapFile:
             "size_cap": ["0.1"], "rebalance": ["on"], "min_price_move": ["0.1"],
             "rebalance_min_days_to_maturity": ["7"], "rebalance_wait_days": ["7"],
             "sell_at": ["off"], "sell_min_days": ["off"], "buy_min_days_to_close": ["7"],
+            "pair_choice": ["widest"],
             "exclude_tag": ["Climate and Weather · Ski Resorts", "Entertainment · General"]}
         # It proposes exactly them, whatever is saved
         for saved in (None, _UNLIKE_THE_CAP_ERA, config.LIVE_DEFAULTS_SEED):
             assert defaults_server._proposal(params, saved) == (_SAME_TITLE_CAP_ERA_PROPOSAL, "")
 
-    def test_the_confirmation_page_shows_the_banner_and_fifteen_rows(self):
+    def test_the_confirmation_page_shows_the_banner_and_sixteen_rows(self):
         from .test_config import _SAME_TITLE_CAP_ERA_PROPOSAL
         _, link = self._write()
         response = _get(_app(), link)
@@ -5511,7 +5585,7 @@ class TestSameTitleCapFile:
         assert ("Live defaults in force: none — the saved file was saved before the same-title "
                 "cap was removed, and live runs refuse it until it is saved again") in response.body
         page = _parse(response.body)
-        assert list(page.rows) == LABELS and len(page.rows) == 15
+        assert list(page.rows) == LABELS and len(page.rows) == 16
         assert "same-title cap" not in page.rows
         # The file leaves "Skip if closing within" out, so it reads, and is
         # offered, as 7 days
@@ -5523,7 +5597,7 @@ class TestSameTitleCapFile:
             new for _, _, new, _ in config.live_settings_changes(None, _SAME_TITLE_CAP_ERA_PROPOSAL)]
         assert page.cells["exclude tags"][2] == (
             "Climate and Weather · Ski Resorts, Entertainment · General")
-        assert "15 of 15 settings change." in response.body
+        assert "16 of 16 settings change." in response.body
         # These settings warn of nothing, and the save sells nothing more
         assert config.live_rule_warnings(_SAME_TITLE_CAP_ERA_PROPOSAL) == []
         assert 'class="warn"' not in response.body
@@ -5598,7 +5672,7 @@ class TestSameTitleCapFile:
     def test_the_account_s_file_is_saved_again_in_one_confirm_and_runs_read_it(self, capsys):
         # End to end, from the file exactly as the account has it saved: every
         # live run refuses it; the home page (/) links to its values; that page
-        # shows them in fifteen rows; one Confirm and save writes them with no
+        # shows them in sixteen rows; one Confirm and save writes them with no
         # same-title cap; and live runs then read the new file
         from kalshi_betting import main
 
@@ -5624,7 +5698,7 @@ class TestSameTitleCapFile:
         assert self._BANNER in confirm.body
         page = _parse(confirm.body)
         assert list(page.rows) == LABELS and "same-title cap" not in page.rows
-        assert "15 of 15 settings change." in confirm.body
+        assert "16 of 16 settings change." in confirm.body
         # Confirm and save, through the page's own form
         posted = _post(app, _click(confirm.body, "confirm"))
         assert posted.status == 303 and posted.location == "/saved"
@@ -5986,7 +6060,7 @@ class TestPerCategoryKFile:
             assert html.escape(defaults_server._STALE_BANNER) in response.body
             assert (f"The per-category k table asked for (category_k {_NEW_TABLE.digest})"
                     in html.unescape(response.body))
-            assert "0 of 15 settings change." in response.body
+            assert "0 of 16 settings change." in response.body
             again = _parse(response.body)
             fields = {}
             for name, value in again.hidden:
@@ -6125,7 +6199,7 @@ class TestCategoryKLink:
             if name in defaults_server._FIELDS:
                 fields.setdefault(name, []).append(value)
         assert fields == defaults_server._params(defaults_server._home_query(saved, None))
-        assert "0 of 15 settings change." in response.body
+        assert "0 of 16 settings change." in response.body
         message = json.loads(page.body["data-dashboard-message"])
         assert message["query"] == defaults_server._home_query(saved, None)
         assert _get(app, "/confirm?" + message["query"]).status == 200
@@ -6504,7 +6578,7 @@ class TestModelLink:
         response = _get(_app(), "/confirm?" + _model_query())
         assert response.status == 200, response.body[:400]
         assert ("model", _PIN.digest) in _parse(response.body).hidden
-        assert "1 of 15 settings change." in response.body
+        assert "1 of 16 settings change." in response.body
 
     def test_the_saved_fingerprint_proposes_the_saved_pin_with_no_list(self):
         # The list does not name the saved pin (here there is no list at all):
@@ -6515,7 +6589,7 @@ class TestModelLink:
         assert defaults_server._proposal(defaults_server._params(query), saved) == (saved, "")
         response = _get(_app(), f"/confirm?{query}")
         assert response.status == 200, response.body[:400]
-        assert "0 of 15 settings change." in response.body
+        assert "0 of 16 settings change." in response.body
 
     @pytest.mark.parametrize("value", [
         "on", "Yes", "OFF", " off", "0", _PIN.digest.upper(), _PIN.digest[:63],
@@ -7368,8 +7442,8 @@ class TestModelMenus:
         assert note.startswith("Per-category k, Spread band, Tier floors, Skip if closing "
                                "within, Sell and Min. days to maturity are held while "
                                "model-based trading is on")
-        assert ("Size cap, Rebalance, Min. price movement, Rebalance until, Wait after a "
-                "trade and both Exclude menus stay as you pick them") in note
+        assert ("Size cap, Pair choice, Rebalance, Min. price movement, Rebalance until, "
+                "Wait after a trade and both Exclude menus stay as you pick them") in note
 
     def test_picking_yes_then_no_on_a_real_page_opens_each_page(self, tmp_path):
         # A page with model mode off, a 0.2-0.8 band, tier floors, a sell
@@ -8534,6 +8608,40 @@ class TestSave:
         assert "buy_min_days_to_close" in record["settings"]
         assert record["settings"]["buy_min_days_to_close"] == days
 
+    @pytest.mark.parametrize("button, dry_run", [("confirm-dry-run", True),
+                                                 ("confirm-trade", False),
+                                                 ("confirm", False)])
+    @pytest.mark.parametrize("saved, chosen", [("widest", "expected"), ("expected", "widest")])
+    def test_a_pair_choice_made_on_the_bar_reaches_each_button(self, button, dry_run, saved,
+                                                              chosen):
+        # The choice made on the Trading tab's dropdown, sent as the bar's form
+        # sends it, then one of the page's three buttons: the confirm page shows
+        # it as the one change, a run is told it in words, and only the two
+        # Confirm buttons save it
+        base = replace(_BASE_SETTINGS, pair_choice=saved)
+        _save(base)
+        starter = _Starter()
+        app = _app(start_process=starter)
+        page = _parse(_get(app, "/confirm").body)
+        response = _get(app, "/confirm?" + _bar_query(page, {"pair_choice": chosen}))
+        assert response.status == 200, response.body[:400]
+        rows = _parse(response.body).rows
+        assert [label for label, css in rows.items() if css == "changed"] == ["pair choice"]
+        posted = _post(app, _click(response.body, button))
+        wanted = replace(base, pair_choice=chosen)
+        if button == "confirm":
+            assert posted.status == 303 and posted.location == "/saved", posted.body[:400]
+            assert starter.calls == []
+        else:
+            _run_id(posted)
+            [(argv, _)] = starter.calls
+            assert ("--dry-run" in argv) is dry_run
+            assert argv.count(f"--pair-choice={chosen}") == 1
+            assert [a for a in argv if a.startswith("--pair-choice")] == [
+                f"--pair-choice={chosen}"]
+            assert argv[5:argv.index("--result-file")] == config.live_settings_argv(wanted)
+        assert config.read_saved_live_defaults() == (base if dry_run else wanted)
+
     def test_it_overwrites_the_defaults_in_force(self):
         _save(LiveSettings(tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75,
                            size_cap=0.2))
@@ -8828,7 +8936,9 @@ class TestSeed:
                                 "spread_max", "k",
                                 "size_cap", "rebalance", "min_price_move",
                                 "rebalance_min_days_to_maturity", "rebalance_wait_days",
-                                "sell_at", "sell_min_days", "buy_min_days_to_close", "source"]
+                                "sell_at", "sell_min_days", "buy_min_days_to_close",
+                                "pair_choice", "source"]
+        assert params["pair_choice"] == ["widest"]
         assert params["category_k"] == ["off"] and config.LIVE_DEFAULTS_SEED.category_k is None
         assert defaults_server._proposal(params, None) == (
             config.LIVE_DEFAULTS_SEED, config.LIVE_DEFAULTS_SEED_SOURCE)
@@ -8851,7 +8961,7 @@ class TestSeed:
         page = _parse(response.body)
         assert [label for label, css in page.rows.items() if css == "changed"] == [row]
         assert page.cells[row][1:3] == cells
-        assert "1 of 15 settings change." in response.body
+        assert "1 of 16 settings change." in response.body
 
     def test_the_seed_page_proposes_the_seed_s_rebalance_until(self):
         # Over saved defaults that stop short of maturity, the seed link changes
@@ -8866,7 +8976,7 @@ class TestSeed:
             assert [label for label, css in page.rows.items() if css == "changed"] == [
                 "rebalance until"]
             assert page.cells["rebalance until"][1:3] == ["7 days before maturity", "maturity"]
-            assert "1 of 15 settings change." in response.body
+            assert "1 of 16 settings change." in response.body
             assert defaults_server._proposal(
                 defaults_server._params(query), config.read_saved_live_defaults()) == (
                 config.LIVE_DEFAULTS_SEED, config.LIVE_DEFAULTS_SEED_SOURCE)
@@ -8915,7 +9025,7 @@ class TestSeed:
         page = _parse(response.body)
         assert [label for label, css in page.rows.items() if css == "changed"] == [
             "sell at", "min days to maturity"]
-        assert "2 of 15 settings change." in response.body
+        assert "2 of 16 settings change." in response.body
 
     def test_a_seed_link_that_leaves_selling_out_still_proposes_the_seed(self):
         # A seed link from before selling existed (no sell fields), opened over
@@ -8988,7 +9098,7 @@ class TestHelpers:
     def test_the_fields_hold_the_limit_once_and_in_the_queries_order(self):
         assert defaults_server._FIELDS.count("rebalance_min_days_to_maturity") == 1
         assert "rebalance_min_days_to_maturity" not in defaults_server._REPEATABLE
-        assert len(defaults_server._FIELDS) == 17
+        assert len(defaults_server._FIELDS) == 18
         # Per-category k first, as its menu comes first in the dropdown bar,
         # then model mode, the other choice of what prices a pair; each given
         # once, and never one of the five fields a link must carry
@@ -8996,10 +9106,10 @@ class TestHelpers:
         for name in ("category_k", "model"):
             assert defaults_server._FIELDS.count(name) == 1
             assert name not in defaults_server._REPEATABLE + defaults_server._REQUIRED
-        # The field limit: the fifteen fields given once, the six the form
+        # The field limit: the sixteen fields given once, the six the form
         # adds (the model file name among them) and one to spare, plus the
         # most names of each list
-        assert defaults_server._MAX_FIELDS == 22 + 2 * config.DEFAULTS_SERVER_MAX_FILTER_NAMES
+        assert defaults_server._MAX_FIELDS == 23 + 2 * config.DEFAULTS_SERVER_MAX_FILTER_NAMES
         names = list(defaults_server._params(defaults_server._settings_query(
             replace(config.LIVE_DEFAULTS_SEED, exclude_categories=("A",), exclude_tags=("B",)),
             source=config.LIVE_DEFAULTS_SEED_SOURCE)))
@@ -9007,11 +9117,11 @@ class TestHelpers:
 
     def test_the_same_title_cap_is_a_retired_field_and_no_proposal_field(self):
         # A link may not set it (it is refused), and no page or run names it:
-        # the fifteen toggles are LiveSettings' own, the cap no longer among them
+        # the sixteen toggles are LiveSettings' own, the cap no longer among them
         assert "same_title_size_cap" not in defaults_server._FIELDS
         assert defaults_server._RETIRED_FIELDS[-1] == "same_title_size_cap"
         assert "same_title_size_cap" not in config.LIVE_TOGGLE_FIELDS
-        assert len(config.LIVE_TOGGLE_FIELDS) == 15
+        assert len(config.LIVE_TOGGLE_FIELDS) == 16
         # The notice reads the Rebalance retirement from config's one list
         assert defaults_server._REBALANCE_RETIREMENTS == config._RETIREMENTS[0][0] == (
             "add_to_held_pairs", "trim_to_kelly", "trim_min_rise")
@@ -9317,7 +9427,7 @@ class TestRenderStates:
         self._state(app, state, monkeypatch)
         response = _get(app, "/confirm")
         assert response.status == 200
-        assert "0 of 15 settings change." in response.body
+        assert "0 of 16 settings change." in response.body
         page = self._check(response.body, _CONFIRM_LABELS, defaults_server._CONFIRM_ACTIONS)
         ids = [b.get("id") for b in page.buttons]
         assert (ids[0] == "confirm-dry-run") is (state != "own")

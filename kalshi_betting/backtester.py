@@ -169,7 +169,8 @@ Dependencies:
     rule's report that dashboard._live_rule_html shares with this module's
     log line — _live_rule_view with its _LIVE_RULE_PRIMARY and
     _LIVE_RULE_NOT_SIMULATED verdicts, _live_rule_ladder_note,
-    _live_filter_text, _live_sizing_note, _live_rebalance_note, _live_sell_note,
+    _live_filter_text, _live_sizing_note, _live_pair_choice_note,
+    _live_rebalance_note, _live_sell_note,
     _LIVE_RULE_LABEL and _LIVE_RULE_NONE; an
     IntervalCalibration carries the CalibrationObservations its pooled row
     was reduced from, so a report can regroup that population through
@@ -606,6 +607,8 @@ from .config import (
     MODEL_OUTCOMES,
     MODEL_ROW_SETS,
     MODEL_SEED,
+    PAIR_CHOICE_EXPECTED,
+    PAIR_CHOICE_LABELS,
     PAIR_DATA_PREFILTER_TAG,
     PAIR_DATA_START_DATE,
     PRICE_EPSILON,
@@ -7058,6 +7061,10 @@ class BacktestSweep:
             (the Models tab's replays read the saved settings themselves).
             A plain default, so a
             hand-built sweep may leave it out.
+        live_pair_choice (str | None): Their "Pair choice", one of
+            config.PAIR_CHOICES; None when not recorded. Reporting only:
+            this run weighed every pair of a question and ranked them by
+            rank_by, whatever live runs do.
         models (ModelResults | None): The Models tab's results: each trained
             kind of model and the saved live defaults replayed from each
             tested month to the last day of data, and their forecast scores
@@ -7144,6 +7151,8 @@ class BacktestSweep:
     # The saved live defaults' model pin as (kind, file, digest) (None: off or
     # not recorded)
     live_model: tuple[str, str, str] | None = None
+    # The saved live defaults' "Pair choice" (None: not recorded)
+    live_pair_choice: str | None = None
     # The Models tab's results (None: no training run handed in)
     models: ModelResults | None = None
     # What every simulation ranked each day's candidates by (None: not recorded)
@@ -14998,7 +15007,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
     """
     Name the BacktestSweep keywords that record the saved live defaults.
 
-    Both production BacktestSweep constructions spread this, so the sixteen
+    Both production BacktestSweep constructions spread this, so the seventeen
     fields (one per live toggle, and where the defaults were read) are
     recorded together from one read or not at all. The model pin
     (live_model) is recorded as a plain (kind, file, digest) tuple, so the
@@ -15008,7 +15017,7 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
         live (LiveSettings | None): _live_settings_for_report()'s result.
 
     Returns:
-        dict: The sixteen live_* keywords from live; {} when live is None.
+        dict: The seventeen live_* keywords from live; {} when live is None.
     """
     if live is None:
         return {}
@@ -15023,7 +15032,8 @@ def _live_rule_fields(live: LiveSettings | None) -> dict:
             "live_buy_min_days_to_close": live.buy_min_days_to_close,
             "live_category_k": live.category_k,
             "live_model": (None if live.model is None
-                           else (live.model.kind, live.model.file, live.model.digest))}
+                           else (live.model.kind, live.model.file, live.model.digest)),
+            "live_pair_choice": live.pair_choice}
 
 
 # The label a recorded live rule is named with, in the log line and page header
@@ -15093,6 +15103,33 @@ def _live_sizing_note(sweep: BacktestSweep) -> str:
 
     return (f"; the live defaults size at {sizing(*live)}, where this run's primary sized "
             f"at {sizing(*run)}")
+
+
+def _live_pair_choice_note(sweep: BacktestSweep) -> str:
+    """
+    Say how the saved live defaults choose pairs, when that is not how this run ranked them.
+
+    A backtest always weighs every tradeable pair of a question and buys in
+    order of its own ranking (rank_by). A live run at the "Highest expected
+    return" pair choice does the same with the expected-return ranking; at
+    "Widest gap" it prices only each question's widest pair, so its trades
+    can differ from this run's at the same prices. _live_rule_line and
+    dashboard._live_rule_html add it to the live-rule line.
+
+    Args:
+        sweep (BacktestSweep): The run's sweep.
+
+    Returns:
+        str: "; the live defaults choose pairs by widest gap, where this run
+            ranked every pair by highest expected return", or "" when the two
+            agree or either is not recorded.
+    """
+    choice, ranking = sweep.live_pair_choice, sweep.rank_by
+    if (choice is None or ranking is None
+            or (choice == PAIR_CHOICE_EXPECTED and ranking == RANK_BY_EXPECTED)):
+        return ""
+    return (f"; the live defaults choose pairs by {PAIR_CHOICE_LABELS[choice].lower()}, where "
+            f"this run ranked every pair by {RANK_BY_LABELS[ranking]}")
 
 
 def _live_rebalance_note(sweep: BacktestSweep) -> str:
@@ -15279,7 +15316,8 @@ def _live_rule_line(sweep: BacktestSweep) -> str:
     own Live rule line names the boxes), [; <ladder note>] when the run's
     ladder switch departs from config.py's, _live_sizing_note when the saved
     defaults size differently from this run's primary (always when they hold
-    a per-category k table, which it names), then
+    a per-category k table, which it names), _live_pair_choice_note when
+    they choose pairs otherwise than this run ranked them, then
     _live_rebalance_note and _live_sell_note when they rebalance held pairs
     or sell. A rule this run did not simulate has no filter-bar clause or
     ladder note.
@@ -15301,7 +15339,8 @@ def _live_rule_line(sweep: BacktestSweep) -> str:
         rule += f"; category/tag filter ({_live_filter_text(excluded, tags)})"
     if view.where == _LIVE_RULE_NOT_SIMULATED:
         return (f"{prefix}{rule} — not simulated by this run{_live_sizing_note(sweep)}"
-                f"{_live_rebalance_note(sweep)}{_live_sell_note(sweep)}")
+                f"{_live_pair_choice_note(sweep)}{_live_rebalance_note(sweep)}"
+                f"{_live_sell_note(sweep)}")
     # Tier floors off at a band no tier binds at: the tier-on cell holds it
     never_binds = ("" if sweep.live_tier_floors or not view.tier_floors else
                    " (no tier floor binds at this band, so off and on are one rule)")
@@ -15327,7 +15366,8 @@ def _live_rule_line(sweep: BacktestSweep) -> str:
                  "its Exclude tags menu ticks the tags the filter leaves out (the page's "
                  "Live rule line names them)")
     return (f"{prefix}{rule} — {tail}{_live_rule_ladder_note(sweep)}"
-            f"{_live_sizing_note(sweep)}{_live_rebalance_note(sweep)}{_live_sell_note(sweep)}")
+            f"{_live_sizing_note(sweep)}{_live_pair_choice_note(sweep)}"
+            f"{_live_rebalance_note(sweep)}{_live_sell_note(sweep)}")
 
 
 def _tier_floors_bind(band: tuple[float, float]) -> bool:
@@ -22488,7 +22528,7 @@ def _sweep_from_candidates(
             (carried from candidates), config_same_event_ladders (the
             configured switch, read beside same_event_ladders's
             resolution), tier_off_scenarios, tier_off_calibrations_by_band,
-            cap_sweep, tier_off_cap_sweep, the sixteen
+            cap_sweep, tier_off_cap_sweep, the seventeen
             live_* fields, entry_checkpoint, sell_sweep, depth_model,
             rebalance_sweep, the run's settings (scheduled_close,
             stale_quote_max_age, max_volume_share, buy_min_days_to_close,
