@@ -948,6 +948,7 @@ def _write_state(tmp_path, **fields):
         "started_at": None,
         "finished_at": None,
         "exit_code": None,
+        "retries": 0,
     }
     payload.update(fields)
     path.write_text(json.dumps(payload))
@@ -1036,23 +1037,6 @@ class TestCatchUp:
 
         mock_run_job.assert_not_called()
 
-    def test_blind_run_state_without_retries_key_counts_as_zero(self, tmp_path):
-        # A state file written before TS-01 has no "retries" key. DR-24's new
-        # _load_state validation only fires on a key that is PRESENT and
-        # non-int, so an absent one is still untouched and must load and
-        # read as attempt 0.
-        now = datetime(2026, 9, 2, 10, 0)
-        current_slot = scheduler._most_recent_slot(now)
-        _write_state(
-            tmp_path, last_slot=current_slot.isoformat(),
-            exit_code=EXIT_NO_TRADEABLE_SHARDS,
-        )
-
-        with patch("kalshi_betting.scheduler.run_job") as mock_run_job:
-            scheduler._maybe_catch_up(now=now)
-
-        mock_run_job.assert_called_once_with(retries=1)
-
     def test_stale_slot_catch_up_starts_at_zero_retries(self, tmp_path):
         # A never-attempted slot is a fresh first run, not a retry — its count
         # must not inherit anything from the previous slot's record.
@@ -1099,8 +1083,7 @@ class TestCatchUp:
         # DR-24: a hand-edited state file with a string "retries" used to make
         # _maybe_catch_up's `retries < SCHEDULER_BLIND_MAX_RETRIES` comparison
         # raise TypeError. _load_state now degrades it to 0 (with a WARNING)
-        # before _maybe_catch_up ever sees it, so the blind slot is retried
-        # exactly as it would be for a freshly-absent "retries" key.
+        # before _maybe_catch_up ever sees it, so the blind slot is retried.
         now = datetime(2026, 9, 2, 10, 0)
         current_slot = scheduler._most_recent_slot(now)
         _write_state(
@@ -1117,15 +1100,22 @@ class TestCatchUp:
             "non-integer retries" in r.getMessage() for r in caplog.records
         )
 
-    def test_null_retries_warns_and_is_read_as_zero(self, tmp_path, caplog):
-        # Same as above for a JSON null (Python None) rather than a string —
-        # the other shape a hand-edited or partially-written field can take.
+    @pytest.mark.parametrize("missing", [False, True], ids=["null", "missing"])
+    def test_null_or_missing_retries_warns_and_is_read_as_zero(self, tmp_path, caplog, missing):
+        # Same as above for a JSON null (Python None) rather than a string, and
+        # for a file edited by hand that lost the key: the startup check must
+        # not raise over either.
         now = datetime(2026, 9, 2, 10, 0)
         current_slot = scheduler._most_recent_slot(now)
         _write_state(
             tmp_path, last_slot=current_slot.isoformat(),
             exit_code=EXIT_NO_TRADEABLE_SHARDS, retries=None,
         )
+        if missing:
+            path = tmp_path / "scheduler_state.json"
+            state = json.loads(path.read_text())
+            del state["retries"]
+            path.write_text(json.dumps(state))
 
         with patch("kalshi_betting.scheduler.run_job") as mock_run_job, \
              caplog.at_level(logging.WARNING):
