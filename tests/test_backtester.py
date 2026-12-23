@@ -13307,14 +13307,13 @@ class TestLiveRuleLine:
 
     def test_a_file_an_older_version_saved_is_refused_and_records_none(self, monkeypatch,
                                                                          caplog):
-        # A file an older version saved (LiveDefaultsOutdated, a LiveDefaultsError)
-        # is a refused file here too: its values are never read in their new form,
-        # so the report records no live rule
+        # A file an older version saved is a refused file here too: none of its
+        # values is read, so the report records no live rule
         from kalshi_betting import config
 
         from .test_config import _OLD_VERSION_BYTES
         config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES)
-        with pytest.raises(config.LiveDefaultsOutdated):
+        with pytest.raises(config.LiveDefaultsError):
             config.read_saved_live_defaults()
         res = self._infeasible(monkeypatch, caplog)
         assert all(getattr(res, name) is None for name in self._LIVE_FIELDS)

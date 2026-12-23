@@ -3560,21 +3560,6 @@ class TestLiveSettingsOrigin:
         assert config.REBALANCE_WAIT_DAYS_DEFAULT == 7
         assert config.REBALANCE_WAIT_DAYS_CHOICES == (1, 2, 3, 7)
         assert set(config._UNSAVED_TOGGLE_VALUES) <= set(config._OPTIONAL_TOGGLES)
-        # The settings an older version saved in their place (or, for the
-        # same-title cap, beside them, which nothing replaced), refused when read
-        assert config._RETIRED_TOGGLES == ("add_to_held_pairs", "trim_to_kelly",
-                                           "trim_min_rise", "categories", "tags",
-                                           "same_title_size_cap")
-        # Each retirement names what replaced it, or None; the Rebalance one first
-        assert config._RETIREMENTS == (
-            (("add_to_held_pairs", "trim_to_kelly", "trim_min_rise"),
-             "rebalance and min_price_move"),
-            (("categories",), "exclude_categories"),
-            (("tags",), "exclude_tags"),
-            (("same_title_size_cap",), None),
-        )
-        assert [name for names, _ in config._RETIREMENTS for name in names] == list(
-            config._RETIRED_TOGGLES)
         assert [f.name for f in dataclasses.fields(LiveSettings)] == [
             *config.LIVE_TOGGLE_FIELDS, "origin"]
 
@@ -3648,28 +3633,7 @@ def _with_toggles(**changes) -> dict:
     return record
 
 
-def _older_toggles(**changes) -> dict:
-    """
-    Build _with_toggles() as an older version saved it: with a same-title cap.
-
-    Every older version required same_title_size_cap (an extra per-trade cap
-    on same-title pairs, which this version no longer has), so every file one
-    of them saved holds one beside its other settings: here 20%, on the 5%
-    grid those versions required. A file this version saves holds none
-    (_valid_record), and a file holding another retired setting without the
-    cap has no reading (TestSameTitleCapRetirement).
-
-    Args:
-        **changes: Toggles to replace; a value of _DROP removes the toggle,
-            the cap included.
-
-    Returns:
-        dict: The record, ready for json.dumps.
-    """
-    return _with_toggles(**{"same_title_size_cap": 0.2, **changes})
-
-
-# Marks a key _valid_record, _with_toggles or _older_toggles should remove
+# Marks a key _valid_record or _with_toggles should remove
 _DROP = object()
 
 # LIVE_DEFAULTS_SEED with rebalancing off (no selling either, and "Skip if
@@ -4141,10 +4105,11 @@ class TestSavedLiveDefaults:
         ("an extra toggle", _text(_with_toggles(origin="config.py"))),
         ("an extra toggle beside the later one",
          _text(_with_toggles(rebalance=True, sell_held_pairs=True))),
-        # A setting an older version saved: refused until saved again
-        ("an older version's adding switch", _text(_older_toggles(add_to_held_pairs=True))),
+        # Settings an older version saved, which this one does not have
+        ("an older version's adding switch", _text(_with_toggles(add_to_held_pairs=True))),
         ("an older version's trim settings",
-         _text(_older_toggles(trim_to_kelly=True, trim_min_rise=0.1))),
+         _text(_with_toggles(trim_to_kelly=True, trim_min_rise=0.1))),
+        ("an older version's same-title cap", _text(_with_toggles(same_title_size_cap=0.2))),
         # Values
         # LiveSettings alone would read these two as the band (0.0, 1.0): only the
         # reader's own spread_band rule refuses them
@@ -4304,8 +4269,8 @@ class TestSavedLiveDefaults:
              "rebalance_min_days_to_maturity must be 0, 1 or 7, got 1.0"),
             (_text(_with_toggles(rebalance_min_days_to_maturity=7)),
              "rebalance_min_days_to_maturity needs rebalance on"),
-            (_text(_older_toggles(add_to_held_pairs=True)),
-             "which rebalance and min_price_move replaced"),
+            (_text(_with_toggles(add_to_held_pairs=True)),
+             "it holds 'add_to_held_pairs', which this version does not have"),
         ]:
             path.write_bytes(data)
             with pytest.raises(config.LiveDefaultsError, match=re.escape(words)):
@@ -4416,8 +4381,10 @@ class TestLiveDefaults:
         assert config.live_defaults() == _SEED_REBALANCE_OFF
 
 
-# A file the previous version's writer wrote, in its exact layout: adding to
-# held pairs on, the Kelly trim on with a 10c minimum price rise
+# A file an older version of the bot wrote, in its exact layout, with six
+# settings this version does not have. Other test files import it, and
+# _SAME_TITLE_CAP_ERA_BYTES below, from here (inside a test, so this module
+# loads only when one runs)
 _OLD_VERSION_BYTES = (
     b'{\n'
     b'  "format": "live-defaults-v1",\n'
@@ -5264,7 +5231,6 @@ class TestPerCategoryKSavedFile:
             config.read_saved_live_defaults()
         assert str(err.value).startswith(f"{path}: ")
         assert '"category_k": ' in str(err.value)
-        assert not isinstance(err.value, config.LiveDefaultsOutdated)
 
     def test_a_table_beside_other_values_is_refused(self):
         # _valid_record's band 0-0.5, and its missing "Skip if closing within" (7 days)
@@ -5364,22 +5330,6 @@ class TestPerCategoryKSavedFile:
             with pytest.raises(config.LiveDefaultsError, match="refused by the one check"):
                 check(config.LIVE_DEFAULTS_SEED, source="")
         assert _only(config.LIVE_DEFAULTS_FILE.parent) == []
-
-
-def _outdated(data: bytes) -> config.LiveDefaultsOutdated:
-    """
-    Write data as the saved file and return the refusal its read raises.
-
-    Args:
-        data (bytes): The file's bytes.
-
-    Returns:
-        config.LiveDefaultsOutdated: What read_saved_live_defaults raised.
-    """
-    config.LIVE_DEFAULTS_FILE.write_bytes(data)
-    with pytest.raises(config.LiveDefaultsOutdated) as err:
-        config.read_saved_live_defaults()
-    return err.value
 
 
 class TestModelPin:
@@ -5769,16 +5719,6 @@ class TestPairChoiceToggle:
         with pytest.raises(config.LiveDefaultsError, match="pair_choice"):
             config.read_saved_live_defaults()
 
-    @pytest.mark.parametrize("choice", ["widest", "expected"])
-    def test_an_outdated_file_with_a_choice_gets_no_proposal(self, choice):
-        # No version that saved a retired setting had a pair choice, so the
-        # file says two things at once
-        err = _outdated(_text(_older_toggles(
-            add_to_held_pairs=True, trim_to_kelly=True, pair_choice=choice)))
-        assert err.proposal is None
-        assert ("it also holds pair_choice, which no version saved beside add_to_held_pairs, "
-                "trim_to_kelly, same_title_size_cap") in str(err)
-
     @pytest.mark.parametrize("held", ["category_k", "model"])
     def test_a_table_and_a_model_hold_neither_choice(self, held):
         # Per-category k and model mode leave the pair choice free: both save
@@ -5855,7 +5795,6 @@ class TestModelModeSavedFile:
             config.read_saved_live_defaults()
         assert str(err.value).startswith(f"{path}: ")
         assert '"model": ' in str(err.value)
-        assert not isinstance(err.value, config.LiveDefaultsOutdated)
 
     def test_a_pin_beside_other_values_is_refused(self):
         # _valid_record's band 0-0.5, and its missing "Skip if closing within" (7 days)
@@ -5866,386 +5805,13 @@ class TestModelModeSavedFile:
             config.read_saved_live_defaults()
 
 
-class TestOutdatedSavedFile:
-    """A saved file holding a setting an older version saved (add_to_held_pairs,
-    trim_to_kelly, trim_min_rise) is refused as LiveDefaultsOutdated, so no run
-    trades it, and carries what it reads as now (rebalance on only when both
-    old switches were on, the old minimum then) for the defaults server to
-    offer. Each file here holds a same-title cap too, as every file an older
-    version saved does (_older_toggles), so its message names that retirement
-    as well. Each test writes to its own path (conftest's _isolate_live_defaults)."""
-
-    def test_the_old_file_is_refused_and_carries_its_new_form(self):
-        # The previous writer's own bytes: both switches on, a 10c minimum
-        err = _outdated(_OLD_VERSION_BYTES)
-        assert isinstance(err, config.LiveDefaultsError)
-        assert not isinstance(err, config.LiveDefaultsMissing)
-        # The previous writer's file holds categories and tags too (null: any
-        # category, any tag), which exclude_categories and exclude_tags replaced,
-        # and a same-title cap, which nothing replaced: all four are named
-        assert str(err) == (
-            f'{config.LIVE_DEFAULTS_FILE}: "settings" holds add_to_held_pairs, trim_to_kelly '
-            "and trim_min_rise, which rebalance and min_price_move replaced, and categories, "
-            "which exclude_categories replaced, and tags, which exclude_tags replaced, and "
-            "same_title_size_cap, which is no longer used (the bot trades time-series pairs "
-            "only): save the live defaults again (start ./start_dashboard.sh; its pages offer "
-            "them as rebalance yes, min price movement 10c, no category excluded, no tag "
-            "excluded, no same-title cap)")
-        assert err.retired == ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise",
-                               "categories", "tags", "same_title_size_cap")
-        # Every other setting as saved, and no same-title cap; "Skip if
-        # closing within", which no older version saved, reads as 7 days, as
-        # in any saved file that leaves it out. The origin names the file as a
-        # read would
-        assert err.proposal == LiveSettings(tier_floors=False, spread_band=(0.0, 0.8),
-                                            interval_discount=0.7, size_cap=0.15,
-                                            rebalance=True, min_price_move=0.10,
-                                            buy_min_days_to_close=7)
-        assert err.proposal.origin == (
-            "live_defaults.json, saved 2026-10-11T18:22:05Z from backtest dashboard for "
-            "2025-10-11 to 2026-10-11")
-
-    def test_live_defaults_refuses_it_too(self):
-        # The read every live run makes: refused, never the proposal
-        config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES)
-        with pytest.raises(config.LiveDefaultsOutdated) as err:
-            config.live_defaults()
-        assert err.value.proposal.rebalance is True
-
-    @pytest.mark.parametrize("old", [
-        {"add_to_held_pairs": True},
-        {"add_to_held_pairs": True, "trim_to_kelly": False},
-        {"trim_to_kelly": True},
-        {"trim_to_kelly": True, "trim_min_rise": 0.1},
-        {"add_to_held_pairs": False, "trim_to_kelly": True, "trim_min_rise": 0.25},
-        {"add_to_held_pairs": False},
-        {"trim_to_kelly": False, "trim_min_rise": None},
-    ])
-    def test_only_one_old_switch_on_proposes_rebalancing_off(self, old):
-        # Rebalance does both together, so one old switch alone is not it, and
-        # the old minimum goes with it
-        err = _outdated(_text(_older_toggles(**old)))
-        assert err.proposal == _SEED_REBALANCE_OFF
-        assert err.proposal.min_price_move is None
-        assert str(err).endswith("offer them as rebalance no, no same-title cap)")
-
-    @pytest.mark.parametrize("label, old, reason", [
-        ("a cap off the grid", {"add_to_held_pairs": True, "size_cap": 0.07},
-         "size_cap must be a multiple of 5%"),
-        ("a missing setting", {"add_to_held_pairs": True, "exclude_tags": _DROP},
-         '"settings" must hold exactly'),
-        ("an unknown setting", {"add_to_held_pairs": True, "sell_held_pairs": True},
-         '"settings" must hold exactly'),
-        ("a band of booleans", {"add_to_held_pairs": True, "spread_band": [False, True]},
-         '"spread_band" must be [floor, ceiling]'),
-        ("an old switch as 1", {"add_to_held_pairs": 1}, '"add_to_held_pairs" must be true'),
-        ("an old switch as null", {"trim_to_kelly": None}, '"trim_to_kelly" must be true'),
-        ("an old minimum off the grid", {"trim_to_kelly": True, "trim_min_rise": 0.07},
-         "trim_min_rise must be a multiple of 5c"),
-        ("an old minimum of true", {"trim_to_kelly": True, "trim_min_rise": True},
-         '"trim_min_rise" must be a number or null'),
-        ("an old minimum with trimming off",
-         {"add_to_held_pairs": True, "trim_to_kelly": False, "trim_min_rise": 0.1},
-         '"trim_min_rise" needs trim_to_kelly on'),
-        ("old and new names together", {"add_to_held_pairs": True, "rebalance": True},
-         "it also holds rebalance, min_price_move, rebalance_min_days_to_maturity or "
-         "rebalance_wait_days"),
-        ("an old switch beside a minimum move", {"trim_to_kelly": True, "min_price_move": 0.1},
-         "it also holds rebalance, min_price_move, rebalance_min_days_to_maturity or "
-         "rebalance_wait_days"),
-        ("an old switch beside the days to maturity",
-         {"add_to_held_pairs": True, "trim_to_kelly": True,
-          "rebalance_min_days_to_maturity": 7},
-         "it also holds rebalance, min_price_move, rebalance_min_days_to_maturity or "
-         "rebalance_wait_days"),
-        ("an old switch beside the wait after a trade",
-         {"add_to_held_pairs": True, "rebalance_wait_days": 2},
-         "it also holds rebalance, min_price_move, rebalance_min_days_to_maturity or "
-         "rebalance_wait_days"),
-    ])
-    def test_a_broken_setting_beside_an_old_one_leaves_no_proposal(self, label, old, reason):
-        # Still refused as outdated, but with nothing to offer: the message says
-        # why and names the other ways to save
-        err = _outdated(_text(_older_toggles(**old)))
-        assert err.proposal is None, label
-        message = str(err)
-        assert "and its other settings are refused too (" in message, label
-        assert reason in message, (label, message)
-        assert "offer them" not in message
-        assert message.endswith("save new ones in its Trading tab, which offers the seed "
-                                "values)")
-
-
-class TestCategoriesRetirement:
-    """A saved file holding "categories" (a list of categories to trade, which
-    exclude_categories replaced) is refused as LiveDefaultsOutdated. A null
-    value (any category) reads exactly as no category excluded; a list of
-    names has no exact reading (which categories it leaves out depends on
-    every category Kalshi lists), so its proposal excludes none too, and
-    old_categories names the list, so every page that offers the proposal
-    can say it widens live trading."""
-
-    @staticmethod
-    def _current_era(**changes) -> bytes:
-        """A file of the era before exclude_categories: categories in place of
-        exclude_categories, with rebalance and selling saved, and the
-        same-title cap every file of that era held (_older_toggles)."""
-        record = _older_toggles(rebalance=True, min_price_move=0.1, sell_at=0.9,
-                                sell_min_days=2, **changes)
-        settings = record["settings"]
-        settings["categories"] = settings.pop("exclude_categories")
-        # That version's tags were tags to trade, under the old key
-        settings["tags"] = settings.pop("exclude_tags")
-        return _text(record)
-
-    @pytest.mark.parametrize("names", [["Sports"], ["Economics", " Politics "]])
-    def test_a_list_of_names_proposes_no_exclusion_and_names_the_old_list(self, names):
-        # A list of categories to trade has no exact reading as categories to
-        # exclude: the proposal is the file's other settings with nothing
-        # excluded, and old_categories says it widens live trading
-        err = _outdated(self._current_era(exclude_tags=None).replace(
-            b'"categories": null', b'"categories": ' + json.dumps(names).encode()))
-        old = tuple(name.strip() for name in names)
-        assert err.old_categories == old
-        assert err.proposal == dataclasses.replace(
-            config.LIVE_DEFAULTS_SEED, min_price_move=0.1, sell_at=0.9, sell_min_days=2,
-            exclude_categories=None)
-        assert str(err) == (
-            f'{config.LIVE_DEFAULTS_FILE}: "settings" holds categories, which '
-            "exclude_categories replaced, and tags, which exclude_tags replaced, and "
-            "same_title_size_cap, which is no longer used (the bot trades time-series pairs "
-            f"only): these defaults traded only {', '.join(repr(name) for name in old)}, and "
-            "this version saves what NOT to trade instead. Saved again as offered (no "
-            "category excluded, no tag excluded, no same-title cap), they trade everything: "
-            "exclude each category not to trade before saving (in the dashboard's Trading "
-            "tab: start ./start_dashboard.sh)")
-
-    @pytest.mark.parametrize("value", [
-        b'"Sports"', b"3", b"[]", b'["Sports", "any"]', b'["Sports", ""]', b"[1]",
-        b'["Sports \xc2\xb7 Basketball"]', b"{}",
-    ])
-    def test_a_malformed_list_has_no_proposal(self, value):
-        # What the older version refused has no reading now either
-        err = _outdated(self._current_era(exclude_tags=None).replace(
-            b'"categories": null', b'"categories": ' + value))
-        assert err.proposal is None and err.old_categories is None
-        assert "and its other settings are refused too" in str(err)
-
-    def test_a_tied_tag_with_null_categories_has_no_proposal(self):
-        # The older version accepted a tied tag only with its category listed,
-        # so null categories with one was a file it refused
-        err = _outdated(self._current_era(exclude_tags=["Sports · Basketball"]))
-        assert err.proposal is None and err.old_categories is None
-        assert "is tied to 'Sports', which its categories did not list" in str(err)
-
-    def test_a_tied_tag_needs_its_category_listed_as_the_old_version_did(self):
-        listed = self._current_era(exclude_tags=["sports · Basketball"]).replace(
-            b'"categories": null', b'"categories": ["Sports"]')
-        err = _outdated(listed)
-        # Tags to trade too, which exclude_tags replaced: offered as excluding none
-        assert err.proposal.exclude_tags is None
-        assert err.proposal.exclude_categories is None
-        assert err.old_categories == ("Sports",)
-        assert err.old_tags == ("sports · Basketball",)
-        unlisted = self._current_era(exclude_tags=["Sports · Basketball"]).replace(
-            b'"categories": null', b'"categories": ["Economics"]')
-        assert _outdated(unlisted).proposal is None
-
-    def test_a_list_of_names_beside_the_rebalance_settings_applies_both(self):
-        record = json.loads(_OLD_VERSION_BYTES)
-        record["settings"]["categories"] = ["Sports"]
-        err = _outdated(_text(record))
-        assert err.old_categories == ("Sports",)
-        assert err.proposal.rebalance is True and err.proposal.exclude_categories is None
-        # That file holds a same-title cap too, which nothing replaced
-        assert ('"settings" holds add_to_held_pairs, trim_to_kelly and trim_min_rise, '
-                "which rebalance and min_price_move replaced, and categories, which "
-                "exclude_categories replaced, and tags, which exclude_tags replaced, and "
-                "same_title_size_cap, which is no longer used (the bot trades time-series "
-                "pairs only): these defaults traded only 'Sports'") in str(err)
-        assert ("Saved again as offered (rebalance yes, min price movement 10c, no "
-                "category excluded, no tag excluded, no same-title cap), they trade "
-                "everything") in str(err)
-
-    def test_both_filters_together_are_refused_with_no_proposal(self):
-        record = _older_toggles()
-        record["settings"]["categories"] = None
-        err = _outdated(_text(record))
-        assert err.proposal is None
-        assert ("and its other settings are refused too (it also holds exclude_categories, "
-                "which no version saved beside categories)") in str(err)
-
-
-class TestTagsRetirement:
-    """A saved file holding "tags" (a list of tags to trade, which exclude_tags
-    replaced) is refused as LiveDefaultsOutdated, as categories was. A null
-    value (any tag) reads exactly as no tag excluded; a list of names has no
-    exact reading (which tags it leaves out depends on every tag Kalshi
-    lists), so its proposal excludes none too, and old_tags names the list,
-    so every page that offers the proposal can say it widens live trading.
-    Every file the version with exclude_categories saved holds "tags", since
-    it was required."""
-
-    @staticmethod
-    def _current_era(**changes) -> bytes:
-        """A file of the era before exclude_tags: exclude_categories, and tags
-        (tags to trade) in place of exclude_tags, with rebalance and selling
-        saved, and the same-title cap every file of that era held
-        (_older_toggles)."""
-        record = _older_toggles(rebalance=True, min_price_move=0.1, sell_at=0.9,
-                                sell_min_days=2, **changes)
-        settings = record["settings"]
-        settings["tags"] = settings.pop("exclude_tags")
-        return _text(record)
-
-    @staticmethod
-    def _with_tags(value: bytes, **changes) -> bytes:
-        """That file with its tags set to value (raw JSON)."""
-        return TestTagsRetirement._current_era(**changes).replace(
-            b'"tags": null', b'"tags": ' + value)
-
-    def test_a_null_list_proposes_no_tag_excluded_and_everything_else(self):
-        err = _outdated(self._current_era(exclude_categories=["Politics"]))
-        assert err.retired == ("tags", "same_title_size_cap")
-        assert err.proposal == dataclasses.replace(
-            config.LIVE_DEFAULTS_SEED, min_price_move=0.1, sell_at=0.9, sell_min_days=2,
-            exclude_categories=("Politics",), exclude_tags=None)
-        assert err.old_tags is None and err.old_categories is None
-        assert str(err) == (
-            f'{config.LIVE_DEFAULTS_FILE}: "settings" holds tags, which exclude_tags '
-            "replaced, and same_title_size_cap, which is no longer used (the bot trades "
-            "time-series pairs only): save the live defaults again (start "
-            "./start_dashboard.sh; its pages offer them as no tag excluded, no same-title "
-            "cap)")
-        # live_defaults refuses it too: no run trades the proposal
-        with pytest.raises(config.LiveDefaultsOutdated):
-            config.live_defaults()
-
-    @pytest.mark.parametrize("names", [["Basketball"], ["Sports · Basketball", " Fed "]])
-    def test_a_list_of_names_proposes_no_exclusion_and_names_the_old_list(self, names):
-        err = _outdated(self._with_tags(json.dumps(names).encode()))
-        old = tuple(name.strip() for name in names)
-        assert err.old_tags == old and err.old_categories is None
-        assert err.proposal == dataclasses.replace(
-            config.LIVE_DEFAULTS_SEED, min_price_move=0.1, sell_at=0.9, sell_min_days=2,
-            exclude_tags=None)
-        assert str(err) == (
-            f'{config.LIVE_DEFAULTS_FILE}: "settings" holds tags, which exclude_tags '
-            "replaced, and same_title_size_cap, which is no longer used (the bot trades "
-            "time-series pairs only): these defaults limited trading to the tags "
-            f"{', '.join(repr(name) for name in old)} (a 'Category · Tag' limited that "
-            "category alone), and this version saves what NOT to "
-            "trade instead. Saved again as offered (no tag excluded, no same-title cap), "
-            "they trade everything: exclude each tag not to trade before saving (in the "
-            "dashboard's Trading tab: start ./start_dashboard.sh)")
-
-    @pytest.mark.parametrize("value", [
-        b'"Basketball"', b"3", b"[]", b'["Basketball", "any"]', b'["Basketball", "NONE"]',
-        b'["Basketball", ""]', b"[1]", b"{}", b'["Sports \xc2\xb7 any"]',
-        b'["Sports \xc2\xb7 "]', b'["\xc2\xb7 Basketball"]', b'["\xc2\xb7"]',
-        b'["Basket\\u202eball"]',
-    ])
-    def test_a_malformed_list_has_no_proposal(self, value):
-        # What the older version refused has no reading now either
-        err = _outdated(self._with_tags(value))
-        assert err.proposal is None and err.old_tags is None
-        assert "and its other settings are refused too" in str(err)
-
-    def test_a_tied_tag_in_an_excluded_category_has_no_proposal(self):
-        # The older version refused a tied tag whose category it excluded
-        err = _outdated(self._with_tags(b'["sports \xc2\xb7 Basketball"]',
-                                        exclude_categories=["Sports"]))
-        assert err.proposal is None and err.old_tags is None
-        assert "is tied to 'sports', which its exclude_categories excluded" in str(err)
-        # ... while one in a category it did not exclude was a file it read
-        err = _outdated(self._with_tags(b'["Sports \xc2\xb7 Basketball"]',
-                                        exclude_categories=["Politics"]))
-        assert err.old_tags == ("Sports · Basketball",)
-        assert err.proposal.exclude_categories == ("Politics",)
-
-    def test_an_older_file_with_categories_took_the_name_none(self):
-        # The version with categories refused only "any"; its tied-tag rule
-        # is categories' own (_old_categories)
-        record = json.loads(_OLD_VERSION_BYTES)
-        record["settings"]["tags"] = ["None", "Fed"]
-        err = _outdated(_text(record))
-        assert err.old_tags == ("None", "Fed")
-        assert err.proposal.exclude_tags is None
-
-    def test_both_old_lists_are_named(self):
-        record = json.loads(_OLD_VERSION_BYTES)
-        record["settings"]["categories"] = ["Sports", "Economics"]
-        record["settings"]["tags"] = ["Sports · Basketball", "Fed"]
-        err = _outdated(_text(record))
-        assert err.old_categories == ("Sports", "Economics")
-        assert err.old_tags == ("Sports · Basketball", "Fed")
-        assert err.proposal.exclude_categories is None and err.proposal.exclude_tags is None
-        assert ("these defaults traded only the categories 'Sports', 'Economics' and "
-                "limited trading to the tags 'Sports · Basketball', 'Fed' (a 'Category · "
-                "Tag' limited that category alone), and this version saves what NOT to "
-                "trade instead") in str(err)
-        assert "exclude each category and tag not to trade before saving" in str(err)
-
-    def test_both_filters_together_are_refused_with_no_proposal(self):
-        record = _older_toggles()
-        record["settings"]["tags"] = None
-        err = _outdated(_text(record))
-        assert err.proposal is None
-        assert ("and its other settings are refused too (it also holds exclude_tags, "
-                "which no version saved beside tags)") in str(err)
-
-    @pytest.mark.parametrize("null", [True, False])
-    def test_categories_beside_exclude_tags_is_refused_with_no_proposal(self, null):
-        # No version saved categories (the oldest filter) beside exclude_tags,
-        # as none saved tags beside exclude_tags: such a file says two things
-        # at once and is offered nothing, whatever its categories says
-        record = _older_toggles(exclude_tags=["Sports · Basketball"])
-        record["settings"]["categories"] = None if null else ["Sports"]
-        del record["settings"]["exclude_categories"]
-        err = _outdated(_text(record))
-        assert err.retired == ("categories", "same_title_size_cap")
-        assert err.proposal is None and err.old_categories is None
-        assert ("and its other settings are refused too (it also holds exclude_tags, "
-                "which no version saved beside categories)") in str(err)
-
-    def test_every_filter_era_a_version_saved_still_has_its_proposal(self):
-        # categories beside tags (the oldest filter): both retirements, beside
-        # the Rebalance one and the same-title cap that file also holds
-        record = json.loads(_OLD_VERSION_BYTES)
-        record["settings"]["categories"] = ["Sports"]
-        record["settings"]["tags"] = ["Basketball"]
-        err = _outdated(_text(record))
-        assert err.retired == ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise",
-                               "categories", "tags", "same_title_size_cap")
-        assert err.proposal is not None
-        assert err.old_categories == ("Sports",) and err.old_tags == ("Basketball",)
-        # exclude_categories beside tags (a file saved before the tag change)
-        err = _outdated(self._with_tags(b'["Basketball"]', exclude_categories=["Politics"]))
-        assert err.retired == ("tags", "same_title_size_cap")
-        assert err.proposal.exclude_categories == ("Politics",)
-        assert err.old_tags == ("Basketball",)
-        # The Rebalance settings are not part of the filter: beside this
-        # version's filter keys they still read as saved
-        err = _outdated(_text(_older_toggles(add_to_held_pairs=True, trim_to_kelly=True,
-                                             exclude_tags=["Sports · Basketball"])))
-        assert err.proposal.exclude_tags == ("Sports · Basketball",)
-
-    def test_one_save_of_the_proposal_replaces_the_file(self):
-        proposal = _outdated(self._with_tags(b'["Basketball"]')).proposal
-        assert config.save_live_defaults(proposal, source="") == proposal
-        stored = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))["settings"]
-        assert "tags" not in stored and stored["exclude_tags"] is None
-        assert config.read_saved_live_defaults() == proposal
-
-
-# A file the version before this one wrote, in its exact layout and shaped like
-# the live defaults a real account had saved: tier floors off, band 0.2-0.8,
+# A file a later, still older version than this one wrote, in its exact layout
+# and shaped like the live defaults a real account had saved: tier floors off, band 0.2-0.8,
 # k 0.85, a 10% per-trade cap, a 20% same-title cap, no category excluded, two
 # tied tags excluded (json.dumps writes their middle dot as \u00b7), rebalancing
 # on with a 10c minimum price movement until 7 days before maturity, and no
-# selling (its keys left out). Its one retired setting is the same-title cap.
-# Other test files import it, and the two values below, from here (inside a
-# test, so this module loads only when one runs)
+# selling (its keys left out). The one setting in it this version does not have
+# is the same-title cap
 _SAME_TITLE_CAP_ERA_BYTES = (
     b'{\n'
     b'  "format": "live-defaults-v1",\n'
@@ -6266,117 +5832,33 @@ _SAME_TITLE_CAP_ERA_BYTES = (
     b'  }\n'
     b'}\n')
 
-# What _SAME_TITLE_CAP_ERA_BYTES reads as now: every setting as saved, no
-# same-title cap, no selling, and "Skip if closing within" at 7 days (a file
-# that leaves it out, as every file of that era does, reads it so)
-_SAME_TITLE_CAP_ERA_PROPOSAL = LiveSettings(
-    tier_floors=False, spread_band=(0.2, 0.8), interval_discount=0.85, size_cap=0.1,
-    exclude_categories=None,
-    exclude_tags=("Climate and Weather · Ski Resorts", "Entertainment · General"),
-    rebalance=True, min_price_move=0.1, rebalance_min_days_to_maturity=7,
-    buy_min_days_to_close=7)
 
-# The one line its refusal says after the file's path
-_SAME_TITLE_CAP_ERA_MESSAGE = (
-    '"settings" holds same_title_size_cap, which is no longer used (the bot trades '
-    "time-series pairs only): save the live defaults again (start ./start_dashboard.sh; "
-    "its pages offer them as saved, with no same-title cap)")
+class TestOutdatedSavedFile:
+    """A file an older version of the bot saved, holding a setting this one
+    does not have, is refused like any other bad file, by the read every live
+    run makes (live_defaults) as by the plain one: nothing works out what it
+    would mean now, no value of it is used, and config.py's toggles never
+    stand in for it. The file itself is left as it is."""
 
-
-class TestSameTitleCapRetirement:
-    """A saved file holding "same_title_size_cap" (an extra per-trade cap on
-    same-title pairs, which nothing replaced: the bot trades time-series pairs
-    only) is refused as LiveDefaultsOutdated, so no run trades it. Its proposal
-    is the file's other settings as saved, with no same-title cap, offered for
-    one Confirm and save. Every file an
-    older version saved holds the cap, since every one required it, so a file
-    holding another retired setting without the cap has no proposal either."""
-
-    @staticmethod
-    def _record(**changes) -> dict:
-        """The file of _SAME_TITLE_CAP_ERA_BYTES as a record, its toggles changed
-        (a value of _DROP removes one)."""
-        record = json.loads(_SAME_TITLE_CAP_ERA_BYTES)
-        for key, value in changes.items():
-            if value is _DROP:
-                del record["settings"][key]
-            else:
-                record["settings"][key] = value
-        return record
-
-    def test_a_file_holding_the_cap_is_refused_with_its_other_settings_offered(self):
-        err = _outdated(_SAME_TITLE_CAP_ERA_BYTES)
-        assert isinstance(err, config.LiveDefaultsError)
-        assert err.retired == ("same_title_size_cap",)
-        assert err.old_categories is None and err.old_tags is None
-        assert err.proposal == _SAME_TITLE_CAP_ERA_PROPOSAL
-        # Field by field, every setting the file holds but the cap, as saved
-        settings = json.loads(_SAME_TITLE_CAP_ERA_BYTES)["settings"]
-        for name, value in settings.items():
-            if name == "same_title_size_cap":
-                continue
-            assert getattr(err.proposal, name) == (
-                tuple(value) if isinstance(value, list) else value), name
-        # ... the two sell settings, per-category k, model mode and K by days it
-        # leaves out read as off, the pair choice as "Widest gap", and "Skip if
-        # closing within" and the wait after a trade, which it leaves out
-        # too, as 7 days each
-        assert err.proposal.sell_at is None and err.proposal.sell_min_days is None
-        assert err.proposal.category_k is None and err.proposal.model is None
-        assert err.proposal.pair_choice == "widest" and err.proposal.k_by_days is None
-        assert err.proposal.buy_min_days_to_close == 7
-        assert err.proposal.rebalance_wait_days == 7
-        assert set(settings) - {"same_title_size_cap"} | {
-            "sell_at", "sell_min_days", "rebalance_wait_days",
-            "buy_min_days_to_close", "category_k", "model",
-            "pair_choice", "k_by_days"} == set(config.LIVE_TOGGLE_FIELDS)
-        assert err.proposal.origin == (
-            "live_defaults.json, saved 2026-11-09T22:38:14Z from backtest dashboard for "
-            "2024-01-01 to 2026-11-05")
-        assert str(err) == f"{config.LIVE_DEFAULTS_FILE}: {_SAME_TITLE_CAP_ERA_MESSAGE}"
-
-    def test_beside_a_list_of_tags_to_trade_it_says_the_proposal_trades_everything(self):
-        err = _outdated(_text(self._record(exclude_tags=_DROP, tags=["Basketball"])))
-        assert err.retired == ("tags", "same_title_size_cap")
-        assert err.old_tags == ("Basketball",)
-        message = str(err)
-        assert ("holds tags, which exclude_tags replaced, and same_title_size_cap, which is "
-                "no longer used (the bot trades time-series pairs only): these defaults "
-                "limited trading to the tags 'Basketball'") in message
-        assert "Saved again as offered (no tag excluded, no same-title cap), they trade everything" \
-            in message
-
-    @pytest.mark.parametrize("label, changes, held", [
-        ("tags to trade",
-         {"exclude_tags": _DROP, "tags": ["Basketball"]},
-         "tags, which exclude_tags replaced"),
-        ("the Rebalance switches",
-         {"rebalance": _DROP, "min_price_move": _DROP,
-          "rebalance_min_days_to_maturity": _DROP,
-          "add_to_held_pairs": True, "trim_to_kelly": True, "trim_min_rise": 0.1},
-         "add_to_held_pairs, trim_to_kelly and trim_min_rise, which rebalance and "
-         "min_price_move replaced"),
-        ("categories and tags to trade",
-         {"exclude_categories": _DROP, "exclude_tags": _DROP,
-          "categories": ["Sports"], "tags": None},
-         "categories, which exclude_categories replaced, and tags, which exclude_tags "
-         "replaced"),
+    @pytest.mark.parametrize("data, unknown", [
+        pytest.param(_OLD_VERSION_BYTES,
+                     "'same_title_size_cap', 'categories', 'tags', 'add_to_held_pairs', "
+                     "'trim_to_kelly', 'trim_min_rise'", id="six-old-settings"),
+        pytest.param(_SAME_TITLE_CAP_ERA_BYTES, "'same_title_size_cap'", id="one-old-setting"),
     ])
-    def test_an_older_retirement_without_the_cap_leaves_no_proposal(self, label, changes, held):
-        # Every older version required the cap, so none saved a file holding
-        # an older retired setting without one: it is still outdated, but it
-        # offers nothing, whatever it would read as with the cap
-        err = _outdated(_text(self._record(same_title_size_cap=_DROP, **changes)))
-        assert "same_title_size_cap" not in err.retired, label
-        assert err.proposal is None, label
-        assert err.old_categories is None and err.old_tags is None, label
-        assert str(err) == (
-            f'{config.LIVE_DEFAULTS_FILE}: "settings" holds {held}, and its other settings '
-            "are refused too (it lacks same_title_size_cap, which every older version "
-            "saved): save the live defaults again (start ./start_dashboard.sh and save new "
-            "ones in its Trading tab, which offers the seed values)"), label
-        # ... while the same file with the cap is offered
-        assert _outdated(_text(self._record(**changes))).proposal is not None, label
+    @pytest.mark.parametrize("read", ["read_saved_live_defaults", "live_defaults"])
+    def test_an_old_file_is_refused_naming_what_it_should_not_hold(self, read, data, unknown):
+        config.LIVE_DEFAULTS_FILE.write_bytes(data)
+        with pytest.raises(config.LiveDefaultsError) as err:
+            getattr(config, read)()
+        # Not the "none saved" refusal: the file is there, and is the problem
+        assert not isinstance(err.value, config.LiveDefaultsMissing)
+        message = str(err.value)
+        assert message.startswith(f'{config.LIVE_DEFAULTS_FILE}: "settings" must hold exactly ')
+        assert message.endswith(f"; it holds {unknown}, which this version does not have")
+        # Nothing read from it travels with the refusal
+        assert not hasattr(err.value, "proposal")
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == data
 
 
 class TestLiveDefaultsSeed:

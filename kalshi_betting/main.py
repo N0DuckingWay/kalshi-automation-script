@@ -237,7 +237,6 @@ from .config import (
     V2_MAPPING_ZERO_RECHECK_DELAYS_SECONDS,
     LiveDefaultsError,
     LiveDefaultsMissing,
-    LiveDefaultsOutdated,
     LiveSettings,
     closes_far_enough,
     count_text,
@@ -1961,12 +1960,10 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
     them, so the saved size cap, rebalance settings and exclusions carry
     over, and a flag whose value differs from a fixed one is refused by
     LiveSettings, naming each. --interval-discount is kept but unused in
-    model mode. --no-model turns model mode off. A
-    saved file an older version wrote
-    (holding add_to_held_pairs, trim_to_kelly, trim_min_rise, categories,
-    tags or same_title_size_cap) is refused too, with the remedy: save it again through the defaults server,
-    whose pages offer its settings in their new form when they have one. Runs
-    before logging is set up, so a refusal logs nothing and sends no request.
+    model mode. --no-model turns model mode off. A saved file that holds a
+    setting this version does not have, as one an older version saved can, is
+    refused like any other bad file. Runs before logging is set up, so a
+    refusal logs nothing and sends no request.
 
     Args:
         args (argparse.Namespace): The parsed flags; a missing attribute reads
@@ -1979,7 +1976,7 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
 
     Raises:
         SystemExit: Status 2 (parser.error) when no live defaults are saved,
-            the saved file is refused or outdated, a retired flag is given, or a
+            the saved file is refused, a retired flag is given, or a
             flag's value is invalid (a --model pin that cannot be read included).
     """
     # The include lists became exclude lists: an old flag names its replacement
@@ -2018,12 +2015,6 @@ def _resolve_live_settings(args, parser) -> tuple[LiveSettings, LiveSettings]:
         reference = live_defaults()
     except LiveDefaultsMissing as exc:
         parser.error(str(exc))
-    except LiveDefaultsOutdated as exc:
-        # Saved by an older version: never traded as its new form, but not to be
-        # deleted either, since the defaults server offers its settings for one save
-        parser.error(f"the saved live defaults are out of date, and no run trades them: "
-                     f"{exc}; do not delete the file: a Confirm and save on those pages "
-                     "replaces it")
     except LiveDefaultsError as exc:
         # The defaults server will not save over a file it refuses, so the
         # remedy is to fix the file, or to delete it before saving new ones

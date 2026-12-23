@@ -87,10 +87,6 @@ Notes:
     not a link, whose SHA-256 is the pin's, listed in the manifest, trained
     under the installed library versions. Both use the standard library only, so
     the defaults server and the scheduler can call them.
-    A saved file written by an older version, which held add_to_held_pairs,
-    trim_to_kelly and trim_min_rise instead, is refused as
-    LiveDefaultsOutdated, which carries what it reads as now (its proposal)
-    for the defaults server to offer for one more save.
 """
 import fcntl
 import hashlib
@@ -906,8 +902,7 @@ SALE_PARTNER_MAX_AGE_DAYS = 2 * MAX_DEADLINE_GAP_DAYS
 # The size cap's grid: BUDGET_FRACTION, the saved live defaults' size cap and
 # main.py's --size-cap (in percent) must each be a multiple of it from 5% to
 # 100%; LiveSettings normalises the cap onto a backtester.SIZE_CAP_SWEEP cell
-# (float-equal). The same_title_size_cap an outdated saved file holds is
-# checked on it too, as the version that saved it did (_retired_proposal).
+# (float-equal).
 SIZE_CAP_STEP = 0.05
 
 # The largest share of the portfolio value one pair may stake before
@@ -1042,8 +1037,7 @@ K_BY_DAYS_MAX_BYTES = 32_768
 # page's Confirm and save (or Confirm and trade, which saves before it runs
 # the bot), and read_saved_live_defaults / live_defaults read it. A live
 # run refuses to start without it; it never falls back to the toggle constants
-# above. A file an older version saved, holding a setting this one replaced or
-# no longer has (_RETIRED_TOGGLES), is refused too until it is saved again.
+# above. A file holding any setting but these is refused too.
 # main.py's flags still override it for one run. Read at call time through this
 # module's global, so tests can point it elsewhere (tests/conftest.py). Operator
 # state, like scheduler_state.json: gitignored, in the checkout the scheduler
@@ -6926,7 +6920,7 @@ def live_toggle_values(toggles: LiveSettings) -> dict:
 
     Args:
         toggles (LiveSettings): Any set of live toggles: the defaults being
-            saved, the saved defaults, or the values an outdated file is read as.
+            saved, the saved defaults, or a proposal.
 
     Returns:
         dict: Every name in LIVE_TOGGLE_FIELDS, in that order, mapped to its
@@ -6976,45 +6970,6 @@ _UNSAVED_TOGGLE_VALUES = {"rebalance_wait_days": REBALANCE_WAIT_DAYS_DEFAULT,
 # Each of those toggles' LiveSettings default
 _TOGGLE_DEFAULTS = {f.name: f.default for f in fields(LiveSettings)
                     if f.name in _OPTIONAL_TOGGLES}
-# Settings an older version saved: add_to_held_pairs, trim_to_kelly and
-# trim_min_rise, which rebalance and min_price_move replaced; categories (a
-# list of categories to trade), which exclude_categories (categories not to
-# trade) replaced; tags (a list of tags to trade), which exclude_tags (tags
-# not to trade) replaced; and same_title_size_cap (an extra per-trade cap on
-# same-title pairs), which nothing replaced, since the bot trades time-series
-# pairs only. A saved file holding any of them is refused (LiveDefaultsOutdated)
-# until it is saved again, and the writer never writes them.
-_RETIRED_TOGGLES = ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise", "categories",
-                    "tags", "same_title_size_cap")
-# Each retirement: the old settings, and what replaced them (as the messages
-# name it), or None when nothing did. The Rebalance one stays first
-# (_retired_proposal, _retired_message and defaults_server read it by place)
-_RETIREMENTS = (
-    (("add_to_held_pairs", "trim_to_kelly", "trim_min_rise"), "rebalance and min_price_move"),
-    (("categories",), "exclude_categories"),
-    (("tags",), "exclude_tags"),
-    # Nothing replaced it: the bot no longer trades same-title pairs
-    (("same_title_size_cap",), None),
-)
-# The Rebalance settings: a saved file holding one of them beside an old
-# switch (add_to_held_pairs, trim_to_kelly, trim_min_rise) says two things at
-# once, so _retired_proposal gives it no proposal
-_REBALANCE_SETTINGS = ("rebalance", "min_price_move", "rebalance_min_days_to_maturity",
-                       "rebalance_wait_days")
-
-# The category/tag filter's keys that each retired filter key was saved beside
-# by some version: categories (the oldest filter) only beside tags, never
-# beside exclude_categories or exclude_tags; tags beside categories, and beside
-# exclude_categories (the version that excluded categories but still listed
-# tags to trade), never beside exclude_tags. A file holding a retired filter
-# key beside a key of the new filter that no version saved with it says two
-# things at once and gets no proposal (_retired_proposal). The Rebalance
-# settings are not part of the filter: whatever filter keys sit beside them
-# are read as saved.
-_RETIRED_FILTER_COMPANIONS = {
-    "categories": (),
-    "tags": ("exclude_categories",),
-}
 
 # The values `python3 -m kalshi_betting.defaults_server --seed` offers for a
 # first save of the live defaults: tier floors off, spread band 0-0.5, k 0.80,
@@ -7045,7 +7000,7 @@ class LiveDefaultsError(ValueError):
     Reading: something exists at the path but is not a regular file (a link
     to a file that does not exist included), is unreadable, too large, not
     UTF-8, malformed or too deeply nested, holds a value LiveSettings
-    refuses, or holds settings an older version saved (LiveDefaultsOutdated).
+    refuses, or holds a setting this version does not have.
     Saving: the source note is refused, the settings would make a file the
     reader refuses, the write fails, or the file does not read back as what
     was written. The message names the file. It is a ValueError, so a
@@ -7055,114 +7010,6 @@ class LiveDefaultsError(ValueError):
 
 class LiveDefaultsMissing(LiveDefaultsError):
     """No live defaults are saved (LIVE_DEFAULTS_FILE does not exist)."""
-
-
-class LiveDefaultsOutdated(LiveDefaultsError):
-    """
-    The saved file holds settings this version replaced or no longer has (_RETIRED_TOGGLES).
-
-    An older version saved add_to_held_pairs, trim_to_kelly and
-    trim_min_rise, where this one has rebalance and min_price_move;
-    categories (categories to trade), where this one has exclude_categories
-    (categories not to trade); tags (tags to trade), where this one has
-    exclude_tags (tags not to trade); and same_title_size_cap (an extra cap
-    on same-title pairs), which nothing replaced, since the bot trades
-    time-series pairs only. A live run refuses such a file, as it refuses any
-    other, so it never trades settings nobody confirmed in their new form.
-    The defaults server offers the proposal on its confirmation page, where
-    one Confirm and save replaces the file.
-
-    Attributes:
-        proposal (LiveSettings | None): What the file reads as now: rebalance
-            on only when both old switches were on, min_price_move the old
-            minimum then (otherwise none), no category excluded in place of
-            old categories, no tag excluded in place of old tags, no
-            same-title cap, every other setting as saved; a setting the
-            file leaves out reads as any saved file's does, so "Skip if
-            closing within" (buy_min_days_to_close, which no older version
-            saved) reads as BUY_MIN_DAYS_TO_CLOSE_DEFAULT, 7 days. None
-            when the old values break the older version's own rules (_old_categories,
-            _old_tags and the old same-title cap's grid among them), when the
-            file holds another retired setting but no same-title cap (every
-            older version saved one), or when the rest of the file is refused
-            too.
-        retired (tuple[str, ...]): The retired settings the file holds, in
-            _RETIRED_TOGGLES' order, so a page can say which change it
-            predates.
-        old_categories (tuple[str, ...] | None): The categories the file
-            traded only, when its old categories listed some. The proposal
-            then WIDENS live trading to every category (a list of categories
-            to trade has no exact reading as categories to exclude), so every
-            page that offers it must say so. None when the old categories was
-            null or absent, or there is no proposal.
-        old_tags (tuple[str, ...] | None): The tags the file limited trading
-            to (as saved; a tied "Category · Tag" limited that category
-            alone), when its old tags listed some. The proposal then WIDENS live trading to every tag, for the
-            same reason, so every page that offers it must say so too. None
-            when the old tags was null or absent, or there is no proposal.
-    """
-
-    def __init__(self, message: str, proposal: "LiveSettings | None",
-                 retired: tuple[str, ...] = (),
-                 old_categories: tuple[str, ...] | None = None,
-                 old_tags: tuple[str, ...] | None = None) -> None:
-        """
-        Keep the message, the proposal, the retired settings and the old lists.
-
-        Args:
-            message (str): Names the file, the old settings it holds and the remedy.
-            proposal (LiveSettings | None): The file's settings in their new
-                form, or None when they cannot be read.
-            retired (tuple[str, ...]): The retired settings the file holds.
-            old_categories (tuple[str, ...] | None): The categories the file
-                traded only, or None.
-            old_tags (tuple[str, ...] | None): The tags the file limited
-                trading to, or None.
-        """
-        super().__init__(message)
-        self.proposal = proposal
-        self.retired = tuple(retired)
-        self.old_categories = None if old_categories is None else tuple(old_categories)
-        self.old_tags = None if old_tags is None else tuple(old_tags)
-
-
-class _RetiredSettings(ValueError):
-    """
-    _saved_settings found settings this version replaced or no longer has (_RETIRED_TOGGLES).
-
-    Internal: read_saved_live_defaults turns it into LiveDefaultsOutdated,
-    naming the file. It is a ValueError, so a caller that only parses (the
-    save's own check of the text it is about to write) refuses it like any
-    other bad file.
-
-    Attributes:
-        proposal (LiveSettings | None): As LiveDefaultsOutdated.proposal.
-        retired (tuple[str, ...]): As LiveDefaultsOutdated.retired.
-        old_categories (tuple[str, ...] | None): As LiveDefaultsOutdated.old_categories.
-        old_tags (tuple[str, ...] | None): As LiveDefaultsOutdated.old_tags.
-    """
-
-    def __init__(self, message: str, proposal: "LiveSettings | None",
-                 retired: tuple[str, ...] = (),
-                 old_categories: tuple[str, ...] | None = None,
-                 old_tags: tuple[str, ...] | None = None) -> None:
-        """
-        Keep the message, the proposal, the retired settings and the old lists.
-
-        Args:
-            message (str): What the settings hold and the remedy, without the file.
-            proposal (LiveSettings | None): The settings in their new form, or None.
-            retired (tuple[str, ...]): The retired settings the file holds.
-            old_categories (tuple[str, ...] | None): The categories the old
-                file traded only, or None.
-            old_tags (tuple[str, ...] | None): The tags the old file limited
-                trading to, or None.
-        """
-        super().__init__(message)
-        self.proposal = proposal
-        self.retired = tuple(retired)
-        self.old_categories = None if old_categories is None else tuple(old_categories)
-        self.old_tags = None if old_tags is None else tuple(old_tags)
 
 
 def live_settings() -> LiveSettings:
@@ -7357,7 +7204,8 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
         LiveSettings: The toggles.
 
     Raises:
-        ValueError: Naming the first rule the settings break.
+        ValueError: Naming the first rule the settings break, and any setting
+            that is none of the seventeen.
     """
     # Every toggle but the optional ones is required; nothing else is allowed
     required = set(LIVE_TOGGLE_FIELDS) - set(_OPTIONAL_TOGGLES)
@@ -7369,9 +7217,14 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
                       if value is not None and value is not False]
         exceptions = ", and ".join([", ".join(exceptions[:-1]), exceptions[-1]]
                                    if len(exceptions) > 1 else exceptions)
+        # The settings the file holds that are none of the seventeen, as a file
+        # an older version saved can, by name, so its reader sees what to take out
+        extra = [repr(name) for name in raw if name not in LIVE_TOGGLE_FIELDS] \
+            if isinstance(raw, dict) else []
+        held = f"; it holds {', '.join(extra)}, which this version does not have" if extra else ""
         raise ValueError(f'"settings" must hold exactly {", ".join(LIVE_TOGGLE_FIELDS)} '
                          f'({", ".join(_OPTIONAL_TOGGLES)} may be left out, and then '
-                         f"each reads as off, except {exceptions})")
+                         f"each reads as off, except {exceptions}){held}")
     band = raw["spread_band"]
     if not (isinstance(band, list) and len(band) == 2 and all(
             isinstance(x, (int, float)) and not isinstance(x, bool) for x in band)):
@@ -7414,357 +7267,12 @@ def _settings_from_toggles(raw, origin: str) -> LiveSettings:
     return LiveSettings(**{**unsaved, **raw, "spread_band": tuple(band)}, origin=origin)
 
 
-def _old_categories(raw: dict) -> tuple[str, ...] | None:
-    """
-    Read the "categories" an older version saved, by that version's own rules.
-
-    The older version's categories was a list of categories to TRADE (null:
-    any category), and a tag tied to a category ("Sports · Basketball") was
-    accepted only with that category listed, so with null categories no tied
-    tag was accepted at all. A value that version refused has no reading now
-    either.
-
-    Args:
-        raw (dict): The file's "settings" object, holding "categories".
-
-    Returns:
-        tuple[str, ...] | None: The listed categories, stripped, in order;
-            None when the file's categories was null.
-
-    Raises:
-        ValueError: The old value is not null or a non-empty list of names
-            (a string, a number, [], a blank name, a name reading "any", or a
-            category written as a tied tag), or a tied tag's category is not
-            among them.
-    """
-    old = raw["categories"]
-    listed: tuple[str, ...] | None = None
-    if old is not None:
-        if not isinstance(old, list) or not old:
-            raise ValueError(f'"categories" must be null or a list of names, got {old!r}')
-        names = []
-        for item in old:
-            if not isinstance(item, str) or not item.strip():
-                raise ValueError(f'"categories" must hold non-empty names, got {old!r}')
-            name = item.strip()
-            if (name.casefold() == "any" or TAG_SCOPE_SEPARATOR in name
-                    or _tie_with_a_blank_half(name)):
-                raise ValueError(f'"categories" cannot hold the name {name!r}')
-            names.append(name)
-        listed = tuple(names)
-    tags = raw.get("tags")
-    allowed = {name.casefold() for name in listed or ()}
-    for item in tags if isinstance(tags, list) else ():
-        if not isinstance(item, str):
-            # LiveSettings refuses it, with its own message
-            continue
-        # The older version's rule: a tied tag's category had to be listed
-        category, _ = split_tag(item.strip())
-        if category is not None and category.casefold() not in allowed:
-            raise ValueError(f"the tag {item.strip()!r} is tied to {category!r}, which its "
-                             "categories did not list")
-    return listed
-
-
-def _old_tags(raw: dict) -> tuple[str, ...] | None:
-    """
-    Read the "tags" an older version saved, by that version's own rules.
-
-    The older version's tags was a list of tags to TRADE (null: any tag). It
-    took null or a non-empty list of printable names, none blank or reading
-    "any" (nor "none", in the version that had exclude_categories), and a tag
-    tied to a category ("Sports · Basketball") only with both halves present
-    and a tag half other than "any", and only when exclude_categories did not
-    exclude its category. A file that also holds categories is older still:
-    that version took "none" as a name, and its rule for a tied tag (its
-    category had to be listed) is _old_categories'. A value the older version
-    refused has no reading now either.
-
-    Args:
-        raw (dict): The file's "settings" object, holding "tags".
-
-    Returns:
-        tuple[str, ...] | None: The listed tags, stripped, in order (a tied one
-            as saved, "Category · Tag"); None when the file's tags was null.
-
-    Raises:
-        ValueError: The old value is not null or a non-empty list of names
-            (a string, a number, [], a blank or unprintable name, a name
-            reading "any" or, with exclude_categories, "none"), a tied tag has
-            a blank half or a tag half reading "any", or a tied tag's category
-            is one the file's exclude_categories excluded.
-    """
-    old = raw["tags"]
-    if old is None:
-        return None
-    if not isinstance(old, list) or not old:
-        raise ValueError(f'"tags" must be null or a list of names, got {old!r}')
-    # The version with exclude_categories also refused the name "none"
-    refused = ("any",) if "categories" in raw else ("any", "none")
-    excluded = raw.get("exclude_categories")
-    excluded = ({c.strip().casefold() for c in excluded if isinstance(c, str)}
-                if isinstance(excluded, list) else set())
-    names = []
-    for item in old:
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError(f'"tags" must hold non-empty names, got {old!r}')
-        if not item.isprintable():
-            raise ValueError(f'"tags" must hold printable names, got {item!r}')
-        name = item.strip()
-        if name.casefold() in refused:
-            raise ValueError(f'"tags" cannot hold the name {name!r}')
-        category, tag = split_tag(name)
-        if category is None:
-            if _tie_with_a_blank_half(name):
-                raise ValueError(f'"tags" cannot hold the name {name!r}')
-        elif not category or not tag or tag.casefold() == "any":
-            raise ValueError(f'"tags" cannot hold the name {name!r}')
-        elif category.casefold() in excluded:
-            # The version with exclude_categories refused a tied tag in an
-            # excluded category
-            raise ValueError(f"the tag {name!r} is tied to {category!r}, which its "
-                             "exclude_categories excluded")
-        names.append(name)
-    return tuple(names)
-
-
-def _retired_proposal(raw: dict, origin: str
-                      ) -> tuple[LiveSettings, tuple[str, ...] | None, tuple[str, ...] | None]:
-    """
-    Read a "settings" object an older version saved as the settings it means now.
-
-    Each retirement the object holds is applied in turn. The Rebalance one: the
-    older version had two switches and a minimum (add_to_held_pairs,
-    trim_to_kelly and trim_min_rise). Rebalance does both together, so it is on
-    only when both old switches were on, and its minimum (min_price_move) is
-    the old trim minimum then; with either switch off, rebalance is off and
-    there is no minimum. The old values must be what the older version
-    accepted (real true/false switches, a minimum on the 5c grid only with
-    trim_to_kelly on). The categories one: the old value must be what the
-    older version accepted (_old_categories). The proposal excludes no
-    category either way: a null "categories" (any category) is exactly that,
-    while a list of categories to trade has no exact reading (which categories
-    it leaves out depends on every category Kalshi lists), so the proposal
-    then WIDENS live trading to every category, and the old list is handed
-    back so every page that offers the proposal says so. The tags one is the
-    same, for tags (_old_tags): the proposal excludes no tag, and an old list
-    of tags to trade is handed back. The same-title cap one: nothing replaced
-    same_title_size_cap, since the bot trades time-series pairs only, so the
-    proposal simply has no same-title cap. Every older version required that
-    cap and held it to its own rule (_step_cap: a number on the SIZE_CAP_STEP
-    grid in (0, 1], never a JSON true or false), so the file must hold one
-    beside any other retired setting, and it must pass that rule. Every other
-    setting is as saved, and the result must pass every check a saved file
-    does (_settings_from_toggles), which also reads a setting the file leaves
-    out as a saved file's: buy_min_days_to_close and rebalance_wait_days,
-    which no older version saved, as BUY_MIN_DAYS_TO_CLOSE_DEFAULT and
-    REBALANCE_WAIT_DAYS_DEFAULT (7 days each). Those checks come
-    before the old cap's, so when another setting is broken too, that
-    setting is the one named.
-
-    Args:
-        raw (dict): The file's "settings" object, holding one or more of
-            _RETIRED_TOGGLES.
-        origin (str): The origin the result carries (the file and when it was saved).
-
-    Returns:
-        tuple[LiveSettings, tuple[str, ...] | None, tuple[str, ...] | None]:
-            The settings in their new form, the categories the old file traded
-            only (None when it held no categories, or a null one), and the tags
-            the old file limited trading to (None when it held no tags, or a
-            null one).
-
-    Raises:
-        ValueError: The old values, or the rest of the settings, are refused;
-            the object holds another retired setting but no
-            same_title_size_cap, which every older version saved, so no
-            version saved it; or the object also holds the settings that
-            replaced a retired one (rebalance, min_price_move,
-            rebalance_min_days_to_maturity or rebalance_wait_days beside the
-            Rebalance ones), or a
-            key of the new category/tag filter that no version saved beside a
-            retired filter key (_RETIRED_FILTER_COMPANIONS: exclude_categories
-            or exclude_tags beside categories, exclude_tags beside tags), or a
-            per-category k table (category_k), a model pin (model) or a K by
-            days table (k_by_days), which
-            no version saved beside any retired setting, so it says two
-            things at once (a null one of the three is that choice off, read
-            as any saved file reads it).
-    """
-    # No version that saved a retired setting had per-category k, model mode,
-    # Pair choice or K by days
-    if raw.get("category_k") is not None:
-        raise ValueError("it also holds a per-category k table (category_k), which no "
-                         "version saved beside "
-                         f"{', '.join(name for name in _RETIRED_TOGGLES if name in raw)}")
-    if raw.get("model") is not None:
-        raise ValueError("it also holds a model pin (model), which no version saved beside "
-                         f"{', '.join(name for name in _RETIRED_TOGGLES if name in raw)}")
-    if "pair_choice" in raw:
-        raise ValueError("it also holds pair_choice, which no version saved beside "
-                         f"{', '.join(name for name in _RETIRED_TOGGLES if name in raw)}")
-    if raw.get("k_by_days") is not None:
-        raise ValueError("it also holds a K by days table (k_by_days), which no version saved "
-                         f"beside {', '.join(n for n in _RETIRED_TOGGLES if n in raw)}")
-    toggles = {name: value for name, value in raw.items() if name not in _RETIRED_TOGGLES}
-    # Two filters at once cannot be read as one: a retired filter key beside
-    # a new filter key no version ever saved with it has no reading
-    for old, companions in _RETIRED_FILTER_COMPANIONS.items():
-        if old not in raw:
-            continue
-        for new in ("exclude_categories", "exclude_tags"):
-            if new in raw and new not in companions:
-                raise ValueError(f"it also holds {new}, which no version saved "
-                                 f"beside {old}")
-    old_categories = old_tags = None
-    if "categories" in raw:
-        old_categories = _old_categories(raw)
-        toggles["exclude_categories"] = None
-    if "tags" in raw:
-        old_tags = _old_tags(raw)
-        toggles["exclude_tags"] = None
-    rebalance_keys = _RETIREMENTS[0][0]
-    if any(name in raw for name in rebalance_keys):
-        if any(name in raw for name in _REBALANCE_SETTINGS):
-            raise ValueError("it also holds rebalance, min_price_move, "
-                             "rebalance_min_days_to_maturity or rebalance_wait_days")
-        for name in ("add_to_held_pairs", "trim_to_kelly"):
-            if name in raw and type(raw[name]) is not bool:
-                raise ValueError(f'"{name}" must be true or false, got {raw[name]!r}')
-        rise = raw.get("trim_min_rise")
-        if isinstance(rise, bool):
-            raise ValueError(f'"trim_min_rise" must be a number or null, got {rise!r}')
-        if rise is not None:
-            # The older version's own rules: on the 5c grid, and only with trimming on
-            _step_move(rise, "trim_min_rise")
-            if raw.get("trim_to_kelly") is not True:
-                raise ValueError(f'"trim_min_rise" needs trim_to_kelly on, got {rise!r} '
-                                 "with trim_to_kelly off")
-        rebalance = raw.get("add_to_held_pairs") is True and raw.get("trim_to_kelly") is True
-        toggles["rebalance"] = rebalance
-        if rebalance and rise is not None:
-            toggles["min_price_move"] = rise
-    # Every other setting first, so a broken one there is the one named
-    proposal = _settings_from_toggles(toggles, origin)
-    # Then the old same-title cap. Every older version required one and held it
-    # to its own rule (a cap on the SIZE_CAP_STEP grid in (0, 1], never a JSON
-    # true or false), so a file without one, or with one that rule refuses, is
-    # not a file any older version saved, and it has no reading now either.
-    # The cap itself is left out of toggles above, so the proposal has none
-    if "same_title_size_cap" not in raw:
-        raise ValueError("it lacks same_title_size_cap, which every older version saved")
-    _step_cap(raw["same_title_size_cap"], "same_title_size_cap")
-    return proposal, old_categories, old_tags
-
-
-def _retired_message(retired: list[str], proposal: LiveSettings | None,
-                     refused: str | None,
-                     old_categories: tuple[str, ...] | None = None,
-                     old_tags: tuple[str, ...] | None = None) -> str:
-    """
-    Say what an outdated saved file holds and how to save it again.
-
-    Each retirement the file holds is named with what replaced it, or, for
-    one nothing replaced (the same-title cap), as no longer used.
-
-    Args:
-        retired (list[str]): The retired settings the file holds, in
-            _RETIRED_TOGGLES' order.
-        proposal (LiveSettings | None): What the file reads as now, or None.
-        refused (str | None): Why there is no proposal (the old values, or
-            the rest of the file, are refused); None when there is a proposal.
-        old_categories (tuple[str, ...] | None): The categories the old file
-            traded only, when it listed some; the proposal then trades every
-            category.
-        old_tags (tuple[str, ...] | None): The tags the old file limited
-            trading to (a tied "Category · Tag" limited that category alone),
-            when it listed some; the proposal then trades every tag.
-
-    Returns:
-        str: One line, e.g. '"settings" holds add_to_held_pairs, trim_to_kelly
-            and trim_min_rise, which rebalance and min_price_move replaced:
-            save the live defaults again (start ./start_dashboard.sh; its
-            pages offer them as rebalance yes, min price movement 10c)', or,
-            for a file that listed categories to trade, '"settings" holds
-            categories, which exclude_categories replaced: these defaults
-            traded only 'Economics', and this version saves what NOT to trade
-            instead. Saved again as offered (no category excluded), they trade
-            everything: exclude each category not to trade before saving
-            (in the dashboard's Trading tab: start ./start_dashboard.sh)'. A
-            file that listed tags to trade says "limited trading to the tags
-            'Basketball' (a 'Category · Tag' limited that category alone)"
-            and "exclude each tag not to trade", and one that listed both
-            names both. A file whose only
-            retired setting is the same-title cap says '"settings" holds
-            same_title_size_cap, which is no longer used (the bot trades
-            time-series pairs only): save the live defaults again (start
-            ./start_dashboard.sh; its pages offer them as saved, with no
-            same-title cap)'; beside another retirement, "no same-title cap"
-            joins the list of what its pages offer.
-    """
-    parts = []
-    for old_names, replaced_by in _RETIREMENTS:
-        held = [name for name in retired if name in old_names]
-        if held:
-            listed = held[0] if len(held) == 1 else ", ".join(held[:-1]) + " and " + held[-1]
-            if replaced_by is None:
-                # Nothing replaced it: say it is gone, and why
-                parts.append(f"{listed}, which is no longer used (the bot trades "
-                             "time-series pairs only)")
-            else:
-                parts.append(f"{listed}, which {replaced_by} replaced")
-    head = '"settings" holds ' + ", and ".join(parts)
-    if proposal is None:
-        return (f"{head}, and its other settings are refused too ({refused}): save the "
-                "live defaults again (start ./start_dashboard.sh and save new ones in "
-                "its Trading tab, which offers the seed values)")
-    offered = []
-    if any(name in _RETIREMENTS[0][0] for name in retired):
-        offered.append("rebalance yes, min price movement " + _move_text(proposal.min_price_move)
-                       if proposal.rebalance else "rebalance no")
-    if "categories" in retired:
-        offered.append("no category excluded")
-    if "tags" in retired:
-        offered.append("no tag excluded")
-    if "same_title_size_cap" in retired:
-        offered.append("no same-title cap")
-    # What an old list to trade kept, and what to exclude in its place
-    widened, kinds = [], []
-    if old_categories is not None:
-        names = ", ".join(repr(name) for name in old_categories)
-        # A file that listed only categories keeps the wording it always had
-        widened.append(f"traded only {names}" if old_tags is None
-                       else f"traded only the categories {names}")
-        kinds.append("category")
-    if old_tags is not None:
-        # The old rule narrowed every category to a plain tag, but only its own
-        # category to a tied one
-        widened.append("limited trading to the tags "
-                       + ", ".join(repr(name) for name in old_tags)
-                       + f" (a 'Category{TAG_SCOPE_SEPARATOR}Tag' limited that category alone)")
-        kinds.append("tag")
-    if widened:
-        return (f"{head}: these defaults {' and '.join(widened)}, and this "
-                f"version saves what NOT to trade instead. Saved again as offered "
-                f"({', '.join(offered)}), they trade everything: exclude each "
-                f"{' and '.join(kinds)} not to trade before saving (in the dashboard's "
-                "Trading tab: start ./start_dashboard.sh)")
-    # The cap alone leaves every other setting as saved, which the list alone
-    # would not say
-    as_offered = ("saved, with no same-title cap" if offered == ["no same-title cap"]
-                  else ", ".join(offered))
-    return (f"{head}: save the live defaults again (start ./start_dashboard.sh; its pages "
-            f"offer them as {as_offered})")
-
-
 def _saved_settings(record) -> LiveSettings:
     """
     Turn a parsed saved-defaults record into LiveSettings, or refuse it.
 
     Checks the file's keys and format, the save time and the source note,
-    then the settings (_settings_from_toggles). Settings that hold any of
-    _RETIRED_TOGGLES (a file an older version saved) are refused before
-    that check, with what they read as now (_retired_proposal) attached.
+    then the settings (_settings_from_toggles).
 
     Args:
         record: What json.loads returned for the file.
@@ -7774,8 +7282,6 @@ def _saved_settings(record) -> LiveSettings:
             saved and (when there is one) the source note.
 
     Raises:
-        _RetiredSettings: The settings hold a retired setting; it carries the
-            proposal (None when the rest of the settings are refused too).
         ValueError: Naming the first rule the record breaks.
     """
     if not isinstance(record, dict) or set(record) != set(_SAVED_KEYS):
@@ -7794,21 +7300,8 @@ def _saved_settings(record) -> LiveSettings:
         raise ValueError(f'"saved_at" must be a UTC time like 2026-09-27T21:05:13Z, '
                          f"got {saved_at!r}")
     source = live_defaults_source(record["source"])
-    raw = record["settings"]
     origin = f"{LIVE_DEFAULTS_FILE.name}, saved {saved_at}" + (f" from {source}" if source else "")
-    retired = [name for name in _RETIRED_TOGGLES if isinstance(raw, dict) and name in raw]
-    if retired:
-        # Never read as the new settings: refused, with what they would read as
-        # attached for the defaults server to offer
-        try:
-            (proposal, old_categories, old_tags), refused = (
-                _retired_proposal(raw, origin), None)
-        except (TypeError, ValueError) as exc:
-            proposal, old_categories, old_tags, refused = None, None, None, str(exc)
-        raise _RetiredSettings(
-            _retired_message(retired, proposal, refused, old_categories, old_tags), proposal,
-            tuple(retired), old_categories, old_tags)
-    return _settings_from_toggles(raw, origin)
+    return _settings_from_toggles(record["settings"], origin)
 
 
 def _settings_from_bytes(data: bytes) -> LiveSettings:
@@ -7830,8 +7323,7 @@ def _settings_from_bytes(data: bytes) -> LiveSettings:
         ValueError: The bytes are over LIVE_DEFAULTS_MAX_BYTES, are not UTF-8
             or not JSON (UnicodeDecodeError and JSONDecodeError are
             ValueErrors), hold a repeated key or NaN / Infinity, or break a
-            rule of _saved_settings or LiveSettings; _RetiredSettings (a
-            ValueError) when the settings hold one of _RETIRED_TOGGLES.
+            rule of _saved_settings or LiveSettings.
         TypeError: A value's type trips a check that raises TypeError rather
             than ValueError; both callers treat it as a refusal.
         RecursionError: The document is nested too deeply to parse.
@@ -7878,25 +7370,18 @@ def read_saved_live_defaults() -> LiveSettings | None:
       off.
 
     Refused on top of that: a repeated key, NaN or Infinity, a file over
-    LIVE_DEFAULTS_MAX_BYTES, any value LiveSettings rejects, and anything at
-    the path that is not a regular file (a directory or a FIFO, say, which is
-    refused without waiting on it, or a link to a file that does not exist).
-    A link to a regular file is read through. Settings that hold any of
-    _RETIRED_TOGGLES (add_to_held_pairs, trim_to_kelly, trim_min_rise: what an
-    older version saved in place of rebalance and min_price_move; categories,
-    which exclude_categories replaced; tags, which exclude_tags replaced;
-    same_title_size_cap, which nothing replaced, since the bot trades
-    time-series pairs only) are refused as LiveDefaultsOutdated, which
-    carries what they read as now.
+    LIVE_DEFAULTS_MAX_BYTES, any value LiveSettings rejects, any setting
+    but the seventeen (a file an older version of the bot saved can hold
+    one this version does not have), and anything at the path that is not a
+    regular file (a directory or a FIFO, say, which is refused without
+    waiting on it, or a link to a file that does not exist). A link to a
+    regular file is read through.
 
     Returns:
         LiveSettings | None: The toggles, their origin naming the file and when
             they were saved; None when nothing is at the path.
 
     Raises:
-        LiveDefaultsOutdated: The settings hold a retired setting; the message
-            names the file and the remedy, and .proposal is the settings in
-            their new form (None when the rest of the file is refused too).
         LiveDefaultsError: Something exists at the path but breaks a rule
             above; the message names the file.
     """
@@ -7929,11 +7414,6 @@ def read_saved_live_defaults() -> LiveSettings | None:
             os.close(fd)
     try:
         return _settings_from_bytes(data)
-    except _RetiredSettings as exc:
-        # Saved by an older version: refused like any other bad file, with the
-        # settings it means now attached for the defaults server to offer
-        raise LiveDefaultsOutdated(f"{path}: {exc}", exc.proposal, exc.retired,
-                                   exc.old_categories, exc.old_tags) from exc
     except (TypeError, ValueError, RecursionError) as exc:
         raise LiveDefaultsError(f"{path}: {exc}") from exc
 
@@ -7954,7 +7434,6 @@ def live_defaults() -> LiveSettings:
     Raises:
         LiveDefaultsMissing: No file is saved; the message names the file and
             the two ways to create it.
-        LiveDefaultsOutdated: The file holds settings an older version saved.
         LiveDefaultsError: The file is refused.
     """
     saved = read_saved_live_defaults()
@@ -8147,8 +7626,7 @@ def save_live_defaults(settings: LiveSettings, *, source: str) -> LiveSettings:
     category_k key, as one saved with model mode off holds no model key,
     one saved at the widest gap no pair_choice key and one saved with K by
     days off no k_by_days key. Only the seventeen
-    toggles' names are written, never one of _RETIRED_TOGGLES, so a save
-    replaces a file an older version saved with one every live run reads.
+    toggles' names are written.
     The version before Pair choice and K by days reads a file saved at the
     widest gap with K by days off as this one does, and refuses one that names
     the other choice or holds a K by days table (pair_choice and k_by_days are

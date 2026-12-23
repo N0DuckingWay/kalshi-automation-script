@@ -1217,8 +1217,11 @@ class TestCheckLiveDefaults:
         assert "./start_dashboard.sh --seed" in error
         assert "or in the dashboard's Trading tab (./start_dashboard.sh)" in error
 
-    def test_a_refused_file_logs_the_refused_file_error(self, caplog):
-        config.LIVE_DEFAULTS_FILE.write_text("not json", encoding="utf-8")
+    @pytest.mark.parametrize("old", [False, True])
+    def test_a_refused_file_logs_the_refused_file_error(self, caplog, old):
+        # One an older version of the bot saved is refused the same way
+        from .test_config import _OLD_VERSION_BYTES
+        config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES if old else b"not json")
         with caplog.at_level(logging.INFO):
             scheduler._check_live_defaults()
         (error,) = self._errors(caplog)
@@ -1227,31 +1230,6 @@ class TestCheckLiveDefaults:
         # The server will not save over a refused file: fix it, or delete it first
         assert error.endswith("every scheduled run will exit 2 until the file is fixed, "
                               "or deleted and saved again")
-
-    def test_an_outdated_file_logs_how_to_save_it_again(self, caplog):
-        # A file an older version saved (the settings Rebalance replaced): the
-        # remedy is one save through the defaults server, never a delete
-        config.LIVE_DEFAULTS_FILE.write_text(json.dumps({
-            "format": config.LIVE_DEFAULTS_FORMAT, "saved_at": "2026-10-11T18:22:05Z",
-            "source": "", "settings": {
-                "tier_floors": False, "spread_band": [0.0, 0.8], "interval_discount": 0.7,
-                "size_cap": 0.15, "same_title_size_cap": 0.2, "categories": None,
-                "tags": None, "add_to_held_pairs": True, "trim_to_kelly": True,
-                "trim_min_rise": 0.1}}), encoding="utf-8")
-        with caplog.at_level(logging.INFO):
-            scheduler._check_live_defaults()
-        (error,) = self._errors(caplog)
-        assert error.startswith("The saved live defaults are out of date (")
-        assert str(config.LIVE_DEFAULTS_FILE) in error
-        assert "its pages offer them as rebalance yes, min price movement 10c" in error
-        # That version saved a same-title cap too, which nothing replaced
-        assert ("same_title_size_cap, which is no longer used (the bot trades time-series "
-                "pairs only)") in error
-        assert error.endswith(
-            "every scheduled run will exit 2 until they are saved again through the "
-            f"defaults server (./start_dashboard.sh, run in {scheduler.PROJECT_ROOT}); do "
-            "not delete the file")
-        assert "fixed, or deleted" not in error
 
     @staticmethod
     def _save_model_mode() -> config.ModelPin:

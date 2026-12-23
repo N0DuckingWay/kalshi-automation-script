@@ -39,8 +39,8 @@ Purpose:
     acknowledgement, a nonce used twice), the saved page, the run page (each
     rule of its outcome table, read from hand-written run folders and from
     a stand-in process, and the message it sends a framing page), /checkout,
-    the seed, and a saved file an older version wrote (never traded,
-    offered in its new form for one save). A POST body is always built from
+    the seed, and a saved file that is refused, one an older version wrote
+    included (nothing traded from it or saved over it). A POST body is always built from
     the hidden inputs and one button of the page the server rendered, never
     by hand, except where a test signs or crafts a request itself to reach a
     path no rendered page leads to; a dropdown bar request is built as a
@@ -1767,8 +1767,7 @@ class TestConfirmScript:
 
 class TestHome:
     """GET /confirm with no address fields: the defaults in force proposed as they are, every
-    field named, so each button acts on them; an older version's file's values in their new
-    form; the seed values with none saved."""
+    field named, so each button acts on them; the seed values with none saved."""
 
     @staticmethod
     def _proposed(response) -> tuple[LiveSettings, str]:
@@ -1812,19 +1811,6 @@ class TestHome:
             for value in values]
         assert self._proposed(response) == (saved, "")
         assert "New defaults from: (no source note)" in response.body
-
-    def test_a_file_an_older_version_saved_is_proposed_in_its_new_form(self):
-        config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES)
-        response = _get(_app(start_process=_Starter()), "/confirm")
-        assert response.status == 200
-        assert "Save the live trading defaults again?" in response.body
-        assert f'<p class="banner">{_OUTDATED_CONFIRM_NOTICE}</p>' in response.body
-        assert "17 of 17 settings change." in response.body
-        assert self._proposed(response) == (_OLD_VERSION_READS_AS, "")
-        # Nothing is in force, so a dry run asks for the save first
-        assert [b.get("id") for b in _parse(response.body).buttons] == [
-            None, "confirm", "confirm-trade"]
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == _OLD_VERSION_BYTES
 
     def test_with_none_saved_the_seed_is_proposed(self):
         response = _get(_app(start_process=_Starter()), "/confirm")
@@ -1930,23 +1916,6 @@ class TestHome:
         # Nothing was written or started
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
         assert starter.calls == []
-
-    def test_an_older_version_s_file_a_link_cannot_carry_gets_no_buttons(self):
-        from .test_config import _SAME_TITLE_CAP_ERA_BYTES
-        config.LIVE_DEFAULTS_FILE.write_bytes(_SAME_TITLE_CAP_ERA_BYTES.replace(
-            b'"exclude_categories": null', b'"exclude_categories": ["Climate  and Weather"]'))
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        assert caught.value.proposal.exclude_categories == ("Climate  and Weather",)
-        response = _get(_app(start_process=_Starter()), "/confirm")
-        self._uncarried(response)
-        text = html.unescape(response.body)
-        assert ("The saved live defaults were saved before the same-title cap was removed, so "
-                "every live run refuses them, and their values in their new form hold "
-                "something this trading page cannot carry as it is: exclude_category must not "
-                "hold two spaces in a row") in text
-        assert "Every live run still uses them" not in text
-
 
 class TestSaveUnchanged:
     """Confirm and save with nothing changed writes nothing and sends the browser to the saved
@@ -4088,670 +4057,31 @@ class TestSeveralCategoriesAndTags:
 
 
 class TestRefusedFile:
-    """A saved file that cannot be used blocks every read route with 409, no form."""
+    """A saved file that cannot be used, one an older version of the bot saved included,
+    blocks every route that reads it with 409 and no form: nothing is saved over it, no run
+    starts, and no page works out what an old file would mean now."""
 
-    def test_every_route_is_refused(self):
+    @pytest.mark.parametrize("kind", ["not json", "six old settings", "one old setting"])
+    def test_every_route_is_refused(self, kind):
+        from .test_config import _OLD_VERSION_BYTES, _SAME_TITLE_CAP_ERA_BYTES
+        data = {"not json": b"not json", "six old settings": _OLD_VERSION_BYTES,
+                "one old setting": _SAME_TITLE_CAP_ERA_BYTES}[kind]
         _save(_BASE_SETTINGS)
         app = _app(start_process=_Starter())
         form = _page_form(app, _query(k="0.75"))
         trade = _home_form(app)
-        config.LIVE_DEFAULTS_FILE.write_bytes(b"not json")
+        config.LIVE_DEFAULTS_FILE.write_bytes(data)
         for response in (_get(app, "/confirm?" + _query()), _post(app, form),
-                         _get(app, "/confirm"), _get(app, "/saved"), _post(app, trade)):
+                         _get(app, "/confirm"), _get(app, "/saved"), _get(app, "/scheduler"),
+                         _post(app, trade)):
             assert response.status == 409
+            assert "The saved live defaults are refused" in response.body
             assert str(config.LIVE_DEFAULTS_FILE.absolute()) in response.body
             assert "<form" not in response.body
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == b"not json"
+            # An old file's setting is named, so a person can see what to take out
+            assert ("same_title_size_cap" in response.body) is (kind != "not json")
+        assert config.LIVE_DEFAULTS_FILE.read_bytes() == data
         assert app._start_process.calls == []
-
-
-# A file a version from before Rebalance wrote, in its exact layout: adding to
-# held pairs on, the Kelly trim on with a 10c minimum price rise, and the old
-# category and tag keys and the same-title cap, which every file saved then
-# holds
-_OLD_VERSION_BYTES = (
-    b'{\n'
-    b'  "format": "live-defaults-v1",\n'
-    b'  "saved_at": "2026-10-11T18:22:05Z",\n'
-    b'  "source": "backtest dashboard for 2025-10-11 to 2026-10-11",\n'
-    b'  "settings": {\n'
-    b'    "tier_floors": false,\n'
-    b'    "spread_band": [0.0, 0.8],\n'
-    b'    "interval_discount": 0.7,\n'
-    b'    "size_cap": 0.15,\n'
-    b'    "same_title_size_cap": 0.2,\n'
-    b'    "categories": null,\n'
-    b'    "tags": null,\n'
-    b'    "add_to_held_pairs": true,\n'
-    b'    "trim_to_kelly": true,\n'
-    b'    "trim_min_rise": 0.1\n'
-    b'  }\n'
-    b'}\n')
-# What it reads as now: rebalance yes with the old 10c minimum, no category or
-# tag excluded, no same-title cap, "Skip if closing within" at 7 days (as any
-# saved file that leaves it out reads it), the rest as saved
-_OLD_VERSION_READS_AS = LiveSettings(tier_floors=False, spread_band=(0.0, 0.8),
-                                     interval_discount=0.7, size_cap=0.15,
-                                     rebalance=True, min_price_move=0.10,
-                                     buy_min_days_to_close=7)
-# The notice the confirmation page shows above its table when it proposes them
-_OUTDATED_CONFIRM_NOTICE = (
-    "The saved live defaults were saved before Rebalance. Below: their values, read as "
-    "Rebalance yes and Min. price movement 10c. Confirm and save to replace the file.")
-
-
-def _outdated_link() -> str:
-    """
-    The link every page offers for the file saved before Rebalance: its values in their new form.
-
-    Returns:
-        str: /confirm? and the query naming every field, with no source note.
-    """
-    return "/confirm?" + defaults_server._settings_query(_OLD_VERSION_READS_AS)
-
-
-class TestOutdatedFile:
-    """A file saved before Rebalance (add_to_held_pairs, trim_to_kelly and
-    trim_min_rise, beside the later changes' old keys: categories, tags and
-    the same-title cap) is never traded: the confirmation page counts nothing
-    as in force and offers its values in their new form (rebalance yes, the
-    old minimum, no same-title cap) for one Confirm and save, which replaces
-    the file; every other page shows a notice linking there, naming only
-    Rebalance, the earliest change; and every run stays refused
-    until the save."""
-
-    def test_only_the_earliest_change_is_named_while_the_file_can_be_read(self):
-        # Every later change's old key sits in the file, but the notice names
-        # Rebalance alone; with no reading in the new form it names all four
-        config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES)
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        assert caught.value.retired == ("add_to_held_pairs", "trim_to_kelly", "trim_min_rise",
-                                        "categories", "tags", "same_title_size_cap")
-        assert defaults_server._outdated_changes(caught.value) == (True, False, False, False)
-        assert defaults_server._outdated_when(caught.value) == "before Rebalance"
-        assert defaults_server._outdated_reading(caught.value) == (
-            "Rebalance yes and Min. price movement 10c")
-        unreadable = config.LiveDefaultsOutdated("m", None, caught.value.retired)
-        assert defaults_server._outdated_changes(unreadable) == (True, True, True, True)
-        assert defaults_server._outdated_when(unreadable) == (
-            "before Rebalance and before the category filter became a list of categories to "
-            "exclude and before the tag filter became a list of tags to exclude and before the "
-            "same-title cap was removed")
-
-    def test_a_dry_run_is_refused_until_it_is_saved(self):
-        # A dry run needs saved defaults: the button is a placeholder, and a
-        # POST asking for one anyway is refused, saving nothing
-        config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES)
-        starter = _Starter()
-        app = _app(start_process=starter)
-        body = _get(app, _outdated_link()).body
-        assert "confirm-dry-run" not in [b.get("id") for b in _parse(body).buttons]
-        assert html.escape(defaults_server._SAVE_FIRST) in body
-        form = [(n, "dry_run" if n == "action" else v) for n, v in _click(body, "confirm")]
-        response = _post(app, form)
-        assert response.status == 409
-        assert "A dry run needs saved live defaults" in response.body
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == _OLD_VERSION_BYTES
-        assert starter.calls == []
-
-    def test_a_page_built_on_the_old_file_is_stale_once_it_is_gone(self):
-        # The old file counts as nothing in force, but not as no file: a page
-        # built on it, posted after the file was deleted, is shown again
-        config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES)
-        app = _app()
-        form = _click(_get(app, _outdated_link()).body, "confirm")
-        config.LIVE_DEFAULTS_FILE.unlink()
-        response = _post(app, form)
-        assert response.status == 409
-        assert html.escape(defaults_server._STALE_BANNER) in response.body
-        assert config.read_saved_live_defaults() is None
-
-    def test_a_lower_cap_over_the_old_file_still_warns_it_sells_more(self):
-        # The held pairs were bought and trimmed under the old file's cap, so
-        # a save at a lower cap is compared with it (nothing counts as in
-        # force, yet the red sell-more warning still shows); the link that
-        # proposes exactly the old values shows none
-        config.LIVE_DEFAULTS_FILE.write_bytes(_OLD_VERSION_BYTES)
-        app = _app()
-        query = _query(spread_max="0.8", k="0.7", size_cap="0.1", rebalance="on",
-                       min_price_move="0.1")
-        body = html.unescape(_get(app, "/confirm?" + query).body)
-        assert "these settings can sell more of the held pairs" in body
-        assert "the per-trade cap goes from 15% to 10%" in body
-        assert 'class="warn"' not in _get(app, _outdated_link()).body
-
-    def test_a_link_naming_some_fields_keeps_the_old_file_s_others(self):
-        # A link that leaves fields out keeps them as the old file had them
-        # (its sell rule, Rebalance and minimum), never the seed's, exactly as
-        # it keeps a usable saved file's: here an old file that only added to
-        # held pairs, which reads as Rebalance no. Its same-title cap is gone
-        # whatever it was: the page has no row for one, and the save writes none
-        old = (_OLD_VERSION_BYTES
-               .replace(b'"same_title_size_cap": 0.2', b'"same_title_size_cap": 0.5')
-               .replace(b'"trim_to_kelly": true,\n    "trim_min_rise": 0.1',
-                        b'"trim_to_kelly": false,\n    "sell_at": 0.85,\n'
-                        b'    "sell_min_days": 7'))
-        config.LIVE_DEFAULTS_FILE.write_bytes(old)
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        assert caught.value.proposal.rebalance is False
-        app = _app()
-        query = _query(spread_max="0.8", k="0.7", size_cap="0.15")
-        response = _get(app, "/confirm?" + query)
-        page = _parse(response.body)
-        assert page.cells["rebalance"][2] == "no"
-        assert "same-title cap" not in page.rows
-        assert page.cells["sell at"][2] != "off"
-        posted = _post(app, _click(response.body, "confirm"))
-        assert posted.status == 303
-        saved = config.read_saved_live_defaults()
-        assert saved == caught.value.proposal
-        assert (saved.rebalance, saved.min_price_move, saved.sell_at,
-                saved.sell_min_days) == (False, None, 0.85, 7)
-        assert "same_title_size_cap" not in config.LIVE_DEFAULTS_FILE.read_text()
-
-    def test_an_old_file_whose_other_settings_are_refused_points_at_new_ones(self):
-        # The old minimum is off the 5c grid: there is no proposal, so the
-        # pages link to the seed values and say why
-        config.LIVE_DEFAULTS_FILE.write_bytes(
-            _OLD_VERSION_BYTES.replace(b'"trim_min_rise": 0.1', b'"trim_min_rise": 0.07'))
-        app = _app()
-        saved = _get(app, "/saved")
-        assert saved.status == 409
-        assert "/confirm?" + defaults_server._seed_query() in _parse(saved.body).links
-        assert "its other settings are refused too" in html.unescape(saved.body)
-        # The trading page with no address fields proposes the seed values
-        home = _get(app, "/confirm")
-        assert home.status == 200
-        assert defaults_server._proposal(defaults_server._params(
-            json.loads(_parse(home.body).body["data-dashboard-message"])["query"]),
-            None) == (config.LIVE_DEFAULTS_SEED, config.LIVE_DEFAULTS_SEED_SOURCE)
-        # The index shows the same notice, with the seed link
-        index = _get(app, "/")
-        assert index.status == 200
-        assert "/confirm?" + defaults_server._seed_query() in _parse(index.body).links
-        assert "its other settings are refused too" in html.unescape(index.body)
-        confirm = _get(app, "/confirm?" + _query())
-        assert confirm.status == 200
-        assert ("Confirm and save replaces the file with the settings below."
-                in html.unescape(confirm.body))
-        assert _post(app, _click(confirm.body, "confirm")).status == 303
-        assert config.read_saved_live_defaults() == _BASE_SETTINGS
-
-
-    @staticmethod
-    def _categories_file(categories: bytes) -> None:
-        """
-        Write a file the version before exclusions saved: rebalancing on, the given categories.
-
-        Args:
-            categories (bytes): The JSON text of its categories value.
-        """
-        config.LIVE_DEFAULTS_FILE.write_bytes(
-            _OLD_VERSION_BYTES
-            .replace(b'    "add_to_held_pairs": true,\n    "trim_to_kelly": true,\n'
-                     b'    "trim_min_rise": 0.1\n',
-                     b'    "rebalance": true,\n    "min_price_move": 0.1\n')
-            .replace(b'"categories": null', b'"categories": ' + categories))
-
-    def test_a_file_that_listed_categories_offers_its_values_with_a_warning(self):
-        # The old file traded only Sports and Economics: its values in their
-        # new form exclude no category, so every page that offers them says in
-        # red that saving them as they are trades every category
-        self._categories_file(b'["Sports", "Economics"]')
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        assert caught.value.old_categories == ("Sports", "Economics")
-        proposal = caught.value.proposal
-        assert proposal == replace(_OLD_VERSION_READS_AS, exclude_categories=None)
-        link = "/confirm?" + defaults_server._settings_query(proposal)
-        starter = _Starter()
-        app = _app(start_process=starter)
-        warning = ("The saved defaults traded only these categories: Sports, Economics. "
-                   "This version saves the categories to EXCLUDE instead, and the values "
-                   "offered here exclude none, so saving them as they are trades every "
-                   "category. To keep the old filter, add <code>&exclude_category=<name></code> to the "
-                   "address for each category to leave out, or tick those categories in "
-                   "the Exclude categories menu of the dashboard's Trading tab before "
-                   "saving (that menu lists every category the backtest dashboard shows "
-                   "once this version has built the backtest dashboard).")
-        index = _get(app, "/")
-        assert index.status == 200
-        for response in (index, _get(app, "/saved")):
-            body = html.unescape(response.body)
-            assert warning in body
-            assert "before the category filter became a list of categories to exclude" \
-                in body
-            # The link offered is the file's own values, never the seed's (the
-            # index links the seed page as it always does)
-            assert link in _parse(response.body).links
-            if response is not index:
-                assert ("/confirm?" + defaults_server._seed_query()
-                        not in _parse(response.body).links)
-        assert _get(app, "/saved").status == 409
-        # The trading page with no address fields proposes those values, warning too
-        home = _get(app, "/confirm")
-        assert home.status == 200 and warning in html.unescape(home.body)
-        # The confirmation page the link opens proposes the file's other values
-        confirm = _get(app, link)
-        assert confirm.status == 200
-        assert warning in html.unescape(confirm.body)
-        cells = _parse(confirm.body).cells
-        assert cells["rebalance"][2] == "yes"
-        assert cells["exclude categories"][2] == "none"
-        # A page proposing other values over the file still warns
-        other = _get(app, "/confirm?" + _query(exclude_category="Politics"))
-        assert warning in html.unescape(other.body)
-        # An older version's trade form is still refused, nothing started, the
-        # file as it was
-        old = config.LIVE_DEFAULTS_FILE.read_bytes()
-        fingerprint, nonce = defaults_server._fingerprint(None, caught.value), "3" * 32
-        form = [("fingerprint", fingerprint), ("nonce", nonce),
-                ("token", app._token("trade", fingerprint, nonce, {})), ("action", "trade")]
-        assert _post(app, form, target="/trade").status == 404
-        assert _post(app, form).status == 403
-        assert starter.calls == []
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == old
-        # One Confirm and save writes exactly the file's other values
-        assert _post(app, _click(confirm.body, "confirm")).status == 303
-        saved = config.read_saved_live_defaults()
-        assert saved == proposal
-        assert (saved.tier_floors, saved.spread_band, saved.interval_discount,
-                saved.size_cap, saved.rebalance, saved.min_price_move, saved.sell_at,
-                saved.exclude_categories) == (
-            False, (0.0, 0.8), 0.7, 0.15, True, 0.1, None, None)
-
-    def test_a_listed_file_s_link_keeps_its_sell_rule_and_tags(self):
-        # The offered link carries every one of the file's other settings
-        config.LIVE_DEFAULTS_FILE.write_bytes(
-            _OLD_VERSION_BYTES
-            .replace(b'"categories": null', b'"categories": ["Sports"]')
-            .replace(b'"tags": null', b'"tags": ["Sports \xc2\xb7 Basketball"]')
-            .replace(b'"trim_min_rise": 0.1\n',
-                     b'"trim_min_rise": 0.1,\n    "sell_at": 0.85,\n    "sell_min_days": 7\n'))
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        proposal = caught.value.proposal
-        assert (proposal.sell_at, proposal.sell_min_days, proposal.exclude_tags) == (
-            0.85, 7, None)
-        assert caught.value.old_tags == ("Sports · Basketball",)
-        index = _get(_app(), "/")
-        assert "/confirm?" + defaults_server._settings_query(proposal) in _parse(index.body).links
-        body = html.unescape(index.body)
-        assert "traded only these categories: Sports." in body
-        # The old tags are named too: their new form excludes no tag
-        assert ("limited trading to these tags: Sports · Basketball (a \"Category · Tag\" "
-                "limited that category alone).") in body
-        assert "before the tag filter became a list of tags to exclude" in body
-
-    @staticmethod
-    def _tags_file(tags: bytes) -> None:
-        """
-        Write a file the version before tag exclusions saved: exclude_categories, the given tags.
-
-        Args:
-            tags (bytes): The JSON text of its tags value.
-        """
-        config.LIVE_DEFAULTS_FILE.write_bytes(
-            _OLD_VERSION_BYTES
-            .replace(b'    "add_to_held_pairs": true,\n    "trim_to_kelly": true,\n'
-                     b'    "trim_min_rise": 0.1\n',
-                     b'    "rebalance": true,\n    "min_price_move": 0.1\n')
-            .replace(b'"categories": null', b'"exclude_categories": ["Politics"]')
-            .replace(b'"tags": null', b'"tags": ' + tags))
-
-    def test_a_file_with_no_tag_filter_reads_as_excluding_none(self):
-        self._tags_file(b"null")
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        # The file holds the same-title cap too, a later change than the tag
-        # filter's, so only the tag filter's change is named
-        assert caught.value.retired == ("tags", "same_title_size_cap")
-        assert caught.value.old_tags is None
-        assert caught.value.proposal == replace(_OLD_VERSION_READS_AS,
-                                                exclude_categories=("Politics",))
-        assert defaults_server._outdated_changes(caught.value) == (False, False, True, False)
-        app = _app()
-        index = _get(app, "/")
-        assert ("The saved live defaults were saved before the tag filter became a list "
-                "of tags to exclude, so every live run refuses them until they are saved "
-                "again.") in index.body
-        assert "read as no tag excluded</a>" in index.body
-        assert "same-title" not in index.body
-        assert "limited trading to these tags" not in html.unescape(index.body)
-        link = "/confirm?" + defaults_server._settings_query(caught.value.proposal)
-        confirm = _get(app, link)
-        assert ("The saved live defaults were saved before the tag filter became a list of "
-                "tags to exclude. Below: their values, read as no tag excluded. Confirm and "
-                "save to replace the file.") in html.unescape(confirm.body)
-        assert _post(app, _click(confirm.body, "confirm")).status == 303
-        assert config.read_saved_live_defaults() == caught.value.proposal
-
-    def test_a_file_that_listed_tags_offers_its_values_with_a_warning(self):
-        # The old file traded only Basketball, and of Sports only Soccer: its
-        # values in their new form exclude no tag, so every page that offers
-        # them says in red that saving them as they are trades every tag
-        self._tags_file('["Basketball", "Sports · Soccer"]'.encode())
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        assert caught.value.old_tags == ("Basketball", "Sports · Soccer")
-        proposal = caught.value.proposal
-        assert proposal.exclude_tags is None and proposal.exclude_categories == ("Politics",)
-        link = "/confirm?" + defaults_server._settings_query(proposal)
-        warning = ("The saved defaults limited trading to these tags: Basketball, Sports · "
-                   "Soccer (a \"Category · Tag\" limited that category alone). This version saves the tags to EXCLUDE instead, and the values offered "
-                   "here exclude none, so saving them as they are trades every tag. To keep "
-                   "the old filter, add <code>&exclude_tag=<name></code> to the address for "
-                   "each tag to leave out (\"Category · Tag\" for a tag of one category), or "
-                   "tick those tags in the Exclude tags menu of the dashboard's Trading tab "
-                   "before saving (that menu lists every tag the backtest dashboard shows "
-                   "once this version has built the backtest dashboard).")
-        app = _app()
-        for response in (_get(app, "/"), _get(app, "/confirm"), _get(app, "/saved"),
-                         _get(app, link)):
-            body = html.unescape(response.body)
-            assert warning in body
-            assert "before the tag filter became a list of tags to exclude" in body
-            assert "traded only these categories" not in body
-        assert _get(app, "/saved").status == 409
-        # One Confirm and save writes the file's other values, no tag excluded
-        assert _post(app, _click(_get(app, link).body, "confirm")).status == 303
-        assert config.read_saved_live_defaults() == proposal
-
-    def test_a_file_that_listed_both_names_both(self):
-        # A file older still (a list of categories and a list of tags to
-        # trade) gets both warnings and both changes named
-        config.LIVE_DEFAULTS_FILE.write_bytes(
-            _OLD_VERSION_BYTES
-            .replace(b'"categories": null', b'"categories": ["Sports"]')
-            .replace(b'"tags": null', b'"tags": ["Basketball"]'))
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        when = defaults_server._outdated_when(caught.value)
-        assert when == ("before Rebalance and before the category filter became a list of "
-                        "categories to exclude and before the tag filter became a list of "
-                        "tags to exclude")
-        assert defaults_server._outdated_reading(caught.value) == (
-            "Rebalance yes and Min. price movement 10c and no category excluded and no tag "
-            "excluded")
-        body = html.unescape(_get(_app(), "/").body)
-        assert "traded only these categories: Sports." in body
-        assert "limited trading to these tags: Basketball (" in body
-
-    def test_a_malformed_tags_value_offers_the_seed(self):
-        self._tags_file(b'"Basketball"')
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        assert caught.value.proposal is None and caught.value.old_tags is None
-        saved = _get(_app(), "/saved")
-        assert saved.status == 409
-        assert "/confirm?" + defaults_server._seed_query() in _parse(saved.body).links
-        assert "before the tag filter became a list of tags to exclude" in html.unescape(
-            saved.body)
-        assert "limited trading to these tags" not in html.unescape(saved.body)
-
-    def test_a_start_logs_the_old_tags(self, run_main):
-        self._tags_file(b'["Basketball"]')
-        log = run_main["run"](["--no-browser"])
-        assert ("They limited trading to the tags Basketball (a \"Category · Tag\" limited "
-                "that category alone): saved as offered they trade every tag, so add an exclude_tag= field for each tag to leave out") in log
-
-    def test_a_malformed_categories_value_offers_the_seed(self):
-        self._categories_file(b'"Sports"')
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        assert caught.value.proposal is None and caught.value.old_categories is None
-        saved = _get(_app(), "/saved")
-        assert saved.status == 409
-        assert "/confirm?" + defaults_server._seed_query() in _parse(saved.body).links
-        assert "traded only these categories" not in html.unescape(saved.body)
-
-
-# Settings that differ from tests/test_config.py's _SAME_TITLE_CAP_ERA_PROPOSAL
-# in every toggle but per-category k and model mode, off in both (a table holds
-# nine of the others at fixed values, four of which the proposal has too, and
-# model mode seven, the tier floors among them, which the proposal holds off),
-# saved where a test needs other defaults in force. Its K by days values were
-# measured under its own rules
-_UNLIKE_THE_CAP_ERA = LiveSettings(
-    tier_floors=True, spread_band=(0.0, 1.0), interval_discount=0.75, size_cap=0.2,
-    exclude_categories=("Sports",), exclude_tags=("Basketball",), rebalance=False,
-    rebalance_wait_days=2, sell_at=0.9, sell_min_days=5, buy_min_days_to_close=3,
-    pair_choice="expected", k_by_days=make_k_by_days(
-        buy_min_days_to_close=3, exclude_categories=("Sports",), exclude_tags=("Basketball",)))
-
-
-class TestSameTitleCapFile:
-    """A file saved before the same-title cap was removed: it holds
-    same_title_size_cap and no older retired setting, the shape of every file
-    saved since the tag filter became a list of tags to exclude, and the shape
-    of the account's own saved defaults (tests/test_config.py's
-    _SAME_TITLE_CAP_ERA_BYTES). No run trades it. Every page names that one
-    change and offers its other settings as saved, with no same-title cap, for
-    one Confirm and save; the save writes no same-title cap, and the runs that
-    follow read the new file."""
-
-    # The notice /, /trade and /saved show for it, with its link
-    @staticmethod
-    def _notice(link: str) -> str:
-        """
-        The red notice the pages that cannot use the file show, as HTML.
-
-        Args:
-            link (str): The confirmation link it carries.
-
-        Returns:
-            str: The one paragraph.
-        """
-        return ('<p class="banner">The saved live defaults were saved before the same-title '
-                "cap was removed, so every live run refuses them until they are saved again. "
-                f'<a href="{html.escape(link)}">Review their values, read as no same-title '
-                "cap</a>: one Confirm and save there replaces the file.</p>")
-
-    # The banner the confirmation page shows above its table when it proposes them
-    _BANNER = ('<p class="banner">The saved live defaults were saved before the same-title cap '
-               "was removed. Below: their values, read as no same-title cap. Confirm and save "
-               "to replace the file.</p>")
-
-    @staticmethod
-    def _write(data: bytes | None = None) -> tuple[config.LiveDefaultsOutdated, str]:
-        """
-        Save the account-shaped file (or other bytes) as the live defaults, and read its refusal.
-
-        Args:
-            data (bytes | None): The file's bytes; None writes
-                _SAME_TITLE_CAP_ERA_BYTES.
-
-        Returns:
-            tuple[config.LiveDefaultsOutdated, str]: The refusal, and the
-                /confirm? link to its proposal ("" when it has none).
-        """
-        from .test_config import _SAME_TITLE_CAP_ERA_BYTES
-        config.LIVE_DEFAULTS_FILE.write_bytes(_SAME_TITLE_CAP_ERA_BYTES if data is None else data)
-        with pytest.raises(config.LiveDefaultsOutdated) as caught:
-            config.read_saved_live_defaults()
-        proposal = caught.value.proposal
-        link = "" if proposal is None else "/confirm?" + defaults_server._settings_query(proposal)
-        return caught.value, link
-
-    @pytest.mark.parametrize("target, status", [("/", 200), ("/saved", 409)])
-    def test_every_page_that_cannot_use_it_shows_the_notice_and_the_link(self, target, status):
-        outdated, link = self._write()
-        response = _get(_app(start_process=_Starter()), target)
-        assert response.status == status
-        assert self._notice(link) in response.body
-        assert link in _parse(response.body).links
-        # No other change is named, nor any widening of the filter
-        body = html.unescape(response.body)
-        assert "before Rebalance" not in body and "filter became" not in body
-        assert "read as Rebalance" not in body
-        assert "traded only these categories" not in body
-        assert "limited trading to these tags" not in body
-        assert "Fix or delete" not in body
-
-    def test_another_proposal_over_it_links_to_its_own_values(self):
-        # A proposal of other values (from the dropdown bar, the Backtest tab
-        # or a link): the page says the save replaces the file with them, and
-        # links to the file's own
-        _, link = self._write()
-        response = _get(_app(), "/confirm?" + _query())
-        assert response.status == 200
-        assert ("The saved live defaults were saved before the same-title cap was removed, so "
-                "every live run refuses them. Confirm and save replaces the file with the "
-                f'settings below; <a href="{html.escape(link)}">their own values</a> read as no '
-                "same-title cap.</p>") in response.body
-        assert self._BANNER not in response.body
-
-    def test_a_start_logs_where_to_save_it_again(self, run_main):
-        _, link = self._write()
-        log = run_main["run"](["--no-browser"])
-        assert ("WARNING  The saved live defaults were saved before the same-title cap was "
-                "removed, and every live run refuses them until they are saved again: open "
-                f"http://127.0.0.1:{PORT}{link} to review their values (read as no same-title "
-                "cap) and save them; do not delete the file\n") in log
-
-    def test_its_fingerprint_is_its_own_and_its_pages_go_stale_once_it_is_replaced(self):
-        from .test_config import _SAME_TITLE_CAP_ERA_PROPOSAL
-        outdated, link = self._write()
-        fingerprint = defaults_server._fingerprint(None, outdated)
-        # Neither no file's, nor a file saved before Rebalance's, nor its own
-        # values' once they are saved
-        assert fingerprint != defaults_server._fingerprint(None)
-        older, _ = self._write(_OLD_VERSION_BYTES)
-        assert fingerprint != defaults_server._fingerprint(None, older)
-        assert fingerprint != defaults_server._fingerprint(_SAME_TITLE_CAP_ERA_PROPOSAL)
-        # A page built while it was there, posted after another page's save
-        # replaced it, is shown again against what is now saved, saving nothing
-        self._write()
-        app = _app()
-        first = _click(_get(app, link).body, "confirm")
-        second = _page_form(app, _query())
-        assert _post(app, second).status == 303
-        replaced = config.LIVE_DEFAULTS_FILE.read_bytes()
-        response = _post(app, first)
-        assert response.status == 409
-        assert html.escape(defaults_server._STALE_BANNER) in response.body
-        assert self._BANNER not in response.body
-        assert config.LIVE_DEFAULTS_FILE.read_bytes() == replaced
-
-    def test_a_cap_the_older_version_refused_points_at_new_ones(self, run_main):
-        # A cap off the 5% grid has no reading, so nothing is offered: the
-        # pages link to the seed values, and the start-up WARNING to the index
-        from .test_config import _SAME_TITLE_CAP_ERA_BYTES
-        outdated, link = self._write(_SAME_TITLE_CAP_ERA_BYTES.replace(
-            b'"same_title_size_cap": 0.2', b'"same_title_size_cap": 0.07'))
-        assert outdated.proposal is None and link == ""
-        assert defaults_server._outdated_changes(outdated) == (False, False, False, True)
-        assert defaults_server._outdated_when(outdated) == "before the same-title cap was removed"
-        saved = _get(_app(), "/saved")
-        assert saved.status == 409
-        body = html.unescape(saved.body)
-        assert ("The saved live defaults were saved before the same-title cap was removed, and "
-                "every live run refuses them:") in body
-        assert "its other settings are refused too" in body
-        assert "/confirm?" + defaults_server._seed_query() in _parse(saved.body).links
-        log = run_main["run"](["--no-browser"])
-        assert ("WARNING  The saved live defaults were saved before the same-title cap was "
-                "removed, and every live run refuses them (") in log
-        assert f"): open http://127.0.0.1:{PORT}/ and save new ones; a save replaces the file\n" \
-            in log
-
-    def test_the_account_s_file_is_saved_again_in_one_confirm_and_runs_read_it(self, capsys):
-        # End to end, from the file exactly as the account has it saved: every
-        # live run refuses it; the home page (/) links to its values; that page
-        # shows them in seventeen rows; one Confirm and save writes them with no
-        # same-title cap; and live runs then read the new file
-        from kalshi_betting import main
-
-        from .test_config import _SAME_TITLE_CAP_ERA_PROPOSAL
-        proposal = _SAME_TITLE_CAP_ERA_PROPOSAL
-        _, link = self._write()
-        parser = main._build_parser()
-        with pytest.raises(SystemExit) as exited:
-            main._resolve_live_settings(parser.parse_args(["--mode", "prod"]), parser)
-        assert exited.value.code == 2
-        assert "same_title_size_cap, which is no longer used" in capsys.readouterr().err
-        app = _app()
-        # The home page (/): the notice and the link
-        index = _get(app, "/")
-        assert index.status == 200
-        assert self._notice(link) in index.body
-        params = defaults_server._params(link.split("?", 1)[1])
-        assert "same_title_size_cap" not in params
-        assert defaults_server._proposal(params, None) == (proposal, "")
-        # The confirmation page the link opens
-        confirm = _get(app, link)
-        assert confirm.status == 200
-        assert self._BANNER in confirm.body
-        page = _parse(confirm.body)
-        assert list(page.rows) == LABELS and "same-title cap" not in page.rows
-        assert "17 of 17 settings change." in confirm.body
-        # Confirm and save, through the page's own form
-        posted = _post(app, _click(confirm.body, "confirm"))
-        assert posted.status == 303 and posted.location == "/saved"
-        stored = json.loads(config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8"))
-        assert "same_title_size_cap" not in stored["settings"]
-        saved = config.read_saved_live_defaults()
-        assert saved == proposal
-        for name in config.LIVE_TOGGLE_FIELDS:
-            assert getattr(saved, name) == getattr(proposal, name), name
-        # The tied tags keep their middle dot
-        assert saved.exclude_tags == ("Climate and Weather · Ski Resorts", "Entertainment · General")
-        # Every live run now reads it, and its "Live settings:" line names no same-title cap
-        settings, reference = main._resolve_live_settings(parser.parse_args(["--mode", "prod"]),
-                                                          parser)
-        assert settings == reference == proposal
-        line = config.describe_live_settings(settings)
-        assert "same-title" not in line and "same_title" not in line
-        assert "| exclude tags Climate and Weather · Ski Resorts, Entertainment · General |" in line
-        # ... and every page reads it as the defaults in force
-        assert _get(app, "/saved").status == 200 and _get(app, "/confirm").status == 200
-        assert "same-title" not in _get(app, "/").body
-
-    def test_confirm_and_trade_saves_it_then_runs_exactly_it(self):
-        # Confirm and trade from the page the notice links to saves the same
-        # file, then starts one real-money run whose command names no
-        # same-title cap and, read by main.py's own parser, trades exactly
-        # these settings, whatever is saved by then
-        from kalshi_betting import main
-
-        from .test_config import _SAME_TITLE_CAP_ERA_PROPOSAL
-        proposal = _SAME_TITLE_CAP_ERA_PROPOSAL
-        _, link = self._write()
-        starter = _Starter()
-        app = _app(start_process=starter)
-        run_id = _run_id(_post(app, _page_form(app, link.split("?", 1)[1], "confirm-trade")))
-        # Saved first, exactly as Confirm and save writes it
-        assert "same_title_size_cap" not in config.LIVE_DEFAULTS_FILE.read_text(encoding="utf-8")
-        assert config.read_saved_live_defaults() == proposal
-        [(argv, kwargs)] = starter.calls
-        folder = _run_folder(run_id)
-        assert argv == [sys.executable, "-m", "kalshi_betting.main", "--mode", "prod",
-                        *config.live_settings_argv(proposal), "--result-file",
-                        str(folder / "result.json")]
-        assert not any(arg.startswith("--same-title") for arg in argv)
-        assert kwargs["start_new_session"] is True
-        [record] = starter.run_json
-        assert record["dry_run"] is False
-        assert record["settings"] == config.describe_live_settings(proposal)
-        assert "same-title" not in record["settings"]
-        # main.py's parser reads the command (after "-m kalshi_betting.main")
-        # as exactly the proposal, over saved defaults unlike it in every toggle
-        parser = main._build_parser()
-        args = parser.parse_args(argv[3:])
-        assert args.retired_same_title_size_cap is None
-        assert (args.mode, args.dry_run, args.result_file) == (
-            "prod", False, folder / "result.json")
-        assert all(getattr(_UNLIKE_THE_CAP_ERA, name) != getattr(proposal, name)
-                   for name in config.LIVE_TOGGLE_FIELDS if name not in ("category_k", "model"))
-        assert _UNLIKE_THE_CAP_ERA.category_k is None and proposal.category_k is None
-        assert _UNLIKE_THE_CAP_ERA.model is None and proposal.model is None
-        config.save_live_defaults(_UNLIKE_THE_CAP_ERA, source="")
-        settings, _ = main._resolve_live_settings(args, parser)
-        assert settings == proposal
-        for name in config.LIVE_TOGGLE_FIELDS:
-            assert getattr(settings, name) == getattr(proposal, name), name
 
 
 # Live defaults with per-category k on (a "Yes" file): the seed's free toggles
@@ -5027,7 +4357,7 @@ class TestPerCategoryKFile:
             for name, value in again.hidden:
                 if name in defaults_server._FIELDS:
                     fields.setdefault(name, []).append(value)
-            assert fields == defaults_server._params(defaults_server._home_query(other, None))
+            assert fields == defaults_server._params(defaults_server._home_query(other))
             assert config.LIVE_DEFAULTS_FILE.read_bytes() == now
             # Its own button saves nothing new
             posted = _post(app, _click(again, "confirm"))
@@ -5125,10 +4455,10 @@ class TestCategoryKLink:
         for name, value in page.hidden:
             if name in defaults_server._FIELDS:
                 fields.setdefault(name, []).append(value)
-        assert fields == defaults_server._params(defaults_server._home_query(saved, None))
+        assert fields == defaults_server._params(defaults_server._home_query(saved))
         assert "0 of 17 settings change." in response.body
         message = json.loads(page.body["data-dashboard-message"])
-        assert message["query"] == defaults_server._home_query(saved, None)
+        assert message["query"] == defaults_server._home_query(saved)
         assert _get(app, "/confirm?" + message["query"]).status == 200
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
 
@@ -5557,7 +4887,7 @@ class TestModelLink:
         for name, value in page.hidden:
             if name in defaults_server._FIELDS:
                 fields.setdefault(name, []).append(value)
-        home = defaults_server._home_query(saved, None)
+        home = defaults_server._home_query(saved)
         assert fields == defaults_server._params(home)
         message = json.loads(page.body["data-dashboard-message"])
         assert message["query"] == home
@@ -5900,7 +5230,7 @@ class TestModelSaveAndRun:
         for name, value in _parse(stale.body).hidden:
             if name in defaults_server._FIELDS:
                 fields.setdefault(name, []).append(value)
-        assert fields == defaults_server._params(defaults_server._home_query(saved, None))
+        assert fields == defaults_server._params(defaults_server._home_query(saved))
         assert config.read_saved_live_defaults() == saved
         assert starter.calls == []
 
@@ -7191,7 +6521,7 @@ class TestKByDaysOnTheTradingTab:
         assert f"The K by days values asked for (k_by_days {gone}" in body
         assert "0 of 17 settings change." in response.body
         message = json.loads(_parse(response.body).body["data-dashboard-message"])
-        assert message["query"] == defaults_server._home_query(saved, None)
+        assert message["query"] == defaults_server._home_query(saved)
         assert config.LIVE_DEFAULTS_FILE.read_bytes() == before
 
     def test_a_page_whose_values_a_new_backtest_replaced_saves_and_runs_nothing(self):
@@ -10757,10 +10087,13 @@ class TestMain:
         log = run_main["run"](["--no-browser"])
         assert f"Live defaults in force: {saved.origin}" in log
 
-    def test_it_logs_a_refused_file(self, run_main):
-        config.LIVE_DEFAULTS_FILE.write_bytes(b"not json")
+    @pytest.mark.parametrize("old", [False, True])
+    def test_it_logs_a_refused_file(self, run_main, old):
+        from .test_config import _SAME_TITLE_CAP_ERA_BYTES
+        config.LIVE_DEFAULTS_FILE.write_bytes(_SAME_TITLE_CAP_ERA_BYTES if old else b"not json")
         log = run_main["run"](["--no-browser"])
         assert "The saved live defaults are refused" in log
+        assert "fix or delete the file before saving new ones here" in log
 
     def test_another_checkout_s_server_on_the_port_is_refused(self, run_main, tmp_path,
                                                             capsys):
